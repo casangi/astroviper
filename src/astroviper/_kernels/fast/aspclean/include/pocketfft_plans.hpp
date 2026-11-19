@@ -1,0 +1,392 @@
+#pragma once
+
+// pocketfft's 1-D plans, made on the host for the exact port of pocketfft on
+// the GPU (asp=gpu stage 2, gpu/cuda/pocketfft_exact.cu): everything the
+// header computes before it transforms a line, so that a device pass can run
+// the header's expressions on the header's values. The header is the one the
+// reference transforms with, pocketfft_hdronly.h of deconvolvers/aspclean,
+// read through the reference's asp_fft.hpp (so with its POCKETFFT_CACHE_SIZE,
+// as every other unit of the module sees it). Only its public parts are used;
+// nothing private is read (no '#define private public'), and each rule below
+// is the header's own, with its line:
+//  * the choice of pocketfft_c (2655) and pocketfft_r (2692): FFTPACK (cfftp,
+//    rfftp) or Bluestein, with util::largest_prime_factor, util::cost_guess
+//    and util::good_size_cmplx (405-479);
+//  * the factors of cfftp::factorize (1659: 8s, 4s, a 2 swapped to the front,
+//    then the odd factors) and rfftp::factorize (2460: 4s, a 2 to the front,
+//    the odd factors), in the header's order, with each factor's l1 and ido;
+//  * the twiddle tables of cfftp::comp_twiddle (1696) and rfftp::comp_twiddle
+//    (2494) index for index, from sincos_2pibyn<double> (329), so from the
+//    same libm calls, products and roundings: per factor (ip - 1)(ido - 1)
+//    twiddles (a real plan's last factor has none), and the tws of passg
+//    (complex factors above 11: ip values) and of radfg/radbg (real factors
+//    above 5: 2 ip values); table sizes as twsize() (1682, 2481). A real
+//    factor with an even ido leaves the last of its ido - 1 slots per j
+//    unset in the header (never read by radf/radb); it is +0 here;
+//  * the pass constants: the header's literals, its long-double ones
+//    converted to double by this compiler as T0(...L) in the header (GCC
+//    rounds the decimal to long double, then to double; hsqt2 =
+//    0x1.6a09e667f3bcdp-1);
+//  * the order of execution of cfftp::pass_all (1606) and rfftp::exec (2411):
+//    complex factors in order (both directions); real forward (r2hc) factors
+//    in reverse, real backward (hc2r) in order; with the buffer each pass
+//    reads and the one its result is in (0 the line, the header's c; 1 its
+//    scratch, ch). passg and radfg leave their result in the buffer they read
+//    (exec's extra swap); radbg does not. The result's buffer is the one the
+//    final copy reads: pass_all's c[i] = ch[i]*fct (or a copy when fct is 1),
+//    rfftp's copy_and_norm c[i] = fct*p1[i]; a result already in the line is
+//    multiplied in place when fct is not 1; a line of length 1 is c[0]*=fct
+//    whatever fct;
+//  * supported: the plan runs on the device, it is FFTPACK with every factor
+//    at most 11 (passes 2, 3, 4, 5, 7, 8, 11; radf/radb 2, 3, 4, 5 and
+//    radfg/radbg for 7 and 11): the 11-smooth lengths, none of which takes
+//    Bluestein. Other lines stay on the host.
+// The device transforms are tested bit for bit against the header's own
+// (tests/unit/kernels/test_pocketfft_gpu.py, T14-T15), which proves these
+// tables bit for bit.
+
+#include <cstddef>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "asp_fft.hpp"
+
+namespace pocketfft_plans {
+
+namespace pd = pocketfft::detail;
+
+// ---------------------------------------------------------------------------
+// The pass constants, as the header writes them. A complex pass's imaginary
+// constants (tw*i) are multiplied by (fwd ? -1 : 1) in the header, an exact
+// sign flip; radb3 multiplies by 2*taui, which the header's expression
+// 2*taui*CC(...) forms first (an exact doubling).
+// ---------------------------------------------------------------------------
+namespace pass_constants {
+// pass3 (1077)
+inline constexpr double pass3_tw1r = -0.5;
+inline constexpr double pass3_tw1i = double(0.8660254037844386467637231707529362L);
+// pass5 (1190)
+inline constexpr double pass5_tw1r = double(0.3090169943749474241022934171828191L);
+inline constexpr double pass5_tw1i = double(0.9510565162951535721164393333793821L);
+inline constexpr double pass5_tw2r = double(-0.8090169943749474241022934171828191L);
+inline constexpr double pass5_tw2i = double(0.5877852522924731291687059546390728L);
+// pass7 (1261)
+inline constexpr double pass7_tw1r = double(0.6234898018587335305250048840042398L);
+inline constexpr double pass7_tw1i = double(0.7818314824680298087084445266740578L);
+inline constexpr double pass7_tw2r = double(-0.2225209339563144042889025644967948L);
+inline constexpr double pass7_tw2i = double(0.9749279121818236070181316829939312L);
+inline constexpr double pass7_tw3r = double(-0.9009688679024191262361023195074451L);
+inline constexpr double pass7_tw3i = double(0.433883739117558120475768332848359L);
+// pass8's ROTX45 and ROTX135 (1307, 1315)
+inline constexpr double pass8_hsqt2 = double(0.707106781186547524400844362104849L);
+// pass11 (1441)
+inline constexpr double pass11_tw1r = double(0.8412535328311811688618116489193677L);
+inline constexpr double pass11_tw1i = double(0.5406408174555975821076359543186917L);
+inline constexpr double pass11_tw2r = double(0.4154150130018864255292741492296232L);
+inline constexpr double pass11_tw2i = double(0.9096319953545183714117153830790285L);
+inline constexpr double pass11_tw3r = double(-0.1423148382732851404437926686163697L);
+inline constexpr double pass11_tw3i = double(0.9898214418809327323760920377767188L);
+inline constexpr double pass11_tw4r = double(-0.6548607339452850640569250724662936L);
+inline constexpr double pass11_tw4i = double(0.7557495743542582837740358439723444L);
+inline constexpr double pass11_tw5r = double(-0.9594929736144973898903680570663277L);
+inline constexpr double pass11_tw5i = double(0.2817325568414296977114179153466169L);
+// radf3 (1798)
+inline constexpr double radf3_taur = -0.5;
+inline constexpr double radf3_taui = double(0.8660254037844386467637231707529362L);
+// radf4 (1837)
+inline constexpr double radf4_hsqt2 = double(0.707106781186547524400844362104849L);
+// radf5 (1884)
+inline constexpr double radf5_tr11 = double(0.3090169943749474241022934171828191L);
+inline constexpr double radf5_ti11 = double(0.9510565162951535721164393333793821L);
+inline constexpr double radf5_tr12 = double(-0.8090169943749474241022934171828191L);
+inline constexpr double radf5_ti12 = double(0.5877852522924731291687059546390728L);
+// radb3 (2112); 2*taui as its ci3 = 2*taui*CC(0,2,k) forms it
+inline constexpr double radb3_taur = -0.5;
+inline constexpr double radb3_taui = double(0.8660254037844386467637231707529362L);
+inline constexpr double radb3_2taui = 2 * radb3_taui;
+// radb4 (2152)
+inline constexpr double radb4_sqrt2 = double(1.414213562373095048801688724209698L);
+// radb5 (2204)
+inline constexpr double radb5_tr11 = double(0.3090169943749474241022934171828191L);
+inline constexpr double radb5_ti11 = double(0.9510565162951535721164393333793821L);
+inline constexpr double radb5_tr12 = double(-0.8090169943749474241022934171828191L);
+inline constexpr double radb5_ti12 = double(0.5877852522924731291687059546390728L);
+}  // namespace pass_constants
+
+struct PassConstant {
+    const char* name;
+    double value;
+};
+
+// Every pass constant by name ("<pass>.<constant>").
+inline constexpr PassConstant kPassConstants[] = {
+    {"pass3.tw1r", pass_constants::pass3_tw1r},
+    {"pass3.tw1i", pass_constants::pass3_tw1i},
+    {"pass5.tw1r", pass_constants::pass5_tw1r},
+    {"pass5.tw1i", pass_constants::pass5_tw1i},
+    {"pass5.tw2r", pass_constants::pass5_tw2r},
+    {"pass5.tw2i", pass_constants::pass5_tw2i},
+    {"pass7.tw1r", pass_constants::pass7_tw1r},
+    {"pass7.tw1i", pass_constants::pass7_tw1i},
+    {"pass7.tw2r", pass_constants::pass7_tw2r},
+    {"pass7.tw2i", pass_constants::pass7_tw2i},
+    {"pass7.tw3r", pass_constants::pass7_tw3r},
+    {"pass7.tw3i", pass_constants::pass7_tw3i},
+    {"pass8.hsqt2", pass_constants::pass8_hsqt2},
+    {"pass11.tw1r", pass_constants::pass11_tw1r},
+    {"pass11.tw1i", pass_constants::pass11_tw1i},
+    {"pass11.tw2r", pass_constants::pass11_tw2r},
+    {"pass11.tw2i", pass_constants::pass11_tw2i},
+    {"pass11.tw3r", pass_constants::pass11_tw3r},
+    {"pass11.tw3i", pass_constants::pass11_tw3i},
+    {"pass11.tw4r", pass_constants::pass11_tw4r},
+    {"pass11.tw4i", pass_constants::pass11_tw4i},
+    {"pass11.tw5r", pass_constants::pass11_tw5r},
+    {"pass11.tw5i", pass_constants::pass11_tw5i},
+    {"radf3.taur", pass_constants::radf3_taur},
+    {"radf3.taui", pass_constants::radf3_taui},
+    {"radf4.hsqt2", pass_constants::radf4_hsqt2},
+    {"radf5.tr11", pass_constants::radf5_tr11},
+    {"radf5.ti11", pass_constants::radf5_ti11},
+    {"radf5.tr12", pass_constants::radf5_tr12},
+    {"radf5.ti12", pass_constants::radf5_ti12},
+    {"radb3.taur", pass_constants::radb3_taur},
+    {"radb3.taui", pass_constants::radb3_taui},
+    {"radb3.2taui", pass_constants::radb3_2taui},
+    {"radb4.sqrt2", pass_constants::radb4_sqrt2},
+    {"radb5.tr11", pass_constants::radb5_tr11},
+    {"radb5.ti11", pass_constants::radb5_ti11},
+    {"radb5.tr12", pass_constants::radb5_tr12},
+    {"radb5.ti12", pass_constants::radb5_ti12},
+};
+
+// ---------------------------------------------------------------------------
+// Plans
+// ---------------------------------------------------------------------------
+
+// One factor of an FFTPACK plan, in the header's fact[] order. Offsets and
+// counts are in items of the plan's table (complex twiddles for cfftp, doubles
+// for rfftp). A factor without twiddles or tws has count 0.
+struct Factor {
+    std::size_t ip = 0, l1 = 0, ido = 0;
+    std::size_t tw = 0, tw_count = 0;
+    std::size_t tws = 0, tws_count = 0;
+};
+
+// Buffers of an execution: the line itself (the header's c) and its scratch
+// (ch, the header's arr<T> ch(length)).
+inline constexpr int kLine = 0;
+inline constexpr int kScratch = 1;
+
+// One pass: factor `factor` of the plan reads buffer `in`; its result is in
+// buffer `out` (the other buffer, but `in` itself for passg and radfg).
+struct Step {
+    std::size_t factor = 0;
+    int in = kLine, out = kLine;
+};
+
+// The passes of one direction in the order they run, and the buffer the
+// result is in before the final copy and scaling.
+struct Execution {
+    std::vector<Step> steps;
+    int result = kLine;
+};
+
+struct Plan {
+    std::size_t n = 0;
+    bool real = false;
+    bool bluestein = false;        // pocketfft_c/pocketfft_r take fftblue
+    std::size_t bluestein_n2 = 0;  // its length, good_size_cmplx(2n - 1)
+    std::vector<Factor> factors;   // FFTPACK plans (none for n = 1)
+    std::size_t twsize = 0;        // the header's twsize(), in table items
+    // The twiddle table: rfftp's mem (doubles), or cfftp's mem as (re, im)
+    // pairs (2 twsize doubles).
+    std::vector<double> table;
+    Execution forward, backward;  // complex: both pass_all; real: r2hc, hc2r
+    bool supported = false;
+};
+
+// Whether a factor has a pass of its own in the header: cfftp passes 2, 3, 4,
+// 5, 7, 8 and 11 (passg otherwise); rfftp radf/radb 2, 3, 4 and 5 (radfg and
+// radbg otherwise).
+inline bool hardcoded(std::size_t ip, bool real) {
+    if (real) return ip == 2 || ip == 3 || ip == 4 || ip == 5;
+    return ip == 2 || ip == 3 || ip == 4 || ip == 5 || ip == 7 || ip == 8 || ip == 11;
+}
+
+// pocketfft_c / pocketfft_r: whether a line of length n takes Bluestein.
+inline bool takes_bluestein(std::size_t n, bool real) {
+    if (n == 0) throw std::runtime_error("zero-length FFT requested");
+    std::size_t tmp = (n < 50) ? 0 : pd::util::largest_prime_factor(n);
+    if (tmp * tmp <= n) return false;
+    double comp1 = real ? 0.5 * pd::util::cost_guess(n) : pd::util::cost_guess(n);
+    double comp2 = 2 * pd::util::cost_guess(pd::util::good_size_cmplx(2 * n - 1));
+    comp2 *= 1.5; /* the header's fudge factor */
+    return comp2 < comp1;
+}
+
+// cfftp::factorize / rfftp::factorize (none for n = 1: the constructors return
+// before factorizing).
+inline std::vector<std::size_t> factorize(std::size_t n, bool real) {
+    std::vector<std::size_t> fact;
+    if (n <= 1) return fact;
+    std::size_t len = n;
+    if (!real)
+        while ((len & 7) == 0) {
+            fact.push_back(8);
+            len >>= 3;
+        }
+    while ((len & 3) == 0) {
+        fact.push_back(4);
+        len >>= 2;
+    }
+    if ((len & 1) == 0) {
+        len >>= 1;
+        // factor 2 should be at the front of the factor list
+        fact.push_back(2);
+        std::swap(fact[0], fact.back());
+    }
+    for (std::size_t divisor = 3; divisor * divisor <= len; divisor += 2)
+        while ((len % divisor) == 0) {
+            fact.push_back(divisor);
+            len /= divisor;
+        }
+    if (len > 1) fact.push_back(len);
+    return fact;
+}
+
+namespace detail {
+
+// cfftp::comp_twiddle, index for index; table = (re, im) pairs.
+inline void complex_twiddles(Plan& p) {
+    pd::sincos_2pibyn<double> twiddle(p.n);
+    std::size_t l1 = 1, memofs = 0;
+    for (Factor& f : p.factors) {
+        const std::size_t ip = f.ip, ido = f.ido;
+        f.tw = memofs;
+        f.tw_count = (ip - 1) * (ido - 1);
+        memofs += f.tw_count;
+        for (std::size_t j = 1; j < ip; ++j)
+            for (std::size_t i = 1; i < ido; ++i) {
+                const pd::cmplx<double> w = twiddle[j * l1 * i];
+                const std::size_t at = f.tw + (j - 1) * (ido - 1) + i - 1;
+                p.table[2 * at] = w.r;
+                p.table[2 * at + 1] = w.i;
+            }
+        f.tws = memofs;
+        if (ip > 11) {
+            f.tws_count = ip;
+            memofs += ip;
+            for (std::size_t j = 0; j < ip; ++j) {
+                const pd::cmplx<double> w = twiddle[j * l1 * ido];
+                p.table[2 * (f.tws + j)] = w.r;
+                p.table[2 * (f.tws + j) + 1] = w.i;
+            }
+        }
+        l1 *= ip;
+    }
+}
+
+// rfftp::comp_twiddle, index for index.
+inline void real_twiddles(Plan& p) {
+    pd::sincos_2pibyn<double> twid(p.n);
+    const std::size_t length = p.n;
+    std::size_t l1 = 1, ptr = 0;
+    for (std::size_t k = 0; k < p.factors.size(); ++k) {
+        Factor& f = p.factors[k];
+        const std::size_t ip = f.ip, ido = f.ido;
+        f.tw = ptr;
+        if (k < p.factors.size() - 1) {  // last factor doesn't need twiddles
+            f.tw_count = (ip - 1) * (ido - 1);
+            ptr += f.tw_count;
+            double* tw = p.table.data() + f.tw;
+            for (std::size_t j = 1; j < ip; ++j)
+                for (std::size_t i = 1; i <= (ido - 1) / 2; ++i) {
+                    tw[(j - 1) * (ido - 1) + 2 * i - 2] = twid[j * l1 * i].r;
+                    tw[(j - 1) * (ido - 1) + 2 * i - 1] = twid[j * l1 * i].i;
+                }
+        }
+        f.tws = ptr;
+        if (ip > 5) {  // special factors required by *g functions
+            f.tws_count = 2 * ip;
+            double* tws = p.table.data() + ptr;
+            ptr += 2 * ip;
+            tws[0] = 1.;
+            tws[1] = 0.;
+            for (std::size_t i = 2, ic = 2 * ip - 2; i <= ic; i += 2, ic -= 2) {
+                tws[i] = twid[i / 2 * (length / ip)].r;
+                tws[i + 1] = twid[i / 2 * (length / ip)].i;
+                tws[ic] = twid[i / 2 * (length / ip)].r;
+                tws[ic + 1] = -twid[i / 2 * (length / ip)].i;
+            }
+        }
+        l1 *= ip;
+    }
+}
+
+// The buffer logic of cfftp::pass_all (forward = true or false alike) and of
+// rfftp::exec (forward = r2hc).
+inline Execution execution(const Plan& p, bool forward) {
+    Execution e;
+    const std::size_t nf = p.factors.size();
+    int p1 = kLine, p2 = kScratch;
+    for (std::size_t k1 = 0; k1 < nf; ++k1) {
+        const std::size_t k = (p.real && forward) ? nf - k1 - 1 : k1;
+        Step s;
+        s.factor = k;
+        s.in = p1;
+        // passg (complex) and radfg (real forward) swap p1 and p2 once more:
+        // their result is in the buffer they read.
+        const bool extra_swap = !hardcoded(p.factors[k].ip, p.real) && (!p.real || forward);
+        if (!extra_swap) std::swap(p1, p2);
+        s.out = p1;
+        e.steps.push_back(s);
+    }
+    e.result = p1;
+    return e;
+}
+
+}  // namespace detail
+
+// The plan pocketfft makes for a line of length n (real: pocketfft_r, else
+// pocketfft_c).
+inline Plan make_plan(std::size_t n, bool real) {
+    Plan p;
+    p.n = n;
+    p.real = real;
+    p.bluestein = takes_bluestein(n, real);
+    if (p.bluestein) {
+        p.bluestein_n2 = pd::util::good_size_cmplx(n * 2 - 1);
+        return p;
+    }
+    std::size_t l1 = 1;
+    for (std::size_t ip : factorize(n, real)) {
+        Factor f;
+        f.ip = ip;
+        f.l1 = l1;
+        f.ido = n / (l1 * ip);
+        p.factors.push_back(f);
+        l1 *= ip;
+    }
+    // twsize()
+    for (const Factor& f : p.factors) {
+        p.twsize += (f.ip - 1) * (f.ido - 1);
+        if (real ? f.ip > 5 : f.ip > 11) p.twsize += real ? 2 * f.ip : f.ip;
+    }
+    p.table.assign(real ? p.twsize : 2 * p.twsize, 0.0);
+    if (!p.factors.empty()) {  // n = 1: the constructors make no table
+        if (real)
+            detail::real_twiddles(p);
+        else
+            detail::complex_twiddles(p);
+    }
+    p.forward = detail::execution(p, true);
+    p.backward = detail::execution(p, false);
+    p.supported = true;
+    for (const Factor& f : p.factors)
+        if (f.ip > 11) p.supported = false;
+    return p;
+}
+
+}  // namespace pocketfft_plans

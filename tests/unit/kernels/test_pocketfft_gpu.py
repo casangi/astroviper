@@ -1,0 +1,757 @@
+"""Tests of the exact pocketfft port on the GPU (asp=gpu stage 2).
+
+The port (``gpu/cuda/pocketfft_exact.cu``) runs pocketfft's own plans, made on the
+host from the header the reference transforms with
+(``fast/aspclean/include/pocketfft_plans.hpp``: ``pocketfft_hdronly.h`` of
+``deconvolvers/aspclean``, read through the reference's ``asp_fft.hpp``), and is
+tested bit for bit against that header's public transforms. Until the second module
+of asp=gpu exists, the plans and the oracles are private entries of the fast Asp
+module: ``_aspclean_fast_ext._pocketfft_plan``, ``_pocketfft_constants``,
+``_pocketfft_lines``, ``_pocketfft_rfft2_half`` and ``_pocketfft_irfft2_half``.
+
+Host part (no GPU):
+
+* the plan rule: for every length 1 to 8192, 9000 and larger ones, the plan pocketfft
+  takes (FFTPACK or Bluestein, and Bluestein's length) and its factors with their l1
+  and ido, real and complex, equal an independent transcription of the header's rule
+  (``pocketfft_c``, ``pocketfft_r``, ``cfftp::factorize``, ``rfftp::factorize``,
+  ``util::largest_prime_factor``, ``cost_guess`` and ``good_size_cmplx``), with the
+  counts of the design's scan;
+* the supported lengths are the 483 11-smooth lengths up to 8192: none takes
+  Bluestein, 316 have a real factor 7 or 11 (radfg/radbg), none a complex factor
+  above 11 (passg), and the other 167 are the 5-smooth lengths;
+* the factors of the design's named lengths (``asp-gpu/pocketfft_plans.json``: the
+  image, padded-grid, box and objective-grid lengths of HL Tau and Cygnus A);
+* the twiddle tables: their sizes are the header's ``twsize()`` and each factor's
+  offsets and counts follow ``comp_twiddle()``; every value is, bit for bit, the
+  value of ``sincos_2pibyn<double>`` (transcribed here: the long-double angle, libm's
+  cos and sin, the double products) that ``comp_twiddle()`` puts at its place, and
+  is within two units in the last place of 1 (2^-51) of the exact cos or sin. One
+  unit (2^-52) does not bound pocketfft's own values, products of two rounded
+  values: at most 1.17 * 2^-52 on the lengths tested here, 343 of 3,630,432 above
+  2^-52 (measured). A real factor's slots that ``comp_twiddle()`` leaves unset
+  (even ido) are +0;
+* the order of execution: complex factors in order, real forward (r2hc) in reverse,
+  real backward (hc2r) in order, with the buffer each pass reads and the one its
+  result is in as the header's swaps give them (radfg and passg keep their result
+  in the buffer they read, radbg does not), the tables' l1 and ido, and the
+  result's buffer;
+* the pass constants: the header's literals as GCC converts them (to long double,
+  then to double), by their hex values, each equal to the decimal rounded first to
+  64 then to 53 bits;
+* the oracles: ``_pocketfft_lines`` is pocketfft's r2c, c2r and c2c (close to
+  NumPy's FFTs), and the oracles agree bit for bit: ``rfft2_half`` is the forward
+  c2c of the columns of the r2c rows and ``irfft2_half`` the c2r rows (factor
+  1/(nx ny)) of the backward c2c columns, at 1 and 4 threads, on shapes with
+  Bluestein, passg and radfg lengths and values with signed zeros, subnormals and
+  +-2^1000; the entries check their arguments and do not write their inputs.
+"""
+
+import functools
+import math
+from decimal import Decimal
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+ext = pytest.importorskip(
+    "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
+    reason="fast Asp module not built",
+)
+
+#: Lengths of the plan-rule scan beyond 1-8192: 9000 (a global-memory row of the
+#: port), primes (Bluestein), passg factors, powers of two, large factors.
+LARGER = (
+    9000, 10007, 12289, 15015, 16384, 20000, 28561, 32768, 65536, 65537, 99991,
+    100000, 131072, 131074,
+)  # fmt: skip
+
+#: The named lengths of ``asp-gpu/pocketfft_plans.json``: n -> (rfftp factors,
+#: cfftp factors).
+NAMED = {
+    2048: ([2, 4, 4, 4, 4, 4], [8, 8, 8, 4]),  # HL Tau image
+    3072: ([4, 4, 4, 4, 4, 3], [2, 8, 8, 8, 3]),  # HL Tau padded grid
+    4000: ([2, 4, 4, 5, 5, 5], [8, 4, 5, 5, 5]),  # Cygnus image
+    6000: ([4, 4, 3, 5, 5, 5], [2, 8, 3, 5, 5, 5]),  # Cygnus padded grid
+    1440: ([2, 4, 4, 3, 3, 5], [8, 4, 3, 3, 5]),  # HL Tau residual-component box
+    1024: ([4, 4, 4, 4, 4], [2, 8, 8, 8]),  # HL Tau real mask box 511
+    1000: ([2, 4, 5, 5, 5], [8, 5, 5, 5]),  # HL Tau real mask box 499
+    3840: ([4, 4, 4, 4, 3, 5], [8, 8, 4, 3, 5]),  # Cygnus residual-component box x
+    6534: ([2, 3, 3, 3, 11, 11], [2, 3, 3, 3, 11, 11]),  # Cygnus box y
+    72: ([2, 4, 3, 3], [8, 3, 3]),  # objective grid, sigma 7
+    144: ([4, 4, 3, 3], [2, 8, 3, 3]),  # objective grid, sigma 14
+    288: ([2, 4, 4, 3, 3], [8, 4, 3, 3]),  # objective grid, sigma 28
+    567: ([3, 3, 3, 3, 7], [3, 3, 3, 3, 7]),  # objective grid, sigma 56
+    672: ([2, 4, 4, 3, 7], [8, 4, 3, 7]),  # objective grid, sigma 66
+    1323: ([3, 3, 3, 7, 7], [3, 3, 3, 7, 7]),  # objective grid, sigma 132
+}
+
+_ROOT3 = "0.8660254037844386467637231707529362"
+_COS72 = "0.3090169943749474241022934171828191"
+_SIN72 = "0.9510565162951535721164393333793821"
+_COS144 = "-0.8090169943749474241022934171828191"
+_SIN144 = "0.5877852522924731291687059546390728"
+_HSQT2 = "0.707106781186547524400844362104849"
+
+#: The pass constants: name -> (the header's literal, the double GCC makes of it).
+CONSTANTS = {
+    "pass3.tw1r": ("-0.5", "-0x1.0000000000000p-1"),
+    "pass3.tw1i": (_ROOT3, "0x1.bb67ae8584caap-1"),
+    "pass5.tw1r": (_COS72, "0x1.3c6ef372fe950p-2"),
+    "pass5.tw1i": (_SIN72, "0x1.e6f0e134454ffp-1"),
+    "pass5.tw2r": (_COS144, "-0x1.9e3779b97f4a8p-1"),
+    "pass5.tw2i": (_SIN144, "0x1.2cf2304755a5ep-1"),
+    "pass7.tw1r": ("0.6234898018587335305250048840042398", "0x1.3f3a0e28bedd1p-1"),
+    "pass7.tw1i": ("0.7818314824680298087084445266740578", "0x1.904c37505de4bp-1"),
+    "pass7.tw2r": ("-0.2225209339563144042889025644967948", "-0x1.c7b90e3024582p-3"),
+    "pass7.tw2i": ("0.9749279121818236070181316829939312", "0x1.f329c0558e969p-1"),
+    "pass7.tw3r": ("-0.9009688679024191262361023195074451", "-0x1.cd4bca9cb5c71p-1"),
+    "pass7.tw3i": ("0.433883739117558120475768332848359", "0x1.bc4c04d71abc1p-2"),
+    "pass8.hsqt2": (_HSQT2, "0x1.6a09e667f3bcdp-1"),
+    "pass11.tw1r": ("0.8412535328311811688618116489193677", "0x1.aeb8c8764f0bap-1"),
+    "pass11.tw1i": ("0.5406408174555975821076359543186917", "0x1.14cedf8bb580bp-1"),
+    "pass11.tw2r": ("0.4154150130018864255292741492296232", "0x1.a9628d9c712b6p-2"),
+    "pass11.tw2i": ("0.9096319953545183714117153830790285", "0x1.d1bb48eee2c13p-1"),
+    "pass11.tw3r": ("-0.1423148382732851404437926686163697", "-0x1.2375f640f44dbp-3"),
+    "pass11.tw3i": ("0.9898214418809327323760920377767188", "0x1.fac9e043842efp-1"),
+    "pass11.tw4r": ("-0.6548607339452850640569250724662936", "-0x1.4f49e7f775887p-1"),
+    "pass11.tw4i": ("0.7557495743542582837740358439723444", "0x1.82f19bb3a28a1p-1"),
+    "pass11.tw5r": ("-0.9594929736144973898903680570663277", "-0x1.eb42a9bcd5057p-1"),
+    "pass11.tw5i": ("0.2817325568414296977114179153466169", "0x1.207e7fd768dbfp-2"),
+    "radf3.taur": ("-0.5", "-0x1.0000000000000p-1"),
+    "radf3.taui": (_ROOT3, "0x1.bb67ae8584caap-1"),
+    "radf4.hsqt2": (_HSQT2, "0x1.6a09e667f3bcdp-1"),
+    "radf5.tr11": (_COS72, "0x1.3c6ef372fe950p-2"),
+    "radf5.ti11": (_SIN72, "0x1.e6f0e134454ffp-1"),
+    "radf5.tr12": (_COS144, "-0x1.9e3779b97f4a8p-1"),
+    "radf5.ti12": (_SIN144, "0x1.2cf2304755a5ep-1"),
+    "radb3.taur": ("-0.5", "-0x1.0000000000000p-1"),
+    "radb3.taui": (_ROOT3, "0x1.bb67ae8584caap-1"),
+    "radb3.2taui": (None, "0x1.bb67ae8584caap+0"),  # 2 * taui, an exact doubling
+    "radb4.sqrt2": ("1.414213562373095048801688724209698", "0x1.6a09e667f3bcdp+0"),
+    "radb5.tr11": (_COS72, "0x1.3c6ef372fe950p-2"),
+    "radb5.ti11": (_SIN72, "0x1.e6f0e134454ffp-1"),
+    "radb5.tr12": (_COS144, "-0x1.9e3779b97f4a8p-1"),
+    "radb5.ti12": (_SIN144, "0x1.2cf2304755a5ep-1"),
+}
+
+COMPLEX_PASSES = (2, 3, 4, 5, 7, 8, 11)
+REAL_PASSES = (2, 3, 4, 5)
+KINDS = ("r2c", "c2r", "c2c_forward", "c2c_backward")
+
+
+# ---------------------------------------------------------------------------
+# An independent transcription of pocketfft's plan rule (pocketfft_hdronly.h)
+# ---------------------------------------------------------------------------
+
+
+def largest_prime_factor(n):
+    res = 1
+    while n % 2 == 0:
+        res, n = 2, n // 2
+    x = 3
+    while x * x <= n:
+        while n % x == 0:
+            res, n = x, n // x
+        x += 2
+    return n if n > 1 else res
+
+
+def cost_guess(n):
+    ni, result = n, 0.0
+    while n % 2 == 0:
+        result += 2
+        n //= 2
+    x = 3
+    while x * x <= n:
+        while n % x == 0:
+            result += float(x) if x <= 5 else 1.1 * float(x)
+            n //= x
+        x += 2
+    if n > 1:
+        result += float(n) if n <= 5 else 1.1 * float(n)
+    return result * float(ni)
+
+
+def good_size_cmplx(n):
+    if n <= 12:
+        return n
+    best = 2 * n
+    f11 = 1
+    while f11 < best:
+        f117 = f11
+        while f117 < best:
+            f1175 = f117
+            while f1175 < best:
+                x = f1175
+                while x < n:
+                    x *= 2
+                while True:
+                    if x < n:
+                        x *= 3
+                    elif x > n:
+                        best = min(best, x)
+                        if x & 1:
+                            break
+                        x >>= 1
+                    else:
+                        return n
+                f1175 *= 5
+            f117 *= 7
+        f11 *= 11
+    return best
+
+
+def takes_bluestein(n, real):
+    tmp = 0 if n < 50 else largest_prime_factor(n)
+    if tmp * tmp <= n:
+        return False
+    comp1 = 0.5 * cost_guess(n) if real else cost_guess(n)
+    comp2 = 2 * cost_guess(good_size_cmplx(2 * n - 1))
+    comp2 *= 1.5
+    return comp2 < comp1
+
+
+def factorize(n, real):
+    fact, rest = [], n
+    if n == 1:
+        return fact
+    if not real:
+        while rest % 8 == 0:
+            fact.append(8)
+            rest //= 8
+    while rest % 4 == 0:
+        fact.append(4)
+        rest //= 4
+    if rest % 2 == 0:
+        rest //= 2
+        fact.append(2)
+        fact[0], fact[-1] = fact[-1], fact[0]
+    d = 3
+    while d * d <= rest:
+        while rest % d == 0:
+            fact.append(d)
+            rest //= d
+        d += 2
+    if rest > 1:
+        fact.append(rest)
+    return fact
+
+
+def smooth(n, primes=(2, 3, 5, 7, 11)):
+    for p in primes:
+        while n % p == 0:
+            n //= p
+    return n == 1
+
+
+SMOOTH = [n for n in range(1, 8193) if smooth(n)]
+
+
+def plan(n, real):
+    return ext._pocketfft_plan(n, real)
+
+
+@functools.cache
+def summary(n, real):
+    """(kind, factors, supported) of a plan, without its tables."""
+    p = plan(n, real)
+    return p["kind"], tuple(p["factors"].tolist()), p["supported"]
+
+
+# ---------------------------------------------------------------------------
+# Plans
+# ---------------------------------------------------------------------------
+
+
+def test_the_plan_rule_is_pocketffts():
+    mismatches = []
+    for n in [*range(1, 8193), *LARGER]:
+        for real in (False, True):
+            p = plan(n, real)
+            blue = takes_bluestein(n, real)
+            kind = "bluestein" if blue else ("rfftp" if real else "cfftp")
+            fact = [] if blue else factorize(n, real)
+            l1 = [math.prod(fact[:k]) for k in range(len(fact))]
+            ido = [n // (l1[k] * fact[k]) for k in range(len(fact))]
+            got = (
+                p["n"],
+                p["real"],
+                p["kind"],
+                p["bluestein_n2"],
+                p["factors"].tolist(),
+                p["l1"].tolist(),
+                p["ido"].tolist(),
+            )
+            n2 = good_size_cmplx(2 * n - 1) if blue else 0
+            want = (n, real, kind, n2, fact, l1, ido)
+            if got != want:
+                mismatches.append((got, want))
+    assert mismatches == []
+
+
+def test_the_counts_of_the_scan():
+    """The design's scan (``pocketfft_plans.json``): Bluestein plans in 1-8192."""
+    lengths = range(1, 8193)
+    blue = {
+        r: [n for n in lengths if summary(n, r)[0] == "bluestein"]
+        for r in (False, True)
+    }
+    assert (len(blue[False]), len(blue[True])) == (4294, 3189)
+    assert (blue[False][0], blue[True][0]) == (89, 191)
+    sizes = (1000, 1024, 1250, 2000, 2017, 3000, 4001, 4096, 5000, 8191)
+    blue_sizes = [n for n in sizes if summary(n, True)[0] == "bluestein"]
+    assert blue_sizes == [2017, 4001, 8191]
+
+
+def test_the_supported_lengths_are_the_11_smooth_ones():
+    assert len(SMOOTH) == 483
+    for real in (False, True):
+        assert [n for n in range(1, 8193) if summary(n, real)[2]] == SMOOTH
+        kind = "rfftp" if real else "cfftp"
+        assert all(summary(n, real)[0] == kind for n in SMOOTH)
+    generic = [n for n in SMOOTH if max(summary(n, True)[1], default=1) > 5]
+    assert len(generic) == 316
+    five_smooth = [n for n in range(1, 8193) if smooth(n, (2, 3, 5))]
+    assert [n for n in SMOOTH if n not in generic] == five_smooth
+    assert len(five_smooth) == 167
+    assert all(set(summary(n, False)[1]) <= set(COMPLEX_PASSES) for n in SMOOTH)
+    assert all(set(summary(n, True)[1]) <= {2, 3, 4, 5, 7, 11} for n in SMOOTH)
+    for n in (6400, 9000):
+        assert summary(n, True)[2] and summary(n, False)[2]
+    # passg, radfg of 13 and above, Bluestein: on the host
+    host = ((13, 0), (13, 1), (26, 0), (169, 1), (15015, 0), (2017, 1), (8191, 0))
+    for n, real in host:
+        assert not summary(n, bool(real))[2], (n, real)
+
+
+@pytest.mark.parametrize("n", sorted(NAMED))
+def test_the_named_lengths(n):
+    real, cplx = NAMED[n]
+    assert summary(n, True) == ("rfftp", tuple(real), True)
+    assert summary(n, False) == ("cfftp", tuple(cplx), True)
+
+
+def test_a_zero_length_is_refused():
+    for real in (False, True):
+        with pytest.raises(RuntimeError, match="zero-length FFT requested"):
+            plan(0, real)
+
+
+def tws_count(ip, real):
+    if real:
+        return 2 * ip if ip > 5 else 0
+    return ip if ip > 11 else 0
+
+
+def expected_layout(p):
+    """Offsets and counts of each factor's twiddles and tws as comp_twiddle() lays
+    them out, and twsize()."""
+    fact, real = p["factors"].tolist(), p["real"]
+    ido = p["ido"].tolist()
+    ofs, layout = 0, ([], [], [], [])
+    for k, ip in enumerate(fact):
+        count = (ip - 1) * (ido[k] - 1) if (not real or k < len(fact) - 1) else 0
+        tws = tws_count(ip, real)
+        for column, value in zip(layout, (ofs, count, ofs + count, tws), strict=True):
+            column.append(value)
+        ofs += count + tws
+    twsize = sum(
+        (ip - 1) * (d - 1) + tws_count(ip, real)
+        for ip, d in zip(fact, ido, strict=True)
+    )
+    assert ofs == twsize
+    return layout, twsize
+
+
+def layout_lengths():
+    return [*SMOOTH, 6400, 9000, 13, 26, 169, 2197, 15015, 28561]
+
+
+def test_the_twiddle_tables_have_the_headers_layout():
+    for n in layout_lengths():
+        for real in (False, True):
+            p = plan(n, real)
+            layout, twsize = expected_layout(p)
+            assert p["twsize"] == twsize, (n, real)
+            assert p["twiddles"].dtype == (np.float64 if real else np.complex128)
+            assert p["twiddles"].shape == (twsize,)
+            keys = ("tw_offset", "tw_count", "tws_offset", "tws_count")
+            assert tuple(p[key].tolist() for key in keys) == layout, (n, real)
+
+
+PI = np.longdouble("3.14159265358979323846264338327950288")
+
+
+def exact_cos_sin(m, n):
+    """cos and sin of 2 pi m / n as long doubles, for integers 0 <= m < n: the angle
+    is reduced to an octant in integers, so the multiples of pi/2 are exact."""
+    assert np.finfo(np.longdouble).nmant >= 63, "needs an extended long double"
+    m = np.asarray(m, dtype=np.int64)
+    q = (4 * m) // n
+    s = 4 * m - q * n
+    swap = 2 * s > n
+    psi = (PI * np.where(swap, n - s, s).astype(np.longdouble)) / np.longdouble(2 * n)
+    c, sn = np.cos(psi), np.sin(psi)
+    c, sn = np.where(swap, sn, c), np.where(swap, c, sn)
+    quadrant = [q == 0, q == 1, q == 2, q == 3]
+    return np.select(quadrant, [c, -sn, -c, sn]), np.select(quadrant, [sn, c, -sn, -c])
+
+
+def table_items(p):
+    """Where comp_twiddle() puts sincos_2pibyn's values: (position, m, component,
+    sign) arrays, the value at a position being sign * cos (component 0) or sign *
+    sin (1) of 2 pi m / n; and the positions of the real tws[0] = 1 and tws[1] = 0."""
+    n, real = p["n"], p["real"]
+    items, fixed = [], []
+    for k, ip in enumerate(p["factors"].tolist()):
+        l1, ido = int(p["l1"][k]), int(p["ido"][k])
+        tw, tws = int(p["tw_offset"][k]), int(p["tws_offset"][k])
+        if not real:
+            j, i = np.meshgrid(np.arange(1, ip), np.arange(1, ido), indexing="ij")
+            items.append((tw + (j - 1) * (ido - 1) + i - 1, j * l1 * i, 0, 1))
+            if ip > 11:
+                items.append((tws + np.arange(ip), np.arange(ip) * l1 * ido, 0, 1))
+            continue
+        if p["tw_count"][k]:
+            j, i = np.meshgrid(
+                np.arange(1, ip), np.arange(1, (ido - 1) // 2 + 1), indexing="ij"
+            )
+            at = tw + (j - 1) * (ido - 1) + 2 * i - 2
+            items += [(at, j * l1 * i, 0, 1), (at + 1, j * l1 * i, 1, 1)]
+        if ip > 5:
+            fixed.append(tws)
+            i = np.arange(2, ip + 1, 2)
+            ic, m = 2 * ip - i, i // 2 * (n // ip)
+            items += [(tws + i, m, 0, 1), (tws + i + 1, m, 1, 1)]
+            items += [(tws + ic, m, 0, 1), (tws + ic + 1, m, 1, -1)]
+    columns = [[], [], [], []]
+    for at, m, comp, sign in items:
+        at = np.ravel(at)
+        for column, value in zip(columns, (at, np.ravel(m), comp, sign), strict=True):
+            column.append(np.broadcast_to(value, at.shape))
+    if not items:
+        return [np.zeros(0, np.int64)] * 4, fixed
+    return [np.concatenate(column) for column in columns], fixed
+
+
+#: pocketfft's pi (sincos_2pibyn's constructor), a long double.
+PI_HEADER = np.longdouble("3.141592653589793238462643383279502884197")
+
+
+def _calc(x, n, ang):
+    """sincos_2pibyn::calc: one value from libm's cos and sin of its octant."""
+    x <<= 3
+    if x < 4 * n:  # first half
+        if x < 2 * n:  # first quadrant
+            if x < n:
+                return math.cos(x * ang), math.sin(x * ang)
+            return math.sin((2 * n - x) * ang), math.cos((2 * n - x) * ang)
+        x -= 2 * n  # second quadrant
+        if x < n:
+            return -math.sin(x * ang), math.cos(x * ang)
+        return -math.cos((2 * n - x) * ang), math.sin((2 * n - x) * ang)
+    x = 8 * n - x
+    if x < 2 * n:  # third quadrant
+        if x < n:
+            return math.cos(x * ang), -math.sin(x * ang)
+        return math.sin((2 * n - x) * ang), -math.cos((2 * n - x) * ang)
+    x -= 2 * n  # fourth quadrant
+    if x < n:
+        return -math.sin(x * ang), -math.cos(x * ang)
+    return -math.cos((2 * n - x) * ang), -math.sin((2 * n - x) * ang)
+
+
+def sincos_2pibyn(n, idx):
+    """sincos_2pibyn<double>(n)[idx] (pocketfft_hdronly.h:329) for an integer array
+    idx, as (re, im) float64 arrays: the angle 0.25 pi / n in long double rounded to
+    double, two tables of libm values (``math.cos`` and ``math.sin`` call the C
+    library, as ``std::cos`` and ``std::sin`` do) and their double products."""
+    assert np.finfo(np.longdouble).nmant >= 63, "needs the x87 long double"
+    ang = float((np.longdouble(0.25) * PI_HEADER) / np.longdouble(n))
+    nval = (n + 2) // 2
+    shift = 1
+    while (1 << shift) * (1 << shift) < nval:
+        shift += 1
+    mask = (1 << shift) - 1
+    v1 = [(1.0, 0.0)] + [_calc(i, n, ang) for i in range(1, mask + 1)]
+    count = (nval + mask) // (mask + 1)
+    v2 = [(1.0, 0.0)] + [_calc(i * (mask + 1), n, ang) for i in range(1, count)]
+    v1, v2 = np.array(v1), np.array(v2)
+    idx = np.asarray(idx, dtype=np.int64)
+    first = 2 * idx <= n
+    idx = np.where(first, idx, n - idx)
+    x1, x2 = v1[idx & mask], v2[idx >> shift]
+    re = x1[:, 0] * x2[:, 0] - x1[:, 1] * x2[:, 1]
+    im = x1[:, 0] * x2[:, 1] + x1[:, 1] * x2[:, 0]
+    return re, np.where(first, im, -im)
+
+
+def complex_of(re, im):
+    """The complex128 array of (re, im), signed zeros kept."""
+    z = np.empty(re.shape, np.complex128)
+    z.real, z.imag = re, im
+    return z
+
+
+def test_every_twiddle_is_comp_twiddles_value():
+    ulp1 = np.longdouble(2.0**-52)
+    for n in layout_lengths():
+        for real in (False, True):
+            p = plan(n, real)
+            table = p["twiddles"]
+            (at, m, comp, sign), fixed = table_items(p)
+            cos, sin = exact_cos_sin(m, n)
+            re, im = sincos_2pibyn(n, m)
+            if real:
+                # bit for bit the header's values, and close to the exact ones
+                header = np.where(comp == 0, re, im) * sign
+                assert differing_words(table[at], header) == 0, n
+                values = table[at].astype(np.longdouble)
+                exact = np.where(comp == 0, cos, sin) * sign
+                fixed = np.array(fixed, dtype=np.int64)
+                assert (table[fixed] == 1.0).all()
+                assert (table[fixed + 1].view(np.uint64) == 0).all()  # +0
+                # the slots comp_twiddle() leaves unset (even ido) are +0
+                taken = np.concatenate([at, fixed, fixed + 1])
+                unset = np.setdiff1d(np.arange(len(table)), taken)
+                assert (table[unset].view(np.uint64) == 0).all(), n
+                assert len(np.unique(taken)) == len(taken), n
+            else:
+                assert sorted(at.tolist()) == list(range(len(table))), n
+                assert differing_words(table[at], complex_of(re, im)) == 0, n
+                values = np.concatenate([table[at].real, table[at].imag])
+                values = values.astype(np.longdouble)
+                exact = np.concatenate([cos, sin])
+            err = np.abs(values - exact)
+            assert (err <= 2 * ulp1).all(), (n, real, float(err.max() / ulp1))
+
+
+# ---------------------------------------------------------------------------
+# Execution order
+# ---------------------------------------------------------------------------
+
+
+def expected_execution(p, forward):
+    """cfftp::pass_all and rfftp::exec: the passes in order, each (factor, in, out,
+    l1, ido), and the result's buffer (0 the line, 1 the scratch)."""
+    fact, n, real = p["factors"].tolist(), p["n"], p["real"]
+    p1, p2, steps = 0, 1, []
+    if real and forward:  # r2hc: factors in reverse, l1 from n down
+        l1 = n
+        for k in reversed(range(len(fact))):
+            ip = fact[k]
+            ido = n // l1
+            l1 //= ip
+            src = p1
+            p1, p2 = p2, p1
+            if ip not in REAL_PASSES:  # radfg; std::swap (p1,p2); std::swap (p1,p2)
+                p1, p2 = p2, p1
+            steps.append((k, src, p1, l1, ido))
+        return steps, p1
+    l1 = 1
+    for k, ip in enumerate(fact):
+        ido = n // (ip * l1)
+        src = p1
+        p1, p2 = p2, p1
+        if not real and ip not in COMPLEX_PASSES:  # passg: the extra swap
+            p1, p2 = p2, p1
+        steps.append((k, src, p1, l1, ido))
+        l1 *= ip
+    return steps, p1
+
+
+def test_the_order_of_execution_is_the_headers():
+    for n in layout_lengths():
+        for real in (False, True):
+            p = plan(n, real)
+            for direction, forward in (("forward", True), ("backward", False)):
+                e = p[direction]
+                steps, result = expected_execution(p, forward)
+                columns = (e["factor"].tolist(), e["in"].tolist(), e["out"].tolist())
+                got = [
+                    (k, i, o, int(p["l1"][k]), int(p["ido"][k]))
+                    for k, i, o in zip(*columns, strict=True)
+                ]
+                assert got == steps, (n, real, direction)
+                assert e["result"] == result, (n, real, direction)
+
+
+def test_the_execution_of_a_few_plans():
+    # 567 real: forward radfg (7) first, in place, then radf3 x 4; backward radb3 x 4
+    # then radbg
+    p = plan(567, True)
+    assert p["forward"]["factor"].tolist() == [4, 3, 2, 1, 0]
+    assert p["forward"]["in"].tolist() == [0, 0, 1, 0, 1]
+    assert p["forward"]["out"].tolist() == [0, 1, 0, 1, 0]
+    assert p["forward"]["result"] == 0
+    assert p["backward"]["out"].tolist() == [1, 0, 1, 0, 1]
+    assert p["backward"]["result"] == 1
+    # 13 complex: passg keeps its result in the line
+    p = plan(13, False)
+    assert p["forward"]["out"].tolist() == [0] and p["forward"]["result"] == 0
+    # length 1: no pass
+    for real in (False, True):
+        p = plan(1, real)
+        assert p["factors"].size == 0 and p["forward"]["factor"].size == 0
+        assert p["forward"]["result"] == 0 and p["twsize"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Pass constants
+# ---------------------------------------------------------------------------
+
+
+def rounded(x, bits):
+    """The Fraction x rounded to nearest, ties to even, to a `bits`-bit significand."""
+    if x == 0:
+        return x
+    e = abs(x).numerator.bit_length() - abs(x).denominator.bit_length()
+    if Fraction(2) ** e > abs(x):
+        e -= 1
+    scale = Fraction(2) ** (bits - 1 - e)
+    return Fraction(round(x * scale)) / scale
+
+
+def test_the_pass_constants():
+    got = ext._pocketfft_constants()
+    assert set(got) == set(CONSTANTS)
+    for name, (literal, hexvalue) in CONSTANTS.items():
+        assert float.hex(got[name]) == hexvalue, name
+        if literal is not None:  # x86-64 long double: 64 bits, then double
+            gcc = float(rounded(rounded(Fraction(Decimal(literal)), 64), 53))
+            assert float.hex(gcc) == hexvalue, name
+    assert got["pass8.hsqt2"].hex() == "0x1.6a09e667f3bcdp-1"
+    assert got["radb3.2taui"] == 2 * got["radb3.taui"]
+
+
+# ---------------------------------------------------------------------------
+# Oracles
+# ---------------------------------------------------------------------------
+
+
+def words(a):
+    return np.ascontiguousarray(a).reshape(-1).view(np.uint64)
+
+
+def differing_words(a, b):
+    assert a.dtype == b.dtype and a.shape == b.shape
+    return int((words(a) != words(b)).sum())
+
+
+def image(rng, ny, nx):
+    """Random normal values with rows of +0, -0, subnormals and +-2^1000."""
+    x = rng.standard_normal((ny, nx))
+    if ny > 4:
+        x[1] = 0.0
+        x[2] = -0.0
+        x[3] = rng.integers(-1000, 1000, nx) * 5e-324
+        x[4] = np.where(rng.random(nx) < 0.5, -1.0, 1.0) * 2.0**1000
+    return x
+
+
+def spectrum(rng, ny, nx):
+    """A random half spectrum with rows of (-0, +0), subnormals and +-2^1000."""
+    hx = nx // 2 + 1
+    s = rng.standard_normal((ny, hx)) + 1j * rng.standard_normal((ny, hx))
+    if ny > 3:
+        s[1] = complex(-0.0, 0.0)
+        tiny = rng.integers(-1000, 1000, (2, hx)) * 5e-324
+        s[2] = tiny[0] + 1j * tiny[1]
+        s[3] = 2.0**1000 * (np.where(rng.random(hx) < 0.5, -1.0, 1.0) + 1j)
+    return s
+
+
+#: (ny, nx): degenerate shapes, odd and even rows, Bluestein (89 and 101 complex,
+#: 191 real), passg and radfg (13, 17), radfg/radbg 7 and 11, the port's
+#: single-block grid 72^2.
+SHAPES = [
+    (1, 1), (1, 2), (2, 1), (1, 7), (6, 1), (2, 2), (3, 5), (8, 9), (13, 17),
+    (16, 16), (72, 72), (77, 121), (101, 64), (5, 191), (89, 30),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("nthreads", [1, 4])
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: f"{s[0]}x{s[1]}")
+def test_rfft2_half_is_the_columns_of_the_rows(shape, nthreads):
+    ny, nx = shape
+    x = image(np.random.default_rng(ny * 1000 + nx), ny, nx)
+    before = x.copy()
+    rows = ext._pocketfft_lines("r2c", x, 1.0)
+    columns = ext._pocketfft_lines("c2c_forward", np.ascontiguousarray(rows.T), 1.0)
+    got = ext._pocketfft_rfft2_half(x, nthreads)
+    assert got.shape == (ny, nx // 2 + 1) and got.dtype == np.complex128
+    assert differing_words(got, columns.T) == 0
+    assert differing_words(x, before) == 0
+
+
+@pytest.mark.parametrize("nthreads", [1, 4])
+@pytest.mark.parametrize("shape", SHAPES, ids=lambda s: f"{s[0]}x{s[1]}")
+def test_irfft2_half_is_the_rows_of_the_columns(shape, nthreads):
+    ny, nx = shape
+    spec = spectrum(np.random.default_rng(ny * 1000 + nx + 1), ny, nx)
+    before = spec.copy()
+    columns = ext._pocketfft_lines("c2c_backward", np.ascontiguousarray(spec.T), 1.0)
+    fct = 1.0 / (float(nx) * float(ny))
+    rows = ext._pocketfft_lines("c2r", np.ascontiguousarray(columns.T), fct, nx)
+    got = ext._pocketfft_irfft2_half(spec, nx, ny, nthreads)
+    assert got.shape == (ny, nx) and got.dtype == np.float64
+    assert differing_words(got, rows) == 0
+    assert differing_words(spec, before) == 0
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 8, 13, 72, 89, 191, 567, 1000])
+def test_the_lines_are_pocketffts_transforms(n):
+    rng = np.random.default_rng(n)
+    x = rng.standard_normal((3, n))
+    z = rng.standard_normal((3, n)) + 1j * rng.standard_normal((3, n))
+    h = rng.standard_normal((3, n // 2 + 1)) + 1j * rng.standard_normal((3, n // 2 + 1))
+    fct, lines = 0.375, ext._pocketfft_lines
+    close = functools.partial(np.testing.assert_allclose, rtol=1e-12, atol=1e-12 * n)
+    close(lines("r2c", x, fct), np.fft.rfft(x) * fct)
+    close(lines("c2r", h, fct, n), np.fft.irfft(h, n) * n * fct)
+    close(lines("c2c_forward", z, fct), np.fft.fft(z) * fct)
+    close(lines("c2c_backward", z, fct), np.fft.ifft(z) * n * fct)
+    assert lines("r2c", x, fct, n).shape == (3, n // 2 + 1)
+    img = rng.standard_normal((5, n))
+    spec = np.fft.rfft2(img)
+    close(ext._pocketfft_rfft2_half(img), spec)
+    close(ext._pocketfft_irfft2_half(spec, n, 5), np.fft.irfft2(spec, s=(5, n)))
+
+
+def test_the_entries_check_their_arguments():
+    lines, x = ext._pocketfft_lines, np.zeros((2, 8))
+    z = np.zeros((2, 8), np.complex128)
+    z5 = z[:, :5].copy()
+    with pytest.raises(ValueError, match="kind must be"):
+        lines("rfft", x, 1.0)
+    with pytest.raises(TypeError, match="float64"):
+        lines("r2c", z, 1.0)
+    with pytest.raises(TypeError, match="complex128"):
+        lines("c2c_forward", x, 1.0)
+    with pytest.raises(TypeError, match="float64"):
+        lines("r2c", x.astype(np.float32), 1.0)
+    with pytest.raises(ValueError, match="2-D"):
+        lines("r2c", np.zeros(8), 1.0)
+    with pytest.raises(ValueError, match="C-contiguous"):
+        lines("r2c", np.zeros((8, 4)).T, 1.0)
+    with pytest.raises(ValueError, match="c2r needs n"):
+        lines("c2r", z5, 1.0)
+    with pytest.raises(ValueError, match="c2r needs n"):
+        lines("c2r", z5, 1.0, 10)
+    with pytest.raises(ValueError, match="n must be 0"):
+        lines("c2c_backward", z, 1.0, 7)
+    assert lines("c2r", z5, 1.0, 9).shape == (2, 9)
+    assert lines("c2r", z5, 1.0, 8).shape == (2, 8)
+    with pytest.raises(TypeError, match="float64"):
+        ext._pocketfft_rfft2_half(z)
+    with pytest.raises(TypeError, match="complex128"):
+        ext._pocketfft_irfft2_half(x, 8, 2)
+    with pytest.raises(ValueError, match="shape"):
+        ext._pocketfft_irfft2_half(z5, 10, 2)
+    with pytest.raises(ValueError, match="nx must be"):
+        ext._pocketfft_irfft2_half(z5, -1, 2)
+    for kind in KINDS:  # no line, nothing to transform
+        empty = np.zeros((0, 8), np.float64 if kind == "r2c" else np.complex128)
+        assert lines(kind, empty, 1.0, 14 if kind == "c2r" else 0).shape[0] == 0
