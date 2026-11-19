@@ -32,8 +32,26 @@ with the ``spawn`` or ``forkserver`` method instead).
 Device memory that a GPU kernel keeps between its calls (``fft=gpu``'s cuFFT
 plans) is registered with :func:`register_cache`, so that a call of another
 kernel that would not fit frees it first (:meth:`Device.reclaim`).
+
+The device lock. One GPU kernel call at a time runs per process: it holds
+:attr:`Device.lock` while it uses the device. A kernel whose CPU path gives
+exactly the GPU's bits (:data:`ROUTE_WHEN_BUSY`: ``grid``, ``asp``, and
+``dft`` under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes) does
+not wait for a lock that another call holds: it takes it with :func:`claim`
+and, when that yields ``False``, runs the call on its CPU path and reports
+``report_path(kernel, "routed", reason=DEVICE_BUSY)``, so that the threads of
+one Dask worker do not stall each other for a whole call. ``hogbom`` and
+``fft`` keep waiting (``with device.lock``): their CPU paths do not give the
+GPU's bits.
+
+Kernel sources. :meth:`Device.module` compiles ``cuda/<name>.cu``, after the
+header ``cuda/exact_fp.cuh`` when it is given ``prelude="exact_fp.cuh"``: the
+exact IEEE helpers (PTX ``.rn`` arithmetic, conversions without ``.ftz``, the
+tests of a number's bits) that every exact kernel uses, in one copy.
+:func:`module_source` is the text it compiles.
 """
 
+import contextlib
 import importlib.resources
 import importlib.util
 import logging
@@ -55,6 +73,13 @@ OPTIONS = ("--std=c++17", "--fmad=false")
 
 #: cuFFT's library in the NVIDIA wheels (CUDA 13).
 _CUFFT_LIBRARY = "libcufft.so.12"
+#: The headers in ``cuda/`` that :meth:`Device.module` can put before a source.
+PRELUDES = ("exact_fp.cuh",)
+#: The kernels that run a call on their CPU path when another call holds the
+#: device (see the module docstring and :func:`claim`).
+ROUTE_WHEN_BUSY = frozenset({"asp", "dft", "grid"})
+#: The trace reason of a call routed to its CPU path by a busy device.
+DEVICE_BUSY = "device_busy"
 
 _logger = logging.getLogger("astroviper.kernels")
 _lock = threading.Lock()
@@ -109,6 +134,53 @@ def register_cache(name, evict):
     _caches[name] = evict
 
 
+def module_source(name, prelude=None):
+    """The text that :meth:`Device.module` compiles for ``cuda/<name>.cu``:
+    the source, or with ``prelude`` (one of :data:`PRELUDES`) that header's
+    text, then a ``#line 1 "<name>.cu"`` directive (NVRTC's messages then
+    number the source's own lines), then the source. ``OSError`` when a file
+    cannot be read, ``ValueError`` for another prelude."""
+    files = importlib.resources.files(__package__).joinpath("cuda")
+    source = files.joinpath(f"{name}.cu").read_text(encoding="utf-8")
+    if prelude is None:
+        return source
+    if prelude not in PRELUDES:
+        raise ValueError(
+            f"no CUDA prelude {prelude!r}; preludes: {', '.join(PRELUDES)}"
+        )
+    header = files.joinpath(prelude).read_text(encoding="utf-8")
+    return f'{header}#line 1 "{name}.cu"\n{source}'
+
+
+@contextlib.contextmanager
+def claim(device, kernel):
+    """Hold ``device.lock`` for a call of ``kernel`` within the ``with``
+    block, which gets whether it holds it.
+
+    A kernel of :data:`ROUTE_WHEN_BUSY` does not wait: when another call holds
+    the lock (another thread, or an enclosing call of this one), the block
+    gets ``False`` at once and runs the call on the kernel's CPU path,
+    reporting ``report_path(kernel, "routed", reason=DEVICE_BUSY)``. Any other
+    kernel waits for the lock and gets ``True``, as ``with device.lock``
+    does::
+
+        with _runtime.claim(device, "grid") as held:
+            if not held:
+                report_path("grid", "routed", reason=_runtime.DEVICE_BUSY)
+                return cpu_path(*args, **kwargs)
+            ...  # the GPU call
+    """
+    if kernel in ROUTE_WHEN_BUSY:
+        held = device.lock.acquire(blocking=False)
+    else:
+        held = device.lock.acquire()
+    try:
+        yield held
+    finally:
+        if held:
+            device.lock.release()
+
+
 def clear_frames(error):
     """Clear the variables of the frames of ``error``'s traceback and of the
     exceptions chained to it: they hold the call's device buffers, which its
@@ -155,23 +227,25 @@ class Device:
         self._modules = {}
         self._max_blocks = {}
 
-    def module(self, name, name_expressions, cooperative=False):
+    def module(self, name, name_expressions, cooperative=False, prelude=None):
         """The kernels ``name_expressions`` of ``cuda/<name>.cu``: a dict of
         the module's functions by name expression, compiled by NVRTC (or loaded
         from CuPy's cache) once per process. A ``cooperative`` module's kernels
-        are launched cooperatively (all their blocks resident at once)."""
+        are launched cooperatively (all their blocks resident at once). With
+        ``prelude`` (``"exact_fp.cuh"``) the source is compiled after that
+        header (:func:`module_source`), and the module is kept under the key
+        ``(name, name_expressions, cooperative, prelude)``; without, under
+        ``(name, name_expressions, cooperative)``."""
         key = (name, tuple(name_expressions), cooperative)
+        if prelude is not None:
+            key += (prelude,)
         functions = self._modules.get(key)
         if functions is not None:
             return functions
         cp = self.cp
         t0 = time.perf_counter()
         try:
-            source = (
-                importlib.resources.files(__package__)
-                .joinpath("cuda", f"{name}.cu")
-                .read_text(encoding="utf-8")
-            )
+            source = module_source(name, prelude)
             with cp.cuda.Device(self.id):
                 module = cp.RawModule(
                     code=source,

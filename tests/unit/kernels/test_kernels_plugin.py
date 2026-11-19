@@ -241,17 +241,24 @@ def test_bare_defaults_are_refused(value):
         ("fft=gpu", kernels_plugin.GPU_FFT_FLOOR_ENV, "4096", "4096"),
         ("fft=ref", kernels_plugin.GPU_FFT_FLOOR_ENV, None, None),
         ("fft=gpu", kernels_plugin.GPU_FLOOR_ENV, None, None),
+        # the floors of the gpu kernels still to land, by the _knobs scheme
+        ("grid=gpu", kernels_plugin.GPU_FLOORS["grid"], None, "0"),
+        ("grid=gpu", kernels_plugin.GPU_FLOORS["grid"], "33554432", "33554432"),
+        ("grid=ref1", kernels_plugin.GPU_FLOORS["grid"], None, None),
+        ("dft=gpu", kernels_plugin.GPU_FLOORS["dft"], None, "0"),
+        ("asp=gpu", kernels_plugin.GPU_FLOORS["asp"], None, "0"),
+        ("dft=fast,asp=gpu", kernels_plugin.GPU_FLOORS["grid"], None, None),
     ],
 )
 def test_a_gpu_session_runs_the_tests_planes_on_the_gpu(
     monkeypatch, tmp_path, value, name, floor, expected
 ):
-    """Its pixel floor (hogbom=gpu's, or fft=gpu's) is 0 unless set: the
-    tests' planes are mostly below the default floor, which would route their
-    calls to the CPU."""
+    """The floor of each selected gpu kernel (GPU_FLOORS) is 0 unless set:
+    the tests' calls are mostly below the default floor, which would route
+    them to the CPU."""
     monkeypatch.setenv(kernels_plugin.ENV, value)
     monkeypatch.setenv(kernels_plugin.TRACE_ENV, str(tmp_path))
-    for variable in (kernels_plugin.GPU_FLOOR_ENV, kernels_plugin.GPU_FFT_FLOOR_ENV):
+    for variable in kernels_plugin.GPU_FLOORS.values():
         monkeypatch.setenv(variable, "unset below")  # restored after the test
         monkeypatch.delenv(variable)
     if floor is not None:
@@ -259,3 +266,25 @@ def test_a_gpu_session_runs_the_tests_planes_on_the_gpu(
     manager = SimpleNamespace(register=lambda plugin, plugin_name: None)
     kernels_plugin.pytest_configure(SimpleNamespace(pluginmanager=manager))
     assert os.environ.get(name) == expected
+
+
+def test_the_floors_are_the_knobs_floors():
+    """The plugin writes out the floors of ``_knobs`` (it imports nothing of
+    AstroVIPER before collection); they must be the same."""
+    from astroviper._kernels import _knobs
+
+    assert kernels_plugin.GPU_FLOORS == _knobs.GPU_FLOORS
+
+
+def test_the_gridder_rows_were_measured_under_grid_ref():
+    """The 29 files whose calls ran the gridder entries in the sharded
+    ``grid=ref`` run of the unit suite, each with the entries
+    it called."""
+    rows = {path: k["grid"] for path, k in MANIFEST.items() if "grid" in k}
+    assert len(rows) == 29
+    entries = {e for listed in rows.values() for e in listed}
+    assert entries == {
+        "anti_alias_grid",
+        "anti_alias_grid_uv_sampling",
+        "anti_alias_degrid",
+    }

@@ -9,6 +9,8 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
     gpu/fft.py          fft=gpu: ifft_uv_to_lm, fft_lm_to_uv (CuPy's cuFFT)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
+    gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact
+                        IEEE helpers (Device.module(..., prelude=...))
 
 Importing this package imports neither CuPy nor any CUDA library: CuPy is
 imported at the first call that runs on the GPU (``_runtime.require_device``),

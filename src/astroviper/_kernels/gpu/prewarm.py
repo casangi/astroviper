@@ -5,7 +5,8 @@ of the first timed call.
 Checks the environment as ``python -m astroviper._kernels --check`` does,
 creates the CUDA context, compiles the kernels (or loads them from CuPy's
 cache, ``CUPY_CACHE_DIR``) of the GPU implementations that
-``ASTROVIPER_KERNELS`` selects (all of them when it selects none) and runs them
+``ASTROVIPER_KERNELS`` selects (when it selects none, every one whose compiled
+extension is available, :func:`prewarm_kernels`) and runs them
 once: each Hogbom entry for each image dtype, on a small cube, and each FFT
 entry for each complex dtype, on small planes of even and odd sizes (which
 loads cuFFT), then prints the timings as one JSON line. Exits with status 1
@@ -31,8 +32,26 @@ import numpy as np
 from astroviper._kernels._switch import selected
 from astroviper._kernels.gpu import _runtime, fft, hogbom
 
-#: The GPU implementation of each kernel that has one.
+#: The GPU implementation of each kernel that has one. Each imports with
+#: neither CuPy nor a fast module; one that needs a compiled extension says
+#: whether it is there with ``available()`` (hogbom's and fft's need none).
 MODULES = {"hogbom": hogbom, "fft": fft}
+
+
+def prewarm_kernels():
+    """The kernels to prewarm: those that ``ASTROVIPER_KERNELS`` selects as
+    ``gpu``, whose checks then fail loudly when they cannot run; when it
+    selects none, every kernel of :data:`MODULES` whose module is available
+    (its ``available()``, true when it has none), so that a plain prewarm in a
+    build without some extension prewarms the others."""
+    selection = [k for k, name in selected().items() if name == "gpu"]
+    if selection:
+        return selection
+    return [k for k, module in MODULES.items() if _available(module)]
+
+
+def _available(module):
+    return getattr(module, "available", lambda: True)()
 
 
 def _cube(dtype):
@@ -69,7 +88,7 @@ def prewarm():
     """Initialize CUDA, compile the selected GPU kernels (see the module
     docstring) and run them once; returns the timings (seconds), the kernels
     and the device, as a dict."""
-    kernels = [k for k, name in selected().items() if name == "gpu"] or list(MODULES)
+    kernels = prewarm_kernels()
     t0 = time.perf_counter()
     for kernel in kernels:
         MODULES[kernel].check_environment()

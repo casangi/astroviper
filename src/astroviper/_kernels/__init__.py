@@ -84,6 +84,16 @@ otherwise drops first.
     its baseline instruction-set routines instead of the best ones the CPU
     supports (they give the same bits). Any other value is an error.
 
+``ASTROVIPER_KERNELS_GPU_<KERNEL>_<KNOB>``, ``ASTROVIPER_KERNELS_TEST_<KERNEL>_<KNOB>``
+    The scheme of every other variable (``_kernels._knobs``): a setting of
+    the ``gpu`` implementation of a kernel, and a test-only override. A
+    ``gpu`` floor is ``..._MIN_<UNIT>``: calls below it run on the CPU, and 0
+    sends every call the GPU can take to the GPU. ``hogbom=gpu``'s floor keeps
+    the name it shipped with, ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``;
+    ``fft=gpu``'s is ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, and the
+    gridder's, the DFT's and Asp's are ``..._GPU_GRID_MIN_UPDATES``,
+    ``..._GPU_DFT_MIN_TERMS`` and ``..._GPU_ASP_MIN_PIXELS``.
+
 Processes inherit the selection only through their environment: set the
 variable before a Dask cluster starts. A worker that imported a shim with it
 unset runs the reference.
