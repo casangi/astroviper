@@ -7,10 +7,13 @@
 * It finds what it is for: a kernel of plain float expressions compiled as
   CuPy compiles it has flushed (``.ftz``), fused, approximate and
   sign-operation instructions, and conversions outside an allowed set; an
-  allowed correctly rounded division passes.
+  allowed correctly rounded division passes. It checks every statement: one
+  inside a brace-scoped inline-asm block, or after another on the same line,
+  is found as one on a line of its own (as text, and as NVRTC copies such
+  inline asm into the PTX); comments are not code.
 * A kernel that calls every helper of ``cuda/exact_fp.cuh`` after the prelude
   has exact PTX on every architecture, with only the two conversions it asks
-  for. (Without CuPy or NVRTC these skip.)
+  for. (Without CuPy or NVRTC the compiling tests skip.)
 """
 
 import pytest
@@ -56,6 +59,65 @@ def test_the_audit_finds_inexact_code(arch):
         assert any(v.startswith(prefix) for v in found), (prefix, found)
     assert "div.rn.f64" not in found
     assert "div.rn.f64" in ptx_audit.violations(ptx)
+
+
+#: (PTX text, what the audit finds in it with ``cvt.rn.f32.f64`` the only
+#: allowed conversion). The plain lines are the controls.
+STATEMENTS = [
+    ("\tfma.rn.f32 %f1, %f2, %f3, %f4;\n", ["fma.rn.f32"]),
+    ("\tadd.f32 %f1, %f2, %f3;\n", ["add.f32"]),
+    ("\t{ fma.rn.f32 %f1, %f2, %f3, %f4; }\n", ["fma.rn.f32"]),
+    ("\t{ .reg .f32 t; add.f32 t, %f2, %f3; mov.f32 %f1, t; }\n", ["add.f32"]),
+    ("\tmul.rn.f32 %f1, %f2, %f3; add.f32 %f1, %f1, %f2;\n", ["add.f32"]),
+    ("\tmul.rn.f32 %f1, %f2, %f3; mad.rn.f32 %f1, %f1, %f2, %f3;\n", ["mad.rn.f32"]),
+    ("\t{ abs.f32 %f1, %f2; }\n", ["abs.f32"]),
+    ("\t{ cvt.rz.f32.f64 %f1, %fd1; }\n", ["cvt.rz.f32.f64"]),
+    ("\t{ .reg .pred q; @q mul.f64 %fd1, %fd2, %fd3; }\n", ["mul.f64"]),
+    ("\t@!%p1 neg.f64 %fd1, %fd2;\n", ["neg.f64"]),
+    ("$L__BB0_2: sub.f32 %f1, %f2, %f3;\n", ["sub.f32"]),
+    ("\t{ add.rn.ftz.f32 %f1, %f2, %f3; }\n", [".ftz"]),
+    # exact code, and instructions in comments only
+    ("\t{ .reg .pred q; setp.gt.f32 q, %f1, %f2; selp.u32 %r1, 1, 0, q; }\n", []),
+    ("\tadd.rn.f32 %f1, %f2, %f3; mul.rn.f64 %fd1, %fd2, %fd3;\n", []),
+    ("\t{ cvt.rn.f32.f64 %f1, %fd1; }\n", []),
+    ("\t// fma.rn.f32 %f1, %f2, %f3, %f4;\n", []),
+    ("\t/* add.f32 %f1, %f2, %f3; */ add.rn.f32 %f1, %f2, %f3;\n", []),
+]
+
+
+@pytest.mark.parametrize("ptx, found", STATEMENTS)
+def test_the_audit_checks_every_statement(ptx, found):
+    assert ptx_audit.violations(ptx, cvt=("cvt.rn.f32.f64",)) == found
+
+
+#: Inline asm in the forms of the prelude: a brace-scoped block, and two
+#: statements in one string (NVRTC copies each onto one PTX line).
+INEXACT_ASM = r"""
+__global__ void inexact_asm(const float* f, const double* d, float* y, double* z) {
+    float r; double s;
+    asm("{ fma.rn.f32 %0, %1, %2, %3; }" : "=f"(r) : "f"(f[0]), "f"(f[1]), "f"(f[2]));
+    y[0] = r;
+    asm("{ .reg .f32 t; mul.f32 t, %1, %2; mov.f32 %0, t; }" : "=f"(r) : "f"(f[0]), "f"(f[1]));
+    y[1] = r;
+    asm("mov.f32 %0, %1; mad.rn.f32 %0, %0, %2, %3;" : "=f"(r) : "f"(f[0]), "f"(f[1]), "f"(f[2]));
+    y[2] = r;
+    asm("{ abs.f32 %0, %1; }" : "=f"(r) : "f"(f[3]));
+    y[3] = r;
+    asm("{ cvt.rz.f32.f64 %0, %1; }" : "=f"(r) : "d"(d[0]));
+    y[4] = r;
+    asm("mov.f64 %0, %1; add.f64 %0, %0, %2;" : "=d"(s) : "d"(d[1]), "d"(d[2]));
+    z[0] = s;
+}
+"""
+
+
+@pytest.mark.parametrize("arch", (86, 120))
+def test_the_audit_finds_inexact_inline_asm(arch):
+    ptx = ptx_audit.compile_ptx(INEXACT_ASM, "inexact_asm.cu", ("inexact_asm",), arch)
+    found = ptx_audit.violations(ptx, cvt=("cvt.rn.f32.f64",))
+    expected = {"fma.rn.f32", "mul.f32", "mad.rn.f32", "abs.f32"}
+    expected |= {"cvt.rz.f32.f64", "add.f64"}
+    assert expected <= set(found), (found, ptx)
 
 
 @pytest.mark.parametrize("arch", ptx_audit.ARCHS)

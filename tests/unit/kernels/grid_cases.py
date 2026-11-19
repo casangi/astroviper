@@ -1081,23 +1081,26 @@ def accesses(entry, v):
     """``{name: (lo, hi)}``: the lowest and highest element index of each
     array that the reference reads or writes in a call of the bound
     arguments ``v`` (:func:`bound`), or ``{name: None}`` for an array it reads
-    out of bounds before the geometry is known (``time_map``,
-    ``frequency_coord``, ``delta_lm``)."""
+    out of bounds before the geometry is known. Those reads come first: the
+    binding reads ``delta_lm[0:2]``, the reference the first ``n_chan``
+    values of ``frequency_coord`` (its per-channel scales) before it returns
+    on a call without rows, and with rows the first ``n_time`` of
+    ``time_map``. A call without rows or channels reads nothing else and
+    writes nothing."""
     grid = v["grid"]
     m_time, m_chan, m_pol, m_u, m_v = grid.shape
     uvw, fmap, tmap, pmap = v["uvw"], v["frequency_map"], v["time_map"], v["pol_map"]
     n_time, n_baseline = uvw.shape[:2]
     n_chan, n_pol = fmap.shape[0], pmap.shape[0]
-    out = {}
-    if n_time * n_baseline == 0:
-        return out
-    out["time_map"] = (0, n_time - 1)
-    out["frequency_coord"] = (0, n_chan - 1) if n_chan else None
-    out["delta_lm"] = (0, 1)
-    for name in ("time_map", "frequency_coord", "delta_lm"):
-        if out[name] and out[name][1] >= v[name].size:
+    out = {"delta_lm": (0, 1)}
+    if n_chan:
+        out["frequency_coord"] = (0, n_chan - 1)
+    if n_time * n_baseline:
+        out["time_map"] = (0, n_time - 1)
+    for name, (_, hi) in out.items():
+        if hi >= v[name].size:
             return {name: None}
-    if n_chan == 0:
+    if n_time * n_baseline == 0 or n_chan == 0:
         return out
     S, os_, interp = v["support"], v["oversampling"], v["interpolation"]
     g = geometry(
@@ -1300,7 +1303,8 @@ class Row:
     """A corpus row: ``build(entry, fill)`` makes a fresh call of an entry of
     ``labels`` (``{entry: label}``) from :func:`base_call`. ``run=False``: never
     run the reference on it as given (it would reach memory the call does not
-    own, or abort). ``pads``: the reference reads or writes the padding of the
+    own, or abort), or running it shows nothing (a padded read by a call that
+    writes nothing). ``pads``: the reference reads or writes the padding of the
     parents it keeps (:attr:`Call.keep`), whose values ``fill`` (0 or 1)
     selects."""
 
@@ -1495,6 +1499,30 @@ def _no_pols(entry, fill):
         if name in v:
             v[name] = np.ascontiguousarray(v[name][..., :0])
     return call
+
+
+def _no_chans(entry, fill):
+    """No channels: ``n_chan = 0``, and no frequencies."""
+    call = base_call(entry)
+    v = call.values
+    v["frequency_map"] = np.zeros(0, np.int64)
+    v["frequency_coord"] = np.zeros(0)
+    for name in ("vis_data", "weight"):
+        if name in v:
+            v[name] = np.ascontiguousarray(v[name][:, :, :0])
+    return call
+
+
+def _no_rows_and(name, change):
+    """A builder of the call without rows (:func:`_empty_rows`) with
+    ``change`` applied to argument ``name`` (see :func:`_apply`)."""
+
+    def build(entry, fill):
+        call = _empty_rows(entry, fill)
+        call.values[name] = _apply(change, call.values[name], call, fill)
+        return call
+
+    return build
 
 
 def _grid_entries(label, degrid=None):
@@ -1831,6 +1859,25 @@ def _corpus():
         # empty calls
         Row("no_rows", _all(RUNS), _empty_rows),
         Row("no_polarizations", _all(RUNS), _no_pols),
+        Row("no_channels", _all(RUNS), _no_chans, "frequency_coord is not read"),
+        Row(
+            "no_rows_frequency_coord_short",
+            _all(UNDEFINED),
+            _no_rows_and(
+                "frequency_coord", _short("frequency_coord", 1, (2 * C, 1.5 * C))
+            ),
+            "read past its end before the return on no rows; nothing is written",
+            run=False,
+            pads=True,
+        ),
+        Row(
+            "no_rows_delta_lm_size_1",
+            _all(UNDEFINED),
+            _no_rows_and("delta_lm", _short("delta_lm", 1, (-1 / 32, -1 / 64))),
+            "the binding reads delta_lm[1]; nothing is written",
+            run=False,
+            pads=True,
+        ),
     ]
     names = [row.name for row in rows]
     assert len(names) == len(set(names)), names

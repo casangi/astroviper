@@ -4,7 +4,8 @@ Each entry of ``astroviper._kernels.fast.grid_ref1`` is compared with the
 reference binding called with ``processing_function_threads=1``, byte for byte
 on every argument afterwards (the grid, normalization and visibilities it
 writes, and the inputs it reads), with the thread count given by position, by
-keyword or not at all, for every grid and visibility dtype the binding takes.
+keyword or not at all, as an integer or as a number that the binding converts
+by ``int()``, for every grid and visibility dtype the binding takes.
 A spy shows the arguments the reference receives. Calls that the reference
 refuses raise its own exception, type and message, and write nothing. Through
 the hooked shim (a subprocess with ``ASTROVIPER_KERNELS=grid=ref1``) the calls
@@ -13,6 +14,7 @@ give the same bytes and are traced on path ``"ref1"``.
 
 import inspect
 import json
+from decimal import Decimal
 
 import numpy as np
 import pytest
@@ -99,7 +101,15 @@ WAYS = [
     ("keyword", np.int32(2)),
     ("keyword", 1),
     ("absent", None),
+    # counts that the binding converts by int()
+    ("positional", np.float32(4.0)),
+    ("keyword", Decimal("3")),
 ]
+#: Counts that the binding takes by ``int()``, pybind11's fallback for a
+#: number that is neither a ``float`` nor an integer.
+CONVERTED = [np.float32(2.0), np.float32(2.5), np.float16(3.0), np.True_, Decimal("2")]
+NAN32 = np.float32("nan")
+ONE_ELEMENT = np.array([3])
 
 
 def _call(function, args, way, threads):
@@ -155,8 +165,12 @@ REWRITES = [
     (((), {THREADS: None}), ((), {THREADS: None})),
     (((6,), {THREADS: 6}), ((6,), {THREADS: 6})),
     (((6, 6), {}), ((6, 6), {})),
-    # A count the binding would convert by int(): it runs as given.
-    (((np.float32(2.0),), {}), ((np.float32(2.0),), {})),
+    (((NAN32,), {}), ((NAN32,), {})),
+    (((np.float32(3e9),), {}), ((np.float32(3e9),), {})),
+    (((ONE_ELEMENT,), {}), ((ONE_ELEMENT,), {})),
+    # Counts the binding converts by int(): one thread too.
+    *((((value,), {}), ((1,), {})) for value in CONVERTED),
+    (((), {THREADS: np.float32(6.0)}), ((), {THREADS: 1})),
 ]
 
 
@@ -170,6 +184,13 @@ def test_the_reference_receives_one_thread(monkeypatch, entry, given, received):
     ((name, args, kwargs),) = spy.calls
     assert name == entry and args == head + received[0] and kwargs == received[1]
     assert [type(a) for a in args] == [type(a) for a in head + received[0]]
+
+
+@pytest.mark.parametrize("threads", CONVERTED, ids=repr)
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_the_reference_takes_the_converted_counts(entry, threads):
+    """So that giving it 1 instead cannot change what the call raises."""
+    assert getattr(reference, entry)(*gridder_arguments(entry), threads) is None
 
 
 def _refused_support(args, position):
@@ -193,6 +214,9 @@ REFUSED = {
     "float count by keyword": lambda a, p: (a, {THREADS: 2.5}),
     "count above int": lambda a, p: (a + [2**31], {}),
     "count below int by keyword": lambda a, p: (a, {THREADS: -(2**31) - 1}),
+    "infinite float32 count": lambda a, p: (a + [np.float32("inf")], {}),
+    "float32 count above int by keyword": lambda a, p: (a, {THREADS: np.float32(3e9)}),
+    "one-element array count": lambda a, p: (a + [np.array([3])], {}),
     "refused support, count given": lambda a, p: (_refused_support(a, p) + [6], {}),
     "refused support, count absent": lambda a, p: (_refused_support(a, p), {}),
     "unknown keyword, count absent": lambda a, p: (a, {"threads": 2}),

@@ -15,8 +15,9 @@
   array is lost; a padded ``undefined`` call reads or writes the padding of
   its parents; a ``misaligned`` call's oracle is the aligned call.
 * The subset rule (gpu takes => fast takes => the reference runs it as
-  given) holds for implementations that take exactly what the reference runs
-  as given, and finds a GPU that takes a misaligned grid (P3) or a longer
+  given) lets both take the empty calls (no rows, channels or polarizations)
+  except the two that read ``delta_lm`` or ``frequency_coord`` past their
+  ends first, and finds a GPU that takes a misaligned grid (P3) or a longer
   ``frequency_coord`` that fast declines.
 """
 
@@ -209,12 +210,25 @@ def _takes_as_given(call):
     return gc.classify(call)[0] in gc.TAKEN_OK
 
 
-def test_the_subset_rule_holds_for_exact_implementations():
-    for entry in gc.ENTRIES:
-        calls = gc.corpus_calls(entry)
-        assert gc.check_subset(entry, calls, _takes_as_given, _takes_as_given) == []
-        assert gc.check_subset(entry, calls, None, _takes_as_given) == []
-        assert gc.check_subset(entry, calls, _takes_as_given, None) == []
+@pytest.mark.parametrize("entry", gc.ENTRIES)
+def test_the_subset_rule_lets_both_take_empty_calls(entry):
+    """Both designs take a call without rows, channels or polarizations, and
+    write nothing: the reference runs it as given, unless it first reads
+    ``delta_lm`` or ``frequency_coord`` past their ends."""
+    calls = [(n, make) for n, make in gc.corpus_calls(entry) if n.startswith("no_")]
+    violations = gc.check_subset(entry, calls, lambda c: True, lambda c: True)
+    assert sorted(v.partition(" (")[0] for v in violations) == [
+        f"{name}: {impl} takes a call the reference undefined"
+        for name in ("no_rows_delta_lm_size_1", "no_rows_frequency_coord_short")
+        for impl in ("fast", "gpu")
+    ]
+    assert {n for n, _ in calls} == {
+        "no_rows",
+        "no_channels",
+        "no_polarizations",
+        "no_rows_delta_lm_size_1",
+        "no_rows_frequency_coord_short",
+    }
 
 
 def test_the_subset_rule_finds_a_gpu_that_takes_a_misaligned_grid():

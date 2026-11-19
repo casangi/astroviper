@@ -13,15 +13,17 @@ oracle of ``grid=fast`` and ``grid=gpu``, and the arm that makes a session's
 gridding reproducible with the reference's own code, at the speed of one
 thread. It is pure Python and does not need the fast build.
 
-A call is changed only where the reference takes its thread count as given:
-an integer (``operator.index``) in the range of a C ``int`` that is not a
-``float``. Any other call goes to the reference as given, so it raises the
-reference's own exception: the count given both by position and by keyword,
-too many positional arguments, a count that is not such an integer (a value
-that the binding converts by ``int()`` instead, such as a NumPy ``float32``,
-runs as given). When the binding refuses the changed call's arguments, the
-call is made as given to raise the reference's message, which names the
-arguments it was given; the binding refuses arguments before it runs anything.
+A call is changed only where the reference takes its thread count: a value
+that is not a ``float`` and is an integer (``operator.index``) or else
+converts by ``int()`` (pybind11's fallback, as for a NumPy ``float32`` or
+``bool``), within the range of a C ``int``. Any other call goes to the
+reference as given, so it raises the reference's own exception: the count
+given both by position and by keyword, too many positional arguments, a
+count that the binding refuses (a ``float``, a string, ``None``, a NaN, a
+value outside ``int``). When the binding refuses the changed call's
+arguments, the call is made as given to raise the reference's message, which
+names the arguments it was given; the binding refuses arguments before it
+runs anything.
 
 The trace path of every call is ``"ref1"``, the implementation's name.
 """
@@ -43,14 +45,21 @@ _INT_MIN, _INT_MAX = -(2**31), 2**31 - 1
 
 def _taken(value):
     """Whether the reference binding takes ``value`` as its ``int`` thread
-    count without a conversion: an integer within the range of ``int``, not a
-    ``float`` (which the binding refuses)."""
+    count, as pybind11's caster does: not a ``float`` (refused), an integer
+    (``__index__``), or else what ``int()`` makes of a number (``__int__``),
+    within the range of ``int``."""
     if isinstance(value, float):
         return False
     try:
-        return _INT_MIN <= operator.index(value) <= _INT_MAX
-    except TypeError:
-        return False
+        number = operator.index(value)
+    except Exception:
+        if not hasattr(type(value), "__int__"):
+            return False
+        try:
+            number = int(value)
+        except Exception:
+            return False
+    return _INT_MIN <= number <= _INT_MAX
 
 
 def _one_thread(function, position, args, kwargs):

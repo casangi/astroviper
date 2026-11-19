@@ -9,8 +9,9 @@
 // rule (the NaN operand quieted, the left one first, else the default NaN) where sse_nan is applied.
 //
 // The block between the two rules below is cuda/hogbom_exact.cu's section "IEEE operations, never flushed", byte for
-// byte (tests/unit/kernels/test_gpu_prelude.py pins it); hogbom_exact.cu keeps its own copy and is compiled without
-// this prelude. A kernel source that uses the prelude must not define these names again; it may typedef u64 again.
+// byte (tests/unit/kernels/test_gpu_runtime_rules.py pins it); hogbom_exact.cu keeps its own copy and is compiled
+// without this prelude. A kernel source that uses the prelude must not define these names again; it may typedef u64
+// again.
 #ifndef ASTROVIPER_EXACT_FP_CUH
 #define ASTROVIPER_EXACT_FP_CUH
 

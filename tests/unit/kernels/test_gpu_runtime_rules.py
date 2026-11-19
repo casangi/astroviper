@@ -268,14 +268,13 @@ def test_a_busy_device_routes_the_kernels_that_may_and_the_others_wait():
 def test_the_floors_follow_the_scheme():
     assert _knobs.GPU_FLOORS["hogbom"] == hogbom.MIN_PIXELS_ENV
     assert _knobs.GPU_FLOORS["fft"] == fft.MIN_PIXELS_ENV
-    units = {
-        "fft": "min_pixels",
-        "grid": "min_updates",
-        "dft": "min_terms",
-        "asp": "min_pixels",
+    assert _knobs.GPU_FLOORS == {
+        "hogbom": "ASTROVIPER_KERNELS_GPU_MIN_PIXELS",
+        "fft": "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS",
+        "grid": "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES",
+        "dft": "ASTROVIPER_KERNELS_GPU_DFT_MIN_TERMS",
+        "asp": "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS",
     }
-    for kernel, knob in units.items():
-        assert _knobs.GPU_FLOORS[kernel] == _knobs.gpu_name(kernel, knob)
     assert _knobs.gpu_name("dft", "share") == "ASTROVIPER_KERNELS_GPU_DFT_SHARE"
     assert _knobs.override_name("dft", "b_core") == "ASTROVIPER_KERNELS_TEST_DFT_B_CORE"
 

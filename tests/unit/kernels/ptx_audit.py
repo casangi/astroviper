@@ -12,7 +12,10 @@ source does ``|x|`` and the like on the bits) unless a kernel allows it by its
 full text (such as ``div.rn.f64``, the correctly rounded division); every
 float add, subtract and multiply rounds to nearest (``.rn``); and, for a
 kernel that names them, only the float conversions it allows (such as
-``cvt.rn.f32.f64``).
+``cvt.rn.f32.f64``). Each statement is checked (:func:`statements`): NVRTC
+copies inline asm into the PTX as written, so a brace-scoped block such as
+the prelude's ``{ .reg .pred q; setp.gt.f32 ...; selp.u32 ...; }``, or a
+line of several statements, is checked statement by statement.
 """
 
 import importlib.resources
@@ -31,7 +34,12 @@ NOT_EXACT = ("fma", "mad", "div", "rcp", "sqrt", "rsqrt", "ex2", "lg2", "sin", "
 NOT_EXACT += ("abs", "neg", "min", "max")
 #: The options CuPy adds to ours when it compiles a RawModule.
 CUPY_OPTIONS = ("-ftz=true", "--device-as-default-execution-space")
-_INSTRUCTION = re.compile(r"^\s*(?:@!?%p\d+\s+)?([a-z][\w.]*)\s", re.M)
+_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+#: What ends a PTX statement. Inline asm keeps its text as written, so one
+#: line may hold a brace-scoped block or several statements.
+_STATEMENT_END = re.compile(r"[;{}\n]")
+#: A statement's instruction, after an optional label and predicate guard.
+_INSTRUCTION = re.compile(r"(?:[$%\w]+:\s*)?(?:@!?[$%\w]+\s+)?([a-z][\w.]*)(?:\s|$)")
 _FLOAT = re.compile(r"\.f(16|32|64)\b")
 
 
@@ -69,10 +77,25 @@ def module_ptx(name, name_expressions, arch, prelude=None):
     return compile_ptx(source, f"{name}.cu", name_expressions, arch)
 
 
+def statements(ptx):
+    """The statements of ``ptx``, comments removed: its text split at every
+    ``;``, ``{``, ``}`` and line end, so that each statement of a
+    brace-scoped inline-asm block, and the second statement of a line, is
+    one."""
+    pieces = _STATEMENT_END.split(_COMMENT.sub(" ", ptx))
+    return [piece.strip() for piece in pieces if piece.strip()]
+
+
 def float_ops(ptx):
     """The float instructions of ``ptx`` (an operand type ``.f16``, ``.f32``
-    or ``.f64``), each split at its dots: ``["add", "rn", "f32"]``."""
-    return [op.split(".") for op in _INSTRUCTION.findall(ptx) if _FLOAT.search(op)]
+    or ``.f64``), one per statement (:func:`statements`), each split at its
+    dots: ``["add", "rn", "f32"]``."""
+    ops = []
+    for statement in statements(ptx):
+        match = _INSTRUCTION.match(statement)
+        if match and _FLOAT.search(match.group(1)):
+            ops.append(match.group(1).split("."))
+    return ops
 
 
 def with_prelude(source, filename, prelude="exact_fp.cuh"):

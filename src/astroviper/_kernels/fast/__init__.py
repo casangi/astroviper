@@ -18,6 +18,9 @@ Layout, one subdirectory per kernel::
                                    floating-point guard), and isa.hpp (the
                                    instruction set chosen per process)
 
+One module here is not an extension: ``grid_ref1.py``, ``grid=ref1``, the
+reference gridder at one thread, pure Python, which needs no fast build.
+
 The modules are built only with ``ASTROVIPER_BUILD_FAST_KERNELS=ON`` (the
 default on Linux x86_64 with GCC >= 14 or Clang >= 17), and only by GCC, Clang
 or Apple Clang with flags under which strict_fp.hpp compiles, that is flags
