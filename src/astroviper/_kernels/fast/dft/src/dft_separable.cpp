@@ -44,6 +44,7 @@
 #include <new>
 #include <system_error>
 
+#include "dft_call.hpp"
 #include "dft_fast.hpp"
 #include "isa.hpp"
 #include "strict_fp.hpp"
@@ -51,8 +52,6 @@
 namespace dft_fast {
 
 namespace {
-
-constexpr double kSpeedOfLight = 299792458.0;
 
 // Samples per block (one work item), packed rows per band of the GEMM and
 // folded columns per step of its depth, as tuned in the prototype (HL Tau,
@@ -67,20 +66,6 @@ constexpr i64 kDepth = 344;
 // reference at about 70, with scattered sparse models at 2 and 6 threads.
 constexpr double kAlpha = 64.0;
 
-// |u| and |v| below 2^51 turns keep u l and v m (|l|, |m| < 1) in the range
-// where cos_sin_of_turns reduces exactly.
-constexpr double kMaxTurns = 0x1p51;
-
-// A row of the visibilities that the reference predicts (the others are left
-// unchanged by both).
-bool used(const double* uvw) {
-    return std::isfinite(uvw[0]) && std::isfinite(uvw[1]) && std::isfinite(uvw[2]);
-}
-
-i64 round_up(i64 x, i64 step) {
-    return (x + step - 1) / step * step;
-}
-
 i64 greatest_common_divisor(i64 a, i64 b) {
     while (b != 0) {
         const i64 r = a % b;
@@ -89,44 +74,6 @@ i64 greatest_common_divisor(i64 a, i64 b) {
     }
     return a;
 }
-
-// The samples of every model plane (a_time, a_chan) are the used rows of model
-// time a_time times the channels of model channel a_chan; sample s of a plane
-// is row rows[row_start[a_time] + s / n_channels] and channel
-// channels[channel_start[a_chan] + s % n_channels].
-struct Samples {
-    std::vector<i64> row_start, rows;
-    std::vector<i64> channel_start, channels;
-
-    explicit Samples(const Call& call)
-        : row_start(static_cast<std::size_t>(call.m_time + 1), 0),
-          channel_start(static_cast<std::size_t>(call.m_chan + 1), 0) {
-        const i64 n_rows = call.n_time * call.n_baseline;
-        for (i64 row = 0; row < n_rows; ++row) {
-            if (used(call.uvw + 3 * row)) ++row_start[call.time_map[row / call.n_baseline] + 1];
-        }
-        for (i64 c = 0; c < call.n_vis_chan; ++c) ++channel_start[call.frequency_map[c] + 1];
-        for (i64 t = 0; t < call.m_time; ++t) row_start[t + 1] += row_start[t];
-        for (i64 c = 0; c < call.m_chan; ++c) channel_start[c + 1] += channel_start[c];
-        rows.resize(static_cast<std::size_t>(row_start[call.m_time]));
-        channels.resize(static_cast<std::size_t>(channel_start[call.m_chan]));
-        std::vector<i64> next(row_start.begin(), row_start.end() - 1);
-        for (i64 row = 0; row < n_rows; ++row) {
-            if (used(call.uvw + 3 * row)) rows[next[call.time_map[row / call.n_baseline]]++] = row;
-        }
-        next.assign(channel_start.begin(), channel_start.end() - 1);
-        for (i64 c = 0; c < call.n_vis_chan; ++c) channels[next[call.frequency_map[c]]++] = c;
-    }
-
-    i64 n_rows(i64 a_time) const { return row_start[a_time + 1] - row_start[a_time]; }
-    i64 n_channels(i64 a_chan) const { return channel_start[a_chan + 1] - channel_start[a_chan]; }
-};
-
-// A model plane with samples, and its layout.
-struct Plane {
-    i64 a_time, a_chan, n_samples;
-    PlaneLayout layout;
-};
 
 // The sizes of a block of count samples of a plane: the block in whole
 // micro-panels (width), its components and folded columns, and the rows of a
@@ -248,38 +195,9 @@ void compute_block(const Call& call, const Samples& samples, const Plane& plane,
         }
     }
 
-    // The visibilities, written where the reference writes them: the NaN
-    // values are kept, the others overwritten by the double sums narrowed.
-    // vis_data may be misaligned, so its values are read and written as bytes.
-    using VisElement = typename VisT::value_type;
-    constexpr auto kBytes = static_cast<i64>(sizeof(VisT));
-    auto* const vis = static_cast<unsigned char*>(call.vis);
-    for (i64 k = 0; k < count; ++k) {
-        const i64 row = rows[(first + k) / n_channels];
-        const i64 sample = row * call.n_vis_chan + channels[(first + k) % n_channels];
-        for (i64 pol = 0; pol < call.n_pol; ++pol) {
-            unsigned char* out = vis + (sample * call.n_pol + pol) * kBytes;
-            VisT current;
-            std::memcpy(&current, out, sizeof(VisT));
-            if (std::isnan(static_cast<double>(current.real())) ||
-                std::isnan(static_cast<double>(current.imag())))
-                continue;
-            double re = 0.0, im = 0.0;
-            if (n_components > 0) {
-                const PlaneLayout::Correlation& correlation = layout.correlations[pol];
-                if (correlation.re >= 0) {
-                    re = correlation.re_sign * x_re[correlation.re * width + k];
-                    im = correlation.re_sign * x_im[correlation.re * width + k];
-                }
-                if (correlation.im >= 0) {  // i X = -X_im + i X_re
-                    re = re - correlation.im_sign * x_im[correlation.im * width + k];
-                    im = im + correlation.im_sign * x_re[correlation.im * width + k];
-                }
-            }
-            const VisT value(static_cast<VisElement>(re), static_cast<VisElement>(im));
-            std::memcpy(out, &value, sizeof(VisT));
-        }
-    }
+    write_samples<VisT>(call, samples, plane,
+                        n_components > 0 ? layout.correlations.data() : nullptr, x_re, x_im,
+                        width, first, count);
 }
 
 template <typename ModelT, typename VisT>
