@@ -36,6 +36,7 @@
 
 #include "asp_clean_fast.hpp"
 #include "isa.hpp"
+#include "pocketfft_entries.hpp"
 #include "strict_fp.hpp"
 
 namespace py = pybind11;
@@ -769,4 +770,5 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
           py::arg("asp_min_mask_coverage") = 0.995);
+    add_pocketfft_entries(m);
 }
