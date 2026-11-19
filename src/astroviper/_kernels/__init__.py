@@ -46,7 +46,8 @@ transforms) and in ``feather.py`` call them by these names. The ``grid``
 entries are those of the gridder shim, ``gridders/anti_alias_grid_cpp``.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
-``processing_function_threads=1``, whatever the caller passes: its grids and
+``processing_function_threads=1`` wherever the binding takes the count it is
+given (a count it refuses still raises the reference's error): its grids and
 normalizations do not change with the thread count nor from run to run, as
 the reference's do at more than one thread, and it runs at the speed of one
 thread.
