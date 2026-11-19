@@ -8,12 +8,15 @@
 // selected grid=fast runs the reference.
 //
 // _grid_blocked(entry, *args, block=0, bands_per_thread=2, **kwargs) is a test
-// entry: it runs one anti_alias_grid call with the reference's arguments
-// through the fast driver with block length `block` (0: the formula of DESIGN
-// section 4.1) and returns (path, stats). It takes canonical calls only (the
-// reference's dtypes, shapes and layouts, maps within the grid, a kernel table
-// long enough, extents within int) and raises ValueError naming the first
-// argument that is not.
+// entry: it runs one call of `entry` ("anti_alias_grid",
+// "anti_alias_grid_uv_sampling" or "anti_alias_degrid") with the reference's
+// arguments through the fast driver, the gridders with block length `block`
+// (0: the formula of DESIGN section 4.1), and returns (path, stats). It takes
+// canonical calls only (the reference's dtypes, shapes and layouts, or a
+// complex64 vis_data of anti_alias_grid, which the driver widens exactly as
+// it reads it: user decision U3; maps within the grid, a kernel table long
+// enough, extents within int) and raises ValueError naming the first argument
+// that is not.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -40,37 +43,70 @@ namespace {
 constexpr const char* kFast = "fast";
 constexpr const char* kDeclined = "declined";
 
-// The parameters of the reference's anti_alias_grid, in order
-// (gridders/anti_alias_grid_cpp/python/bindings.cpp:374-389); the last two
-// have defaults (0 and 1).
+// The parameters of the reference's entries, in order
+// (gridders/anti_alias_grid_cpp/python/bindings.cpp:367-434); the last two of
+// each have defaults (0 and 1).
 constexpr std::array<const char*, 16> kGridParameters = {
     "grid",       "normalization", "vis_data", "uvw",          "frequency_coord",
     "frequency_map", "time_map",   "pol_map",  "weight",       "cgk_1D",
     "n_uv",       "delta_lm",      "support",  "oversampling", "interpolation",
     "processing_function_threads"};
-constexpr std::size_t kGridRequired = 14;
+constexpr std::array<const char*, 15> kUvParameters = {
+    "grid",     "normalization", "uvw",    "frequency_coord", "frequency_map",
+    "time_map", "pol_map",       "weight", "cgk_1D",          "n_uv",
+    "delta_lm", "support",       "oversampling", "interpolation",
+    "processing_function_threads"};
+constexpr std::array<const char*, 14> kDegridParameters = {
+    "grid",    "vis_data", "uvw",      "frequency_coord", "frequency_map",
+    "time_map", "pol_map", "cgk_1D",   "n_uv",            "delta_lm",
+    "support", "oversampling", "interpolation", "processing_function_threads"};
+
+enum class Entry { grid, uv, degrid };
+
+// An entry's parameters and where its arguments are among them: the grid is
+// first; uvw, frequency_coord, frequency_map, time_map and pol_map follow
+// each other from `uvw`, and cgk_1D, n_uv, delta_lm, support, oversampling,
+// interpolation and processing_function_threads from `cgk`; -1: none.
+struct Layout {
+    const char* const* names;
+    std::size_t count;
+    std::size_t required;
+    int normalization, vis, uvw, weight, cgk;
+};
+
+constexpr std::size_t kMaxParameters = kGridParameters.size();
+
+Layout layout_of(Entry entry) {
+    switch (entry) {
+        case Entry::grid:
+            return {kGridParameters.data(), kGridParameters.size(), 14, 1, 2, 3, 8, 9};
+        case Entry::uv:
+            return {kUvParameters.data(), kUvParameters.size(), 13, 1, -1, 2, 7, 8};
+        case Entry::degrid:
+            break;
+    }
+    return {kDegridParameters.data(), kDegridParameters.size(), 12, -1, 1, 2, -1, 7};
+}
 
 // The arguments matched to the parameters as pybind11 matches them, or the
 // reason the reference's call would fail. Names are compared in place.
-template <std::size_t N>
-std::string match(const py::args& args, const py::dict& kwargs,
-                  const std::array<const char*, N>& parameters, std::size_t required,
-                  std::array<py::handle, N>& bound) {
-    if (args.size() > N) return "too many positional arguments";
+std::string match(const py::args& args, const py::dict& kwargs, const Layout& layout,
+                  std::array<py::handle, kMaxParameters>& bound) {
+    if (args.size() > layout.count) return "too many positional arguments";
     for (std::size_t i = 0; i < args.size(); ++i) bound[i] = args[i].ptr();
+    const char* const* names = layout.names;
     for (const auto& [key, value] : kwargs) {
-        const auto* found =
-            std::find_if(parameters.begin(), parameters.end(), [&](const char* name) {
-                return PyUnicode_Check(key.ptr()) &&
-                       PyUnicode_CompareWithASCIIString(key.ptr(), name) == 0;
-            });
-        if (found == parameters.end()) return "an unknown keyword argument";
-        py::handle& slot = bound[static_cast<std::size_t>(found - parameters.begin())];
+        const char* const* found = std::find_if(names, names + layout.count, [&](const char* name) {
+            return PyUnicode_Check(key.ptr()) &&
+                   PyUnicode_CompareWithASCIIString(key.ptr(), name) == 0;
+        });
+        if (found == names + layout.count) return "an unknown keyword argument";
+        py::handle& slot = bound[static_cast<std::size_t>(found - names)];
         if (slot) return std::string(*found) + " is given twice";
         slot = value;
     }
-    for (std::size_t i = 0; i < required; ++i) {
-        if (!bound[i]) return std::string(parameters[i]) + " is missing";
+    for (std::size_t i = 0; i < layout.required; ++i) {
+        if (!bound[i]) return std::string(names[i]) + " is missing";
     }
     return "";
 }
@@ -92,6 +128,18 @@ template <typename T>
 std::optional<py::array> typed(py::handle object) {
     if (!object || !py::array_t<T, py::array::c_style>::check_(object)) return std::nullopt;
     return py::reinterpret_borrow<py::array>(object);
+}
+
+// An argument the reference takes as an untyped py::array and dispatches on
+// (grid, and the degrid's vis_data): its element type when its dtype is
+// NumPy's native complex64 or complex128 (the reference's .is() test), else
+// none.
+std::optional<grid_fast::Element> complex_type(const py::array& array) {
+    if (array.dtype().is(py::dtype::of<std::complex<float>>()))
+        return grid_fast::Element::complex64;
+    if (array.dtype().is(py::dtype::of<std::complex<double>>()))
+        return grid_fast::Element::complex128;
+    return std::nullopt;
 }
 
 bool fits_int(i64 value) {
@@ -129,51 +177,88 @@ i64 table_length(int support, int oversampling, int interpolation) {
     return os * sc + (os + 1) / 2 + 1;
 }
 
-// An anti_alias_grid call as the fast driver runs it, and the arrays it
-// holds while it runs.
-struct AcceptedGrid {
-    grid_fast::GridCall call;
-    std::array<py::object, 3> held;  // n_uv and delta_lm as cast, the grid
+// A call as the fast drivers run it (grid for the two gridder entries, degrid
+// for the degrid), and the arrays it holds while it runs.
+struct Accepted {
+    Entry entry;
+    grid_fast::GridCall grid{};
+    grid_fast::DegridCall degrid{};
+    std::array<py::object, 2> held;  // n_uv and delta_lm as cast
 };
 
-// A canonical anti_alias_grid call, or the reason it is not (in `why`).
-std::optional<AcceptedGrid> canonical_grid(const py::args& args, const py::dict& kwargs,
-                                           std::string& why) {
-    std::array<py::handle, kGridParameters.size()> bound{};
-    why = match(args, kwargs, kGridParameters, kGridRequired, bound);
+// A canonical call of `entry`, or the reason it is not (in `why`).
+std::optional<Accepted> canonical(Entry entry, const py::args& args, const py::dict& kwargs,
+                                  std::string& why) {
+    const Layout at = layout_of(entry);
+    std::array<py::handle, kMaxParameters> bound{};
+    why = match(args, kwargs, at, bound);
     if (!why.empty()) return std::nullopt;
+    const bool gridder = entry != Entry::degrid;
+    const auto arg = [&bound](int index) { return bound[static_cast<std::size_t>(index)]; };
 
     // grid: complex64 or complex128 (the reference's .is() test), 5-D,
-    // C-contiguous, writable and aligned.
+    // C-contiguous; the gridders write it: writable and aligned (the
+    // reference's atomics). The degrid reads it by memcpy, at any alignment.
     if (!py::isinstance<py::array>(bound[0])) {
         why = "grid is not an ndarray";
         return std::nullopt;
     }
     auto grid = py::reinterpret_borrow<py::array>(bound[0]);
-    const bool c64 = grid.dtype().is(py::dtype::of<std::complex<float>>());
-    const bool c128 = grid.dtype().is(py::dtype::of<std::complex<double>>());
-    if (!(c64 || c128) || grid.ndim() != 5 || !has_flag(grid, py::array::c_style) ||
-        !has_flag(grid, kNpyArrayWriteable) || !has_flag(grid, kNpyArrayAligned)) {
-        why = "grid is not a writable, aligned, C-contiguous 5-D complex64 or complex128 array";
+    const std::optional<grid_fast::Element> grid_type = complex_type(grid);
+    if (!grid_type || grid.ndim() != 5 || !has_flag(grid, py::array::c_style) ||
+        (gridder && (!has_flag(grid, kNpyArrayWriteable) || !has_flag(grid, kNpyArrayAligned)))) {
+        why = gridder ? "grid is not a writable, aligned, C-contiguous 5-D complex64 or "
+                        "complex128 array"
+                      : "grid is not a C-contiguous 5-D complex64 or complex128 array";
         return std::nullopt;
     }
-    auto normalization = typed<double>(bound[1]);
-    const auto vis = typed<std::complex<double>>(bound[2]);
-    const auto uvw = typed<double>(bound[3]);
-    const auto frequency_coord = typed<double>(bound[4]);
-    const auto frequency_map = typed<i64>(bound[5]);
-    const auto time_map = typed<i64>(bound[6]);
-    const auto pol_map = typed<i64>(bound[7]);
-    const auto weight = typed<double>(bound[8]);
-    const auto cgk = typed<double>(bound[9]);
-    if (!normalization || !vis || !uvw || !frequency_coord || !frequency_map || !time_map ||
-        !pol_map || !weight || !cgk) {
+
+    // vis_data: anti_alias_grid's is complex128 (array_t<complex<double>,
+    // c_style>), or complex64 (U3: widened exactly as it is read); the
+    // degrid's is complex64 or complex128 (the .is() test), C-contiguous and
+    // writable, at any alignment.
+    std::optional<py::array> vis;
+    grid_fast::Element vis_type = grid_fast::Element::complex128;
+    if (entry == Entry::grid) {
+        vis = typed<std::complex<double>>(arg(at.vis));
+        if (!vis) {
+            vis = typed<std::complex<float>>(arg(at.vis));
+            vis_type = grid_fast::Element::complex64;
+        }
+    } else if (entry == Entry::degrid && py::isinstance<py::array>(arg(at.vis))) {
+        auto array = py::reinterpret_borrow<py::array>(arg(at.vis));
+        const std::optional<grid_fast::Element> type = complex_type(array);
+        if (type && has_flag(array, py::array::c_style) && has_flag(array, kNpyArrayWriteable)) {
+            vis = array;
+            vis_type = *type;
+        }
+    }
+    if (entry != Entry::uv && !vis) {
+        why = "vis_data does not have a dtype the fast path takes, is not C-contiguous or (degrid) "
+              "is not writable";
+        return std::nullopt;
+    }
+
+    std::optional<py::array> normalization, weight;
+    if (gridder) {
+        normalization = typed<double>(arg(at.normalization));
+        weight = typed<double>(arg(at.weight));
+    }
+    const auto uvw = typed<double>(arg(at.uvw));
+    const auto frequency_coord = typed<double>(arg(at.uvw + 1));
+    const auto frequency_map = typed<i64>(arg(at.uvw + 2));
+    const auto time_map = typed<i64>(arg(at.uvw + 3));
+    const auto pol_map = typed<i64>(arg(at.uvw + 4));
+    const auto cgk = typed<double>(arg(at.cgk));
+    if ((gridder && (!normalization || !weight)) || !uvw || !frequency_coord || !frequency_map ||
+        !time_map || !pol_map || !cgk) {
         why = "an array argument does not have the reference's dtype or is not C-contiguous";
         return std::nullopt;
     }
-    auto n_uv = py::array_t<i64, py::array::c_style | py::array::forcecast>::ensure(bound[10]);
+    auto n_uv =
+        py::array_t<i64, py::array::c_style | py::array::forcecast>::ensure(arg(at.cgk + 1));
     auto delta_lm =
-        py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(bound[11]);
+        py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(arg(at.cgk + 2));
     if (!n_uv || !delta_lm || delta_lm.ndim() != 1 || delta_lm.size() < 2) {
         PyErr_Clear();
         why = "n_uv or delta_lm";
@@ -181,11 +266,12 @@ std::optional<AcceptedGrid> canonical_grid(const py::args& args, const py::dict&
     }
     int ints[4] = {0, 0, 0, 1};  // support, oversampling, interpolation, threads
     for (int i = 0; i < 4; ++i) {
-        if (!bound[12 + i]) continue;
+        const py::handle given = arg(at.cgk + 3 + i);
+        if (!given) continue;
         try {
-            ints[i] = py::cast<int>(bound[12 + i]);
+            ints[i] = py::cast<int>(given);
         } catch (const py::cast_error&) {
-            why = std::string(kGridParameters[12 + i]) + " is not an int";
+            why = std::string(at.names[at.cgk + 3 + i]) + " is not an int";
             return std::nullopt;
         }
     }
@@ -194,10 +280,10 @@ std::optional<AcceptedGrid> canonical_grid(const py::args& args, const py::dict&
     // The shapes: the reference's checks and the ones it leaves out.
     const i64 m_time = grid.shape(0), m_chan = grid.shape(1), m_pol = grid.shape(2),
               m_u = grid.shape(3), m_v = grid.shape(4);
-    if (normalization->ndim() != 3 || normalization->shape(0) != m_time ||
-        normalization->shape(1) != m_chan || normalization->shape(2) != m_pol ||
-        !has_flag(*normalization, kNpyArrayWriteable) ||
-        !has_flag(*normalization, kNpyArrayAligned)) {
+    if (gridder && (normalization->ndim() != 3 || normalization->shape(0) != m_time ||
+                    normalization->shape(1) != m_chan || normalization->shape(2) != m_pol ||
+                    !has_flag(*normalization, kNpyArrayWriteable) ||
+                    !has_flag(*normalization, kNpyArrayAligned))) {
         why = "normalization is not a writable, aligned array of shape grid.shape[:3]";
         return std::nullopt;
     }
@@ -215,7 +301,7 @@ std::optional<AcceptedGrid> canonical_grid(const py::args& args, const py::dict&
         return a.ndim() == 4 && a.shape(0) == n_time && a.shape(1) == n_baseline &&
                a.shape(2) == n_chan && a.shape(3) == n_pol;
     };
-    if (!rows_shape(*vis) || !rows_shape(*weight)) {
+    if ((vis && !rows_shape(*vis)) || (weight && !rows_shape(*weight))) {
         why = "vis_data or weight is not (n_time, n_baseline, n_chan, n_pol)";
         return std::nullopt;
     }
@@ -249,34 +335,65 @@ std::optional<AcceptedGrid> canonical_grid(const py::args& args, const py::dict&
         return static_cast<const unsigned char*>(a.data());
     };
     const auto* dlm = static_cast<const double*>(delta_lm.data());
-    grid_fast::GridCall call{};
-    call.grid = grid.mutable_data();
-    call.grid_type = c64 ? grid_fast::Element::complex64 : grid_fast::Element::complex128;
-    call.normalization = static_cast<double*>(normalization->mutable_data());
-    call.vis = bytes(*vis);
-    call.uvw = bytes(*uvw);
-    call.frequency_coord = bytes(*frequency_coord);
-    call.frequency_map = bytes(*frequency_map);
-    call.time_map = bytes(*time_map);
-    call.pol_map = bytes(*pol_map);
-    call.weight = bytes(*weight);
-    call.cgk_1D = static_cast<const double*>(cgk->data());
-    call.m_time = m_time;
-    call.m_chan = m_chan;
-    call.m_pol = m_pol;
-    call.m_u = m_u;
-    call.m_v = m_v;
-    call.n_time = n_time;
-    call.n_baseline = n_baseline;
-    call.n_chan = n_chan;
-    call.n_pol = n_pol;
-    call.delta_l = dlm[0];
-    call.delta_m = dlm[1];
-    call.support = support;
-    call.oversampling = oversampling;
-    call.interpolation = interpolation;
-    call.threads = threads;
-    return AcceptedGrid{call, {std::move(n_uv), std::move(delta_lm), grid}};
+    Accepted accepted{entry, {}, {}, {std::move(n_uv), std::move(delta_lm)}};
+    if (gridder) {
+        grid_fast::GridCall& call = accepted.grid;
+        call.grid = grid.mutable_data();
+        call.grid_type = *grid_type;
+        call.normalization = static_cast<double*>(normalization->mutable_data());
+        call.vis = vis ? bytes(*vis) : nullptr;
+        call.vis_type = vis_type;
+        call.uvw = bytes(*uvw);
+        call.frequency_coord = bytes(*frequency_coord);
+        call.frequency_map = bytes(*frequency_map);
+        call.time_map = bytes(*time_map);
+        call.pol_map = bytes(*pol_map);
+        call.weight = bytes(*weight);
+        call.cgk_1D = static_cast<const double*>(cgk->data());
+        call.m_time = m_time;
+        call.m_chan = m_chan;
+        call.m_pol = m_pol;
+        call.m_u = m_u;
+        call.m_v = m_v;
+        call.n_time = n_time;
+        call.n_baseline = n_baseline;
+        call.n_chan = n_chan;
+        call.n_pol = n_pol;
+        call.delta_l = dlm[0];
+        call.delta_m = dlm[1];
+        call.support = support;
+        call.oversampling = oversampling;
+        call.interpolation = interpolation;
+        call.threads = threads;
+    } else {
+        grid_fast::DegridCall& call = accepted.degrid;
+        call.grid = grid.data();
+        call.grid_type = *grid_type;
+        call.vis = vis->mutable_data();
+        call.vis_type = vis_type;
+        call.uvw = bytes(*uvw);
+        call.frequency_coord = bytes(*frequency_coord);
+        call.frequency_map = bytes(*frequency_map);
+        call.time_map = bytes(*time_map);
+        call.pol_map = bytes(*pol_map);
+        call.cgk_1D = static_cast<const double*>(cgk->data());
+        call.m_time = m_time;
+        call.m_chan = m_chan;
+        call.m_pol = m_pol;
+        call.m_u = m_u;
+        call.m_v = m_v;
+        call.n_time = n_time;
+        call.n_baseline = n_baseline;
+        call.n_chan = n_chan;
+        call.n_pol = n_pol;
+        call.delta_l = dlm[0];
+        call.delta_m = dlm[1];
+        call.support = support;
+        call.oversampling = oversampling;
+        call.interpolation = interpolation;
+        call.threads = threads;
+    }
+    return accepted;
 }
 
 py::dict stats_dict(const grid_fast::Stats& stats) {
@@ -300,7 +417,7 @@ py::str declined(const py::args&, const py::kwargs&) {
     return kDeclined;
 }
 
-py::tuple grid_blocked(const py::str& entry, const py::args& args, const py::kwargs& kwargs) {
+py::tuple grid_blocked(const py::str& entry_name, const py::args& args, const py::kwargs& kwargs) {
     grid_fast::Tuning tuning;
     py::dict rest;
     for (const auto& [key, value] : kwargs) {
@@ -314,16 +431,38 @@ py::tuple grid_blocked(const py::str& entry, const py::args& args, const py::kwa
     }
     if (tuning.block < 0 || tuning.bands_per_thread < 1)
         throw py::value_error("block must be >= 0 and bands_per_thread >= 1");
-    if (entry.cast<std::string>() != "anti_alias_grid")
-        throw py::value_error("_grid_blocked: entry must be 'anti_alias_grid'");
+    const std::string name = entry_name.cast<std::string>();
+    Entry entry;
+    if (name == "anti_alias_grid") {
+        entry = Entry::grid;
+    } else if (name == "anti_alias_grid_uv_sampling") {
+        entry = Entry::uv;
+    } else if (name == "anti_alias_degrid") {
+        entry = Entry::degrid;
+    } else {
+        throw py::value_error(
+            "_grid_blocked: entry must be 'anti_alias_grid', 'anti_alias_grid_uv_sampling' or "
+            "'anti_alias_degrid'");
+    }
     std::string why;
-    const std::optional<AcceptedGrid> accepted = canonical_grid(args, rest, why);
+    const std::optional<Accepted> accepted = canonical(entry, args, rest, why);
     if (!accepted) throw py::value_error("_grid_blocked: not a canonical call: " + why);
     grid_fast::Stats stats;
     grid_fast::Path path;
     {
         py::gil_scoped_release release;
-        path = grid_fast::grid_call(accepted->call, tuning, &stats);
+        switch (entry) {
+            case Entry::grid:
+                path = grid_fast::grid_call(accepted->grid, tuning, &stats);
+                break;
+            case Entry::uv:
+                path = grid_fast::uv_call(accepted->grid, tuning, &stats);
+                break;
+            case Entry::degrid:
+            default:
+                path = grid_fast::degrid_call(accepted->degrid, tuning, &stats);
+                break;
+        }
     }
     return py::make_tuple(path_name(path), stats_dict(stats));
 }
@@ -346,9 +485,11 @@ PYBIND11_MODULE(_grid_fast_ext, module) {
                "anti_alias_degrid(*args, **kwargs) with the reference's arguments: returns "
                "'declined' (nothing written; the caller runs the reference).");
     module.def("_grid_blocked", &grid_blocked,
-               "Test entry: _grid_blocked('anti_alias_grid', *args, block=0, "
-               "bands_per_thread=2, **kwargs) runs a canonical anti_alias_grid call through "
-               "the fast driver with block length `block` (0: the design's formula) and "
-               "returns (path, stats); raises ValueError for any other call.",
+               "Test entry: _grid_blocked(entry, *args, block=0, bands_per_thread=2, **kwargs) "
+               "runs a canonical call of entry ('anti_alias_grid', "
+               "'anti_alias_grid_uv_sampling' or 'anti_alias_degrid'; a complex64 vis_data of "
+               "anti_alias_grid is widened exactly as it is read) through the fast driver, the "
+               "gridders with block length `block` (0: the design's formula), and returns "
+               "(path, stats); raises ValueError for any other call.",
                py::arg("entry"));
 }

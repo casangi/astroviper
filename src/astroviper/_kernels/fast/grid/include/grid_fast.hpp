@@ -21,7 +21,17 @@
 // So every grid part and every normalization element receives its terms in
 // the reference's order at processing_function_threads = 1, with the same
 // rounded operations on the same operands (DESIGN section 3): the reference's
-// bits, NaN sign and payload aside.
+// bits, NaN sign and payload aside. anti_alias_grid_uv_sampling is the same
+// driver with the weight as the term of the real parts
+// (Kernels::rows_uv_c128 / rows_uv_c64).
+//
+// Degridder (anti_alias_degrid). The samples are taken in chunks of
+// kDegridChunk claimed from one counter; in each chunk, in key order, each
+// sample's centre test, its polarizations' liveness (the current visibility
+// has no NaN part) and, for a sample with a live polarization, its kernel
+// values in a slot of a group; each full group (and the chunk's last) runs
+// Kernels::degrid_<grid>_<vis>, which writes each live visibility once, from
+// its own chains (the reference's at any thread count).
 
 #include <cstdint>
 
@@ -35,21 +45,28 @@ using i64 = std::int64_t;
 // caller runs the reference (its scratch could not be allocated).
 enum class Path { fast, declined };
 
-// The element type of a grid.
+// The element type of a grid or of visibilities.
 enum class Element { complex64, complex128 };
 
-// An anti_alias_grid call the binding accepted. The input arrays are
-// C-contiguous with the reference's dtypes and shapes and are read by memcpy,
-// at any alignment: vis_data (complex128), uvw, frequency_coord and weight
-// (float64), the three maps (int64). grid and normalization are aligned;
-// cgk_1D is aligned (the binding gives an aligned copy of a misaligned one),
-// as the reference's kernel lookup dereferences it. All extents are int64
-// (each within int, which the binding checks).
+// The samples of a degrid chunk (DESIGN section 4.2).
+constexpr i64 kDegridChunk = 1024;
+
+// An anti_alias_grid or anti_alias_grid_uv_sampling call the binding
+// accepted. The input arrays are C-contiguous with the reference's dtypes and
+// shapes and are read by memcpy, at any alignment: vis_data (complex128, or
+// complex64, which is widened exactly to double as it is read: user decision
+// U3, the bits of the reference's own complex128 copy; not read by uv
+// sampling), uvw, frequency_coord and weight (float64), the three maps
+// (int64). grid and normalization are aligned; cgk_1D is aligned (the binding
+// gives an aligned copy of a misaligned one), as the reference's kernel lookup
+// dereferences it. All extents are int64 (each within int, which the binding
+// checks).
 struct GridCall {
     void* grid;  // (m_time, m_chan, m_pol, m_u, m_v), complex64 or complex128
     Element grid_type;
     double* normalization;  // (m_time, m_chan, m_pol)
-    const unsigned char* vis;  // (n_time, n_baseline, n_chan, n_pol)
+    const unsigned char* vis;  // (n_time, n_baseline, n_chan, n_pol); uv sampling: none
+    Element vis_type;
     const unsigned char* uvw;  // (n_time, n_baseline, 3)
     const unsigned char* frequency_coord;  // (n_chan,)
     const unsigned char* frequency_map;    // (n_chan,), values in [0, m_chan)
@@ -62,6 +79,28 @@ struct GridCall {
     double delta_l, delta_m;
     int support, oversampling, interpolation;
     int threads;  // processing_function_threads as given (the bits do not depend on it)
+};
+
+// An anti_alias_degrid call the binding accepted: grid (complex64 or
+// complex128) and vis_data (complex64 or complex128, written in place) at any
+// alignment, read and written by memcpy and sharing no memory; the other
+// arrays as in GridCall.
+struct DegridCall {
+    const void* grid;  // (m_time, m_chan, m_pol, m_u, m_v)
+    Element grid_type;
+    void* vis;  // (n_time, n_baseline, n_chan, n_pol)
+    Element vis_type;
+    const unsigned char* uvw;
+    const unsigned char* frequency_coord;
+    const unsigned char* frequency_map;
+    const unsigned char* time_map;
+    const unsigned char* pol_map;
+    const double* cgk_1D;
+    i64 m_time, m_chan, m_pol, m_u, m_v;
+    i64 n_time, n_baseline, n_chan, n_pol;
+    double delta_l, delta_m;
+    int support, oversampling, interpolation;
+    int threads;
 };
 
 // Test settings of a call (the private entry _grid_blocked): the block length
@@ -98,6 +137,22 @@ i64 block_length(i64 n, int support, i64 n_pol);
 // Runs without the GIL and never throws; declines only when its scratch
 // cannot be allocated, before anything is written.
 Path grid_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept;
+
+// anti_alias_grid_uv_sampling, likewise (call.vis is not read).
+Path uv_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept;
+
+// The bytes of a degrid call's scratch for `workers` workers (DESIGN section
+// 8): the per-channel uv scales and, per worker, kDegridGroup slots of
+// 16 * support + n_pol + 64 bytes (the kernel values, the first cell and the
+// sample index, the liveness; the rest unused).
+i64 degrid_scratch_bytes(int support, i64 n_pol, i64 n_chan, int workers);
+
+// anti_alias_degrid as the reference runs it (at any thread count: every
+// visibility is written once, from its own chains). Runs without the GIL and
+// never throws; declines only when its scratch cannot be allocated, before
+// anything is written. The stats: the chunk length (block), the chunks
+// (blocks) and worker 0's whole time in phase_b_ns.
+Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noexcept;
 
 // The routines of this process's instruction set
 // (astroviper::fast::select_isa of fast/common/isa.hpp), chosen once, at the

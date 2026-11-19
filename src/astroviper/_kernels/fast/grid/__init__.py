@@ -17,11 +17,16 @@ blocks of records, computes each sample's centre test, liveness, terms and
 kernel values (the reference's own ``stencil_kernel_values``) and the
 stencil sums of 16 samples side by side, then adds the block's
 normalization terms and its grid rows in the reference's order, each u row
-of the grid by one owner (``include/grid_fast.hpp``).
+of the grid by one owner (``include/grid_fast.hpp``); uv sampling adds the
+weights to the real parts only, and the imaginary parts keep their bits. The
+degrid takes the samples in chunks, 4 side by side, each visibility from its
+own chains. A complex64 ``vis_data`` of ``anti_alias_grid``, which the
+reference binding converts into a complex128 copy, is read in place and
+widened exactly (user decision U3): the same bits, without the copy.
 
 In this version the three entries decline every call, so a selected
 ``grid=fast`` runs the reference; the private test entry ``_grid_blocked``
-of the extension runs ``anti_alias_grid`` calls through the fast driver.
+of the extension runs calls of the three entries through the fast drivers.
 
 Each declined call is reported to the kernel switch as path ``"declined"``
 for its trace line, and the reference binding then runs with the same

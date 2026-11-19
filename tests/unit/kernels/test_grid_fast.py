@@ -1,4 +1,4 @@
-"""``grid=fast``: the fast gridder against the reference at one thread, bit for bit.
+"""``grid=fast``: the fast gridder and degridder against the reference at one thread, bit for bit.
 
 The oracle is the reference binding called with the same arguments and
 ``processing_function_threads=1`` in the same process. Results are compared
@@ -6,22 +6,38 @@ NaN-aware bitwise (the contract's NaN rule): the same NaN elements (parts), and
 every other element equal as unsigned integers; every input array is
 compared byte for byte (neither writes one).
 
-``anti_alias_grid`` runs through the extension's private test entry
-``_grid_blocked``, which takes the block length R of the records (0: the
-design's formula), so that one call spans many blocks:
+The three entries run through the extension's private test entry
+``_grid_blocked``, which takes the block length R of the gridders' records
+(0: the design's formula), so that one call spans many blocks; the degrid
+takes its samples in chunks of 1,024 and groups of 4:
 
 * ``test_bitwise_cases``: grid-fast's edge suite (70 cases of every kind:
   zero, -0.0 and NaN weights, NaN-heavy uvw, infinite visibilities and
   weights, a NaN in the kernel table, non-injective polarization maps; S in
   {7, 8, 9, 13}, os in {3, 10, 100, 300}, nearest and linear; random initial
-  grids with -0.0 cells and nonzero initial normalizations) and the named
-  edge cases of the shared corpus, on complex64 and complex128 grids, with R
-  in {64, 100, 1000} and the formula's;
+  grids with -0.0 cells, nonzero initial normalizations, degrid visibilities
+  with 5 % NaN current values, 1 to 4 polarizations) and the named edge cases
+  of the shared corpus: ``anti_alias_grid`` and
+  ``anti_alias_grid_uv_sampling`` on complex64 and complex128 grids with R in
+  {64, 100, 1000} and the formula's, ``anti_alias_grid`` with complex64
+  visibilities too (user decision U3: the reference converts them into a
+  complex128 copy, the fast path widens each one exactly as it reads it), and
+  ``anti_alias_degrid`` on every grid x visibility dtype pair;
+* ``test_complex64_vis_widened`` (U3): complex64 visibilities with quiet and
+  signalling NaN parts, signed zeros, subnormals and extremes: the bits of the
+  reference called with the same complex64 array, which are those of the
+  reference called with its exact complex128 widening; the array is not
+  written;
+* ``test_degrid_groups``: 1 to 5 polarizations (pairs of polarizations, then
+  a single one) over three chunks whose last groups are partial;
+* ``test_uv_imag_bits``: uv sampling never changes the bits of an imaginary
+  part, whatever they are (random bit patterns, quiet and signalling NaN
+  payloads, infinities, -0.0, subnormals);
 * ``test_signed_zero_untouched``: a grid of -0.0 keeps -0.0 in every cell
-  that no live stencil touches;
+  that no live stencil touches (uv sampling: in every imaginary part);
 * ``test_normalization_nan_inf``: NaN and infinite normalizations (a zero
   table with infinite weights, a NaN table entry, weights of +-inf) exactly
-  where the reference has them;
+  where the reference has them, for both gridder entries;
 * ``test_isa_invariance``: the same calls in subprocesses with the default
   instruction set and with ``ASTROVIPER_KERNELS_ISA=generic`` give the same
   bits, and ``ISA`` names the instruction set.
@@ -45,10 +61,34 @@ from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import
     _anti_alias_grid_ext as reference,
 )
 
-ENTRY = "anti_alias_grid"
+GRID, UV, DEGRID = gc.ENTRIES
 DTYPES = {"c64": np.complex64, "c128": np.complex128}
-#: The block lengths: 0 is the formula of DESIGN section 4.1.
+#: The block lengths of the gridders: 0 is the formula of DESIGN section 4.1.
 BLOCKS = {"R64": 64, "R100": 100, "R1000": 1000, "Rformula": 0}
+#: The samples of a degrid chunk and of a degrid group (DESIGN section 4.2).
+CHUNK, GROUP = 1024, 4
+
+#: The calls of ``test_bitwise_cases``: (entry, grid dtype, vis dtype, block).
+VARIANTS = [
+    pytest.param((GRID, g, "c128", BLOCKS[b]), id=f"grid-{g}-{b}")
+    for g in DTYPES
+    for b in BLOCKS
+]
+VARIANTS += [
+    pytest.param((GRID, g, "c64", BLOCKS[b]), id=f"grid-{g}-vis_c64-{b}")
+    for g in DTYPES
+    for b in BLOCKS
+]
+VARIANTS += [
+    pytest.param((UV, g, None, BLOCKS[b]), id=f"uv-{g}-{b}")
+    for g in DTYPES
+    for b in BLOCKS
+]
+VARIANTS += [
+    pytest.param((DEGRID, g, v, None), id=f"degrid-{g}-vis_{v}")
+    for g in DTYPES
+    for v in DTYPES
+]
 
 CASES = [
     pytest.param(("suite", seed, kind), id=f"{kind}-{seed}")
@@ -64,7 +104,7 @@ def _case(spec):
 
 
 def expected_block(n, support, n_pol, block):
-    """The block length the driver takes: ``min(n, block)``, or the formula
+    """The block length the gridders take: ``min(n, block)``, or the formula
     ``min(n, clamp(2^20 // b, 256, 65,536))`` with b bytes per record."""
     if block:
         return min(n, block)
@@ -72,50 +112,247 @@ def expected_block(n, support, n_pol, block):
     return min(n, min(max(2**20 // b, 256), 65536))
 
 
-def run_both(case, grid_dtype, block):
+def run_both(case, entry, grid_dtype, vis_dtype=np.complex128, block=0):
     """The reference call (at one thread) and the fast one of ``case``:
     ``(reference call, fast call, path, stats)``."""
-    ref_call = case.call(ENTRY, grid_dtype)
-    fast_call = case.call(ENTRY, grid_dtype)
+    ref_call = case.call(entry, grid_dtype, vis_dtype)
+    fast_call = case.call(entry, grid_dtype, vis_dtype)
+    return run_calls(ref_call, fast_call, block)
+
+
+def run_calls(ref_call, fast_call, block=0):
+    """Runs ``ref_call`` on the reference and ``fast_call`` through
+    ``_grid_blocked``: ``(ref_call, fast_call, path, stats)``."""
+    entry = ref_call.entry
     with np.errstate(all="ignore"):
-        ref_call.run(reference.anti_alias_grid)
+        ref_call.run(getattr(reference, entry))
     path, stats = ext._grid_blocked(
-        ENTRY, *fast_call.args, block=block, **fast_call.kwargs
+        entry, *fast_call.args, block=block, **fast_call.kwargs
     )
     return ref_call, fast_call, path, stats
 
 
 def assert_same(ref_call, fast_call):
-    """Grid and normalization NaN-aware bitwise, every other array byte for
+    """The written arrays NaN-aware bitwise, every other array byte for
     byte."""
-    for name in ("grid", "normalization"):
+    written = gc.WRITTEN[ref_call.entry]
+    for name in written:
         a, b = ref_call.values[name], fast_call.values[name]
         assert gc.same_bits(a, b, nan_payload=False), name
     for name, a in ref_call.arrays().items():
-        if name not in ("grid", "normalization"):
+        if name not in written:
             assert gc.same_bits(a, fast_call.arrays()[name]), name
 
 
-@pytest.mark.parametrize("block", list(BLOCKS.values()), ids=list(BLOCKS))
-@pytest.mark.parametrize("grid_dtype", list(DTYPES.values()), ids=list(DTYPES))
+def assert_stats(case, entry, block, stats):
+    """The stats of a one-thread call: the gridders' block length, blocks,
+    band and scratch (the uv scales and R records), or the degrid's chunks and
+    scratch (the uv scales and 4 group slots)."""
+    n, n_pol, S = case.samples, case.pol_map.size, case.support
+    n_chan = case.frequency_map.size
+    assert stats["threads"] == 1
+    if entry == DEGRID:
+        assert stats["R"] == CHUNK and stats["blocks"] == -(-n // CHUNK)
+        assert stats["bands"] == 0
+        assert stats["scratch_bytes"] == 16 * n_chan + GROUP * (16 * S + n_pol + 64)
+        return
+    R = expected_block(n, S, n_pol, block)
+    assert stats["bands"] == 1
+    assert stats["R"] == R and stats["blocks"] == -(-n // R)
+    assert stats["scratch_bytes"] == 16 * n_chan + R * (16 + 16 * S + 25 * n_pol)
+
+
+@pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize("spec", CASES)
-def test_bitwise_cases(spec, grid_dtype, block):
+def test_bitwise_cases(spec, variant):
+    entry, grid, vis, block = variant
     case = _case(spec)
-    ref_call, fast_call, path, stats = run_both(case, grid_dtype, block)
+    ref_call, fast_call, path, stats = run_both(
+        case, entry, DTYPES[grid], DTYPES[vis or "c128"], block or 0
+    )
     assert path == "fast"
     assert_same(ref_call, fast_call)
-    n, n_pol = case.samples, case.pol_map.size
-    R = expected_block(n, case.support, n_pol, block)
-    assert stats["threads"] == 1 and stats["bands"] == 1
-    assert stats["R"] == R and stats["blocks"] == -(-n // R)
-    assert stats["scratch_bytes"] == 16 * case.frequency_map.size + R * (
-        16 + 16 * case.support + 25 * n_pol
+    assert_stats(case, entry, block or 0, stats)
+
+
+# ------------------------------------------------------------------- U3 vis
+def _c64_vis(case):
+    """``case.vis`` as complex64, with float32 specials in its parts: quiet
+    and signalling NaNs (either sign, with payloads), +-0, subnormals, the
+    largest finite values and +-inf."""
+    with np.errstate(all="ignore"):
+        vis = case.vis.astype(np.complex64)
+    specials = np.array(
+        [
+            0x7FC00000,  # quiet NaN
+            0xFFC00123,  # negative quiet NaN with a payload
+            0x7F800001,  # signalling NaN
+            0xFFA00ABC,  # negative signalling NaN with a payload
+            0x00000000,
+            0x80000000,  # -0.0
+            0x00000001,  # the smallest subnormal
+            0x807FFFFF,  # the largest negative subnormal
+            0x7F7FFFFF,  # the largest float
+            0xFF800000,  # -inf
+        ],
+        np.uint32,
     )
+    parts = vis.view(np.uint32).reshape(-1)
+    for i, value in enumerate(specials):
+        parts[3 * i :: 3 * len(specials)] = value  # real and imaginary parts in turn
+    return vis
 
 
-def _touched(case):
+@pytest.mark.parametrize("block", [64, 0], ids=["R64", "Rformula"])
+@pytest.mark.parametrize("grid_dtype", list(DTYPES.values()), ids=list(DTYPES))
+@pytest.mark.parametrize("kind", ["base", "mixed", "nan_heavy"])
+def test_complex64_vis_widened(kind, grid_dtype, block):
+    """U3: a complex64 ``vis_data`` of ``anti_alias_grid`` gives the bits of
+    the reference called with the same array (which pybind11 converts into a
+    complex128 copy), which are those of the reference called with the exact
+    widening ``vis.astype(complex128)``; the fast path reads the array in
+    place and does not write it."""
+    case = gc.random_case(
+        20261122,
+        kind,
+        support=9,
+        oversampling=300,
+        interpolation=1,
+        plane=(64, 64),
+        rows=(3, 40, 3, 3),
+    )
+    vis = _c64_vis(case)
+    calls = [case.call(GRID, grid_dtype, np.complex64) for _ in range(3)]
+    for call in calls:
+        call.values["vis_data"] = vis.copy()
+    with np.errstate(all="ignore"):
+        calls[2].values["vis_data"] = vis.astype(np.complex128)
+        calls[2].run(reference.anti_alias_grid)
+    ref_call, fast_call, path, _ = run_calls(calls[0], calls[1], block)
+    assert path == "fast"
+    assert_same(ref_call, fast_call)
+    assert gc.same_bits(fast_call.values["vis_data"], vis)
+    for name in gc.WRITTEN[GRID]:
+        assert gc.same_bits(ref_call.values[name], calls[2].values[name]), name
+    added = gc.bits(fast_call.values["grid"]) != gc.bits(case.grid.astype(grid_dtype))
+    assert added.sum() > 100
+
+
+# ------------------------------------------------------------------ degrid
+@pytest.mark.parametrize(
+    "pair",
+    [(g, v) for g in DTYPES for v in DTYPES],
+    ids=[f"{g}-vis_{v}" for g in DTYPES for v in DTYPES],
+)
+@pytest.mark.parametrize("n_pol", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("kind", ["base", "nan_heavy"])
+def test_degrid_groups(kind, n_pol, pair):
+    """1 to 5 polarizations (passes over pairs, then a single one) over
+    2,700 samples, three chunks of at most 1,024: groups of 4 samples and the
+    partial last group of each chunk, its padded slots never written."""
+    case = gc.random_case(
+        20261123 + n_pol,
+        kind,
+        support=7,
+        oversampling=100,
+        interpolation=1,
+        plane=(64, 64),
+        rows=(3, 300, 3, n_pol),
+    )
+    ref_call, fast_call, path, stats = run_both(
+        case, DEGRID, DTYPES[pair[0]], DTYPES[pair[1]]
+    )
+    assert path == "fast"
+    assert_same(ref_call, fast_call)
+    assert_stats(case, DEGRID, 0, stats)
+    assert stats["blocks"] == 3
+    vis = fast_call.values["vis_data"]
+    initial = case.model_vis.astype(vis.dtype)
+    written = gc.bits(vis) != gc.bits(initial)
+    assert written.any() and not written.all()
+
+
+# ----------------------------------------------------------- uv imaginary bits
+#: Imaginary parts with special bits: quiet and signalling NaNs (either sign,
+#: with payloads), +-inf, -0.0 and subnormals.
+SPECIAL_BITS = {
+    np.float64: [
+        0x7FF8000000000000,
+        0x7FF8DEADBEEF0001,
+        0xFFF8000000000123,
+        0x7FF0000000000001,
+        0x7FF4000000000000,
+        0xFFF0000000000ABC,
+        0x7FF0000000000000,
+        0xFFF0000000000000,
+        0x8000000000000000,
+        0x0000000000000001,
+        0x800FFFFFFFFFFFFF,
+    ],
+    np.float32: [
+        0x7FC00000,
+        0x7FC0BEEF,
+        0xFFC00123,
+        0x7F800001,
+        0x7FA00000,
+        0xFF800ABC,
+        0x7F800000,
+        0xFF800000,
+        0x80000000,
+        0x00000001,
+        0x807FFFFF,
+    ],
+}
+
+
+@pytest.mark.parametrize("block", [64, 0], ids=["R64", "Rformula"])
+@pytest.mark.parametrize("grid_dtype", list(DTYPES.values()), ids=list(DTYPES))
+@pytest.mark.parametrize("kind", ["base", "mixed"])
+def test_uv_imag_bits(kind, grid_dtype, block):
+    """A 32 x 32 grid whose imaginary parts hold random bit patterns and, in
+    every third cell, quiet or signalling NaNs, infinities, -0.0 or
+    subnormals: after uv sampling every imaginary part has its bits, in the
+    reference and in the fast path, and the real parts and normalizations are
+    the reference's."""
+    case = gc.random_case(
+        20261121,
+        kind,
+        support=7,
+        oversampling=100,
+        interpolation=1,
+        plane=(32, 32),
+        rows=(2, 40, 3, 2),
+    )
+    part = np.dtype(grid_dtype).type(0).real.dtype.type
+    uint = {np.float64: np.uint64, np.float32: np.uint32}[part]
+    rng = np.random.default_rng(31)
+    shape = case.grid.shape
+    imag = rng.integers(0, np.iinfo(uint).max, shape, dtype=uint, endpoint=True)
+    specials = np.array(SPECIAL_BITS[part], uint)
+    flat = imag.reshape(-1)
+    flat[::3] = np.resize(specials, flat[::3].size)
+    grid = np.empty(shape, grid_dtype)
+    parts = grid.view(uint).reshape(*shape, 2)
+    parts[..., 0] = rng.standard_normal(shape).astype(part).view(uint)
+    parts[..., 1] = imag
+    ref_call, fast_call = case.call(UV, grid_dtype), case.call(UV, grid_dtype)
+    ref_call.values["grid"], fast_call.values["grid"] = grid.copy(), grid.copy()
+    ref_call, fast_call, path, _ = run_calls(ref_call, fast_call, block)
+    assert path == "fast"
+    assert_same(ref_call, fast_call)
+    for call in (ref_call, fast_call):
+        after = call.values["grid"].view(uint).reshape(*shape, 2)
+        assert np.array_equal(after[..., 1], imag)
+    changed = (
+        fast_call.values["grid"].view(uint).reshape(*shape, 2)[..., 0] != parts[..., 0]
+    )
+    assert changed.sum() > 100
+
+
+# --------------------------------------------------------------- signed zero
+def _touched(case, entry):
     """Whether each grid cell lies in the stencil of a live (sample,
-    polarization) of ``anti_alias_grid`` (the geometry oracle)."""
+    polarization) of the gridder ``entry`` (the geometry oracle)."""
     m_time, m_chan, m_pol, m_u, m_v = case.grid.shape
     S = case.support
     g = gc.geometry(
@@ -129,7 +366,7 @@ def _touched(case):
         case.cgk_1D,
     )
     n_pol = case.pol_map.size
-    pairs, pols = np.nonzero(gc.live(ENTRY, g, n_pol, case.vis, case.weight))
+    pairs, pols = np.nonzero(gc.live(entry, g, n_pol, case.vis, case.weight))
     samples = g.index[pairs]
     t = samples // (g.n_baseline * g.n_chan)
     ch = samples % g.n_chan
@@ -150,9 +387,11 @@ def _touched(case):
 @pytest.mark.parametrize("block", [64, 0], ids=["R64", "Rformula"])
 @pytest.mark.parametrize("grid_dtype", list(DTYPES.values()), ids=list(DTYPES))
 @pytest.mark.parametrize("kind", ["base", "zero_weights", "mixed"])
-def test_signed_zero_untouched(kind, grid_dtype, block):
+@pytest.mark.parametrize("entry", [GRID, UV], ids=["grid", "uv"])
+def test_signed_zero_untouched(entry, kind, grid_dtype, block):
     """A grid and normalization of -0.0: the cells outside every live stencil
-    keep -0.0 in both parts, and the others are the reference's."""
+    keep -0.0 in both parts (uv sampling: every imaginary part keeps it), and
+    the others are the reference's."""
     case = gc.random_case(
         20261120,
         kind,
@@ -164,15 +403,17 @@ def test_signed_zero_untouched(kind, grid_dtype, block):
     )
     case.grid[...] = complex(-0.0, -0.0)
     case.normalization[...] = -0.0
-    ref_call, fast_call, path, _ = run_both(case, grid_dtype, block)
+    ref_call, fast_call, path, _ = run_both(case, entry, grid_dtype, block=block)
     assert path == "fast"
     assert_same(ref_call, fast_call)
-    touched = _touched(case)
+    touched = _touched(case, entry)
     assert touched.any() and not touched.all()
     grid = fast_call.values["grid"]
     negative_zero = gc.bits(np.array([-0.0], grid.real.dtype))[0]
     for part in (grid.real, grid.imag):
         assert np.all(gc.bits(part[~touched]) == negative_zero)
+    if entry == UV:
+        assert np.all(gc.bits(grid.imag) == negative_zero)
 
 
 def _nonfinite_case(name):
@@ -221,11 +462,12 @@ def _nonfinite_case(name):
 @pytest.mark.parametrize("block", [64, 0], ids=["R64", "Rformula"])
 @pytest.mark.parametrize("grid_dtype", list(DTYPES.values()), ids=list(DTYPES))
 @pytest.mark.parametrize("name", ["zero_table", "nan_table", "inf_weights"])
-def test_normalization_nan_inf(name, grid_dtype, block):
+@pytest.mark.parametrize("entry", [GRID, UV], ids=["grid", "uv"])
+def test_normalization_nan_inf(entry, name, grid_dtype, block):
     """The normalization terms weight * norm are added for every live sample,
     NaN or infinite: NaN and +-inf exactly where the reference has them."""
     case = _nonfinite_case(name)
-    ref_call, fast_call, path, _ = run_both(case, grid_dtype, block)
+    ref_call, fast_call, path, _ = run_both(case, entry, grid_dtype, block=block)
     assert path == "fast"
     assert_same(ref_call, fast_call)
     norm = fast_call.values["normalization"][0, :, 0]
@@ -257,15 +499,19 @@ def digest(a):
     bits[np.isnan(parts)] = 0
     return hashlib.sha256(bits.tobytes()).hexdigest()
 
+c64, c128 = np.complex64, np.complex128
+variants = [(gc.ENTRIES[0], g, v) for g in (c64, c128) for v in (c128, c64)]
+variants += [(gc.ENTRIES[1], g, c128) for g in (c64, c128)]
+variants += [(gc.ENTRIES[2], g, v) for g in (c64, c128) for v in (c64, c128)]
 out = {}
 for spec in json.loads(sys.argv[2]):
     case = gc.fast_edge_case(*spec[1:]) if spec[0] == "suite" else gc.edge_case(spec[1])
-    for dtype in (np.complex64, np.complex128):
-        call = case.call("anti_alias_grid", dtype)
-        path, _ = ext._grid_blocked("anti_alias_grid", *call.args, block=100, **call.kwargs)
+    for entry, grid_dtype, vis_dtype in variants:
+        call = case.call(entry, grid_dtype, vis_dtype)
+        path, _ = ext._grid_blocked(entry, *call.args, block=100, **call.kwargs)
         assert path == "fast"
-        key = "/".join(map(str, spec)) + "/" + np.dtype(dtype).name
-        out[key] = [digest(call.values["grid"]), digest(call.values["normalization"])]
+        key = "/".join(map(str, [*spec, entry, np.dtype(grid_dtype).name, np.dtype(vis_dtype).name]))
+        out[key] = [digest(call.values[name]) for name in gc.WRITTEN[entry]]
 print(json.dumps({"isa": ISA, "digests": out}))
 """
 
@@ -280,11 +526,11 @@ def _has_avx2():
 
 
 def test_isa_invariance(run_python):
-    """Every suite case and named edge case at R = 100 on both grid dtypes:
-    the bits (NaN-aware) of the default instruction set equal those of
-    ``ASTROVIPER_KERNELS_ISA=generic``, each in its own process, and ``ISA``
-    is ``"avx2"`` where the CPU has it (``"generic"`` else) and ``"generic"``
-    under the override."""
+    """Every suite case and named edge case at R = 100, through every entry
+    and dtype of ``test_bitwise_cases``: the bits (NaN-aware) of the default
+    instruction set equal those of ``ASTROVIPER_KERNELS_ISA=generic``, each in
+    its own process, and ``ISA`` is ``"avx2"`` where the CPU has it
+    (``"generic"`` else) and ``"generic"`` under the override."""
     specs = [list(spec) for spec in (p.values[0] for p in CASES)]
     root = str(Path(__file__).parents[3])
     results = {}
@@ -296,5 +542,5 @@ def test_isa_invariance(run_python):
         results[name] = json.loads(out.strip().splitlines()[-1])
     assert results["generic"]["isa"] == "generic"
     assert results["default"]["isa"] == ("avx2" if _has_avx2() else "generic")
-    assert len(results["default"]["digests"]) == 2 * len(specs)
+    assert len(results["default"]["digests"]) == 10 * len(specs)
     assert results["default"]["digests"] == results["generic"]["digests"]

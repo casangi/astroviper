@@ -21,7 +21,8 @@ namespace {
 }  // namespace
 
 grid_fast::Kernels grid_fast::avx2_kernels() {
-    return {"avx2", stencil_sums16, rows_c128, rows_c64};
+    return {"avx2",           stencil_sums16,  rows_c128,       rows_c64,      rows_uv_c128,
+            rows_uv_c64,      degrid_c128_c128, degrid_c128_c64, degrid_c64_c128, degrid_c64_c64};
 }
 
 #endif  // defined(GRID_FAST_AVX2)
