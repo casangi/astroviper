@@ -158,7 +158,8 @@ def _records(trace_dir, since):
 #: ran the reference behind the fast entry's checks: parity evidence, not an
 #: execution of the fast kernel (path B joins ``"S"`` here when it lands). A
 #: ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
-#: on the CPU.
+#: on the CPU. ``grid=ref1`` reports no path: each of its calls executes it, on
+#: path ``"ref1"``.
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S",),
     ("hogbom", "gpu"): ("gpu",),

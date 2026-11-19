@@ -19,6 +19,7 @@ from tests.unit.kernels.conftest import (
     SELF_HOOKED,
     SHIMS,
     TINY_FFT,
+    TINY_GRID,
     TINY_HOGBOM,
 )
 
@@ -153,7 +154,8 @@ def test_same_footprint_as_hook_stripped_shims(run_python):
 def test_trace_alone_hooks_nothing(run_python, tmp_path):
     """``ASTROVIPER_KERNELS_TRACE`` without ``ASTROVIPER_KERNELS`` traces nothing."""
     trace = tmp_path / "trace"
-    calls = TINY_HOGBOM + TINY_FFT + "\ntiny_hogbom()\ntiny_fft()\n"
+    calls = TINY_HOGBOM + TINY_FFT + TINY_GRID
+    calls += "\ntiny_hogbom()\ntiny_fft()\ntiny_grid()\n"
     out = run_python("-c", calls + IDENTITY, ASTROVIPER_KERNELS_TRACE=str(trace))
     result = json.loads(out.strip().splitlines()[-1])
     assert result.pop("switch_imported") is False

@@ -30,6 +30,11 @@ SHIMS = {
         "_aspclean_ext",
         ("clean", "clean_cube"),
     ),
+    "grid": (
+        f"{_IMAGING}.gridders.anti_alias_grid_cpp",
+        "_anti_alias_grid_ext",
+        ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
+    ),
 }
 
 #: kernel -> (module, hooked entries, modules that import the entries by
@@ -47,7 +52,7 @@ SELF_HOOKED = {
 HOOK = 'if __import__("os").environ.get("ASTROVIPER_KERNELS"):'
 
 #: Selection that installs every hook and runs the reference everywhere.
-ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref"
+ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref"
 
 #: Source of ``tiny_hogbom()``: one small ``hogbom.clean_cube`` call through the
 #: shim, for subprocesses and Dask workers.
@@ -83,6 +88,33 @@ def tiny_fft():
     plane = np.zeros((8, 8))
     plane[4, 4] = 1.0
     return fft.ifft_uv_to_lm(fft.fft_lm_to_uv(plane))
+"""
+
+
+#: Source of ``tiny_grid()``: one call of each gridder entry through the shim,
+#: of one sample at the centre of a 16 x 16 grid.
+TINY_GRID = """
+def tiny_grid():
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders import (
+        anti_alias_grid_cpp as gridder,
+    )
+
+    grid = np.zeros((1, 1, 1, 16, 16), np.complex128)
+    normalization = np.zeros((1, 1, 1))
+    vis, weight = np.ones((1, 1, 1, 1), np.complex128), np.ones((1, 1, 1, 1))
+    # uvw, the frequency, its map, and the time and pol maps
+    axes = (np.zeros((1, 1, 3)), np.array([1.0e9]), *[np.zeros(1, np.int64)] * 3)
+    kernel = np.linspace(1.0, 0.0, 400)  # oversampling * (support // 2 + 1)
+    # n_uv, delta_lm, support and oversampling
+    plane = (np.array([16, 16]), np.array([1.0e-3, 1.0e-3]), 7, 100)
+    gridder.anti_alias_grid(grid, normalization, vis, *axes, weight, kernel, *plane)
+    gridder.anti_alias_grid_uv_sampling(
+        grid.copy(), normalization.copy(), *axes, weight, kernel, *plane
+    )
+    gridder.anti_alias_degrid(grid, vis, *axes, kernel, *plane)
+    return grid, normalization, vis
 """
 
 

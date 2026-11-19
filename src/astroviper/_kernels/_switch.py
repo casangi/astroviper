@@ -27,7 +27,7 @@ TRACE_ENV = "ASTROVIPER_KERNELS_TRACE"
 #: Every implementation name the grammar knows.
 IMPLEMENTATIONS = ("ref", "fast", "gpu", "ref1")
 #: Kernel names that are planned but not hooked yet; selecting one is an error.
-RESERVED = ("grid", "pol", "dft_image", "mtmfs", "vis", "ring", "psf_fit", "pb")
+RESERVED = ("pol", "dft_image", "mtmfs", "vis", "ring", "psf_fit", "pb")
 
 _IMAGING = "astroviper.processing_functions.imaging"
 
@@ -37,6 +37,7 @@ _ENTRIES = {
     "hogbom": ("clean_cube", "clean_cube_many_threads"),
     "asp": ("clean", "clean_cube"),
     "fft": ("ifft_uv_to_lm", "fft_lm_to_uv"),
+    "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: hooks them, which is then their shim (the others' shims are the packages of
@@ -65,6 +66,10 @@ _REGISTRY = {
     "fft": {
         "ref": f"{_IMAGING}.fft_normalize_anti_alias_gridder",
         "gpu": "astroviper._kernels.gpu.fft",
+    },
+    "grid": {
+        "ref": f"{_IMAGING}.gridders.anti_alias_grid_cpp._anti_alias_grid_ext",
+        "ref1": "astroviper._kernels.fast.grid_ref1",
     },
 }
 

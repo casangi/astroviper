@@ -98,6 +98,20 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
     assert kernels_plugin._executed(record, {"fft": "gpu"}) is executed
 
 
+@pytest.mark.parametrize(
+    "name, executed, foreign",
+    [("ref1", True, {}), ("ref", False, {("grid", "ref"): 1})],
+)
+def test_grid_ref1_executes_on_its_name(name, executed, foreign):
+    """grid=ref1 reports no path, so its calls execute on path "ref1"; a
+    grid=ref call in a grid=ref1 session ran another selection."""
+    record = _record(15.0, impl=name, entry="anti_alias_grid")
+    record["kernel"] = "grid"
+    selection = {"grid": "ref1"}
+    assert kernels_plugin._executed(record, selection) is executed
+    assert summarize([record], selection, selection, INTERVALS, set())[2] == foreign
+
+
 def _dft(path, error=None):
     """A ``dft=fast`` record of the file running at t = 15."""
     record = {"kernel": "dft", "entry": "dft_predict", "impl": "fast", "path": path}

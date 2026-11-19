@@ -13,7 +13,11 @@ imported and nothing can switch later in that process.
     ``<impl>`` (or ``*=<impl>``) selects ``<impl>`` for every kernel that has
     it; ``<kernel>=<impl>`` for one kernel; unnamed kernels stay ``ref``.
     So a bare ``gpu`` selects ``hogbom=gpu`` and, since ``fft=gpu`` exists,
-    ``fft=gpu`` too (``gpu,fft=ref`` keeps the transforms on the CPU).
+    ``fft=gpu`` too (``gpu,fft=ref`` keeps the transforms on the CPU), and a
+    bare ``ref1`` selects ``grid=ref1``. A bare token takes in every kernel
+    that registers its implementation, later ones included, so it selects
+    more as implementations land; a selection that must stay the same names
+    its kernels (``fast,hogbom=gpu,fft=gpu,grid=ref``).
     ``ref`` installs the wrappers but runs the reference (the overhead
     control). Anything invalid raises ``ValueError`` naming the options.
     ``python -m astroviper._kernels --check`` validates the value and imports
@@ -30,12 +34,22 @@ kernel      entries                           implementations
 ``asp``     ``clean``, ``clean_cube``         ``ref``, ``fast``
 ``fft``     ``ifft_uv_to_lm``,                ``ref``, ``gpu``
             ``fft_lm_to_uv``
+``grid``    ``anti_alias_grid``,              ``ref``, ``ref1``
+            ``anti_alias_grid_uv_sampling``,
+            ``anti_alias_degrid``
 ==========  ================================  ===============
 
 The ``fft`` entries are the uv <-> lm transforms of
 ``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``, which
 hooks its own two functions: its callers there (the image, PSF and model
-transforms) and in ``feather.py`` call them by these names.
+transforms) and in ``feather.py`` call them by these names. The ``grid``
+entries are those of the gridder shim, ``gridders/anti_alias_grid_cpp``.
+
+``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
+``processing_function_threads=1``, whatever the caller passes: its grids and
+normalizations do not change with the thread count nor from run to run, as
+the reference's do at more than one thread, and it runs at the speed of one
+thread.
 
 With ``hogbom=fast`` a call may put several threads on one plane, where the
 reference ``clean_cube`` runs one per plane, and it never starts more threads

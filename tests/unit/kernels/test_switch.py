@@ -28,7 +28,13 @@ from astroviper._kernels._switch import ENV, RESERVED, TRACE_ENV, dispatch, impl
 from astroviper.processing_functions.imaging.deconvolvers.hogbom import _hogbom_ext
 from tests.unit.kernels.conftest import ALL_REF, SELF_HOOKED, SHIMS
 
-ALL_REFERENCE = {"dft": "ref", "hogbom": "ref", "asp": "ref", "fft": "ref"}
+ALL_REFERENCE = {
+    "dft": "ref",
+    "hogbom": "ref",
+    "asp": "ref",
+    "fft": "ref",
+    "grid": "ref",
+}
 
 
 def clean_cube(*args, **kwargs):
@@ -85,42 +91,57 @@ def _hogbom_inputs():
 
 @pytest.mark.parametrize(
     "value",
-    ["", "ref", " Ref ", "*=ref", "dft=ref, HOGBOM = ref,asp=ref", "ref,dft=ref"],
+    [
+        "",
+        "ref",
+        " Ref ",
+        "*=ref",
+        "dft=ref, HOGBOM = ref,asp=ref",
+        "ref,dft=ref",
+        "grid=ref",
+        "ref1,ref",
+    ],
 )
 def test_reference_selections(value):
     assert parse(value) == ALL_REFERENCE
 
 
 @pytest.mark.parametrize(
-    "value, dft, hogbom, asp, fft",
+    "value, dft, hogbom, asp, fft, grid",
     [
-        ("fast", "fast", "fast", "fast", "ref"),
-        ("*=FAST", "fast", "fast", "fast", "ref"),
-        ("hogbom=fast", "ref", "fast", "ref", "ref"),
-        ("fast,hogbom=ref", "fast", "ref", "fast", "ref"),
-        ("hogbom=ref,fast", "fast", "fast", "fast", "ref"),
-        ("ref,hogbom=fast,dft=ref", "ref", "fast", "ref", "ref"),
-        ("fast,dft=ref", "ref", "fast", "fast", "ref"),
-        ("asp=fast", "ref", "ref", "fast", "ref"),
-        ("fast,asp=ref", "fast", "fast", "ref", "ref"),
-        ("gpu", "ref", "gpu", "ref", "gpu"),
-        ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref"),
-        ("fft=gpu", "ref", "ref", "ref", "gpu"),
-        ("gpu,fft=ref", "ref", "gpu", "ref", "ref"),
-        ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu"),
+        ("fast", "fast", "fast", "fast", "ref", "ref"),
+        ("*=FAST", "fast", "fast", "fast", "ref", "ref"),
+        ("hogbom=fast", "ref", "fast", "ref", "ref", "ref"),
+        ("fast,hogbom=ref", "fast", "ref", "fast", "ref", "ref"),
+        ("hogbom=ref,fast", "fast", "fast", "fast", "ref", "ref"),
+        ("ref,hogbom=fast,dft=ref", "ref", "fast", "ref", "ref", "ref"),
+        ("fast,dft=ref", "ref", "fast", "fast", "ref", "ref"),
+        ("asp=fast", "ref", "ref", "fast", "ref", "ref"),
+        ("fast,asp=ref", "fast", "fast", "ref", "ref", "ref"),
+        ("gpu", "ref", "gpu", "ref", "gpu", "ref"),
+        ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref", "ref"),
+        ("fft=gpu", "ref", "ref", "ref", "gpu", "ref"),
+        ("gpu,fft=ref", "ref", "gpu", "ref", "ref", "ref"),
+        ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu", "ref"),
+        ("grid=ref1", "ref", "ref", "ref", "ref", "ref1"),
+        ("ref1", "ref", "ref", "ref", "ref", "ref1"),
+        ("*=ref1,grid=ref", "ref", "ref", "ref", "ref", "ref"),
+        ("fast,ref1", "fast", "fast", "fast", "ref", "ref1"),
+        ("GRID = Ref1,gpu", "ref", "gpu", "ref", "gpu", "ref1"),
+        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast", "gpu", "fast", "gpu", "ref"),
     ],
 )
 def test_defaults_overrides_and_later_tokens_win(
-    fake_fast, value, dft, hogbom, asp, fft
+    fake_fast, value, dft, hogbom, asp, fft, grid
 ):
-    expected = {"dft": dft, "hogbom": hogbom, "asp": asp, "fft": fft}
+    expected = {"dft": dft, "hogbom": hogbom, "asp": asp, "fft": fft, "grid": grid}
     assert parse(value) == expected
 
 
 @pytest.mark.parametrize(
     "value, message",
     [
-        ("dtf=ref", "unknown kernel 'dtf'; kernels: asp, dft, fft, hogbom"),
+        ("dtf=ref", "unknown kernel 'dtf'; kernels: asp, dft, fft, grid, hogbom"),
         (
             "dft=fsat",
             "unknown implementation 'fsat'; implementations: fast, gpu, ref, ref1",
@@ -134,8 +155,8 @@ def test_defaults_overrides_and_later_tokens_win(
             "fft=fast",
             "'fft' has no implementation 'fast'; its implementations: gpu, ref",
         ),
-        ("ref1", "no kernel implements 'ref1' yet"),
         ("dft=ref:avx2", "variants (':...') are not supported"),
+        ("grid=ref1:t1", "variants (':...') are not supported"),
         ("ref:x", "variants (':...') are not supported"),
         *[(f"{k}=ref", f"kernel {k!r} is reserved") for k in RESERVED],
         *[
@@ -158,6 +179,18 @@ def test_invalid_selections_raise(value, message):
         parse(value)
 
 
+def test_a_bare_implementation_that_no_kernel_registers_raises(monkeypatch):
+    """Every implementation name has a kernel now (``ref1``: ``grid``), so the
+    error is shown with ``grid=ref1`` taken out of the registry."""
+    monkeypatch.delitem(_switch._REGISTRY["grid"], "ref1")
+    parse.cache_clear()
+    try:
+        with pytest.raises(ValueError, match=re.escape("no kernel implements 'ref1'")):
+            parse("ref1")
+    finally:
+        parse.cache_clear()
+
+
 def test_selection_is_read_only_and_cached():
     selection = parse("ref")
     with pytest.raises(TypeError):
@@ -171,6 +204,7 @@ def test_registry_holds_the_reference_pairs():
         "hogbom": {"ref", "fast", "gpu"},
         "asp": {"ref", "fast"},
         "fft": {"ref", "gpu"},
+        "grid": {"ref", "ref1"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -187,6 +221,9 @@ def test_registry_holds_the_reference_pairs():
             assert impl(kernel, entry, "ref") is getattr(
                 reference, "__wrapped__", reference
             )
+    ref1 = import_module("astroviper._kernels.fast.grid_ref1")
+    for entry in _switch._ENTRIES["grid"]:
+        assert impl("grid", entry, "ref1") is getattr(ref1, entry)
 
 
 def test_impl_finds_the_reference_behind_a_self_hooked_modules_wrapper(
@@ -561,7 +598,12 @@ def test_check_command(run_python):
     last = out.strip().splitlines()[-1]
     assert last == (
         f"ASTROVIPER_KERNELS={ALL_REF!r} (hooked): "
-        "dft=ref, hogbom=ref, asp=ref, fft=ref"
+        "dft=ref, hogbom=ref, asp=ref, fft=ref, grid=ref"
+    )
+    out = run_python("-m", "astroviper._kernels", "--check", ASTROVIPER_KERNELS="ref1")
+    assert out.strip().splitlines()[-1] == (
+        "ASTROVIPER_KERNELS='ref1' (hooked): "
+        "dft=ref, hogbom=ref, asp=ref, fft=ref, grid=ref1"
     )
     done = run_python(
         "-m",
