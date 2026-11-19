@@ -265,6 +265,16 @@ py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forc
     return py::make_tuple(cos_values, sin_values);
 }
 
+py::tuple cos_sin_turns_staged(
+    py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
+    py::array_t<double> cos_values(turns.size());
+    py::array_t<double> sin_values(turns.size());
+    dft_fast::kernels().cos_sin_turns_staged(turns.data(), static_cast<i64>(turns.size()),
+                                             cos_values.mutable_data(),
+                                             sin_values.mutable_data());
+    return py::make_tuple(cos_values, sin_values);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_dft_fast_ext, module) {
@@ -283,5 +293,11 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "which path S evaluates at its exact reduced phases): bitwise the reference's "
                "cos_sin_turns for finite turns (for NaN or infinite turns both give NaN, not "
                "always with the same sign bit or payload).",
+               py::arg("turns"));
+    module.def("cos_sin_turns_staged", &cos_sin_turns_staged,
+               "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the staged evaluation of "
+               "path B's phasors (the reference's cos_sin_of_turns node by node across lanes "
+               "and pixels, with the selected instruction set, through each chain count that "
+               "they stage): bitwise the reference's cos_sin_turns for finite turns.",
                py::arg("turns"));
 }

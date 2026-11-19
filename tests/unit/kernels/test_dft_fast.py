@@ -5,7 +5,8 @@ tests run in any session; the path of a call is read from the extension's
 entry, which returns it. Small inputs only.
 
 * The phasors are the reference's: the copied source text, and the bits (for
-  finite turns).
+  finite turns), also of path B's staged evaluation through each chain count
+  it stages.
 * Path S is accurate: the oracle bounds (``oracles.py``) in the output dtype,
   per sample, on random and adversarial coherent inputs, against the exact
   sum and against the exact sum of the weights path S shares with the
@@ -356,6 +357,41 @@ def test_phasors_are_bitwise_the_reference():
         ext.cos_sin_turns(turns), reference_cos_sin_turns(turns), strict=True
     ):
         assert got.tobytes() == expected.tobytes()
+
+
+def _staged_turns():
+    """1e5 finite turns, the edges first: +-0, subnormals, the ends of
+    2^50 .. 2^51 - 1 and 1e15, then k/8 and k/4 and their neighbours 1 ulp
+    away, subnormals, 2^50 .. 2^51 - 1, around 1e15 and uniform values."""
+    rng = np.random.default_rng(3)
+    tiny = np.finfo(np.float64).smallest_normal
+    edges = [0.0, 5e-324, tiny - 5e-324, tiny, 2.0**50, 2.0**51 - 1, 1e15]
+    edges += [np.nextafter(1e15, 0.0), np.nextafter(1e15, 2e15)]
+    multiples = np.concatenate([np.arange(-64, 65) / 8, np.arange(-64, 65) / 4])
+    below, above = np.nextafter(multiples, -np.inf), np.nextafter(multiples, np.inf)
+    subnormals = rng.integers(1, 2**52, 2000, dtype=np.uint64).view(np.float64)
+    large = rng.integers(4 * 2**50, 4 * (2**51 - 1), 5000) / 4  # quarters
+    parts = [edges, np.negative(edges), below, multiples, above]
+    parts += [subnormals, np.negative(subnormals)]
+    parts += [large, np.negative(large), 1e15 + rng.uniform(-1e3, 1e3, 1000)]
+    parts.append(rng.uniform(-1e6, 1e6, 20000))
+    turns = np.concatenate(parts)
+    return np.concatenate([turns, rng.uniform(-0.6, 0.6, 100_000 - turns.size)])
+
+
+def test_staged_phasors_are_bitwise_the_reference():
+    """Path B's phasors (engine R, design test 3): the reference's
+    cos_sin_of_turns evaluated node by node across lanes and pixels gives its
+    bits on 1e5 finite turns and on every count from 1 to 70, which take each
+    chain count that it stages (16, 12, 8 and 4 vectors, then 1 to 4 vectors
+    with a padded last one), the edges included."""
+    turns = _staged_turns()
+    assert turns.size == 100_000 and np.isfinite(turns).all()
+    calls = [turns] + [turns[:count] for count in range(1, 71)]
+    for part in calls:
+        staged = ext.cos_sin_turns_staged(part)
+        for got, expected in zip(staged, reference_cos_sin_turns(part), strict=True):
+            np.testing.assert_array_equal(got.view(np.uint64), expected.view(np.uint64))
 
 
 # ---------------------------------------------------------------- accuracy

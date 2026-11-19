@@ -1,4 +1,4 @@
-// Path S routines for AVX2 (dft_s_kernels.hpp), compiled with -mavx2 and
+// Path S and path B routines for AVX2 (dft_s_kernels.hpp), compiled with -mavx2 and
 // without LTO, and used only when the CPU has AVX2. -mavx2 does not enable FMA,
 // so the shared code is the same rounded operations as the generic build, and
 // the micro-kernel below multiplies and adds separately like the generic one.
@@ -16,6 +16,7 @@
 namespace {
 
 #include "dft_s_kernels.inc"
+#include "dft_b_kernels.inc"
 
 using dft_fast::kTileRows;
 
@@ -48,7 +49,8 @@ void multiply(i64 depth, const double* __restrict a, const double* __restrict b,
 }  // namespace
 
 dft_fast::Kernels dft_fast::avx2_kernels() {
-    return {"avx2", cos_sin_turns, column_phasors, row_phasors, add_row, multiply};
+    return {"avx2", cos_sin_turns, column_phasors, row_phasors, add_row, multiply,
+            b_phasors, b_accumulate_real, b_accumulate_complex, cos_sin_turns_staged};
 }
 
 #endif  // defined(__x86_64__) || defined(_M_X64)
