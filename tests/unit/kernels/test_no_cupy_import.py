@@ -147,6 +147,13 @@ FAST_ASP = pytest.param(
         reason="fast Asp module not built",
     ),
 )
+FAST_GRID = pytest.param(
+    "grid=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/grid/_grid_fast_ext"),
+        reason="fast gridder module not built",
+    ),
+)
 
 # A hogbom=gpu or fft=gpu call of 8 x 8 pixels runs on the CPU (below the
 # pixel floor).
@@ -170,7 +177,17 @@ def _gpu_check(selection):
 
 @pytest.mark.parametrize(
     "selection",
-    ["ref", ALL_REF, FAST_DFT, FAST_HOGBOM, FAST_ASP, GPU_HOGBOM, GPU_FFT, "gpu"],
+    [
+        "ref",
+        ALL_REF,
+        FAST_DFT,
+        FAST_HOGBOM,
+        FAST_ASP,
+        FAST_GRID,
+        GPU_HOGBOM,
+        GPU_FFT,
+        "gpu",
+    ],
 )
 def test_hooked_process_never_imports_cupy(run_python, selection):
     out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=selection)

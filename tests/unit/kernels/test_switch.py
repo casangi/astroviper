@@ -109,26 +109,28 @@ def test_reference_selections(value):
 @pytest.mark.parametrize(
     "value, dft, hogbom, asp, fft, grid",
     [
-        ("fast", "fast", "fast", "fast", "ref", "ref"),
-        ("*=FAST", "fast", "fast", "fast", "ref", "ref"),
+        ("fast", "fast", "fast", "fast", "ref", "fast"),
+        ("*=FAST", "fast", "fast", "fast", "ref", "fast"),
         ("hogbom=fast", "ref", "fast", "ref", "ref", "ref"),
-        ("fast,hogbom=ref", "fast", "ref", "fast", "ref", "ref"),
-        ("hogbom=ref,fast", "fast", "fast", "fast", "ref", "ref"),
+        ("fast,hogbom=ref", "fast", "ref", "fast", "ref", "fast"),
+        ("hogbom=ref,fast", "fast", "fast", "fast", "ref", "fast"),
         ("ref,hogbom=fast,dft=ref", "ref", "fast", "ref", "ref", "ref"),
-        ("fast,dft=ref", "ref", "fast", "fast", "ref", "ref"),
+        ("fast,dft=ref", "ref", "fast", "fast", "ref", "fast"),
         ("asp=fast", "ref", "ref", "fast", "ref", "ref"),
-        ("fast,asp=ref", "fast", "fast", "ref", "ref", "ref"),
+        ("fast,asp=ref", "fast", "fast", "ref", "ref", "fast"),
         ("gpu", "ref", "gpu", "ref", "gpu", "ref"),
-        ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref", "ref"),
+        ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref", "fast"),
         ("fft=gpu", "ref", "ref", "ref", "gpu", "ref"),
         ("gpu,fft=ref", "ref", "gpu", "ref", "ref", "ref"),
-        ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu", "ref"),
+        ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu", "fast"),
         ("grid=ref1", "ref", "ref", "ref", "ref", "ref1"),
         ("ref1", "ref", "ref", "ref", "ref", "ref1"),
         ("*=ref1,grid=ref", "ref", "ref", "ref", "ref", "ref"),
         ("fast,ref1", "fast", "fast", "fast", "ref", "ref1"),
         ("GRID = Ref1,gpu", "ref", "gpu", "ref", "gpu", "ref1"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast", "gpu", "fast", "gpu", "ref"),
+        ("grid=fast", "ref", "ref", "ref", "ref", "fast"),
+        ("fast,grid=ref", "fast", "fast", "fast", "ref", "ref"),
     ],
 )
 def test_defaults_overrides_and_later_tokens_win(
@@ -204,7 +206,7 @@ def test_registry_holds_the_reference_pairs():
         "hogbom": {"ref", "fast", "gpu"},
         "asp": {"ref", "fast"},
         "fft": {"ref", "gpu"},
-        "grid": {"ref", "ref1"},
+        "grid": {"ref", "fast", "ref1"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -224,6 +226,14 @@ def test_registry_holds_the_reference_pairs():
     ref1 = import_module("astroviper._kernels.fast.grid_ref1")
     for entry in _switch._ENTRIES["grid"]:
         assert impl("grid", entry, "ref1") is getattr(ref1, entry)
+
+
+def test_registry_finds_the_fast_gridder():
+    """``grid=fast`` is the package of the fast gridder, whose entries have
+    the reference's names (skipped where the fast kernels are not built)."""
+    fast = pytest.importorskip("astroviper._kernels.fast.grid")
+    for entry in _switch._ENTRIES["grid"]:
+        assert impl("grid", entry, "fast") is getattr(fast, entry)
 
 
 def test_impl_finds_the_reference_behind_a_self_hooked_modules_wrapper(

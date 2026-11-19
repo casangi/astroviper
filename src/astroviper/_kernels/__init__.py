@@ -34,7 +34,7 @@ kernel      entries                           implementations
 ``asp``     ``clean``, ``clean_cube``         ``ref``, ``fast``
 ``fft``     ``ifft_uv_to_lm``,                ``ref``, ``gpu``
             ``fft_lm_to_uv``
-``grid``    ``anti_alias_grid``,              ``ref``, ``ref1``
+``grid``    ``anti_alias_grid``,              ``ref``, ``fast``, ``ref1``
             ``anti_alias_grid_uv_sampling``,
             ``anti_alias_degrid``
 ==========  ================================  ===============
