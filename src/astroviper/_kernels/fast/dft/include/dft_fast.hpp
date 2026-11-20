@@ -81,6 +81,25 @@ struct Call {
 // declines with vis untouched.
 Path predict(const Call& call);
 
+// What computes the samples of a model plane: path S's separable sum (S),
+// path B's engine R (R), or nothing (none: a plane without samples).
+enum class Engine { none, S, R };
+
+// The decision of a call: its path and, unless it declines, the engine of
+// every model plane, plane (a_time, a_chan) at a_time * m_chan + a_chan.
+struct Route {
+    Path path = Path::declined;
+    std::vector<Engine> engines;
+};
+
+// The decision that predict takes for a call (the same function), without
+// packing a plane or writing anything: predict(call) takes route.path, unless
+// it cannot allocate its buffers or start its threads (it then declines),
+// which decide cannot foresee. Called without the GIL. Raises nothing for a
+// resource failure: a decision that cannot allocate or start the threads of
+// its analysis declines.
+Route decide(const Call& call);
+
 // The routines of the instruction set chosen for this process
 // (astroviper::fast::select_isa of fast/common/isa.hpp), read once, at the
 // first call (the module's import). Throws std::invalid_argument for an

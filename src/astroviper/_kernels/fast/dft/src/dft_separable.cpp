@@ -204,7 +204,7 @@ void compute_block(const Call& call, const Samples& samples, const Plane& plane,
 
 // The path of a call, decided from its inputs alone and cheapest test first,
 // before anything is written, and what the path computes from: the one
-// decision of the module (predict_typed takes it).
+// decision of the module (predict_typed takes it, and decide returns it).
 struct Decision {
     Path path = Path::declined;
     std::vector<double> scale;       // per visibility channel: frequency / c
@@ -334,6 +334,20 @@ Path predict_model(const Call& call) {
                                                 : predict_typed<ModelT, std::complex<float>>(call);
 }
 
+// The decision of predict_typed, with the engine of each plane with samples:
+// all of path S's planes are S's, and all of path B's are engine R's.
+template <typename ModelT>
+Route decide_model(const Call& call) {
+    const Decision decision = decide_call<ModelT>(call);
+    Route route{decision.path, {}};
+    if (decision.path == Path::declined) return route;
+    route.engines.assign(static_cast<std::size_t>(call.m_time * call.m_chan), Engine::none);
+    const Engine engine = decision.path == Path::exact_w ? Engine::R : Engine::S;
+    for (const Plane& plane : decision.planes)
+        route.engines[static_cast<std::size_t>(plane.a_time * call.m_chan + plane.a_chan)] = engine;
+    return route;
+}
+
 }  // namespace
 
 Path predict(const Call& call) {
@@ -361,6 +375,28 @@ Path predict(const Call& call) {
         return Path::declined;
     }
     return Path::declined;
+}
+
+Route decide(const Call& call) {
+    // As predict: a decision that cannot allocate (std::bad_alloc) or start
+    // the threads of analyse_plane (std::system_error) declines.
+    try {
+        switch (call.model_type) {
+            case Element::float32:
+                return decide_model<float>(call);
+            case Element::float64:
+                return decide_model<double>(call);
+            case Element::complex64:
+                return decide_model<std::complex<float>>(call);
+            case Element::complex128:
+                return decide_model<std::complex<double>>(call);
+        }
+    } catch (const std::bad_alloc&) {
+        return Route{};
+    } catch (const std::system_error&) {
+        return Route{};
+    }
+    return Route{};
 }
 
 const Kernels& kernels() {

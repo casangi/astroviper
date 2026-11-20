@@ -52,16 +52,37 @@ is reported to the kernel switch, so that each trace line
 names it. ``ISA`` is the instruction set of paths S and B in this process:
 ``"avx2"`` when the CPU has it, or ``"generic"`` (set
 ``ASTROVIPER_KERNELS_ISA=generic`` before the import to force it, for tests).
+
+``decide(*args, **kwargs)`` takes ``dft_predict``'s arguments and returns its
+decision, ``(path, engines)``, without writing anything (and without the
+GIL); it reports nothing to the switch and never raises:
+
+* ``path`` is the path that the extension's ``dft_predict`` takes for the
+  same arguments (``"S"``, ``"B"`` or ``"declined"``): its acceptance and
+  then its decision, the same C++ function, without packing a plane. A call
+  that cannot allocate its buffers or start its threads declines there,
+  which ``decide`` cannot foresee.
+* ``engines`` names, per model plane ``(a_time, a_chan)`` at index
+  ``a_time * m_chan + a_chan``, what computes its samples: ``"S"`` (path S),
+  ``"R"`` (path B's engine R, the reference's bits), or ``None`` for a plane
+  without samples (no used row of its time or no channel of its channel);
+  ``()`` when the call declines.
+
+Since a sample's bits do not depend on how the rows and channels are split
+into calls that take the same path, a share of a call (some of its rows or
+channels) writes the call's bits for its samples when ``decide`` gives it
+the call's path; a share can take another path (one whose used rows all have
+``w == 0`` can take S).
 """
 
 from astroviper._kernels._switch import report_path
-from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA
+from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import dft_predict as _fast_predict
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
     dft_predict as _reference_predict,
 )
 
-__all__ = ["ISA", "dft_predict"]
+__all__ = ["ISA", "decide", "dft_predict"]
 
 
 def dft_predict(*args, **kwargs):

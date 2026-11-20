@@ -24,6 +24,12 @@
 // values of vis_data in place, as bytes, at any alignment. The path is then
 // decided in C++ from the inputs (dft_separable.cpp), without the GIL, before
 // anything is written.
+//
+// decide(*args, **kwargs) takes the same arguments, runs the same acceptance
+// and then the same decision (dft_fast::decide), and returns it without
+// writing anything: (path, engines), the path that dft_predict takes and the
+// engine of each model plane, a_time * m_chan + a_chan: "S" (path S), "R"
+// (path B's engine R) or None (a plane without samples); () if it declines.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -61,6 +67,19 @@ const char* name_of(dft_fast::Path path) {
             break;
     }
     return kDeclined;
+}
+
+// The name of a plane's engine, as decide returns it (none for no engine).
+py::object name_of(dft_fast::Engine engine) {
+    switch (engine) {
+        case dft_fast::Engine::S:
+            return py::str("S");
+        case dft_fast::Engine::R:
+            return py::str("R");
+        case dft_fast::Engine::none:
+            break;
+    }
+    return py::none();
 }
 
 // The reference's parameters, in order; the last one has a default (1).
@@ -271,6 +290,20 @@ py::str dft_predict(const py::args& args, const py::kwargs& kwargs) {
     return name_of(path);
 }  // the inputs (and their aligned copies) are released here, with the GIL
 
+py::tuple decide(const py::args& args, const py::kwargs& kwargs) {
+    const std::optional<Accepted> accepted = accept(args, kwargs);
+    if (!accepted) return py::make_tuple(kDeclined, py::tuple());
+    dft_fast::Route route;
+    {
+        py::gil_scoped_release release;
+        route = dft_fast::decide(accepted->call);
+    }
+    py::tuple engines(route.engines.size());
+    for (std::size_t plane = 0; plane < route.engines.size(); ++plane)
+        engines[plane] = name_of(route.engines[plane]);
+    return py::make_tuple(name_of(route.path), engines);
+}
+
 py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
     py::array_t<double> cos_values(turns.size());
     py::array_t<double> sin_values(turns.size());
@@ -302,6 +335,13 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "dft_predict(*args, **kwargs) with the reference's arguments: writes the "
                "visibilities and returns 'S' or 'B' (the reference's bits), or writes nothing "
                "and returns 'declined' (the caller then runs the reference).");
+    module.def("decide", &decide,
+               "decide(*args, **kwargs) with dft_predict's arguments: its decision, made by the "
+               "same function without writing anything, as (path, engines): the path that "
+               "dft_predict takes ('S', 'B' or 'declined'; it declines where decide does not "
+               "when it cannot allocate its buffers or start its threads), and per model plane, "
+               "a_time * m_chan + a_chan, 'S' (path S), 'R' (path B's engine R) or None (a "
+               "plane without samples); () if it declines.");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
                "phasors (the reference's cos_sin_of_turns, with the selected instruction set, "
