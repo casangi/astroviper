@@ -40,7 +40,6 @@
 
 #include <cmath>
 #include <complex>
-#include <cstring>
 #include <new>
 #include <optional>
 #include <system_error>
@@ -352,12 +351,13 @@ Route decide_model(const Call& call) {
 
 Path predict(const Call& call) {
     // A call that cannot allocate its buffers (std::bad_alloc) or start a
-    // thread (std::system_error) declines: both can happen only before path
-    // S's first write, so vis_data is untouched, and the reference then runs
-    // and succeeds or fails on its own terms. Nothing else is expected to
-    // throw (every size comes from an existing array); anything else would be
-    // a bug, and it propagates (the switch's trace records it) instead of
-    // being hidden by a decline.
+    // thread (std::system_error) declines: both can happen only before the
+    // first write of path S or B, so vis_data is untouched, and the reference
+    // then runs and succeeds or fails on its own terms. Nothing else is
+    // expected to throw (every size comes from an existing array); anything
+    // else would be a bug (such as path B's std::logic_error, also thrown
+    // before any write), and it propagates (the switch's trace records it)
+    // instead of being hidden by a decline.
     try {
         switch (call.model_type) {
             case Element::float32:

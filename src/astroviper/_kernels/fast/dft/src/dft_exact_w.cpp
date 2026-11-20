@@ -106,7 +106,11 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
 
     // Everything that can fail first: the chains and the row starts of every plane, the packed
     // pixels of the largest plane (m, n - 1 and W per chain and part), the buffers of every
-    // worker, then the team, of the reference's threads for the most work of a plane.
+    // worker, then the team: processing_function_threads resolved as the reference resolves it,
+    // against the most work of a plane (its items, or its kept rows for the packing), as path S
+    // does. A call of fewer rows than threads can so have more workers than the reference
+    // starts (one per row at most), but never more than processing_function_threads (for
+    // <= 0, the hardware concurrency).
     std::vector<Chains> chains;
     std::vector<std::vector<i64>> row_start;  // per plane: its kept rows' first packed pixels
     chains.reserve(planes.size());

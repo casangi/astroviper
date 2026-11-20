@@ -25,8 +25,9 @@ entry, which returns it. Small inputs only.
   concurrent calls on disjoint rows of one vis_data (only the samples that
   the reference writes are written).
 * Path B (engine R) is the reference bit for bit, every word it writes or
-  keeps: the prototype's 33 cases (``B_CASES``, importable) at every thread
-  count, with the generic and the AVX2 routines (two subprocesses),
+  keeps: the prototype's 33 cases and an all-zero model (``B_CASES``,
+  importable) at every thread count, with the generic and the AVX2 routines
+  (two subprocesses),
   misaligned arrays, and the sparse w = 0 model that path S's cost rule
   leaves to it (D-B2).
 * Path B is invariant and behaves as path S: bitwise across splits of the
@@ -852,6 +853,7 @@ def _b_call(
     unreferenced_nan=False,
     negative_zero=False,
     frequency=1e11,
+    vis_fill=0.0,
 ):
     """The arguments of a call with w != 0, its initial vis_data included (the
     builder of the prototype's bitwise check, phase4 dft-fast-w
@@ -861,7 +863,7 @@ def _b_call(
     +-``uv`` metres, w times ``w_scale``; the maps at random. Options: NaN
     initial outputs, rows with a non-finite u or w, rows with w = 0, -0.0
     pixels, a NaN in an unreferenced polarization, the l axis shifted by
-    ``l_offset`` cells."""
+    ``l_offset`` cells, vis_data's other initial values ``vis_fill``."""
     rng = np.random.default_rng(seed)
     shape = (m_time, m_chan, m_pol, n_l, n_m)
     sky = rng.uniform(-1e-3, 1e-3, shape)
@@ -889,7 +891,7 @@ def _b_call(
     if nan_rows:
         uvw[1, 3, 0] = np.nan
         uvw[0, 5, 2] = np.inf
-    vis = np.zeros((n_time, n_baseline, n_chan, len(pol_map)), vis_dtype)
+    vis = np.full((n_time, n_baseline, n_chan, len(pol_map)), vis_fill, vis_dtype)
     if nan_out:
         vis[0, 1, 0, 0] = np.nan
         vis[1, 2, -1, -1] = complex(1.0, np.nan)
@@ -949,10 +951,19 @@ _B_OPTIONS = {
     "one_row": {"n_time": 1, "n_baseline": 1},
     "ragged_lanes_23": {"n_time": 1, "n_baseline": 23},
     "many_rows_96x2ch": {"n_time": 2, "n_baseline": 48, "n_chan": 2},
+    # every pixel +0 or -0 (the sign of the value it replaces), written over
+    # non-zero initial values (NaN ones kept)
+    "all_zero_model": {
+        "sparsity": 1.0,
+        "nan_out": True,
+        "n_chan": 2,
+        "vis_fill": 0.25 - 0.5j,
+    },
 }
-#: The prototype's 33 cases of path B (design test 1), each a builder of fresh
-#: arguments: a dict of the reference's array parameters, vis_data's initial
-#: value included (the seeds are the prototype's, the CRC-32 of the name).
+#: The cases of path B (design test 1): the prototype's 33 and an all-zero
+#: model, each a builder of fresh arguments: a dict of the reference's array
+#: parameters, vis_data's initial value included (the seeds are the
+#: prototype's, the CRC-32 of the name).
 B_CASES = {
     name: functools.partial(_b_call, zlib.crc32(name.encode()), **options)
     for name, options in _B_OPTIONS.items()

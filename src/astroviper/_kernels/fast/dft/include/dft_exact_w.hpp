@@ -35,7 +35,8 @@ struct BScratch {
 // Writes the visibilities of a call that takes path B: every sample of the planes (each with
 // samples, analysed by analyse_plane), u, v and w scaled by scale (per visibility channel).
 // Throws std::bad_alloc or std::system_error (no buffer or thread) only before its first
-// write, as path S.
+// write, as path S; and std::logic_error, also before any write, if a plane's counted pixels
+// are not its layout's (a bug, which predict lets propagate).
 template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
                      const double* scale);
