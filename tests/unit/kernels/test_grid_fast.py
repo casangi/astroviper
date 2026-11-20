@@ -27,6 +27,19 @@ rules are tested in ``test_grid_fast_decline.py``.
   ``anti_alias_degrid`` on every grid x visibility dtype pair; and the same
   calls through the extension's public entries (which the selected wrapper
   calls: the decline rules, then the drivers);
+* ``test_threads_bitwise``: the same suite on T threads, T in {1, 2, 3, 5,
+  8, 0, -1} (0 and -1: the hardware concurrency; the degrid at T = 6 too),
+  the gridders with R in {64, 100, 1000}, the thread count not capped by the
+  work so that the small calls run on T threads: the bits of the reference
+  at one thread, and the threads, bands and scratch of the design;
+* ``test_threads_and_cap``: the thread count with its cap by work (a call
+  of 24 x 2^21 cell updates on up to 24 threads, a 300-sample call on one),
+  the same bits, and no thread left after a call;
+* ``test_pages``: a fresh 32 MB ``np.zeros`` grid has the same resident
+  pages (``mincore``) after the fast path as after the reference;
+* ``test_scratch_formula``: the scratch bytes are DESIGN section 8's formula
+  at T in {1, 3, 6} and k in {1, 2, 4}, histogram bins of several rows
+  included;
 * ``test_misaligned_inputs``: every array the fast path reads at any
   alignment (all but a gridder's grid and normalization; the degrid's
   vis_data, which it writes, and grid too) at byte offsets 1 to 7 of a
@@ -52,8 +65,11 @@ rules are tested in ``test_grid_fast_decline.py``.
   bits, and ``ISA`` names the instruction set.
 """
 
+import ctypes
 import json
+import os
 import platform
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -151,34 +167,75 @@ def run_calls(ref_call, fast_call, block=0):
     return ref_call, fast_call, path, stats
 
 
-def assert_same(ref_call, fast_call):
+def assert_same(ref_call, fast_call, label=""):
     """The written arrays NaN-aware bitwise, every other array byte for
     byte."""
     written = gc.WRITTEN[ref_call.entry]
     for name in written:
         a, b = ref_call.values[name], fast_call.values[name]
-        assert gc.same_bits(a, b, nan_payload=False), name
+        assert gc.same_bits(a, b, nan_payload=False), label + name
     for name, a in ref_call.arrays().items():
         if name not in written:
-            assert gc.same_bits(a, fast_call.arrays()[name]), name
+            assert gc.same_bits(a, fast_call.arrays()[name]), label + name
 
 
-def assert_stats(case, entry, block, stats):
-    """The stats of a one-thread call: the gridders' block length, blocks,
-    band and scratch (the uv scales and R records), or the degrid's chunks and
-    scratch (the uv scales and 4 group slots)."""
+def grid_scratch(n_chan, block, support, n_pol, m_u, threads, k=2):
+    """DESIGN section 8's scratch of a gridder call: the uv scales, the
+    records of a block, the threads' centre histograms of m' bins of gb rows
+    (gb = ceil(T m_u / 65,536)), the cumulative row work and the cuts."""
+    gb = max(1, -(-threads * m_u // 65536))
+    bins = -(-m_u // gb)
+    return (
+        16 * n_chan
+        + block * (16 + 16 * support + 25 * n_pol)
+        + threads * 4 * bins
+        + 8 * (bins + 1)
+        + 16 * (k * threads + 1)
+    )
+
+
+def degrid_scratch(n_chan, support, n_pol, threads):
+    """DESIGN section 8's scratch of a degrid call: the uv scales and each
+    thread's group of 4 slots."""
+    return 16 * n_chan + threads * GROUP * (16 * support + n_pol + 64)
+
+
+def _cpus():
+    """The CPUs of this process's affinity mask."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
+def expected_threads(requested, updates=None):
+    """The thread count of a call (DESIGN section 4.3): ``requested`` (0 or
+    less: the hardware concurrency), at most the CPUs of the affinity mask
+    and, given the call's cell ``updates`` (n * n_pol * S^2), at most one
+    thread per 2^21 of them."""
+    threads = requested if requested > 0 else (os.cpu_count() or 1)
+    threads = min(threads, _cpus())
+    if updates is not None:
+        threads = min(threads, max(1, updates >> 21))
+    return threads
+
+
+def assert_stats(case, entry, block, stats, threads=1, k=2):
+    """The stats of a call on ``threads`` threads: the gridders' block
+    length, blocks, bands (1 at one thread, else k per thread) and scratch, or
+    the degrid's chunks and scratch."""
     n, n_pol, S = case.samples, case.pol_map.size, case.support
     n_chan = case.frequency_map.size
-    assert stats["threads"] == 1
+    assert stats["threads"] == threads
     if entry == DEGRID:
         assert stats["R"] == CHUNK and stats["blocks"] == -(-n // CHUNK)
         assert stats["bands"] == 0
-        assert stats["scratch_bytes"] == 16 * n_chan + GROUP * (16 * S + n_pol + 64)
+        assert stats["scratch_bytes"] == degrid_scratch(n_chan, S, n_pol, threads)
         return
     R = expected_block(n, S, n_pol, block)
-    assert stats["bands"] == 1
+    assert stats["bands"] == (1 if threads == 1 else k * threads)
     assert stats["R"] == R and stats["blocks"] == -(-n // R)
-    assert stats["scratch_bytes"] == 16 * n_chan + R * (16 + 16 * S + 25 * n_pol)
+    m_u = case.grid.shape[3]
+    assert stats["scratch_bytes"] == grid_scratch(n_chan, R, S, n_pol, m_u, threads, k)
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -200,6 +257,290 @@ def test_bitwise_cases(spec, variant):
     assert path == "fast"
     assert_same(ref_call, fast_call)
     assert_stats(case, entry, block or 0, stats)
+
+
+# ------------------------------------------------------------------ threads
+#: processing_function_threads of the threaded suite (0 and -1: the hardware
+#: concurrency), and the gridders' block lengths at each.
+THREADS = (1, 2, 3, 5, 8, 0, -1)
+THREAD_BLOCKS = (64, 100, 1000)
+THREAD_VARIANTS = [
+    pytest.param((GRID, g, v, T), id=f"grid-{g}-vis_{v}-T{T}")
+    for g in DTYPES
+    for v in DTYPES
+    for T in THREADS
+]
+THREAD_VARIANTS += [
+    pytest.param((UV, g, "c128", T), id=f"uv-{g}-T{T}") for g in DTYPES for T in THREADS
+]
+THREAD_VARIANTS += [
+    pytest.param((DEGRID, g, v, T), id=f"degrid-{g}-vis_{v}-T{T}")
+    for g in DTYPES
+    for v in DTYPES
+    for T in (*THREADS, 6)
+]
+
+
+@pytest.mark.parametrize("variant", THREAD_VARIANTS)
+@pytest.mark.parametrize("spec", CASES)
+def test_threads_bitwise(spec, variant):
+    """Every case of ``test_bitwise_cases`` through every entry and dtype pair
+    at ``processing_function_threads`` T (the degrid at T = 6 too), the
+    gridders with R in {64, 100, 1000} and 2 bands per thread, the thread
+    count not capped by the work (``work_cap=False``) so that these small
+    calls run on T threads: the bits of the reference at one thread, and the
+    threads, bands and scratch of DESIGN sections 4.3 and 8."""
+    entry, grid, vis, requested = variant
+    case = _case(spec)
+    dtypes = DTYPES[grid], DTYPES[vis]
+    ref_call = case.call(entry, *dtypes)
+    with np.errstate(all="ignore"):
+        ref_call.run(getattr(reference, entry))
+    threads = expected_threads(requested)
+    for block in (0,) if entry == DEGRID else THREAD_BLOCKS:
+        fast_call = case.call(entry, *dtypes, threads=requested)
+        path, stats = ext._grid_blocked(
+            entry, *fast_call.args, block=block, work_cap=False, **fast_call.kwargs
+        )
+        assert path == "fast", block
+        assert_same(ref_call, fast_call, f"R={block}: ")
+        assert_stats(case, entry, block, stats, threads)
+
+
+def _process_threads():
+    """The threads of this process (Linux: /proc/self/status)."""
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("Threads:"):
+            return int(line.split()[1])
+    raise AssertionError("no Threads line in /proc/self/status")
+
+
+THREAD_DTYPES = {
+    GRID: (np.complex64, np.complex128),
+    UV: (np.complex128, np.complex128),
+    DEGRID: (np.complex128, np.complex64),
+}
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("requested", [1, 2, 24, 0, -1])
+@pytest.mark.parametrize("entry", gc.ENTRIES, ids=["grid", "uv", "degrid"])
+def test_threads_and_cap(entry, requested):
+    """The thread count with its cap by work (DESIGN section 4.3): a call of
+    12,288 samples x 4 polarizations at S = 32 (24 x 2^21 cell updates) runs on
+    min(T, CPUs, 24) threads (T <= 0: the hardware concurrency), a call of 300
+    samples on one; each gives the reference's bits at one thread, and the
+    process has as many threads after the call as before (none outlives it)."""
+    big = gc.random_case(
+        20261126,
+        "mixed",
+        support=32,
+        oversampling=100,
+        interpolation=1,
+        plane=(96, 96),
+        rows=(4, 1024, 3, 4),
+    )
+    small = gc.random_case(
+        20261127,
+        "mixed",
+        support=7,
+        oversampling=100,
+        interpolation=1,
+        plane=(64, 64),
+        rows=(1, 100, 3, 2),
+    )
+    for case, cap in ((big, 24), (small, 1)):
+        updates = case.samples * case.pol_map.size * case.support**2
+        assert max(1, updates >> 21) == cap
+        ref_call = case.call(entry, *THREAD_DTYPES[entry])
+        fast_call = case.call(entry, *THREAD_DTYPES[entry], threads=requested)
+        with np.errstate(all="ignore"):
+            ref_call.run(getattr(reference, entry))
+        before = _process_threads()
+        path, stats = ext._grid_blocked(entry, *fast_call.args, **fast_call.kwargs)
+        assert _process_threads() == before
+        assert path == "fast"
+        assert stats["threads"] == expected_threads(requested, updates), cap
+        assert_same(ref_call, fast_call)
+
+
+def _libc():
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+    libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    return libc
+
+
+def _pages(array):
+    """``(first page address, bytes)`` of the pages ``array`` spans."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    start = array.ctypes.data - array.ctypes.data % page
+    return start, array.ctypes.data + array.nbytes - start
+
+
+def _fresh_zeros(shape, dtype):
+    """``np.zeros``: memory mapped fresh, untouched; transparent huge pages
+    off for it (``MADV_NOHUGEPAGE``), so that its residency is per page."""
+    array = np.zeros(shape, dtype)
+    if _libc().madvise(*_pages(array), 15) != 0:
+        raise OSError(ctypes.get_errno(), "madvise")
+    return array
+
+
+def _resident(array):
+    """``mincore``'s resident flag of each page that ``array`` spans."""
+    start, length = _pages(array)
+    vector = np.zeros(-(-length // os.sysconf("SC_PAGE_SIZE")), np.uint8)
+    if _libc().mincore(start, length, vector.ctypes.data) != 0:
+        raise OSError(ctypes.get_errno(), "mincore")
+    return vector & 1
+
+
+def _pages_case():
+    """5,000 samples (2,500 baselines x 2 channels x 2 polarizations) within
+    60 cells of the centre of a (1, 1, 2, 1024, 1024) grid, S = 7."""
+    m, n_bl, n_chan, n_pol = 1024, 2500, 2, 2
+    rng = np.random.default_rng(20261128)
+    freq, delta_lm = gc.exact_geometry(m, m, n_chan)  # channel k: k + 1 cells per metre
+    uvw = np.zeros((1, n_bl, 3))
+    uvw[0, :, :2] = rng.uniform(-30.0, 30.0, (n_bl, 2))
+    shape = (1, n_bl, n_chan, n_pol)
+    return gc.Case(
+        name="pages",
+        grid=np.zeros((1, 1, n_pol, m, m), complex),
+        normalization=np.zeros((1, 1, n_pol)),
+        vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        model_vis=np.zeros(shape, complex),
+        uvw=uvw,
+        frequency_coord=freq,
+        frequency_map=np.zeros(n_chan, np.int64),
+        time_map=np.zeros(1, np.int64),
+        pol_map=np.arange(n_pol, dtype=np.int64),
+        weight=rng.uniform(0.1, 2.0, shape),
+        cgk_1D=gc.kernel_table(7, 100, 1),
+        delta_lm=delta_lm,
+        support=7,
+        oversampling=100,
+        interpolation=1,
+    )
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="mincore")
+@pytest.mark.parametrize("requested", [1, 6])
+@pytest.mark.parametrize("entry", [GRID, UV], ids=["grid", "uv"])
+def test_pages(entry, requested):
+    """A fresh ``np.zeros((1, 1, 2, 1024, 1024), complex128)`` grid (32 MB)
+    and 5,000 samples: the fast path (at T = 1 and 6) commits exactly the
+    pages the reference does (``mincore``), no zeroing and no private grid,
+    and gives its bits."""
+    case = _pages_case()
+    ref_call, fast_call = case.call(entry), case.call(entry, threads=requested)
+    ref_call.values["grid"] = _fresh_zeros(case.grid.shape, np.complex128)
+    fast_call.values["grid"] = _fresh_zeros(case.grid.shape, np.complex128)
+    page = os.sysconf("SC_PAGE_SIZE")
+    assert ref_call.values["grid"].ctypes.data % page == (
+        fast_call.values["grid"].ctypes.data % page
+    )
+    with np.errstate(all="ignore"):
+        ref_call.run(getattr(reference, entry))
+    ref_pages = _resident(ref_call.values["grid"])
+    path, stats = ext._grid_blocked(
+        entry, *fast_call.args, work_cap=False, **fast_call.kwargs
+    )
+    fast_pages = _resident(fast_call.values["grid"])
+    assert path == "fast" and stats["threads"] == expected_threads(requested)
+    assert np.array_equal(ref_pages, fast_pages)
+    assert 0 < fast_pages.sum() < fast_pages.size // 4
+    assert_same(ref_call, fast_call)
+
+
+def _plain_case(seed, plane, rows, support=7):
+    """A random case on one (time, channel) plane per polarization: ``rows``
+    ``(n_time, n_baseline, n_chan, n_pol)`` spread over most of the ``plane``
+    ``(m_u, m_v)``, os 100, linear."""
+    rng = np.random.default_rng(seed)
+    m_u, m_v = plane
+    n_time, n_bl, n_chan, n_pol = rows
+    freq = rng.uniform(0.9e9, 1.1e9, n_chan)
+    uvw = rng.uniform(-0.45, 0.45, (n_time, n_bl, 3)) * (
+        np.array([m_u, m_v, 1.0]) * gc.C / freq.mean()
+    )
+    shape, planes = (n_time, n_bl, n_chan, n_pol), (1, 1, n_pol, m_u, m_v)
+    return gc.Case(
+        name=f"plain-{seed}",
+        grid=rng.standard_normal(planes) + 1j * rng.standard_normal(planes),
+        normalization=rng.standard_normal(planes[:3]),
+        vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        model_vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        uvw=uvw,
+        frequency_coord=freq,
+        frequency_map=np.zeros(n_chan, np.int64),
+        time_map=np.zeros(n_time, np.int64),
+        pol_map=np.arange(n_pol, dtype=np.int64),
+        weight=rng.uniform(0.1, 2.0, shape),
+        cgk_1D=gc.kernel_table(support, 100, 1),
+        delta_lm=np.array([-1.0 / m_u, 1.0 / m_v]),
+        support=support,
+        oversampling=100,
+        interpolation=1,
+    )
+
+
+#: The planes of ``test_scratch_formula``: one histogram bin per row, and a
+#: 24,000-row grid whose bins hold 2 rows at T = 3 and 3 at T = 6 (the
+#: histograms at most about 65,536 counts in all).
+SCRATCH_CASES = {
+    "64x64": ((64, 64), (2, 40, 3, 2), np.complex128),
+    "24000x16": ((24000, 16), (2, 60, 2, 1), np.complex64),
+}
+
+
+@pytest.mark.parametrize("requested", [1, 3, 6])
+@pytest.mark.parametrize("plane", list(SCRATCH_CASES))
+@pytest.mark.parametrize("entry", gc.ENTRIES, ids=["grid", "uv", "degrid"])
+def test_scratch_formula(entry, plane, requested):
+    """``stats["scratch_bytes"]`` is DESIGN section 8's formula on T threads
+    (T in {1, 3, 6}; the gridders with k in {1, 2, 4} bands per thread), the
+    same at every block length, and the calls give the reference's bits."""
+    shape, rows, grid_dtype = SCRATCH_CASES[plane]
+    case = _plain_case(20261129, shape, rows)
+    ref_call = case.call(entry, grid_dtype)
+    with np.errstate(all="ignore"):
+        ref_call.run(getattr(reference, entry))
+    threads = expected_threads(requested)
+    n_chan, S, n_pol = rows[2], case.support, rows[3]
+    for k in (2,) if entry == DEGRID else (1, 2, 4):
+        for block in (0,) if entry == DEGRID else (0, 64):
+            fast_call = case.call(entry, grid_dtype, threads=requested)
+            path, stats = ext._grid_blocked(
+                entry,
+                *fast_call.args,
+                block=block,
+                bands_per_thread=k,
+                work_cap=False,
+                **fast_call.kwargs,
+            )
+            assert path == "fast"
+            if entry == DEGRID:
+                expected = degrid_scratch(n_chan, S, n_pol, threads)
+            else:
+                R = expected_block(case.samples, S, n_pol, block)
+                expected = grid_scratch(n_chan, R, S, n_pol, shape[0], threads, k)
+            assert stats["scratch_bytes"] == expected, (k, block)
+            assert_stats(case, entry, block, stats, threads, k)
+            assert_same(ref_call, fast_call, f"k={k} R={block}: ")
+
+
+def test_scratch_formula_at_cygnus():
+    """The formula at the Cygnus calls (631,260 samples, 2 polarizations,
+    1 channel, a 4800-row grid, S = 13, R = 3,826): the judge's measured
+    1,105,932 B at T = 1 and 1,201,932 B at T = 6 (``judge_graft_cyg.json``)
+    plus the cuts' and uv scales' 16 (k T + 1) + 16 n_chan bytes, which its
+    prototype did not count."""
+    assert expected_block(631260, 13, 2, 0) == 3826
+    for threads, judge in ((1, 1105932), (6, 1201932)):
+        total = grid_scratch(1, 3826, 13, 2, 4800, threads)
+        assert total - 16 * (2 * threads + 1) - 16 == judge
 
 
 # ------------------------------------------------------------------- U3 vis

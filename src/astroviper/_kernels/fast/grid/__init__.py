@@ -37,13 +37,19 @@ and the fast path's limits (support 1 to 128, oversampling 1 to 2^20, a
 kernel table that every offset reads inside of); a misaligned grid or
 normalization of the gridders, which the reference adds to atomically, or a
 written array that shares memory with another argument; and a scratch
-allocation that fails. Every other array is read at any alignment (a
-misaligned ``cgk_1D`` through an aligned copy). In this version the accepted
-calls run at one thread, whatever ``processing_function_threads`` is (the
-bits do not depend on it). The extension's private entries ``_grid_blocked``
-(the same rules and drivers with a given block length; it returns the path
-and the stats, with the rule a declined call breaks) and ``_exceeds_int``
-(the rule on ``int`` ranges, on shapes only) are for the tests.
+allocation or a thread start that fails. Every other array is read at any
+alignment (a misaligned ``cgk_1D`` through an aligned copy).
+
+An accepted call runs on ``processing_function_threads`` threads (0 or
+less: the hardware concurrency, as in the reference), at most the CPUs of
+the process's affinity mask and one thread per 2^21 cell updates
+(``n_samples * n_pol * support**2``), so that small calls run on one; the
+threads are started for the call and joined before it returns. The bits do
+not depend on the thread count. The extension's private entries
+``_grid_blocked`` (the same rules and drivers with a given block length,
+bands per thread, thread cap and injected faults; it returns the path and
+the stats, with the rule a declined call breaks) and ``_exceeds_int`` (the
+rule on ``int`` ranges, on shapes only) are for the tests.
 
 Each declined call is reported to the kernel switch as path ``"declined"``
 for its trace line, and the reference binding then runs with the same

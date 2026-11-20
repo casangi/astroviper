@@ -25,12 +25,18 @@ positive row; a float64, ``>c16``, ``>c8``, non-contiguous complex64 or list
 pair it takes, the subset rule of the shared corpus (fast takes => the
 reference runs the call as given) holds on every row, and the ``int`` range
 predicate is tested through ``_exceeds_int`` on shapes only (such arrays are
-never allocated). Every array here is tiny: the corpus row with an 8 MB
+never allocated). Rule 6 (resources) is tested by fault injection on
+``_grid_blocked``: a failing scratch allocation, or a thread of the call's
+team that fails to start, declines before anything is written, and no
+thread is left behind. Every array here is tiny: the corpus row with an 8 MB
 kernel table (``oversampling_2pow20_plus_1``) is replaced by a lane row with
 two table values that the reference reads only inside of.
 """
 
 import json
+import os
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -69,6 +75,8 @@ LIMITS = "rule 4: support or oversampling"
 TABLE = "rule 4: kernel table"
 MISALIGNED_OUTPUT = "rule 5: misaligned output"
 OVERLAP = "rule 5: overlap"
+SCRATCH = "rule 6: scratch"
+THREAD_START = "rule 6: thread start"
 FAST = None
 
 
@@ -590,6 +598,54 @@ def test_exceeds_int_takes_shapes_only():
         ext._exceeds_int((1, 1, 1, 1), (1, 1, 1, 1), (1, 1, 3))
     with pytest.raises(ValueError, match="vis_shape has a negative extent"):
         ext._exceeds_int((1, 1, 1, 1, 1), (1, -1, 1, 1), (1, 1, 3))
+
+
+# ------------------------------------------------------------ rule 6 faults
+def _process_threads():
+    """The threads of this process (Linux: /proc/self/status)."""
+    for line in Path("/proc/self/status").read_text().splitlines():
+        if line.startswith("Threads:"):
+            return int(line.split()[1])
+    raise AssertionError("no Threads line in /proc/self/status")
+
+
+#: A team of 4: the first, a middle and the last of its started threads fail.
+TEAM = 4
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or len(os.sched_getaffinity(0)) < TEAM,
+    reason="needs /proc and 4 CPUs",
+)
+@pytest.mark.parametrize(
+    "fault",
+    [("fail_alloc", True), *(("fail_thread_start", w) for w in range(1, TEAM))],
+    ids=["fail_alloc", *(f"fail_thread_start_{w}" for w in range(1, TEAM))],
+)
+@pytest.mark.parametrize("entry", gc.ENTRIES)
+def test_rule_6_faults(entry, fault):
+    """Rule 6 by fault injection on ``_grid_blocked``, on a team of 4 threads
+    (the cap by work off): a scratch allocation that fails, or the start of
+    worker 1, 2 or 3 that fails (the started workers then leave the start
+    barrier without working and are joined), declines with every array as it
+    was and as many threads in the process as before; the same call without
+    the fault runs fast on the 4 threads."""
+    call = gc.base_call(entry, threads=TEAM)
+    before = {k: v.copy() for k, v in call.arrays().items()}
+    threads = _process_threads()
+    path, stats = ext._grid_blocked(
+        entry, *call.args, work_cap=False, **dict([fault]), **call.kwargs
+    )
+    assert _process_threads() == threads
+    rule = SCRATCH if fault[0] == "fail_alloc" else THREAD_START
+    assert (path, stats["reason"]) == ("declined", rule)
+    assert _untouched(call, before) == []
+    control = gc.base_call(entry, threads=TEAM)
+    path, stats = ext._grid_blocked(
+        entry, *control.args, work_cap=False, **control.kwargs
+    )
+    assert (path, stats["reason"], stats["threads"]) == ("fast", None, TEAM)
+    assert _untouched(control, before) != []
 
 
 # ---------------------------------------------------------- binding edge

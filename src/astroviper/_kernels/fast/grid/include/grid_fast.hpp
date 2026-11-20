@@ -25,13 +25,25 @@
 // driver with the weight as the term of the real parts
 // (Kernels::rows_uv_c128 / rows_uv_c64).
 //
+// Threads (DESIGN section 4.3). A call runs on T threads (thread_count), the
+// caller as worker 0 and T - 1 threads started for the call, after its
+// scratch exists, and joined before it returns. In each block every worker
+// takes an equal contiguous part of phase A (and counts its live stencils by
+// centre row in its own histogram); the last to arrive at the first barrier
+// cuts the u rows into N = k * T bands of about equal work (N = 1 at T = 1);
+// then the workers claim tickets from one counter: ticket 0 is the block's
+// normalization chain, ticket q >= 1 the band [cuts[q - 1], cuts[q]); a
+// second barrier ends the block. A band is applied by one thread, in record
+// order, so the bits do not depend on T, k, the cuts or who claims what.
+//
 // Degridder (anti_alias_degrid). The samples are taken in chunks of
-// kDegridChunk claimed from one counter; in each chunk, in key order, each
-// sample's centre test, its polarizations' liveness (the current visibility
-// has no NaN part) and, for a sample with a live polarization, its kernel
-// values in a slot of a group; each full group (and the chunk's last) runs
-// Kernels::degrid_<grid>_<vis>, which writes each live visibility once, from
-// its own chains (the reference's at any thread count).
+// kDegridChunk, which the T workers claim from one counter; in each chunk, in
+// key order, each sample's centre test, its polarizations' liveness (the
+// current visibility has no NaN part) and, for a sample with a live
+// polarization, its kernel values in a slot of the worker's group; each full
+// group (and the chunk's last) runs Kernels::degrid_<grid>_<vis>, which
+// writes each live visibility once, from its own chains (the reference's at
+// any thread count).
 
 #include <cstdint>
 
@@ -42,8 +54,12 @@ namespace grid_fast {
 using i64 = std::int64_t;
 
 // The path of a call: the fast kernel ran, or nothing was written and the
-// caller runs the reference (its scratch could not be allocated).
+// caller runs the reference (its scratch could not be allocated, or a thread
+// of its team could not be started).
 enum class Path { fast, declined };
+
+// Why a driver declined (rule 6 of DESIGN section 5).
+enum class Decline { none, scratch, thread_start };
 
 // The element type of a grid or of visibilities.
 enum class Element { complex64, complex128 };
@@ -104,16 +120,23 @@ struct DegridCall {
 };
 
 // Test settings of a call (the private entry _grid_blocked): the block length
-// R (0: block_length's formula) and the bands per thread k.
+// R (0: block_length's formula), the bands per thread k, whether the thread
+// count is capped by the work (false: by the request and the CPUs only, so
+// that the tests' small calls run on several threads), and faults to inject
+// (rule 6): a scratch allocation that fails, or the start of worker
+// fail_thread_start (1 .. T - 1; 0: none) that fails.
 struct Tuning {
     i64 block = 0;
     int bands_per_thread = 2;
+    bool work_cap = true;
+    bool fail_alloc = false;
+    int fail_thread_start = 0;
 };
 
 // What a call did, for the tests and the benchmarks: the threads, the block
 // length, the blocks, the bands of phase B per block, the heap bytes of its
-// scratch, and worker 0's time in phase A, in the grid rows of phase B and in
-// the normalization chain, summed over the blocks.
+// scratch, worker 0's time in phase A, in the grid-row tickets of phase B and
+// in the normalization ticket, summed over the blocks, and why it declined.
 struct Stats {
     int threads = 0;
     i64 block = 0;
@@ -123,6 +146,7 @@ struct Stats {
     i64 phase_a_ns = 0;
     i64 phase_b_ns = 0;
     i64 norm_ns = 0;
+    Decline decline = Decline::none;
 };
 
 // The bytes of one record: UC, VC (int32), TC (int64), KU and KV (support
@@ -133,9 +157,33 @@ i64 record_bytes(int support, i64 n_pol);
 // for n samples of b = record_bytes(support, n_pol) bytes.
 i64 block_length(i64 n, int support, i64 n_pol);
 
-// anti_alias_grid as the reference runs it at processing_function_threads = 1.
-// Runs without the GIL and never throws; declines only when its scratch
-// cannot be allocated, before anything is written.
+// The thread count of a call (DESIGN section 4.3): the requested
+// processing_function_threads (<= 0: std::thread::hardware_concurrency, at
+// least 1), at most the CPUs of the process's affinity mask and, with
+// work_cap, at most one thread per 2^21 cell updates of
+// n * n_pol * support^2 (at least 1).
+int thread_count(int requested, i64 n, i64 n_pol, int support, bool work_cap);
+
+// The rows of a centre-histogram bin, gb = max(1, ceil(T * m_u / 65,536)), so
+// that the T histograms of m' = ceil(m_u / gb) bins hold at most about
+// 65,536 counts in all (DESIGN section 8).
+i64 histogram_bin(i64 m_u, int threads);
+
+// The bytes of a gridder call's scratch (DESIGN section 8), one allocation:
+//     16 * n_chan                    the per-channel uv scales
+//   + R * record_bytes(S, n_pol)     the records of a block
+//   + T * 4 * m'                     the workers' centre histograms (int32)
+//   + 8 * (m' + 1)                   the cumulative row work (double)
+//   + 16 * (k * T + 1)               the band cuts (int64) and the workers'
+//                                    touched bins (2 int32 each)
+// with m' = ceil(m_u / histogram_bin(m_u, T)).
+i64 grid_scratch_bytes(i64 block, int support, i64 n_pol, i64 n_chan, i64 m_u, int threads,
+                       int bands_per_thread);
+
+// anti_alias_grid as the reference runs it at processing_function_threads = 1,
+// on thread_count(call.threads, ...) threads. Runs without the GIL and never
+// throws; declines only when its scratch cannot be allocated or a thread of
+// its team cannot be started, before anything is written.
 Path grid_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept;
 
 // anti_alias_grid_uv_sampling, likewise (call.vis is not read).
@@ -148,10 +196,12 @@ Path uv_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept;
 i64 degrid_scratch_bytes(int support, i64 n_pol, i64 n_chan, int workers);
 
 // anti_alias_degrid as the reference runs it (at any thread count: every
-// visibility is written once, from its own chains). Runs without the GIL and
-// never throws; declines only when its scratch cannot be allocated, before
-// anything is written. The stats: the chunk length (block), the chunks
-// (blocks) and worker 0's whole time in phase_b_ns.
+// visibility is written once, from its own chains), on
+// thread_count(call.threads, ...) threads. Runs without the GIL and never
+// throws; declines only when its scratch cannot be allocated or a thread of
+// its team cannot be started, before anything is written. The stats: the
+// chunk length (block), the chunks (blocks) and worker 0's whole time in
+// phase_b_ns.
 Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noexcept;
 
 // The routines of this process's instruction set
