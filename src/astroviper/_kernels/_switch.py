@@ -62,6 +62,7 @@ _REGISTRY = {
     "asp": {
         "ref": f"{_IMAGING}.deconvolvers.aspclean._aspclean_ext",
         "fast": "astroviper._kernels.fast.aspclean",
+        "gpu": "astroviper._kernels.gpu.aspclean",
     },
     "fft": {
         "ref": f"{_IMAGING}.fft_normalize_anti_alias_gridder",
