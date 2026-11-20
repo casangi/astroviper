@@ -24,6 +24,18 @@
 // (or the copy when fct is 1), and the length-1 case c[0] *= fct. The schedule (pocketfft_plans::column_schedule) lists
 // the launches: the passes in pass_all's order, then the final step, or pass_all's final multiply fused into the last
 // pass's stores (the product of the same stored value, so the same bits).
+//
+// Part 2, the real row engine (pocketfft::r2c and pocketfft::c2r of a line: general_r2c / general_c2r around
+// rfftp::exec). The passes radf2/3/4/5 (r2hc) and radb2/3/4/5 (hc2r) are the header's, one work item at a time: its
+// i = 0 butterfly of a k, its i = ido - 1 one (an even ido), or its pair (i - 1, i) of a k. One block transforms one
+// line (row_r2c, row_c2r: __device__ templates on a load and a store functor, so that a caller can fuse its own input
+// and consumer): it loads the line into the header's line buffer c (copy_input; general_c2r's unpacking in the load),
+// runs the schedule's passes between c and the scratch ch with a barrier after each, and stores copy_and_norm's
+// c[i] = fct*p1[i] (or the value when fct is 1; c[0] *= fct for a line of length 1) from the result's buffer
+// (general_r2c's packing in the store). The kernels pocketfft_row_r2c<shared> and pocketfft_row_c2r<shared> keep
+// the line and its scratch in the block's shared memory (16 n bytes), or, the same code, in a global work array of
+// 2 n doubles per line (a ping-pong for lines longer than the shared memory holds). The schedule
+// (pocketfft_plans::row_schedule) gives the passes, the result's buffer and the layout.
 
 namespace pocketfft_exact {
 
@@ -94,6 +106,13 @@ constexpr double kP11tw4r = -0x1.4f49e7f775887p-1;
 constexpr double kP11tw4i = 0x1.82f19bb3a28a1p-1;
 constexpr double kP11tw5r = -0x1.eb42a9bcd5057p-1;
 constexpr double kP11tw5i = 0x1.207e7fd768dbfp-2;
+// The real passes' constants: the same literals as the complex passes' where the header writes the same decimal.
+constexpr double kTaur = kHalf;                     // radf3.taur, radb3.taur
+constexpr double kTaui = kRoot3h;                   // radf3.taui, radb3.taui
+constexpr double kTaui2 = 2 * kTaui;                // radb3's 2*taui (an exact doubling), radb3.2taui
+constexpr double kSqrt2 = 0x1.6a09e667f3bcdp+0;     // radb4.sqrt2
+constexpr double kTr11 = kP5tw1r, kTi11 = kP5tw1i;  // radf5/radb5 tr11, ti11
+constexpr double kTr12 = kP5tw2r, kTi12 = kP5tw2i;  // radf5/radb5 tr12, ti12
 
 // The header's (fwd ? -1 : 1) * T0(...): an exact sign flip, made at compile time.
 template <bool FWD>
@@ -395,6 +414,411 @@ struct Twiddles {
     __device__ __forceinline__ cplx operator()(int x) const { return load_nc(at + x * stride); }
 };
 
+// ---------------------------------------------------------------------------------------------- the real passes
+// rfftp's radf2/3/4/5 and radb2/3/4/5 (pocketfft_hdronly.h:1757-2258) on the line buffers cc (read) and ch
+// (written), which are never the same; wa the factor's twiddles. Item: one work item of a pass, in the order of the
+// schedule's count l1 + (ido even ? l1 : 0) + l1 (ido - 1)/2: part 0 the header's i = 0 statements of k, part 1 its
+// i = ido - 1 statements of k (an even ido: radix 2 and 4 only, an odd factor always has an odd ido), part 2 its
+// statements of the pair (i - 1, i), i = 2, 4, ..., ido - 1, of k. An item writes only its own elements of ch.
+struct Item {
+    int part, k, i;
+};
+__device__ __forceinline__ Item item_of(int w, int ido, int l1) {
+    const int last = (ido & 1) == 0 ? l1 : 0;
+    if (w < l1) return {0, w, 0};
+    if (w < l1 + last) return {1, w - l1, ido - 1};
+    const int q = w - l1 - last, per = (ido - 1) >> 1;
+    return {2, q / per, 2 + 2 * (q % per)};
+}
+
+// PM of reals (:307): a = c + d, b = c - d. MULPM (:1753): a = c*e + d*f, b = c*f - d*e.
+__device__ __forceinline__ void PM(double& a, double& b, double c, double d) {
+    a = add(c, d);
+    b = sub(c, d);
+}
+__device__ __forceinline__ void MULPM(double& a, double& b, double c, double d, double e, double f) {
+    a = add(mul(c, e), mul(d, f));
+    b = sub(mul(c, f), mul(d, e));
+}
+// POCKETFFT_REARRANGE(rx, ix, ry, iy) (:1788).
+__device__ __forceinline__ void REARRANGE(double& rx, double& ix, double& ry, double& iy) {
+    const double t1 = add(rx, ry), t2 = sub(ry, rx), t3 = add(ix, iy), t4 = sub(ix, iy);
+    rx = t1;
+    ix = t3;
+    ry = t4;
+    iy = t2;
+}
+
+// The header's accessors: radfN reads CC(a, b, c) = cc[a + ido*(b + l1*c)] and writes CH(a, b, c) = ch[a + ido*(b +
+// N*c)]; radbN reads CC(a, b, c) = cc[a + ido*(b + N*c)] and writes CH(a, b, c) = ch[a + ido*(b + l1*c)]; WA(x, i) =
+// wa[i + x*(ido - 1)]. The line buffers are plain loads and stores: an earlier pass of the block wrote them.
+#define POCKETFFT_EXACT_ACCESSORS(CCB, CHB)                                                          \
+    const auto CC = [=](int a, int b, int c) -> double { return cc[a + ido * (b + (CCB) * c)]; };    \
+    const auto CH = [=](int a, int b, int c) -> double& { return ch[a + ido * (b + (CHB) * c)]; };   \
+    const auto WA = [=](int x, int i) -> double { return __ldg(wa + i + x * (ido - 1)); };           \
+    const int k = t.k
+
+// radf2 (:1757)
+__device__ __forceinline__ void radf2(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(l1, 2);
+    if (t.part == 0) {
+        PM(CH(0, 0, k), CH(ido - 1, 1, k), CC(0, k, 0), CC(0, k, 1));
+    } else if (t.part == 1) {
+        CH(0, 1, k) = flip(CC(ido - 1, k, 1));
+        CH(ido - 1, 0, k) = CC(ido - 1, k, 0);
+    } else {
+        const int i = t.i, ic = ido - i;
+        double tr2, ti2;
+        MULPM(tr2, ti2, WA(0, i - 2), WA(0, i - 1), CC(i - 1, k, 1), CC(i, k, 1));
+        PM(CH(i - 1, 0, k), CH(ic - 1, 1, k), CC(i - 1, k, 0), tr2);
+        PM(CH(i, 0, k), CH(ic, 1, k), ti2, CC(i, k, 0));
+    }
+}
+
+// radf3 (:1794)
+__device__ __forceinline__ void radf3(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(l1, 3);
+    constexpr double taur = kTaur, taui = kTaui;
+    if (t.part == 0) {
+        const double cr2 = add(CC(0, k, 1), CC(0, k, 2));
+        CH(0, 0, k) = add(CC(0, k, 0), cr2);
+        CH(0, 2, k) = mul(taui, sub(CC(0, k, 2), CC(0, k, 1)));
+        CH(ido - 1, 1, k) = add(CC(0, k, 0), mul(taur, cr2));
+    } else {
+        const int i = t.i, ic = ido - i;
+        double di2, di3, dr2, dr3;
+        MULPM(dr2, di2, WA(0, i - 2), WA(0, i - 1), CC(i - 1, k, 1), CC(i, k, 1));  // d2=conj(WA0)*CC1
+        MULPM(dr3, di3, WA(1, i - 2), WA(1, i - 1), CC(i - 1, k, 2), CC(i, k, 2));  // d3=conj(WA1)*CC2
+        REARRANGE(dr2, di2, dr3, di3);
+        CH(i - 1, 0, k) = add(CC(i - 1, k, 0), dr2);
+        CH(i, 0, k) = add(CC(i, k, 0), di2);
+        const double tr2 = add(CC(i - 1, k, 0), mul(taur, dr2));
+        const double ti2 = add(CC(i, k, 0), mul(taur, di2));
+        const double tr3 = mul(taui, dr3);
+        const double ti3 = mul(taui, di3);
+        PM(CH(i - 1, 2, k), CH(ic - 1, 1, k), tr2, tr3);
+        PM(CH(i, 2, k), CH(ic, 1, k), ti3, ti2);
+    }
+}
+
+// radf4 (:1833)
+__device__ __forceinline__ void radf4(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(l1, 4);
+    constexpr double hsqt2 = kHsqt2;
+    if (t.part == 0) {
+        double tr1, tr2;
+        PM(tr1, CH(0, 2, k), CC(0, k, 3), CC(0, k, 1));
+        PM(tr2, CH(ido - 1, 1, k), CC(0, k, 0), CC(0, k, 2));
+        PM(CH(0, 0, k), CH(ido - 1, 3, k), tr2, tr1);
+    } else if (t.part == 1) {
+        const double ti1 = mul(-hsqt2, add(CC(ido - 1, k, 1), CC(ido - 1, k, 3)));  // -hsqt2*(...)
+        const double tr1 = mul(hsqt2, sub(CC(ido - 1, k, 1), CC(ido - 1, k, 3)));
+        PM(CH(ido - 1, 0, k), CH(ido - 1, 2, k), CC(ido - 1, k, 0), tr1);
+        PM(CH(0, 3, k), CH(0, 1, k), ti1, CC(ido - 1, k, 2));
+    } else {
+        const int i = t.i, ic = ido - i;
+        double ci2, ci3, ci4, cr2, cr3, cr4, ti1, ti2, ti3, ti4, tr1, tr2, tr3, tr4;
+        MULPM(cr2, ci2, WA(0, i - 2), WA(0, i - 1), CC(i - 1, k, 1), CC(i, k, 1));
+        MULPM(cr3, ci3, WA(1, i - 2), WA(1, i - 1), CC(i - 1, k, 2), CC(i, k, 2));
+        MULPM(cr4, ci4, WA(2, i - 2), WA(2, i - 1), CC(i - 1, k, 3), CC(i, k, 3));
+        PM(tr1, tr4, cr4, cr2);
+        PM(ti1, ti4, ci2, ci4);
+        PM(tr2, tr3, CC(i - 1, k, 0), cr3);
+        PM(ti2, ti3, CC(i, k, 0), ci3);
+        PM(CH(i - 1, 0, k), CH(ic - 1, 3, k), tr2, tr1);
+        PM(CH(i, 0, k), CH(ic, 3, k), ti1, ti2);
+        PM(CH(i - 1, 2, k), CH(ic - 1, 1, k), tr3, ti4);
+        PM(CH(i, 2, k), CH(ic, 1, k), tr4, ti3);
+    }
+}
+
+// radf5 (:1880)
+__device__ __forceinline__ void radf5(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(l1, 5);
+    constexpr double tr11 = kTr11, ti11 = kTi11, tr12 = kTr12, ti12 = kTi12;
+    if (t.part == 0) {
+        double cr2, cr3, ci4, ci5;
+        PM(cr2, ci5, CC(0, k, 4), CC(0, k, 1));
+        PM(cr3, ci4, CC(0, k, 3), CC(0, k, 2));
+        CH(0, 0, k) = add(add(CC(0, k, 0), cr2), cr3);
+        CH(ido - 1, 1, k) = add(add(CC(0, k, 0), mul(tr11, cr2)), mul(tr12, cr3));
+        CH(0, 2, k) = add(mul(ti11, ci5), mul(ti12, ci4));
+        CH(ido - 1, 3, k) = add(add(CC(0, k, 0), mul(tr12, cr2)), mul(tr11, cr3));
+        CH(0, 4, k) = sub(mul(ti12, ci5), mul(ti11, ci4));
+    } else {
+        const int i = t.i, ic = ido - i;
+        double di2, di3, di4, di5, dr2, dr3, dr4, dr5;
+        MULPM(dr2, di2, WA(0, i - 2), WA(0, i - 1), CC(i - 1, k, 1), CC(i, k, 1));
+        MULPM(dr3, di3, WA(1, i - 2), WA(1, i - 1), CC(i - 1, k, 2), CC(i, k, 2));
+        MULPM(dr4, di4, WA(2, i - 2), WA(2, i - 1), CC(i - 1, k, 3), CC(i, k, 3));
+        MULPM(dr5, di5, WA(3, i - 2), WA(3, i - 1), CC(i - 1, k, 4), CC(i, k, 4));
+        REARRANGE(dr2, di2, dr5, di5);
+        REARRANGE(dr3, di3, dr4, di4);
+        CH(i - 1, 0, k) = add(add(CC(i - 1, k, 0), dr2), dr3);
+        CH(i, 0, k) = add(add(CC(i, k, 0), di2), di3);
+        const double tr2 = add(add(CC(i - 1, k, 0), mul(tr11, dr2)), mul(tr12, dr3));
+        const double ti2 = add(add(CC(i, k, 0), mul(tr11, di2)), mul(tr12, di3));
+        const double tr3 = add(add(CC(i - 1, k, 0), mul(tr12, dr2)), mul(tr11, dr3));
+        const double ti3 = add(add(CC(i, k, 0), mul(tr12, di2)), mul(tr11, di3));
+        const double tr5 = add(mul(ti11, dr5), mul(ti12, dr4));
+        const double ti5 = add(mul(ti11, di5), mul(ti12, di4));
+        const double tr4 = sub(mul(ti12, dr5), mul(ti11, dr4));
+        const double ti4 = sub(mul(ti12, di5), mul(ti11, di4));
+        PM(CH(i - 1, 2, k), CH(ic - 1, 1, k), tr2, tr5);
+        PM(CH(i, 2, k), CH(ic, 1, k), ti5, ti2);
+        PM(CH(i - 1, 4, k), CH(ic - 1, 3, k), tr3, tr4);
+        PM(CH(i, 4, k), CH(ic, 3, k), ti4, ti3);
+    }
+}
+
+// radb2 (:2078)
+__device__ __forceinline__ void radb2(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(2, l1);
+    if (t.part == 0) {
+        PM(CH(0, k, 0), CH(0, k, 1), CC(0, 0, k), CC(ido - 1, 1, k));
+    } else if (t.part == 1) {
+        CH(ido - 1, k, 0) = mul(2.0, CC(ido - 1, 0, k));
+        CH(ido - 1, k, 1) = mul(-2.0, CC(0, 1, k));
+    } else {
+        const int i = t.i, ic = ido - i;
+        double ti2, tr2;
+        PM(CH(i - 1, k, 0), tr2, CC(i - 1, 0, k), CC(ic - 1, 1, k));
+        PM(ti2, CH(i, k, 0), CC(i, 0, k), CC(ic, 1, k));
+        MULPM(CH(i, k, 1), CH(i - 1, k, 1), WA(0, i - 2), WA(0, i - 1), ti2, tr2);
+    }
+}
+
+// radb3 (:2108)
+__device__ __forceinline__ void radb3(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(3, l1);
+    constexpr double taur = kTaur, taui = kTaui;
+    if (t.part == 0) {
+        const double tr2 = mul(2.0, CC(ido - 1, 1, k));
+        const double cr2 = add(CC(0, 0, k), mul(taur, tr2));
+        CH(0, k, 0) = add(CC(0, 0, k), tr2);
+        const double ci3 = mul(kTaui2, CC(0, 2, k));  // 2*taui*CC(0,2,k)
+        PM(CH(0, k, 2), CH(0, k, 1), cr2, ci3);
+    } else {
+        const int i = t.i, ic = ido - i;
+        const double tr2 = add(CC(i - 1, 2, k), CC(ic - 1, 1, k));  // t2=CC(I) + conj(CC(ic))
+        const double ti2 = sub(CC(i, 2, k), CC(ic, 1, k));
+        const double cr2 = add(CC(i - 1, 0, k), mul(taur, tr2));  // c2=CC +taur*t2
+        const double ci2 = add(CC(i, 0, k), mul(taur, ti2));
+        CH(i - 1, k, 0) = add(CC(i - 1, 0, k), tr2);  // CH=CC+t2
+        CH(i, k, 0) = add(CC(i, 0, k), ti2);
+        const double cr3 = mul(taui, sub(CC(i - 1, 2, k), CC(ic - 1, 1, k)));  // c3=taui*(CC(i)-conj(CC(ic)))
+        const double ci3 = mul(taui, add(CC(i, 2, k), CC(ic, 1, k)));
+        double di2, di3, dr2, dr3;
+        PM(dr3, dr2, cr2, ci3);  // d2= (cr2-ci3, ci2+cr3) = c2+i*c3
+        PM(di2, di3, ci2, cr3);  // d3= (cr2+ci3, ci2-cr3) = c2-i*c3
+        MULPM(CH(i, k, 1), CH(i - 1, k, 1), WA(0, i - 2), WA(0, i - 1), di2, dr2);  // ch = WA*d2
+        MULPM(CH(i, k, 2), CH(i - 1, k, 2), WA(1, i - 2), WA(1, i - 1), di3, dr3);
+    }
+}
+
+// radb4 (:2148)
+__device__ __forceinline__ void radb4(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(4, l1);
+    constexpr double sqrt2 = kSqrt2;
+    if (t.part == 0) {
+        double tr1, tr2;
+        PM(tr2, tr1, CC(0, 0, k), CC(ido - 1, 3, k));
+        const double tr3 = mul(2.0, CC(ido - 1, 1, k));
+        const double tr4 = mul(2.0, CC(0, 2, k));
+        PM(CH(0, k, 0), CH(0, k, 2), tr2, tr3);
+        PM(CH(0, k, 3), CH(0, k, 1), tr1, tr4);
+    } else if (t.part == 1) {
+        double tr1, tr2, ti1, ti2;
+        PM(ti1, ti2, CC(0, 3, k), CC(0, 1, k));
+        PM(tr2, tr1, CC(ido - 1, 0, k), CC(ido - 1, 2, k));
+        CH(ido - 1, k, 0) = add(tr2, tr2);
+        CH(ido - 1, k, 1) = mul(sqrt2, sub(tr1, ti1));
+        CH(ido - 1, k, 2) = add(ti2, ti2);
+        CH(ido - 1, k, 3) = mul(-sqrt2, add(tr1, ti1));  // -sqrt2*(...)
+    } else {
+        const int i = t.i, ic = ido - i;
+        double ci2, ci3, ci4, cr2, cr3, cr4, ti1, ti2, ti3, ti4, tr1, tr2, tr3, tr4;
+        PM(tr2, tr1, CC(i - 1, 0, k), CC(ic - 1, 3, k));
+        PM(ti1, ti2, CC(i, 0, k), CC(ic, 3, k));
+        PM(tr4, ti3, CC(i, 2, k), CC(ic, 1, k));
+        PM(tr3, ti4, CC(i - 1, 2, k), CC(ic - 1, 1, k));
+        PM(CH(i - 1, k, 0), cr3, tr2, tr3);
+        PM(CH(i, k, 0), ci3, ti2, ti3);
+        PM(cr4, cr2, tr1, tr4);
+        PM(ci2, ci4, ti1, ti4);
+        MULPM(CH(i, k, 1), CH(i - 1, k, 1), WA(0, i - 2), WA(0, i - 1), ci2, cr2);
+        MULPM(CH(i, k, 2), CH(i - 1, k, 2), WA(1, i - 2), WA(1, i - 1), ci3, cr3);
+        MULPM(CH(i, k, 3), CH(i - 1, k, 3), WA(2, i - 2), WA(2, i - 1), ci4, cr4);
+    }
+}
+
+// radb5 (:2200)
+__device__ __forceinline__ void radb5(const Item& t, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    POCKETFFT_EXACT_ACCESSORS(5, l1);
+    constexpr double tr11 = kTr11, ti11 = kTi11, tr12 = kTr12, ti12 = kTi12;
+    if (t.part == 0) {
+        const double ti5 = add(CC(0, 2, k), CC(0, 2, k));
+        const double ti4 = add(CC(0, 4, k), CC(0, 4, k));
+        const double tr2 = add(CC(ido - 1, 1, k), CC(ido - 1, 1, k));
+        const double tr3 = add(CC(ido - 1, 3, k), CC(ido - 1, 3, k));
+        CH(0, k, 0) = add(add(CC(0, 0, k), tr2), tr3);
+        const double cr2 = add(add(CC(0, 0, k), mul(tr11, tr2)), mul(tr12, tr3));
+        const double cr3 = add(add(CC(0, 0, k), mul(tr12, tr2)), mul(tr11, tr3));
+        double ci4, ci5;
+        MULPM(ci5, ci4, ti5, ti4, ti11, ti12);
+        PM(CH(0, k, 4), CH(0, k, 1), cr2, ci5);
+        PM(CH(0, k, 3), CH(0, k, 2), cr3, ci4);
+    } else {
+        const int i = t.i, ic = ido - i;
+        double tr2, tr3, tr4, tr5, ti2, ti3, ti4, ti5;
+        PM(tr2, tr5, CC(i - 1, 2, k), CC(ic - 1, 1, k));
+        PM(ti5, ti2, CC(i, 2, k), CC(ic, 1, k));
+        PM(tr3, tr4, CC(i - 1, 4, k), CC(ic - 1, 3, k));
+        PM(ti4, ti3, CC(i, 4, k), CC(ic, 3, k));
+        CH(i - 1, k, 0) = add(add(CC(i - 1, 0, k), tr2), tr3);
+        CH(i, k, 0) = add(add(CC(i, 0, k), ti2), ti3);
+        const double cr2 = add(add(CC(i - 1, 0, k), mul(tr11, tr2)), mul(tr12, tr3));
+        const double ci2 = add(add(CC(i, 0, k), mul(tr11, ti2)), mul(tr12, ti3));
+        const double cr3 = add(add(CC(i - 1, 0, k), mul(tr12, tr2)), mul(tr11, tr3));
+        const double ci3 = add(add(CC(i, 0, k), mul(tr12, ti2)), mul(tr11, ti3));
+        double ci4, ci5, cr5, cr4;
+        MULPM(cr5, cr4, tr5, tr4, ti11, ti12);
+        MULPM(ci5, ci4, ti5, ti4, ti11, ti12);
+        double dr2, dr3, dr4, dr5, di2, di3, di4, di5;
+        PM(dr4, dr3, cr3, ci4);
+        PM(di3, di4, ci3, cr4);
+        PM(dr5, dr2, cr2, ci5);
+        PM(di2, di5, ci2, cr5);
+        MULPM(CH(i, k, 1), CH(i - 1, k, 1), WA(0, i - 2), WA(0, i - 1), di2, dr2);
+        MULPM(CH(i, k, 2), CH(i - 1, k, 2), WA(1, i - 2), WA(1, i - 1), di3, dr3);
+        MULPM(CH(i, k, 3), CH(i - 1, k, 3), WA(2, i - 2), WA(2, i - 1), di4, dr4);
+        MULPM(CH(i, k, 4), CH(i - 1, k, 4), WA(3, i - 2), WA(3, i - 1), di5, dr5);
+    }
+}
+
+#undef POCKETFFT_EXACT_ACCESSORS
+
+// One real pass of radix IP (rfftp::exec's dispatch on ip; radfg/radbg are not here yet): the block's threads take
+// its items in turn.
+template <int IP, bool FWD>
+__device__ __forceinline__ void real_pass(int items, int ido, int l1, const double* cc, double* ch, const double* wa) {
+    static_assert(IP == 2 || IP == 3 || IP == 4 || IP == 5, "no such real pass");
+    for (int w = threadIdx.x; w < items; w += blockDim.x) {
+        const Item t = item_of(w, ido, l1);
+        if constexpr (FWD && IP == 2) radf2(t, ido, l1, cc, ch, wa);
+        if constexpr (FWD && IP == 3) radf3(t, ido, l1, cc, ch, wa);
+        if constexpr (FWD && IP == 4) radf4(t, ido, l1, cc, ch, wa);
+        if constexpr (FWD && IP == 5) radf5(t, ido, l1, cc, ch, wa);
+        if constexpr (!FWD && IP == 2) radb2(t, ido, l1, cc, ch, wa);
+        if constexpr (!FWD && IP == 3) radb3(t, ido, l1, cc, ch, wa);
+        if constexpr (!FWD && IP == 4) radb4(t, ido, l1, cc, ch, wa);
+        if constexpr (!FWD && IP == 5) radb5(t, ido, l1, cc, ch, wa);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- the row bodies
+// A row schedule (pocketfft_plans::row_schedule) as a block runs it: tw the plan's real table, steps its step table
+// (kRowFields int32 per step: ip, l1, ido, tw, src, dst, items; buffers 0 the line, 1 its scratch), result the buffer
+// copy_and_norm reads, scale whether it multiplies by fct.
+constexpr int kRowFields = 7;
+struct RowPlan {
+    const double* tw;
+    const int* steps;
+    int nsteps, n, result;
+    double fct;
+    bool scale;
+};
+
+// The passes of rfftp::exec (r2hc: FWD) between the line and its scratch, a barrier after each.
+template <bool FWD>
+__device__ __forceinline__ void row_passes(double* line, double* scratch, const RowPlan& r) {
+    for (int s = 0; s < r.nsteps; ++s) {
+        const int* st = r.steps + kRowFields * s;
+        const int ip = __ldg(st), l1 = __ldg(st + 1), ido = __ldg(st + 2), items = __ldg(st + 6);
+        const double* wa = r.tw + __ldg(st + 3);
+        const double* cc = __ldg(st + 4) == 0 ? line : scratch;
+        double* ch = __ldg(st + 5) == 0 ? line : scratch;
+        if (ip == 2) real_pass<2, FWD>(items, ido, l1, cc, ch, wa);
+        if (ip == 3) real_pass<3, FWD>(items, ido, l1, cc, ch, wa);
+        if (ip == 4) real_pass<4, FWD>(items, ido, l1, cc, ch, wa);
+        if (ip == 5) real_pass<5, FWD>(items, ido, l1, cc, ch, wa);
+        __syncthreads();
+    }
+}
+
+// copy_and_norm's value of element e (:2394): fct*p1[e] when scaling, else p1[e] (c[i] *= fct is the same product).
+struct Normed {
+    const double* p1;
+    double fct;
+    bool scale;
+    __device__ __forceinline__ double operator()(int e) const { return scale ? mul(fct, p1[e]) : p1[e]; }
+};
+
+// pocketfft::r2c of one line (general_r2c, forward, around rfftp::exec(r2hc)) by the block: load(e) is element e of
+// the input line, store(ii, v) receives element ii of the half spectrum.
+template <class Load, class Store>
+__device__ __forceinline__ void row_r2c(const Load& load, const Store& store, double* line, double* scratch,
+                                        const RowPlan& r) {
+    for (int e = threadIdx.x; e < r.n; e += blockDim.x) line[e] = load(e);  // copy_input
+    __syncthreads();
+    row_passes<true>(line, scratch, r);
+    // copy_and_norm, then general_r2c's packing (forward): out[0] = (c[0], 0), out[ii] = (c[2ii - 1], c[2ii]) for
+    // 2ii < n, and out[n/2] = (c[n - 1], 0) for an even n.
+    const Normed c{r.result == 0 ? line : scratch, r.fct, r.scale};
+    const int half = r.n / 2 + 1;
+    for (int ii = threadIdx.x; ii < half; ii += blockDim.x) {
+        if (ii == 0)
+            store(ii, cplx{c(0), 0.0});
+        else if (2 * ii < r.n)
+            store(ii, cplx{c(2 * ii - 1), c(2 * ii)});
+        else
+            store(ii, cplx{c(r.n - 1), 0.0});
+    }
+}
+
+// pocketfft::c2r of one line (general_c2r, backward, around rfftp::exec(hc2r)) by the block: load(ii) is element ii of
+// the half spectrum, store(e, v) receives element e of the output line.
+template <class Load, class Store>
+__device__ __forceinline__ void row_c2r(const Load& load, const Store& store, double* line, double* scratch,
+                                        const RowPlan& r) {
+    // general_c2r's unpacking (backward): c[0] = in[0].r, (c[2ii - 1], c[2ii]) = in[ii] for 2ii < n, and c[n - 1] =
+    // in[n/2].r for an even n.
+    const int half = r.n / 2 + 1;
+    for (int ii = threadIdx.x; ii < half; ii += blockDim.x) {
+        const cplx v = load(ii);
+        if (ii == 0) {
+            line[0] = v.r;
+        } else if (2 * ii < r.n) {
+            line[2 * ii - 1] = v.r;
+            line[2 * ii] = v.i;
+        } else {
+            line[r.n - 1] = v.r;
+        }
+    }
+    __syncthreads();
+    row_passes<false>(line, scratch, r);
+    const Normed c{r.result == 0 ? line : scratch, r.fct, r.scale};  // copy_and_norm, then copy_output
+    for (int e = threadIdx.x; e < r.n; e += blockDim.x) store(e, c(e));
+}
+
+// The row kernels' functors on C-ordered lines.
+struct RealIn {
+    const double* __restrict__ at;
+    __device__ __forceinline__ double operator()(int e) const { return __ldg(at + e); }
+};
+struct RealOut {
+    double* __restrict__ at;
+    __device__ __forceinline__ void operator()(int e, double v) const { at[e] = v; }
+};
+struct HalfIn {
+    const cplx* __restrict__ at;
+    __device__ __forceinline__ cplx operator()(int ii) const { return load_nc(at + ii); }
+};
+struct HalfOut {
+    cplx* __restrict__ at;
+    __device__ __forceinline__ void operator()(int ii, cplx v) const { store(at + ii, v); }
+};
+
 }  // namespace pocketfft_exact
 
 // ------------------------------------------------------------------------------------------- the column kernels
@@ -430,14 +854,46 @@ __global__ void pocketfft_col_final(const pocketfft_exact::cplx* src, pocketfft_
     store(dst + e, scale ? times(cplx{v.x, v.y}, fct) : cplx{v.x, v.y});
 }
 
-// The pass constants of this file, for the test that they are the host's (pocketfft_plans::kPassConstants): out[0..23)
-// = pass3.tw1r, pass3.tw1i, pass5.tw1r, pass5.tw1i, pass5.tw2r, pass5.tw2i, pass7.tw1r, pass7.tw1i, pass7.tw2r,
-// pass7.tw2i, pass7.tw3r, pass7.tw3i, pass8.hsqt2, pass11.tw1r, pass11.tw1i, ..., pass11.tw5r, pass11.tw5i.
+// ---------------------------------------------------------------------------------------------- the row kernels
+// pocketfft::r2c (forward) of the L = gridDim.x lines of a C-ordered [L][n] float64 array into [L][n/2+1] complex128,
+// and pocketfft::c2r (backward) of [L][n/2+1] complex128 into [L][n] float64, one block per line; tw, steps (nsteps of
+// them), result and scale from the row schedule, fct the factor. SHARED: the line and its scratch in 16 n bytes of
+// dynamic shared memory; else in work, 2 n doubles per line (line, then scratch), which the caller allocates.
+extern __shared__ double pocketfft_row_shared[];
+
+template <bool SHARED>
+__global__ void pocketfft_row_r2c(const double* __restrict__ in, pocketfft_exact::cplx* __restrict__ out,
+                                  const double* __restrict__ tw, const int* __restrict__ steps, int nsteps, int n,
+                                  int result, double fct, int scale, double* work) {
+    using namespace pocketfft_exact;
+    const size_t line = blockIdx.x;
+    double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * line;
+    const RowPlan r{tw, steps, nsteps, n, result, fct, scale != 0};
+    row_r2c(RealIn{in + (size_t)n * line}, HalfOut{out + (size_t)(n / 2 + 1) * line}, c, c + n, r);
+}
+
+template <bool SHARED>
+__global__ void pocketfft_row_c2r(const pocketfft_exact::cplx* __restrict__ in, double* __restrict__ out,
+                                  const double* __restrict__ tw, const int* __restrict__ steps, int nsteps, int n,
+                                  int result, double fct, int scale, double* work) {
+    using namespace pocketfft_exact;
+    const size_t line = blockIdx.x;
+    double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * line;
+    const RowPlan r{tw, steps, nsteps, n, result, fct, scale != 0};
+    row_c2r(HalfIn{in + (size_t)(n / 2 + 1) * line}, RealOut{out + (size_t)n * line}, c, c + n, r);
+}
+
+// The pass constants of this file, for the test that they are the host's (pocketfft_plans::kPassConstants), in its
+// order: out[0..38) = pass3.tw1r, pass3.tw1i, pass5.tw1r, ..., pass11.tw5i, radf3.taur, radf3.taui, radf4.hsqt2,
+// radf5.tr11, radf5.ti11, radf5.tr12, radf5.ti12, radb3.taur, radb3.taui, radb3.2taui, radb4.sqrt2, radb5.tr11,
+// radb5.ti11, radb5.tr12, radb5.ti12.
 __global__ void pocketfft_constants(double* out) {
     using namespace pocketfft_exact;
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     const double c[] = {kHalf,    kRoot3h,  kP5tw1r,  kP5tw1i,  kP5tw2r,  kP5tw2i,  kP7tw1r,  kP7tw1i,
                         kP7tw2r,  kP7tw2i,  kP7tw3r,  kP7tw3i,  kHsqt2,   kP11tw1r, kP11tw1i, kP11tw2r,
-                        kP11tw2i, kP11tw3r, kP11tw3i, kP11tw4r, kP11tw4i, kP11tw5r, kP11tw5i};
-    for (int j = 0; j < 23; ++j) out[j] = c[j];
+                        kP11tw2i, kP11tw3r, kP11tw3i, kP11tw4r, kP11tw4i, kP11tw5r, kP11tw5i, kTaur,
+                        kTaui,    kHsqt2,   kTr11,    kTi11,    kTr12,    kTi12,    kTaur,    kTaui,
+                        kTaui2,   kSqrt2,   kTr11,    kTi11,    kTr12,    kTi12};
+    for (int j = 0; j < 38; ++j) out[j] = c[j];
 }

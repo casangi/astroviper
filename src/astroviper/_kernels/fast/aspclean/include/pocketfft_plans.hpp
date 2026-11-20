@@ -41,13 +41,16 @@
 //    at most 11 (passes 2, 3, 4, 5, 7, 8, 11; radf/radb 2, 3, 4, 5 and
 //    radfg/radbg for 7 and 11): the 11-smooth lengths, none of which takes
 //    Bluestein. Other lines stay on the host;
-//  * the launch schedule of the device's complex column engine
-//    (column_schedule, at the end).
+//  * the launch schedules of the device's complex column engine
+//    (column_schedule) and of its real row engine (row_schedule), at the end.
 // The device transforms are tested bit for bit against the header's own
 // (tests/unit/kernels/test_pocketfft_gpu.py, T14-T15), which proves these
 // tables bit for bit.
 
+#include <algorithm>
+#include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -525,6 +528,144 @@ inline ColumnSchedule column_schedule(const Plan& p, bool forward, bool in_place
             throw std::logic_error("a column pass would read and write one buffer");
     }
     return s;
+}
+
+// ---------------------------------------------------------------------------
+// The row schedule of the real engine (gpu/cuda/pocketfft_exact.cu, part 2):
+// one block per line, as pocketfft::r2c (forward) and pocketfft::c2r
+// (backward) transform the L lines of a C-ordered array with a factor fct.
+//  * r2c: a [L][n] float64 array to its [L][n/2+1] complex128 half spectra:
+//    the line loaded into the header's line buffer (copy_input), the passes
+//    of rfftp::exec(r2hc) (Plan::forward), copy_and_norm and general_r2c's
+//    packing (forward) fused into the stores.
+//  * c2r: [L][n/2+1] complex128 to [L][n] float64: general_c2r's unpacking
+//    (backward) fused into the loads, the passes of rfftp::exec(hc2r)
+//    (Plan::backward), copy_and_norm fused into the stores.
+// The passes run between the line (kLine, the header's c) and its scratch
+// (kScratch, ch) as the header's swaps place them, each followed by a barrier
+// of the block; copy_and_norm stores c[i] = fct*p1[i] from the result's buffer
+// p1, or the value itself when fct is 1 (scale kScaleUnlessOne), and a line
+// of length 1 is c[0] *= fct whatever fct (kScaleAlways).
+//  * A step: radfN (r2c) or radbN (c2r) of the factor's ip, l1 and ido with
+//    its twiddles at offset tw of the plan's real table, reading buffer src
+//    and writing dst (never the same), over `items` work items: the header's
+//    i = 0 butterflies (l1 of them), its i = ido - 1 ones when ido is even
+//    (l1; radix 2 and 4: an odd factor always has an odd ido), and its pairs
+//    i = 2, 4, ..., ido - 1 (l1 (ido - 1)/2), in that order of the item.
+//  * The layout. kRowShared: the line and its scratch in the block's dynamic
+//    shared memory, 16 n bytes, when that fits shared_bytes, the device's
+//    opt-in shared memory per block (by default kRowSharedBytes = 101,376
+//    bytes, the RTX 3090's 99 KiB: n <= 6336, the design's limit).
+//    kRowGlobal: the same code on a global-memory ping-pong, a work array of
+//    2 n doubles per line (the line, then its scratch) that the executor
+//    allocates; for longer lines, or for every line when force_global.
+//  * threads: the block size, the smallest multiple of 32 that is at least
+//    the largest item count and n/2 + 1, at most 256 (the bits do not depend
+//    on it: each item and each element is one thread's).
+// The device reads a step as kRowFields int32 (row_step_table): ip, l1, ido,
+// tw, src, dst, items. Only supported plans with factors 2, 3, 4 and 5 have a
+// row schedule (std::invalid_argument otherwise).
+// ---------------------------------------------------------------------------
+
+inline constexpr int kRowShared = 0;
+inline constexpr int kRowGlobal = 1;
+inline constexpr std::size_t kRowSharedBytes = 101376;  // 99 KiB = 16 * 6336
+inline constexpr std::size_t kRowFields = 7;
+inline constexpr std::size_t kRowMaxThreads = 256;
+
+// The name expression of a row kernel of pocketfft_exact.cu.
+inline std::string row_kernel(bool forward, int layout) {
+    return std::string(forward ? "pocketfft_row_r2c<" : "pocketfft_row_c2r<") +
+           (layout == kRowShared ? "true" : "false") + ">";
+}
+
+// Every kernel of the row engine: r2c shared, r2c global, c2r shared, c2r
+// global.
+inline std::vector<std::string> row_kernels() {
+    std::vector<std::string> names;
+    for (bool forward : {true, false})
+        for (int layout : {kRowShared, kRowGlobal}) names.push_back(row_kernel(forward, layout));
+    return names;
+}
+
+// The work items of a radf/radb pass (see above).
+inline std::size_t real_pass_items(std::size_t ido, std::size_t l1) {
+    return l1 + ((ido & 1) == 0 ? l1 : 0) + l1 * ((ido - 1) / 2);
+}
+
+struct RowStep {
+    std::size_t factor = 0;  // in Plan::factors
+    std::size_t ip = 0, l1 = 0, ido = 0, tw = 0;
+    int src = kLine, dst = kScratch;
+    std::size_t items = 0;
+};
+
+struct RowSchedule {
+    std::size_t n = 0;
+    bool forward = true;  // r2c, else c2r
+    int layout = kRowShared;
+    std::string kernel;
+    std::size_t shared_bytes = 0;  // dynamic shared memory per block (kRowShared)
+    std::size_t work_doubles = 0;  // global work per line (kRowGlobal)
+    std::size_t threads = 0;
+    int result = kLine;  // the buffer copy_and_norm reads
+    int scale = kScaleUnlessOne;
+    std::vector<RowStep> steps;
+};
+
+inline RowSchedule row_schedule(const Plan& p, bool forward, std::size_t shared_bytes = kRowSharedBytes,
+                                bool force_global = false) {
+    if (!p.real) throw std::invalid_argument("a row schedule needs a real (rfftp) plan");
+    if (!p.supported)
+        throw std::invalid_argument("no row schedule for length " + std::to_string(p.n) +
+                                    ": its plan is not FFTPACK with factors of at most 11 (host only)");
+    for (const Factor& f : p.factors)
+        if (!hardcoded(f.ip, true))
+            throw std::invalid_argument("no row schedule for length " + std::to_string(p.n) +
+                                        ": the row engine has no radfg/radbg (factor " + std::to_string(f.ip) +
+                                        ") yet");
+    if (p.n > static_cast<std::size_t>(INT_MAX / 2))
+        throw std::invalid_argument("a row of length " + std::to_string(p.n) + " is too long for the row engine");
+    RowSchedule s;
+    s.n = p.n;
+    s.forward = forward;
+    const std::size_t line_bytes = 2 * p.n * sizeof(double);
+    s.layout = (force_global || line_bytes > shared_bytes) ? kRowGlobal : kRowShared;
+    s.kernel = row_kernel(forward, s.layout);
+    s.shared_bytes = s.layout == kRowShared ? line_bytes : 0;
+    s.work_doubles = s.layout == kRowGlobal ? 2 * p.n : 0;
+    const Execution& e = forward ? p.forward : p.backward;
+    s.result = e.result;
+    s.scale = e.steps.empty() ? kScaleAlways : kScaleUnlessOne;
+    std::size_t widest = p.n / 2 + 1;
+    for (const Step& step : e.steps) {
+        const Factor& f = p.factors[step.factor];
+        if ((f.ip & 1) == 1 && (f.ido & 1) == 0)
+            throw std::logic_error("an odd real factor with an even ido");  // the header relies on it
+        RowStep r;
+        r.factor = step.factor;
+        r.ip = f.ip;
+        r.l1 = f.l1;
+        r.ido = f.ido;
+        r.tw = f.tw;
+        r.src = step.in;
+        r.dst = step.out;
+        r.items = real_pass_items(f.ido, f.l1);
+        if (r.src == r.dst) throw std::logic_error("a row pass would read and write one buffer");
+        widest = std::max(widest, r.items);
+        s.steps.push_back(r);
+    }
+    s.threads = std::min(kRowMaxThreads, (widest + 31) / 32 * 32);
+    return s;
+}
+
+// The device's step table of a row schedule: kRowFields int32 per step.
+inline std::vector<std::int32_t> row_step_table(const RowSchedule& s) {
+    std::vector<std::int32_t> t;
+    for (const RowStep& r : s.steps)
+        for (std::size_t v : {r.ip, r.l1, r.ido, r.tw, std::size_t(r.src), std::size_t(r.dst), r.items})
+            t.push_back(static_cast<std::int32_t>(v));
+    return t;
 }
 
 }  // namespace pocketfft_plans

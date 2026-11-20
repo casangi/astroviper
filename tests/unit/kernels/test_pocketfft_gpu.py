@@ -51,9 +51,18 @@ Host part (no GPU):
   the buffers and the final multiply of an independent transcription of the rule
   (out of place: the input is never written, the last pass writes the output and
   multiplies; in place: the header's buffers, the final copy when the result is in
-  the scratch); no pass reads the buffer it writes; other lengths raise.
+  the scratch); no pass reads the buffer it writes; other lengths raise;
+* the row schedule of the real engine (``_pocketfft_row_schedule``): for every
+  5-smooth length up to 8192 and 9000, r2c and c2r, with the default and other
+  shared-memory limits and forced to the global layout, the steps are
+  ``rfftp::exec``'s passes (r2hc in reverse, hc2r in order) with the header's
+  buffers, l1, ido and twiddle offsets, the item counts, the result's buffer, the
+  scaling, the layout (shared when 16 n bytes fit), the kernel, the block size and
+  the device's step table of an independent transcription; lengths with radfg or
+  radbg factors (7, 11) and lengths off the device raise.
 
-Device part (T14, complex; skipped without a GPU, the PTX audit without NVRTC):
+Device part (T14, complex and real radix 2-5; skipped without a GPU, the PTX audit
+without NVRTC):
 
 * the device's pass constants are the host's, bit for bit;
 * T14, c2c forward and backward: every supported length 1-8192 (483) and 6400 and
@@ -64,6 +73,13 @@ Device part (T14, complex; skipped without a GPU, the PTX audit without NVRTC):
   recorded as junit properties); out of place the input is not written; other
   column counts (1, 3, 37) bitwise too, and 4096 columns of parts -1, -0, +0 and +1
   (exact cancellations: zeros of both signs) on lengths of one to four passes;
+* T14, r2c and c2r rows: every 5-smooth length 1-8192 (167, 6400 among them) and
+  9000, on 8 lines of the same kinds, with fct 1 and 1/(n m), in the layout the
+  schedule picks (shared memory up to the device's limit, global beyond) and forced
+  to the global layout, against ``_pocketfft_lines`` (the reference header's r2c
+  and c2r at one thread): 0 differing uint64 words (counts recorded); the input is
+  not written; other line counts (1, 3, 37) and block sizes (32, 96) bitwise too,
+  and lines of parts -1, -0, +0 and +1 on lengths of one to four passes;
 * the PTX audit (``ptx_audit``) of every kernel of ``pocketfft_exact.cu`` at
   compute 75, 86, 100 and 120: no ``.ftz``, no fma, mad, neg, abs, min, max, div
   or rcp, every add, sub and mul ``.rn``, no float conversion; NVRTC's time is
@@ -802,7 +818,8 @@ def test_the_column_kernels():
         for ip in COMPLEX_PASSES
     ]
     assert names == [*passes, "pocketfft_col_final"]
-    assert driver.kernel_names(ext) == (*names, driver.CONSTANTS_KERNEL)
+    rows = ext._pocketfft_row_kernels()
+    assert driver.kernel_names(ext) == (*names, *rows, driver.CONSTANTS_KERNEL)
 
 
 def expected_column_launches(p, forward, in_place):
@@ -890,6 +907,144 @@ def test_lengths_off_the_device_have_no_column_schedule(n):
 
 
 # ---------------------------------------------------------------------------
+# The row schedule (host)
+# ---------------------------------------------------------------------------
+
+FIVE_SMOOTH = [n for n in SMOOTH if smooth(n, (2, 3, 5))]
+#: The lengths of the row engine's tests: the 5-smooth lengths 1-8192 (167, 6400
+#: among them) and 9000; beyond 6336 the global layout on an RTX 3090.
+ROW_LENGTHS = sorted({*FIVE_SMOOTH, 6400, 9000})
+#: The row schedule's default limit of the shared layout: 99 KiB, 16 * 6336 bytes.
+ROW_SHARED_BYTES = 101376
+ROW_KEYS = ("factor", "ip", "l1", "ido", "tw", "src", "dst", "items")
+
+
+def row_kernel(forward, layout):
+    return f"pocketfft_row_{'r2c' if forward else 'c2r'}<{str(layout == 'shared').lower()}>"
+
+
+def expected_row_schedule(p, forward, shared_bytes=ROW_SHARED_BYTES, force=False):
+    """The rule of ``row_schedule``, transcribed: the steps (factor, ip, l1, ido,
+    tw, src, dst, items) of rfftp::exec's order with the header's buffers, and the
+    launch: layout, kernel, shared bytes, work per line, threads, result, scale."""
+    n, e = p["n"], p["forward" if forward else "backward"]
+    steps = []
+    columns = (e["factor"].tolist(), e["in"].tolist(), e["out"].tolist())
+    for k, src, dst in zip(*columns, strict=True):
+        ip, l1, ido = (int(p[key][k]) for key in ("factors", "l1", "ido"))
+        items = l1 + (l1 if ido % 2 == 0 else 0) + l1 * ((ido - 1) // 2)
+        steps.append((k, ip, l1, ido, int(p["tw_offset"][k]), src, dst, items))
+    layout = "global" if force or 16 * n > shared_bytes else "shared"
+    widest = max([n // 2 + 1, *(s[-1] for s in steps)])
+    return {
+        "layout": layout,
+        "kernel": row_kernel(forward, layout),
+        "shared_bytes": 16 * n if layout == "shared" else 0,
+        "work_doubles": 2 * n if layout == "global" else 0,
+        "threads": min(256, -(-widest // 32) * 32),
+        "result": e["result"],
+        "scale": driver.SCALE_UNLESS_ONE if steps else driver.SCALE_ALWAYS,
+        "steps": steps,
+    }
+
+
+def row_schedule_of(s):
+    """The fields of an exported row schedule that ``expected_row_schedule``
+    gives."""
+    got = {key: s[key] for key in ("layout", "kernel", "shared_bytes", "work_doubles")}
+    got.update({key: s[key] for key in ("threads", "result", "scale")})
+    got["steps"] = list(zip(*(s[key].tolist() for key in ROW_KEYS), strict=True))
+    return got
+
+
+def test_the_row_kernels():
+    names = ext._pocketfft_row_kernels()
+    assert names == [
+        "pocketfft_row_r2c<true>",
+        "pocketfft_row_r2c<false>",
+        "pocketfft_row_c2r<true>",
+        "pocketfft_row_c2r<false>",
+    ]
+    assert set(names) <= set(driver.kernel_names(ext))
+
+
+def test_the_row_schedule():
+    assert len(FIVE_SMOOTH) == 167 and 6400 in FIVE_SMOOTH and len(ROW_LENGTHS) == 168
+    for n in ROW_LENGTHS:
+        p = plan(n, True)
+        for forward in (True, False):
+            for shared_bytes, force in (
+                (ROW_SHARED_BYTES, False),
+                (48 * 1024, False),
+                (ROW_SHARED_BYTES, True),
+            ):
+                s = ext._pocketfft_row_schedule(n, forward, shared_bytes, force)
+                assert (s["n"], s["forward"]) == (n, forward)
+                want = expected_row_schedule(p, forward, shared_bytes, force)
+                assert row_schedule_of(s) == want, (n, forward, shared_bytes, force)
+                # the device's step table: ip, l1, ido, tw, src, dst, items
+                table = [step[1:] for step in want["steps"]]
+                assert s["steps"].dtype == np.int32 and s["steps"].shape == (
+                    len(table),
+                    7,
+                )
+                assert s["steps"].tolist() == [list(row) for row in table]
+                assert differing_words(s["twiddles"], p["twiddles"]) == 0
+                # the passes chain from the line, each to the other buffer
+                src = driver.LINE
+                for step in want["steps"]:
+                    assert step[5] == src and step[6] != step[5], (n, step)
+                    src = step[6]
+                    assert (
+                        step[1] % 2 == 0 or step[3] % 2 == 1
+                    )  # an odd factor's ido is odd
+                assert s["result"] == src
+    # the default limit: 16 n bytes up to 99 KiB (n <= 6336)
+    assert (
+        ext._pocketfft_row_schedule(6250, True)["layout"] == "shared"
+    )  # 100,000 bytes
+    assert (
+        ext._pocketfft_row_schedule(6400, True)["layout"] == "global"
+    )  # 102,400 bytes
+    assert ext._pocketfft_row_schedule(3000, False, 48000)["layout"] == "shared"
+    assert ext._pocketfft_row_schedule(3000, False, 47999)["layout"] == "global"
+
+
+def test_the_row_schedule_of_a_few_lengths():
+    # 1: no pass, c[0] *= fct whatever fct, in the line
+    s = ext._pocketfft_row_schedule(1, True)
+    assert s["ip"].size == 0 and s["steps"].shape == (0, 7)
+    assert (s["result"], s["scale"], s["threads"]) == (0, driver.SCALE_ALWAYS, 32)
+    assert (s["kernel"], s["shared_bytes"]) == ("pocketfft_row_r2c<true>", 16)
+    # 2048 = rfftp 2 4 4 4 4 4: r2hc from the last factor, the result in the line
+    s = ext._pocketfft_row_schedule(2048, True)
+    assert s["ip"].tolist() == [4, 4, 4, 4, 4, 2] and s["l1"].tolist()[0] == 512
+    assert s["src"].tolist() == [0, 1, 0, 1, 0, 1] and s["result"] == 0
+    assert s["threads"] == 256 and s["shared_bytes"] == 32768
+    # hc2r in order
+    s = ext._pocketfft_row_schedule(2048, False, force_global=True)
+    assert s["ip"].tolist() == [2, 4, 4, 4, 4, 4] and s["l1"].tolist()[0] == 1
+    assert s["kernel"] == "pocketfft_row_c2r<false>"
+    assert (s["shared_bytes"], s["work_doubles"]) == (0, 4096)
+    # 9000 = rfftp 2 4 3 3 5 5 5: the global layout by default
+    s = ext._pocketfft_row_schedule(9000, False)
+    assert s["ip"].tolist() == [2, 4, 3, 3, 5, 5, 5] and s["layout"] == "global"
+
+
+@pytest.mark.parametrize("n", [7, 11, 14, 77, 567, 6534])
+def test_radfg_lengths_have_no_row_schedule_yet(n):
+    for forward in (True, False):
+        with pytest.raises(ValueError, match="no radfg/radbg"):
+            ext._pocketfft_row_schedule(n, forward)
+
+
+@pytest.mark.parametrize("n", [13, 26, 89, 2017, 8191, 15015])
+def test_lengths_off_the_device_have_no_row_schedule(n):
+    with pytest.raises(ValueError, match="host only"):
+        ext._pocketfft_row_schedule(n, True)
+
+
+# ---------------------------------------------------------------------------
 # The device engine (GPU): T14 for c2c
 # ---------------------------------------------------------------------------
 
@@ -918,7 +1073,8 @@ def test_the_device_constants_are_the_hosts(engine, record):
     record("module_s", round(engine.compile_s, 3))
     host = ext._pocketfft_constants()
     got = engine.constants()
-    assert set(got) == {name for name in host if name.startswith("pass")}
+    assert set(got) == set(host)
+    assert list(got) == list(CONSTANTS)  # the device writes them in the host's order
     assert {name: float.hex(v) for name, v in got.items()} == {
         name: float.hex(host[name]) for name in got
     }
@@ -1038,6 +1194,185 @@ def test_the_engine_checks_its_input(engine):
         engine.c2c_columns(np.zeros((13, 2), np.complex128), True, 1.0)
     empty = np.zeros((16, 0), np.complex128)
     assert engine.c2c_columns(empty, True, 1.0).shape == (16, 0)
+
+
+# ---------------------------------------------------------------------------
+# The device engine (GPU): T14 for r2c and c2r (radix 2-5)
+# ---------------------------------------------------------------------------
+
+
+def t14_lines(rng, n):
+    """T14's 8 real lines of length n, a [8][n] float64 array: random normal, a
+    pattern of +0 and -0, subnormals, +-2^1000, an impulse at 0, one at a random
+    index, a constant, and random values of exponents -300 to 300."""
+    x = np.zeros((8, n))
+    x[0] = rng.standard_normal(n)
+    x[1] = np.where(rng.random(n) < 0.5, -0.0, 0.0)
+    x[2] = rng.integers(-1000, 1001, n) * 5e-324
+    x[3] = np.where(rng.random(n) < 0.5, -1.0, 1.0) * 2.0**1000
+    x[4, 0] = 1.5
+    x[5, rng.integers(n)] = -0.75
+    x[6] = 0.3
+    x[7] = rng.standard_normal(n) * 2.0 ** rng.integers(-300, 301, n).astype(np.float64)
+    return x
+
+
+def t14_half_lines(rng, n):
+    """T14's 8 half spectra of lines of length n, a [8][n/2+1] complex128 array of
+    the kinds of ``t14_columns``."""
+    return np.ascontiguousarray(t14_columns(rng, n // 2 + 1).T)
+
+
+def row_transform(engine, kind, x, n, fct, force_global=False, keep=None, threads=None):
+    """The device's r2c or c2r of the lines x, and the oracle's."""
+    if kind == "r2c":
+        want = ext._pocketfft_lines("r2c", x, fct)
+        got = engine.r2c_rows(x, fct, force_global, keep, threads)
+    else:
+        want = ext._pocketfft_lines("c2r", x, fct, n)
+        got = engine.c2r_rows(x, n, fct, force_global, keep, threads)
+    return got, want
+
+
+def output_words(a):
+    return a.size * (2 if a.dtype == np.complex128 else 1)
+
+
+#: The row layouts of T14: the schedule's (shared memory when 16 n bytes fit the
+#: device's limit, else global) and the global layout forced.
+ROW_LAYOUTS = {"scheduled": False, "global": True}
+
+
+@pytest.mark.parametrize("factor", sorted(FACTORS))
+@pytest.mark.parametrize("layout", sorted(ROW_LAYOUTS))
+@pytest.mark.parametrize("kind", ["r2c", "c2r"])
+def test_t14_rows_are_pocketffts(engine, kind, layout, factor, record):
+    force = ROW_LAYOUTS[layout]
+    words = differing = 0
+    bad, layouts = [], {"shared": 0, "global": 0}
+    for n in ROW_LENGTHS:
+        rng = np.random.default_rng([n, kind == "r2c", 3])
+        x = t14_lines(rng, n) if kind == "r2c" else t14_half_lines(rng, n)
+        fct = FACTORS[factor](n, x.shape[0])
+        keep = []
+        got, want = row_transform(engine, kind, x, n, fct, force, keep)
+        assert differing_words(keep[0], x) == 0, n  # the input is not written
+        d = differing_words(got, want)
+        words += output_words(got)
+        differing += d
+        if d:
+            bad.append((n, d))
+        s = ext._pocketfft_row_schedule(n, kind == "r2c", engine.shared_bytes, force)
+        layouts[s["layout"]] += 1
+    shared = sum(16 * n <= engine.shared_bytes for n in ROW_LENGTHS)
+    assert layouts == (
+        {"shared": 0, "global": len(ROW_LENGTHS)}
+        if force
+        else {"shared": shared, "global": len(ROW_LENGTHS) - shared}
+    )
+    record("shared_limit_bytes", engine.shared_bytes)
+    record("lengths", len(ROW_LENGTHS))
+    record("shared_lengths", layouts["shared"])
+    record("global_lengths", layouts["global"])
+    record("words", words)
+    record("differing_words", differing)
+    assert bad == []
+    assert differing == 0
+
+
+#: Lengths of the row engine's other tests: one pass of each radix, several
+#: passes, an even ido > 2 (radix 2 and 4's i = ido - 1 items), the largest
+#: lengths of either layout.
+ROW_CHECK_LENGTHS = (1, 2, 3, 4, 5, 6, 8, 12, 15, 16, 64, 96, 1000, 4096, 6250, 8192)
+
+
+@pytest.mark.parametrize("lines", [1, 3, 37])
+def test_any_line_count_and_block_size_is_pocketffts(engine, lines, record):
+    words = differing = 0
+    for n in ROW_CHECK_LENGTHS:
+        rng = np.random.default_rng([n, lines])
+        x = rng.standard_normal((lines, n))
+        x[rng.random((lines, n)) < 0.1] = -0.0
+        h = n // 2 + 1
+        z = complex_of(rng.standard_normal((lines, h)), rng.standard_normal((lines, h)))
+        for kind, data in (("r2c", x), ("c2r", z)):
+            for force in (False, True):
+                for threads in (None, 32, 96):
+                    for fct in (1.0, 0.375):
+                        got, want = row_transform(
+                            engine, kind, data, n, fct, force, None, threads
+                        )
+                        words += output_words(got)
+                        differing += differing_words(got, want)
+    record("words", words)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+#: Lengths of one real pass of each radix (2, 3, 4, 5), and of two to four passes
+#: (twiddles, odd and even ido).
+ROW_ZERO_SIGN_LENGTHS = (
+    2,
+    3,
+    4,
+    5,
+    6,
+    8,
+    9,
+    10,
+    12,
+    15,
+    16,
+    20,
+    25,
+    30,
+    32,
+    48,
+    60,
+    64,
+    100,
+    1000,
+)
+
+
+@pytest.mark.parametrize("n", ROW_ZERO_SIGN_LENGTHS)
+def test_row_zeros_get_the_headers_signs(engine, n, record):
+    rng = np.random.default_rng([n, 1])
+    lines = 4096 if n <= 100 else 256
+    parts = np.array([-1.0, -0.0, 0.0, 1.0])
+    x = parts[rng.integers(4, size=(lines, n))]
+    z = np.ascontiguousarray(zero_sign_columns(rng, n // 2 + 1, lines).T)
+    words = differing = 0
+    for kind, data in (("r2c", x), ("c2r", z)):
+        for force, fct in ((False, 1.0), (True, 0.5)):
+            got, want = row_transform(engine, kind, data, n, fct, force)
+            words += output_words(got)
+            differing += differing_words(got, want)
+    record("words", words)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+def test_the_row_engine_checks_its_input(engine):
+    with pytest.raises(ValueError, match="float64"):
+        engine.r2c_rows(np.zeros((2, 8), np.complex128), 1.0)
+    with pytest.raises(ValueError, match="C-ordered"):
+        engine.r2c_rows(np.zeros((8, 2)).T, 1.0)
+    with pytest.raises(ValueError, match="complex128"):
+        engine.c2r_rows(np.zeros((2, 5)), 8, 1.0)
+    with pytest.raises(ValueError, match="n/2 \\+ 1"):
+        engine.c2r_rows(np.zeros((2, 5), np.complex128), 10, 1.0)
+    with pytest.raises(ValueError, match="host only"):
+        engine.r2c_rows(np.zeros((2, 13)), 1.0)
+    with pytest.raises(ValueError, match="no radfg/radbg"):
+        engine.c2r_rows(np.zeros((2, 4), np.complex128), 7, 1.0)
+    assert engine.r2c_rows(np.zeros((0, 16)), 1.0).shape == (0, 9)
+    assert engine.c2r_rows(np.zeros((0, 9), np.complex128), 16, 1.0).shape == (0, 16)
+    device = engine.device
+    with device.lock, device.cp.cuda.Device(device.id), device.stream:
+        s = engine.row_schedule(1024, True, force_global=True)
+        with pytest.raises(ValueError, match="work array"):
+            engine.run_rows(s, None, None, 1, 1.0)
 
 
 # ---------------------------------------------------------------------------

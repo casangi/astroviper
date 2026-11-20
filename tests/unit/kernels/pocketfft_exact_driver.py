@@ -13,6 +13,11 @@ same schedules through the driver API.
   each of the ``m`` columns of a C-ordered ``[n][m]`` complex128 array, forward
   or backward, with a factor ``fct``; out of place (the input is not written) or
   in place.
+* :meth:`Engine.r2c_rows`, :meth:`Engine.c2r_rows`: the real row engine,
+  ``pocketfft::r2c`` (forward) and ``pocketfft::c2r`` (backward) of the lines of
+  a C-ordered array, one block per line, with the line in shared memory or, for
+  long lines or when forced, in a global work array (the schedule's
+  ``_pocketfft_row_schedule`` layout).
 * :meth:`Engine.constants`: the pass constants the device's kernels use, by
   name, for the test that they are the host's.
 """
@@ -35,10 +40,18 @@ DEVICE_CONSTANTS = (
     "pass8.hsqt2",
     "pass11.tw1r", "pass11.tw1i", "pass11.tw2r", "pass11.tw2i", "pass11.tw3r",
     "pass11.tw3i", "pass11.tw4r", "pass11.tw4i", "pass11.tw5r", "pass11.tw5i",
+    "radf3.taur", "radf3.taui", "radf4.hsqt2",
+    "radf5.tr11", "radf5.ti11", "radf5.tr12", "radf5.ti12",
+    "radb3.taur", "radb3.taui", "radb3.2taui", "radb4.sqrt2",
+    "radb5.tr11", "radb5.ti11", "radb5.tr12", "radb5.ti12",
 )  # fmt: skip
 #: The schedules' buffers and their ``scale`` codes (``pocketfft_plans.hpp``).
 IN, OUT, SCRATCH = 0, 1, 2
 SCALE_NEVER, SCALE_UNLESS_ONE, SCALE_ALWAYS = 0, 1, 2
+#: A row schedule's buffers: the line and its scratch.
+LINE, LINE_SCRATCH = 0, 1
+#: Dynamic shared memory a kernel takes without opting in.
+DEFAULT_SHARED_BYTES = 48 * 1024
 
 
 def fast_module():
@@ -49,10 +62,15 @@ def fast_module():
 
 
 def kernel_names(ext=None):
-    """Every name expression of ``pocketfft_exact.cu``: the column engine's
-    kernels (as the host lists them) and :data:`CONSTANTS_KERNEL`."""
+    """Every name expression of ``pocketfft_exact.cu``: the column engine's and
+    the row engine's kernels (as the host lists them) and
+    :data:`CONSTANTS_KERNEL`."""
     ext = fast_module() if ext is None else ext
-    return (*ext._pocketfft_column_kernels(), CONSTANTS_KERNEL)
+    return (
+        *ext._pocketfft_column_kernels(),
+        *ext._pocketfft_row_kernels(),
+        CONSTANTS_KERNEL,
+    )
 
 
 def scale_flag(scale, fct):
@@ -65,8 +83,9 @@ def scale_flag(scale, fct):
 
 class Engine:
     """The port's kernels on ``device`` (a ``_runtime.Device``), compiled at
-    construction under the device lock; schedules and their device twiddle
-    tables are kept per (n, forward, in_place)."""
+    construction under the device lock; schedules and their device tables are
+    kept per (n, forward, in_place) for the columns and per (n, forward,
+    force_global) for the rows."""
 
     def __init__(self, device=None, ext=None):
         self.device = _runtime.require_device() if device is None else device
@@ -75,10 +94,16 @@ class Engine:
         cp = self.device.cp
         with self.device.lock, cp.cuda.Device(self.device.id):
             self.functions = self.device.module(SOURCE, self.names, prelude=PRELUDE)
+            properties = cp.cuda.runtime.getDeviceProperties(self.device.id)
+            #: The device's dynamic shared memory per block, opted in: the row
+            #: schedules' limit of the shared layout.
+            self.shared_bytes = int(properties["sharedMemPerBlockOptin"])
+            self._null = cp.empty(0, np.float64)
         key = (SOURCE, tuple(self.names), False, PRELUDE)
         #: Seconds of the module's compile (NVRTC, or CuPy's cache) in this process.
         self.compile_s = self.device.compile_s.get(key, 0.0)
         self._schedules = {}
+        self._opted_in = set()
 
     def schedule(self, n, forward, in_place=False):
         """The host's column schedule for lines of length ``n`` (a dict, see
@@ -139,6 +164,103 @@ class Engine:
                 keep.append(data.get())
             device.stream.synchronize()
         return result
+
+    def row_schedule(self, n, forward, force_global=False):
+        """The host's row schedule for lines of length ``n`` (a dict, see
+        ``_pocketfft_row_schedule``; forward r2c, else c2r) with the device's
+        shared memory per block as the limit of the shared layout, and its
+        tables on the device: ``"device_twiddles"`` and ``"device_steps"``.
+        ValueError for a length off the row engine. The caller holds the
+        device lock, on the device and its stream."""
+        key = ("rows", n, forward, force_global)
+        s = self._schedules.get(key)
+        if s is None:
+            s = dict(
+                self.ext._pocketfft_row_schedule(
+                    n, forward, self.shared_bytes, force_global
+                )
+            )
+            cp = self.device.cp
+            s["device_twiddles"] = cp.asarray(s["twiddles"])
+            s["device_steps"] = cp.asarray(s["steps"])
+            self._schedules[key] = s
+        return s
+
+    def run_rows(self, s, src, dst, lines, fct, work=None, threads=None):
+        """Launch the row schedule ``s`` on ``lines`` lines, one block each:
+        ``src`` and ``dst`` CuPy arrays (r2c ``[lines][n]`` float64 to
+        ``[lines][n/2+1]`` complex128, c2r the reverse), ``work`` a float64
+        array of ``lines * s["work_doubles"]`` for the global layout,
+        ``threads`` the block size (the schedule's by default; the bits do not
+        depend on it). On the current stream; the caller holds the device
+        lock."""
+        if lines == 0:
+            return
+        name = s["kernel"]
+        kernel = self.functions[name]
+        shared = int(s["shared_bytes"])
+        if shared > DEFAULT_SHARED_BYTES and name not in self._opted_in:
+            kernel.max_dynamic_shared_size_bytes = self.shared_bytes
+            self._opted_in.add(name)
+        if int(s["work_doubles"]) and (
+            work is None or work.size < lines * int(s["work_doubles"])
+        ):
+            raise ValueError("the global row layout needs a work array of 2 n per line")
+        args = (
+            src,
+            dst,
+            s["device_twiddles"],
+            s["device_steps"],
+            np.int32(len(s["ip"])),
+            np.int32(s["n"]),
+            np.int32(s["result"]),
+            np.float64(fct),
+            np.int32(scale_flag(int(s["scale"]), fct)),
+            self._null if work is None else work,
+        )
+        block = int(s["threads"]) if threads is None else int(threads)
+        kernel((lines,), (block,), args, shared_mem=shared)
+
+    def _rows(self, x, n, forward, fct, force_global, keep, threads):
+        device, cp = self.device, self.device.cp
+        lines = x.shape[0]
+        with device.lock, cp.cuda.Device(device.id), device.stream:
+            s = self.row_schedule(n, forward, force_global)
+            data = cp.asarray(x)
+            if forward:
+                out = cp.empty((lines, n // 2 + 1), np.complex128)
+            else:
+                out = cp.empty((lines, n), np.float64)
+            work = None
+            if int(s["work_doubles"]):
+                work = cp.empty(lines * int(s["work_doubles"]), np.float64)
+            self.run_rows(s, data, out, lines, float(fct), work, threads)
+            result = out.get()
+            if keep is not None:
+                keep.append(data.get())
+            device.stream.synchronize()
+        return result
+
+    def r2c_rows(self, x, fct, force_global=False, keep=None, threads=None):
+        """``pocketfft::r2c`` (forward) of the lines of ``x`` (a C-ordered
+        ``[L][n]`` float64 NumPy array) with the factor ``fct``: a new
+        ``[L][n/2+1]`` complex128 array. ``force_global``: the global layout
+        whatever ``n``. ``keep``: a list that gets the device input after the
+        call (it must be ``x``). ``threads``: the block size."""
+        if x.dtype != np.float64 or x.ndim != 2 or not x.flags.c_contiguous:
+            raise ValueError("x must be a C-ordered 2-D float64 array")
+        return self._rows(x, x.shape[1], True, fct, force_global, keep, threads)
+
+    def c2r_rows(self, x, n, fct, force_global=False, keep=None, threads=None):
+        """``pocketfft::c2r`` (backward) of the half spectra of ``x`` (a
+        C-ordered ``[L][n/2+1]`` complex128 NumPy array) to lines of length
+        ``n``, with the factor ``fct``: a new ``[L][n]`` float64 array; the
+        other arguments as :meth:`r2c_rows`."""
+        if x.dtype != np.complex128 or x.ndim != 2 or not x.flags.c_contiguous:
+            raise ValueError("x must be a C-ordered 2-D complex128 array")
+        if n < 1 or x.shape[1] != n // 2 + 1:
+            raise ValueError("x must have n/2 + 1 columns")
+        return self._rows(x, n, False, fct, force_global, keep, threads)
 
     def constants(self):
         """The device's pass constants by name (:data:`DEVICE_CONSTANTS`)."""

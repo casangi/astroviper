@@ -26,6 +26,18 @@
 //    "twiddles". ValueError for a length that stays on the host.
 //  * _pocketfft_column_kernels(): the name expressions of the column engine's
 //    kernels.
+//  * _pocketfft_row_schedule(n, forward, shared_bytes=101376,
+//    force_global=False): the launch of the device's real row engine for
+//    lines of length n (pocketfft_plans::row_schedule; forward r2c, else c2r),
+//    as a dict: "n", "forward", "layout" ("shared" or "global"), "kernel" (a
+//    name expression), "shared_bytes" (per block), "work_doubles" (per line),
+//    "threads", "result" (0 the line, 1 its scratch), "scale" (1 unless fct
+//    is 1, 2 always), per step "factor", "ip", "l1", "ido", "tw", "src",
+//    "dst" (0 the line, 1 its scratch) and "items", "steps" (the device's
+//    int32 table, one row of 7 per step: ip, l1, ido, tw, src, dst, items),
+//    and the plan's real "twiddles". ValueError for a length off the engine.
+//  * _pocketfft_row_kernels(): the name expressions of the row engine's
+//    kernels.
 //  * _pocketfft_lines(kind, x, fct, n=0): pocketfft::r2c, c2r or c2c (kind
 //    "r2c", "c2r", "c2c_forward", "c2c_backward") along the rows of the 2-D
 //    array x with the factor fct, at one thread: r2c takes float64 [L][n] to
@@ -160,6 +172,46 @@ inline py::list column_kernels() {
     return names;
 }
 
+inline py::dict row_schedule(std::size_t n, bool forward, std::size_t shared_bytes, bool force_global) {
+    using pocketfft_plans::RowStep;
+    const pocketfft_plans::Plan p = pocketfft_plans::make_plan(n, true);
+    const pocketfft_plans::RowSchedule s = pocketfft_plans::row_schedule(p, forward, shared_bytes, force_global);
+    py::dict d;
+    d["n"] = s.n;
+    d["forward"] = s.forward;
+    d["layout"] = s.layout == pocketfft_plans::kRowShared ? "shared" : "global";
+    d["kernel"] = s.kernel;
+    d["shared_bytes"] = s.shared_bytes;
+    d["work_doubles"] = s.work_doubles;
+    d["threads"] = s.threads;
+    d["result"] = s.result;
+    d["scale"] = s.scale;
+    const auto& st = s.steps;
+    d["factor"] = int_array<RowStep>(st, [](const RowStep& r) { return r.factor; });
+    d["ip"] = int_array<RowStep>(st, [](const RowStep& r) { return r.ip; });
+    d["l1"] = int_array<RowStep>(st, [](const RowStep& r) { return r.l1; });
+    d["ido"] = int_array<RowStep>(st, [](const RowStep& r) { return r.ido; });
+    d["tw"] = int_array<RowStep>(st, [](const RowStep& r) { return r.tw; });
+    d["src"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.src); });
+    d["dst"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.dst); });
+    d["items"] = int_array<RowStep>(st, [](const RowStep& r) { return r.items; });
+    const std::vector<std::int32_t> table = pocketfft_plans::row_step_table(s);
+    py::array_t<std::int32_t> steps({static_cast<py::ssize_t>(st.size()),
+                                     static_cast<py::ssize_t>(pocketfft_plans::kRowFields)});
+    if (!table.empty()) std::memcpy(steps.mutable_data(), table.data(), table.size() * sizeof(std::int32_t));
+    d["steps"] = steps;
+    py::array_t<double> twiddles(static_cast<py::ssize_t>(p.twsize));
+    if (p.twsize) std::memcpy(twiddles.mutable_data(), p.table.data(), p.twsize * sizeof(double));
+    d["twiddles"] = twiddles;
+    return d;
+}
+
+inline py::list row_kernels() {
+    py::list names;
+    for (const std::string& name : pocketfft_plans::row_kernels()) names.append(name);
+    return names;
+}
+
 inline py::array lines(const std::string& kind, const py::array& x, double fct, std::size_t n) {
     const bool c2c = kind == "c2c_forward" || kind == "c2c_backward";
     if (kind != "r2c" && kind != "c2r" && !c2c)
@@ -276,6 +328,13 @@ inline void add_pocketfft_entries(pybind11::module_& m) {
           py::arg("n"), py::arg("forward"), py::arg("in_place") = false);
     m.def("_pocketfft_column_kernels", &pocketfft_entries::column_kernels,
           "The name expressions of the column engine's kernels (test entry of asp=gpu).");
+    m.def("_pocketfft_row_schedule", &pocketfft_entries::row_schedule,
+          "The launch of the exact GPU port's real row engine for lines of length n "
+          "(test entry of asp=gpu).",
+          py::arg("n"), py::arg("forward"), py::arg("shared_bytes") = pocketfft_plans::kRowSharedBytes,
+          py::arg("force_global") = false);
+    m.def("_pocketfft_row_kernels", &pocketfft_entries::row_kernels,
+          "The name expressions of the row engine's kernels (test entry of asp=gpu).");
     m.def("_pocketfft_lines", &pocketfft_entries::lines,
           "pocketfft::r2c, c2r or c2c of the reference's header along the rows "
           "of x, at one thread (test oracle of asp=gpu).",
