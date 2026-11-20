@@ -27,6 +27,12 @@ than one thread, which add to the grid atomically in the order their threads
 arrive and are not equal to themselves from run to run. Exactly the
 reference's cells are written, with no zeroing and no private grid, so a
 fresh ``np.zeros`` grid commits the pages that the reference's call commits.
+That holds for grids aligned to their cell size (16 bytes for complex128, 8
+for complex64), as ``np.zeros`` grids are: uv sampling stores each cell it
+adds to whole, its imaginary half with the bits it had, where the reference
+stores only the real half, so on a grid aligned to less, a cell that
+straddles two pages makes it write (with the same bits) a page that the
+reference does not touch.
 
 The gridder takes the samples in key order (time, baseline, channel) in
 blocks of records, computes each sample's centre test, liveness, terms and
@@ -98,8 +104,24 @@ holds for accepted calls only: a declined call runs the reference as given,
 on ``processing_function_threads`` threads, whose grids are not reproducible
 from run to run above one thread. The grids of a run are therefore
 reproducible at any thread count only if each of its gridder calls takes the
-fast path or runs on one thread. (A complex64 ``vis_data``, as measured data
-give, does not by itself decline, by U3.)
+fast path or runs on one thread. A complex64 ``vis_data``, as measured data
+give, does not by itself decline (U3), but two kinds of call that imaging
+makes from real data do, by rule 2, and so also run at the reference's
+speed:
+
+* a ``vis_data`` that is not C-contiguous, as cube imaging passes it: it
+  selects each image channel of a chunk of several channels as a view, a
+  strided one-channel slice, which the reference binding copies;
+* a float32 ``weight``, as natural weighting keeps the dtype of the data's
+  weights (float32 in data converted from an MSv2), which the reference
+  binding converts to float64.
+
+In the gridder test files run with ``grid=fast`` (the kernel plugin's
+gridder files), 692 of 2,700 ``anti_alias_grid`` calls declined: 189 with a
+float32 weight, which took 9.0 s against 4.5 s for the 2,008 fast calls,
+and 500 of the other 503, those diagnosed, for a strided ``vis_data``
+(0.17 s); and 84 of 1,687 uv sampling calls, 83 of them with a float32
+weight (2.3 s against 3.1 s for the fast calls).
 
 Threads. An accepted call runs on T threads, T the least of
 ``processing_function_threads`` (1 when it is not given; 0 or less means the
@@ -107,9 +129,14 @@ hardware concurrency, as in the reference), the CPUs of the process's
 affinity mask, and one thread per 2^21 cell updates
 (``n_samples * n_pol * support**2``, at least one), so that small calls run
 on one. The caller's thread is one of them. The others are started for the
-call and joined before it returns; they wait for each other by polling for a
-bounded time and then sleeping, so that oversubscribed Dask workers do not
-burn cores. Each block of the gridders' samples is computed in equal parts,
+call and joined before it returns. They wait for each other (twice per block
+of the gridders) by polling a bounded number of times and then sleeping; the
+polls spend CPU time without work, the more so when the cores are
+oversubscribed: on 200,000 samples of support 9, a call on 6 threads took
+2.4 times the CPU time of the same call on one thread, and six such calls at
+once (36 threads on 24) 3.8 to 4.1 times (the reference, in the same runs:
+2.1 and 2.9 times its own one-thread CPU time, which is 4.9 times the fast
+path's). Each block of the gridders' samples is computed in equal parts,
 and its grid rows are then cut into 2T bands of about equal work (one band on
 one thread), which the threads claim in turn, each band added by one thread
 in the reference's order; the degrid's threads claim its chunks. Which
@@ -125,10 +152,16 @@ blocks of ``R = min(n_samples, max(256, min(65,536, 2^20 // b)))`` samples
 calls of the Cygnus benchmark's shapes (support 13, 2 polarizations, 4,800
 rows) that is about 1.11 MB on one thread and 1.20 MB on six. A degrid call
 allocates ``16 C + 4 T (16 S + n_pol + 64)`` bytes (about 1 kB per thread).
-A misaligned ``cgk_1D`` adds its aligned copy (8 bytes per value). There are
-no copies of the visibilities, weights or uvw, at any alignment, no
-per-thread grids, and nothing is kept from one call to the next. The started
-threads' stacks and handles are not in these figures.
+A scratch buffer of 128 KiB or more is mapped from the system and unmapped
+when the call returns; a smaller one comes from ``operator new``. So a call
+leaves nothing in malloc's heaps: glibc's malloc, which maps such a buffer
+at first, raises its mmap threshold when it frees it and then keeps the next
+ones in its heap as free memory after the call (about 1 MB per process,
+which made the warmed run of the memory test under ``grid=fast`` exceed its
+budget). A misaligned ``cgk_1D`` adds its aligned copy (8 bytes per value,
+NumPy's). There are no copies of the visibilities, weights or uvw, at any
+alignment, no per-thread grids, and nothing is kept from one call to the
+next. The started threads' stacks and handles are not in these figures.
 
 Speed, measured on one machine (12 cores, 24 threads, AVX2), in one process,
 at the Cygnus benchmark's call shapes (631,260 samples of 2 polarizations, a
@@ -165,7 +198,9 @@ It gains little in these cases:
   samples of support 9 on a few cells take 7.1 to 7.2 ms whatever
   ``processing_function_threads`` is, against 13.9 ms for the reference on
   one thread (66 ms on 6).
-* A declined call takes the reference's time, plus the checks.
+* A declined call takes the reference's time, plus the checks: among them
+  cube imaging's strided ``vis_data`` and float32 weights (see
+  Reproducibility).
 
 The generic instruction set was not timed.
 

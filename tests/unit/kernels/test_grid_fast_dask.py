@@ -9,7 +9,13 @@ complex128 and complex64 visibilities (user decision U3),
 ``anti_alias_grid_uv_sampling`` on both grids and ``anti_alias_degrid`` on
 three grid x visibility dtype pairs, each with
 ``processing_function_threads=2`` (which the thread cap by work makes one
-for calls this small), and submits them to each worker. Dask can hand a
+for calls this small), and the three entries (complex128) on a case of
+43,200 samples (support 7, 2 polarizations), which the cap leaves on 2
+threads, so that a team of the fast path (its start barrier, block barriers
+and band tickets) runs inside a Dask worker; it submits them to each worker.
+For those three a worker also runs each call through the private entry
+``_grid_blocked`` on fresh outputs, which reports its threads (2) and gives
+the same bits. Dask can hand a
 worker the arrays it ships as views of the frames it received, at arbitrary
 offsets, which the fast path reads in place: a worker makes each call twice,
 on the inputs as they arrived and on copies of them at odd byte offsets of
@@ -58,7 +64,7 @@ from astroviper._kernels import impl
 def run_calls(calls):
     import os
     import numpy as np
-    from astroviper._kernels.fast.grid import ISA
+    from astroviper._kernels.fast.grid import ISA, _grid_fast_ext
     from astroviper.processing_functions.imaging.gridders import (
         anti_alias_grid_cpp as gridder,
     )
@@ -79,16 +85,16 @@ def run_calls(calls):
         return copy
 
     done = []
-    for (entry, names, shipped_args, kwargs), moved in [
+    for (entry, names, shipped_args, kwargs, team), moved in [
         (call, moved) for call in calls for moved in (False, True)
     ]:
         args = list(shipped_args)
         if entry != "anti_alias_degrid":
-            written = [0, 1]
-            args[0], args[1] = native(args[0]), native(args[1])
+            written, offsets = [0, 1], {0: None, 1: None}
         else:
-            written = [1]
-            args[0], args[1] = native(args[0], 5), native(args[1], 3)
+            written, offsets = [1], {0: 5, 1: 3}
+        for i, offset in offsets.items():
+            args[i] = native(args[i], offset)
         inputs = [
             i for i, a in enumerate(args) if i not in written and isinstance(a, np.ndarray)
         ]
@@ -97,8 +103,17 @@ def run_calls(calls):
                 args[i] = native(args[i], 1 + 2 * (i % 4))
         before = {i: args[i].tobytes() for i in inputs}
         getattr(gridder, entry)(*args, **kwargs)
+        blocked = None
+        if team:  # the same call on fresh outputs through the private entry
+            again = list(args)
+            for i in written:
+                again[i] = native(shipped_args[i], offsets[i])
+            path, stats = _grid_fast_ext._grid_blocked(entry, *again, **kwargs)
+            blocked = {"path": path, "threads": stats["threads"],
+                       "outputs": [again[i].copy() for i in written]}
         done.append({
             "outputs": [args[i].copy() for i in written],
+            "blocked": blocked,
             "output_aligned": [bool(args[i].flags.aligned) for i in written],
             "inputs_unchanged": all(args[i].tobytes() == before[i] for i in inputs),
             "inputs": sorted(names[i] for i in inputs),
@@ -119,12 +134,21 @@ case = gc.random_case(
     plane=(64, 64), rows=(2, 250, 4, 2),
 )
 assert case.samples == 2000
+# n * n_pol * S^2 >> 21 == 2: the cap leaves these calls on 2 threads
+team_case = gc.random_case(
+    20261132, "mixed", support=7, oversampling=100, interpolation=1,
+    plane=(64, 64), rows=(4, 2700, 4, 2),
+)
+assert team_case.samples == 43200 and (43200 * 2 * 7**2) >> 21 == 2
+TEAM_VARIANTS = [(GRID, c128, c128), (UV, c128, c128), (DEGRID, c128, c128)]
 calls, expected = [], []
-for entry, grid_dtype, vis_dtype in VARIANTS:
-    call = case.call(entry, grid_dtype, vis_dtype, threads=2)
+for (entry, grid_dtype, vis_dtype), source, team in [
+    *((v, case, False) for v in VARIANTS), *((v, team_case, True) for v in TEAM_VARIANTS)
+]:
+    call = source.call(entry, grid_dtype, vis_dtype, threads=2)
     names = [p for p in gc.PARAMETERS[entry] if p in call.values][: len(call.args)]
-    calls.append((entry, names, call.args, call.kwargs))
-    reference = case.call(entry, grid_dtype, vis_dtype, threads=2)
+    calls.append((entry, names, call.args, call.kwargs, team))
+    reference = source.call(entry, grid_dtype, vis_dtype, threads=2)
     with np.errstate(all="ignore"):
         reference.run(impl("grid", entry, "ref1"))
     expected.append([reference.values[name] for name in gc.WRITTEN[entry]])
@@ -149,6 +173,13 @@ try:
                 all(gc.same_bits(a, b, nan_payload=False) for a, b in zip(d["outputs"], e))
                 for d, e in zip(done, twice, strict=True)
             ],
+            "team": [  # the private entry's path, threads and bits, team calls only
+                [d["blocked"]["path"], d["blocked"]["threads"], all(
+                    gc.same_bits(a, b, nan_payload=False)
+                    for a, b in zip(d["blocked"]["outputs"], e)
+                )]
+                for d, e in zip(done, twice, strict=True) if d["blocked"] is not None
+            ],
             "output_aligned": [d["output_aligned"] for d in done],
             "inputs_unchanged": [d["inputs_unchanged"] for d in done],
             "inputs": [d["inputs"] for d in done],
@@ -158,7 +189,7 @@ finally:
     cluster = client.cluster
     client.close()
     cluster.close()
-entries = [v[0] for v in VARIANTS for _ in range(2)]
+entries = [v[0] for v in VARIANTS + TEAM_VARIANTS for _ in range(2)]
 result = {"driver": os.getpid(), "entries": entries, "workers": workers}
 print("RESULT", json.dumps(result))
 """
@@ -185,8 +216,11 @@ def test_dask_workers_run_the_fast_gridder(run_python, tmp_path):
     assert len({w["pid"] for w in workers}) == len(workers) == 2
     assert {w["isa"] for w in workers} == {ISA}  # this session's instruction set
     degrid = [i for i, e in enumerate(entries) if e == "anti_alias_degrid"]
+    team_threads = min(2, len(os.sched_getaffinity(0)))
     for worker in workers:
         assert all(worker["bitwise"]), worker
+        # the 43,200-sample calls (as shipped, then moved) on a team of 2
+        assert worker["team"] == [["fast", team_threads, True]] * 6, worker["team"]
         assert all(worker["inputs_unchanged"]), worker
         assert [worker["output_aligned"][i] for i in degrid] == [[False]] * len(degrid)
         assert all("grid" in worker["misaligned_inputs"][i] for i in degrid)

@@ -36,9 +36,9 @@
 // 5. memory: the grid entries' grid and normalization aligned (the reference
 //    adds to them with atomic compare-exchange); no written array sharing
 //    memory with another array argument;
-// 6. resources: the drivers allocate their scratch (std::nothrow) and start
-//    the threads of the call before they write anything, and decline when
-//    they cannot.
+// 6. resources: the drivers allocate their scratch (mapped from the system
+//    from 128 KiB on, else by a non-throwing new) and start the threads of
+//    the call before they write anything, and decline when they cannot.
 //
 // Every other array is read (and the degrid's vis_data written) by memcpy at
 // any alignment, so that the arrays Dask hands its workers at arbitrary
@@ -51,14 +51,15 @@
 //
 // Test entries (private): _grid_blocked(entry, *args, block=0,
 // bands_per_thread=2, work_cap=True, fail_alloc=False, fail_thread_start=0,
-// **kwargs) runs one call of `entry` ("anti_alias_grid",
+// fail_cgk_copy=False, **kwargs) runs one call of `entry` ("anti_alias_grid",
 // "anti_alias_grid_uv_sampling" or "anti_alias_degrid") through the same
 // rules and drivers, the gridders with block length `block` (0: the formula
 // of DESIGN section 4.1) and bands_per_thread bands per thread, the thread
-// count capped by the work unless work_cap is false, and with rule 6's
-// faults injected (a failing scratch allocation; the start of worker
-// fail_thread_start failing), and returns (path, stats), stats["reason"]
-// naming the rule a declined call breaks (None when it runs);
+// count capped by the work unless work_cap is false, and with faults injected
+// (rule 6: a failing scratch allocation, the start of worker
+// fail_thread_start failing; rule 5: the aligned copy of a misaligned cgk_1D
+// failing), and returns (path, stats), stats["reason"] naming the rule a
+// declined call breaks (None when it runs);
 // _exceeds_int(grid_shape, vis_shape, uvw_shape) is rule 4's int predicate,
 // on shapes only.
 
@@ -288,8 +289,10 @@ struct Accepted {
 
 // The rules of DESIGN section 5, in order: nullptr when the fast path runs
 // the call (`out` then holds it), else the reason it declines. Nothing is
-// written.
-const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Accepted& out) {
+// written. fail_copy (the test entry's injected fault): the aligned copy of a
+// misaligned cgk_1D fails, as when NumPy cannot allocate it.
+const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Accepted& out,
+                   bool fail_copy = false) {
     // 1. binding
     const Layout at = layout_of(entry);
     std::array<py::handle, kMaxParameters> bound{};
@@ -411,6 +414,7 @@ const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Ac
     }
     py::array table = *cgk;  // read by the reference's kernel lookup: aligned
     if (!has_flag(table, kNpyArrayAligned)) {
+        if (fail_copy) return kCopy;
         table = py::array::ensure(table, kNpyArrayAligned | py::array::c_style);
         if (!table) return kCopy;
     }
@@ -510,9 +514,12 @@ py::dict stats_dict(const grid_fast::Stats& stats, const char* reason) {
 
 py::tuple grid_blocked(const py::str& entry_name, const py::args& args, const py::kwargs& kwargs) {
     grid_fast::Tuning tuning;
+    bool fail_copy = false;
     py::dict rest;
     for (const auto& [key, value] : kwargs) {
-        if (py::isinstance<py::str>(key) && key.cast<std::string>() == "block") {
+        if (py::isinstance<py::str>(key) && key.cast<std::string>() == "fail_cgk_copy") {
+            fail_copy = value.cast<bool>();
+        } else if (py::isinstance<py::str>(key) && key.cast<std::string>() == "block") {
             tuning.block = value.cast<i64>();
         } else if (py::isinstance<py::str>(key) && key.cast<std::string>() == "bands_per_thread") {
             tuning.bands_per_thread = value.cast<int>();
@@ -545,7 +552,7 @@ py::tuple grid_blocked(const py::str& entry_name, const py::args& args, const py
     }
     Accepted accepted;
     grid_fast::Stats stats;
-    const char* reason = accept(entry, args, rest, accepted);
+    const char* reason = accept(entry, args, rest, accepted, fail_copy);
     grid_fast::Path path = grid_fast::Path::declined;
     if (reason == nullptr) {
         path = execute(accepted, tuning, &stats);
@@ -597,12 +604,14 @@ PYBIND11_MODULE(_grid_fast_ext, module) {
                "caller then runs the reference).");
     module.def("_grid_blocked", &grid_blocked,
                "Test entry: _grid_blocked(entry, *args, block=0, bands_per_thread=2, "
-               "work_cap=True, fail_alloc=False, fail_thread_start=0, **kwargs) runs a call of "
+               "work_cap=True, fail_alloc=False, fail_thread_start=0, fail_cgk_copy=False, "
+               "**kwargs) runs a call of "
                "entry ('anti_alias_grid', 'anti_alias_grid_uv_sampling' or 'anti_alias_degrid') "
                "through the decline rules and the fast driver, the gridders with block length "
                "`block` (0: the design's formula) and bands_per_thread bands per thread, the "
                "thread count capped by the work unless work_cap is false, a failing scratch "
-               "allocation (fail_alloc) or start of worker fail_thread_start injected, and "
+               "allocation (fail_alloc), start of worker fail_thread_start or aligned copy of a "
+               "misaligned cgk_1D (fail_cgk_copy) injected, and "
                "returns (path, stats); stats['reason'] names the rule a declined call breaks "
                "(None when it runs).",
                py::arg("entry"));

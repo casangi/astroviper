@@ -40,6 +40,10 @@ rules are tested in ``test_grid_fast_decline.py``.
 * ``test_scratch_formula``: the scratch bytes are DESIGN section 8's formula
   at T in {1, 3, 6} and k in {1, 2, 4}, histogram bins of several rows
   included;
+* ``test_scratch_leaves_nothing_in_the_heap``: a scratch of about 1 MB is
+  mapped from the system and unmapped at the end of the call, so that the
+  process's resident anonymous memory is as it was after it, where a block
+  of malloc's (glibc) would stay resident in its heap;
 * ``test_misaligned_inputs``: every array the fast path reads at any
   alignment (all but a gridder's grid and normalization; the degrid's
   vis_data, which it writes, and grid too) at byte offsets 1 to 7 of a
@@ -63,7 +67,11 @@ rules are tested in ``test_grid_fast_decline.py``.
   where the reference has them, for both gridder entries;
 * ``test_isa_invariance``: the same calls in subprocesses with the default
   instruction set and with ``ASTROVIPER_KERNELS_ISA=generic`` give the same
-  bits, and ``ISA`` names the instruction set.
+  bits, and ``ISA`` names the instruction set;
+* ``test_floating_point_state_of_the_calling_thread``: flush-to-zero and
+  denormals-are-zero, or rounding toward zero, set on the calling thread:
+  the fast path on 1 and on 4 threads gives the reference's bits at one
+  thread in the same state (its threads inherit the caller's).
 """
 
 import ctypes
@@ -546,8 +554,10 @@ def test_scratch_formula(entry, plane, requested):
 
 
 def test_scratch_formula_at_cygnus():
-    """The formula at the Cygnus calls (631,260 samples, 2 polarizations,
-    1 channel, a 4800-row grid, S = 13, R = 3,826): the judge's measured
+    """A check of this file's oracle formula (``grid_scratch``, which
+    ``test_scratch_formula`` holds the extension to), not of the extension:
+    at the Cygnus calls (631,260 samples, 2 polarizations, 1 channel, a
+    4800-row grid, S = 13, R = 3,826) it gives the judge's measured
     1,105,932 B at T = 1 and 1,201,932 B at T = 6 (``judge_graft_cyg.json``)
     plus the cuts' and uv scales' 16 (k T + 1) + 16 n_chan bytes, which its
     prototype did not count."""
@@ -555,6 +565,85 @@ def test_scratch_formula_at_cygnus():
     for threads, judge in ((1, 1105932), (6, 1201932)):
         total = grid_scratch(1, 3826, 13, 2, 4800, threads)
         assert total - 16 * (2 * threads + 1) - 16 == judge
+
+
+HEAP_RUN = """
+import ctypes, json, sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+from tests.unit.kernels import grid_cases as gc
+from astroviper._kernels.fast.grid import _grid_fast_ext as ext
+
+
+def rss_anon_kb():
+    with open("/proc/self/status") as status:
+        for line in status:
+            if line.startswith("RssAnon:"):
+                return int(line.split()[1])
+    raise AssertionError("no RssAnon line in /proc/self/status")
+
+
+libc = ctypes.CDLL(None)
+libc.malloc.argtypes, libc.malloc.restype = (ctypes.c_size_t,), ctypes.c_void_p
+libc.free.argtypes = (ctypes.c_void_p,)
+libc.memset.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t)
+libc.memset.restype = ctypes.c_void_p
+libc.malloc_trim.argtypes = (ctypes.c_size_t,)
+case = gc.random_case(
+    20261130, "base", support=13, oversampling=100, interpolation=1,
+    plane=(256, 256), rows=(4, 2500, 2, 2),
+)
+calls = {entry: case.call(entry) for entry in gc.ENTRIES[:2]}
+# 4 MB that malloc maps and unmaps: its mmap threshold rises to 4 MB, as in a
+# process that has freed a large NumPy array, so that it serves a 1 MB block
+# from its heap and keeps it there, resident, once it is freed
+big = np.ones(1 << 19)
+del big
+out = {}
+for entry, call in calls.items():
+    libc.malloc_trim(0)  # the heaps' free pages given back: not resident
+    rss, scratch = [rss_anon_kb()], []
+    for _ in range(4):
+        path, stats = ext._grid_blocked(entry, *call.args, **call.kwargs)
+        assert path == "fast", path
+        scratch.append(stats["scratch_bytes"])
+        rss.append(rss_anon_kb())
+    out[entry] = {"rss_kb": rss, "scratch": scratch}
+# the control: a 1 MB block of malloc's, written and freed, stays resident
+libc.malloc_trim(0)
+before = rss_anon_kb()
+block = libc.malloc(1 << 20)
+libc.memset(block, 1, 1 << 20)
+libc.free(block)
+out["control_kb"] = rss_anon_kb() - before
+print("RESULT", json.dumps(out))
+"""
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux") or platform.libc_ver()[0] != "glibc",
+    reason="glibc's malloc and /proc/self/status",
+)
+def test_scratch_leaves_nothing_in_the_heap(run_python):
+    """The gridders' scratch of about 1 MB (20,000 samples, S = 13, 2
+    polarizations, at one thread) comes from the system and goes back to it
+    at the end of each call: in a fresh process whose malloc has raised its
+    mmap threshold above that size, and whose heaps' free pages were given
+    back (``malloc_trim``), four calls of each gridder entry leave the
+    resident anonymous memory (``RssAnon``) within 256 kB of where it was.
+    Served by malloc, the scratch would stay in its heap, resident, after the
+    call (about 1 MB per process, which the switched memory test's warmed run
+    saw): the control, a 1 MB block of malloc's written and freed, does."""
+    isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
+    root = str(Path(__file__).parents[3])
+    result = json.loads(
+        run_python("-c", HEAP_RUN, root, **isa).rpartition("RESULT ")[2]
+    )
+    control = result.pop("control_kb")
+    assert control > 768, control  # the measurement sees a kept 1 MB block
+    for entry, run in result.items():
+        assert min(run["scratch"]) > 2**20, entry
+        assert max(run["rss_kb"]) - run["rss_kb"][0] < 256, (entry, run)
 
 
 # ------------------------------------------------------------------- U3 vis
@@ -1000,3 +1089,101 @@ def test_isa_invariance(run_python):
     assert results["default"]["isa"] == ("avx2" if _has_avx2() else "generic")
     assert len(results["default"]["digests"]) == 10 * len(specs)
     assert results["default"]["digests"] == results["generic"]["digests"]
+
+
+FP_STATE_RUN = """
+import ctypes, json, os, sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+from tests.unit.kernels import grid_cases as gc
+from astroviper._kernels.fast.grid import _grid_fast_ext as ext
+from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+    _anti_alias_grid_ext as reference,
+)
+
+libm = ctypes.CDLL("libm.so.6")
+mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
+
+
+def mxcsr(value=None):
+    libm.fegetmode(mode)
+    if value is not None:
+        mode[4:8] = value.to_bytes(4, "little")
+        libm.fesetmode(mode)
+    return int.from_bytes(mode.raw[4:8], "little")
+
+
+def in_state(state, function, call):
+    mxcsr(state)
+    try:
+        return function(call)
+    finally:
+        mxcsr(default)
+
+
+def same(a, b, entry):
+    return all(gc.same_bits(a.values[w], b.values[w], nan_payload=False) for w in gc.WRITTEN[entry])
+
+
+default = mxcsr()
+states = {"default": default, "ftz_daz": default | 0x8040, "toward_zero": default | 0x6000}
+cpus = len(os.sched_getaffinity(0))
+c64, c128 = np.complex64, np.complex128
+GRID, UV, DEGRID = gc.ENTRIES
+variants = [(GRID, c128, c128), (GRID, c64, c64), (UV, c128, c128), (DEGRID, c128, c128),
+            (DEGRID, c64, c64)]
+mismatches, sensitive, rows = [], dict.fromkeys(states, 0), 0
+with np.errstate(all="ignore"):
+    for seed in range(3):
+        case = gc.random_case(
+            20261131 + seed, "base", support=7 + 2 * seed, oversampling=100,
+            interpolation=seed % 2, plane=(64, 64), rows=(3, 40, 3, 2),
+        )
+        rng = np.random.default_rng(seed)
+        # weights and grid cells down to 1e-320: subnormal terms, sums and products
+        case.weight = case.weight * 10.0 ** rng.uniform(-320, 0, case.weight.shape)
+        case.grid = case.grid * 10.0 ** rng.uniform(-315, 0, case.grid.shape)
+        for entry, grid_dtype, vis_dtype in variants:
+            oracle = {}
+            for name, state in states.items():
+                oracle[name] = case.call(entry, grid_dtype, vis_dtype)
+                in_state(state, lambda c: c.run(getattr(reference, entry)), oracle[name])
+                sensitive[name] += not same(oracle[name], oracle["default"], entry)
+                for threads in (1, 4):
+                    fast = case.call(entry, grid_dtype, vis_dtype, threads=threads)
+                    path, stats = in_state(
+                        state,
+                        lambda c: ext._grid_blocked(entry, *c.args, work_cap=False, **c.kwargs),
+                        fast,
+                    )
+                    rows += 1
+                    if (path, stats["threads"]) != ("fast", min(threads, cpus)) or not same(
+                        fast, oracle[name], entry
+                    ):
+                        mismatches.append(f"{seed} {entry} {grid_dtype.__name__} {name} {threads}")
+print("RESULT", json.dumps({"mismatches": mismatches, "sensitive": sensitive, "rows": rows}))
+"""
+
+
+@pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64")
+    or not sys.platform.startswith("linux"),
+    reason="sets MXCSR through glibc's femode_t",
+)
+def test_floating_point_state_of_the_calling_thread(run_python):
+    """The contract's floating-point control state: flush-to-zero with
+    denormals-are-zero, or rounding toward zero, set on the calling thread
+    only. The fast path at T = 1 and on a team of 4 threads (started for the
+    call, so they inherit the caller's state) gives the bits of the reference
+    at one thread in the same state, for the three entries on data with
+    subnormal weights and grid cells; and each state changes the reference's
+    bits somewhere (the test sees it)."""
+    isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
+    root = str(Path(__file__).parents[3])
+    out = run_python("-c", FP_STATE_RUN, root, **isa)
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result["rows"] == 3 * 5 * 3 * 2
+    assert result["mismatches"] == []
+    assert result["sensitive"]["default"] == 0
+    assert result["sensitive"]["ftz_daz"] > 0
+    assert result["sensitive"]["toward_zero"] > 0

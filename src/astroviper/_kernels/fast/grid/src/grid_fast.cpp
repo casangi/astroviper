@@ -22,6 +22,7 @@
 #if defined(__linux__)
 #include <sched.h>
 #endif
+#include <sys/mman.h>
 
 #include "isa.hpp"
 #include "kernel_lookup.hpp"
@@ -58,6 +59,61 @@ i64 max64(i64 a, i64 b) {
 i64 clamp64(i64 value, i64 lo, i64 hi) {
     return value < lo ? lo : (value > hi ? hi : value);
 }
+
+// ------------------------------------------------------------------ memory
+
+// A call's scratch memory, allocated once and released when the call ends.
+// One of kMappedBytes or more is mapped from the system and unmapped at the
+// end, so that the call leaves nothing in malloc's heaps: glibc's malloc maps
+// such a block itself at first, but when it frees the mapped block it raises
+// its mmap threshold to the block's size, then serves the next calls' blocks
+// (and every other allocation up to that size) from its heap and keeps them
+// there, resident, as free memory after the call (about 1 MB per process,
+// which made tests/component/test_node_task_memory.py's warmed run exceed its
+// budget under grid=fast). A smaller one comes from operator new, which glibc
+// never maps below its lowest threshold, 128 KiB.
+constexpr std::size_t kMappedBytes = std::size_t(128) << 10;
+
+class ScratchMemory {
+public:
+    ScratchMemory() = default;
+    ScratchMemory(const ScratchMemory&) = delete;
+    ScratchMemory& operator=(const ScratchMemory&) = delete;
+    ~ScratchMemory() { release(); }
+
+    // Allocates `bytes` (no exception): false if it cannot.
+    bool allocate(std::size_t bytes) noexcept {
+        release();
+        if (bytes >= kMappedBytes) {
+            void* mapped =
+                mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapped == MAP_FAILED) return false;
+            data_ = static_cast<unsigned char*>(mapped);
+        } else {
+            data_ = new (std::nothrow) unsigned char[bytes];
+            if (data_ == nullptr) return false;
+        }
+        bytes_ = bytes;
+        return true;
+    }
+
+    unsigned char* get() const noexcept { return data_; }
+
+private:
+    void release() noexcept {
+        if (data_ == nullptr) return;
+        if (bytes_ >= kMappedBytes) {
+            munmap(data_, bytes_);
+        } else {
+            delete[] data_;
+        }
+        data_ = nullptr;
+        bytes_ = 0;
+    }
+
+    unsigned char* data_ = nullptr;
+    std::size_t bytes_ = 0;
+};
 
 // ------------------------------------------------------------------ threads
 
@@ -199,7 +255,7 @@ struct Plan {
 // or no polarization is live); and the row cuts' buffers. The 8-byte fields
 // come first, then the 4-byte and the 1-byte ones.
 struct Scratch {
-    std::unique_ptr<unsigned char[]> memory;
+    ScratchMemory memory;
     i64 bytes = 0;
     double* uv_scale_u = nullptr;  // n_chan
     double* uv_scale_v = nullptr;  // n_chan
@@ -218,13 +274,12 @@ struct Scratch {
     std::uint8_t* live = nullptr;  // R x n_pol: the reference's liveness
 };
 
-// Allocates the scratch (std::nothrow): false if it cannot (or `fail`).
+// Allocates the scratch (ScratchMemory): false if it cannot (or `fail`).
 bool allocate(Scratch& s, const Plan& p, int support, i64 n_pol, i64 n_chan, i64 m_u, bool fail) {
     s.bytes = grid_scratch_bytes(p.block, support, n_pol, n_chan, m_u, p.threads,
                                  static_cast<int>(p.k));
     if (fail) return false;
-    s.memory.reset(new (std::nothrow) unsigned char[static_cast<std::size_t>(s.bytes)]);
-    if (!s.memory) return false;
+    if (!s.memory.allocate(static_cast<std::size_t>(s.bytes))) return false;
     unsigned char* at = s.memory.get();
     auto take = [&at](i64 bytes) {
         unsigned char* here = at;
@@ -641,7 +696,7 @@ Path run_gridder(const GridCall& call, Source source, const Tuning& tuning, Stat
 // structures of arrays, from the region's first 8-byte boundary (the region's
 // unused 48 bytes per slot leave room for it).
 struct Slots {
-    std::unique_ptr<unsigned char[]> memory;
+    ScratchMemory memory;
     i64 bytes = 0;
     i64 region = 0;                // bytes per worker
     double* uv_scale_u = nullptr;  // n_chan
@@ -657,14 +712,13 @@ struct Group {
     std::uint8_t* live;  // kDegridGroup x n_pol: the reference's liveness
 };
 
-// Allocates the scratch of degrid_scratch_bytes for `workers` (std::nothrow):
+// Allocates the scratch of degrid_scratch_bytes for `workers` (ScratchMemory):
 // false if it cannot (or `fail`).
 bool allocate(Slots& s, int support, i64 n_pol, i64 n_chan, int workers, bool fail) {
     s.bytes = degrid_scratch_bytes(support, n_pol, n_chan, workers);
     s.region = kDegridGroup * (16 * static_cast<i64>(support) + n_pol + 64);
     if (fail) return false;
-    s.memory.reset(new (std::nothrow) unsigned char[static_cast<std::size_t>(s.bytes)]);
-    if (!s.memory) return false;
+    if (!s.memory.allocate(static_cast<std::size_t>(s.bytes))) return false;
     s.uv_scale_u = reinterpret_cast<double*>(s.memory.get());
     s.uv_scale_v = s.uv_scale_u + n_chan;
     return true;

@@ -134,7 +134,7 @@ struct Tuning {
 };
 
 // What a call did, for the tests and the benchmarks: the threads, the block
-// length, the blocks, the bands of phase B per block, the heap bytes of its
+// length, the blocks, the bands of phase B per block, the bytes of its
 // scratch, worker 0's time in phase A, in the grid-row tickets of phase B and
 // in the normalization ticket, summed over the blocks, and why it declined.
 struct Stats {

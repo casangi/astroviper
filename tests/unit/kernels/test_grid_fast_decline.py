@@ -28,7 +28,8 @@ predicate is tested through ``_exceeds_int`` on shapes only (such arrays are
 never allocated). Rule 6 (resources) is tested by fault injection on
 ``_grid_blocked``: a failing scratch allocation, or a thread of the call's
 team that fails to start, declines before anything is written, and no
-thread is left behind. Every array here is tiny: the corpus row with an 8 MB
+thread is left behind; so is rule 5's failing aligned copy of a misaligned
+``cgk_1D``. Every array here is tiny: the corpus row with an 8 MB
 kernel table (``oversampling_2pow20_plus_1``) is replaced by a lane row with
 two table values that the reference reads only inside of.
 """
@@ -76,6 +77,7 @@ LIMITS = "rule 4: support or oversampling"
 TABLE = "rule 4: kernel table"
 MISALIGNED_OUTPUT = "rule 5: misaligned output"
 OVERLAP = "rule 5: overlap"
+CGK_COPY = "rule 5: cgk_1D copy"
 SCRATCH = "rule 6: scratch"
 THREAD_START = "rule 6: thread start"
 FAST = None
@@ -659,6 +661,32 @@ def test_rule_6_faults(entry, fault):
     )
     assert (path, stats["reason"], stats["threads"]) == ("fast", None, TEAM)
     assert _untouched(control, before) != []
+
+
+@pytest.mark.parametrize("entry", gc.ENTRIES)
+def test_rule_5_cgk_copy_fault(entry):
+    """Rule 5's aligned copy of a misaligned ``cgk_1D`` by fault injection on
+    ``_grid_blocked`` (``fail_cgk_copy``: the copy fails, as when NumPy cannot
+    allocate it): the call declines with every array as it was. Without the
+    fault the same call runs fast on the copy, and with an aligned ``cgk_1D``
+    no copy is made, so the fault is never reached."""
+    call = gc.base_call(entry)
+    call.values["cgk_1D"] = gc.misaligned(call.values["cgk_1D"], 3)
+    before = {k: v.copy() for k, v in call.arrays().items()}
+    path, stats = ext._grid_blocked(
+        entry, *call.args, fail_cgk_copy=True, **call.kwargs
+    )
+    assert (path, stats["reason"]) == ("declined", CGK_COPY)
+    assert _untouched(call, before) == []
+    path, stats = ext._grid_blocked(entry, *call.args, **call.kwargs)
+    assert (path, stats["reason"]) == ("fast", None)
+    assert _untouched(call, before) != []
+    aligned = gc.base_call(entry)
+    assert aligned.values["cgk_1D"].flags.aligned
+    path, stats = ext._grid_blocked(
+        entry, *aligned.args, fail_cgk_copy=True, **aligned.kwargs
+    )
+    assert (path, stats["reason"]) == ("fast", None)
 
 
 # ---------------------------------------------------------- binding edge
