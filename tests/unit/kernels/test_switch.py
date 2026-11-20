@@ -118,16 +118,19 @@ def test_reference_selections(value):
         ("fast,dft=ref", "ref", "fast", "fast", "ref", "ref"),
         ("asp=fast", "ref", "ref", "fast", "ref", "ref"),
         ("fast,asp=ref", "fast", "fast", "ref", "ref", "ref"),
-        ("gpu", "ref", "gpu", "ref", "gpu", "ref"),
+        ("gpu", "ref", "gpu", "ref", "gpu", "gpu"),
         ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref", "ref"),
         ("fft=gpu", "ref", "ref", "ref", "gpu", "ref"),
-        ("gpu,fft=ref", "ref", "gpu", "ref", "ref", "ref"),
+        ("gpu,fft=ref", "ref", "gpu", "ref", "ref", "gpu"),
+        ("grid=gpu", "ref", "ref", "ref", "ref", "gpu"),
+        ("gpu,grid=ref", "ref", "gpu", "ref", "gpu", "ref"),
         ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu", "ref"),
         ("grid=ref1", "ref", "ref", "ref", "ref", "ref1"),
         ("ref1", "ref", "ref", "ref", "ref", "ref1"),
         ("*=ref1,grid=ref", "ref", "ref", "ref", "ref", "ref"),
         ("fast,ref1", "fast", "fast", "fast", "ref", "ref1"),
-        ("GRID = Ref1,gpu", "ref", "gpu", "ref", "gpu", "ref1"),
+        ("GRID = Ref1,gpu", "ref", "gpu", "ref", "gpu", "gpu"),
+        ("gpu,GRID = Ref1", "ref", "gpu", "ref", "gpu", "ref1"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast", "gpu", "fast", "gpu", "ref"),
     ],
 )
@@ -204,7 +207,7 @@ def test_registry_holds_the_reference_pairs():
         "hogbom": {"ref", "fast", "gpu"},
         "asp": {"ref", "fast"},
         "fft": {"ref", "gpu"},
-        "grid": {"ref", "ref1"},
+        "grid": {"ref", "gpu", "ref1"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
