@@ -1,14 +1,13 @@
 """Tests of the kernel switch: the ``kernels`` value (its strict grammar, the
 dict form and its options, every error of DESIGN section 2.4), ``resolve``,
-``wrap``, ``check``, ``impl``'s options, the caches and the trace; and the
-``ASTROVIPER_KERNELS`` grammar, dispatch and trace, until they are removed.
+``wrap``, ``check``, ``impl``'s options, the caches and the trace.
 
 The in-process tests drive ``astroviper._kernels._switch`` directly; whatever
 the shims of this session look like, they wrap the reference entries
 themselves. A fake ``hogbom=fast`` implementation (this module's
-``clean_cube``) shows the grammar and the call-time switching with a second
-implementation, and a fake ``hogbom=gpu`` module the options. Import-time
-behaviour runs in subprocesses.
+``clean_cube``) shows the grammar and the switching with a second
+implementation, and a fake ``hogbom=gpu`` module the options. The command
+line runs in a subprocess.
 """
 
 import functools
@@ -29,7 +28,7 @@ import pytest
 
 from astroviper._kernels import _switch, check, resolve
 from astroviper._kernels.__main__ import main as check_main
-from astroviper._kernels._switch import ENV, RESERVED, TRACE_ENV, dispatch, impl, parse
+from astroviper._kernels._switch import RESERVED, impl
 from astroviper.processing_functions.imaging.deconvolvers.hogbom import _hogbom_ext
 from tests.unit.kernels.conftest import ALL_REF, SELF_HOOKED, SHIMS
 
@@ -45,10 +44,8 @@ def clean_cube(*args, **kwargs):
 def fake_fast(monkeypatch):
     """Register this module as ``hogbom=fast`` for one test."""
     monkeypatch.setitem(_switch._REGISTRY["hogbom"], "fast", __name__)
-    monkeypatch.setattr(_switch, "_resolved", {})
-    parse.cache_clear()
-    yield
-    parse.cache_clear()
+    for name in ("_resolved", "_choices", "_plans"):
+        monkeypatch.setattr(_switch, name, {})
 
 
 @pytest.fixture
@@ -57,7 +54,8 @@ def fake_module(monkeypatch, tmp_path):
     ``hogbom=fast``, written from ``source`` (``None``: no such module)."""
     names = []
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(_switch, "_resolved", {})
+    for name in ("_resolved", "_choices", "_plans"):
+        monkeypatch.setattr(_switch, name, {})
     monkeypatch.setattr(_switch, "_logged", set())
 
     def register(name, source=None):
@@ -65,14 +63,14 @@ def fake_module(monkeypatch, tmp_path):
             (tmp_path / f"{name}.py").write_text(textwrap.dedent(source))
             importlib.invalidate_caches()
         monkeypatch.setitem(_switch._REGISTRY["hogbom"], "fast", name)
-        parse.cache_clear()
+        _switch._choices.clear()
+        _switch._plans.clear()
         names.append(name)
         return name
 
     yield register
     for name in names:
         sys.modules.pop(name, None)
-    parse.cache_clear()
 
 
 def _hogbom_inputs():
@@ -88,86 +86,9 @@ def _hogbom_inputs():
     }
 
 
-@pytest.mark.parametrize(
-    "value",
-    ["", "ref", " Ref ", "*=ref", "dft=ref, HOGBOM = ref,asp=ref", "ref,dft=ref"],
-)
-def test_reference_selections(value):
-    assert parse(value) == ALL_REFERENCE
-
-
-@pytest.mark.parametrize(
-    "value, dft, hogbom, asp, fft",
-    [
-        ("fast", "fast", "fast", "fast", "ref"),
-        ("*=FAST", "fast", "fast", "fast", "ref"),
-        ("hogbom=fast", "ref", "fast", "ref", "ref"),
-        ("fast,hogbom=ref", "fast", "ref", "fast", "ref"),
-        ("hogbom=ref,fast", "fast", "fast", "fast", "ref"),
-        ("ref,hogbom=fast,dft=ref", "ref", "fast", "ref", "ref"),
-        ("fast,dft=ref", "ref", "fast", "fast", "ref"),
-        ("asp=fast", "ref", "ref", "fast", "ref"),
-        ("fast,asp=ref", "fast", "fast", "ref", "ref"),
-        ("gpu", "ref", "gpu", "ref", "gpu"),
-        ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref"),
-        ("fft=gpu", "ref", "ref", "ref", "gpu"),
-        ("gpu,fft=ref", "ref", "gpu", "ref", "ref"),
-        ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu"),
-    ],
-)
-def test_defaults_overrides_and_later_tokens_win(
-    fake_fast, value, dft, hogbom, asp, fft
-):
-    expected = {"dft": dft, "hogbom": hogbom, "asp": asp, "fft": fft}
-    assert parse(value) == expected
-
-
-@pytest.mark.parametrize(
-    "value, message",
-    [
-        ("dtf=ref", "unknown kernel 'dtf'; kernels: asp, dft, fft, hogbom"),
-        (
-            "dft=fsat",
-            "unknown implementation 'fsat'; implementations: fast, gpu, ref, ref1",
-        ),
-        (
-            "asp=gpu",
-            "'asp' has no implementation 'gpu'; its implementations: fast, ref",
-        ),
-        ("hogbom=ref1", "'hogbom' has no implementation 'ref1'"),
-        (
-            "fft=fast",
-            "'fft' has no implementation 'fast'; its implementations: gpu, ref",
-        ),
-        ("ref1", "no kernel implements 'ref1' yet"),
-        ("dft=ref:avx2", "variants (':...') are not supported"),
-        ("ref:x", "variants (':...') are not supported"),
-        *[(f"{k}=ref", f"kernel {k!r} is reserved") for k in RESERVED],
-        *[
-            (v, "expected '<impl>' or '<kernel>=<impl>'")
-            for v in (
-                "dft=",
-                "=ref",
-                "dft==ref",
-                "dft=ref=ref",
-                "ref,",
-                ",",
-                " ",
-                "ref,,dft=ref",
-            )
-        ],
-    ],
-)
-def test_invalid_selections_raise(value, message):
-    with pytest.raises(ValueError, match=re.escape(message)):
-        parse(value)
-
-
-def test_selection_is_read_only_and_cached():
-    selection = parse("ref")
-    with pytest.raises(TypeError):
-        selection["dft"] = "fast"
-    assert parse("ref") is selection
+def _traced(selection, trace_dir, kernel="hogbom", entry="clean_cube"):
+    """The entry that ``resolve`` gives for ``selection`` with a trace."""
+    return resolve({"selection": selection, "trace": str(trace_dir)}, kernel, entry)
 
 
 def test_registry_holds_the_reference_pairs():
@@ -194,28 +115,6 @@ def test_registry_holds_the_reference_pairs():
             )
 
 
-def test_impl_finds_the_reference_behind_a_self_hooked_modules_wrapper(
-    monkeypatch,
-):
-    """A module that hooks its own functions holds the wrappers: the
-    reference is the function a wrapper wraps, not the wrapper (which would
-    call itself)."""
-    monkeypatch.setenv(ENV, "fft=ref")
-    monkeypatch.setattr(_switch, "_resolved", {})
-    name, entries, _ = SELF_HOOKED["fft"]
-    module = import_module(name)
-    for entry in entries:
-        function = getattr(module, entry)
-        function = getattr(function, "__wrapped__", function)
-        monkeypatch.setattr(module, entry, dispatch("fft", function))
-        assert impl("fft", entry, "ref") is function
-    plane = np.zeros((8, 8))
-    plane[4, 3] = 1.0
-    np.testing.assert_allclose(
-        module.ifft_uv_to_lm(module.fft_lm_to_uv(plane)), plane, rtol=0, atol=1e-15
-    )
-
-
 def _spy(function):
     """A spy on ``function`` with its names, as a test installs one."""
 
@@ -227,13 +126,12 @@ def _spy(function):
 
 
 def test_a_self_hooked_reference_is_the_modules_own_function(monkeypatch):
-    """dispatch() records the function a self-hooked module defines, and impl()
+    """wrap() records the function a self-hooked module defines, and impl()
     returns it whatever the module's attribute holds at its first call (a
-    test's spy, which may call the hooked entry it replaced); without a record
-    a replacement of the attribute is returned but never kept, and a wrapper
-    there stands for the function it wraps. A spy given to dispatch() is not
+    test's spy, which may call the entry it replaced); without a record a
+    replacement of the attribute is returned but never kept, and a wrapper
+    there stands for the function it wraps. A spy given to wrap() is not
     recorded, even with the entry's names (functools.wraps)."""
-    monkeypatch.setenv(ENV, "fft=ref")
     monkeypatch.setattr(_switch, "_resolved", {})
     monkeypatch.setattr(_switch, "_originals", {})
     name, entries, _ = SELF_HOOKED["fft"]
@@ -246,16 +144,17 @@ def test_a_self_hooked_reference_is_the_modules_own_function(monkeypatch):
             patched.setattr(module, entry, spy)
             assert impl("fft", entry, "ref") is spy
             assert ("fft", entry, "ref") not in _switch._resolved
-            patched.setattr(module, entry, dispatch("fft", spy))
+            patched.setattr(module, entry, _switch.wrap("fft=ref", "fft", spy))
             assert impl("fft", entry, "ref") is spy and not _switch._originals
         with monkeypatch.context() as patched:
-            patched.setattr(module, entry, dispatch("fft", own))  # recorded
-            assert _switch._originals == {("fft", entry): own}
+            patched.setattr(module, entry, _switch.wrap("fft=ref", "fft", own))
+            assert _switch._originals == {("fft", entry): own}  # recorded
             patched.setattr(module, entry, spy)  # replaced before the first call
             assert impl("fft", entry, "ref") is own
             _switch._resolved.clear()
             patched.setattr(_switch, "_originals", {})
-            patched.setattr(module, entry, dispatch("fft", spy))  # a spy's wrapper
+            wrapped_spy = _switch.wrap("fft=ref", "fft", spy)  # a spy's wrapper
+            patched.setattr(module, entry, wrapped_spy)
             assert impl("fft", entry, "ref") is spy
         _switch._originals.clear()
         _switch._resolved.clear()
@@ -270,63 +169,12 @@ def test_impl_rejects_unhooked_entries_and_unregistered_pairs():
         impl("asp", "clean", "gpu")
 
 
-def test_dispatch_wrapper_carries_the_shim_names(monkeypatch):
-    monkeypatch.setenv(ENV, ALL_REF)
-    cases = [(k, shim, e) for k, (shim, _, e) in SHIMS.items()]
-    cases += [(k, name, e) for k, (name, e, _) in SELF_HOOKED.items()]
-    for kernel, shim, entries in cases:
-        for entry in entries:
-            function = impl(kernel, entry, "ref")
-            wrapper = dispatch(kernel, function)
-            assert wrapper.__wrapped__ is function
-            assert wrapper.__module__ == shim
-            assert wrapper.__name__ == wrapper.__qualname__ == entry
-            assert wrapper.__doc__ == function.__doc__
-
-
-def test_dispatch_validates_at_install(monkeypatch):
-    monkeypatch.setenv(ENV, "hogbom=fsat")
-    with pytest.raises(ValueError, match="unknown implementation 'fsat'"):
-        dispatch("hogbom", _hogbom_ext.clean_cube)
-    monkeypatch.setenv(ENV, "ref")
-    with pytest.raises(ValueError, match="'clean' is not a hooked entry"):
-        dispatch("hogbom", _hogbom_ext.clean)
-
-
-def test_ref_runs_the_reference_bitwise(monkeypatch):
-    monkeypatch.setenv(ENV, "hogbom=ref")
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
-    direct, switched = _hogbom_inputs(), _hogbom_inputs()
-    expected = _hogbom_ext.clean_cube(**direct)
-    result = wrapper(**switched)
-    assert result.keys() == expected.keys()
-    for key, value in expected.items():
-        assert np.array_equal(result[key], value)
-    for key in ("residual_cube", "model_cube"):
-        assert direct[key].tobytes() == switched[key].tobytes()
-
-
-def test_selection_is_read_at_each_call(monkeypatch, fake_fast):
-    monkeypatch.setenv(ENV, "ref")
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
-    assert isinstance(wrapper(**_hogbom_inputs()), dict)
-    monkeypatch.setenv(ENV, "hogbom=fast")
-    assert wrapper(**_hogbom_inputs()) == "fast"
-    monkeypatch.delenv(ENV)
-    assert isinstance(wrapper(**_hogbom_inputs()), dict)
-    monkeypatch.setenv(ENV, "hogbom=fsat")
-    with pytest.raises(ValueError, match="unknown implementation 'fsat'"):
-        wrapper(**_hogbom_inputs())
-
-
 def test_trace_lines(monkeypatch, tmp_path):
-    monkeypatch.setenv(ENV, "hogbom=ref")
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path))
     monkeypatch.setattr(_switch, "_traced", set())
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
+    traced = _traced("hogbom=ref", tmp_path)
     inputs = _hogbom_inputs()
-    wrapper(inputs.pop("residual_cube"), **inputs)
-    wrapper(**_hogbom_inputs())
+    traced(inputs.pop("residual_cube"), **inputs)
+    traced(**_hogbom_inputs())
 
     (path,) = tmp_path.iterdir()
     assert re.fullmatch(
@@ -353,20 +201,18 @@ def test_trace_lines(monkeypatch, tmp_path):
     assert "gain" not in first["shapes"]
 
 
-def test_trace_lines_list_arrays_not_types(monkeypatch, tmp_path):
+def test_trace_lines_list_arrays_not_types(tmp_path):
     """A NumPy scalar type given as an argument (``fft_lm_to_uv``'s
     ``complex_dtype``) has ``shape`` and ``dtype`` attributes, as a class: the
     line lists the arrays only, and is written."""
-    monkeypatch.setenv(ENV, "fft=ref")
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path))
-    wrapper = dispatch("fft", impl("fft", "fft_lm_to_uv", "ref"))
-    wrapper(np.ones((4, 6)), complex_dtype=np.complex64, fft_backend="scipy")
+    traced = _traced("fft=ref", tmp_path, "fft", "fft_lm_to_uv")
+    traced(np.ones((4, 6)), complex_dtype=np.complex64, fft_backend="scipy")
     (path,) = tmp_path.iterdir()
     (record,) = map(json.loads, path.read_text().splitlines())
     assert (record["shapes"], record["dtypes"]) == ({"0": [4, 6]}, {"0": "float64"})
 
 
-def test_trace_records_the_reported_path(fake_module, monkeypatch, tmp_path):
+def test_trace_records_the_reported_path(fake_module, tmp_path):
     """A path an implementation reports names its own traced call only, not a
     call of another thread, an enclosing call or a call of another kernel; the
     fields it reports join the line but replace none of its keys."""
@@ -386,20 +232,18 @@ def test_trace_records_the_reported_path(fake_module, monkeypatch, tmp_path):
         clean_cube_many_threads = clean_cube
         """,
     )
-    monkeypatch.setenv(ENV, "hogbom=fast")
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path / "trace"))
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
-    wrapper(path="S")
+    traced = _traced("hogbom=fast", tmp_path / "trace")
+    traced(path="S")
     impl("hogbom", "clean_cube", "fast")(path="untraced")
     worker = threading.Thread(target=lambda: _switch.report_path("hogbom", "thread"))
     worker.start()
     worker.join()
-    wrapper()
+    traced()
     with pytest.raises(RuntimeError):
-        wrapper(path="declined", fail=True)
-    wrapper(path="outer", inner=wrapper)
-    wrapper(path="S", kernel="dft", device_s=1.0)  # an untraced dft call's report
-    wrapper(path="gpu", device_s=2.5, wall_s="kept")
+        traced(path="declined", fail=True)
+    traced(path="outer", inner=traced)
+    traced(path="S", kernel="dft", device_s=1.0)  # an untraced dft call's report
+    traced(path="gpu", device_s=2.5, wall_s="kept")
     (path,) = (tmp_path / "trace").iterdir()
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(r["path"], r["error"]) for r in records] == [
@@ -415,12 +259,10 @@ def test_trace_records_the_reported_path(fake_module, monkeypatch, tmp_path):
     assert isinstance(records[-1]["wall_s"], float)
 
 
-def test_trace_records_a_raising_call(monkeypatch, tmp_path):
-    monkeypatch.setenv(ENV, "hogbom=ref")
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path))
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
+def test_trace_records_a_raising_call(tmp_path):
+    traced = _traced("hogbom=ref", tmp_path)
     with pytest.raises(TypeError):
-        wrapper(residual_cube=np.zeros((2, 2)))
+        traced(residual_cube=np.zeros((2, 2)))
     (path,) = tmp_path.iterdir()
     (record,) = map(json.loads, path.read_text().splitlines())
     assert (record["impl"], record["path"], record["error"]) == (
@@ -433,16 +275,14 @@ def test_trace_records_a_raising_call(monkeypatch, tmp_path):
 def test_unwritable_trace_never_changes_the_outcome(monkeypatch, tmp_path, caplog):
     blocker = tmp_path / "not-a-directory"
     blocker.write_text("")
-    monkeypatch.setenv(ENV, "hogbom=ref")
-    monkeypatch.setenv(TRACE_ENV, str(blocker))
     monkeypatch.setattr(_switch, "_trace_failed", set())
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
+    traced = _traced("hogbom=ref", blocker)
     direct, switched = _hogbom_inputs(), _hogbom_inputs()
     expected = _hogbom_ext.clean_cube(**direct)
     with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
-        result = wrapper(**switched)
+        result = traced(**switched)
         with pytest.raises(TypeError):  # the call's own exception, not OSError
-            wrapper(residual_cube=np.zeros((2, 2)))
+            traced(residual_cube=np.zeros((2, 2)))
     assert result.keys() == expected.keys()
     for key, value in expected.items():
         assert np.asarray(result[key]).tobytes() == np.asarray(value).tobytes()
@@ -473,17 +313,16 @@ def test_impl_imports_without_holding_the_lock(fake_module):
     assert found == [_hogbom_ext.clean_cube]
 
 
-def test_missing_module_raises_import_error(fake_module, monkeypatch, capsys):
+def test_missing_module_raises_import_error(fake_module, capsys):
     module = fake_module("_kernels_fake_not_built")
     message = f"hogbom=fast: module {module} is not available"
     with pytest.raises(ImportError, match=re.escape(message)):
         impl("hogbom", "clean_cube", "fast")
-    monkeypatch.setenv(ENV, "hogbom=fast")
-    wrapper = dispatch("hogbom", _hogbom_ext.clean_cube)
-    with pytest.raises(ImportError, match=re.escape(message)):
+    wrapper = _switch.wrap("hogbom=fast", "hogbom", _hogbom_ext.clean_cube)
+    with pytest.raises(ImportError, match=re.escape(f"kernels: {message}")):
         wrapper(**_hogbom_inputs())
-    assert check_main(["--check"]) == 1
-    assert f"ASTROVIPER_KERNELS check failed: {message}" in capsys.readouterr().err
+    assert check_main(["--check", "hogbom=fast"]) == 1
+    assert f"kernels check failed: kernels: {message}" in capsys.readouterr().err
 
 
 def test_import_error_inside_a_module_is_not_relabelled(fake_module):
@@ -534,67 +373,28 @@ def test_info_logged_once_per_kernel_and_impl_with_isa(fake_module, caplog):
     ]
 
 
-def test_check_command_checks_the_trace_dir(monkeypatch, tmp_path, capsys):
+def test_check_command_checks_the_trace_dir(tmp_path, capsys):
     blocker = tmp_path / "not-a-directory"
     blocker.write_text("")
-    monkeypatch.setenv(ENV, "hogbom=ref")
-    monkeypatch.setenv(TRACE_ENV, str(blocker))
-    assert check_main(["--check"]) == 1
-    assert "ASTROVIPER_KERNELS check failed: " in capsys.readouterr().err
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path / "trace"))
-    assert check_main(["--check"]) == 0
+    value = json.dumps({"selection": "hogbom=ref", "trace": str(blocker)})
+    assert check_main(["--check", value]) == 1
+    assert "kernels check failed: kernels['trace']=" in capsys.readouterr().err
+    value = json.dumps({"selection": "hogbom=ref", "trace": str(tmp_path / "trace")})
+    assert check_main(["--check", value]) == 0
     assert list((tmp_path / "trace").iterdir()) == []
-    monkeypatch.delenv(ENV)
-    assert check_main(["--check"]) == 0
-    assert "is set but ASTROVIPER_KERNELS is not" in capsys.readouterr().err
-
-
-def test_typo_fails_at_shim_import(run_python):
-    shim = SHIMS["hogbom"][0]
-    done = run_python(
-        "-c", f"import {shim}", check=False, ASTROVIPER_KERNELS="hogbom=fsat"
-    )
-    assert done.returncode != 0
-    expected = (
-        "ValueError: ASTROVIPER_KERNELS='hogbom=fsat', token 'hogbom=fsat': unknown"
-    )
-    assert expected in done.stderr
 
 
 def test_check_command(run_python):
-    out = run_python("-m", "astroviper._kernels", "--check", ASTROVIPER_KERNELS=ALL_REF)
+    out = run_python("-m", "astroviper._kernels", "--check", ALL_REF)
     last = out.strip().splitlines()[-1]
-    assert last == (
-        f"ASTROVIPER_KERNELS={ALL_REF!r} (hooked): "
-        "dft=ref, hogbom=ref, asp=ref, fft=ref"
-    )
-    done = run_python(
-        "-m",
-        "astroviper._kernels",
-        "--check",
-        check=False,
-        ASTROVIPER_KERNELS="asp=gpu",
-    )
+    assert last == f"kernels={ALL_REF!r}: asp=ref, dft=ref, fft=ref, hogbom=ref"
+    done = run_python("-m", "astroviper._kernels", "--check", "asp=gpu", check=False)
     assert done.returncode == 1
-    assert "ASTROVIPER_KERNELS check failed: " in done.stderr
+    assert "kernels check failed: " in done.stderr
     assert "'asp' has no implementation 'gpu'" in done.stderr
-
-
-def test_hooked_entries_pickle_by_reference(run_python):
-    shims = [shim for shim, _, _ in SHIMS.values()]
-    shims += [name for name, _, _ in SELF_HOOKED.values()]
-    names = [f"{shim}.{e}" for shim, _, entries in SHIMS.values() for e in entries]
-    names += [
-        f"{name}.{e}" for name, entries, _ in SELF_HOOKED.values() for e in entries
-    ]
-    code = "\n".join(
-        ["import pickle", *(f"import {shim}" for shim in shims)]
-        + [
-            f"assert {n}.__wrapped__ and pickle.loads(pickle.dumps({n})) is {n}"
-            for n in names
-        ]
-    )
-    run_python("-c", code, ASTROVIPER_KERNELS=ALL_REF)
+    done = run_python("-m", "astroviper._kernels", "--check", check=False)
+    assert done.returncode == 2  # argparse: --check takes a value
+    assert "--check: expected one argument" in done.stderr
 
 
 # ---------------------------------------------------------------- the kernels value

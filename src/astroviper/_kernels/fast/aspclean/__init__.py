@@ -1,5 +1,5 @@
 """
-Fast Asp (Coral) model update, selected by ``ASTROVIPER_KERNELS=asp=fast``.
+Fast Asp (Coral) model update, selected by ``kernels="asp=fast"``.
 
 ``clean`` and ``clean_cube`` are those of the reference
 (``deconvolvers.aspclean``, PR #410 semantics with ``asp_min_mask_coverage``):

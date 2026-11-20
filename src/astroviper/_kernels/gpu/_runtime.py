@@ -1,5 +1,5 @@
 """
-The CUDA side of the GPU kernels: CuPy, the device, its memory limit and the
+The CUDA side of the GPU kernels: CuPy, the device, its memory and the
 modules compiled from ``cuda/*.cu``.
 
 CuPy is imported here only, by :func:`require_device` at the first call that
@@ -9,12 +9,12 @@ CUDA does not survive a fork: in a process forked after its parent opened the
 device, the first GPU call raises ``RuntimeError`` (start worker processes
 with the ``spawn`` or ``forkserver`` method instead).
 
-``CUPY_GPU_MEMORY_LIMIT``
-    The device memory that CuPy's memory pool may hold in this process: a byte
-    count (such as ``6442450944``) or a percentage of the device's memory
-    (such as ``25%``), the two forms CuPy reads; ``0`` and ``0%`` set no
-    limit, as in CuPy. Any other value, such as ``4GiB``, raises
-    ``ValueError`` at the first call that runs on the GPU.
+The device memory a call may use is the ``gpu_memory_limit`` option of its
+``kernels`` value (:meth:`Device.available`), within the limit of CuPy's
+memory pool when CuPy's own configuration sets one; this module only reads
+the pool's limit and never sets it. Two settings of CuPy and CUDA, not of
+AstroVIPER, matter here:
+
 ``CUPY_CACHE_DIR``
     Where CuPy keeps the compiled kernels (keyed by their source, the compile
     options and the NVRTC version). It defaults to the home directory; a
@@ -45,8 +45,6 @@ from pathlib import Path
 
 from astroviper._kernels._switch import memory_limit
 
-#: The memory limit of CuPy's pool, in bytes or as a percentage.
-LIMIT_ENV = "CUPY_GPU_MEMORY_LIMIT"
 #: CuPy's kernel cache, which should not default to the home directory.
 CACHE_ENV = "CUPY_CACHE_DIR"
 #: The CUDA root of the NVIDIA wheels (CUDA 13) in a site-packages directory.
@@ -75,31 +73,6 @@ def _after_fork_in_child():
 
 
 os.register_at_fork(after_in_child=_after_fork_in_child)
-
-
-def parse_memory_limit(value):
-    """The limit a ``CUPY_GPU_MEMORY_LIMIT`` value sets, as CuPy reads it.
-
-    Returns ``{"size": bytes}`` or ``{"fraction": f}`` (``0 <= f <= 1``), the
-    arguments of CuPy's ``MemoryPool.set_limit``, for exactly the values CuPy
-    accepts (a value that ends with ``%`` is a percentage, any other is read
-    by ``int``). Raises ``ValueError`` naming the two forms for anything else.
-    """
-    try:
-        if value.endswith("%"):
-            percent = float(value[:-1])
-            if 0.0 <= percent <= 100.0:
-                return {"fraction": percent / 100.0}
-        else:
-            size = int(value)
-            if size >= 0:
-                return {"size": size}
-    except ValueError:
-        pass
-    raise ValueError(
-        f"{LIMIT_ENV}={value!r}: expected a byte count (such as 6442450944) "
-        "or a percentage of the device memory (such as 25%)"
-    )
 
 
 def bind_options(gpu_min_size, gpu_memory_limit):
@@ -155,7 +128,7 @@ class Device:
     """The CUDA device of this process, ready for the GPU kernels.
 
     Attributes: ``cp`` (the CuPy module), ``id``, ``name``, ``sm_count``,
-    ``pool`` (CuPy's default memory pool, with the limit applied), ``stream``
+    ``pool`` (CuPy's default memory pool, whose limit is CuPy's), ``stream``
     (a non-blocking stream for the kernels' work), ``lock`` (held by a call
     while it uses the device: one GPU kernel call at a time per process),
     ``errors`` (the CUDA exception types), ``fft_errors`` (cuFFT's, once
@@ -300,13 +273,10 @@ _NO_CUPY = (
 
 def check_environment():
     """What the GPU kernels need that can be checked without importing CuPy or
-    touching the device: a valid ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``),
-    an installed CuPy, and NVRTC and the CUDA headers where CuPy's
-    ``cuda.pathfinder`` looks for them at the first compile (``RuntimeError``;
-    a CuPy without ``cuda.pathfinder`` finds them its own way)."""
-    value = os.environ.get(LIMIT_ENV)
-    if value is not None:
-        parse_memory_limit(value)
+    touching the device: an installed CuPy, and NVRTC and the CUDA headers
+    where CuPy's ``cuda.pathfinder`` looks for them at the first compile
+    (``RuntimeError``; a CuPy without ``cuda.pathfinder`` finds them its own
+    way)."""
     spec = importlib.util.find_spec("cupy")
     if spec is None:
         raise RuntimeError(_NO_CUPY + "no module named 'cupy'")
@@ -351,11 +321,10 @@ def _pathfinder():
 def require_device():
     """The :class:`Device` of this process, set up at the first call.
 
-    Validates ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), imports CuPy, creates
-    the CUDA context on the current device and applies the limit to CuPy's
-    memory pool. Raises ``RuntimeError`` when CuPy is not installed, no CUDA
-    device can be used or the process was forked after its parent had opened
-    the device. Thread-safe; later calls return the same device.
+    Imports CuPy and creates the CUDA context on the current device. Raises
+    ``RuntimeError`` when CuPy is not installed, no CUDA device can be used or
+    the process was forked after its parent had opened the device.
+    Thread-safe; later calls return the same device.
     """
     global _device
     device = _device
@@ -410,8 +379,6 @@ def _no_cufft(cupy_init, error):
 
 def _open():
     t0 = time.perf_counter()
-    value = os.environ.get(LIMIT_ENV)
-    limit = None if value is None else parse_memory_limit(value)
     try:
         import cupy as cp
     except (ImportError, OSError) as e:
@@ -432,8 +399,6 @@ def _open():
         raise _no_toolkit(cp.__file__, e) from e
     try:
         with cp.cuda.Device():
-            if limit is not None:
-                cp.get_default_memory_pool().set_limit(**limit)
             device = Device(cp, time.perf_counter() - t0, nvrtc)
     except errors as e:
         raise RuntimeError(f"no usable CUDA device: {e}") from e

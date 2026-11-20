@@ -1,4 +1,4 @@
-// Python entries of the fast Hogbom minor cycle.
+// Python entries of the fast Hogbom model update.
 //
 // clean_cube(*args, isa="best", **kwargs) and clean_cube_many_threads(*args,
 // isa="best", **kwargs) take the reference's arguments
@@ -489,7 +489,7 @@ py::object call(Entry entry, const std::string& isa, const py::args& args,
 
 PYBIND11_MODULE(_hogbom_fast_ext, module) {
     module.doc() =
-        "Fast Hogbom minor cycle: the results of the reference clean_cube and "
+        "Fast Hogbom model update: the results of the reference clean_cube and "
         "clean_cube_many_threads, bit for bit, declining every other call to the reference";
     // The routines that isa="best" selects in this process.
     module.attr("ISA") = hclean_fast::kernels(astroviper::fast::best_isa()).isa;

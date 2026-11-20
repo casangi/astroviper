@@ -1,11 +1,12 @@
 """
 The kernel switch: the ``kernels`` value (its grammar and options), the
-registry, the resolution of an entry, the trace, and the
-``ASTROVIPER_KERNELS`` hooks (``dispatch``) until they are removed.
+registry, the resolution of an entry, the trace, and the wrappers of the test
+plugin (``wrap``).
 
-Only the standard library is imported here, so that a hooked shim costs no
-third-party import, and no AstroVIPER code imports CuPy unless a ``gpu``
-kernel runs (third-party packages, zarr among them, may import it themselves).
+Only the standard library is imported here, so that a call site that resolves
+an entry costs no third-party import, and no AstroVIPER code imports CuPy
+unless a ``gpu`` kernel runs (third-party packages, zarr among them, may
+import it themselves).
 """
 
 import functools
@@ -24,19 +25,15 @@ from importlib import import_module
 from types import MappingProxyType
 from typing import NamedTuple
 
-#: Selects the implementation of each kernel (see the package docstring).
-ENV = "ASTROVIPER_KERNELS"
-#: Directory that receives one JSON line per hooked call when set.
-TRACE_ENV = "ASTROVIPER_KERNELS_TRACE"
-
 #: Every implementation name the grammar knows.
 IMPLEMENTATIONS = ("ref", "fast", "gpu", "ref1")
-#: Kernel names that are planned but not hooked yet; selecting one is an error.
+#: Kernel names that are planned but not switched yet; selecting one is an error.
 RESERVED = ("grid", "pol", "dft_image", "mtmfs", "vis", "ring", "psf_fit", "pb")
 
 _IMAGING = "astroviper.processing_functions.imaging"
 
-#: Hooked entries of each kernel: the names its shim rebinds.
+#: Switched entries of each kernel: the names its shim exports, which the call
+#: sites resolve (and the test plugin rebinds).
 _ENTRIES = {
     "dft": ("dft_predict",),
     "hogbom": ("clean_cube", "clean_cube_many_threads"),
@@ -44,9 +41,10 @@ _ENTRIES = {
     "fft": ("ifft_uv_to_lm", "fft_lm_to_uv"),
 }
 #: Kernels whose reference entries are Python functions of the module that
-#: hooks them, which is then their shim (the others' shims are the packages of
-#: their reference extensions): when hooked, the module holds the wrappers, and
-#: their reference is the function that dispatch() recorded (see impl()).
+#: defines them, which is then their shim (the others' shims are the packages
+#: of their reference extensions): when the test plugin rebinds them, the
+#: module holds the wrappers, and their reference is the function that wrap()
+#: recorded (see impl()).
 _SELF_HOOKED = ("fft",)
 
 #: Valid (kernel, implementation) pairs: the module that provides the kernel's
@@ -90,7 +88,7 @@ _logged = set()  # (kernel, impl) announced on the logger
 _traced = set()  # (kernel, entry, impl) that wrote a trace line
 _trace_failed = set()  # trace directories whose write failure was logged
 _reported = threading.local()  # .value = (kernel, path): see report_path()
-_wrappers = weakref.WeakSet()  # the wrappers that dispatch() and wrap() made
+_wrappers = weakref.WeakSet()  # the wrappers that wrap() made
 _originals = {}  # (kernel, entry) -> a _SELF_HOOKED module's own function
 _choices = {}  # cache key of a kernels value -> its KernelChoice
 _plans = {}  # (cache key, kernel, entry) -> (impl, its options, traced wrapper)
@@ -110,78 +108,6 @@ def _own(kernel, entry, function):
         and function.__name__ == entry
         and function.__globals__.get("__name__") == _REGISTRY[kernel]["ref"]
     )
-
-
-@functools.lru_cache(maxsize=8)
-def parse(value):
-    """Selection made by an ``ASTROVIPER_KERNELS`` value.
-
-    Parameters
-    ----------
-    value : str
-        Comma-separated tokens, case-insensitive, whitespace ignored. A bare
-        ``<impl>`` (or ``*=<impl>``) selects ``<impl>`` for every kernel that
-        has it; ``<kernel>=<impl>`` selects it for one kernel. Later tokens
-        win. ``""`` selects the reference everywhere.
-
-    Returns
-    -------
-    MappingProxyType
-        Read-only ``{kernel: impl}`` over every registered kernel; kernels no
-        token names stay ``"ref"``.
-
-    Raises
-    ------
-    ValueError
-        Naming the valid options, for a malformed token, a ``:variant``
-        suffix, an unknown or reserved kernel, an unknown implementation, or a
-        pair that is not registered.
-    """
-    selection = dict.fromkeys(_REGISTRY, "ref")
-    if not value:
-        return MappingProxyType(selection)
-
-    def error(token, reason):
-        return ValueError(f"{ENV}={value!r}, token {token!r}: {reason}")
-
-    for raw in value.split(","):
-        token = "".join(raw.split()).lower()
-        if ":" in token:
-            raise error(token, "variants (':...') are not supported")
-        kernel, equals, name = token.rpartition("=")
-        if not name or "=" in kernel or (equals and not kernel):
-            raise error(token, "expected '<impl>' or '<kernel>=<impl>'")
-        if name not in IMPLEMENTATIONS:
-            raise error(
-                token,
-                f"unknown implementation {name!r}; "
-                f"implementations: {_names(IMPLEMENTATIONS)}",
-            )
-        if kernel in ("", "*"):
-            kernels = [k for k, impls in _REGISTRY.items() if name in impls]
-            if not kernels:
-                raise error(token, f"no kernel implements {name!r} yet")
-        elif kernel in RESERVED:
-            raise error(token, f"kernel {kernel!r} is reserved, not implemented yet")
-        elif kernel not in _REGISTRY:
-            raise error(
-                token, f"unknown kernel {kernel!r}; kernels: {_names(_REGISTRY)}"
-            )
-        elif name not in _REGISTRY[kernel]:
-            raise error(
-                token,
-                f"{kernel!r} has no implementation {name!r}; "
-                f"its implementations: {_names(_REGISTRY[kernel])}",
-            )
-        else:
-            kernels = [kernel]
-        selection.update(dict.fromkeys(kernels, name))
-    return MappingProxyType(selection)
-
-
-def selected():
-    """Selection ``{kernel: impl}`` that ``ASTROVIPER_KERNELS`` makes now."""
-    return parse(os.environ.get(ENV, ""))
 
 
 #: A token of a selection: ``<impl>`` or ``<kernel>=<impl>``, lowercase.
@@ -460,9 +386,7 @@ def _tracing(trace_dir, kernel, entry, name, options):
 
     def traced(*args, **kwargs):
         target = _target(kernel, entry, name, options)
-        return _call_traced(
-            trace_dir, kernel, entry, name, target, args, kwargs, "kernels['trace']"
-        )
+        return _call_traced(trace_dir, kernel, entry, name, target, args, kwargs)
 
     return traced
 
@@ -602,8 +526,9 @@ def impl(kernel, entry, name, **options):
     """Entry ``entry`` of implementation ``name`` of ``kernel``.
 
     The direct API for tests and benchmarks, which works whether or not the
-    shims are hooked. Raises ``ValueError`` for an unregistered combination
-    and ``ImportError`` when the implementation's module is not available.
+    test plugin rebinds the shims. Raises ``ValueError`` for an unregistered
+    combination and ``ImportError`` when the implementation's module is not
+    available.
 
     ``options`` are the implementation's documented keyword options, passed
     to its module's ``bind(entry, **options)``: ``gpu_min_size`` and
@@ -615,11 +540,11 @@ def impl(kernel, entry, name, **options):
     attribute.
 
     The ``ref`` entry of a ``_SELF_HOOKED`` kernel is the function its module
-    defines, as :func:`dispatch` or :func:`wrap` recorded it when the module's
-    entry was hooked, so it does not depend on what the module's attribute
-    holds at the first call (a test may have replaced it). Without a record
-    (the module is not hooked) it is the module's attribute, or the function
-    that a wrapper there wraps; a replacement of it is returned but not kept.
+    defines, as :func:`wrap` recorded it when the module's entry was rebound,
+    so it does not depend on what the module's attribute holds at the first
+    call (a test may have replaced it). Without a record (the module's entry
+    was not rebound) it is the module's attribute, or the function that a
+    wrapper there wraps; a replacement of it is returned but not kept.
     """
     key = (kernel, entry, name)
     if options:
@@ -662,7 +587,7 @@ def impl(kernel, entry, name, **options):
         function = _originals.get((kernel, entry))
         if function is None:
             function = getattr(module, entry)
-            if function in _wrappers:  # one whose function dispatch() did not record
+            if function in _wrappers:  # one whose function wrap() did not record
                 function = function.__wrapped__
             keep = _own(kernel, entry, function)
     else:
@@ -682,48 +607,6 @@ def impl(kernel, entry, name, **options):
             f" (ISA {isa})" if isa else "",
         )
     return function
-
-
-def dispatch(kernel, function):
-    """Wrap a hooked reference entry so that each call runs the selection.
-
-    Called by the shim hooks at import, and only when ``ASTROVIPER_KERNELS``
-    is set and non-empty. The value is validated now, so a typo fails at the
-    first shim import. Each call re-reads the variable (the parse is cached),
-    so a process can switch between calls.
-
-    Parameters
-    ----------
-    kernel : str
-        Registered kernel name.
-    function : callable
-        The reference entry the shim imported from its extension (for a
-        ``_SELF_HOOKED`` kernel, the function its module defines, which is
-        recorded as the kernel's ``ref`` entry: see :func:`impl`).
-
-    Returns
-    -------
-    callable
-        A wrapper named like the shim attribute (``__module__`` = the shim,
-        ``__name__`` = ``__qualname__`` = the entry), with the entry's
-        ``__doc__`` and ``__wrapped__`` = ``function``.
-    """
-    entry = function.__name__
-    if entry not in _ENTRIES.get(kernel, ()):
-        raise ValueError(f"{entry!r} is not a hooked entry of kernel {kernel!r}")
-    selected()
-    _record_original(kernel, entry, function)
-
-    @functools.wraps(function)
-    def wrapper(*args, **kwargs):
-        name = selected()[kernel]
-        target = impl(kernel, entry, name)
-        trace_dir = os.environ.get(TRACE_ENV)
-        if not trace_dir:
-            return target(*args, **kwargs)
-        return _call_traced(trace_dir, kernel, entry, name, target, args, kwargs)
-
-    return _as_shim_attribute(wrapper, kernel, entry)
 
 
 def report_path(kernel, path, **fields):
@@ -763,12 +646,12 @@ def _cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
-def _call_traced(trace_dir, kernel, entry, name, target, args, kwargs, label=TRACE_ENV):
+def _call_traced(trace_dir, kernel, entry, name, target, args, kwargs):
     """Run ``target`` and append its trace line to ``<trace_dir>``.
 
     The call's result or exception is returned or raised unchanged: a trace
     line that cannot be written is logged once per directory and dropped
-    (the warning names the directory as ``label``, the setting that gave it).
+    (the warning names the directory as ``kernels['trace']``).
     ``path`` is the path the implementation reported (``report_path``), else
     its name. ``error`` is the type name of the exception the call raised, or
     ``None``. ``rusage_cpu_s`` is the process-wide CPU time of the call
@@ -827,9 +710,8 @@ def _call_traced(trace_dir, kernel, entry, name, target, args, kwargs, label=TRA
                 _trace_failed.add(trace_dir)
             if report:
                 _logger.warning(
-                    "%s=%s: cannot write trace lines (%s: %s); "
+                    "kernels['trace']=%s: cannot write trace lines (%s: %s); "
                     "the kernel calls are not traced",
-                    label,
                     trace_dir,
                     type(e).__name__,
                     e,

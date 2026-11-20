@@ -1,5 +1,5 @@
 """
-Fast Hogbom minor cycle, selected by ``ASTROVIPER_KERNELS=hogbom=fast``.
+Fast Hogbom model update, selected by ``kernels="hogbom=fast"``.
 
 ``clean_cube`` and ``clean_cube_many_threads`` take the arguments of the
 reference entries (``deconvolvers/hogbom``) and give their results bit for

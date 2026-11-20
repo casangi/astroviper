@@ -1,8 +1,8 @@
 """
-Fast CPU kernels (C++ extensions) selected by ``ASTROVIPER_KERNELS=fast``.
+Fast CPU kernels (C++ extensions) selected by ``kernels="fast"``.
 
 They are alternatives to the reference extensions, which stay untouched: the
-switch in ``astroviper._kernels`` routes a hooked reference entry to the
+switch in ``astroviper._kernels`` routes a call site's reference entry to the
 module here that implements the same entry with the same signature.
 
 Layout, one subdirectory per kernel::

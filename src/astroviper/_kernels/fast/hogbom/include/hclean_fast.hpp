@@ -1,6 +1,6 @@
 #pragma once
 
-// The fast Hogbom minor cycle: the results of the reference's clean_cube and
+// The fast Hogbom model update: the results of the reference's clean_cube and
 // clean_cube_many_threads (deconvolvers/hogbom, hclean.cpp and the cube
 // summary of its binding), bit for bit, from fewer and faster passes. Bit for
 // bit means every value that is not a NaN: a result that is a NaN is a NaN in

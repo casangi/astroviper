@@ -1,4 +1,4 @@
-"""Tests of the GPU uv <-> lm transforms (``ASTROVIPER_KERNELS=fft=gpu``).
+"""Tests of the GPU uv <-> lm transforms (``kernels="fft=gpu"``).
 
 The implementation is called directly (``astroviper._kernels.impl``), so these
 tests run in any session; those that need the GPU skip without CuPy or a CUDA
@@ -19,18 +19,19 @@ divided by the pixel count), skipped where long double is double.
   bit.
 * Paths: the calls the GPU entries do not take run the reference (its results,
   exceptions and input changes; ``declined``); planes below the floor or with
-  an axis of one pixel, and calls that do not fit in ``CUPY_GPU_MEMORY_LIMIT``,
-  run the reference (``routed``); the trace names each call's path and a GPU
-  call's times; the floor is validated; the FFT module's own callers and
-  feather.py go through its hook.
+  an axis of one pixel, and calls that do not fit in their
+  ``gpu_memory_limit``, run the reference (``routed``); the trace names each
+  call's path and a GPU call's times; the options are validated; the FFT
+  module's own callers run the GPU entries when their ``kernels`` selects
+  them, and feather.py holds the module's own functions.
 * Failures: without a device the first GPU call raises RuntimeError and the
   routed calls still run; a CUDA error raises RuntimeError, and an input given
   with ``overwrite_input`` holds the planes before the failing one; a cuFFT
   plan that cannot be allocated runs the reference; without cuFFT ``--check``,
   the prewarm and the first plan raise RuntimeError; the prewarm compiles the
   kernels and loads cuFFT.
-* The hook: the reference is the module's own function even when a test
-  replaced the module's attribute before the first call.
+* The test plugin's rebinding: the reference is the module's own function
+  even when a test replaced the module's attribute before the first call.
 * The generated code: no fused or flushed operation in the PTX.
 """
 
@@ -49,13 +50,14 @@ import pytest
 
 from astroviper._kernels import impl, resolve
 from astroviper._kernels.__main__ import main as check_main
-from astroviper._kernels._switch import ENV, TRACE_ENV, dispatch
 from astroviper._kernels.gpu import _runtime, fft, prewarm
 from tests.unit.kernels.conftest import SELF_HOOKED
 from tests.unit.kernels.oracles import AVAILABLE, TWO_PI
 
 ENTRIES = ("ifft_uv_to_lm", "fft_lm_to_uv")
-GPU = {entry: impl("fft", entry, "gpu") for entry in ENTRIES}
+#: The GPU entries with a pixel floor of 0: every plane they can hold runs on
+#: the GPU.
+GPU = {entry: impl("fft", entry, "gpu", gpu_min_size=0) for entry in ENTRIES}
 REFERENCE = {entry: impl("fft", entry, "ref") for entry in ENTRIES}
 LONG = np.clongdouble
 needs_oracle = pytest.mark.skipif(not AVAILABLE, reason="long double is double")
@@ -71,8 +73,8 @@ def device():
 
 @pytest.fixture
 def gpu(device, monkeypatch):
-    """Every plane on the GPU; the list of the entries of the calls it ran."""
-    monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")
+    """The list of the entries of the calls that the GPU ran (``GPU``'s
+    entries put every plane on it)."""
     runs, run = [], fft._run
 
     def counted(call, stats=None, limit=None):
@@ -405,7 +407,6 @@ FORWARD_DECLINED = {
 def test_declined_calls_are_the_reference(monkeypatch, paths, entry, name):
     """Their outcome (result or exception, and the arguments' bytes) is the
     reference's, and the GPU does not run."""
-    monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")
     monkeypatch.setattr(fft, "_run", None)  # the GPU must not run
     make = (DECLINED | FORWARD_DECLINED)[name]
     assert _outcome(GPU[entry], make) == _outcome(REFERENCE[entry], make)
@@ -418,7 +419,6 @@ def test_a_backend_the_reference_cannot_import_is_declined(monkeypatch, paths, e
     check_fft_backend imports pyfftw.interfaces.scipy_fft): where that import
     fails, even with the pyfftw package found, the call is declined and raises
     the reference's ImportError, and the GPU does not run."""
-    monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")
     monkeypatch.setattr(fft, "_run", None)  # the GPU must not run
     monkeypatch.setitem(sys.modules, "pyfftw.interfaces.scipy_fft", None)
     make = _args(fft_backend="pyfftw")
@@ -433,36 +433,22 @@ def test_a_backend_the_reference_cannot_import_is_declined(monkeypatch, paths, e
     "shape, floor, reason",
     [
         ((64, 64), None, f"below gpu_min_size={fft.DEFAULT_MIN_SIZE}"),
-        ((2, 100, 50), "5001", "below gpu_min_size=5001"),
-        ((1, 64), "0", "an axis of one pixel"),
-        ((3, 64, 1), "0", "an axis of one pixel"),
+        ((2, 100, 50), 5001, "below gpu_min_size=5001"),
+        ((1, 64), 0, "an axis of one pixel"),
+        ((3, 64, 1), 0, "an axis of one pixel"),
     ],
     ids=str,
 )
 def test_routed_calls_are_the_reference(
     monkeypatch, paths, entry, shape, floor, reason
 ):
-    if floor is None:
-        monkeypatch.delenv(fft.MIN_PIXELS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(fft.MIN_PIXELS_ENV, floor)
+    options = {} if floor is None else {"gpu_min_size": floor}  # None: the default
     monkeypatch.setattr(fft, "_run", None)  # the GPU must not run
     make = _args(plane=lambda: _plane(shape, np.complex128, "random", seed=11))
-    assert _outcome(GPU[entry], make) == _outcome(REFERENCE[entry], make)
+    bound = impl("fft", entry, "gpu", **options)
+    assert _outcome(bound, make) == _outcome(REFERENCE[entry], make)
     ((path, fields),) = paths
     assert path == "routed" and reason in fields["reason"]
-
-
-def test_the_pixel_floor_is_validated(monkeypatch, capsys):
-    monkeypatch.setenv(ENV, "fft=gpu")
-    for value in ("abc", "-1", "1.5"):
-        monkeypatch.setenv(fft.MIN_PIXELS_ENV, value)
-        with pytest.raises(ValueError, match="expected a pixel count >= 0"):
-            GPU["ifft_uv_to_lm"](np.zeros((4, 4), np.complex128))
-        assert check_main(["--check"]) == 1
-        assert f"{fft.MIN_PIXELS_ENV}={value!r}" in capsys.readouterr().err
-    monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")
-    assert fft.min_pixels() == 0
 
 
 # ---------------------------------------------------------------- options of a call
@@ -501,7 +487,6 @@ def test_the_options_of_bind_are_validated():
 def test_gpu_min_size_sets_the_floor_of_a_call(monkeypatch, paths, entry):
     """``impl(..., "gpu", gpu_min_size=n)``, and so ``kernels["gpu_min_size"]``,
     sets the floor whatever the module's default."""
-    monkeypatch.delenv(fft.MIN_PIXELS_ENV, raising=False)
     monkeypatch.setattr(fft, "_run", None)  # the GPU must not run
     make = _args(plane=lambda: _plane((2, 100, 50), np.complex128, "random", seed=11))
     bound = impl("fft", entry, "gpu", gpu_min_size=5001)
@@ -512,20 +497,19 @@ def test_gpu_min_size_sets_the_floor_of_a_call(monkeypatch, paths, entry):
     assert path == "routed" and "below gpu_min_size=5001" in fields["reason"]
 
 
-def test_gpu_min_size_zero_runs_small_planes_on_the_gpu(device, monkeypatch, paths):
+def test_gpu_min_size_zero_runs_small_planes_on_the_gpu(device, paths):
     """A 64 x 64 plane, below the default floor: on the CPU by default, on the
     GPU with ``gpu_min_size=0``, with the GPU's bits whichever way the floor
     is given."""
     x = _plane((64, 64), np.complex128, "random", seed=13)
     for entry in ENTRIES:
-        monkeypatch.delenv(fft.MIN_PIXELS_ENV, raising=False)
-        default = GPU[entry](x.copy())
+        default = impl("fft", entry, "gpu")(x.copy())  # the module's own entry
         assert default.tobytes() == REFERENCE[entry](x.copy()).tobytes()
         result = impl("fft", entry, "gpu", gpu_min_size=0)(x.copy())
         value = {"selection": "fft=gpu", "gpu_min_size": {"fft": 0}}
         assert resolve(value, "fft", entry)(x.copy()).tobytes() == result.tobytes()
-        monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")  # the module's own entry
-        assert GPU[entry](x.copy()).tobytes() == result.tobytes()
+        bound = fft.bind(entry, gpu_min_size=0)
+        assert bound(x.copy()).tobytes() == result.tobytes()
     assert [path for path, _ in paths] == ["routed", "gpu", "gpu", "gpu"] * 2
 
 
@@ -557,22 +541,22 @@ def test_gpu_memory_limit_caps_a_call(device, monkeypatch, paths):
     assert paths[-1][0] == "gpu" and device.pool.get_limit() == pool_limit
 
 
-def _trace(monkeypatch, tmp_path):
-    monkeypatch.setenv(ENV, "fft=gpu")
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path))
-    wrappers = {entry: dispatch("fft", REFERENCE[entry]) for entry in ENTRIES}
+def _trace(tmp_path):
+    """The entries that ``resolve`` gives for fft=gpu (the default floor) with
+    a trace into tmp_path, and a function that returns the trace's records."""
+    value = {"selection": "fft=gpu", "trace": str(tmp_path)}
+    traced = {entry: resolve(value, "fft", entry) for entry in ENTRIES}
 
     def records():
         (path,) = tmp_path.glob(f"kernels-{socket.gethostname()}-*.jsonl")
         return [json.loads(line) for line in path.read_text().splitlines()]
 
-    return wrappers, records
+    return traced, records
 
 
-def test_the_trace_names_each_calls_path(device, monkeypatch, tmp_path):
-    wrappers, records = _trace(monkeypatch, tmp_path)
+def test_the_trace_names_each_calls_path(device, tmp_path):
+    wrappers, records = _trace(tmp_path)
     x = _plane((256, 192), np.complex128, "random", seed=12)
-    monkeypatch.delenv(fft.MIN_PIXELS_ENV, raising=False)
     wrappers["ifft_uv_to_lm"](x)  # 49152 pixels: on the GPU
     wrappers["fft_lm_to_uv"](x[:64, :64].copy())  # below the floor
     wrappers["fft_lm_to_uv"](np.asfortranarray(x))  # declined
@@ -594,31 +578,27 @@ from astroviper._kernels.gpu import _runtime, fft
 logging.basicConfig()
 reported = []
 fft.report_path = lambda kernel, path, **fields: reported.append([path, fields.get("reason")])
+limited = fft.bind("ifft_uv_to_lm", gpu_min_size=0, gpu_memory_limit=1048576)
 out, plans = {}, []
 for n in (64, 512):
     x = np.random.default_rng(n).standard_normal((2, n, n)).astype(np.complex128)
     reference = fft.impl("fft", "ifft_uv_to_lm", "ref")(x.copy(), overwrite_input=True)
-    result = fft.ifft_uv_to_lm(x, overwrite_input=True)
+    result = limited(x, overwrite_input=True)
     out[n] = [bool(np.array_equal(result, reference)), result is x]
     plans.append(len(fft._plans))
-fft.ifft_uv_to_lm(np.ones((512, 512), np.complex128))
+limited(np.ones((512, 512), np.complex128))
 used = _runtime.require_device().pool.used_bytes()
 print("RESULT", json.dumps({"out": out, "paths": reported, "plans": plans, "used": used}))
 """
 
 
 def test_a_call_that_does_not_fit_runs_the_reference(device, run_python):
-    """With a 1 MiB limit a plane of 64 x 64 (64 KiB, its plan as much) runs
-    on the GPU and one of 512 x 512 (4 MiB) on the CPU, as the reference runs
-    it, unchanged by the attempt, which dropped the kept plan of 64 x 64 (no
-    device memory is held after it); a warning is logged once."""
-    done = run_python(
-        "-c",
-        LIMITED,
-        check=False,
-        CUPY_GPU_MEMORY_LIMIT="1048576",
-        ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS="0",
-    )
+    """With a ``gpu_memory_limit`` of 1 MiB a plane of 64 x 64 (64 KiB, its
+    plan as much) runs on the GPU and one of 512 x 512 (4 MiB) on the CPU, as
+    the reference runs it, unchanged by the attempt, which dropped the kept
+    plan of 64 x 64 (no device memory is held after it); a warning is logged
+    once. In a fresh process, so that no other plan is kept."""
+    done = run_python("-c", LIMITED, check=False)
     assert done.returncode == 0, done.stderr
     result = json.loads(done.stdout.rpartition("RESULT ")[2])
     assert result["out"]["512"] == [True, False]  # the reference's own bits
@@ -703,14 +683,13 @@ def test_a_failing_launch_raises_and_the_next_call_is_right(gpu, device, monkeyp
 
 
 WITHOUT_DEVICE = """
-import json, os, numpy as np
+import json, numpy as np
 from astroviper._kernels.gpu import fft
 
 x = np.ones((8, 8), np.complex128)
 out = {"routed": bool(np.array_equal(fft.fft_lm_to_uv(x), fft.impl("fft", "fft_lm_to_uv", "ref")(x)))}
-os.environ[fft.MIN_PIXELS_ENV] = "0"
 try:
-    fft.fft_lm_to_uv(x)
+    fft.bind("fft_lm_to_uv", gpu_min_size=0)(x)
 except RuntimeError as e:
     out["error"] = str(e)
 print("RESULT", json.dumps(out))
@@ -724,15 +703,17 @@ def test_without_a_device_the_first_gpu_call_raises(device, run_python):
     assert result["error"].startswith("no usable CUDA device")
 
 
-HOOKED = """
-import json, numpy as np, xarray as xr
+CALLERS = """
+import json, sys, types, numpy as np, xarray as xr
 from astroviper.processing_functions.imaging import feather, fft_normalize_anti_alias_gridder as m
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
     CASA_GRIDDING_KERNEL_PARAMS, make_gridding_kernel,
 )
 
+KERNELS = json.loads(sys.argv[1])
 kernel = make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS)
-names = {f"{c}.{e}": getattr(c_, e) is getattr(m, e) and hasattr(getattr(m, e), "__wrapped__")
+names = {f"{c}.{e}": getattr(c_, e) is getattr(m, e) and type(getattr(m, e)) is types.FunctionType
+         and getattr(m, e).__module__ == m.__name__ and not hasattr(getattr(m, e), "__wrapped__")
          for c, c_ in (("feather", feather),) for e in ("ifft_uv_to_lm", "fft_lm_to_uv")}
 dims = ("time", "frequency", "polarization")
 grid = np.random.default_rng(0).standard_normal((1, 1, 2, 40, 40)) + 0j
@@ -746,25 +727,22 @@ image = xr.Dataset(
 )
 m.ifft_norm_img_xds(image, {"image_size": [32, 32]}, image_data_group_in_name="residual",
                     image_data_group_out_name="residual", image_data_group_out_modified={"sky": "SKY_RESIDUAL"},
-                    gridding_kernel=kernel)
-m.fft_norm_img_xds(image, {"image_size": [32, 32], "fft_padding": 1.25}, gridding_kernel=kernel)
+                    gridding_kernel=kernel, kernels=KERNELS)
+m.fft_norm_img_xds(image, {"image_size": [32, 32], "fft_padding": 1.25}, gridding_kernel=kernel,
+                   kernels=KERNELS)
 print("RESULT", json.dumps(names))
 """
 
 
-def test_the_modules_callers_and_feather_go_through_the_hook(
+def test_the_modules_callers_run_the_gpu_entries_and_feather_holds_its_own(
     device, run_python, tmp_path
 ):
-    """With fft=gpu the FFT module's image and model transforms call its
-    hooked entries, on the GPU, and feather.py holds the hooked entries."""
+    """With ``kernels`` selecting fft=gpu (a floor of 0) the FFT module's image
+    and model transforms call the GPU entries, and feather.py holds the
+    module's own functions (nothing is rebound)."""
     trace = tmp_path / "trace"
-    out = run_python(
-        "-c",
-        HOOKED,
-        ASTROVIPER_KERNELS="fft=gpu",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS="0",
-    )
+    kernels = {"selection": "fft=gpu", "gpu_min_size": {"fft": 0}, "trace": str(trace)}
+    out = run_python("-c", CALLERS, json.dumps(kernels))
     names = json.loads(out.rpartition("RESULT ")[2])
     assert names == dict.fromkeys(names, True) and len(names) == 2
     (path,) = trace.iterdir()
@@ -780,9 +758,8 @@ def test_the_modules_callers_and_feather_go_through_the_hook(
     assert entries == ENTRIES and callers == (f"{module.rpartition('.')[0]}.feather",)
 
 
-def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device, monkeypatch):
-    monkeypatch.setenv(ENV, "fft=gpu")
-    assert prewarm.prewarm()["kernels"] == ["fft"]
+def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device):
+    assert prewarm.prewarm("fft=gpu")["kernels"] == ["fft"]
     assert ("fft_shift", fft._KERNELS, False) in device._modules
     assert {(64, 64, np.dtype(np.complex128)), (63, 65, np.dtype(np.complex64))} <= set(
         fft._plans
@@ -790,14 +767,11 @@ def test_the_prewarm_compiles_the_kernels_and_loads_cufft(device, monkeypatch):
 
 
 def test_the_prewarm_reports_a_plane_that_does_not_fit(device, run_python):
-    """Under a limit that holds no 64 x 64 plane the prewarm exits with
-    status 1 and the reason, as for its other failures."""
+    """Under a ``gpu_memory_limit`` that holds no 64 x 64 plane the prewarm
+    exits with status 1 and the reason, as for its other failures."""
+    value = json.dumps({"selection": "fft=gpu", "gpu_memory_limit": 4096})
     done = run_python(
-        "-m",
-        "astroviper._kernels.gpu.prewarm",
-        check=False,
-        ASTROVIPER_KERNELS="fft=gpu",
-        CUPY_GPU_MEMORY_LIMIT="4096",
+        "-m", "astroviper._kernels.gpu.prewarm", "--kernels", value, check=False
     )
     assert done.returncode == 1, done.stderr
     prefix = "GPU prewarm failed: a call on planes of 64 x 64 complex64 needs 32768 "
@@ -823,7 +797,7 @@ pathfinder.load_nvidia_dynamic_lib = no_cufft
 from astroviper._kernels.gpu import fft
 
 try:
-    fft.fft_lm_to_uv(np.ones((8, 8), np.complex128))
+    fft.bind("fft_lm_to_uv", gpu_min_size=0)(np.ones((8, 8), np.complex128))
     out = "no error"
 except Exception as e:
     out = f"{type(e).__name__}: {e}"
@@ -849,29 +823,32 @@ def test_the_check_and_the_prewarm_need_cufft(monkeypatch, capsys):
         return load(name)
 
     monkeypatch.setattr(pathfinder, "load_nvidia_dynamic_lib", no_cufft)
-    monkeypatch.setenv(ENV, "fft=gpu")
-    assert check_main(["--check"]) == 1 and prewarm.main([]) == 1
+    assert check_main(["--check", "fft=gpu"]) == 1
+    assert prewarm.main(["--kernels", "fft=gpu"]) == 1
     lines = capsys.readouterr().err.splitlines()
     message = "CuPy cannot find cuFFT, which fft=gpu loads at its first transform"
     assert len([line for line in lines if message in line]) == 2, lines
     assert all("no cufft here" in line for line in lines if message in line)
-    monkeypatch.setenv(ENV, "hogbom=gpu")
-    assert check_main(["--check"]) == 0
+    assert check_main(["--check", "hogbom=gpu"]) == 0
 
 
 def test_without_cufft_the_first_plan_raises(device, run_python):
-    out = run_python("-c", NO_CUFFT, ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS="0")
+    out = run_python("-c", NO_CUFFT)
     error = json.loads(out.rpartition("RESULT ")[2])
     assert error.startswith("RuntimeError: CuPy cannot find cuFFT"), error
     assert error.endswith("no cufft here")
 
 
-# ---------------------------------------------------------------- the hook
+# ---------------------------------------------------------------- the test plugin's rebinding
 SPIED = """
-import json, numpy as np
+import json, sys, numpy as np
 from astroviper._kernels import impl
+from astroviper._kernels._switch import wrap
 from astroviper.processing_functions.imaging import fft_normalize_anti_alias_gridder as m
 
+KERNELS = json.loads(sys.argv[1])
+for entry in ("ifft_uv_to_lm", "fft_lm_to_uv"):  # as the test plugin rebinds them
+    setattr(m, entry, wrap(KERNELS, "fft", getattr(m, entry)))
 original, calls = m.fft_lm_to_uv, []
 
 
@@ -896,29 +873,30 @@ print("RESULT", json.dumps({
 
 
 @pytest.mark.parametrize(
-    "selection, floor", [("fft=ref", None), ("fft=gpu", None), ("fft=gpu", "0")]
+    "selection, floor", [("fft=ref", None), ("fft=gpu", None), ("fft=gpu", 0)]
 )
 def test_a_spy_set_before_the_first_call_is_not_the_reference(
     request, run_python, tmp_path, selection, floor
 ):
-    """The reference of the hooked module's entries is its own function,
-    whatever its attribute holds at the first call: with a spy installed
-    first (calling the hooked entry it replaced) fft=ref ran the spy as the
-    reference, which recursed, and fft=gpu bound the spy's parameters (a
-    KeyError). On the GPU (floor 0) the result is within the FFT's rounding,
+    """The reference of the FFT module's entries, once the test plugin has
+    rebound them (``_switch.wrap``), is the module's own function, whatever
+    its attribute holds at the first call: with a spy installed first
+    (calling the wrapper it replaced) fft=ref would run the spy as the
+    reference, which would recurse, and fft=gpu would bind the spy's
+    parameters. On the GPU (floor 0) the result is within the FFT's rounding,
     else the reference's own bits."""
-    env = {"ASTROVIPER_KERNELS": selection, "ASTROVIPER_KERNELS_TRACE": str(tmp_path)}
+    kernels = {"selection": selection, "trace": str(tmp_path)}
     if floor is not None:
         request.getfixturevalue("device")
-        env[fft.MIN_PIXELS_ENV] = floor
-    out = run_python("-c", SPIED, **env)
+        kernels["gpu_min_size"] = {"fft": floor}
+    out = run_python("-c", SPIED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["calls"] == 2 and result["own"] is True
-    tolerance = 1e-13 if floor == "0" else 0.0
+    tolerance = 1e-13 if floor == 0 else 0.0
     assert max(result["errors"]) <= tolerance and result["back"] < 1e-13
     (path,) = tmp_path.iterdir()
     records = [json.loads(line) for line in path.read_text().splitlines()]
-    expected = "gpu" if floor == "0" else ("routed" if "gpu" in selection else "ref")
+    expected = "gpu" if floor == 0 else ("routed" if "gpu" in selection else "ref")
     assert [(r["entry"], r["path"], r["error"]) for r in records] == [
         ("fft_lm_to_uv", expected, None),
         ("fft_lm_to_uv", expected, None),

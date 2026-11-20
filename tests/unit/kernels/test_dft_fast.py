@@ -1,4 +1,4 @@
-"""Tests of the fast ``dft_predict`` (``ASTROVIPER_KERNELS=dft=fast``).
+"""Tests of the fast ``dft_predict`` (``kernels="dft=fast"``).
 
 The implementation is called directly (``astroviper._kernels.impl``), so these
 tests run in any session; the path of a call is read from the extension's
@@ -30,7 +30,7 @@ entry, which returns it. Small inputs only.
   (No test hands the reference a misaligned array: its binding reads one in
   place, which is undefined behaviour that UBSan reports.)
 * Pickled arrays and keyword calls take path S, a sparse model declines, and
-  the trace of the hooked shim names each call's path.
+  the trace of the entry that ``resolve`` gives names each call's path.
 """
 
 import json
@@ -1006,8 +1006,12 @@ def test_the_cost_rule_declines_a_sparse_model():
 
 
 TRACED = """
+import json, sys
 import numpy as np
-from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper._kernels import resolve
+
+# the entry that the call sites resolve for this kernels value
+dft_predict = resolve(json.loads(sys.argv[1]), "dft", "dft_predict")
 
 n = 16
 l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
@@ -1016,11 +1020,11 @@ uvw = np.random.default_rng(0).uniform(-1e3, 1e3, (2, 9, 3))
 uvw[..., 2] = 0.0
 rest = (np.array([1e11]), np.zeros(1, np.int64), np.zeros(2, np.int64))
 vis = np.zeros((2, 9, 1, 2), np.complex128)
-shim.dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
+dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
 uvw[1, 3, 2] = 0.5
-shim.dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
+dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
 try:
-    shim.dft_predict(model, vis, uvw, *rest, np.array([0, 5]), l, -l)
+    dft_predict(model, vis, uvw, *rest, np.array([0, 5]), l, -l)
 except RuntimeError:
     pass
 """
@@ -1028,9 +1032,8 @@ except RuntimeError:
 
 def test_the_trace_names_each_calls_path(run_python, tmp_path):
     trace = tmp_path / "trace"
-    run_python(
-        "-c", TRACED, ASTROVIPER_KERNELS="dft=fast", ASTROVIPER_KERNELS_TRACE=str(trace)
-    )
+    kernels = {"selection": "dft=fast", "trace": str(trace)}
+    run_python("-c", TRACED, json.dumps(kernels))
     (path,) = trace.glob(f"kernels-{socket.gethostname()}-*.jsonl")
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(r["kernel"], r["impl"], r["path"], r["error"]) for r in records] == [

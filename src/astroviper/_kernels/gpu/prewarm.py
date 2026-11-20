@@ -10,13 +10,11 @@ them when it selects none) and runs them once, within its
 ``gpu_memory_limit``: each Hogbom entry for each image dtype, on a small cube,
 and each FFT entry for each complex dtype, on small planes of even and odd
 sizes (which loads cuFFT), then prints the timings as one JSON line. Without
-``--kernels`` the selection is ``ASTROVIPER_KERNELS``'s, until the environment
-switch is removed. Exits with status 1 and the reason on standard error when
-the GPU cannot run them (an invalid ``KERNELS``, no CuPy, no device, no NVRTC,
-no cuFFT, an invalid ``CUPY_GPU_MEMORY_LIMIT``,
-``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` or
-``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, a compile error, a plane that does
-not fit in the device memory that is free and allowed). :func:`prewarm` does
+``--kernels`` every GPU implementation is prewarmed, with no memory limit but
+CuPy's. Exits with status 1 and the reason on standard error when the GPU
+cannot run them (an invalid ``KERNELS``, no CuPy, no device, no NVRTC, no
+cuFFT, a compile error, a plane that does not fit in the device memory that
+is free and allowed). :func:`prewarm` does
 the same in the calling process, which then pays none of it at its first
 call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``
 with ``--preload-argv --kernels KERNELS``, or Dask's configuration keys
@@ -33,7 +31,7 @@ import time
 import click
 import numpy as np
 
-from astroviper._kernels._switch import check, kernels_argument, memory_limit, selected
+from astroviper._kernels._switch import check, kernels_argument, memory_limit
 from astroviper._kernels.gpu import _runtime, fft, hogbom
 
 #: The GPU implementation of each kernel that has one.
@@ -72,14 +70,13 @@ def _bound(call, kernel, entry):
 
 def prewarm(kernels=None):
     """Initialize CUDA, compile the GPU kernels that ``kernels`` selects (see
-    the module docstring; ``None``: those that ``ASTROVIPER_KERNELS`` selects,
-    until it is removed) and run them once; returns the timings (seconds),
-    the kernels and the device, as a dict."""
+    the module docstring; ``None``: every GPU implementation) and run them
+    once; returns the timings (seconds), the kernels and the device, as a
+    dict."""
     t0 = time.perf_counter()
     limit = None
-    if kernels is None:
-        selection = selected()
-    else:
+    selection = {}
+    if kernels is not None:
         choice = check(kernels)
         selection = choice.selection
         limit = memory_limit(choice.gpu_memory_limit, "kernels['gpu_memory_limit']")
@@ -119,7 +116,7 @@ def prewarm(kernels=None):
 
 _KERNELS_HELP = (
     "the kernels value whose GPU kernels to prewarm: a selection string, or the "
-    "dict form as a JSON object (default: those that ASTROVIPER_KERNELS selects)"
+    "dict form as a JSON object (default: every GPU implementation)"
 )
 
 

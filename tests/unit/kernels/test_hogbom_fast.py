@@ -1,4 +1,4 @@
-"""Tests of the fast Hogbom minor cycle (``ASTROVIPER_KERNELS=hogbom=fast``).
+"""Tests of the fast Hogbom model update (``kernels="hogbom=fast"``).
 
 The implementation is called directly (``astroviper._kernels.impl``), so these
 tests run in any session. Small inputs only. The oracle is the reference
@@ -50,7 +50,7 @@ compares NaN bits too.
   after the first write leaves a misaligned cube as cleaned as an aligned
   one. Without the extension the package raises ModuleNotFoundError, so that
   this module skips.
-* The trace of the hooked shim names each call's path.
+* The trace of the entries that ``resolve`` gives names each call's path.
 """
 
 import json
@@ -1326,10 +1326,7 @@ def test_the_generic_routines_pass_the_bitwise_tests(tmp_path):
     """The routines that every platform without AVX2 runs (aarch64, macOS):
     this module's comparisons with the reference, in a pytest subprocess with
     --kernels-isa=generic."""
-    environ = {
-        k: v for k, v in os.environ.items() if not k.startswith("ASTROVIPER_KERNELS")
-    }
-    environ |= {"PYTEST_ADDOPTS": ""}
+    environ = os.environ | {"PYTEST_ADDOPTS": ""}  # an outer harness's options stay out
     done = subprocess.run(
         [
             sys.executable,
@@ -2017,18 +2014,26 @@ def test_misaligned_arrays_take_the_fast_path_through_aligned_copies(entry):
 
 
 TRACED = """
+import json, sys
 import numpy as np
-from astroviper.processing_functions.imaging.deconvolvers import hogbom
+from astroviper._kernels import resolve
+
+KERNELS = json.loads(sys.argv[1])
+
+# the entries that the call sites resolve for this kernels value
+clean_cube = resolve(KERNELS, "hogbom", "clean_cube")
+clean_cube_many_threads = resolve(KERNELS, "hogbom", "clean_cube_many_threads")
+
 
 residual = np.zeros((1, 1, 1, 16, 16))
 residual[..., 8, 8] = 1.0
 arguments = dict(max_iter_per_cycle_updated=np.full((1, 1, 1), 5, np.int32), gain=0.5,
                  threshold_per_cycle=np.zeros((1, 1, 1)))
-hogbom.clean_cube(residual.copy(), residual.copy(), np.zeros_like(residual), **arguments)
+clean_cube(residual.copy(), residual.copy(), np.zeros_like(residual), **arguments)
 shared = residual.copy()
-hogbom.clean_cube_many_threads(shared, residual.copy(), shared, **arguments)
+clean_cube_many_threads(shared, residual.copy(), shared, **arguments)
 try:
-    hogbom.clean_cube(residual.astype(np.float32), residual, np.zeros_like(residual), **arguments)
+    clean_cube(residual.astype(np.float32), residual, np.zeros_like(residual), **arguments)
 except RuntimeError:
     pass
 """
@@ -2036,12 +2041,8 @@ except RuntimeError:
 
 def test_the_trace_names_each_calls_path(run_python, tmp_path):
     trace = tmp_path / "trace"
-    run_python(
-        "-c",
-        TRACED,
-        ASTROVIPER_KERNELS="hogbom=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-    )
+    kernels = {"selection": "hogbom=fast", "trace": str(trace)}
+    run_python("-c", TRACED, json.dumps(kernels))
     (path,) = trace.glob(f"kernels-{socket.gethostname()}-*.jsonl")
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(r["entry"], r["impl"], r["path"], r["error"]) for r in records] == [

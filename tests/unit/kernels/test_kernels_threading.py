@@ -233,17 +233,6 @@ ENTRIES = {
 #: The one module besides the CHAIN files that may import astroviper._kernels.
 COMMON = f"{IM}/config_check/_common.py"
 
-#: The environment hooks (``if __import__("os").environ.get(...):`` blocks at
-#: the end of the three shims and the FFT module), the only other place that
-#: may name the kernel entries and astroviper._kernels. They are removed with
-#: the environment switch (DESIGN 4), and with them this allowance.
-ENVIRONMENT_HOOKS = {
-    f"{IM}/gridders/direct_fourier_transform_cpp/__init__.py",
-    f"{IM}/deconvolvers/hogbom/__init__.py",
-    f"{IM}/deconvolvers/aspclean/__init__.py",
-    f"{IM}/fft_normalize_anti_alias_gridder.py",
-}
-
 #: Calls that read a function without running it (delphi reads the drivers'
 #: signatures).
 INSPECTING = {"signature"}
@@ -277,20 +266,6 @@ NAME_LINE = "kernels : str, dict or None, optional"
 def _module_name(rel):
     parts = ["astroviper", *Path(rel).with_suffix("").parts]
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
-
-
-def _is_hook(test):
-    """``__import__("os").environ.get(...)``: the environment hook's test."""
-    return (
-        isinstance(test, ast.Call)
-        and isinstance(test.func, ast.Attribute)
-        and test.func.attr == "get"
-        and isinstance(test.func.value, ast.Attribute)
-        and test.func.value.attr == "environ"
-        and isinstance(test.func.value.value, ast.Call)
-        and isinstance(test.func.value.value.func, ast.Name)
-        and test.func.value.value.func.id == "__import__"
-    )
 
 
 def _is_kernels_not_none(test):
@@ -811,8 +786,6 @@ def check_entry_calls(tree):
     for module, qual, node, target in tree.references():
         if target not in entries or module.rel.startswith("_kernels/"):
             continue
-        if module.rel in ENVIRONMENT_HOOKS and module.inside(node, _is_hook):
-            continue
         kernel, entry = entries[target]
         where = f"{module.rel}:{node.lineno} {qual or '<module>'}: {ast.unparse(node)}"
         function = module.functions.get(qual)
@@ -875,8 +848,6 @@ def check_package_imports(tree):
                 continue
             qual = module.enclosing(node)
             where = f"{module.rel}:{node.lineno} {qual or '<module>'}"
-            if module.rel in ENVIRONMENT_HOOKS and module.inside(node, _is_hook):
-                continue
             if module.rel == COMMON and qual == "check_kernels":
                 if not _after_none_return(module.functions[qual], node):
                     findings.append(f"{where}: before check_kernels's None return")
@@ -976,18 +947,6 @@ def test_the_walk_sees_every_edge(tree):
         assert edge in edges
     reached = {callee for caller, callee in edges if caller != callee}
     assert set(CHAIN) - reached == ROOTS
-
-
-def test_only_the_hooked_modules_have_environment_hooks(tree):
-    hooked = {
-        module.rel
-        for module in tree.modules.values()
-        if not module.rel.startswith("_kernels/")
-        and any(
-            isinstance(n, ast.If) and _is_hook(n.test) for n in ast.walk(module.tree)
-        )
-    }
-    assert hooked <= ENVIRONMENT_HOOKS
 
 
 # ---------------------------------------------------------------------------

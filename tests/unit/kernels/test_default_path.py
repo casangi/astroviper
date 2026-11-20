@@ -3,15 +3,17 @@
 The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
 ``asp_clean``, ``predict_dft_visibilities_single_field``,
 ``ifft_norm_img_xds``, ``fft_norm_img_xds`` and ``feather_core``) are called
-in one fresh interpreter on tiny inputs, first with their defaults. Then
-``astroviper._kernels`` has not been imported, the shims' entries are the
-extension objects, the FFT functions are the module's own and feather's names
-are the same objects. Each default result (the outputs and the inputs the call
-changes in place, apart from the write dates of data groups) is byte-equal to
-the same call with ``kernels`` selecting the reference of every kernel with a
-trace: ``resolve`` then returns the reference entry wrapped by its trace,
-whose lines show that each site called the entries it should. A malformed
-value is refused at each site before the site changes its inputs.
+in one fresh interpreter on tiny inputs, first with their defaults, and
+``check_config`` validates a configuration whose ``kernels`` is ``None`` in
+both modes. Then ``astroviper._kernels`` has not been imported, the shims'
+entries are the extension objects, the FFT functions are the module's own and
+feather's names are the same objects. Each default result (the outputs and
+the inputs the call changes in place, apart from the write dates of data
+groups) is byte-equal to the same call with ``kernels`` selecting the
+reference of every kernel with a trace: ``resolve`` then returns the
+reference entry wrapped by its trace, whose lines show that each site called
+the entries it should. A malformed value is refused at each site before the
+site changes its inputs.
 """
 
 import json
@@ -31,6 +33,11 @@ import xarray as xr
 from astroviper.processing_functions.imaging import deconvolution, feather
 from astroviper.processing_functions.imaging import (
     fft_normalize_anti_alias_gridder as fft,
+)
+from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
+    CUBE_SINGLE_FIELD,
+    check_config,
 )
 from astroviper.processing_functions.imaging.direct_fourier_transform import (
     predict_dft_visibilities_single_field,
@@ -347,6 +354,8 @@ def identity():
 out = {"default": {}, "effect": {}}
 for name in SITES:
     out["default"][name], out["effect"][name] = run(name)
+for mode in (CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD):
+    check_config({"kernels": None}, mode=mode)
 out["modules"] = sorted(
     m for m in sys.modules if m.split(".")[:2] == ["astroviper", "_kernels"]
 )

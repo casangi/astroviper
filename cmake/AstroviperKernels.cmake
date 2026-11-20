@@ -2,7 +2,7 @@
 # AstroviperKernels.cmake
 #
 # Build rules of the fast (non-reference) kernels under
-# src/astroviper/_kernels/fast/, which the ASTROVIPER_KERNELS switch selects at
+# src/astroviper/_kernels/fast/, which the ``kernels`` parameter selects at
 # run time beside the untouched reference extensions. Included after
 # AstroviperPybind.cmake, whose compiler flags every fast module inherits.
 #
@@ -30,7 +30,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
     endif()
 endif()
 option(ASTROVIPER_BUILD_FAST_KERNELS
-    "Build the fast kernels selected by ASTROVIPER_KERNELS=fast"
+    "Build the fast kernels that the kernels parameter selects"
     ${_av_fast_default})
 
 # AVX2 translation units are added only when the target is x86_64.
@@ -233,7 +233,7 @@ function(_av_skip_fast_kernels)
     if(NOT _said)
         set_property(GLOBAL PROPERTY _AV_FAST_SKIPPED_${_id} TRUE)
         message(STATUS "AstroVIPER: skipping the fast kernels: ${_reason}; "
-            "ASTROVIPER_KERNELS selections of them will raise ImportError")
+            "selecting them with the kernels parameter will raise ImportError")
     endif()
 endfunction()
 
@@ -374,7 +374,7 @@ function(astroviper_add_fast_kernel_module)
             "AstroVIPER: skipping fast kernel ${FK_NAME}: its compile probe failed with "
             "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} and the flags of "
             "${_av_failed_where} (${_av_failed_flags}; its error is check ${_av_failed} in "
-            "${_log}); ASTROVIPER_KERNELS selections of it will raise ImportError")
+            "${_log}); selecting it with the kernels parameter will raise ImportError")
         return()
     endif()
 

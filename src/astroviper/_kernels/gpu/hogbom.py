@@ -1,5 +1,5 @@
 """
-GPU Hogbom minor cycle, selected by ``ASTROVIPER_KERNELS=hogbom=gpu``.
+GPU Hogbom model update, selected by ``kernels="hogbom=gpu"``.
 
 ``clean_cube`` and ``clean_cube_many_threads`` take the arguments of the
 reference entries (``deconvolvers/hogbom``) and give their results bit for
@@ -47,8 +47,7 @@ Each call takes one path, reported to the kernel switch for its trace line:
     calls whose planes with a budget search fewer than ``gpu_min_size``
     pixels each (the pixels of the clean box inside the mask; the option of
     :func:`bind`, ``kernels["gpu_min_size"]["hogbom"]``; default
-    ``DEFAULT_MIN_SIZE``, or ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` until the
-    environment switch is removed), the calls whose
+    ``DEFAULT_MIN_SIZE``), the calls whose
     planes the GPU cannot clean in short launches (see ``_iteration_ms``),
     whatever the floor, and every call the GPU entries do not take as given:
     an argument of another type than the production callers pass (an array
@@ -74,8 +73,7 @@ writes anything: CuPy or a CUDA device is missing (at the first call that
 needs them), the process was forked after its parent had opened the device,
 or the call needs more device memory than is free or than its
 ``gpu_memory_limit`` (and CuPy's pool limit) allows once the cuFFT plans that
-``fft=gpu`` keeps are dropped (see ``_runtime``; an invalid
-``CUPY_GPU_MEMORY_LIMIT`` raises ``ValueError``).
+``fft=gpu`` keeps are dropped (see ``_runtime``).
 ``RuntimeError`` too when a launch fails or the
 watchdog aborts it: the planes before that plane are cleaned and written,
 that plane and the later ones are as they were, and the device stays usable
@@ -91,7 +89,6 @@ import ctypes.util
 import functools
 import logging
 import operator
-import os
 import time
 from typing import NamedTuple
 
@@ -104,7 +101,6 @@ __all__ = [
     "DECLINED",
     "DEFAULT_MIN_SIZE",
     "GPU",
-    "MIN_PIXELS_ENV",
     "ROUTED",
     "bind",
     "check_environment",
@@ -114,9 +110,8 @@ __all__ = [
 
 #: The paths of a call (see the module docstring).
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
-#: Calls whose planes search fewer pixels run on the CPU.
-MIN_PIXELS_ENV = "ASTROVIPER_KERNELS_GPU_MIN_PIXELS"
-#: The default of ``gpu_min_size``, in pixels that a plane searches.
+#: The default of ``gpu_min_size``, in pixels that a plane searches: calls
+#: whose planes search fewer run on the CPU.
 DEFAULT_MIN_SIZE = 1536 * 1536
 #: The grid barrier's watchdog: a wait of more spins aborts the launch (about
 #: 0.24 us a spin, so a barrier that cannot complete ends the launch in about
@@ -247,38 +242,18 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     return bound
 
 
-def min_pixels():
-    """``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``, the floor of the calls whose
-    ``gpu_min_size`` is not set (the environment switch's, until it is
-    removed): calls whose planes search fewer pixels run on the CPU (default
-    ``DEFAULT_MIN_SIZE``; 0 runs every call on the GPU that it can clean in
-    short launches)."""
-    value = os.environ.get(MIN_PIXELS_ENV)
-    if value is None:
-        return DEFAULT_MIN_SIZE
-    try:
-        pixels = int(value)
-    except ValueError:
-        pixels = -1
-    if pixels < 0:
-        raise ValueError(f"{MIN_PIXELS_ENV}={value!r}: expected a pixel count >= 0")
-    return pixels
-
-
 def check_environment():
     """The checks of ``python -m astroviper._kernels --check``, which touch no
-    device: the pixel floor and ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), and
-    that CuPy is installed and can find NVRTC and the CUDA headers
+    device: that CuPy is installed and can find NVRTC and the CUDA headers
     (``RuntimeError``). ``python -m astroviper._kernels.gpu.prewarm`` also
     checks the device and the kernels."""
-    min_pixels()
     _runtime.check_environment()
 
 
 def _call(entry, floor, limit, args, kwargs):
-    """A call of ``entry`` with the floor (None: ``min_pixels()``) and the
+    """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
     device memory limit of :func:`bind`."""
-    floor = min_pixels() if floor is None else floor
+    floor = DEFAULT_MIN_SIZE if floor is None else floor
     call = _bind(entry, args, kwargs)
     if call is None or not _on_gpu(call, floor):
         return _on_cpu(entry, args, kwargs)

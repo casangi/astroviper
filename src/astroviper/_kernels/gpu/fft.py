@@ -1,5 +1,5 @@
 """
-GPU uv <-> lm transforms, selected by ``ASTROVIPER_KERNELS=fft=gpu``.
+GPU uv <-> lm transforms, selected by ``kernels="fft=gpu"``.
 
 ``ifft_uv_to_lm`` and ``fft_lm_to_uv`` take the arguments of the reference
 functions (``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``)
@@ -54,8 +54,7 @@ Each call takes one path, reported to the kernel switch for its trace line:
     The reference ran it, as given, because the GPU would not win or cannot
     hold it: its planes have fewer than ``gpu_min_size`` pixels (the option
     of :func:`bind`, ``kernels["gpu_min_size"]["fft"]``; default
-    ``DEFAULT_MIN_SIZE``, or ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS`` until
-    the environment switch is removed), an axis of one pixel or more pixels
+    ``DEFAULT_MIN_SIZE``), an axis of one pixel or more pixels
     than a cuFFT plan takes (2**31 - 1), or its device buffers and cuFFT plan
     do not fit in the device memory that is free and that its
     ``gpu_memory_limit`` (and CuPy's pool limit) allows, once the kept plans
@@ -77,10 +76,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
 The kernels plugin (``tests/kernels_plugin.py``) sets the pixel floor to 0 for
 an ``fft=gpu`` session, so that the GPU runs the tests' planes. Errors are not
 retried on the CPU: without CuPy, a CUDA device or cuFFT the first call that
-needs the GPU raises ``RuntimeError`` (an invalid ``CUPY_GPU_MEMORY_LIMIT``
-raises ``ValueError``), and so does a failing CUDA or cuFFT call, after which
-an input given with ``overwrite_input`` may hold some planes of the result
-(those before the failing one, in C order).
+needs the GPU raises ``RuntimeError``, and so does a failing CUDA or cuFFT
+call, after which an input given with ``overwrite_input`` may hold some planes
+of the result (those before the failing one, in C order).
 """
 
 import collections
@@ -88,7 +86,6 @@ import functools
 import inspect
 import logging
 import operator
-import os
 import time
 from typing import NamedTuple
 
@@ -102,7 +99,6 @@ __all__ = [
     "DECLINED",
     "DEFAULT_MIN_SIZE",
     "GPU",
-    "MIN_PIXELS_ENV",
     "PLAN_CACHE",
     "ROUTED",
     "bind",
@@ -113,9 +109,8 @@ __all__ = [
 
 #: The paths of a call (see the module docstring).
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
-#: Calls whose planes have fewer pixels run on the CPU.
-MIN_PIXELS_ENV = "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS"
-#: The default of ``gpu_min_size``, in pixels per plane.
+#: The default of ``gpu_min_size``, in pixels per plane: calls whose planes
+#: have fewer run on the CPU.
 DEFAULT_MIN_SIZE = 128 * 128
 #: The constant of the accuracy bound (see the module docstring).
 ACCURACY = 4.0
@@ -219,29 +214,10 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     return bound
 
 
-def min_pixels():
-    """``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, the floor of the calls whose
-    ``gpu_min_size`` is not set (the environment switch's, until it is
-    removed): calls whose planes have fewer pixels run on the CPU (default
-    ``DEFAULT_MIN_SIZE``; 0 runs every call on the GPU that it can hold)."""
-    value = os.environ.get(MIN_PIXELS_ENV)
-    if value is None:
-        return DEFAULT_MIN_SIZE
-    try:
-        pixels = int(value)
-    except ValueError:
-        pixels = -1
-    if pixels < 0:
-        raise ValueError(f"{MIN_PIXELS_ENV}={value!r}: expected a pixel count >= 0")
-    return pixels
-
-
 def check_environment():
     """The checks of ``python -m astroviper._kernels --check``, which touch no
-    device: the pixel floor and ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), and
-    that CuPy is installed and can find NVRTC, the CUDA headers and cuFFT
-    (``RuntimeError``)."""
-    min_pixels()
+    device: that CuPy is installed and can find NVRTC, the CUDA headers and
+    cuFFT (``RuntimeError``)."""
     _runtime.check_environment()
     _runtime.check_cufft()
 
@@ -262,9 +238,9 @@ _runtime.register_cache("fft", _evict_plans)
 
 
 def _call(entry, floor, limit, args, kwargs):
-    """A call of ``entry`` with the floor (None: ``min_pixels()``) and the
+    """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
     device memory limit of :func:`bind`."""
-    floor = min_pixels() if floor is None else floor
+    floor = DEFAULT_MIN_SIZE if floor is None else floor
     reference = impl("fft", entry, "ref")
     call = _bind(entry, reference, args, kwargs)
     if call is None:

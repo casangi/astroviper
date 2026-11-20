@@ -1,4 +1,4 @@
-// The fast Hogbom minor cycle (hclean_fast.hpp): the plans of the planes, the
+// The fast Hogbom model update (hclean_fast.hpp): the plans of the planes, the
 // threads of a call and the iterations of each plane. The passes themselves
 // are in hclean_fast_kernels.inc, built once per instruction set.
 

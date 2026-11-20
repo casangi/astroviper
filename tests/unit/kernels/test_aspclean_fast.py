@@ -1,4 +1,4 @@
-"""Tests of the fast Asp model update (``ASTROVIPER_KERNELS=asp=fast``).
+"""Tests of the fast Asp model update (``kernels="asp=fast"``).
 
 The implementation is called directly (``astroviper._kernels.impl``), so these
 tests run in any session. Each one runs the reference (``asp=ref``: the
@@ -67,7 +67,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from astroviper._kernels import dispatch, impl
+from astroviper._kernels import impl, resolve
 from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
@@ -1141,7 +1141,7 @@ def _overlapping_cube(name):
         ("model_overlaps_residual", 1, "declined"),
     ],
 )
-def test_cube_arrays_that_overlap(name, threads, path, monkeypatch, tmp_path):
+def test_cube_arrays_that_overlap(name, threads, path, tmp_path):
     """A model that is the residual itself: the declined plane runs alone, the
     others are updated in place. A PSF that is the residual, or a model one
     row into the residual's buffer: the reference runs the whole cube."""
@@ -1154,10 +1154,10 @@ def test_cube_arrays_that_overlap(name, threads, path, monkeypatch, tmp_path):
 
     expected = run(REFERENCE["clean_cube"])
     _assert_same(run(FAST["clean_cube"]), expected, name)
-    assert _trace_of(monkeypatch, tmp_path, "clean_cube", run) == ("fast", path, None)
+    assert _trace_of(tmp_path, "clean_cube", run) == ("fast", path, None)
 
 
-def test_a_model_that_overlaps_the_residual(monkeypatch, tmp_path):
+def test_a_model_that_overlaps_the_residual(tmp_path):
     """A model one row into the residual's buffer, at 4 threads: the
     reference's bits (it updates the two in one order at any thread count)."""
     inputs = _scene("holes")
@@ -1177,7 +1177,7 @@ def test_a_model_that_overlaps_the_residual(monkeypatch, tmp_path):
     expected = run(REFERENCE["clean"], 1)
     _assert_same(run(REFERENCE["clean"]), expected, "the reference at 4 threads")
     _assert_same(run(FAST["clean"]), expected, "clean")
-    assert _trace_of(monkeypatch, tmp_path, "clean", run) == ("fast", "declined", None)
+    assert _trace_of(tmp_path, "clean", run) == ("fast", "declined", None)
 
 
 def test_cube_without_planes_still_checks_the_controls():
@@ -1783,34 +1783,31 @@ def test_floating_point_state_of_the_calling_thread(run_python):
 
 
 # ---------------------------------------------------------------- the switch
-def _trace_of(monkeypatch, tmp_path, entry, call):
+def _trace_of(tmp_path, entry, call):
     """``(impl, path, error)`` of the trace line of ``call(function)``, with
-    ``function`` the entry hooked by the kernel switch with ``asp=fast``."""
+    ``function`` the entry that ``resolve`` gives for ``asp=fast`` and a
+    trace."""
     trace = tmp_path / "trace"
-    monkeypatch.setenv("ASTROVIPER_KERNELS", "asp=fast")
-    monkeypatch.setenv("ASTROVIPER_KERNELS_TRACE", str(trace))
-    call(dispatch("asp", REFERENCE[entry]))
+    call(resolve({"selection": "asp=fast", "trace": str(trace)}, "asp", entry))
     (path,) = trace.iterdir()
     record = json.loads(path.read_text().splitlines()[-1])
     return record["impl"], record["path"], record["error"]
 
 
-def _traced(monkeypatch, tmp_path, entry, inputs, threads=2, **options):
+def _traced(tmp_path, entry, inputs, threads=2, **options):
     """``(impl, path, error)`` of the trace line of one call through the
     kernel switch with ``asp=fast``."""
-    return _trace_of(
-        monkeypatch, tmp_path, entry, lambda f: _call(f, inputs, threads, options)
-    )
+    return _trace_of(tmp_path, entry, lambda f: _call(f, inputs, threads, options))
 
 
 @pytest.mark.parametrize("name", list(DECLINED) + list(NOT_DECLINED))
-def test_traced_paths(name, monkeypatch, tmp_path):
+def test_traced_paths(name, tmp_path):
     path = "declined" if name in DECLINED else "fast"
-    traced = _traced(monkeypatch, tmp_path, "clean", _edited(name), **KERNEL)
+    traced = _traced(tmp_path, "clean", _edited(name), **KERNEL)
     assert traced == ("fast", path, None)
 
 
-def test_traced_paths_of_cubes_and_refused_controls(monkeypatch, tmp_path):
+def test_traced_paths_of_cubes_and_refused_controls(tmp_path):
     """A cube with a plane that needs the reference runs that plane alone and
     keeps the path "fast"; one whose every plane needs it declines as a
     whole; a refused control raises the reference's error before anything
@@ -1819,17 +1816,17 @@ def test_traced_paths_of_cubes_and_refused_controls(monkeypatch, tmp_path):
     every = _edited_cube(
         psf=[((0, f, p, 60, 60), np.inf) for f in range(3) for p in range(2)]
     )
-    assert _traced(monkeypatch, tmp_path, "clean_cube", _cube(), **KERNEL) == (
+    assert _traced(tmp_path, "clean_cube", _cube(), **KERNEL) == (
         "fast",
         "fast",
         None,
     )
-    assert _traced(monkeypatch, tmp_path, "clean_cube", cube, **KERNEL) == (
+    assert _traced(tmp_path, "clean_cube", cube, **KERNEL) == (
         "fast",
         "fast",
         None,
     )
-    assert _traced(monkeypatch, tmp_path, "clean_cube", every, **KERNEL) == (
+    assert _traced(tmp_path, "clean_cube", every, **KERNEL) == (
         "fast",
         "declined",
         None,
@@ -1839,7 +1836,7 @@ def test_traced_paths_of_cubes_and_refused_controls(monkeypatch, tmp_path):
         ("clean", _edited("psf_nan_and_minus_inf")),
         ("clean_cube", cube),
     ):
-        assert _traced(monkeypatch, tmp_path, entry, inputs, **refused) == (
+        assert _traced(tmp_path, entry, inputs, **refused) == (
             "fast",
             "fast",
             "ValueError",
@@ -1847,10 +1844,11 @@ def test_traced_paths_of_cubes_and_refused_controls(monkeypatch, tmp_path):
 
 
 PASS_THROUGH = """
-import json, os, sys
+import json, sys
 import numpy as np
 from astroviper.processing_functions.imaging.deconvolution import asp_clean
 
+TRACE = sys.argv[1]
 n = 96
 yy, xx = np.mgrid[0:n, 0:n]
 psf = np.exp(-((xx - n // 2) ** 2 + (yy - n // 2) ** 2) / 8.0)
@@ -1861,8 +1859,7 @@ mask = np.zeros((n, n), bool)
 mask[34:63, 34:63] = True
 out = {}
 for coverage in (None, 0.0, 0.9, 0.999, 1.0, -0.1, float("nan")):
-    for kernels in ("asp=fast", "asp=ref"):
-        os.environ["ASTROVIPER_KERNELS"] = kernels
+    for selection in ("asp=fast", "asp=ref"):
         params = {"gain": 0.3, "max_iter": 40, "threshold": 1e-3}
         if coverage is not None:
             params["asp_min_mask_coverage"] = coverage
@@ -1873,27 +1870,24 @@ for coverage in (None, 0.0, 0.9, 0.999, 1.0, -0.1, float("nan")):
             result = asp_clean(residual, psf[None, None, None].copy(), model, params,
                                processing_function_threads=3,
                                mask_cube=np.stack([mask, mask])[None, None],
-                               input_checked=True)
+                               input_checked=True,
+                               kernels={"selection": selection, "trace": TRACE})
         except ValueError as e:
-            out[f"{coverage}-{kernels}"] = ["ValueError", str(e)]
+            out[f"{coverage}-{selection}"] = ["ValueError", str(e)]
             continue
-        out[f"{coverage}-{kernels}"] = [residual.tobytes().hex(), model.tobytes().hex(),
+        out[f"{coverage}-{selection}"] = [residual.tobytes().hex(), model.tobytes().hex(),
             {k: np.asarray(v).tobytes().hex() for k, v in sorted(result.items())}]
 print("RESULT", json.dumps(out))
 """
 
 
 def test_asp_clean_passes_the_coverage_to_the_fast_kernel(run_python, tmp_path):
-    """``deconvolution.asp_clean`` through the hooked shim: each coverage
-    (the default, 0, 0.9, 0.999) reaches the fast kernel, which gives the
-    reference's bytes; 1.0, -0.1 and NaN raise the reference's error."""
+    """``deconvolution.asp_clean`` with ``kernels`` selecting ``asp=fast``
+    (and ``asp=ref``), with a trace: each coverage (the default, 0, 0.9,
+    0.999) reaches the fast kernel, which gives the reference's bytes; 1.0,
+    -0.1 and NaN raise the reference's error."""
     trace = tmp_path / "trace"
-    out = run_python(
-        "-c",
-        PASS_THROUGH,
-        ASTROVIPER_KERNELS="asp=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-    )
+    out = run_python("-c", PASS_THROUGH, str(trace))
     results = json.loads(out.rpartition("RESULT ")[2])
     for coverage in ("None", "0.0", "0.9", "0.999", "1.0", "-0.1", "nan"):
         assert results[f"{coverage}-asp=fast"] == results[f"{coverage}-asp=ref"], (

@@ -1,5 +1,5 @@
 """
-Fast ``dft_predict``, selected by ``ASTROVIPER_KERNELS=dft=fast``.
+Fast ``dft_predict``, selected by ``kernels="dft=fast"``.
 
 It computes the reference's exact direct sum (``direct_fourier_transform_cpp``)
 

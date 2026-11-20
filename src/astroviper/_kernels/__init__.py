@@ -109,38 +109,37 @@ entry, "fast", isa="generic")`` (``bind(entry, isa="generic")`` of
 routines instead of the best ones the CPU supports (they give the same bits);
 any other value than ``"best"`` and ``"generic"`` raises ``ValueError``.
 
-The environment switch (until it is removed)
---------------------------------------------
-When ``ASTROVIPER_KERNELS`` is set (and non-empty) at the import of a hooked
-extension shim, the shim's hooked entries are replaced by wrappers
-(:func:`dispatch`) that run, at each call, the implementation the variable
-selects at that moment, in the lenient grammar of ``_switch.parse``
-(case-insensitive, whitespace ignored, ``*=<impl>``, later tokens win), with
-``ASTROVIPER_KERNELS_TRACE=<dir>`` as the trace.
-``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` and
-``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS`` set the GPU floors of the calls
-whose ``gpu_min_size`` is not set, and ``CUPY_GPU_MEMORY_LIMIT`` is applied
-to CuPy's memory pool when the device is opened. When it is unset at import,
-the shim is unchanged: nothing from this package is imported. ``python -m
-astroviper._kernels --check`` validates the variables.
+Where the value goes
+--------------------
+``kernels`` is a documented parameter of the drivers, node tasks and
+processing functions that lead to a kernel call, and nothing else selects a
+kernel (no environment variable is read). The drivers copy it into their
+nodes' parameters, so the selection travels with each call's arguments: Dask
+and MPI workers receive it with their tasks, and each call decides on its own
+(a worker that ran a selected call carries nothing into a default call). The
+call sites resolve their entry only when ``kernels`` is not None: with the
+default they call the reference entries directly and nothing from this
+package is imported.
+
+Whole test suites run under a selection with the test plugin,
+``pytest -p tests.kernels_plugin --kernels=<kernel>=<impl>,...``: it rebinds
+the reference entries to wrappers of :func:`resolve` in the test process and
+in Dask workers, or, with ``--kernels-path=parameter``, sets the drivers'
+default of ``kernels`` instead (see ``tests/kernels_plugin.py``).
 """
 
 from astroviper._kernels._switch import (
     check,
-    dispatch,
     impl,
     parse_kernels,
     report_path,
     resolve,
-    selected,
 )
 
 __all__ = [
     "check",
-    "dispatch",
     "impl",
     "parse_kernels",
     "report_path",
     "resolve",
-    "selected",
 ]
