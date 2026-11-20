@@ -47,8 +47,12 @@ GPU's bits.
 Kernel sources. :meth:`Device.module` compiles ``cuda/<name>.cu``, after the
 header ``cuda/exact_fp.cuh`` when it is given ``prelude="exact_fp.cuh"``: the
 exact IEEE helpers (PTX ``.rn`` arithmetic, conversions without ``.ftz``, the
-tests of a number's bits) that every exact kernel uses, in one copy.
-:func:`module_source` is the text it compiles.
+tests of a number's bits) that every exact kernel uses, in one copy. Given a
+tuple of headers, such as ``prelude=("exact_fp.cuh", "dft_phasor.cuh")``, it
+compiles the source after each of them in order: ``cuda/dft_phasor.cuh``
+holds the cosines and sines (and the integer-pipe product) of the exact direct
+Fourier transforms, ``dft`` and ``dft_image``, and uses the helpers of
+``cuda/exact_fp.cuh``. :func:`module_source` is the text it compiles.
 """
 
 import contextlib
@@ -74,7 +78,7 @@ OPTIONS = ("--std=c++17", "--fmad=false")
 #: cuFFT's library in the NVIDIA wheels (CUDA 13).
 _CUFFT_LIBRARY = "libcufft.so.12"
 #: The headers in ``cuda/`` that :meth:`Device.module` can put before a source.
-PRELUDES = ("exact_fp.cuh",)
+PRELUDES = ("exact_fp.cuh", "dft_phasor.cuh")
 #: The kernels that run a call on their CPU path when another call holds the
 #: device (see the module docstring and :func:`claim`).
 ROUTE_WHEN_BUSY = frozenset({"asp", "dft", "grid"})
@@ -136,19 +140,20 @@ def register_cache(name, evict):
 
 def module_source(name, prelude=None):
     """The text that :meth:`Device.module` compiles for ``cuda/<name>.cu``:
-    the source, or with ``prelude`` (one of :data:`PRELUDES`) that header's
-    text, then a ``#line 1 "<name>.cu"`` directive (NVRTC's messages then
-    number the source's own lines), then the source. ``OSError`` when a file
-    cannot be read, ``ValueError`` for another prelude."""
+    the source, or with ``prelude`` (one of :data:`PRELUDES`, or a tuple of
+    them) that header's text (each header's in turn), then a
+    ``#line 1 "<name>.cu"`` directive (NVRTC's messages then number the
+    source's own lines), then the source. ``OSError`` when a file cannot be
+    read, ``ValueError`` for another prelude or an empty tuple."""
     files = importlib.resources.files(__package__).joinpath("cuda")
     source = files.joinpath(f"{name}.cu").read_text(encoding="utf-8")
     if prelude is None:
         return source
-    if prelude not in PRELUDES:
-        raise ValueError(
-            f"no CUDA prelude {prelude!r}; preludes: {', '.join(PRELUDES)}"
-        )
-    header = files.joinpath(prelude).read_text(encoding="utf-8")
+    headers = prelude if isinstance(prelude, tuple) else (prelude,)
+    for h in headers or (prelude,):
+        if h not in PRELUDES:
+            raise ValueError(f"no CUDA prelude {h!r}; preludes: {', '.join(PRELUDES)}")
+    header = "".join(files.joinpath(h).read_text(encoding="utf-8") for h in headers)
     return f'{header}#line 1 "{name}.cu"\n{source}'
 
 
@@ -232,9 +237,11 @@ class Device:
         the module's functions by name expression, compiled by NVRTC (or loaded
         from CuPy's cache) once per process. A ``cooperative`` module's kernels
         are launched cooperatively (all their blocks resident at once). With
-        ``prelude`` (``"exact_fp.cuh"``) the source is compiled after that
-        header (:func:`module_source`), and the module is kept under the key
-        ``(name, name_expressions, cooperative, prelude)``; without, under
+        ``prelude`` (``"exact_fp.cuh"``, or a tuple of headers such as
+        ``("exact_fp.cuh", "dft_phasor.cuh")``) the source is compiled after
+        that header (after each of them, in order: :func:`module_source`), and
+        the module is kept under the key ``(name, name_expressions,
+        cooperative, prelude)``, the string or the tuple; without, under
         ``(name, name_expressions, cooperative)``."""
         key = (name, tuple(name_expressions), cooperative)
         if prelude is not None:

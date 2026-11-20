@@ -99,13 +99,12 @@ def float_ops(ptx):
 
 
 def with_prelude(source, filename, prelude="exact_fp.cuh"):
-    """``source`` after the prelude, composed as ``_runtime.module_source``
-    composes a file of ``cuda/`` (``test_gpu_runtime_rules`` checks that)."""
-    header = (
-        importlib.resources.files("astroviper._kernels.gpu")
-        .joinpath("cuda", prelude)
-        .read_text(encoding="utf-8")
-    )
+    """``source`` after the prelude (a header of ``cuda/``, or a tuple of them
+    in order), composed as ``_runtime.module_source`` composes a file of
+    ``cuda/`` (``test_gpu_runtime_rules`` checks that)."""
+    cuda = importlib.resources.files("astroviper._kernels.gpu").joinpath("cuda")
+    headers = prelude if isinstance(prelude, tuple) else (prelude,)
+    header = "".join(cuda.joinpath(h).read_text(encoding="utf-8") for h in headers)
     return f'{header}#line 1 "{filename}"\n{source}'
 
 
@@ -141,6 +140,30 @@ __global__ void exact_fp_probe(const float* f, const double* d, float* yf, doubl
 """
 #: The probe's float conversions: double(a) and the rounding float(x).
 PRELUDE_PROBE_CVT = ("cvt.f64.f32", "cvt.rn.f32.f64")
+
+#: The preludes of the exact direct Fourier transform kernels, in order.
+DFT_PRELUDES = ("exact_fp.cuh", "dft_phasor.cuh")
+#: A kernel that calls every routine of ``cuda/dft_phasor.cuh`` after
+#: :data:`DFT_PRELUDES`: for ``i < n_t``, ``cs[4i:4i+4]`` = the cosine and
+#: sine of the turns ``t[i]`` by G1 (``cos_sin<1>``), then by G2
+#: (``cos_sin<2>``); for ``i < n_p``, ``p[3i:3i+3]`` = ``dmul_emu(a[i], b[i])``,
+#: ``mulx<true>`` and ``mulx<false>`` (``__dmul_rn``) of the same operands. It
+#: has no float conversion.
+DFT_PHASOR_PROBE = """
+__global__ void dft_phasor_probe(const double* t, long long n_t, double* cs, const double* a,
+                                 const double* b, long long n_p, double* p) {
+    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (i < n_t) {
+        dft_phasor::cos_sin<1>(t[i], cs[4 * i], cs[4 * i + 1]);
+        dft_phasor::cos_sin<2>(t[i], cs[4 * i + 2], cs[4 * i + 3]);
+    }
+    if (i < n_p) {
+        p[3 * i] = dft_phasor::dmul_emu(a[i], b[i]);
+        p[3 * i + 1] = dft_phasor::mulx<true>(a[i], b[i]);
+        p[3 * i + 2] = dft_phasor::mulx<false>(a[i], b[i]);
+    }
+}
+"""
 
 
 def violations(ptx, allow=(), cvt=None):

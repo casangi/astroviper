@@ -3,10 +3,12 @@
 * The prelude (P7): ``cuda/exact_fp.cuh`` holds ``cuda/hogbom_exact.cu``'s
   section "IEEE operations, never flushed" byte for byte (both as installed);
   :func:`_runtime.module_source` puts it before a source with a ``#line``
-  directive, and refuses another prelude; on a device,
-  ``Device.module(..., prelude=)`` compiles after it, keeps the module under
-  its own key, and the helpers give NumPy's IEEE results (subnormals, signed
-  zeros, infinities; NaN where NumPy has NaN) for float and double.
+  directive, puts a tuple of preludes (``cuda/exact_fp.cuh``, then
+  ``cuda/dft_phasor.cuh``) before it in order, and refuses another prelude;
+  on a device, ``Device.module(..., prelude=)`` compiles after it, keeps the
+  module under its own key, and the helpers give NumPy's IEEE results
+  (subnormals, signed zeros, infinities; NaN where NumPy has NaN) for float
+  and double (``test_dft_phasor`` compiles after the tuple).
 * The device lock (P6): :func:`_runtime.claim` lets a kernel of
   ``ROUTE_WHEN_BUSY`` (grid, asp, dft) take the lock or, when another call
   holds it, go on at once without it; hogbom and fft wait for it.
@@ -72,7 +74,27 @@ def test_module_source_puts_the_prelude_first():
         ValueError, match="no CUDA prelude 'other.cuh'; preludes: exact_fp.cuh"
     ):
         _runtime.module_source("hogbom_exact", "other.cuh")
-    assert _runtime.PRELUDES == ("exact_fp.cuh",)
+    assert _runtime.PRELUDES == ("exact_fp.cuh", "dft_phasor.cuh")
+
+
+def test_module_source_puts_a_tuple_of_preludes_first_in_order():
+    plain = _runtime.module_source("hogbom_exact")
+    preludes = ("exact_fp.cuh", "dft_phasor.cuh")
+    texts = [CUDA.joinpath(h).read_text(encoding="utf-8") for h in preludes]
+    prefixed = _runtime.module_source("hogbom_exact", preludes)
+    assert prefixed == f'{texts[0]}{texts[1]}#line 1 "hogbom_exact.cu"\n{plain}'
+    assert prefixed == ptx_audit.with_prelude(plain, "hogbom_exact.cu", preludes)
+    # one header given as a tuple, or as a string: the same text
+    assert _runtime.module_source(
+        "hogbom_exact", ("exact_fp.cuh",)
+    ) == _runtime.module_source("hogbom_exact", "exact_fp.cuh")
+    for bad, named in [
+        (("exact_fp.cuh", "other.cuh"), "'other.cuh'"),
+        (("dft_phasor.cuh", ["exact_fp.cuh"]), r"\['exact_fp.cuh'\]"),
+        ((), r"\(\)"),
+    ]:
+        with pytest.raises(ValueError, match=f"no CUDA prelude {named}; preludes: "):
+            _runtime.module_source("hogbom_exact", bad)
 
 
 @pytest.fixture(scope="module")
