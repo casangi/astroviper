@@ -71,6 +71,7 @@ import json
 import os
 import platform
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -316,6 +317,18 @@ def _process_threads():
     raise AssertionError("no Threads line in /proc/self/status")
 
 
+def _threads_settled(before, timeout=2.0):
+    """The threads of this process once the joined ones are gone: the kernel
+    still counts a thread for a few milliseconds after ``pthread_join`` has
+    returned (it wakes the joiner before it removes the thread from the
+    count), so the count is read until it is ``before`` again or ``timeout``
+    seconds have passed. A thread that outlives the call never leaves it."""
+    deadline = time.monotonic() + timeout
+    while (threads := _process_threads()) != before and time.monotonic() < deadline:
+        time.sleep(0.001)
+    return threads
+
+
 THREAD_DTYPES = {
     GRID: (np.complex64, np.complex128),
     UV: (np.complex128, np.complex128),
@@ -359,7 +372,7 @@ def test_threads_and_cap(entry, requested):
             ref_call.run(getattr(reference, entry))
         before = _process_threads()
         path, stats = ext._grid_blocked(entry, *fast_call.args, **fast_call.kwargs)
-        assert _process_threads() == before
+        assert _threads_settled(before) == before
         assert path == "fast"
         assert stats["threads"] == expected_threads(requested, updates), cap
         assert_same(ref_call, fast_call)

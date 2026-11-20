@@ -36,6 +36,7 @@ two table values that the reference reads only inside of.
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -609,6 +610,18 @@ def _process_threads():
     raise AssertionError("no Threads line in /proc/self/status")
 
 
+def _threads_settled(before, timeout=2.0):
+    """The threads of this process once the joined ones are gone: the kernel
+    still counts a thread for a few milliseconds after ``pthread_join`` has
+    returned (it wakes the joiner before it removes the thread from the
+    count), so the count is read until it is ``before`` again or ``timeout``
+    seconds have passed. A thread that outlives the call never leaves it."""
+    deadline = time.monotonic() + timeout
+    while (threads := _process_threads()) != before and time.monotonic() < deadline:
+        time.sleep(0.001)
+    return threads
+
+
 #: A team of 4: the first, a middle and the last of its started threads fail.
 TEAM = 4
 
@@ -636,7 +649,7 @@ def test_rule_6_faults(entry, fault):
     path, stats = ext._grid_blocked(
         entry, *call.args, work_cap=False, **dict([fault]), **call.kwargs
     )
-    assert _process_threads() == threads
+    assert _threads_settled(threads) == threads
     rule = SCRATCH if fault[0] == "fail_alloc" else THREAD_START
     assert (path, stats["reason"]) == ("declined", rule)
     assert _untouched(call, before) == []
