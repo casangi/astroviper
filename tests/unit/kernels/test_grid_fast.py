@@ -51,7 +51,8 @@ rules are tested in ``test_grid_fast_decline.py``.
   reference called with its exact complex128 widening; the array is not
   written;
 * ``test_degrid_groups``: 1 to 5 polarizations (pairs of polarizations, then
-  a single one) over three chunks whose last groups are partial;
+  a single one) over three chunks whose last groups are partial, on 1 and
+  on 3 threads;
 * ``test_uv_imag_bits``: uv sampling never changes the bits of an imaginary
   part, whatever they are (random bit patterns, quiet and signalling NaN
   payloads, infinities, -0.0, subnormals);
@@ -680,10 +681,13 @@ def test_misaligned_inputs(variant, offset):
 )
 @pytest.mark.parametrize("n_pol", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("kind", ["base", "nan_heavy"])
-def test_degrid_groups(kind, n_pol, pair):
+@pytest.mark.parametrize("requested", [1, 3])
+def test_degrid_groups(requested, kind, n_pol, pair):
     """1 to 5 polarizations (passes over pairs, then a single one) over
-    2,700 samples, three chunks of at most 1,024: groups of 4 samples and the
-    partial last group of each chunk, its padded slots never written."""
+    2,700 samples, three chunks of at most 1,024 (on 1 and on 3 threads, the
+    cap by work off, which claim the chunks from one counter): groups of 4
+    samples and the partial last group of each chunk, its padded slots never
+    written."""
     case = gc.random_case(
         20261123 + n_pol,
         kind,
@@ -693,12 +697,17 @@ def test_degrid_groups(kind, n_pol, pair):
         plane=(64, 64),
         rows=(3, 300, 3, n_pol),
     )
-    ref_call, fast_call, path, stats = run_both(
-        case, DEGRID, DTYPES[pair[0]], DTYPES[pair[1]]
+    dtypes = DTYPES[pair[0]], DTYPES[pair[1]]
+    ref_call = case.call(DEGRID, *dtypes)
+    fast_call = case.call(DEGRID, *dtypes, threads=requested)
+    with np.errstate(all="ignore"):
+        ref_call.run(reference.anti_alias_degrid)
+    path, stats = ext._grid_blocked(
+        DEGRID, *fast_call.args, work_cap=False, **fast_call.kwargs
     )
     assert path == "fast"
     assert_same(ref_call, fast_call)
-    assert_stats(case, DEGRID, 0, stats)
+    assert_stats(case, DEGRID, 0, stats, expected_threads(requested))
     assert stats["blocks"] == 3
     vis = fast_call.values["vis_data"]
     initial = case.model_vis.astype(vis.dtype)
