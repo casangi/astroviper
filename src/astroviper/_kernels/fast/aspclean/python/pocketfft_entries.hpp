@@ -32,10 +32,13 @@
 //    as a dict: "n", "forward", "layout" ("shared" or "global"), "kernel" (a
 //    name expression), "shared_bytes" (per block), "work_doubles" (per line),
 //    "threads", "result" (0 the line, 1 its scratch), "scale" (1 unless fct
-//    is 1, 2 always), per step "factor", "ip", "l1", "ido", "tw", "src",
-//    "dst" (0 the line, 1 its scratch) and "items", "steps" (the device's
-//    int32 table, one row of 7 per step: ip, l1, ido, tw, src, dst, items),
-//    and the plan's real "twiddles". ValueError for a length off the engine.
+//    is 1, 2 always), per step "factor", "ip", "l1", "ido", "tw", "tws"
+//    (the offset of radfg/radbg's tws), "src" and "dst" (the buffers it
+//    reads and writes: 0 the line, 1 its scratch), "out" (the buffer its
+//    result is in: src for radfg, else dst) and "items", "steps" (the
+//    device's int32 table, one row of 8 per step: ip, l1, ido, tw, tws,
+//    src, dst, items), and the plan's real "twiddles". ValueError for a
+//    length off the engine.
 //  * _pocketfft_row_kernels(): the name expressions of the row engine's
 //    kernels.
 //  * _pocketfft_lines(kind, x, fct, n=0): pocketfft::r2c, c2r or c2c (kind
@@ -192,8 +195,10 @@ inline py::dict row_schedule(std::size_t n, bool forward, std::size_t shared_byt
     d["l1"] = int_array<RowStep>(st, [](const RowStep& r) { return r.l1; });
     d["ido"] = int_array<RowStep>(st, [](const RowStep& r) { return r.ido; });
     d["tw"] = int_array<RowStep>(st, [](const RowStep& r) { return r.tw; });
+    d["tws"] = int_array<RowStep>(st, [](const RowStep& r) { return r.tws; });
     d["src"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.src); });
     d["dst"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.dst); });
+    d["out"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.out); });
     d["items"] = int_array<RowStep>(st, [](const RowStep& r) { return r.items; });
     const std::vector<std::int32_t> table = pocketfft_plans::row_step_table(s);
     py::array_t<std::int32_t> steps({static_cast<py::ssize_t>(st.size()),

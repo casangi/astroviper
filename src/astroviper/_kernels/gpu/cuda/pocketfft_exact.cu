@@ -27,15 +27,18 @@
 //
 // Part 2, the real row engine (pocketfft::r2c and pocketfft::c2r of a line: general_r2c / general_c2r around
 // rfftp::exec). The passes radf2/3/4/5 (r2hc) and radb2/3/4/5 (hc2r) are the header's, one work item at a time: its
-// i = 0 butterfly of a k, its i = ido - 1 one (an even ido), or its pair (i - 1, i) of a k. One block transforms one
-// line (row_r2c, row_c2r: __device__ templates on a load and a store functor, so that a caller can fuse its own input
-// and consumer): it loads the line into the header's line buffer c (copy_input; general_c2r's unpacking in the load),
-// runs the schedule's passes between c and the scratch ch with a barrier after each, and stores copy_and_norm's
-// c[i] = fct*p1[i] (or the value when fct is 1; c[0] *= fct for a line of length 1) from the result's buffer
-// (general_r2c's packing in the store). The kernels pocketfft_row_r2c<shared> and pocketfft_row_c2r<shared> keep
-// the line and its scratch in the block's shared memory (16 n bytes), or, the same code, in a global work array of
-// 2 n doubles per line (a ping-pong for lines longer than the shared memory holds). The schedule
-// (pocketfft_plans::row_schedule) gives the passes, the result's buffer and the layout.
+// i = 0 butterfly of a k, its i = ido - 1 one (an even ido), or its pair (i - 1, i) of a k. The generic passes radfg
+// and radbg (an odd factor above 5: 7 and 11) are the header's loops, run by the block phase after phase with the
+// factor's tws, each sum over j serial in one thread in the header's order; radfg's result stays in the buffer it
+// reads (rfftp::exec's extra swap, in the schedule). One block transforms one line (row_r2c, row_c2r: __device__
+// templates on a load and a store functor, so that a caller can fuse its own input and consumer): it loads the line
+// into the header's line buffer c (copy_input; general_c2r's unpacking in the load), runs the schedule's passes
+// between c and the scratch ch with a barrier after each, and stores copy_and_norm's c[i] = fct*p1[i] (or the value
+// when fct is 1; c[0] *= fct for a line of length 1) from the result's buffer (general_r2c's packing in the store).
+// The kernels pocketfft_row_r2c<shared> and pocketfft_row_c2r<shared> keep the line and its scratch in the block's
+// shared memory (16 n bytes), or, the same code, in a global work array of 2 n doubles per line (a ping-pong for
+// lines longer than the shared memory holds). The schedule (pocketfft_plans::row_schedule) gives the passes, the
+// result's buffer and the layout.
 
 namespace pocketfft_exact {
 
@@ -698,8 +701,210 @@ __device__ __forceinline__ void radb5(const Item& t, int ido, int l1, const doub
 
 #undef POCKETFFT_EXACT_ACCESSORS
 
-// One real pass of radix IP (rfftp::exec's dispatch on ip; radfg/radbg are not here yet): the block's threads take
-// its items in turn.
+// ------------------------------------------------------------------------------------- the generic real passes
+// rfftp's radfg (r2hc) and radbg (hc2r) (pocketfft_hdronly.h:1936-2077, 2259-2392) of an odd factor ip > 5 (7 and 11
+// on the device), run by the whole block: the header's loops, phase after phase with a barrier between two phases
+// that share an element, each phase's statements spread over the block's threads by work item: one (j, k) of the
+// i = 0 statements, one (j, k, pair i, i + 1) of the i > 0 ones (j in [1, ipph), jc = ip - j), one (i, k) of a copy,
+// one (ik, l) of the sums over j. Every sum over j is one thread's, serial, in the header's order and grouping. csarr
+// is the factor's tws (2 ip doubles: csarr[2m], csarr[2m + 1] = the cosine and sine of 2 pi m / ip), wa its
+// twiddles; ido is odd. radfg reads cc, uses ch as its scratch and leaves its result in cc (rfftp::exec's extra
+// swap); radbg reads cc, overwrites it as its scratch and leaves its result in ch.
+
+// MPINPLACE (:311): a = a - b, b = a + b (with the old a).
+__device__ __forceinline__ void MPINPLACE(double& a, double& b) {
+    const double t = a;
+    a = sub(a, b);
+    b = add(t, b);
+}
+
+// The sums over j of radfg's (:1990-2045) and radbg's (:2305-2352) loop over l for one ik: a, b = radfg's
+// CH2(ik, l), CH2(ik, lc), or radbg's C2(ik, l), C2(ik, lc), with x(j) the element (ik, j) of the buffer read (radfg's
+// C2, radbg's CH2): the first three (two) terms, then the header's steps of four, two and one terms in its order, each
+// step's products summed left to right before they are added (CH2(ik,l) += ar1*C2(ik,j) + ar2*C2(ik,j+1) + ...).
+// FWD: radfg's angle test iang >= ip, else radbg's iang > ip.
+template <bool FWD, class X>
+__device__ __forceinline__ void generic_sums(int ip, int l, const double* csarr, const X& x, double& a, double& b) {
+    const int ipph = (ip + 1) / 2;
+    a = add(add(x(0), mul(__ldg(csarr + 2 * l), x(1))), mul(__ldg(csarr + 4 * l), x(2)));
+    b = add(mul(__ldg(csarr + 2 * l + 1), x(ip - 1)), mul(__ldg(csarr + 4 * l + 1), x(ip - 2)));
+    int iang = 2 * l;
+    const auto angle = [&](double& ar, double& ai) {
+        iang += l;
+        if (FWD ? iang >= ip : iang > ip) iang -= ip;
+        ar = __ldg(csarr + 2 * iang);
+        ai = __ldg(csarr + 2 * iang + 1);
+    };
+    int j = 3, jc = ip - 3;
+    for (; j < ipph - 3; j += 4, jc -= 4) {
+        double ar1, ai1, ar2, ai2, ar3, ai3, ar4, ai4;
+        angle(ar1, ai1);
+        angle(ar2, ai2);
+        angle(ar3, ai3);
+        angle(ar4, ai4);
+        a = add(a, add(add(add(mul(ar1, x(j)), mul(ar2, x(j + 1))), mul(ar3, x(j + 2))), mul(ar4, x(j + 3))));
+        b = add(b, add(add(add(mul(ai1, x(jc)), mul(ai2, x(jc - 1))), mul(ai3, x(jc - 2))), mul(ai4, x(jc - 3))));
+    }
+    for (; j < ipph - 1; j += 2, jc -= 2) {
+        double ar1, ai1, ar2, ai2;
+        angle(ar1, ai1);
+        angle(ar2, ai2);
+        a = add(a, add(mul(ar1, x(j)), mul(ar2, x(j + 1))));
+        b = add(b, add(mul(ai1, x(jc)), mul(ai2, x(jc - 1))));
+    }
+    for (; j < ipph; ++j, --jc) {
+        double ar, ai;
+        angle(ar, ai);
+        a = add(a, mul(ar, x(j)));
+        b = add(b, mul(ai, x(jc)));
+    }
+}
+
+// The (j, k, p) of a pair item w: p = 0 the i = 0 statements, p > 0 the pair i = 2p - 1, i + 1; per = 1 + (ido-1)/2.
+struct PairItem {
+    int j, k, p;
+};
+__device__ __forceinline__ PairItem pair_item(int w, int per, int l1) {
+    const int q = w / per;
+    return {1 + q / l1, q % l1, w % per};
+}
+
+// radfg (:1936)
+__device__ __forceinline__ void radfg(int ido, int ip, int l1, double* cc, double* ch, const double* wa,
+                                      const double* csarr) {
+    const int cdim = ip, ipph = (ip + 1) / 2, idl1 = ido * l1, per = 1 + (ido - 1) / 2, pairs = (ipph - 1) * l1 * per;
+    const auto CC = [=](int a, int b, int c) -> double& { return cc[a + ido * (b + cdim * c)]; };
+    const auto CH = [=](int a, int b, int c) -> double { return ch[a + ido * (b + l1 * c)]; };
+    const auto C1 = [=](int a, int b, int c) -> double& { return cc[a + ido * (b + l1 * c)]; };
+    // :1955-1984, in place in cc: the twiddled pairs (ido > 1), and MPINPLACE(C1(0,k,jc), C1(0,k,j)) at i = 0
+    for (int w = threadIdx.x; w < pairs; w += blockDim.x) {
+        const PairItem t = pair_item(w, per, l1);
+        const int j = t.j, jc = ip - j, k = t.k;
+        if (t.p == 0) {
+            MPINPLACE(C1(0, k, jc), C1(0, k, j));
+        } else {
+            const int i = 2 * t.p - 1;
+            const double* wj = wa + (j - 1) * (ido - 1) + (i - 1);    // wa[idij], idij = is + i - 1
+            const double* wjc = wa + (jc - 1) * (ido - 1) + (i - 1);  // wa[idij2]
+            const double t1 = C1(i, k, j), t2 = C1(i + 1, k, j), t3 = C1(i, k, jc), t4 = C1(i + 1, k, jc);
+            const double x1 = add(mul(__ldg(wj), t1), mul(__ldg(wj + 1), t2));
+            const double x2 = sub(mul(__ldg(wj), t2), mul(__ldg(wj + 1), t1));
+            const double x3 = add(mul(__ldg(wjc), t3), mul(__ldg(wjc + 1), t4));
+            const double x4 = sub(mul(__ldg(wjc), t4), mul(__ldg(wjc + 1), t3));
+            PM(C1(i, k, j), C1(i + 1, k, jc), x3, x1);
+            PM(C1(i + 1, k, j), C1(i, k, jc), x2, x4);
+        }
+    }
+    __syncthreads();
+    // :1990-2051, cc to ch: CH2(ik, l) and CH2(ik, lc) for l in [1, ipph); CH2(ik, 0) = C2(ik, 0) + C2(ik, 1) + ...
+    for (int w = threadIdx.x; w < ipph * idl1; w += blockDim.x) {
+        const int ik = w % idl1, l = w / idl1;
+        const auto x = [=](int j) -> double { return cc[ik + idl1 * j]; };  // C2(ik, j)
+        if (l == 0) {
+            double v = x(0);
+            for (int j = 1; j < ipph; ++j) v = add(v, x(j));
+            ch[ik] = v;
+        } else {
+            double a, b;
+            generic_sums<true>(ip, l, csarr, x, a, b);
+            ch[ik + idl1 * l] = a;
+            ch[ik + idl1 * (ip - l)] = b;
+        }
+    }
+    __syncthreads();
+    // :2056-2077, ch to cc: CC(i, 0, k) = CH(i, k, 0); per (j, k) the i = 0 copies, per pair the sums and differences
+    for (int w = threadIdx.x; w < idl1 + pairs; w += blockDim.x) {
+        if (w < idl1) {
+            const int i = w % ido, k = w / ido;
+            CC(i, 0, k) = CH(i, k, 0);
+            continue;
+        }
+        const PairItem t = pair_item(w - idl1, per, l1);
+        const int j = t.j, jc = ip - j, k = t.k, j2 = 2 * j - 1;
+        if (t.p == 0) {
+            CC(ido - 1, j2, k) = CH(0, k, j);
+            CC(0, j2 + 1, k) = CH(0, k, jc);
+        } else {
+            const int i = 2 * t.p - 1, ic = ido - i - 2;
+            CC(i, j2 + 1, k) = add(CH(i, k, j), CH(i, k, jc));
+            CC(ic, j2, k) = sub(CH(i, k, j), CH(i, k, jc));
+            CC(i + 1, j2 + 1, k) = add(CH(i + 1, k, j), CH(i + 1, k, jc));
+            CC(ic + 1, j2, k) = sub(CH(i + 1, k, jc), CH(i + 1, k, j));
+        }
+    }
+}
+
+// radbg (:2259)
+__device__ __forceinline__ void radbg(int ido, int ip, int l1, double* cc, double* ch, const double* wa,
+                                      const double* csarr) {
+    const int cdim = ip, ipph = (ip + 1) / 2, idl1 = ido * l1, per = 1 + (ido - 1) / 2, pairs = (ipph - 1) * l1 * per;
+    const auto CC = [=](int a, int b, int c) -> double { return cc[a + ido * (b + cdim * c)]; };
+    const auto CH = [=](int a, int b, int c) -> double& { return ch[a + ido * (b + l1 * c)]; };
+    const auto C1 = [=](int a, int b, int c) -> double { return cc[a + ido * (b + l1 * c)]; };
+    // :2278-2304, cc to ch: CH(i, k, 0) = CC(i, 0, k); per (j, k) the doubled i = 0 values, per pair its sums
+    for (int w = threadIdx.x; w < idl1 + pairs; w += blockDim.x) {
+        if (w < idl1) {
+            const int i = w % ido, k = w / ido;
+            CH(i, k, 0) = CC(i, 0, k);
+            continue;
+        }
+        const PairItem t = pair_item(w - idl1, per, l1);
+        const int j = t.j, jc = ip - j, k = t.k, j2 = 2 * j - 1;
+        if (t.p == 0) {
+            CH(0, k, j) = mul(2.0, CC(ido - 1, j2, k));  // 2*CC(ido-1,j2,k)
+            CH(0, k, jc) = mul(2.0, CC(0, j2 + 1, k));
+        } else {
+            const int i = 2 * t.p - 1, ic = ido - i - 2;
+            CH(i, k, j) = add(CC(i, j2 + 1, k), CC(ic, j2, k));
+            CH(i, k, jc) = sub(CC(i, j2 + 1, k), CC(ic, j2, k));
+            CH(i + 1, k, j) = sub(CC(i + 1, j2 + 1, k), CC(ic + 1, j2, k));
+            CH(i + 1, k, jc) = add(CC(i + 1, j2 + 1, k), CC(ic + 1, j2, k));
+        }
+    }
+    __syncthreads();
+    // :2305-2352, ch to cc: C2(ik, l) and C2(ik, lc) for l in [1, ipph)
+    for (int w = threadIdx.x; w < (ipph - 1) * idl1; w += blockDim.x) {
+        const int ik = w % idl1, l = 1 + w / idl1;
+        const auto x = [=](int j) -> double { return ch[ik + idl1 * j]; };  // CH2(ik, j)
+        double a, b;
+        generic_sums<false>(ip, l, csarr, x, a, b);
+        cc[ik + idl1 * l] = a;
+        cc[ik + idl1 * (ip - l)] = b;
+    }
+    __syncthreads();
+    // :2353-2355, in ch: CH2(ik, 0) += CH2(ik, j) for j in [1, ipph)
+    for (int ik = threadIdx.x; ik < idl1; ik += blockDim.x) {
+        double v = ch[ik];
+        for (int j = 1; j < ipph; ++j) v = add(v, ch[ik + idl1 * j]);
+        ch[ik] = v;
+    }
+    __syncthreads();
+    // :2356-2391, cc to ch: per (j, k) PM(CH(0,k,jc), CH(0,k,j), C1(0,k,j), C1(0,k,jc)); per pair its four values,
+    // then their twiddles (the header's last loop, over j in [1, ip), multiplies the values the loop before stored:
+    // the same products of the same doubles)
+    for (int w = threadIdx.x; w < pairs; w += blockDim.x) {
+        const PairItem t = pair_item(w, per, l1);
+        const int j = t.j, jc = ip - j, k = t.k;
+        if (t.p == 0) {
+            PM(CH(0, k, jc), CH(0, k, j), C1(0, k, j), C1(0, k, jc));
+            continue;
+        }
+        const int i = 2 * t.p - 1;
+        const double rj = sub(C1(i, k, j), C1(i + 1, k, jc));    // CH(i, k, j)
+        const double rjc = add(C1(i, k, j), C1(i + 1, k, jc));   // CH(i, k, jc)
+        const double ij = add(C1(i + 1, k, j), C1(i, k, jc));    // CH(i + 1, k, j)
+        const double ijc = sub(C1(i + 1, k, j), C1(i, k, jc));   // CH(i + 1, k, jc)
+        const auto twiddle = [&](int jj, double t1, double t2) {  // t1 = CH(i, k, jj), t2 = CH(i + 1, k, jj)
+            const double* wq = wa + (jj - 1) * (ido - 1) + (i - 1);  // wa[idij], idij = is + i - 1
+            CH(i, k, jj) = sub(mul(__ldg(wq), t1), mul(__ldg(wq + 1), t2));
+            CH(i + 1, k, jj) = add(mul(__ldg(wq), t2), mul(__ldg(wq + 1), t1));
+        };
+        twiddle(j, rj, ij);
+        twiddle(jc, rjc, ijc);
+    }
+}
+
+// One real pass of radix IP (rfftp::exec's dispatch on ip, radix 2 to 5): the block's threads take its items in turn.
 template <int IP, bool FWD>
 __device__ __forceinline__ void real_pass(int items, int ido, int l1, const double* cc, double* ch, const double* wa) {
     static_assert(IP == 2 || IP == 3 || IP == 4 || IP == 5, "no such real pass");
@@ -718,9 +923,10 @@ __device__ __forceinline__ void real_pass(int items, int ido, int l1, const doub
 
 // ------------------------------------------------------------------------------------------------- the row bodies
 // A row schedule (pocketfft_plans::row_schedule) as a block runs it: tw the plan's real table, steps its step table
-// (kRowFields int32 per step: ip, l1, ido, tw, src, dst, items; buffers 0 the line, 1 its scratch), result the buffer
-// copy_and_norm reads, scale whether it multiplies by fct.
-constexpr int kRowFields = 7;
+// (kRowFields int32 per step: ip, l1, ido, tw, tws, src, dst, items; src and dst the header's cc and ch, 0 the line,
+// 1 its scratch; tw and tws offsets in tw; items the work items of a radix 2-5 pass), result the buffer copy_and_norm
+// reads, scale whether it multiplies by fct.
+constexpr int kRowFields = 8;
 struct RowPlan {
     const double* tw;
     const int* steps;
@@ -729,19 +935,27 @@ struct RowPlan {
     bool scale;
 };
 
-// The passes of rfftp::exec (r2hc: FWD) between the line and its scratch, a barrier after each.
+// The passes of rfftp::exec (r2hc: FWD) between the line and its scratch, a barrier after each: radf/radb 2-5 by
+// work item, radfg/radbg (ip > 5) by the block in its phases (the step's ip is the same for every thread).
 template <bool FWD>
 __device__ __forceinline__ void row_passes(double* line, double* scratch, const RowPlan& r) {
     for (int s = 0; s < r.nsteps; ++s) {
         const int* st = r.steps + kRowFields * s;
-        const int ip = __ldg(st), l1 = __ldg(st + 1), ido = __ldg(st + 2), items = __ldg(st + 6);
+        const int ip = __ldg(st), l1 = __ldg(st + 1), ido = __ldg(st + 2), items = __ldg(st + 7);
         const double* wa = r.tw + __ldg(st + 3);
-        const double* cc = __ldg(st + 4) == 0 ? line : scratch;
-        double* ch = __ldg(st + 5) == 0 ? line : scratch;
+        double* cc = __ldg(st + 5) == 0 ? line : scratch;
+        double* ch = __ldg(st + 6) == 0 ? line : scratch;
         if (ip == 2) real_pass<2, FWD>(items, ido, l1, cc, ch, wa);
         if (ip == 3) real_pass<3, FWD>(items, ido, l1, cc, ch, wa);
         if (ip == 4) real_pass<4, FWD>(items, ido, l1, cc, ch, wa);
         if (ip == 5) real_pass<5, FWD>(items, ido, l1, cc, ch, wa);
+        if (ip > 5) {
+            const double* csarr = r.tw + __ldg(st + 4);
+            if (FWD)
+                radfg(ido, ip, l1, cc, ch, wa, csarr);
+            else
+                radbg(ido, ip, l1, cc, ch, wa, csarr);
+        }
         __syncthreads();
     }
 }

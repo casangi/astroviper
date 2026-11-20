@@ -548,10 +548,18 @@ inline ColumnSchedule column_schedule(const Plan& p, bool forward, bool in_place
 // of length 1 is c[0] *= fct whatever fct (kScaleAlways).
 //  * A step: radfN (r2c) or radbN (c2r) of the factor's ip, l1 and ido with
 //    its twiddles at offset tw of the plan's real table, reading buffer src
-//    and writing dst (never the same), over `items` work items: the header's
-//    i = 0 butterflies (l1 of them), its i = ido - 1 ones when ido is even
-//    (l1; radix 2 and 4: an odd factor always has an odd ido), and its pairs
-//    i = 2, 4, ..., ido - 1 (l1 (ido - 1)/2), in that order of the item.
+//    (the header's cc) and writing dst (its ch, the other buffer), over
+//    `items` work items: the header's i = 0 butterflies (l1 of them), its
+//    i = ido - 1 ones when ido is even (l1; radix 2 and 4: an odd factor
+//    always has an odd ido), and its pairs i = 2, 4, ..., ido - 1
+//    (l1 (ido - 1)/2), in that order of the item. Its result is in out = dst.
+//  * A generic step (an odd factor ip > 5: 7 and 11 on the device): radfg
+//    (r2c) or radbg (c2r), with the factor's tws (2 ip doubles at offset tws)
+//    as well, run by the block in the header's phases with a barrier between
+//    them (pocketfft_exact.cu). Both write the other buffer dst; radfg's
+//    result is in out = src, the buffer it read (rfftp::exec's extra swap),
+//    radbg's in out = dst. items is the widest phase's count of work items
+//    (generic_pass_items); the device counts each phase's itself.
 //  * The layout. kRowShared: the line and its scratch in the block's dynamic
 //    shared memory, 16 n bytes, when that fits shared_bytes, the device's
 //    opt-in shared memory per block (by default kRowSharedBytes = 101,376
@@ -563,14 +571,14 @@ inline ColumnSchedule column_schedule(const Plan& p, bool forward, bool in_place
 //    the largest item count and n/2 + 1, at most 256 (the bits do not depend
 //    on it: each item and each element is one thread's).
 // The device reads a step as kRowFields int32 (row_step_table): ip, l1, ido,
-// tw, src, dst, items. Only supported plans with factors 2, 3, 4 and 5 have a
-// row schedule (std::invalid_argument otherwise).
+// tw, tws, src, dst, items. Only supported plans have a row schedule
+// (std::invalid_argument otherwise: the line stays on the host).
 // ---------------------------------------------------------------------------
 
 inline constexpr int kRowShared = 0;
 inline constexpr int kRowGlobal = 1;
 inline constexpr std::size_t kRowSharedBytes = 101376;  // 99 KiB = 16 * 6336
-inline constexpr std::size_t kRowFields = 7;
+inline constexpr std::size_t kRowFields = 8;
 inline constexpr std::size_t kRowMaxThreads = 256;
 
 // The name expression of a row kernel of pocketfft_exact.cu.
@@ -593,10 +601,25 @@ inline std::size_t real_pass_items(std::size_t ido, std::size_t l1) {
     return l1 + ((ido & 1) == 0 ? l1 : 0) + l1 * ((ido - 1) / 2);
 }
 
+// The work items of the widest phase of radfg (forward) or radbg, as the
+// device splits them (ipph = (ip + 1)/2, idl1 = ido l1, an odd ido; pairs:
+// one item per (j, k) for i = 0 and per (j, k, pair i, i + 1) for i > 0, j in
+// [1, ipph)). radfg: the twiddled pairs in place, the sums (ipph idl1: one per
+// (ik, l), l in [0, ipph)), the copy back (idl1 + pairs). radbg: the copy in
+// (idl1 + pairs), the sums ((ipph - 1) idl1), CH2(ik, 0)'s sum (idl1), the
+// pairs and their twiddles.
+inline std::size_t generic_pass_items(std::size_t ip, std::size_t ido, std::size_t l1, bool forward) {
+    const std::size_t ipph = (ip + 1) / 2, idl1 = ido * l1;
+    const std::size_t pairs = (ipph - 1) * l1 * (1 + (ido - 1) / 2);
+    if (forward) return std::max({pairs, ipph * idl1, idl1 + pairs});
+    return std::max({idl1 + pairs, (ipph - 1) * idl1, idl1, pairs});
+}
+
 struct RowStep {
     std::size_t factor = 0;  // in Plan::factors
-    std::size_t ip = 0, l1 = 0, ido = 0, tw = 0;
-    int src = kLine, dst = kScratch;
+    std::size_t ip = 0, l1 = 0, ido = 0, tw = 0, tws = 0;
+    int src = kLine, dst = kScratch;  // the header's cc and ch
+    int out = kScratch;               // the buffer the pass's result is in
     std::size_t items = 0;
 };
 
@@ -619,11 +642,6 @@ inline RowSchedule row_schedule(const Plan& p, bool forward, std::size_t shared_
     if (!p.supported)
         throw std::invalid_argument("no row schedule for length " + std::to_string(p.n) +
                                     ": its plan is not FFTPACK with factors of at most 11 (host only)");
-    for (const Factor& f : p.factors)
-        if (!hardcoded(f.ip, true))
-            throw std::invalid_argument("no row schedule for length " + std::to_string(p.n) +
-                                        ": the row engine has no radfg/radbg (factor " + std::to_string(f.ip) +
-                                        ") yet");
     if (p.n > static_cast<std::size_t>(INT_MAX / 2))
         throw std::invalid_argument("a row of length " + std::to_string(p.n) + " is too long for the row engine");
     RowSchedule s;
@@ -642,16 +660,21 @@ inline RowSchedule row_schedule(const Plan& p, bool forward, std::size_t shared_
         const Factor& f = p.factors[step.factor];
         if ((f.ip & 1) == 1 && (f.ido & 1) == 0)
             throw std::logic_error("an odd real factor with an even ido");  // the header relies on it
+        const bool generic = !hardcoded(f.ip, true);
         RowStep r;
         r.factor = step.factor;
         r.ip = f.ip;
         r.l1 = f.l1;
         r.ido = f.ido;
         r.tw = f.tw;
+        r.tws = f.tws;
         r.src = step.in;
-        r.dst = step.out;
-        r.items = real_pass_items(f.ido, f.l1);
-        if (r.src == r.dst) throw std::logic_error("a row pass would read and write one buffer");
+        r.dst = step.in == kLine ? kScratch : kLine;
+        r.out = step.out;
+        r.items = generic ? generic_pass_items(f.ip, f.ido, f.l1, forward) : real_pass_items(f.ido, f.l1);
+        // radfg keeps its result in the buffer it reads; every other pass leaves it in the one it writes
+        if (r.out != ((generic && forward) ? r.src : r.dst))
+            throw std::logic_error("a row pass's result is not where rfftp::exec leaves it");
         widest = std::max(widest, r.items);
         s.steps.push_back(r);
     }
@@ -663,7 +686,7 @@ inline RowSchedule row_schedule(const Plan& p, bool forward, std::size_t shared_
 inline std::vector<std::int32_t> row_step_table(const RowSchedule& s) {
     std::vector<std::int32_t> t;
     for (const RowStep& r : s.steps)
-        for (std::size_t v : {r.ip, r.l1, r.ido, r.tw, std::size_t(r.src), std::size_t(r.dst), r.items})
+        for (std::size_t v : {r.ip, r.l1, r.ido, r.tw, r.tws, std::size_t(r.src), std::size_t(r.dst), r.items})
             t.push_back(static_cast<std::int32_t>(v));
     return t;
 }
