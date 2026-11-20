@@ -137,8 +137,8 @@ MANIFEST = {
 #: their calls are parity evidence, so instead of an executed call they need
 #: one call of the implementation that did not raise (on any path, declined
 #: included), which shows that their calls go through the hook. The others
-#: must execute it. None at present: the four files whose w != 0 calls
-#: declined ``dft=fast`` execute them on path B.
+#: must execute it. ``dft=fast`` has none: the four files whose w != 0 calls
+#: declined it execute them on path B.
 DECLINED_BY_DESIGN = {}
 
 

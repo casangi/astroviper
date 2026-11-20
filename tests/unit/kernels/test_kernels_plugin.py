@@ -150,11 +150,14 @@ def test_files_declined_by_design_need_a_call_that_reached_fast(
 @pytest.mark.parametrize(
     "path, missing", [("B", []), ("S", []), ("declined", [BY_DESIGN])]
 )
-def test_the_w_term_files_must_execute_dft_fast(path, missing):
+def test_the_w_term_files_must_execute_dft_fast(monkeypatch, path, missing):
     """The files whose calls have w != 0 were declined by design until path B;
     now a ``"B"`` call executes ``dft=fast`` there, and a declined one does
-    not count."""
-    assert DECLINED_BY_DESIGN == {}
+    not count. ``dft=fast`` has no ``DECLINED_BY_DESIGN`` entry; another
+    kernel's entry (here a synthetic one, for the same file) changes
+    nothing."""
+    assert ("dft", "fast") not in DECLINED_BY_DESIGN
+    monkeypatch.setitem(DECLINED_BY_DESIGN, ("asp", "gpu"), {BY_DESIGN: "synthetic"})
     fast = {"dft": "fast"}
     verdict = summarize(
         [_dft(path)], fast, fast, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
