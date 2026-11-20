@@ -10,8 +10,8 @@
   (subnormals, signed zeros, infinities; NaN where NumPy has NaN) for float
   and double (``test_dft_phasor`` compiles after the tuple).
 * The device lock (P6): :func:`_runtime.claim` lets a kernel of
-  ``ROUTE_WHEN_BUSY`` (grid, asp, dft) take the lock or, when another call
-  holds it, go on at once without it; hogbom and fft wait for it.
+  ``ROUTE_WHEN_BUSY`` (grid, asp, dft, dft_image) take the lock or, when
+  another call holds it, go on at once without it; hogbom and fft wait for it.
 * The variables (P10): ``_knobs`` names every floor by the scheme, hogbom's
   and fft's as they shipped, and reads them as their own readers do.
 * The prewarm (P8): with nothing selected it prewarms the modules whose
@@ -243,7 +243,7 @@ def _held(device, kernel, out, entered=None):
 
 
 def test_route_when_busy_names_the_kernels_with_the_gpus_bits_on_the_cpu():
-    assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft"}
+    assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft", "dft_image"}
     assert _runtime.DEVICE_BUSY == "device_busy"
     assert not {"hogbom", "fft"} & _runtime.ROUTE_WHEN_BUSY
 
@@ -272,7 +272,7 @@ def test_a_busy_device_routes_the_kernels_that_may_and_the_others_wait():
     t0 = time.monotonic()
     for kernel in sorted(_runtime.ROUTE_WHEN_BUSY):
         _held(device, kernel, out)
-    assert [held for _, held, _ in out] == [False, False, False]
+    assert [held for _, held, _ in out] == [False] * 4
     assert out[-1][2] - t0 < 0.5 and device.lock.locked()
     waiting, entered = [], threading.Event()
     thread = threading.Thread(target=_held, args=(device, "hogbom", waiting, entered))

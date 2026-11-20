@@ -35,8 +35,10 @@ kernel that would not fit frees it first (:meth:`Device.reclaim`).
 
 The device lock. One GPU kernel call at a time runs per process: it holds
 :attr:`Device.lock` while it uses the device. A kernel whose CPU path gives
-exactly the GPU's bits (:data:`ROUTE_WHEN_BUSY`: ``grid``, ``asp``, and
-``dft`` under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes) does
+exactly the GPU's bits (:data:`ROUTE_WHEN_BUSY`: ``grid``, ``asp``, ``dft``
+under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes, and
+``dft_image`` under its contract that ``dft_image=gpu`` writes the bytes of
+``dft_image=fast``'s engine IR, which its CPU path runs) does
 not wait for a lock that another call holds: it takes it with :func:`claim`
 and, when that yields ``False``, runs the call on its CPU path and reports
 ``report_path(kernel, "routed", reason=DEVICE_BUSY)``, so that the threads of
@@ -81,7 +83,7 @@ _CUFFT_LIBRARY = "libcufft.so.12"
 PRELUDES = ("exact_fp.cuh", "dft_phasor.cuh")
 #: The kernels that run a call on their CPU path when another call holds the
 #: device (see the module docstring and :func:`claim`).
-ROUTE_WHEN_BUSY = frozenset({"asp", "dft", "grid"})
+ROUTE_WHEN_BUSY = frozenset({"asp", "dft", "dft_image", "grid"})
 #: The trace reason of a call routed to its CPU path by a busy device.
 DEVICE_BUSY = "device_busy"
 
