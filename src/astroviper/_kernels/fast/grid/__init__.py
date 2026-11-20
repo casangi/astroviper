@@ -2,15 +2,31 @@
 Fast anti-aliasing gridder and degridder, selected by ``ASTROVIPER_KERNELS=grid=fast``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
-take the arguments of the reference entries (``gridders/anti_alias_grid_cpp``)
-and are to give the reference's results at ``processing_function_threads=1``
-bit for bit, at every thread count, instruction set and block length: the
-grid (both parts of every cell; for uv sampling the real parts, the imaginary
-parts' bits unchanged), the normalization and, for the degrid, the
-visibilities. Bit for bit holds for every value that is not a NaN; a NaN
-result is a NaN in both, with its sign and payload unspecified. The
-multi-threaded reference is not equal to itself across runs and is not the
-oracle.
+take the arguments of the reference entries (``gridders/anti_alias_grid_cpp``).
+
+Contract. The oracle is the reference binding called with the same arguments
+and ``processing_function_threads=1``, in the same process (so under the same
+floating-point control state: the fast threads inherit the caller's, as the
+reference's do). Every call that the fast kernel takes (path ``"fast"``
+below) gives the oracle's results bit for bit, at every thread count, with
+either instruction set and at every block length:
+
+* ``anti_alias_grid``: the grid (both parts of every cell, complex64 or
+  complex128) and the normalization;
+* ``anti_alias_grid_uv_sampling``: the grid's real parts and the
+  normalization; the bits of the imaginary parts never change;
+* ``anti_alias_degrid``: the visibilities (complex64 or complex128), which
+  the reference gives the same at any thread count.
+
+Bit for bit holds for every value that is not a NaN; a NaN result is a NaN
+in both, with its sign and payload unspecified (x86 keeps the payload of an
+operation's first operand, and either compiler may commute an addition).
+Two different NaNs meet only through infinite data or a NaN in the kernel
+table. Not promised: equality with the gridders of the reference on more
+than one thread, which add to the grid atomically in the order their threads
+arrive and are not equal to themselves from run to run. Exactly the
+reference's cells are written, with no zeroing and no private grid, so a
+fresh ``np.zeros`` grid commits the pages that the reference's call commits.
 
 The gridder takes the samples in key order (time, baseline, channel) in
 blocks of records, computes each sample's centre test, liveness, terms and
@@ -18,46 +34,110 @@ kernel values (the reference's own ``stencil_kernel_values``) and the
 stencil sums of 16 samples side by side, then adds the block's
 normalization terms and its grid rows in the reference's order, each u row
 of the grid by one owner (``include/grid_fast.hpp``); uv sampling adds the
-weights to the real parts only, and the imaginary parts keep their bits. The
-degrid takes the samples in chunks, 4 side by side, each visibility from its
-own chains. A complex64 ``vis_data`` of ``anti_alias_grid``, which the
-reference binding converts into a complex128 copy, is read in place and
-widened exactly (user decision U3): the same bits, without the copy.
+weights to the real parts only. The degrid takes the samples in chunks of
+1,024, 4 side by side, each visibility from its own chains.
 
-The extension declines every call that the reference binding would not run
-exactly as given, with defined behaviour, or that the fast path cannot run
-(``python/bindings.cpp``, in this order): arguments that do not bind to the
-reference's parameters; an argument that pybind11 would convert into a copy,
-or refuse (another dtype or byte order, a list, a non-contiguous array, an
-int it cannot cast), the complex64 ``vis_data`` above excepted; the
-reference binding's own checks (dimensions, C-contiguity, a read-only
-output); what the reference would run as undefined behaviour (an extent or
-size beyond ``int``, shapes it never checks, map values outside the grid)
-and the fast path's limits (support 1 to 128, oversampling 1 to 2^20, a
-kernel table that every offset reads inside of); a misaligned grid or
-normalization of the gridders, which the reference adds to atomically, or a
-written array that shares memory with another argument; and a scratch
-allocation or a thread start that fails. Every other array is read at any
-alignment (a misaligned ``cgk_1D`` through an aligned copy).
+Conversions stay the reference's, with one named exception (user decision
+U3): a complex64 ``vis_data`` of ``anti_alias_grid``, which the reference
+binding converts into a complex128 copy before it runs, is read in place
+and each part widened exactly to double as it is read. The bits are those of
+the reference's run on its copy, without the copy (twice the visibilities'
+bytes). Every other argument that pybind11 would convert declines.
 
-An accepted call runs on ``processing_function_threads`` threads (0 or
-less: the hardware concurrency, as in the reference), at most the CPUs of
-the process's affinity mask and one thread per 2^21 cell updates
-(``n_samples * n_pol * support**2``), so that small calls run on one; the
-threads are started for the call and joined before it returns. The bits do
-not depend on the thread count. The extension's private entries
-``_grid_blocked`` (the same rules and drivers with a given block length,
-bands per thread, thread cap and injected faults; it returns the path and
-the stats, with the rule a declined call breaks) and ``_exceeds_int`` (the
-rule on ``int`` ranges, on shapes only) are for the tests.
+Each call takes one of two paths:
 
-Each declined call is reported to the kernel switch as path ``"declined"``
-for its trace line, and the reference binding then runs with the same
-arguments, so the result is the reference's, bit for bit, and so is any
-exception. A call that the fast kernel runs reports nothing: its trace path
-is the implementation's name, ``"fast"``. ``ISA`` is the instruction set of
-this process: ``"avx2"`` when the CPU has it, or ``"generic"`` (set
-``ASTROVIPER_KERNELS_ISA=generic`` before the import to force it, for tests).
+``"fast"``
+    The fast kernel ran and wrote the outputs. The path is not reported to
+    the kernel switch: a call's trace line then has the implementation's
+    name, ``"fast"``, as its path. An empty call (no samples or no
+    polarizations) takes it and writes nothing, as the reference does.
+``"declined"``
+    Reported to the kernel switch for the call's trace line. The reference
+    binding then runs with the same arguments, so the result is the
+    reference's, bit for bit, and so is any exception (type and message).
+    A call declines, with nothing written, when one of these rules fails;
+    they are checked in this order, in C++ with the GIL held
+    (``python/bindings.cpp``):
+
+    1. the arguments bind to the reference's parameters: at most 16, 15 or
+       14 positionals (grid, uv sampling, degrid), no unknown or repeated
+       keyword, every parameter without a default given; keyword names are
+       compared in place, so a name that UTF-8 cannot encode declines too;
+    2. pybind11 would take each argument without a conversion: a grid (and
+       the degrid's ``vis_data``) whose dtype is NumPy's native complex64 or
+       complex128; the other arrays of the reference's element type, native
+       byte order and C-contiguous (not a list, not another dtype); ``n_uv``
+       and ``delta_lm`` as the reference's casting conversion makes them;
+       ``support``, ``oversampling``, ``interpolation`` and
+       ``processing_function_threads`` as its int conversion takes them; the
+       complex64 ``vis_data`` above excepted;
+    3. the reference binding's own checks pass: the dimensions,
+       C-contiguity, writable outputs, a 1-D ``delta_lm``;
+    4. the reference would run the call with defined behaviour, and the fast
+       path can: every extent, size and index within ``int``; the shapes the
+       reference never checks (the normalization against the grid,
+       ``vis_data`` and ``weight`` against ``uvw`` and the maps, the maps
+       and ``frequency_coord`` 1-D of their lengths, ``delta_lm`` of at
+       least 2 values); map values inside the grid; ``support`` 1 to 128,
+       ``oversampling`` 1 to 2^20, and a kernel table that every offset
+       reads inside of;
+    5. memory: the gridders' grid and normalization aligned (the reference
+       adds to them by atomic compare-exchange); no written array sharing
+       memory with another array argument; for a misaligned ``cgk_1D``, its
+       aligned copy made;
+    6. resources: the call's scratch allocated and its threads started,
+       both before anything is written.
+
+Every other array is read at any alignment (the degrid's ``vis_data`` also
+written), so that the arrays that Dask hands its workers at arbitrary
+offsets run without copies.
+
+Reproducibility. As the bits do not depend on the thread count, an accepted
+gridder call gives the same grid at any thread count and in every run. This
+holds for accepted calls only: a declined call runs the reference as given,
+on ``processing_function_threads`` threads, whose grids are not reproducible
+from run to run above one thread. The grids of a run are therefore
+reproducible at any thread count only if each of its gridder calls takes the
+fast path or runs on one thread. (A complex64 ``vis_data``, as measured data
+give, does not by itself decline, by U3.)
+
+Threads. An accepted call runs on T threads, T the least of
+``processing_function_threads`` (1 when it is not given; 0 or less means the
+hardware concurrency, as in the reference), the CPUs of the process's
+affinity mask, and one thread per 2^21 cell updates
+(``n_samples * n_pol * support**2``, at least one), so that small calls run
+on one. The caller's thread is one of them. The others are started for the
+call and joined before it returns; they wait for each other by polling for a
+bounded time and then sleeping, so that oversubscribed Dask workers do not
+burn cores. Each block of the gridders' samples is computed in equal parts,
+and its grid rows are then cut into 2T bands of about equal work (one band on
+one thread), which the threads claim in turn, each band added by one thread
+in the reference's order; the degrid's threads claim its chunks. Which
+thread takes which band or chunk changes no bits. The kernel runs without
+the GIL.
+
+Memory. Besides its arguments, a gridder call allocates one scratch buffer
+of ``16 C + R b + 4 T m + 8 (m + 1) + 16 (2 T + 1)`` bytes: C visibility
+channels, records of ``b = 16 + 16 S + 25 n_pol`` bytes (S the support) for
+blocks of ``R = min(n_samples, max(256, min(65,536, 2^20 // b)))`` samples
+(about 1 MiB), and the band cuts' histograms of ``m = ceil(m_u / g)`` bins of
+``g = max(1, ceil(T m_u / 65,536))`` rows each (m_u the grid's u extent). For
+calls of the Cygnus benchmark's shapes (support 13, 2 polarizations, 4,800
+rows) that is about 1.11 MB on one thread and 1.20 MB on six. A degrid call
+allocates ``16 C + 4 T (16 S + n_pol + 64)`` bytes (about 1 kB per thread).
+A misaligned ``cgk_1D`` adds its aligned copy (8 bytes per value). There are
+no copies of the visibilities, weights or uvw, at any alignment, no
+per-thread grids, and nothing is kept from one call to the next. The started
+threads' stacks and handles are not in these figures.
+
+``ISA`` is the instruction set of this process: ``"avx2"`` when the CPU has
+it, or ``"generic"`` (set ``ASTROVIPER_KERNELS_ISA=generic`` before the
+import to force it, for tests); both give the same bits. The extension's
+private entries ``_grid_blocked`` (the same rules and drivers with a given
+block length, bands per thread, thread cap and injected faults; it returns
+the path and the stats, with the rule that a declined call breaks) and
+``_exceeds_int`` (the rule on ``int`` ranges, on shapes only) are for the
+tests.
 """
 
 # The extension by its module path: when it is not built, the import raises
