@@ -1,9 +1,9 @@
 // Python entry of the fast dft_predict.
 //
 // dft_predict(*args, **kwargs) takes the reference's arguments and returns the
-// path it took: "S" (the visibilities are written) or "declined" (nothing was
-// written, and the caller runs the reference binding with the same
-// arguments). It never raises: it declines every call that the reference
+// path it took: "S" or "B" (the visibilities are written) or "declined"
+// (nothing was written, and the caller runs the reference binding with the
+// same arguments). It never raises: it declines every call that the reference
 // binding would not run exactly as given, so that pybind11's conversions, the
 // defaults and every error message stay the reference's:
 //
@@ -20,10 +20,10 @@
 //
 // A misaligned input, which the reference reads in place (Dask hands its
 // workers arrays at arbitrary offsets of the frames it received), is read
-// through an aligned copy of its bytes; path S reads and writes the values of
-// vis_data in place, as bytes, at any alignment. The path is then decided in
-// C++ from the inputs (dft_separable.cpp), without the GIL, before anything
-// is written.
+// through an aligned copy of its bytes; paths S and B read and write the
+// values of vis_data in place, as bytes, at any alignment. The path is then
+// decided in C++ from the inputs (dft_separable.cpp), without the GIL, before
+// anything is written.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -47,7 +47,21 @@ using dft_fast::i64;
 namespace {
 
 constexpr const char* kSeparable = "S";
+constexpr const char* kExactW = "B";
 constexpr const char* kDeclined = "declined";
+
+// The name of a path, as dft_predict returns it.
+const char* name_of(dft_fast::Path path) {
+    switch (path) {
+        case dft_fast::Path::separable:
+            return kSeparable;
+        case dft_fast::Path::exact_w:
+            return kExactW;
+        case dft_fast::Path::declined:
+            break;
+    }
+    return kDeclined;
+}
 
 // The reference's parameters, in order; the last one has a default (1).
 constexpr std::array<const char*, 10> kParameters = {
@@ -254,7 +268,7 @@ py::str dft_predict(const py::args& args, const py::kwargs& kwargs) {
         py::gil_scoped_release release;
         path = dft_fast::predict(accepted->call);
     }
-    return path == dft_fast::Path::separable ? kSeparable : kDeclined;
+    return name_of(path);
 }  // the inputs (and their aligned copies) are released here, with the GIL
 
 py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
@@ -279,14 +293,15 @@ py::tuple cos_sin_turns_staged(
 
 PYBIND11_MODULE(_dft_fast_ext, module) {
     module.doc() =
-        "Fast dft_predict: the exact separable sum at w = 0 (path S), declining every "
-        "other call to the reference";
+        "Fast dft_predict: the exact separable sum at w = 0 (path S) and the reference's own "
+        "arithmetic, vectorised (path B: w != 0, and the w = 0 calls that path S would cost "
+        "too much for), declining every other call to the reference";
     module.attr("ISA") = dft_fast::kernels().isa;  // chosen once, at this import
     module.attr("DECLINED") = kDeclined;
     module.def("dft_predict", &dft_predict,
                "dft_predict(*args, **kwargs) with the reference's arguments: writes the "
-               "visibilities and returns 'S', or writes nothing and returns 'declined' (the "
-               "caller then runs the reference).");
+               "visibilities and returns 'S' or 'B' (the reference's bits), or writes nothing "
+               "and returns 'declined' (the caller then runs the reference).");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
                "phasors (the reference's cos_sin_of_turns, with the selected instruction set, "

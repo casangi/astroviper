@@ -23,9 +23,9 @@
 // take path S, and the generic and AVX2 routines perform the same rounded
 // operations (dft_s_kernels.hpp). The path itself is decided per call, from all
 // of its planes, rows and w: a split can move some samples between path S and
-// the reference, whose results differ at rounding level. The planes are packed
-// and computed one at a time, so the packed weights take 16 bytes x components
-// x kept rows x folded columns of one plane at most.
+// path B or the reference, whose results differ at rounding level. The planes
+// are packed and computed one at a time, so the packed weights take 16 bytes x
+// components x kept rows x folded columns of one plane at most.
 //
 // The phases u l and v m are exact before one rounding of the reduced angle
 // (dft_s_kernels.inc), so path S's error does not grow with the phase, unlike
@@ -42,9 +42,11 @@
 #include <complex>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <system_error>
 
 #include "dft_call.hpp"
+#include "dft_exact_w.hpp"
 #include "dft_fast.hpp"
 #include "isa.hpp"
 #include "strict_fp.hpp"
@@ -200,18 +202,33 @@ void compute_block(const Call& call, const Samples& samples, const Plane& plane,
                         width, first, count);
 }
 
-template <typename ModelT, typename VisT>
-Path predict_typed(const Call& call) {
+// The path of a call, decided from its inputs alone and cheapest test first,
+// before anything is written, and what the path computes from: the one
+// decision of the module (predict_typed takes it).
+struct Decision {
+    Path path = Path::declined;
+    std::vector<double> scale;       // per visibility channel: frequency / c
+    std::optional<Samples> samples;  // once u, v and w are in range
+    std::vector<Plane> planes;       // the model planes with samples, analysed
+};
+
+template <typename ModelT>
+Decision decide_call(const Call& call) {
+    Decision decision;
     const i64 n_rows = call.n_time * call.n_baseline;
-    // The decision, from the inputs alone and cheapest test first; nothing is
-    // written before it ends. (1) Every used row has w == 0 (-0.0 is 0, a
-    // single 5e-324 is not). A call with w != 0 is path B's (WP6).
-    for (i64 row = 0; row < n_rows; ++row) {
+    // (1) Whether some used row has w != 0 (-0.0 is 0, a single 5e-324 is
+    // not): such a call is path B's.
+    bool has_w = false;
+    for (i64 row = 0; row < n_rows && !has_w; ++row) {
         const double* uvw = call.uvw + 3 * row;
-        if (used(uvw) && uvw[2] != 0.0) return Path::declined;
+        has_w = used(uvw) && uvw[2] != 0.0;
     }
-    // (2) u and v in turns, as the reference scales them, finite and in range.
-    std::vector<double> scale(static_cast<std::size_t>(call.n_vis_chan));
+    // (2) u, v and w in turns, as the reference scales them, finite and in
+    // range, for both paths: path S's phases need |u|, |v| < kMaxTurns, and
+    // path B, which performs the reference's operations at any finite turns,
+    // keeps the same rule for w, so that a call has one range on every path.
+    std::vector<double>& scale = decision.scale;
+    scale.resize(static_cast<std::size_t>(call.n_vis_chan));
     for (i64 c = 0; c < call.n_vis_chan; ++c) scale[c] = call.frequency[c] / kSpeedOfLight;
     for (i64 row = 0; row < n_rows; ++row) {
         const double* uvw = call.uvw + 3 * row;
@@ -219,15 +236,17 @@ Path predict_typed(const Call& call) {
         for (i64 c = 0; c < call.n_vis_chan; ++c) {
             const double u = uvw[0] * scale[c];
             const double v = uvw[1] * scale[c];
-            if (!(std::abs(u) < kMaxTurns && std::abs(v) < kMaxTurns)) return Path::declined;
+            const double w = uvw[2] * scale[c];
+            if (!(std::abs(u) < kMaxTurns && std::abs(v) < kMaxTurns && std::abs(w) < kMaxTurns))
+                return decision;
         }
     }
     // (3) Every referenced value of the planes with samples finite and bounded,
-    // and (4) the cost rule over the call's samples.
+    // and path S's cost over the call's samples.
     const auto* model = static_cast<const ModelT*>(call.model);
     const i64 plane_size = call.m_pol * call.n_l * call.n_m;
-    const Samples samples(call);
-    std::vector<Plane> planes;
+    const Samples& samples = decision.samples.emplace(call);
+    std::vector<Plane>& planes = decision.planes;
     double cost = 0.0, reference_cost = 0.0;
     for (i64 a_time = 0; a_time < call.m_time; ++a_time) {
         for (i64 a_chan = 0; a_chan < call.m_chan; ++a_chan) {
@@ -237,7 +256,7 @@ Path predict_typed(const Call& call) {
             const ModelT* values = model + (a_time * call.m_chan + a_chan) * plane_size;
             if (!analyse_plane(values, call.n_l, call.n_m, call.pol_map, call.n_pol, call.m,
                                call.threads, plane.layout))
-                return Path::declined;
+                return decision;
             const PlaneLayout& layout = plane.layout;
             const auto samples_of_plane = static_cast<double>(n_samples);
             cost += samples_of_plane * static_cast<double>(layout.components.size()) *
@@ -246,9 +265,27 @@ Path predict_typed(const Call& call) {
             planes.push_back(std::move(plane));
         }
     }
-    if (!(cost <= kAlpha * reference_cost)) return Path::declined;
-    const i64 n_values = n_rows * call.n_vis_chan * call.n_pol;
-    if (n_values == 0) return Path::separable;  // nothing to write
+    // (4) A call with w != 0 takes path B; (5) one at w = 0 takes path S where
+    // the cost rule holds, (6) and path B otherwise (D-B2), whose engine R
+    // gives the reference's bits, those of the decline it replaces.
+    decision.path = has_w || !(cost <= kAlpha * reference_cost) ? Path::exact_w : Path::separable;
+    return decision;
+}
+
+template <typename ModelT, typename VisT>
+Path predict_typed(const Call& call) {
+    const Decision decision = decide_call<ModelT>(call);
+    const i64 n_values = call.n_time * call.n_baseline * call.n_vis_chan * call.n_pol;
+    if (decision.path == Path::declined || n_values == 0) return decision.path;  // no write
+    const Samples& samples = *decision.samples;
+    const std::vector<Plane>& planes = decision.planes;
+    const std::vector<double>& scale = decision.scale;
+    if (decision.path == Path::exact_w) {
+        predict_exact_w<ModelT, VisT>(call, samples, planes, scale.data());
+        return Path::exact_w;
+    }
+    const auto* model = static_cast<const ModelT*>(call.model);
+    const i64 plane_size = call.m_pol * call.n_l * call.n_m;
 
     // Path S, one plane at a time: pack its weights (one item per kept row),
     // then compute its blocks of samples, each writing its samples of

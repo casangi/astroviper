@@ -24,13 +24,23 @@ entry, which returns it. Small inputs only.
   misaligned arrays (read through aligned copies), the GIL released, and
   concurrent calls on disjoint rows of one vis_data (only the samples that
   the reference writes are written).
+* Path B (engine R) is the reference bit for bit, every word it writes or
+  keeps: the prototype's 33 cases (``B_CASES``, importable) at every thread
+  count, with the generic and the AVX2 routines (two subprocesses),
+  misaligned arrays, and the sparse w = 0 model that path S's cost rule
+  leaves to it (D-B2).
+* The path of a call: w != 0 in a used row (a single 5e-324 included) takes
+  path B, -0.0 is 0 and rows that are not used do not count; a scaled |w| of
+  2^51, a NaN frequency or a NaN referenced model value declines.
 * Declined calls are the reference's, bit for bit and exception for exception.
   (No test hands the reference a misaligned array: its binding reads one in
   place, which is undefined behaviour that UBSan reports.)
-* Pickled arrays and keyword calls take path S, a sparse model declines, and
-  the trace of the hooked shim names each call's path.
+* Pickled arrays and keyword calls take path S, and the trace of the hooked
+  shim names each call's path.
 """
 
+import functools
+import hashlib
 import json
 import pickle
 import re
@@ -38,6 +48,7 @@ import socket
 import sys
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -808,6 +819,194 @@ def test_an_unknown_isa_override_fails_the_import(run_python):
     assert "ASTROVIPER_KERNELS_ISA=avx512: expected 'generic'" in done.stderr
 
 
+# ---------------------------------------------------------------- path B
+def _b_call(
+    seed,
+    model_dtype=np.float64,
+    vis_dtype=np.complex128,
+    n_l=24,
+    n_m=20,
+    m_pol=2,
+    pol_map=(0, 1),
+    m_time=1,
+    m_chan=1,
+    n_time=2,
+    n_baseline=24,
+    n_chan=1,
+    cell=3e-5,
+    uv=1.5e3,
+    w_scale=1.0,
+    sparsity=0.0,
+    relation="equal",
+    nan_out=False,
+    nan_rows=False,
+    w_zero_rows=False,
+    l_offset=0.0,
+    unreferenced_nan=False,
+    negative_zero=False,
+    frequency=1e11,
+):
+    """The arguments of a call with w != 0, its initial vis_data included (the
+    builder of the prototype's bitwise check, phase4 dft-fast-w
+    exact/check_bitwise.py): a random sky of m_pol polarizations, the second
+    one the first (``relation="equal"``), its negation, zero or independent
+    (``"none"``), a fraction ``sparsity`` of its pixels zero; uvw uniform in
+    +-``uv`` metres, w times ``w_scale``; the maps at random. Options: NaN
+    initial outputs, rows with a non-finite u or w, rows with w = 0, -0.0
+    pixels, a NaN in an unreferenced polarization, the l axis shifted by
+    ``l_offset`` cells."""
+    rng = np.random.default_rng(seed)
+    shape = (m_time, m_chan, m_pol, n_l, n_m)
+    sky = rng.uniform(-1e-3, 1e-3, shape)
+    if np.dtype(model_dtype).kind == "c":
+        sky = sky + 1j * rng.uniform(-1e-4, 1e-4, shape)
+    if m_pol >= 2 and relation == "equal":
+        sky[:, :, 1] = sky[:, :, 0]
+    elif m_pol >= 2 and relation == "negated":
+        sky[:, :, 1] = -sky[:, :, 0]
+    elif m_pol >= 2 and relation == "zero":
+        sky[:, :, 1] = 0.0
+    if sparsity > 0:
+        sky = sky * (rng.uniform(size=(m_time, m_chan, 1, n_l, n_m)) >= sparsity)
+    if negative_zero:
+        sky[..., ::3, ::2] = -0.0
+    model = np.ascontiguousarray(sky.astype(model_dtype))
+    if unreferenced_nan:
+        model[:, :, -1, 3, 4] = np.nan
+    l = np.array([(i - n_l // 2 + l_offset) * (-1) * cell for i in range(n_l)])
+    m = np.array([(j - n_m // 2) * cell for j in range(n_m)])
+    uvw = rng.uniform(-uv, uv, (n_time, n_baseline, 3))
+    uvw[..., 2] *= w_scale
+    if w_zero_rows:
+        uvw[0, ::2, 2] = 0.0
+    if nan_rows:
+        uvw[1, 3, 0] = np.nan
+        uvw[0, 5, 2] = np.inf
+    vis = np.zeros((n_time, n_baseline, n_chan, len(pol_map)), vis_dtype)
+    if nan_out:
+        vis[0, 1, 0, 0] = np.nan
+        vis[1, 2, -1, -1] = complex(1.0, np.nan)
+    return {
+        "model": model,
+        "vis_data": vis,
+        "uvw": uvw,
+        "frequency_coord": frequency * (1 + 0.1 * np.arange(n_chan)),
+        "frequency_map": rng.integers(0, m_chan, n_chan).astype(np.int64),
+        "time_map": rng.integers(0, m_time, n_time).astype(np.int64),
+        "pol_map": np.asarray(pol_map, np.int64),
+        "l": l,
+        "m": m,
+    }
+
+
+_B_OPTIONS = {
+    f"dtype_{np.dtype(model).name}_{np.dtype(vis).name}": {
+        "model_dtype": model,
+        "vis_dtype": vis,
+    }
+    for model in (np.float32, np.float64, np.complex64, np.complex128)
+    for vis in (np.complex64, np.complex128)
+} | {
+    "pol1": {"m_pol": 1, "pol_map": (0,)},
+    "pol3_permuted": {"m_pol": 3, "pol_map": (2, 0, 1), "relation": "none"},
+    "pol4_duplicated": {"m_pol": 4, "pol_map": (0, 3, 3, 1), "relation": "none"},
+    "pol6_of_4": {"m_pol": 4, "pol_map": (0, 1, 2, 3, 1, 0), "relation": "none"},
+    "xx_eq_yy": {"relation": "equal"},
+    "xx_neg_yy": {"relation": "negated"},
+    "yy_zero": {"relation": "zero"},
+    "complex_negated": {"model_dtype": np.complex128, "relation": "negated"},
+    "complex_zero_imag": {
+        "model_dtype": np.complex128,
+        "relation": "none",
+        "w_scale": 3.0,
+    },
+    "planes_and_maps": {"m_time": 2, "m_chan": 3, "n_chan": 4, "relation": "none"},
+    "sparse_30": {"sparsity": 0.3},
+    "sparse_95": {"sparsity": 0.95},
+    "sparse_99_9": {"sparsity": 0.999},
+    "nan_outputs": {"nan_out": True, "n_chan": 2},
+    "skipped_rows": {"nan_rows": True},
+    "w_zero_rows_mixed": {"w_zero_rows": True},
+    "negative_zero_pixels": {"negative_zero": True},
+    "unreferenced_nan": {"m_pol": 3, "pol_map": (0, 1), "unreferenced_nan": True},
+    "odd_image_7x131": {"n_l": 7, "n_m": 131},
+    "off_centre_l": {"l_offset": 0.000244},
+    "large_phase": {"uv": 5e6, "cell": 2e-4, "n_l": 16, "n_m": 16},
+    "wide_field_large_w": {
+        "cell": 8e-3,
+        "n_l": 48,
+        "n_m": 40,
+        "uv": 2e4,
+        "w_scale": 5.0,
+    },
+    "one_row": {"n_time": 1, "n_baseline": 1},
+    "ragged_lanes_23": {"n_time": 1, "n_baseline": 23},
+    "many_rows_96x2ch": {"n_time": 2, "n_baseline": 48, "n_chan": 2},
+}
+#: The prototype's 33 cases of path B (design test 1), each a builder of fresh
+#: arguments: a dict of the reference's array parameters, vis_data's initial
+#: value included (the seeds are the prototype's, the CRC-32 of the name).
+B_CASES = {
+    name: functools.partial(_b_call, zlib.crc32(name.encode()), **options)
+    for name, options in _B_OPTIONS.items()
+}
+
+
+def _words(vis):
+    """vis_data's real and imaginary parts as unsigned integers."""
+    return vis.view(np.uint32 if vis.dtype == np.complex64 else np.uint64)
+
+
+@pytest.mark.parametrize("threads", [1, 3, 6, 0, -1, 24])
+@pytest.mark.parametrize("name", B_CASES)
+def test_path_b_is_bitwise_the_reference(name, threads):
+    """Design test 1: every word of vis_data after path B, written or kept
+    (NaN outputs, skipped rows), is the reference binding's for the same
+    arguments and initial vis_data, at any thread count (0 and -1: the
+    hardware's)."""
+    call = B_CASES[name]()
+    path, vis = _path(call, threads=threads, vis=call["vis_data"].copy())
+    expected = _run(reference, call, threads=threads, vis=call["vis_data"].copy())
+    assert path == "B"
+    np.testing.assert_array_equal(_words(vis), _words(expected))
+
+
+B_DIGESTS = """
+import hashlib
+import sys
+import numpy as np
+from astroviper._kernels.fast.dft import _dft_fast_ext as ext
+names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
+print(ext.ISA)
+for source in sys.argv[1:]:
+    arrays = np.load(source)
+    arguments = [arrays[k] for k in names]
+    path = ext.dft_predict(*arguments, processing_function_threads=3)
+    print(path, hashlib.sha256(arguments[1].tobytes()).hexdigest())
+"""
+
+
+def test_path_b_gives_the_same_bits_with_either_instruction_set(run_python, tmp_path):
+    """Design test 2: the digests of path B's results on B_CASES in a
+    subprocess with the generic routines, and in one with the default (AVX2)
+    routines, are those of the reference's results."""
+    files, expected = [], []
+    for name, make in B_CASES.items():
+        call = make()
+        files.append(str(tmp_path / f"{name}.npz"))
+        np.savez(files[-1], **call)
+        vis = _run(reference, call, threads=3, vis=call["vis_data"].copy())
+        expected.append(f"B {hashlib.sha256(vis.tobytes()).hexdigest()}")
+    results = {}
+    for env in ({}, {"ASTROVIPER_KERNELS_ISA": "generic"}):
+        isa, *lines = run_python("-c", B_DIGESTS, *files, **env).splitlines()
+        results[isa] = lines
+    assert results["generic"] == expected
+    if "avx2" not in results:
+        pytest.skip("no AVX2 routines on this machine or build")
+    assert results["avx2"] == expected
+
+
 # ---------------------------------------------------------------- paths
 def _outcome(function, make):
     """The bytes of every array argument after a call, and its exception."""
@@ -822,10 +1021,12 @@ def _outcome(function, make):
 
 
 def _declined(changes=None, vis=None, extra=(), drop=0, **kwargs):
-    """A factory of fresh ``(args, kwargs)`` of a call that path S declines:
-    ``changes`` and ``vis`` (functions of the base call) replace arguments,
-    ``extra`` positional arguments are appended, the last ``drop`` dropped and
-    ``kwargs`` (functions of the base call) passed by name."""
+    """A factory of fresh ``(args, kwargs)`` of a variant of a small w = 0
+    call (path S) that declines (``DECLINED``) or takes another path
+    (``ROUTING``): ``changes`` and ``vis`` (functions of the base call)
+    replace arguments, ``extra`` positional arguments are appended, the last
+    ``drop`` dropped and ``kwargs`` (functions of the base call) passed by
+    name."""
 
     def make():
         call = _call(_stokes_i(15, 16, 16), n_baseline=12)
@@ -873,8 +1074,6 @@ def _shared_with_the_model(call):
 
 
 DECLINED = {
-    "w_5e-324_in_one_row": _declined(_uvw_with((1, 7, 2), 5e-324)),
-    "w_term": _declined(lambda c: {"uvw": c["uvw"] + [0.0, 0.0, 30.0]}),
     "nan_model_in_a_late_plane": _declined(_late_nan),
     "infinite_scaled_u": _declined(_uvw_with((0, 2, 0), 1e306)),
     "beyond_the_horizon": _declined(lambda c: {"l": c["l"] * 3e4}),
@@ -909,6 +1108,77 @@ def test_declined_calls_are_the_reference(name):
     assert ext.dft_predict(*args, **kwargs) == "declined"
     assert [a.tobytes() for a in args if isinstance(a, np.ndarray)] == before
     assert _outcome(fast, DECLINED[name]) == _outcome(reference, DECLINED[name])
+
+
+def _w_term(call):
+    return {"uvw": call["uvw"] + [0.0, 0.0, 30.0]}
+
+
+def _w_in_a_skipped_row(call):
+    uvw = call["uvw"].copy()
+    uvw[0, 3, 0], uvw[0, 3, 2] = np.nan, 0.5
+    return {"uvw": uvw}
+
+
+def _scaled_w(w):
+    """w = 30 m in every row but one, where it is w turns (at the frequency c,
+    a scale of 1)."""
+
+    def changes(call):
+        uvw = call["uvw"] + [0.0, 0.0, 30.0]
+        uvw[0, 3, 2] = w
+        return {"uvw": uvw, "frequency_coord": np.array([C])}
+
+    return changes
+
+
+def _nan_model_with_w(call):
+    model = call["model"].copy()
+    model[0, 0, 1, 4, 5] = np.nan
+    return _w_term(call) | {"model": model}
+
+
+def _no_channels_with_w(call):
+    channels = {"frequency_coord": np.zeros(0), "frequency_map": np.zeros(0, np.int64)}
+    return _w_term(call) | channels
+
+
+ROUTING = {  # name: (factory, path)
+    "w_term": (_declined(_w_term), "B"),
+    "w_5e-324_in_one_row": (_declined(_uvw_with((1, 7, 2), 5e-324)), "B"),
+    "w_minus_zero_everywhere": (
+        _declined(lambda c: {"uvw": c["uvw"] * [1.0, 1.0, -1.0]}),
+        "S",
+    ),
+    "w_only_in_a_skipped_row": (_declined(_w_in_a_skipped_row), "S"),
+    "scaled_w_2^51": (_declined(_scaled_w(2.0**51)), "declined"),
+    "scaled_w_below_2^51": (_declined(_scaled_w(np.nextafter(2.0**51, 0.0))), "B"),
+    "nan_frequency": (
+        _declined(lambda c: _w_term(c) | {"frequency_coord": np.array([np.nan])}),
+        "declined",
+    ),
+    "nan_referenced_model_value": (_declined(_nan_model_with_w), "declined"),
+    "no_channels_with_w": (_declined(_no_channels_with_w), "B"),
+}
+
+
+@pytest.mark.parametrize("name", ROUTING)
+def test_the_path_of_a_call(name):
+    """Design test 4 (its D-B2 case is
+    test_the_cost_rule_sends_a_sparse_model_to_path_b): a w != 0 in a used row,
+    a single 5e-324 included, takes path B, which writes the reference's bits
+    (nothing, without channels); -0.0 is 0, and a w != 0 in a row that is not
+    used (a NaN u) does not count; a scaled |w| of 2^51 (not one below it), a
+    NaN frequency and a NaN referenced model value decline with nothing
+    written, so that the reference runs."""
+    make, expected = ROUTING[name]
+    args, kwargs = make()
+    before = [a.tobytes() for a in args if isinstance(a, np.ndarray)]
+    assert ext.dft_predict(*args, **kwargs) == expected
+    if expected == "declined":
+        assert [a.tobytes() for a in args if isinstance(a, np.ndarray)] == before
+    if expected != "S":  # path B's outcome is the reference's too
+        assert _outcome(fast, make) == _outcome(reference, make)
 
 
 def test_an_unencodable_keyword_is_the_reference(run_python):
@@ -1002,11 +1272,12 @@ def _misaligned(array):
     return copy
 
 
-def test_misaligned_arrays_take_path_s_through_aligned_copies():
+def test_misaligned_arrays_take_paths_s_and_b_through_aligned_copies():
     """Every array of the call misaligned: path S reads aligned copies and
     writes vis_data in place, with the bits of the aligned call (NaN values
-    kept); with a w != 0 it declines and writes nothing. (The reference reads
-    a misaligned array in place, which is undefined behaviour: not called.)"""
+    kept); with a w != 0, path B does the same, and the aligned call's bits are
+    the reference's. (The reference reads a misaligned array in place, which
+    is undefined behaviour: it is called on the aligned arrays only.)"""
     call = _invariance_call()
     initial = _vis(call) + (3.0 - 2.0j)
     initial[0, 9, 1, 2] = np.nan
@@ -1018,10 +1289,13 @@ def test_misaligned_arrays_take_path_s_through_aligned_copies():
         ext.dft_predict(*_args(misaligned, vis), processing_function_threads=3) == "S"
     )
     assert vis.tobytes() == expected.tobytes()
-    misaligned["uvw"][0, 3, 2] = 0.5
+    call["uvw"][0, 3, 2] = misaligned["uvw"][0, 3, 2] = 0.5
+    path, expected = _path(call, vis=initial.copy())
+    assert path == "B"
+    assert expected.tobytes() == _run(reference, call, vis=initial.copy()).tobytes()
     vis = _misaligned(initial)
-    assert ext.dft_predict(*_args(misaligned, vis)) == "declined"
-    assert vis.tobytes() == initial.tobytes()
+    assert ext.dft_predict(*_args(misaligned, vis)) == "B"
+    assert vis.tobytes() == expected.tobytes()
 
 
 def test_w_minus_zero_counts_as_zero():
@@ -1032,14 +1306,18 @@ def test_w_minus_zero_counts_as_zero():
     assert path == "S" and vis.tobytes() == expected.tobytes()
 
 
-def test_the_cost_rule_declines_a_sparse_model():
+def test_the_cost_rule_sends_a_sparse_model_to_path_b():
+    """D-B2: a w = 0 call whose path S would cost more than kAlpha times the
+    reference's terms (200 sources in 256 x 256 pixels) takes path B, whose
+    engine R writes the reference's bits (those of the decline it replaces);
+    in 40 x 40 pixels, the few sources there make path S the cheaper."""
     rng = np.random.default_rng(20)
     sparse = np.zeros((1, 1, 2, 256, 256))
     sparse.reshape(2, -1)[:, rng.choice(256 * 256, 200, replace=False)] = 1e-3
     call = _call(sparse, n_baseline=10, cell=1e-6)
     path, vis = _path(call)
-    assert path == "declined" and not vis.any()
-    assert _run(fast, call).tobytes() == _run(reference, call).tobytes()
+    assert path == "B"
+    assert vis.tobytes() == _run(reference, call).tobytes()
     call["model"] = np.ascontiguousarray(sparse[:, :, :, 100:140, 100:140])
     call["l"], call["m"] = call["l"][100:140], call["m"][100:140]
     assert _path(call)[0] == "S"  # the few sources in 40 x 40 pixels: S is cheaper
@@ -1075,6 +1353,6 @@ def test_the_trace_names_each_calls_path(run_python, tmp_path):
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(r["kernel"], r["impl"], r["path"], r["error"]) for r in records] == [
         ("dft", "fast", "S", None),
-        ("dft", "fast", "declined", None),
+        ("dft", "fast", "B", None),
         ("dft", "fast", "declined", "RuntimeError"),
     ]
