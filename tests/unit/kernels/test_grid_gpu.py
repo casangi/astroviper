@@ -32,6 +32,20 @@ the corpus's views included).
 * A call that the GPU takes reaches the device run with the caller's own
   arrays and the binding's values; importing the module imports neither CuPy
   nor a fast module (a subprocess).
+* The degrid on the GPU (sections 10.1, 10.4, 10.5, 10.8, 10.10, 10.11 and
+  P6; these tests skip without CuPy or a CUDA device): the random corpus in
+  its four dtype pairs at 1, 6, 0 and -1 threads, the cases that cover every
+  support, oversampling, interpolation and polarization count, and the edge
+  cases (NaN current values left alone, kernel sums that are not positive,
+  offsets of half a cell with the shortest table, misaligned arrays and a
+  Taylor-term view) are the reference's bit for bit, on unsigned-integer
+  views of every array. A NaN result in chunk 3 of 5 leaves the rows from
+  that chunk to the CPU path (``cpu_from_row``), as at most two slices of the
+  caller's arrays; so does an allocation that fails in chunk 2, while one in
+  chunk 0 routes the call; a CUDA error raises with ``rows_written``; a busy
+  device routes the call (``device_busy``); the memory pool holds nothing
+  after a call; the trace line has the device's fields; and the PTX of every
+  degrid signature is exact.
 """
 
 import json
@@ -39,6 +53,7 @@ import logging
 import re
 import socket
 import sys
+import threading
 import types
 
 import numpy as np
@@ -48,6 +63,7 @@ from astroviper._kernels import _switch, impl
 from astroviper._kernels.gpu import _runtime
 from astroviper._kernels.gpu import grid as gpu_grid
 from tests.unit.kernels import grid_cases as gc
+from tests.unit.kernels import ptx_audit
 
 ENTRIES = gc.ENTRIES
 GRID_ENTRIES = gc.GRID_ENTRIES
@@ -971,3 +987,577 @@ def test_importing_the_module_imports_neither_cupy_nor_a_fast_module(run_python)
         "astroviper._kernels.gpu._runtime",
         "astroviper._kernels.gpu.grid",
     }
+
+
+# ---------------------------------------------------------------- the degrid on the GPU
+DEGRID = "anti_alias_degrid"
+PAIR_IDS = [f"{np.dtype(g).name}-{np.dtype(v).name}" for g, v in DEGRID_PAIRS]
+
+
+@pytest.fixture(scope="module")
+def device():
+    """The CUDA device: the tests that use it skip without CuPy or a device."""
+    try:
+        return _runtime.require_device()
+    except RuntimeError as e:
+        pytest.skip(f"no GPU: {e}")
+
+
+@pytest.fixture
+def on_gpu(device, floor_zero, no_fast, reports):
+    """Every call that the GPU can take goes to it, its CPU path is the
+    reference (grid=fast blocked); the module's reports."""
+    return reports
+
+
+def _final(reports):
+    """``(path, fields)`` of the last report: the call's trace line."""
+    kernel, path, fields = reports[-1]
+    assert kernel == "grid"
+    return path, fields
+
+
+def _check_degrid(case, grid_dtype, vis_dtype, threads):
+    """Degrid ``case`` with the GPU's entry at ``threads`` threads: every
+    array of the call has the bits it has after the reference's call at one
+    thread (the inputs unchanged, ``vis_data`` written). Returns both calls."""
+    call = case.call(DEGRID, grid_dtype, vis_dtype, threads)
+    expected = case.call(DEGRID, grid_dtype, vis_dtype, 1)
+    assert call.run(GPU[DEGRID]) is None
+    expected.run(REFERENCE[DEGRID])
+    got, want = call.arrays(), expected.arrays()
+    assert [name for name in want if not gc.same_bits(got[name], want[name])] == []
+    return call, expected
+
+
+def _wrote_nan(case, grid_dtype, vis_dtype, expected):
+    """Whether the reference wrote a NaN over a value that had none."""
+    before = case.call(DEGRID, grid_dtype, vis_dtype).values["vis_data"]
+    after = expected.values["vis_data"]
+    return bool((np.isnan(after) & ~np.isnan(before)).any())
+
+
+def _check_path(reports, case, grid_dtype, vis_dtype, expected):
+    """A one-chunk call: the GPU's (no reason, no ``cpu_from_row``), or
+    routed for its NaN when the reference wrote one."""
+    path, fields = _final(reports)
+    if _wrote_nan(case, grid_dtype, vis_dtype, expected):
+        assert (path, fields) == ("routed", {"reason": "nan", "cpu_path": "ref"})
+    else:
+        assert path == "gpu" and "reason" not in fields and "cpu_from_row" not in fields
+
+
+def _check_wrote(reports, case, grid_dtype, vis_dtype, expected):
+    """The call is not empty: it places samples (a box) and the reference
+    writes visibilities."""
+    before = case.call(DEGRID, grid_dtype, vis_dtype).values["vis_data"]
+    assert not gc.same_bits(expected.values["vis_data"], before)
+    assert _final(reports)[1].get("box_bytes", 1) > 0
+
+
+DEGRID_CORPUS = [gc.gpu_corpus_case(seed) for seed in range(12)]
+
+
+@pytest.mark.parametrize("threads", THREADS)
+@pytest.mark.parametrize("grid_dtype, vis_dtype", DEGRID_PAIRS, ids=PAIR_IDS)
+@pytest.mark.parametrize("seed", range(len(DEGRID_CORPUS)))
+def test_the_degrid_corpus_is_the_reference_bit_for_bit(
+    on_gpu, seed, grid_dtype, vis_dtype, threads
+):
+    case = DEGRID_CORPUS[seed]
+    _, expected = _check_degrid(case, grid_dtype, vis_dtype, threads)
+    _check_path(on_gpu, case, grid_dtype, vis_dtype, expected)
+    _check_wrote(on_gpu, case, grid_dtype, vis_dtype, expected)
+
+
+#: Degrid cases that cover each support, oversampling, interpolation and
+#: polarization count of the random corpus (grid-gpu section 10.1) on its
+#: grids (64 x 64, 129 x 130 and 512 x 512), each in one dtype pair (the four
+#: in turn): (support, oversampling, interpolation, n_pol, plane, kind).
+DEGRID_COVER = [
+    (1, 1, 0, 1, (64, 64), "base"),
+    (2, 3, 1, 2, (129, 130), "mixed"),
+    (3, 100, 2, 4, (64, 64), "nan_heavy"),
+    (5, 10000, -1, 1, (129, 130), "inf"),
+    (7, 1, 1, 2, (512, 512), "base"),
+    (8, 3, 0, 2, (64, 64), "zero_weights"),
+    (9, 100, -1, 4, (129, 130), "mixed"),
+    (13, 10000, 1, 1, (512, 512), "base"),
+    (32, 3, 2, 1, (64, 64), "nan_heavy"),
+    (32, 10000, 1, 4, (129, 130), "base"),
+    (13, 100, 0, 4, (64, 64), "mixed"),
+    (1, 10000, 1, 2, (129, 130), "inf"),
+]
+
+
+@pytest.mark.parametrize(
+    "index",
+    range(len(DEGRID_COVER)),
+    ids=[f"S{c[0]}-os{c[1]}-i{c[2]}-P{c[3]}-{c[4][0]}" for c in DEGRID_COVER],
+)
+def test_the_degrid_covers_the_supports_oversamplings_and_lookups(on_gpu, index):
+    support, oversampling, interpolation, n_pol, plane, kind = DEGRID_COVER[index]
+    rng = np.random.default_rng(index)
+    rows = (int(rng.integers(1, 5)), int(rng.integers(5, 40)), int(rng.integers(1, 4)))
+    case = gc.random_case(
+        900 + index,
+        kind,
+        support=support,
+        oversampling=oversampling,
+        interpolation=interpolation,
+        plane=plane,
+        rows=(*rows, n_pol),
+        arange_pols=True,
+    )
+    if support == 1:  # the production-shaped table is all zero (its last cell)
+        case.cgk_1D = 0.5 + 0.5 * np.cos(np.linspace(0.0, 1.5, case.cgk_1D.size))
+    grid_dtype, vis_dtype = DEGRID_PAIRS[index % len(DEGRID_PAIRS)]
+    for threads in THREADS:
+        _, expected = _check_degrid(case, grid_dtype, vis_dtype, threads)
+        _check_path(on_gpu, case, grid_dtype, vis_dtype, expected)
+        _check_wrote(on_gpu, case, grid_dtype, vis_dtype, expected)
+
+
+@pytest.mark.parametrize("grid_dtype, vis_dtype", DEGRID_PAIRS, ids=PAIR_IDS)
+@pytest.mark.parametrize("name", list(gc.EDGE_CASES))
+def test_the_degrid_edge_cases_are_the_reference_bit_for_bit(
+    on_gpu, name, grid_dtype, vis_dtype
+):
+    """Stencils on and over every edge, u and v NaN, infinite and 1e300,
+    offsets of half a cell, zero edge values, complex64 extremes, initial
+    grids of -0.0, subnormals, infinities and 1e308, and the hot spot."""
+    case = gc.edge_case(name)
+    _, expected = _check_degrid(case, grid_dtype, vis_dtype, 6)
+    _check_path(on_gpu, case, grid_dtype, vis_dtype, expected)
+
+
+def test_a_nan_result_runs_the_call_on_the_cpu_path(on_gpu, resolved):
+    """Infinite grid cells under a zero kernel value: the reference writes
+    NaNs, so the GPU's one chunk is not written and the reference runs the
+    call as given."""
+    case = gc.edge_case("accumulation")
+    call, expected = _check_degrid(case, C128, C128, 1)
+    assert _wrote_nan(case, C128, C128, expected)
+    assert _final(on_gpu) == ("routed", {"reason": "nan", "cpu_path": "ref"})
+    assert [(e, name) for e, name, _, _ in resolved] == [(DEGRID, "ref")]
+    assert _as_given(resolved[0], call)
+
+
+def _nan_payloads(model):
+    """``model`` with NaNs in one part or both, some with payloads."""
+    model = model.copy()
+    parts = model.view(np.float64).reshape(-1)
+    parts[0::12] = np.nan
+    parts[5::12] = np.nan
+    parts[9::24] = np.uint64(0x7FF4DEAD0000BEEF).view(np.float64)  # signalling
+    parts[3::24] = np.uint64(0xFFF8000000C0FFEE).view(np.float64)
+    return model
+
+
+@pytest.mark.filterwarnings("ignore:invalid value encountered in cast:RuntimeWarning")
+def test_a_nan_current_value_is_left_as_it_is(on_gpu):
+    """A NaN in one part or both, signalling and with payloads (narrowed to
+    complex64 as NumPy narrows them): the bits stay, and the other
+    correlations are written."""
+    case = gc.edge_case("edges")
+    case.model_vis = _nan_payloads(case.model_vis)
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        call, _ = _check_degrid(case, grid_dtype, vis_dtype, 1)
+        before = case.call(DEGRID, grid_dtype, vis_dtype).values["vis_data"]
+        nan = np.isnan(before)
+        assert nan.any() and gc.same_bits(call.values["vis_data"][nan], before[nan])
+        assert _final(on_gpu)[0] == "gpu"
+
+
+def _signs_case():
+    """S = 1, os = 8, linear: a stencil's one kernel value along an axis is
+    positive for an offset within a quarter cell and negative beyond 5/16 of
+    a cell, so its kernel sum (the product of its u and v values) is negative
+    where one offset is small and the other large."""
+    rng = np.random.default_rng(16)
+    positions = rng.uniform(-6.0, 6.0, (64, 2))
+    table = np.array([1.0, 1.0, 0.5, -0.5, -1.0, -1.0, -1.0, -1.0])
+    return gc._edge("signs", positions, support=1, oversampling=8, cgk_1D=table)
+
+
+@pytest.mark.parametrize("table", ["zero", "nan", "signs"])
+def test_a_kernel_sum_that_is_not_positive_writes_nothing(on_gpu, table):
+    """A zero table (every sum 0) and a NaN one (every sum NaN) write no
+    visibility; a table of both signs writes those whose sum is positive."""
+    case = gc.edge_case("edges")
+    if table == "signs":
+        case = _signs_case()
+    else:
+        case.cgk_1D = np.full_like(case.cgk_1D, 0.0 if table == "zero" else np.nan)
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        call, _ = _check_degrid(case, grid_dtype, vis_dtype, 1)
+        before = case.call(DEGRID, grid_dtype, vis_dtype).values["vis_data"]
+        after = call.values["vis_data"]
+        kept = (gc.bits(after) == gc.bits(before)).reshape(-1, 2).all(axis=1)
+        assert kept.all() if table != "signs" else (kept.any() and not kept.all())
+        assert _final(on_gpu)[0] == "gpu"
+
+
+HALF_OFFSETS = [name for name in gc.EDGE_CASES if name.startswith("half_offsets")]
+
+
+@pytest.mark.parametrize("name", HALF_OFFSETS)
+def test_offsets_of_half_a_cell_with_the_shortest_table(on_gpu, name):
+    """Offsets of exactly +0.5 and an ulp inside either side, nearest (at os =
+    1 too) and linear, with the shortest table that the GPU takes."""
+    case = gc.edge_case(name)
+    length = gpu_grid._table_length(case.support, case.oversampling, case.interpolation)
+    case.cgk_1D = gc.kernel_table(
+        case.support, case.oversampling, case.interpolation, length
+    )
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        _check_degrid(case, grid_dtype, vis_dtype, 1)
+        assert _final(on_gpu)[0] == "gpu"
+
+
+def test_misaligned_arrays_and_a_taylor_view_are_taken(on_gpu):
+    """The degrid's misaligned grid, visibilities and inputs, and a grid that
+    is a Taylor-term view of a larger parent (as ``grid[:, t:t + 1]``)."""
+    case = gc.edge_case("edges")
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        expected = case.call(DEGRID, grid_dtype, vis_dtype)
+        expected.run(REFERENCE[DEGRID])
+        misaligned = case.call(DEGRID, grid_dtype, vis_dtype)
+        for name in (
+            "grid",
+            "vis_data",
+            "uvw",
+            "frequency_coord",
+            "time_map",
+            "cgk_1D",
+        ):
+            misaligned.values[name] = gc.misaligned(misaligned.values[name])
+        taylor = case.call(DEGRID, grid_dtype, vis_dtype)
+        parent, taylor.values["grid"] = gc.taylor_view(taylor.values["grid"])
+        before = parent.copy()
+        for call in (misaligned, taylor):
+            call.run(GPU[DEGRID])
+            assert _final(on_gpu)[0] == "gpu"
+            assert gc.same_bits(call.values["vis_data"], expected.values["vis_data"])
+        assert not misaligned.values["grid"].flags.aligned
+        assert gc.same_bits(parent, before)
+
+
+def _five_chunks(nan):
+    """A degrid of 8 times x 640 baselines x 1 channel x 2 polarizations on a
+    64 x 64 grid (S = 7, os = 10, linear; an exact uv scale): 5 chunks of 1,024
+    rows at ``CHUNK_SAMPLES = 2**10``. Only the samples of chunk 3 (rows 3,072
+    to 4,095, from time 4 baseline 512 on) reach the grid cells 21 to 27 cells
+    from the centre along u and v, and the cell (24, 24) of polarization 0 is
+    NaN when ``nan``."""
+    rng = np.random.default_rng(35)
+    n_time, n_baseline, shape = 8, 640, (8, 640, 1, 2)
+    freq, delta_lm = gc.exact_geometry(64, 64, 1)
+    uvw = np.zeros((n_time, n_baseline, 3))
+    rows = uvw.reshape(-1, 3)
+    rows[:, :2] = rng.uniform(-20.0, 10.0, (n_time * n_baseline, 2))
+    rows[3072:4096, :2] = rng.uniform(22.0, 26.0, (1024, 2))
+    rows[3072:3080, :2] = 24.0
+    planes = (1, 1, 2, 64, 64)
+    grid = rng.standard_normal(planes) + 1j * rng.standard_normal(planes)
+    if nan:
+        grid[0, 0, 0, 56, 56] = complex(np.nan, 0.0)
+    return gc.Case(
+        name=f"five_chunks-{nan}",
+        grid=grid,
+        normalization=np.ones(planes[:3]),
+        vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        model_vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        uvw=uvw,
+        frequency_coord=freq,
+        frequency_map=np.zeros(1, np.int64),
+        time_map=np.zeros(n_time, np.int64),
+        pol_map=np.arange(2, dtype=np.int64),
+        weight=np.ones(shape),
+        cgk_1D=gc.kernel_table(7, 10, 1),
+        delta_lm=delta_lm,
+        support=7,
+        oversampling=10,
+        interpolation=1,
+    )
+
+
+@pytest.fixture
+def small_chunks(monkeypatch):
+    """Chunks of 2**10 samples (rows here)."""
+    monkeypatch.setattr(gpu_grid, "CHUNK_SAMPLES", 2**10)
+
+
+def _cpu_slices(resolved, call):
+    """The CPU path's calls: ``(implementation, vis_data shape, uvw shape,
+    time_map)``, each on views of the caller's arrays."""
+    slices = []
+    for entry, name, args, kwargs in resolved:
+        assert entry == DEGRID and kwargs == {}
+        assert np.shares_memory(args[1], call.values["vis_data"])
+        assert np.shares_memory(args[2], call.values["uvw"])
+        slices.append((name, args[1].shape, args[2].shape, args[5].tolist()))
+    return slices
+
+
+def test_a_nan_in_chunk_3_of_5_leaves_the_rest_to_the_cpu_path(
+    on_gpu, resolved, small_chunks
+):
+    """Chunks 0 to 2 are the GPU's; the reference runs the rows from chunk 3
+    on, as the rest of time 4 and then times 5 to 7: bit for bit the
+    reference's."""
+    case = _five_chunks(nan=True)
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        on_gpu.clear()
+        resolved.clear()
+        call, expected = _check_degrid(case, grid_dtype, vis_dtype, 6)
+        assert _wrote_nan(case, grid_dtype, vis_dtype, expected)
+        path, fields = _final(on_gpu)
+        assert path == "gpu" and fields["chunks"] == 4
+        assert (fields["reason"], fields["cpu_from_row"], fields["cpu_path"]) == (
+            "nan",
+            3072,
+            "ref",
+        )
+        assert _cpu_slices(resolved, call) == [
+            ("ref", (1, 128, 1, 2), (1, 128, 3), [0]),
+            ("ref", (3, 640, 1, 2), (3, 640, 3), [0, 0, 0]),
+        ]
+
+
+@pytest.mark.parametrize("chunk", [0, 2])
+def test_an_allocation_that_fails_in_a_chunk(
+    on_gpu, resolved, small_chunks, monkeypatch, device, chunk
+):
+    """In chunk 2 the CPU path runs the rows from it on; in chunk 0 the call
+    is routed: bit for bit the reference's either way."""
+    allocate, calls = gpu_grid._Degridder._chunk_buffers, []
+
+    def failing(self, first, end):
+        calls.append(first)
+        if len(calls) == chunk + 1:
+            raise device.cp.cuda.memory.OutOfMemoryError(2**40, 0)
+        return allocate(self, first, end)
+
+    monkeypatch.setattr(gpu_grid._Degridder, "_chunk_buffers", failing)
+    call, _ = _check_degrid(_five_chunks(nan=False), C128, C64, 1)
+    path, fields = _final(on_gpu)
+    if chunk == 0:
+        assert (path, fields) == (
+            "routed",
+            {"reason": "does not fit", "cpu_path": "ref"},
+        )
+        assert len(resolved) == 1 and _as_given(resolved[0], call)
+    else:
+        assert path == "gpu" and fields["chunks"] == 2
+        assert (fields["reason"], fields["cpu_from_row"]) == ("does not fit", 2048)
+        assert _cpu_slices(resolved, call) == [
+            ("ref", (1, 512, 1, 2), (1, 512, 3), [0]),
+            ("ref", (4, 640, 1, 2), (4, 640, 3), [0, 0, 0, 0]),
+        ]
+    assert calls == [0, 1024, 2048][: chunk + 1]
+
+
+@pytest.mark.parametrize("budget", ["one chunk", "after reclaim", "smaller", "none"])
+def test_the_chunk_plan_fits_the_device_memory(
+    on_gpu, resolved, monkeypatch, device, budget
+):
+    """``Device.available`` made to report a budget: the whole call in one
+    chunk (its uvw kept from the extents pass) when it fits; one
+    ``Device.reclaim`` when it does not, then the largest power-of-two chunk
+    of samples down to ``MIN_CHUNK_SAMPLES`` that fits; else routed. Bit for
+    bit the reference's every time."""
+    monkeypatch.setattr(gpu_grid, "MIN_CHUNK_SAMPLES", 2**10)
+    case = _five_chunks(nan=False)  # 5,120 rows of 2 complex128 visibilities
+    _check_degrid(case, C128, C128, 1)
+    aligned = gpu_grid._aligned
+    # the box, the group table and the flags, then the chunk's uvw and visibilities
+    call_bytes = aligned(_final(on_gpu)[1]["box_bytes"]) + 2 * aligned(1)
+    resident = call_bytes + aligned(5120 * 32)  # the uvw already on the device
+    whole = call_bytes + aligned(5120 * 24) + aligned(5120 * 32)
+    rows_1024 = call_bytes + aligned(1024 * 24) + aligned(1024 * 32)
+    before, after = {
+        "one chunk": (resident, None),
+        "after reclaim": (0, whole),
+        "smaller": (rows_1024, None),
+        "none": (0, None),
+    }[budget]
+    reclaims = []
+
+    def reclaim():
+        reclaims.append(1)
+        return after is not None
+
+    def available():
+        return (after if reclaims and after is not None else before), 0
+
+    monkeypatch.setattr(device, "available", available)
+    monkeypatch.setattr(device, "reclaim", reclaim)
+    on_gpu.clear()
+    _check_degrid(case, C128, C128, 1)
+    path, fields = _final(on_gpu)
+    if budget == "none":
+        assert (path, fields) == (
+            "routed",
+            {"reason": "does not fit", "cpu_path": "ref"},
+        )
+    else:
+        assert path == "gpu" and "reason" not in fields
+        assert fields["chunks"] == (5 if budget == "smaller" else 1)
+    assert len(reclaims) == (0 if budget == "one chunk" else 1)
+    assert [name for _, name, _, _ in resolved] == (["ref"] if budget == "none" else [])
+
+
+def test_a_cuda_error_raises_with_the_rows_written(
+    on_gpu, small_chunks, monkeypatch, device
+):
+    """A failing launch of chunk 2: ``RuntimeError`` with ``rows_written``
+    (chunks 0 and 1 are written, the later rows unchanged), no device memory
+    kept, and the next call is right."""
+    launch, degrids = gpu_grid._launch, []
+
+    def failing(kernel, blocks, args):
+        if len(args) == 19:  # a degrid launch
+            degrids.append(blocks)
+            if len(degrids) == 3:
+                raise device.errors[1](700)
+        launch(kernel, blocks, args)
+
+    monkeypatch.setattr(gpu_grid, "_launch", failing)
+    case = _five_chunks(nan=False)
+    call, expected = case.call(DEGRID), case.call(DEGRID)
+    expected.run(REFERENCE[DEGRID])
+    before = call.values["vis_data"].copy()
+    with pytest.raises(RuntimeError, match="grid=gpu: CUDA error") as raised:
+        call.run(GPU[DEGRID])
+    assert raised.value.rows_written == 2048
+    assert any("its first 2048 of 5120 rows" in n for n in raised.value.__notes__)
+    got = call.values["vis_data"].reshape(5120, -1)
+    assert gc.same_bits(
+        got[:2048], expected.values["vis_data"].reshape(5120, -1)[:2048]
+    )
+    assert gc.same_bits(got[2048:], before.reshape(5120, -1)[2048:])
+    assert device.pool.free_bytes() == 0
+    monkeypatch.setattr(gpu_grid, "_launch", launch)
+    _check_degrid(case, C128, C128, 1)
+    assert _final(on_gpu)[0] == "gpu"
+
+
+def test_a_busy_device_routes_the_degrid_to_the_cpu_path(on_gpu, resolved, device):
+    """Another thread holds the device lock (P6): the reference runs each call
+    as given, which is the GPU's bits."""
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with device.lock:
+            held.set()
+            release.wait(60)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(60)
+        for grid_dtype, vis_dtype in DEGRID_PAIRS:
+            _check_degrid(gc.edge_case("edges"), grid_dtype, vis_dtype, 6)
+    finally:
+        release.set()
+        holder.join()
+    busy = ("grid", "routed", {"reason": "device_busy", "cpu_path": "ref"})
+    assert on_gpu == [busy] * len(DEGRID_PAIRS)
+    assert [(e, name) for e, name, _, _ in resolved] == [(DEGRID, "ref")] * 4
+
+
+def test_a_degrid_frees_its_device_memory_and_reports_its_work(on_gpu, device):
+    used = device.pool.used_bytes()
+    _check_degrid(DEGRID_CORPUS[3], C64, C128, 0)
+    assert device.pool.used_bytes() == used and device.pool.free_bytes() == 0
+    path, fields = _final(on_gpu)
+    assert path == "gpu" and set(fields) == {
+        "init_s",
+        "device_s",
+        "versions",
+        "chunks",
+        "box_bytes",
+        "device_bytes",
+    }
+    assert fields["chunks"] == 1 and fields["versions"] == device.versions
+    assert 0 < fields["box_bytes"] <= fields["device_bytes"]
+
+
+def test_the_trace_line_of_a_degrid_on_the_gpu(
+    device, floor_zero, no_fast, small_chunks, tmp_path
+):
+    """Through the switch's traced call: path ``"gpu"`` with the device's
+    fields, and ``cpu_from_row`` with the reason and cpu_path for a degrid
+    that the CPU path finished."""
+    for call in (gc.base_call(DEGRID), _five_chunks(nan=True).call(DEGRID)):
+        _switch._call_traced(
+            str(tmp_path), "grid", DEGRID, "gpu", GPU[DEGRID], call.args, call.kwargs
+        )
+    (path,) = tmp_path.glob(f"kernels-{socket.gethostname()}-*.jsonl")
+    first, second = (json.loads(line) for line in path.read_text().splitlines())
+    assert (first["impl"], first["path"], first["chunks"]) == ("gpu", "gpu", 1)
+    assert "cpu_from_row" not in first and "reason" not in first
+    assert first["init_s"] >= 0 and first["device_s"] > 0 and first["box_bytes"] > 0
+    assert (second["path"], second["chunks"], second["cpu_from_row"]) == (
+        "gpu",
+        4,
+        3072,
+    )
+    assert (second["reason"], second["cpu_path"], second["error"]) == (
+        "nan",
+        "ref",
+        None,
+    )
+
+
+#: The float conversions of the exact kernels (grid-gpu section 10.11): the
+#: rounding narrowing, the exact widening, floor, the cast to int and back.
+EXACT_CVT = (
+    "cvt.rn.f32.f64",
+    "cvt.f64.f32",
+    "cvt.rmi.f64.f64",
+    "cvt.rzi.s32.f64",
+    "cvt.rn.f64.s32",
+)
+
+
+def _degrid_signatures(supports):
+    """The kernels of every degrid signature of ``supports``."""
+    names = [f"extents<{s}>" for s in supports]
+    names += [
+        f"degrid<{g}, {v}, {i}, {s}, {p}>"
+        for g in ("float", "double")
+        for v in ("float", "double")
+        for i in (0, 1)
+        for s in supports
+        for p in (1, 2, 4)
+    ]
+    return names
+
+
+#: The supports whose degrid signatures (every grid and visibility type,
+#: lookup and polarization count) the PTX audit compiles per architecture:
+#: those of the corpus at an RTX 3090's (the device of these tests), and at
+#: the others one of each code shape (a single cell, an unrolled stencil and
+#: a stencil past 16, whose rows are not unrolled), which have the same
+#: helpers. (About 55 s of NVRTC for the corpus's 225 kernels, M.)
+PTX_SUPPORTS = {arch: (1, 13, 32) for arch in ptx_audit.ARCHS} | {86: gc.SUPPORTS}
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_degrid_ptx_is_exact(arch):
+    """No ``.ftz``, ``fma`` or ``mad``; add, sub and mul only ``.rn``;
+    ``div`` only ``div.rn.f64``; the float conversions only those of
+    ``EXACT_CVT``; and no float ``abs``, ``neg``, ``min`` or ``max`` (the
+    audit's ``NOT_EXACT``), as CuPy compiles the module (``-ftz=true``)."""
+    ptx = ptx_audit.module_ptx(
+        "grid_exact",
+        _degrid_signatures(PTX_SUPPORTS[arch]),
+        arch,
+        prelude="exact_fp.cuh",
+    )
+    assert ptx_audit.violations(ptx, allow=("div.rn.f64",), cvt=EXACT_CVT) == []
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "mul.rn.f64", "sub.rn.f64", "div.rn.f64"} <= ops
+    assert {"cvt.rn.f32.f64", "cvt.f64.f32"} <= ops

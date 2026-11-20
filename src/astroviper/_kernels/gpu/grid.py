@@ -58,9 +58,12 @@ Each call takes one path, reported to the kernel switch for its trace line:
     The GPU ran the call. Its trace line also has ``init_s`` (the seconds the
     call spent on the first use of CUDA and on compiling or loading its
     kernels), ``device_s`` (its work on the device), ``versions`` (the CUDA
-    driver, runtime and NVRTC), ``chunks``, ``box_bytes``, ``device_bytes``,
-    ``items``, ``launches`` and ``busiest_entries``, and for a degrid that
-    finished on the CPU path, ``cpu_from_row``.
+    driver, runtime and NVRTC), ``chunks`` (those the GPU ran), ``box_bytes``
+    (the grid cells the call reaches), ``device_bytes``, and for the grid
+    entries ``items``, ``launches`` and ``busiest_entries``. A degrid that
+    finished on the CPU path also has ``cpu_from_row`` (the first row, time
+    x baseline in C order, that the CPU path ran), its ``reason`` (``"nan"``,
+    ``"table"`` or ``"does not fit"``) and ``cpu_path``.
 ``"routed"``
     The GPU entries take the call as given, but the CPU path runs it, for the
     trace line's ``reason``: ``"empty"`` (no visibility), ``"floor"`` (fewer
@@ -131,6 +134,7 @@ import importlib
 import logging
 import operator
 import threading
+import time
 from typing import NamedTuple
 
 import numpy as np
@@ -144,6 +148,7 @@ __all__ = [
     "DECLINED",
     "DEFAULT_MIN_UPDATES",
     "GPU",
+    "MIN_CHUNK_SAMPLES",
     "MIN_UPDATES_ENV",
     "ROUTED",
     "S_MAX",
@@ -285,6 +290,10 @@ class _Call(NamedTuple):
     oversampling: int
     interpolation: int
     threads: int  # processing_function_threads, for the CPU path
+    n_uv: np.ndarray  # the caller's, for the CPU path (unused by the reference)
+    delta_lm: np.ndarray  # the caller's, for the CPU path
+    args: tuple  # the call as given, for the CPU path
+    kwargs: dict
 
     @property
     def shape(self):
@@ -473,6 +482,10 @@ def _bind(entry, args, kwargs):
         oversampling,
         interpolation,
         scalars["processing_function_threads"],
+        arrays["n_uv"],
+        delta_lm,
+        args,
+        kwargs,
     )
 
 
@@ -522,38 +535,522 @@ def _fast_entries():
     return _fast or None
 
 
-def _on_cpu(entry, args, kwargs, path, reason):
+def _on_cpu(entry, args, kwargs, path, reason, **fields):
     """Run the call on the CPU path (see the module docstring) as given.
 
-    The call's ``path``, ``reason`` and ``cpu_path`` are reported before each
-    stage that may raise, so that its trace line names them whatever happens,
-    and again once grid=fast's raw entry has returned the path it took (P4).
+    The call's ``path``, ``reason`` and ``cpu_path`` (and ``fields``) are
+    reported before each stage that may raise, so that its trace line names
+    them whatever happens, and again once grid=fast's raw entry has returned
+    the path it took (P4).
     """
     fast = _fast_entries()
     if fast is not None:
-        report_path("grid", path, reason=reason, cpu_path=FAST)
+        report_path("grid", path, reason=reason, cpu_path=FAST, **fields)
         if getattr(fast, entry)(*args, **kwargs) != fast.DECLINED:
-            report_path("grid", path, reason=reason, cpu_path=FAST)
+            report_path("grid", path, reason=reason, cpu_path=FAST, **fields)
             return None
         cpu_path = REF
     elif path == ROUTED and entry in _GRID_ENTRIES:
         cpu_path = REF1
     else:
         cpu_path = REF
-    report_path("grid", path, reason=reason, cpu_path=cpu_path)
+    report_path("grid", path, reason=reason, cpu_path=cpu_path, **fields)
     return impl("grid", entry, cpu_path)(*args, **kwargs)
 
 
+def _rest_on_cpu(call, row, reason, fields):
+    """Run the rows ``[row, n_time * n_baseline)`` of a degrid call on the CPU
+    path, on the caller's arrays: as at most two calls of whole slices, the
+    rest of ``row``'s time from its baseline on, then the later times (each
+    sample of the degrid is independent of the others). Each is reported as
+    the call's path ``"gpu"``, with ``reason``, ``cpu_from_row`` and
+    ``fields``."""
+    n_time, n_baseline = call.uvw.shape[:2]
+    t, b = divmod(row, n_baseline)
+    pieces = []
+    if b:
+        pieces.append((slice(t, t + 1), slice(b, None)))
+        t += 1
+    if t < n_time:
+        pieces.append((slice(t, None), slice(None)))
+    for times, baselines in pieces:
+        args = (
+            call.grid,
+            call.vis[times, baselines],
+            call.uvw[times, baselines],
+            call.frequency_coord,
+            call.frequency_map,
+            call.time_map[times],
+            call.pol_map,
+            call.cgk_1D,
+            call.n_uv,
+            call.delta_lm,
+            call.support,
+            call.oversampling,
+            call.interpolation,
+            call.threads,
+        )
+        _on_cpu(call.entry, args, {}, GPU, reason, cpu_from_row=row, **fields)
+
+
 # ---------------------------------------------------------------------------------------------- the GPU
+#: The fewest samples that a chunk is shrunk to (or ``CHUNK_SAMPLES``, when
+#: smaller) before a call that does not fit in the device memory is routed.
+MIN_CHUNK_SAMPLES = 2**16
+#: A group's box of grid cells spans whole bands of ``BAND`` grid rows (u)
+#: and whole tile columns of ``TILE_V`` grid columns (v).
+BAND, TILE_V = 8, 4
+
+_THREADS = 128  # per block of the kernels (their __launch_bounds__)
+_BLOCKS_PER_SM = 8  # of the extents pass, whose threads loop over their samples
+_PRELUDE = "exact_fp.cuh"
+_FLAG_NAN, _FLAG_TABLE = 0, 1  # the flags of cuda/grid_exact.cu
+_SPEED_OF_LIGHT = 299792458.0  # the reference's c (anti_alias_degrid.cpp:29)
+_POOL_ALIGNMENT = 512  # CuPy's memory pool rounds every allocation up to it
+_PART = {_C64: _F32, _C128: _F64}  # the type of a complex dtype's parts
+_TYPE = {_F32: "float", _F64: "double"}
+_logged = set()
+
+
+def _aligned(nbytes):
+    return -(-nbytes // _POOL_ALIGNMENT) * _POOL_ALIGNMENT
+
+
+def _log_once(key, message, *args):
+    if key not in _logged:
+        _logged.add(key)
+        _logger.warning(message, *args)
+
+
+def _launch(kernel, blocks, args):
+    """One launch of ``kernel`` on the current stream (a module function, so
+    that tests can make a launch fail)."""
+    kernel((blocks,), (_THREADS,), args)
+
+
+def _fields(stats):
+    """The trace fields of a call that the GPU ran, from its ``stats``."""
+    fields = {"init_s": stats.get("open_s", 0.0) + stats.get("module_s", 0.0)}
+    for key in ("device_s", "versions", "chunks", "box_bytes", "device_bytes"):
+        if key in stats:
+            fields[key] = stats[key]
+    return fields
+
+
 def _run(call):
     """Run on the GPU a call that ``_bind`` took and ``_routing`` kept there.
 
-    The seam of the device run (the extents pass, the box of grid cells that
-    the call reaches, the kernels of ``cuda/grid_exact.cu`` and the
-    write-back), which the lane's next steps fill in. No registry row selects
-    this module until then, and a direct call that the GPU would run raises
-    ``NotImplementedError`` before it touches an array.
+    The call holds the device lock while it runs; when another call holds it,
+    it runs on the CPU path instead (``"routed"``, reason ``"device_busy"``:
+    the CPU path gives the GPU's bits). The device's part may end early (see
+    the module docstring): then, with the lock released, the CPU path runs
+    the whole call (``"does not fit"``, ``"nan"``, ``"table"``), or the rows
+    that the GPU has not written (``cpu_from_row``). The grid and uv entries
+    have no device run yet (lane l2, step 3): they raise
+    ``NotImplementedError`` before the device is opened.
     """
-    raise NotImplementedError(
-        f"grid=gpu: {call.entry} has no device run yet (cuda/grid_exact.cu)"
-    )
+    if call.entry != "anti_alias_degrid":
+        raise NotImplementedError(
+            f"grid=gpu: {call.entry} has no device run yet (cuda/grid_exact.cu)"
+        )
+    stats = {}
+    t0 = time.perf_counter()
+    try:
+        device = _runtime.require_device()
+    finally:
+        stats["open_s"] = time.perf_counter() - t0
+    with _runtime.claim(device, "grid") as held:
+        if held:
+            report_path("grid", GPU, **_fields(stats))
+            try:
+                with device.cp.cuda.Device(device.id), device.stream:
+                    rest = _Degridder(device, call, stats).run()
+            finally:
+                report_path("grid", GPU, **_fields(stats))
+    if not held:
+        return _on_cpu(call.entry, call.args, call.kwargs, ROUTED, _runtime.DEVICE_BUSY)
+    if rest is not None:
+        path, reason, row = rest
+        if row is None:
+            return _on_cpu(call.entry, call.args, call.kwargs, path, reason)
+        _rest_on_cpu(call, row, reason, _fields(stats))
+    return None
+
+
+class _Device:
+    """What the GPU runs of a call that it takes: the device's work on the
+    call's arrays, shared by the gridder and the degridder.
+
+    The extents pass places every sample as the reference does and finds,
+    per group (a time plane and a channel plane of the grid that the call's
+    samples reach, dense-indexed), the first and last grid rows and columns
+    of its stencil centres. Each group's box is its polarization planes of
+    the grid cells that its stencils reach, widened to whole bands
+    (``BAND``) and tile columns (``TILE_V``); the boxes are copied up from
+    the caller's grid plane by plane (``memcpy2DAsync``), reading it only.
+    Host and device memory are copied by the CUDA runtime on the device's
+    stream, the device's into CuPy arrays, the host's from and into the
+    caller's arrays (as their bytes: misaligned arrays need no copy).
+    """
+
+    def __init__(self, device, call, stats):
+        self.device, self.cp, self.call, self.stats = device, device.cp, call, stats
+        self.runtime = device.cp.cuda.runtime
+        self.stream = device.stream
+        stats.update(versions=device.versions, chunks=0, box_bytes=0, device_bytes=0)
+        n_time, n_baseline, self.n_chan, self.n_pol = call.shape
+        self.rows = n_time * n_baseline  # (time, baseline) rows, in C order
+        self.m_u, self.m_v = call.grid.shape[3:]
+        self.buffers = {}  # the call's device arrays, freed at its end
+        t_planes, t_group = np.unique(call.time_map, return_inverse=True)
+        c_planes, c_group = np.unique(call.frequency_map, return_inverse=True)
+        self.t_planes, self.c_planes = t_planes, c_planes
+        self.n_groups = t_planes.size * c_planes.size
+        self.host = {
+            "t_group": t_group.astype(np.int32),
+            "c_group": c_group.astype(np.int32),
+            # The reference's uv scales (anti_alias_degrid.cpp:35-39), the
+            # same operations in the same order.
+            "scale_u": -(call.frequency_coord * call.dl * self.m_u) / _SPEED_OF_LIGHT,
+            "scale_v": -(call.frequency_coord * call.dm * self.m_v) / _SPEED_OF_LIGHT,
+            "table": call.cgk_1D,
+        }
+        self.uvw_rows = call.uvw.reshape(self.rows, 3, copy=False)
+
+    def chunk_rows(self, samples):
+        """The rows of a chunk of at most ``samples`` samples (one at least)."""
+        return min(self.rows, max(1, samples // self.n_chan))
+
+    def empty(self, name, shape, dtype):
+        """A new device array of the call, kept as ``buffers[name]``."""
+        array = self.buffers[name] = self.cp.empty(shape, dtype)
+        return array
+
+    def up(self, device_array, host):
+        """Copy the C-contiguous host array ``host`` into ``device_array``."""
+        self.runtime.memcpyAsync(
+            device_array.data.ptr,
+            host.ctypes.data,
+            host.nbytes,
+            self.runtime.memcpyHostToDevice,
+            self.stream.ptr,
+        )
+
+    def down(self, host, device_array):
+        """Copy ``device_array`` into the C-contiguous host array ``host``,
+        and wait for it."""
+        self.runtime.memcpyAsync(
+            host.ctypes.data,
+            device_array.data.ptr,
+            host.nbytes,
+            self.runtime.memcpyDeviceToHost,
+            self.stream.ptr,
+        )
+        self.stream.synchronize()
+
+    def upload(self, name, host):
+        """A device copy of ``host``, kept as ``buffers[name]``."""
+        array = self.empty(name, host.shape, host.dtype)
+        self.up(array, host)
+        return array
+
+    def tables(self):
+        """The call's small tables on the device (``O(n_time + n_chan)``)."""
+        for name, host in self.host.items():
+            self.upload(name, host)
+
+    def extents(self, kernel, rows):
+        """``(u min, u max, v min, v max)`` of the stencil centres of each
+        group, ``(n_groups, 4)`` int32 (``u max`` -1 for a group without a
+        placed sample), from the extents pass in chunks of ``rows`` rows.
+        With one chunk, the call's uvw stays on the device
+        (``buffers["uvw"]``)."""
+        b, i32, i64 = self.buffers, np.int32, np.int64
+        initial = np.array([_INT_MAX, -1, _INT_MAX, -1], np.int32)
+        ext = self.upload("ext", np.tile(initial, self.n_groups))
+        n_chan, n_baseline = self.n_chan, self.call.uvw.shape[1]
+        for r0 in range(0, self.rows, rows):
+            r1 = min(self.rows, r0 + rows)
+            uvw = self.upload("uvw", self.uvw_rows[r0:r1])
+            samples = (r1 - r0) * n_chan
+            blocks = min(-(-samples // _THREADS), _BLOCKS_PER_SM * self.device.sm_count)
+            _launch(
+                kernel,
+                blocks,
+                (
+                    uvw,
+                    b["scale_u"],
+                    b["scale_v"],
+                    i32(n_chan),
+                    i32(n_baseline),
+                    i64(r0),
+                    i64(samples),
+                    i32(self.m_u),
+                    i32(self.m_v),
+                    b["t_group"],
+                    b["c_group"],
+                    i32(self.c_planes.size),
+                    ext,
+                ),
+            )
+        if r1 - r0 < self.rows:
+            del b["uvw"]
+        host = np.empty(4 * self.n_groups, np.int32)
+        self.down(host, ext)
+        return host.reshape(self.n_groups, 4)
+
+    def boxes(self, ext):
+        """The groups' boxes: ``(groups, box_bytes)``, where ``groups`` is
+        ``(n_groups, 5)`` int64, per group the element offset of its first
+        plane in the box, the elements per plane, its first grid row and
+        column, and its columns (zeros for a group without a placed
+        sample)."""
+        support, sc = self.call.support, self.call.support // 2
+        umin, umax, vmin, vmax = ext.astype(np.int64).T
+        live = umax >= 0
+        u0 = np.where(live, (umin - sc) // BAND * BAND, 0)
+        u1 = np.where(
+            live, np.minimum(self.m_u, -(-(umax - sc + support) // BAND) * BAND), 0
+        )
+        v0 = np.where(live, (vmin - sc) // TILE_V * TILE_V, 0)
+        v1 = np.where(
+            live, np.minimum(self.m_v, -(-(vmax - sc + support) // TILE_V) * TILE_V), 0
+        )
+        cols = v1 - v0
+        plane = (u1 - u0) * cols
+        sizes = self.n_pol * plane
+        base = np.cumsum(sizes) - sizes
+        groups = np.ascontiguousarray(np.stack([base, plane, u0, v0, cols], axis=1))
+        return groups, int(sizes.sum()) * self.call.grid.itemsize
+
+    def upload_box(self, box, groups):
+        """Copy each group's box up from the caller's grid, plane by plane."""
+        grid = self.call.grid
+        item, (m_chan, m_pol, m_u, m_v) = grid.itemsize, grid.shape[1:]
+        n_cplanes, source = self.c_planes.size, grid.ctypes.data
+        for g, (base, plane, u0, v0, cols) in enumerate(groups.tolist()):
+            if plane == 0:
+                continue
+            t_plane = int(self.t_planes[g // n_cplanes])
+            c_plane = int(self.c_planes[g % n_cplanes])
+            for p in range(self.n_pol):
+                first = (
+                    ((t_plane * m_chan + c_plane) * m_pol + p) * m_u + u0
+                ) * m_v + v0
+                self.runtime.memcpy2DAsync(
+                    box.data.ptr + (base + p * plane) * item,
+                    cols * item,
+                    source + first * item,
+                    m_v * item,
+                    cols * item,
+                    plane // cols,
+                    self.runtime.memcpyHostToDevice,
+                    self.stream.ptr,
+                )
+
+    def does_not_fit(self, row):
+        """The end of a call whose next chunk does not fit: ``"routed"`` before
+        any row is written (``row`` None), else the rows from ``row`` on to
+        the CPU path."""
+        _log_once(
+            "does not fit",
+            "grid=gpu: a call does not fit in the device memory that is free and "
+            "that %s allows; it runs on the CPU path (logged once)",
+            _runtime.LIMIT_ENV,
+        )
+        if row is None:
+            return ROUTED, "does not fit", None
+        return GPU, "does not fit", row
+
+
+class _Degridder(_Device):
+    """One ``anti_alias_degrid`` call on the GPU: the extents pass, the box,
+    then the rows in chunks, each one's uvw and visibilities up, the kernel,
+    its flags and the visibilities down. A flag (a NaN result, a kernel
+    table index past the end) leaves its chunk unwritten, and the CPU path
+    runs the rows from it on; so does an allocation that fails in a later
+    chunk, while one before the first chunk routes the call."""
+
+    def __init__(self, device, call, stats):
+        super().__init__(device, call, stats)
+        self.vis_part = _PART[call.vis.dtype]
+        self.vis_rows = call.vis.reshape(
+            self.rows, self.n_chan * self.n_pol, copy=False
+        )
+        self.rows_written = 0  # rows whose visibilities are written back
+        self.copying = None  # the rows (first, end) being copied back
+
+    def names(self):
+        """The kernels of the call's signature (``cuda/grid_exact.cu``)."""
+        call = self.call
+        interpolation = 1 if call.interpolation == _LINEAR else 0
+        g, v = _TYPE[_PART[call.grid.dtype]], _TYPE[self.vis_part]
+        return (
+            f"extents<{call.support}>",
+            f"degrid<{g}, {v}, {interpolation}, {call.support}, {self.n_pol}>",
+        )
+
+    def run(self):
+        """None: the GPU wrote every row; else ``(path, reason, row)``: the
+        CPU path runs the call as given (``row`` None; ``path`` ``"routed"``
+        or ``"declined"``), or the rows from ``row`` on (``path`` ``"gpu"``).
+        A CUDA error raises ``RuntimeError`` with ``rows_written``."""
+        names = self.names()
+        t0 = time.perf_counter()
+        functions = self.device.module("grid_exact", names, prelude=_PRELUDE)
+        self.stats["module_s"] = time.perf_counter() - t0
+        try:
+            return self._run(functions[names[0]], functions[names[1]])
+        except BaseException as e:
+            _runtime.clear_frames(e)  # a kept exception must not keep the buffers
+            error = e
+            if isinstance(e, self.device.errors):
+                error = RuntimeError(f"grid=gpu: CUDA error: {e}")
+            error.rows_written = self.rows_written
+            note = (
+                f"grid=gpu: anti_alias_degrid wrote the visibilities of its first "
+                f"{self.rows_written} of {self.rows} rows (time x baseline, in C "
+                "order); the later rows are unchanged"
+            )
+            if self.copying is not None:
+                first, end = self.copying
+                note += (
+                    f", except rows {first} to {end - 1}, which may be written in part"
+                )
+            error.add_note(note)
+            if error is e:
+                raise
+            raise error from e
+        finally:
+            self.buffers.clear()
+            self.device.pool.free_all_blocks()
+            self.stats["call_s"] = time.perf_counter() - t0
+            self.stats["device_s"] = self.stats["call_s"] - self.stats["module_s"]
+
+    def _run(self, extents, degrid):
+        oom = self.cp.cuda.memory.OutOfMemoryError
+        try:
+            self.tables()
+            ext = self.extents(extents, self.chunk_rows(CHUNK_SAMPLES))
+            groups, box_bytes = self.boxes(ext)
+            self.stats["box_bytes"] = box_bytes
+            if box_bytes == 0:
+                return None  # no sample is placed: nothing is written
+            rows = self._plan(box_bytes)
+            if rows is None:
+                return self.does_not_fit(None)
+            self.upload("groups", groups)
+            part = _PART[self.call.grid.dtype]
+            box = self.empty("box", box_bytes // part.itemsize, part)  # (re, im)
+            self.upload_box(box, groups)
+            self.empty("flags", 2, np.uint32)
+        except oom:
+            return self.does_not_fit(None)
+        held = sum(_aligned(a.nbytes) for a in self.buffers.values())
+        self.stats["device_bytes"] = held + self._chunk_bytes(rows)
+        return self._chunks(degrid, rows)
+
+    def _chunk_bytes(self, rows):
+        """The device bytes of a chunk's buffers."""
+        uvw = 0 if "uvw" in self.buffers else _aligned(24 * rows)
+        vis = rows * self.n_chan * self.n_pol * 2 * self.vis_part.itemsize
+        return uvw + _aligned(vis)
+
+    def _plan(self, box_bytes):
+        """The rows of a chunk: the most of ``CHUNK_SAMPLES``, halved down to
+        ``MIN_CHUNK_SAMPLES`` (or ``CHUNK_SAMPLES``, when smaller), whose
+        buffers fit beside the box, once the call's resident uvw (when one
+        chunk does not fit) and then the GPU kernels' caches
+        (``Device.reclaim``, once) are given up; None if none fits."""
+        device = self.device
+        largest = self.chunk_rows(CHUNK_SAMPLES)
+        # the box, the group table and the flags, then a chunk's buffers
+        call_bytes = _aligned(box_bytes) + _aligned(40 * self.n_groups) + _aligned(8)
+
+        def fits(rows):
+            return call_bytes + self._chunk_bytes(rows) <= available
+
+        available, _ = device.available()
+        if not fits(largest) and "uvw" in self.buffers:
+            del self.buffers["uvw"]
+            available, _ = device.available()
+        if not fits(largest) and device.reclaim():
+            available, _ = device.available()
+        samples, least = CHUNK_SAMPLES, min(MIN_CHUNK_SAMPLES, CHUNK_SAMPLES)
+        while not fits(self.chunk_rows(samples)):
+            if samples <= least:
+                return None
+            samples = max(samples // 2, least)
+        return self.chunk_rows(samples)
+
+    def _chunk_buffers(self, first, end):
+        """The device uvw and visibilities of the rows ``[first, end)``: the
+        resident uvw's rows, or new arrays (a method, so that tests can make
+        an allocation fail)."""
+        if "uvw" in self.buffers and end - first == self.rows:
+            uvw = self.buffers["uvw"]
+        else:
+            uvw = self.cp.empty((end - first, 3), np.float64)
+            self.up(uvw, self.uvw_rows[first:end])
+        vis = self.cp.empty(
+            ((end - first) * self.n_chan * self.n_pol * 2,), self.vis_part
+        )
+        return uvw, vis
+
+    def _chunks(self, degrid, rows):
+        """Each chunk of ``rows`` rows on the GPU, in order (see the class)."""
+        call, b = self.call, self.buffers
+        i32, i64 = np.int32, np.int64
+        flags, raised = b["flags"], np.zeros(2, np.uint32)
+        oom = self.cp.cuda.memory.OutOfMemoryError
+        n_table = min(call.cgk_1D.size, _INT_MAX)
+        for k, first in enumerate(range(0, self.rows, rows)):
+            end = min(self.rows, first + rows)
+            try:
+                uvw, vis = self._chunk_buffers(first, end)
+            except oom:
+                return self.does_not_fit(first if k else None)
+            self.up(vis, self.vis_rows[first:end])
+            self.runtime.memsetAsync(flags.data.ptr, 0, flags.nbytes, self.stream.ptr)
+            samples = (end - first) * self.n_chan
+            _launch(
+                degrid,
+                -(-samples // _THREADS),
+                (
+                    b["box"],
+                    b["groups"],
+                    vis,
+                    uvw,
+                    b["scale_u"],
+                    b["scale_v"],
+                    i32(self.n_chan),
+                    i32(call.uvw.shape[1]),
+                    i64(first),
+                    i64(samples),
+                    i32(self.m_u),
+                    i32(self.m_v),
+                    b["t_group"],
+                    b["c_group"],
+                    i32(self.c_planes.size),
+                    b["table"],
+                    i32(n_table),
+                    i32(call.oversampling),
+                    flags,
+                ),
+            )
+            self.down(raised, flags)
+            self.stats["chunks"] = k + 1
+            if raised.any():
+                if raised[_FLAG_TABLE]:
+                    path, reason = DECLINED, "table"
+                else:
+                    path, reason = ROUTED, "nan"
+                if k == 0:
+                    return path, reason, None
+                return GPU, reason, first
+            self.copying = (first, end)
+            self.down(self.vis_rows[first:end], vis)
+            self.copying = None
+            self.rows_written = end
+            del uvw, vis
+        return None
