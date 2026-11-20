@@ -130,6 +130,45 @@ no copies of the visibilities, weights or uvw, at any alignment, no
 per-thread grids, and nothing is kept from one call to the next. The started
 threads' stacks and handles are not in these figures.
 
+Speed, measured on one machine (12 cores, 24 threads, AVX2), in one process,
+at the Cygnus benchmark's call shapes (631,260 samples of 2 polarizations, a
+4,800 x 4,800 grid, support 13, oversampling 10,000, linear interpolation),
+complex128 unless stated, the grid's pages already committed. The fast
+times are the best of 7 interleaved runs (the medians were up to 35 %
+higher at 6 threads or more); the reference's are its best of the same 7 at
+6 threads and a single run at one thread:
+
+* ``anti_alias_grid``: 0.139 s on one thread against the reference's
+  0.911 s, 0.048 s on 6 threads against its 0.276 s, 0.040 s on 12 and
+  0.051 s on 24. A complex64 grid: 0.133 s (0.847 s) and 0.049 s (0.224 s).
+  A complex64 ``vis_data``: 0.138 s, against 0.916 s for the reference,
+  which converts it. A fresh ``np.zeros`` grid, whose pages the call
+  commits: 0.151 s on one thread, 0.053 s on 6 (the reference: 0.263 s).
+* ``anti_alias_grid_uv_sampling``: 0.143 s (0.567 s) and 0.050 s on 6
+  threads (0.181 s).
+* ``anti_alias_degrid``: 0.127 s (0.223 s), 0.028 s on 6 threads (0.042 s)
+  and 0.016 s on 12 or 24.
+* Smaller kernels: support 9 (oversampling 300, linear) grids in 0.078 s
+  (0.457 s) and 0.032 s on 6 threads (0.139 s); support 7 (oversampling
+  100, nearest) in 0.056 s (0.293 s) and 0.028 s (0.095 s).
+* Small calls (support 9, 2 polarizations, medians of 21): 1,000 samples
+  take 0.13 to 0.16 ms, against 0.44 to 0.76 ms for the reference on one
+  thread; 90,000 samples on 6 threads take 7.3 ms when they fall on a few
+  cells near the grid's centre, against 393 ms for the reference (its
+  atomic additions contend), and 14.5 ms spread over the grid (40.2 ms).
+
+It gains little in these cases:
+
+* The degrid is 1.8 times faster on one thread and 1.5 times on 6.
+* More than 12 threads are no faster than 12.
+* Calls of few cell updates run on one thread (the cap above): 20,000
+  samples of support 9 on a few cells take 7.1 to 7.2 ms whatever
+  ``processing_function_threads`` is, against 13.9 ms for the reference on
+  one thread (66 ms on 6).
+* A declined call takes the reference's time, plus the checks.
+
+The generic instruction set was not timed.
+
 ``ISA`` is the instruction set of this process: ``"avx2"`` when the CPU has
 it, or ``"generic"`` (set ``ASTROVIPER_KERNELS_ISA=generic`` before the
 import to force it, for tests); both give the same bits. The extension's
