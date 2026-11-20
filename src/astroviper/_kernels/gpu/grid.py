@@ -144,14 +144,20 @@ from astroviper._kernels._switch import impl, report_path
 from astroviper._kernels.gpu import _runtime
 
 __all__ = [
+    "BAND",
+    "BATCH",
     "CHUNK_SAMPLES",
     "DECLINED",
     "DEFAULT_MIN_UPDATES",
+    "FOLD_PIECE",
     "GPU",
     "MIN_CHUNK_SAMPLES",
     "MIN_UPDATES_ENV",
     "ROUTED",
+    "SPLIT_ENTRIES",
     "S_MAX",
+    "U",
+    "WINDOW_ENTRIES",
     "anti_alias_degrid",
     "anti_alias_grid",
     "anti_alias_grid_uv_sampling",
@@ -598,10 +604,29 @@ def _rest_on_cpu(call, row, reason, fields):
 #: smaller) before a call that does not fit in the device memory is routed.
 MIN_CHUNK_SAMPLES = 2**16
 #: A group's box of grid cells spans whole bands of ``BAND`` grid rows (u)
-#: and whole tile columns of ``TILE_V`` grid columns (v).
+#: and whole tile columns of ``TILE_V`` grid columns (v); the gridder's
+#: write-back copies the runs of non-empty tile columns of each band.
 BAND, TILE_V = 8, 4
+#: The gridder's tiles: ``TILE_U`` grid rows by 4 columns (2 or 4
+#: polarizations, two planes per block) or by 8 (one polarization).
+TILE_U = 4
+#: A tile of at least ``SPLIT_ENTRIES`` keys (samples whose stencils touch
+#: it) is two work items, its real and its imaginary words, which run on two
+#: multiprocessors (anti_alias_grid; the uv sampling grid has real words only).
+SPLIT_ENTRIES = 4096
+#: A work item's keys run in launch windows of at most ``WINDOW_ENTRIES``
+#: (window k of every item in launch k), which bounds a launch's time.
+WINDOW_ENTRIES = 2**16
+#: The tile kernel stages ``BATCH`` keys at a time in shared memory and
+#: unrolls its loop over them by ``U``.
+BATCH, U = 128, 4
+#: The normalization terms are copied to the host and added there in pieces
+#: of at most ``FOLD_PIECE`` terms (one reused buffer of 8 * FOLD_PIECE bytes).
+FOLD_PIECE = 2**16
 
 _THREADS = 128  # per block of the kernels (their __launch_bounds__)
+_WARP = 32  # threads per block of the tile kernel (TILE_U x 4 x 2 or x 8 x 1)
+_SAMPLE_BITS = 20  # the sample field of a tile key (cuda/grid_exact.cu)
 _BLOCKS_PER_SM = 8  # of the extents pass, whose threads loop over their samples
 _PRELUDE = "exact_fp.cuh"
 _FLAG_NAN, _FLAG_TABLE = 0, 1  # the flags of cuda/grid_exact.cu
@@ -622,16 +647,27 @@ def _log_once(key, message, *args):
         _logger.warning(message, *args)
 
 
-def _launch(kernel, blocks, args):
-    """One launch of ``kernel`` on the current stream (a module function, so
-    that tests can make a launch fail)."""
-    kernel((blocks,), (_THREADS,), args)
+def _launch(kernel, blocks, args, threads=_THREADS):
+    """One launch of ``kernel`` on the current stream, ``blocks`` an int or a
+    tuple (a module function, so that tests can make a launch fail)."""
+    kernel(blocks if isinstance(blocks, tuple) else (blocks,), (threads,), args)
+
+
+def _item_order(cost):
+    """The order in which the gridder's work items run: heaviest first (by
+    ``cost``, keys x words), ties in tile order (a module function, so that
+    tests can reorder the items, which changes no bit)."""
+    return np.argsort(-cost, kind="stable")
+
+
+_TRACED = ("device_s", "versions", "chunks", "box_bytes", "device_bytes")
+_TRACED += ("items", "launches", "busiest_entries")
 
 
 def _fields(stats):
     """The trace fields of a call that the GPU ran, from its ``stats``."""
     fields = {"init_s": stats.get("open_s", 0.0) + stats.get("module_s", 0.0)}
-    for key in ("device_s", "versions", "chunks", "box_bytes", "device_bytes"):
+    for key in _TRACED:
         if key in stats:
             fields[key] = stats[key]
     return fields
@@ -645,14 +681,9 @@ def _run(call):
     the CPU path gives the GPU's bits). The device's part may end early (see
     the module docstring): then, with the lock released, the CPU path runs
     the whole call (``"does not fit"``, ``"nan"``, ``"table"``), or the rows
-    that the GPU has not written (``cpu_from_row``). The grid and uv entries
-    have no device run yet (lane l2, step 3): they raise
-    ``NotImplementedError`` before the device is opened.
+    that the GPU has not written (``cpu_from_row``, the degrid only).
     """
-    if call.entry != "anti_alias_degrid":
-        raise NotImplementedError(
-            f"grid=gpu: {call.entry} has no device run yet (cuda/grid_exact.cu)"
-        )
+    worker = _Degridder if call.entry == "anti_alias_degrid" else _Gridder
     stats = {}
     t0 = time.perf_counter()
     try:
@@ -664,7 +695,7 @@ def _run(call):
             report_path("grid", GPU, **_fields(stats))
             try:
                 with device.cp.cuda.Device(device.id), device.stream:
-                    rest = _Degridder(device, call, stats).run()
+                    rest = worker(device, call, stats).run()
             finally:
                 report_path("grid", GPU, **_fields(stats))
     if not held:
@@ -823,8 +854,10 @@ class _Device:
         groups = np.ascontiguousarray(np.stack([base, plane, u0, v0, cols], axis=1))
         return groups, int(sizes.sum()) * self.call.grid.itemsize
 
-    def upload_box(self, box, groups):
-        """Copy each group's box up from the caller's grid, plane by plane."""
+    def upload_box(self, box, groups, stream=None):
+        """Copy each group's box up from the caller's grid, plane by plane, on
+        ``stream`` (default the device's)."""
+        stream = self.stream if stream is None else stream
         grid = self.call.grid
         item, (m_chan, m_pol, m_u, m_v) = grid.itemsize, grid.shape[1:]
         n_cplanes, source = self.c_planes.size, grid.ctypes.data
@@ -845,7 +878,7 @@ class _Device:
                     cols * item,
                     plane // cols,
                     self.runtime.memcpyHostToDevice,
-                    self.stream.ptr,
+                    stream.ptr,
                 )
 
     def does_not_fit(self, row):
@@ -1054,3 +1087,469 @@ class _Degridder(_Device):
             self.rows_written = end
             del uvw, vis
         return None
+
+
+_side_streams = {}  # device id -> the gridder's second stream
+
+
+def _side_stream(device):
+    """The gridder's second stream on ``device``, for the box upload and the
+    normalization terms' copies to the host (made at its first call)."""
+    stream = _side_streams.get(device.id)
+    if stream is None:
+        with device.cp.cuda.Device(device.id):
+            stream = device.cp.cuda.Stream(non_blocking=True)
+        _side_streams[device.id] = stream
+    return stream
+
+
+def _ranks(group, n_groups, counts=None):
+    """``(rank, totals)``: for each element ``i`` the sum of ``counts`` (1
+    each by default) over the earlier elements of its group ``group[i]``, and
+    each of the ``n_groups`` groups' sum (int64)."""
+    if counts is None:
+        counts = np.ones(group.size, np.int64)
+    order = np.argsort(group, kind="stable")
+    ordered, sizes = group[order], counts[order]
+    before = np.cumsum(sizes) - sizes
+    first = np.ones(group.size, bool)
+    first[1:] = ordered[1:] != ordered[:-1]
+    rank = np.empty(group.size, np.int64)
+    rank[order] = before - np.maximum.accumulate(np.where(first, before, 0))
+    totals = np.zeros(n_groups, np.int64)
+    np.add.at(totals, group, counts)
+    return rank, totals
+
+
+class _Gridder(_Device):
+    """One ``anti_alias_grid`` or ``anti_alias_grid_uv_sampling`` call on the
+    GPU.
+
+    The extents pass and the groups' boxes are the degrid's. One box stays
+    on the device for the whole call (copied up on the side stream, behind
+    the first chunk's work), and every chunk adds into it, in order. Per
+    chunk of rows: uvw, the weights and the visibilities up; ``geometry``
+    (stencils, kernel values, data, normalization terms); ``tile_keys``,
+    their sort (``ndarray.sort``), ``tile_starts``, their sort and
+    ``tile_of``; on the host, the work items (heaviest first by
+    ``_item_order``, a tile of ``SPLIT_ENTRIES`` keys or more as two items,
+    its real and its imaginary words; windows of ``WINDOW_ENTRIES`` keys,
+    window k of every item in launch k); the tile kernel's launches; and,
+    while they run, the host adds the chunk's normalization terms into a
+    copy of the normalization (``FOLD_PIECE`` at a time, each word's terms
+    in the reference's order). A flag (a NaN the GPU would make, a kernel
+    table index past its end), or a NaN in the normalization's sums, ends
+    the call with nothing written, and the CPU path runs it whole. Otherwise
+    the box's runs (``BAND``-row bands x runs of tile columns with a
+    non-empty tile in the band) are copied into the caller's grid, and the
+    normalization last."""
+
+    def __init__(self, device, call, stats):
+        super().__init__(device, call, stats)
+        self.psf = call.entry == "anti_alias_grid_uv_sampling"
+        self.planes_per_block = min(self.n_pol, 2)
+        self.tile = (TILE_U, _WARP // (TILE_U * self.planes_per_block))
+        self.vis_part = _F64 if self.psf else _PART[call.vis.dtype]
+        self.weight_rows = call.weight.reshape(self.rows, -1, copy=False)
+        if not self.psf:
+            self.vis_rows = call.vis.reshape(self.rows, -1, copy=False)
+        chan_rank, n_cplane = _ranks(self.host["c_group"], self.c_planes.size)
+        self.host["chan_rank"] = chan_rank.astype(np.int32)
+        self.host["n_cplane"] = n_cplane.astype(np.int32)
+        self.n_cplane = n_cplane
+        # the normalization word (its flat index) of each (group, polarization)
+        m_chan, m_pol = call.grid.shape[1:3]
+        t, c = np.divmod(np.arange(self.n_groups), self.c_planes.size)
+        planes = (self.t_planes[t] * m_chan + self.c_planes[c]) * m_pol
+        self.words = (planes[:, None] + np.arange(self.n_pol)).reshape(-1)
+        self.side = _side_stream(device)
+        self.writing = False  # copying the results into the caller's arrays
+        stats.update(items=0, launches=0, busiest_entries=0)
+
+    def names(self):
+        """The kernels of the call's signature (``cuda/grid_exact.cu``)."""
+        call, (tu, tv) = self.call, self.tile
+        support, n_pol = call.support, self.n_pol
+        lookup = 1 if call.interpolation == _LINEAR else 0
+        g, v = _TYPE[_PART[call.grid.dtype]], _TYPE[self.vis_part]
+        psf = "true" if self.psf else "false"
+        pb = self.planes_per_block
+        return (
+            f"extents<{support}>",
+            f"geometry<{v}, {lookup}, {support}, {n_pol}, {psf}>",
+            f"tile_keys<{tu}, {tv}, {support}>",
+            "tile_starts",
+            "tile_of",
+            f"grid_tiles<{g}, {tu}, {tv}, {support}, {pb}, {psf}, {BATCH}, {U}>",
+        )
+
+    def run(self):
+        """None: the GPU wrote the call's results; else ``(path, reason,
+        None)``: the CPU path runs the call as given (``"routed"`` or
+        ``"declined"``). A CUDA error raises ``RuntimeError`` having written
+        nothing, unless it failed while the results were copied back (its
+        note says so)."""
+        names = self.names()
+        t0 = time.perf_counter()
+        functions = self.device.module("grid_exact", names, prelude=_PRELUDE)
+        self.stats["module_s"] = time.perf_counter() - t0
+        try:
+            return self._run([functions[name] for name in names])
+        except BaseException as e:
+            _runtime.clear_frames(e)  # a kept exception must not keep the buffers
+            try:
+                self.side.synchronize()  # its copies end before the buffers are freed
+            except self.device.errors:
+                pass
+            error = e
+            if isinstance(e, self.device.errors):
+                error = RuntimeError(f"grid=gpu: CUDA error: {e}")
+            if self.writing:
+                note = "failed while it copied its results back: part of grid may be written"
+            else:
+                note = "wrote nothing: grid and normalization are unchanged"
+            error.add_note(f"grid=gpu: {self.call.entry} {note}")
+            if error is e:
+                raise
+            raise error from e
+        finally:
+            self.buffers.clear()
+            self.device.pool.free_all_blocks()
+            self.stats["call_s"] = time.perf_counter() - t0
+            self.stats["device_s"] = self.stats["call_s"] - self.stats["module_s"]
+
+    def _run(self, kernels):
+        call = self.call
+        oom = self.cp.cuda.memory.OutOfMemoryError
+        try:
+            self.tables()
+            ext = self.extents(kernels[0], self.chunk_rows(CHUNK_SAMPLES))
+            groups, box_bytes = self.boxes(ext)
+            self.stats["box_bytes"] = box_bytes
+            if box_bytes == 0:
+                return None  # no sample is placed: the reference writes nothing
+            self.gt = self._tile_table(groups)
+            self.upload("gt", self.gt)
+            part = _PART[call.grid.dtype]
+            box = self.empty("box", box_bytes // part.itemsize, part)  # (re, im)
+            flags = self.empty("flags", 2, np.uint32)
+            self.runtime.memsetAsync(flags.data.ptr, 0, flags.nbytes, self.stream.ptr)
+            allocated = self.cp.cuda.Event(disable_timing=True)
+            allocated.record(self.stream)
+            normalization = call.normalization.copy()  # its sums, committed last
+            touched = np.zeros(self.n_tiles, bool)  # the call's non-empty tiles
+            rows = self.chunk_rows(CHUNK_SAMPLES)
+            self.fold_buffer = np.empty(
+                min(FOLD_PIECE, rows * self.n_chan * self.n_pol)
+            )
+            for k, first in enumerate(range(0, self.rows, rows)):
+                box_upload = (groups, allocated) if k == 0 else None
+                self._chunk(
+                    kernels[1:],
+                    first,
+                    min(self.rows, first + rows),
+                    box,
+                    flags,
+                    box_upload,
+                    normalization,
+                    touched,
+                )
+                self.stats["chunks"] = k + 1
+            raised = np.zeros(2, np.uint32)
+            self.down(raised, flags)
+        except oom:
+            return self.does_not_fit(None)
+        if raised[_FLAG_TABLE]:
+            return DECLINED, "table", None
+        if raised[_FLAG_NAN] or np.isnan(normalization).any():
+            return ROUTED, "nan", None
+        self.writing = True
+        self._write_back(box, touched)
+        np.copyto(call.normalization, normalization)
+        self.writing = False
+        return None
+
+    def _tile_table(self, groups):
+        """The gridder's group table (``GT`` of ``cuda/grid_exact.cu``): the
+        degrid's ``groups`` and the rows, the first tile and the tile columns
+        of each group's box; sets ``n_tiles`` and ``tile_first``."""
+        base, plane, u0, v0, cols = groups.T
+        rows = np.where(cols > 0, plane // np.maximum(cols, 1), 0)
+        tu, tv = self.tile
+        tile_cols = -(-cols // tv)
+        tiles = -(-rows // tu) * tile_cols
+        self.tile_first = np.cumsum(tiles) - tiles
+        self.n_tiles = int(tiles.sum())
+        table = [base, plane, u0, v0, cols, rows, self.tile_first, tile_cols]
+        return np.ascontiguousarray(np.stack(table, axis=1), dtype=np.int64)
+
+    def _runs(self, first, end):
+        """``(row_base, runs)`` of the chunk of rows ``[first, end)``:
+        ``row_base`` per time from ``first // n_baseline``, the rows of the
+        chunk before that time's first row in its time plane less that row's
+        index in the chunk; ``runs`` per (group, polarization), its
+        normalization terms' first index (``term_base``), their number and
+        its word of the normalization (flat)."""
+        n_baseline = self.call.uvw.shape[1]
+        t0, t1 = first // n_baseline, (end - 1) // n_baseline + 1
+        times = np.arange(t0, t1, dtype=np.int64)
+        row0 = np.maximum(times * n_baseline, first) - first
+        rows = np.minimum((times + 1) * n_baseline, end) - first - row0
+        t_group = self.host["t_group"][t0:t1]
+        before, per_plane = _ranks(t_group, self.t_planes.size, rows)
+        lengths = np.repeat(
+            (per_plane[:, None] * self.n_cplane).reshape(-1), self.n_pol
+        )
+        return before - row0, (np.cumsum(lengths) - lengths, lengths, self.words)
+
+    def _chunk(self, kernels, first, end, box, flags, box_upload, sums, touched):
+        """Chunk ``[first, end)`` of rows on the GPU (see the class), the box
+        copied up first when ``box_upload`` is ``(groups, allocated)``."""
+        geometry, tile_keys, tile_starts, tile_of, grid_tiles = kernels
+        cp, call, b = self.cp, self.call, self.buffers
+        i32, i64 = np.int32, np.int64
+        n_chan, n_pol, support = self.n_chan, self.n_pol, call.support
+        n_baseline, n_cgroups = call.uvw.shape[1], i32(self.c_planes.size)
+        samples, chunk = (end - first) * n_chan, []
+
+        def array(shape, dtype, host=None):
+            chunk.append(cp.empty(shape, dtype))
+            if host is not None:
+                self.up(chunk[-1], host)
+            return chunk[-1]
+
+        if "uvw" in b and end - first == self.rows:
+            uvw = b["uvw"]
+        else:
+            uvw = array((end - first, 3), np.float64, self.uvw_rows[first:end])
+        weight = array(samples * n_pol, np.float64, self.weight_rows[first:end])
+        if self.psf:
+            vis = datum = weight  # the weights are the data, replaced in place
+        else:
+            vis = array(2 * samples * n_pol, self.vis_part, self.vis_rows[first:end])
+            datum = vis if self.vis_part is _F64 else array(vis.size, np.float64)
+        row_base, runs = self._runs(first, end)
+        term = array(samples * n_pol, np.float64)
+        centre = array(2 * samples, np.int32)
+        kern = array(2 * support * samples, np.float64)
+        blocks = -(-samples // _THREADS)
+        _launch(
+            geometry,
+            blocks,
+            (
+                uvw,
+                b["scale_u"],
+                b["scale_v"],
+                i32(n_chan),
+                i32(n_baseline),
+                i64(first),
+                i64(samples),
+                i32(self.m_u),
+                i32(self.m_v),
+                b["t_group"],
+                b["c_group"],
+                n_cgroups,
+                b["gt"],
+                b["table"],
+                i32(min(call.cgk_1D.size, _INT_MAX)),
+                i32(call.oversampling),
+                vis,
+                weight,
+                datum,
+                array(row_base.size, np.int64, row_base),
+                i64(first // n_baseline),
+                b["chan_rank"],
+                b["n_cplane"],
+                array(runs[0].size, np.int64, runs[0]),
+                centre,
+                kern,
+                term,
+                flags,
+            ),
+        )
+        terms_ready = cp.cuda.Event(disable_timing=True)
+        terms_ready.record(self.stream)
+        tu, tv = self.tile
+        n_keys = samples * (-(-(support - 1) // tu) + 1) * (-(-(support - 1) // tv) + 1)
+        keys = array(n_keys, np.uint64)
+        _launch(
+            tile_keys,
+            blocks,
+            (
+                centre,
+                i32(n_chan),
+                i32(n_baseline),
+                i64(first),
+                i64(samples),
+                b["t_group"],
+                b["c_group"],
+                n_cgroups,
+                b["gt"],
+                keys,
+            ),
+        )
+        keys.sort()
+        bound = min(n_keys, self.n_tiles) + 1  # the tiles' starts and the end
+        starts, count = array(bound, np.int32), array(1, np.uint32)
+        self.runtime.memsetAsync(starts.data.ptr, 0x7F, starts.nbytes, self.stream.ptr)
+        self.runtime.memsetAsync(count.data.ptr, 0, count.nbytes, self.stream.ptr)
+        _launch(tile_starts, -(-n_keys // _THREADS), (keys, i64(n_keys), starts, count))
+        starts.sort()  # the unused slots (0x7f7f7f7f) last
+        tiles = array(bound, np.int32)
+        _launch(tile_of, -(-bound // _THREADS), (keys, starts, count, tiles))
+        if box_upload is not None:
+            groups, allocated = box_upload
+            self.side.wait_event(allocated)
+            self.upload_box(box, groups, self.side)
+            box_ready = cp.cuda.Event(disable_timing=True)
+            box_ready.record(self.side)
+        n = np.zeros(1, np.uint32)
+        self.down(n, count)
+        n_tiles = int(n[0]) - 1
+        if n_tiles > 0:
+            host_starts, host_tiles = (
+                np.empty(n_tiles + 1, np.int32),
+                np.empty(n_tiles, np.int32),
+            )
+            self.down(host_starts, starts)
+            self.down(host_tiles, tiles)
+            touched[host_tiles] = True
+            items, launches = self._items(host_starts, host_tiles)
+            items = array(items.shape, np.int32, items)
+        if box_upload is not None:
+            self.stream.wait_event(box_ready)
+        held = sum(_aligned(a.nbytes) for a in [*b.values(), *chunk])
+        self.stats["device_bytes"] = max(self.stats["device_bytes"], held)
+        if n_tiles > 0:
+            offset, plane_groups = 0, n_pol // self.planes_per_block
+            for n_items in launches.tolist():
+                _launch(
+                    grid_tiles,
+                    (n_items, plane_groups),
+                    (
+                        box,
+                        b["gt"],
+                        keys,
+                        items[offset:],
+                        centre,
+                        kern,
+                        datum,
+                        i32(n_pol),
+                        flags,
+                    ),
+                    _WARP,
+                )
+                offset += n_items
+        self._fold(term, runs, terms_ready, sums)
+
+    def _items(self, starts, tiles):
+        """The chunk's work items, ``(items, launches)``: ``items`` an
+        ``(n, 4)`` int32 array of (first key, end key, tile, group << 2 |
+        words), words 1 the real parts, 2 the imaginary, 3 both, in launch
+        order; ``launches`` the number of items of each launch."""
+        first, end = starts[:-1].astype(np.int64), starts[1:].astype(np.int64)
+        entries = end - first
+        group = np.searchsorted(self.tile_first, tiles, side="right") - 1
+        if self.psf:
+            which, words = np.arange(tiles.size), np.ones(tiles.size, np.int64)
+        else:
+            split = entries >= SPLIT_ENTRIES
+            whole, hot = np.flatnonzero(~split), np.flatnonzero(split)
+            which = np.concatenate([whole, hot, hot])
+            words = np.repeat([3, 1, 2], [whole.size, hot.size, hot.size])
+        order = _item_order(entries[which] * np.where(words == 3, 2, 1))
+        which, words = which[order], words[order]
+        windows = -(-entries[which] // WINDOW_ENTRIES)
+        item = np.repeat(np.arange(which.size), windows)
+        window = np.arange(item.size) - np.repeat(np.cumsum(windows) - windows, windows)
+        launch_order = np.lexsort((item, window))
+        item, window = item[launch_order], window[launch_order]
+        tile = which[item]
+        lo = first[tile] + window * WINDOW_ENTRIES
+        hi = np.minimum(end[tile], lo + WINDOW_ENTRIES)
+        rows = np.stack([lo, hi, tiles[tile], group[tile] * 4 + words[item]], axis=1)
+        launches = np.bincount(window)
+        stats = self.stats
+        stats["items"] += int(which.size)
+        stats["launches"] += int(launches.size)
+        stats["busiest_entries"] = max(stats["busiest_entries"], int(entries.max()))
+        return np.ascontiguousarray(rows, dtype=np.int32), launches
+
+    def _fold(self, term, runs, ready, sums):
+        """Add the chunk's normalization terms (``term``, on the device) into
+        ``sums``, each word's run in order: copied to the host on the side
+        stream, once ``ready``, ``FOLD_PIECE`` at a time, then per run of a
+        piece ``h[0] = sum + h[0]; np.add.accumulate(h, out=h)``, whose adds
+        are sequential, the running sum first (as ``gpu/hogbom.py`` relies
+        on): the reference's adds in its order. NumPy's warnings of an
+        overflow or of inf - inf are not raised (the reference raises none;
+        a NaN sum makes the call the CPU path's)."""
+        starts, lengths, words = runs
+        live = lengths > 0
+        starts, ends, words = starts[live], (starts + lengths)[live], words[live]
+        flat = sums.reshape(-1)
+        piece_size = self.fold_buffer.size
+        self.side.wait_event(ready)
+        run = 0
+        for a in range(0, term.size, piece_size):
+            b = min(term.size, a + piece_size)
+            piece = self.fold_buffer[: b - a]
+            self.runtime.memcpyAsync(
+                piece.ctypes.data,
+                term.data.ptr + a * term.itemsize,
+                piece.nbytes,
+                self.runtime.memcpyDeviceToHost,
+                self.side.ptr,
+            )
+            self.side.synchronize()
+            with np.errstate(over="ignore", invalid="ignore"):
+                while run < starts.size and starts[run] < b:
+                    part = piece[max(a, starts[run]) - a : min(b, ends[run]) - a]
+                    part[0] = flat[words[run]] + part[0]
+                    np.add.accumulate(part, out=part)
+                    flat[words[run]] = part[-1]
+                    if ends[run] > b:
+                        break
+                    run += 1
+
+    def _write_back(self, box, touched):
+        """Copy the box's runs into the caller's grid: per group, plane, band
+        of ``BAND`` rows, and run of consecutive tile columns with a tile in
+        the band that a sample touched, one ``memcpy2DAsync``; then wait."""
+        grid, (tu, tv) = self.call.grid, self.tile
+        item, (m_chan, m_pol, m_u, m_v) = grid.itemsize, grid.shape[1:]
+        per_band, n_cplanes = BAND // tu, self.c_planes.size
+        for g, row in enumerate(self.gt.tolist()):
+            base, plane, u0, v0, cols, rows, tile0, tile_cols = row
+            if plane == 0:
+                continue
+            tile_rows = -(-rows // tu)
+            bands = -(-tile_rows // per_band)
+            mask = np.zeros((bands * per_band, tile_cols), bool)
+            mask[:tile_rows] = touched[tile0 : tile0 + tile_rows * tile_cols].reshape(
+                tile_rows, tile_cols
+            )
+            band = mask.reshape(bands, per_band, tile_cols).any(axis=1)
+            edges = np.diff(np.pad(band.view(np.int8), ((0, 0), (1, 1))), axis=1)
+            band_of, run_first = np.nonzero(edges == 1)
+            run_end = np.nonzero(edges == -1)[1]
+            plane0 = int(self.t_planes[g // n_cplanes]) * m_chan
+            plane0 = (plane0 + int(self.c_planes[g % n_cplanes])) * m_pol
+            for k, c0, c1 in zip(
+                band_of.tolist(), run_first.tolist(), run_end.tolist(), strict=True
+            ):
+                r0, r1 = k * BAND, min(rows, (k + 1) * BAND)
+                v_0, v_1 = c0 * tv, min(cols, c1 * tv)
+                for p in range(self.n_pol):
+                    cell = ((plane0 + p) * m_u + u0 + r0) * m_v + v0 + v_0
+                    self.runtime.memcpy2DAsync(
+                        grid.ctypes.data + cell * item,
+                        m_v * item,
+                        box.data.ptr + (base + p * plane + r0 * cols + v_0) * item,
+                        cols * item,
+                        (v_1 - v_0) * item,
+                        r1 - r0,
+                        self.runtime.memcpyDeviceToHost,
+                        self.stream.ptr,
+                    )
+        self.stream.synchronize()

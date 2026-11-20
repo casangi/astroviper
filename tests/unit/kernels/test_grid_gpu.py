@@ -46,8 +46,22 @@ the corpus's views included).
   device routes the call (``device_busy``); the memory pool holds nothing
   after a call; the trace line has the device's fields; and the PTX of every
   degrid signature is exact.
+* The grid and uv sampling entries on the GPU, through ``impl("grid", entry,
+  "gpu")`` (sections 10.1-10.3 and U3; the same skips): the random corpus,
+  each case in one dtype pair of its entry at 1, 6, 0 and -1 threads, the
+  cases that cover every support, oversampling, interpolation, polarization
+  count and grid, and the edge cases are ref1's bit for bit on
+  unsigned-integer views, on the GPU or, where ref1 makes a NaN, routed whole
+  to ref1; the hot spot's bits do not depend on the tile split, the launch
+  windows, the chunks or the order of the work items; chunks and the pieces
+  of the normalization's sums change no bit; a Taylor-term view changes only
+  its slice; complex64 visibilities are taken as they are, with ref1's bits
+  (U3); a 512 x 512 x 2 call of 50,000 samples is the GPU's in its trace
+  line; a busy device routes a call to ref1; the memory pool holds nothing
+  after a call; and the PTX of every grid and uv signature is exact.
 """
 
+import itertools
 import json
 import logging
 import re
@@ -1631,3 +1645,449 @@ def test_the_degrid_ptx_is_exact(arch):
     ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
     assert {"add.rn.f64", "mul.rn.f64", "sub.rn.f64", "div.rn.f64"} <= ops
     assert {"cvt.rn.f32.f64", "cvt.f64.f32"} <= ops
+
+
+# ---------------------------------------------------------------- the gridder on the GPU
+GRID_IDS = [f"{e}-{np.dtype(g).name}-{np.dtype(v).name}" for e, g, v in GRID_PAIRS]
+
+
+def test_grid_gpu_selects_the_modules_entries():
+    for entry in ENTRIES:
+        assert impl("grid", entry, "gpu") is getattr(gpu_grid, entry)
+
+
+def _parts(array):
+    """A complex array as its real parts' array (re, im interleaved)."""
+    array = np.ascontiguousarray(array)
+    return array.view(array.real.dtype) if array.dtype.kind == "c" else array
+
+
+def _check_grid(case, entry, grid_dtype, vis_dtype, threads):
+    """Grid ``case`` with ``impl("grid", entry, "gpu")`` at ``threads``
+    threads: every array of the call has the bits it has after ref1's call
+    (the inputs unchanged; grid and normalization written). Returns both
+    calls."""
+    call = case.call(entry, grid_dtype, vis_dtype, threads)
+    expected = case.call(entry, grid_dtype, vis_dtype, 1)
+    assert call.run(impl("grid", entry, "gpu")) is None
+    expected.run(REF1[entry])
+    got, want = call.arrays(), expected.arrays()
+    assert [name for name in want if not gc.same_bits(got[name], want[name])] == []
+    return call, expected
+
+
+def _made_nan(case, entry, grid_dtype, vis_dtype, expected):
+    """Whether ref1 wrote a NaN into grid or normalization over a value that
+    was not one."""
+    before = case.call(entry, grid_dtype, vis_dtype).values
+    return any(
+        bool(
+            (np.isnan(_parts(expected.values[n])) & ~np.isnan(_parts(before[n]))).any()
+        )
+        for n in gc.WRITTEN[entry]
+    )
+
+
+def _check_grid_path(reports, case, entry, grid_dtype, vis_dtype, expected):
+    """The GPU's (no reason), or routed whole to ref1 for its NaN when ref1
+    made one (the initial values here hold none). Returns the path."""
+    path, fields = _final(reports)
+    if _made_nan(case, entry, grid_dtype, vis_dtype, expected):
+        assert (path, fields) == ("routed", {"reason": "nan", "cpu_path": "ref1"})
+    else:
+        assert path == "gpu" and "reason" not in fields and fields["box_bytes"] > 0
+    return path
+
+
+def _check_grid_wrote(case, entry, grid_dtype, vis_dtype, expected):
+    """The call is not empty: ref1 changes the grid and the normalization."""
+    before = case.call(entry, grid_dtype, vis_dtype).values
+    for name in gc.WRITTEN[entry]:
+        assert not gc.same_bits(expected.values[name], before[name]), name
+
+
+#: The random corpus (``gc.gpu_corpus_case``, grids 64 x 64 and 129 x 130)
+#: for both grid entries, each case in one dtype pair of its entry (the pairs
+#: in turn, complex64 visibilities included: U3), so that the corpus compiles
+#: one module per case and entry rather than per pair.
+GRID_CORPUS = [
+    (seed, entry, *DTYPES[entry][seed % len(DTYPES[entry])])
+    for seed in range(len(DEGRID_CORPUS))
+    for entry in GRID_ENTRIES
+]
+
+
+@pytest.mark.parametrize("threads", THREADS)
+@pytest.mark.parametrize(
+    "seed, entry, grid_dtype, vis_dtype",
+    GRID_CORPUS,
+    ids=[
+        f"{s}-{e}-{np.dtype(g).name}-{np.dtype(v).name}" for s, e, g, v in GRID_CORPUS
+    ],
+)
+def test_the_grid_corpus_is_ref1_bit_for_bit(
+    on_gpu, seed, entry, grid_dtype, vis_dtype, threads
+):
+    case = DEGRID_CORPUS[seed]
+    _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, threads)
+    _check_grid_path(on_gpu, case, entry, grid_dtype, vis_dtype, expected)
+    _check_grid_wrote(case, entry, grid_dtype, vis_dtype, expected)
+
+
+#: Grid cases that cover each support, oversampling, interpolation and
+#: polarization count of the random corpus (grid-gpu section 10.1) on its
+#: grids (64 x 64, 129 x 130 and 512 x 512), with data that make no NaN, so
+#: that the GPU runs them all: (support, oversampling, interpolation, n_pol,
+#: plane, kind).
+GRID_COVER = [
+    (1, 3, 1, 1, (64, 64), "base"),
+    (2, 1, 0, 2, (129, 130), "zero_weights"),
+    (3, 100, 2, 4, (512, 512), "base"),
+    (5, 10000, -1, 2, (64, 64), "nan_heavy"),
+    (7, 3, 1, 4, (129, 130), "base"),
+    (8, 100, 0, 1, (512, 512), "zero_weights"),
+    (9, 10000, 1, 2, (129, 130), "base"),
+    (13, 1, -1, 4, (64, 64), "nan_heavy"),
+    (13, 10000, 1, 2, (512, 512), "base"),
+    (32, 100, 2, 1, (129, 130), "base"),
+    (32, 3, 1, 4, (64, 64), "zero_weights"),
+    (1, 10000, 0, 2, (512, 512), "nan_heavy"),
+]
+
+
+def _cover_case(index):
+    support, oversampling, interpolation, n_pol, plane, kind = GRID_COVER[index]
+    rng = np.random.default_rng(index)
+    rows = (int(rng.integers(1, 5)), int(rng.integers(5, 40)), int(rng.integers(1, 4)))
+    case = gc.random_case(
+        700 + index,
+        kind,
+        support=support,
+        oversampling=oversampling,
+        interpolation=interpolation,
+        plane=plane,
+        rows=(*rows, n_pol),
+        arange_pols=True,
+    )
+    if support == 1:  # the production-shaped table is all zero (its last cell)
+        case.cgk_1D = 0.5 + 0.5 * np.cos(np.linspace(0.0, 1.5, case.cgk_1D.size))
+    case.delta_lm = case.delta_lm * 1.0000123  # a uv scale whose order matters
+    return case
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+@pytest.mark.parametrize(
+    "index",
+    range(len(GRID_COVER)),
+    ids=[f"S{c[0]}-os{c[1]}-i{c[2]}-P{c[3]}-{c[4][0]}" for c in GRID_COVER],
+)
+def test_the_grid_covers_the_supports_oversamplings_and_lookups(on_gpu, index, entry):
+    case = _cover_case(index)
+    grid_dtype, vis_dtype = DTYPES[entry][index % len(DTYPES[entry])]
+    for threads in THREADS:
+        _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, threads)
+        assert (
+            _check_grid_path(on_gpu, case, entry, grid_dtype, vis_dtype, expected)
+            == "gpu"
+        )
+        _check_grid_wrote(case, entry, grid_dtype, vis_dtype, expected)
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+@pytest.mark.parametrize("name", list(gc.EDGE_CASES))
+def test_the_grid_edge_cases_are_ref1_bit_for_bit(
+    on_gpu, name, entry, grid_dtype, vis_dtype
+):
+    """Stencils on and over every edge, u and v NaN, infinite and 1e300,
+    offsets of half a cell with the shortest tables, weights 0, -0.0, NaN,
+    infinite, negative and subnormal, +-0 visibility parts, zero edge values
+    onto -0.0 cells, complex64 narrowing to infinities and subnormals,
+    initial grids and normalizations of -0.0, 5e-324, infinities and 1e308,
+    and the hot spot: ref1's bits, on the GPU or (where ref1 makes a NaN)
+    routed whole to ref1."""
+    case = gc.edge_case(name)
+    _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    _check_grid_path(on_gpu, case, entry, grid_dtype, vis_dtype, expected)
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_words_that_no_sample_adds_to_keep_their_bits(
+    on_gpu, entry, grid_dtype, vis_dtype
+):
+    """A grid and a normalization of -0.0, and polarization 1 skipped by
+    every sample (weights +-0): its normalization word stays -0.0 (its terms
+    are -0.0, which adds nothing), and so do its grid words, while
+    polarization 0 is gridded; ref1's bits."""
+    case = gc.edge_case("zero_vis")
+    case.grid[...] = complex(-0.0, -0.0)
+    case.normalization[...] = -0.0
+    signs = np.where(np.arange(case.weight.shape[1]) % 2, 0.0, -0.0)
+    case.weight[..., 1] = signs.reshape(1, -1, 1)
+    _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    assert _final(on_gpu)[0] == "gpu"
+    normalization = expected.values["normalization"]
+    assert (
+        np.signbit(normalization[..., 1]).all() and (normalization[..., 1] == 0).all()
+    )
+    assert (normalization[..., 0] > 0).all()
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_a_nan_the_gpu_would_make_reruns_the_whole_call_on_ref1(
+    on_gpu, resolved, entry
+):
+    """Infinite weights under zero kernel values: the flag discards the
+    GPU's work, and ref1 runs the call as given, with no warning from the
+    normalization's sums (inf - inf) on the host."""
+    case = gc.edge_case("weights")
+    call, expected = _check_grid(case, entry, C128, C128, 6)
+    assert _made_nan(case, entry, C128, C128, expected)
+    assert _final(on_gpu) == ("routed", {"reason": "nan", "cpu_path": "ref1"})
+    assert [(e, name) for e, name, _, _ in resolved] == [(entry, "ref1")]
+    assert _as_given(resolved[0], call)
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_the_hot_spot_bits_do_not_depend_on_splits_windows_chunks_or_order(
+    on_gpu, monkeypatch, entry
+):
+    """20,000 samples on the centre of a 128 x 128 grid (its busiest tile
+    holds all of them): the same bits, ref1's, for every SPLIT_ENTRIES (0,
+    4096, never), WINDOW_ENTRIES (7, 2**16), CHUNK_SAMPLES (2**10, 2**16,
+    2**20) and the work items reversed."""
+    case = gc.edge_case("hot_spot")
+    expected = case.call(entry)
+    expected.run(REF1[entry])
+    heaviest_first = gpu_grid._item_order
+    seen = {}
+    for split, window, chunk, reverse in itertools.product(
+        (0, 4096, 2**62), (7, 2**16), (2**10, 2**16, 2**20), (False, True)
+    ):
+        monkeypatch.setattr(gpu_grid, "SPLIT_ENTRIES", split)
+        monkeypatch.setattr(gpu_grid, "WINDOW_ENTRIES", window)
+        monkeypatch.setattr(gpu_grid, "CHUNK_SAMPLES", chunk)
+        order = (lambda cost: heaviest_first(cost)[::-1]) if reverse else heaviest_first
+        monkeypatch.setattr(gpu_grid, "_item_order", order)
+        call = case.call(entry)
+        assert call.run(impl("grid", entry, "gpu")) is None
+        _assert_written(entry, call, expected)
+        path, fields = _final(on_gpu)
+        assert path == "gpu" and fields["chunks"] == -(-20000 // chunk)
+        seen[split, window, chunk, reverse] = fields
+    busiest = seen[0, 2**16, 2**20, False]["busiest_entries"]
+    assert busiest == 20000  # every sample touches the centre's tile
+    for chunk in (2**10, 2**16, 2**20):
+        whole, split = seen[2**62, 2**16, chunk, False], seen[0, 2**16, chunk, False]
+        # anti_alias_grid splits every tile in two at SPLIT_ENTRIES = 0
+        assert split["items"] == whole["items"] * (
+            2 if entry == "anti_alias_grid" else 1
+        )
+        assert seen[0, 7, chunk, False]["launches"] > split["launches"]
+
+
+def _big_case():
+    """A 512 x 512 x 2 call of 50,000 samples (10 times x 1,250 baselines x 4
+    channels; support 13, oversampling 10000, linear), with up to 2 time and
+    3 channel planes."""
+    return gc.random_case(
+        512,
+        "base",
+        support=13,
+        oversampling=10000,
+        interpolation=1,
+        plane=(512, 512),
+        rows=(10, 1250, 4, 2),
+        arange_pols=True,
+    )
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_a_512_squared_call_of_50k_samples_runs_on_the_gpu(
+    device, floor_zero, no_fast, tmp_path, entry, grid_dtype, vis_dtype
+):
+    """Through the switch's traced call (``impl("grid", entry, "gpu")``):
+    ref1's bits, path ``"gpu"`` with the device's fields."""
+    case = _big_case()
+    call, expected = (
+        case.call(entry, grid_dtype, vis_dtype, 6),
+        case.call(entry, grid_dtype, vis_dtype, 1),
+    )
+    _switch._call_traced(
+        str(tmp_path),
+        "grid",
+        entry,
+        "gpu",
+        impl("grid", entry, "gpu"),
+        call.args,
+        call.kwargs,
+    )
+    expected.run(REF1[entry])
+    _assert_written(entry, call, expected)
+    (path,) = tmp_path.glob(f"kernels-{socket.gethostname()}-*.jsonl")
+    (line,) = (json.loads(text) for text in path.read_text().splitlines())
+    assert (line["impl"], line["path"], line["error"], line["chunks"]) == (
+        "gpu",
+        "gpu",
+        None,
+        1,
+    )
+    assert "reason" not in line and line["box_bytes"] > 0 and line["device_s"] > 0
+    assert line["items"] >= line["launches"] >= 1 and line["busiest_entries"] >= 1
+    assert line["init_s"] >= 0 and line["device_bytes"] > line["box_bytes"]
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_chunks_and_fold_pieces_change_no_bit(on_gpu, monkeypatch, entry):
+    """The 50,000-sample call in chunks of 2**12 samples (13 chunks, whose
+    normalization terms continue each word's sum), and with the terms added
+    in pieces of 7: ref1's bits."""
+    case = _big_case()
+    expected = case.call(entry)
+    expected.run(REF1[entry])
+    for chunk, piece in ((2**12, 2**16), (2**20, 7), (2**12, 7)):
+        monkeypatch.setattr(gpu_grid, "CHUNK_SAMPLES", chunk)
+        monkeypatch.setattr(gpu_grid, "FOLD_PIECE", piece)
+        call = case.call(entry)
+        assert call.run(impl("grid", entry, "gpu")) is None
+        _assert_written(entry, call, expected)
+        path, fields = _final(on_gpu)
+        assert path == "gpu" and fields["chunks"] == -(-50000 // chunk)
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_a_taylor_view_changes_only_its_slice(on_gpu, entry, grid_dtype, vis_dtype):
+    """The accumulation case (initial -0.0, 5e-324, infinities, 1e308) into
+    ``grid[:, 1:2]`` of a 3-term parent: the view gets ref1's bits, the rest
+    of the parent keeps its bytes."""
+    case = gc.edge_case("accumulation")
+    expected = case.call(entry, grid_dtype, vis_dtype)
+    expected.run(REF1[entry])
+    call = case.call(entry, grid_dtype, vis_dtype)
+    parent, call.values["grid"] = gc.taylor_view(call.values["grid"])
+    before = parent.copy()
+    assert call.run(impl("grid", entry, "gpu")) is None
+    assert _final(on_gpu)[0] == "gpu"
+    _assert_written(entry, call, expected)
+    m_chan = call.values["grid"].shape[1]
+    others = np.ones(parent.shape[1], bool)
+    others[m_chan : 2 * m_chan] = False
+    assert gc.same_bits(parent[:, others], before[:, others])
+
+
+@pytest.mark.parametrize("grid_dtype", [C128, C64])
+def test_complex64_visibilities_are_widened_exactly_on_the_gpu(on_gpu, grid_dtype):
+    """U3: anti_alias_grid takes complex64 visibilities as they are (no
+    copy, unchanged), with the bits of ref1 given them, which are those of
+    ref1 given their exact complex128 widening."""
+    entry, case = "anti_alias_grid", _cover_case(8)
+    call = case.call(entry, grid_dtype, C64, 6)
+    vis = call.values["vis_data"]
+    before = vis.copy()
+    assert call.run(impl("grid", entry, "gpu")) is None
+    assert _final(on_gpu)[0] == "gpu"
+    assert vis.dtype == C64 and gc.same_bits(vis, before)
+    for widened in (False, True):
+        expected = case.call(entry, grid_dtype, C64)
+        if widened:
+            expected.values["vis_data"] = expected.values["vis_data"].astype(C128)
+        expected.run(REF1[entry])
+        _assert_written(entry, call, expected)
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_a_grid_call_frees_its_device_memory_and_reports_its_work(
+    on_gpu, device, entry
+):
+    used = device.pool.used_bytes()
+    _check_grid(_cover_case(4), entry, C128, C128, 0)
+    assert device.pool.used_bytes() == used and device.pool.free_bytes() == 0
+    path, fields = _final(on_gpu)
+    assert path == "gpu" and set(fields) == {
+        "init_s",
+        "device_s",
+        "versions",
+        "chunks",
+        "box_bytes",
+        "device_bytes",
+        "items",
+        "launches",
+        "busiest_entries",
+    }
+    assert fields["chunks"] == 1 and fields["versions"] == device.versions
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_a_busy_device_routes_a_grid_call_to_ref1(on_gpu, resolved, device, entry):
+    """Another thread holds the device lock (P6): ref1 runs the call as
+    given, which is the GPU's bits."""
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with device.lock:
+            held.set()
+            release.wait(60)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(60)
+        _check_grid(_cover_case(4), entry, C64, C128, 6)
+    finally:
+        release.set()
+        holder.join()
+    assert on_gpu == [("grid", "routed", {"reason": "device_busy", "cpu_path": "ref1"})]
+    assert [(e, name) for e, name, _, _ in resolved] == [(entry, "ref1")]
+
+
+def _grid_signatures(supports):
+    """The kernels of every grid and uv sampling signature of ``supports``."""
+    names = ["tile_starts", "tile_of"]
+    names += [f"extents<{s}>" for s in supports]
+    names += [
+        f"geometry<{v}, {i}, {s}, {p}, {psf}>"
+        for v, psf in (("float", "false"), ("double", "false"), ("double", "true"))
+        for i in (0, 1)
+        for s in supports
+        for p in (1, 2, 4)
+    ]
+    names += [f"tile_keys<4, {tv}, {s}>" for tv in (4, 8) for s in supports]
+    names += [
+        f"grid_tiles<{g}, 4, {tv}, {s}, {pb}, {psf}, 128, 4>"
+        for g in ("float", "double")
+        for tv, pb in ((8, 1), (4, 2))
+        for s in supports
+        for psf in ("false", "true")
+    ]
+    return names
+
+
+def test_the_grid_kernels_ptx_constants_mirror_the_host():
+    """The host's tile, batch and key constants are the source's."""
+    source = _runtime.module_source("grid_exact")
+    assert f"#define SAMPLE_BITS {gpu_grid._SAMPLE_BITS}\n" in source
+    assert (gpu_grid.TILE_U, gpu_grid.BATCH, gpu_grid.U, gpu_grid._WARP) == (
+        4,
+        128,
+        4,
+        32,
+    )
+    assert gpu_grid.CHUNK_SAMPLES <= 2**gpu_grid._SAMPLE_BITS
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_grid_ptx_is_exact(arch):
+    """As the degrid's (``test_the_degrid_ptx_is_exact``), for every grid
+    and uv sampling signature of the supports ``PTX_SUPPORTS``: float adds
+    only ``add.rn.f32``, no ``.ftz``, ``fma``, ``mad`` or float ``abs``,
+    ``neg``, ``min`` or ``max``."""
+    ptx = ptx_audit.module_ptx(
+        "grid_exact",
+        _grid_signatures(PTX_SUPPORTS[arch]),
+        arch,
+        prelude="exact_fp.cuh",
+    )
+    assert ptx_audit.violations(ptx, allow=("div.rn.f64",), cvt=EXACT_CVT) == []
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "mul.rn.f64", "add.rn.f32", "cvt.rn.f32.f64"} <= ops
+    assert "cvt.f64.f32" in ops  # complex64 visibilities, widened exactly
