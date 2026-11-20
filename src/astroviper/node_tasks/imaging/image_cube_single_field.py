@@ -539,6 +539,7 @@ def image_cube_single_field(
     find_continuum_first_round_params=None,
     *,
     image_frequency_attrs,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Image one frequency chunk of a single-field cube and write it to disk.
@@ -1154,6 +1155,18 @@ def image_cube_single_field(
         distributed application's empty image): the task's image takes them, and
         its velocities are computed from their ``rest_frequency``, so every task's
         velocities match the image store's.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -1452,6 +1465,7 @@ def image_cube_single_field(
             clean_mask=clean_mask,
             auto_mask_params=auto_mask_params,
             task_id=task_id,
+            kernels=kernels,
             input_checked=True,
         )
 

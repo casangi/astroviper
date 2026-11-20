@@ -742,6 +742,7 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
             input_params.get("processing_function_threads", 1)
         ),
         "fft_backend": input_params.get("fft_backend", "pyfftw"),
+        "kernels": input_params.get("kernels"),
         "image_data_variables_keep": input_params.get(
             "image_data_variables_keep",
             [],
@@ -1124,6 +1125,7 @@ def residual_update_continuum_single_field(
     observed_visibility_grid_xds=None,
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
     calculate_auto_sensitivity: bool = False,
 ):
@@ -1421,6 +1423,18 @@ def residual_update_continuum_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         gridders' that sum times the kernel's stencil sums.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1698,6 +1712,7 @@ def residual_update_continuum_single_field(
         primary_beam_limit=primary_beam_limit,
         mvc_model_update_approximation=mvc_model_update_approximation,
         gridding_kernel_params=gridding_kernel_params,
+        kernels=kernels,
         input_checked=True,
     )
 
@@ -2672,6 +2687,7 @@ def _prepare_continuum_image(
             fft_backend=config["fft_backend"],
             complex_dtype=config["complex_dtype"],
             gridding_kernel=gridding_kernel,
+            kernels=config["kernels"],
         )
 
     if continuum_mode == "mfs" and residual_output_name not in img_xds:
@@ -2859,6 +2875,7 @@ def _prepare_continuum_image(
                 fft_backend=config["fft_backend"],
                 complex_dtype=config["complex_dtype"],
                 gridding_kernel=gridding_kernel,
+                kernels=config["kernels"],
             )
 
         # register name of data group
@@ -3170,6 +3187,7 @@ def _prepare_post_update_continuum_model_state(
             ),
             fft_backend=input_params.get("fft_backend", "pyfftw"),
             gridding_kernel_params=input_params.get("gridding_kernel_params"),
+            kernels=input_params.get("kernels"),
             input_checked=input_checked or input_params.get("input_checked", False),
         )
     elif continuum_mode == "mvc":
@@ -4300,6 +4318,7 @@ def model_update_continuum_single_field(
         write_back_deconvolver_residual=(
             input_params.get("cycle_acceleration", "none") == "conjugate_gradient"
         ),
+        kernels=input_params.get("kernels"),
         input_checked=True,
         product_config=input_params,
         hessian_cache=hessian_cache,

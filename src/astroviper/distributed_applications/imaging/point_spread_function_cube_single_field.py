@@ -34,6 +34,7 @@ def point_spread_function_cube_single_field(
     io_engine: str = "chunk",
     output_image_format: str = "zarr",
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """
@@ -228,6 +229,18 @@ def point_spread_function_cube_single_field(
         Options forwarded to :func:`graphviper.graph_tools.processes_with_mpi`
         when ``compute_backend="mpi"`` (e.g. ``max_workers``, ``chunksize``,
         ``reduce_in_pool``, ``progress_every``). Ignored for the Dask backend.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -475,6 +488,7 @@ def point_spread_function_cube_single_field(
     # group's weight, flag and uvw variables: VISIBILITY is never loaded.
     input_params["load_correlated_data"] = False
     input_params["io_engine"] = io_engine
+    input_params["kernels"] = kernels
     input_params["output_image_format"] = output_image_format
     input_params["data_group"] = next(iter(ps_xdt.values())).ds.attrs["data_groups"][
         processing_set_data_group_name

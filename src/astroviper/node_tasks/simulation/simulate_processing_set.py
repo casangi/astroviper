@@ -63,6 +63,8 @@ def simulate_processing_set(
     sky_model_image: str | None = None,
     sky_model_image_predict: dict | None = None,
     io_engine: str = "chunk",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Simulate the visibilities of one time/frequency chunk and write them to disk.
 
@@ -224,6 +226,18 @@ def simulate_processing_set(
     graph_mode : bool
         If ``False`` the simulated chunk dataset is returned instead of being
         written to ``ms_path`` (testing / interactive use).
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -321,6 +335,7 @@ def simulate_processing_set(
         sky_components=components_chunk,
         sky_model_image=model_image,
         sky_model_image_predict=sky_model_image_predict,
+        kernels=kernels,
     )
     if not graph_mode:
         return xds

@@ -31,6 +31,7 @@ def point_spread_function_cube_single_field(
     task_id=0,
     input_data=None,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Make the point spread function of one frequency chunk of a single-field
@@ -208,6 +209,18 @@ def point_spread_function_cube_single_field(
     input_data : dict, optional
         Pre-loaded ``{ms_name: node}`` visibilities; when given, nothing is
         loaded.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -328,6 +341,7 @@ def point_spread_function_cube_single_field(
             psf_fitting_method=psf_fitting_method,
             gridding_kernel_params=gridding_kernel_params,
             primary_beam_params=primary_beam_params,
+            kernels=kernels,
             input_checked=True,
         )
         timing_frames.append(timing_chan)

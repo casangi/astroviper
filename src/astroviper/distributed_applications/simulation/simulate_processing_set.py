@@ -117,6 +117,8 @@ def simulate_processing_set(
     check_schema: bool = True,
     monitor_resources_seconds: float | None = None,
     report: str | None = None,
+    *,
+    kernels: str | dict | None = None,
 ) -> dict:
     """Simulate the visibilities of a sky of analytic components and write them as an MSv4 processing set.
 
@@ -341,6 +343,18 @@ def simulate_processing_set(
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. ``None`` (default): no report.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -385,6 +399,9 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
+    from astroviper.processing_functions.imaging.config_check._common import (
+        check_kernels,
+    )
     from astroviper.processing_functions.simulation.antenna_beams import (
         dish_diameters_of_beam_models,
         resolve_beam_params,
@@ -536,6 +553,7 @@ def simulate_processing_set(
         beam_model_map,
         pointing_ra_dec,
     )
+    check_kernels(kernels)
     normalized_components = normalize_sky_components(
         all_components, n_time, n_frequency, direction_frame
     )
@@ -690,6 +708,7 @@ def simulate_processing_set(
         "direction_frame": direction_frame,
         "processing_function_threads": processing_function_threads,
         "implementation": implementation,
+        "kernels": kernels,
     }
     # dish diameters are resolved here once so the node tasks never fail late
     dish_diameters_of_beam_models(beam_models)
@@ -810,6 +829,7 @@ def simulate_processing_set(
             compute_backend=compute_backend,
             mpi_cluster_setup=mpi_cluster_setup,
             thread_info=thread_info,
+            kernels=kernels,
         )
     return result
 

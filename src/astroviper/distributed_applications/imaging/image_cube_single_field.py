@@ -173,6 +173,7 @@ def image_cube_single_field(
     find_continuum_first_round: bool = False,
     parameters_file: str | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):  # -> Tuple[xr.Dataset, ImagingDict]:
     """
@@ -878,6 +879,18 @@ def image_cube_single_field(
         An argument passed in the call replaces the file's value as a whole
         (an ``image_params`` given replaces the file's ``image_params``).
         ``None`` (default): every argument comes from the call.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1227,6 +1240,7 @@ def image_cube_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["restoration_output"] = restoration_output
     input_params["restoring_beam"] = (

@@ -41,6 +41,8 @@ def simulate_processing_set_report(
     compute_backend="dask",
     mpi_cluster_setup=None,
     thread_info=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Make the report of a ``simulate_processing_set`` run.
 
@@ -93,6 +95,9 @@ def simulate_processing_set_report(
         Passed to ``point_spread_function_cube_single_field``.
     thread_info : dict, optional
         Passed to ``point_spread_function_cube_single_field``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -163,6 +168,7 @@ def simulate_processing_set_report(
                 compute_backend,
                 mpi_cluster_setup,
                 thread_info,
+                kernels=kernels,
             )
         _add_sky_components(
             document,
@@ -386,6 +392,8 @@ def _add_point_spread_function(
     compute_backend,
     mpi_cluster_setup,
     thread_info,
+    *,
+    kernels: str | dict | None = None,
 ):
     import xarray as xr
 
@@ -427,6 +435,7 @@ def _add_point_spread_function(
             overwrite=True,
             compute_backend=compute_backend,
             mpi_cluster_setup=mpi_cluster_setup,
+            kernels=kernels,
         )
 
     document.subsection("Noise")
