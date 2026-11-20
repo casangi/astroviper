@@ -1111,6 +1111,9 @@ def test_the_degrid_covers_the_supports_oversamplings_and_lookups(on_gpu, index)
     )
     if support == 1:  # the production-shaped table is all zero (its last cell)
         case.cgk_1D = 0.5 + 0.5 * np.cos(np.linspace(0.0, 1.5, case.cgk_1D.size))
+    # A cell size other than 1 / m: then the uv scale's rounding depends on
+    # the order of its operations (with 1 / m every order gives the same).
+    case.delta_lm = case.delta_lm * 1.0000123
     grid_dtype, vis_dtype = DEGRID_PAIRS[index % len(DEGRID_PAIRS)]
     for threads in THREADS:
         _, expected = _check_degrid(case, grid_dtype, vis_dtype, threads)
@@ -1213,6 +1216,73 @@ def test_offsets_of_half_a_cell_with_the_shortest_table(on_gpu, name):
     for grid_dtype, vis_dtype in DEGRID_PAIRS:
         _check_degrid(case, grid_dtype, vis_dtype, 1)
         assert _final(on_gpu)[0] == "gpu"
+
+
+def _scale_case():
+    """A 129 x 130 grid (S = 7, os = 10000, linear) and cell sizes other than
+    1 / m, with 3 channels whose uv scales ``-(f * dl * m) / c`` round
+    differently when the products are taken in another order, and 40 samples
+    whose stencils touch the grid's first rows and columns: there an ulp of u
+    or v is an ulp of the offset, so the order of the reference's products
+    shows in the bits."""
+    m_u, m_v, c = 129, 130, gc.C
+    dl, dm = -1.0000123 / m_u, 1.0000321 / m_v
+    freq = [
+        f
+        for f in 1.0e9 + 7919.0 * np.arange(4000)
+        if -(f * dl * m_u) / c != -(f * (dl * m_u)) / c
+        and -(f * dm * m_v) / c != -(f * (dm * m_v)) / c
+    ][:3]
+    assert len(freq) == 3
+    freq = np.array(freq)
+    rng = np.random.default_rng(130)
+    shape, planes = (1, 40, 3, 2), (1, 1, 2, m_u, m_v)
+    uvw = np.zeros((1, 40, 3))
+    scale_u, scale_v = -(freq[0] * dl * m_u) / c, -(freq[0] * dm * m_v) / c
+    uvw[0, :, 0] = (rng.uniform(3.3, 9.0, 40) - m_u // 2) / scale_u
+    uvw[0, :, 1] = (rng.uniform(3.3, 9.0, 40) - m_v // 2) / scale_v
+    return gc.Case(
+        name="uv_scale",
+        grid=rng.standard_normal(planes) + 1j * rng.standard_normal(planes),
+        normalization=np.ones(planes[:3]),
+        vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        model_vis=rng.standard_normal(shape) + 1j * rng.standard_normal(shape),
+        uvw=uvw,
+        frequency_coord=freq,
+        frequency_map=np.zeros(3, np.int64),
+        time_map=np.zeros(1, np.int64),
+        pol_map=np.arange(2, dtype=np.int64),
+        weight=np.ones(shape),
+        cgk_1D=gc.kernel_table(7, 10000, 1),
+        delta_lm=np.array([dl, dm]),
+        support=7,
+        oversampling=10000,
+        interpolation=1,
+    )
+
+
+def test_the_uv_scale_is_the_references_to_the_bit(on_gpu):
+    case = _scale_case()
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        _, expected = _check_degrid(case, grid_dtype, vis_dtype, 1)
+        assert _final(on_gpu)[0] == "gpu"
+        _check_wrote(on_gpu, case, grid_dtype, vis_dtype, expected)
+
+
+def test_subnormal_cells_and_results_are_not_flushed(on_gpu):
+    """A grid of values about 1e-41 (subnormal as complex64) and visibilities
+    that the degrid writes about as small: nothing is flushed to zero, by the
+    widening of a complex64 cell or the narrowing of a result."""
+    case = gc.edge_case("edges")
+    case.grid = case.grid * 1e-41
+    for grid_dtype, vis_dtype in DEGRID_PAIRS:
+        call, expected = _check_degrid(case, grid_dtype, vis_dtype, 1)
+        assert _final(on_gpu)[0] == "gpu"
+        written = call.values["vis_data"]
+        if vis_dtype == C64:
+            tiny = np.abs(written.real) < np.finfo(np.float32).tiny
+            assert (tiny & (written.real != 0)).any()  # subnormal results kept
+        _check_wrote(on_gpu, case, grid_dtype, vis_dtype, expected)
 
 
 def test_misaligned_arrays_and_a_taylor_view_are_taken(on_gpu):
