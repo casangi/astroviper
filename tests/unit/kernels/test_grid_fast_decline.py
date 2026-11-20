@@ -1,0 +1,626 @@
+"""``grid=fast``: the decline rules (DESIGN section 5), one row per rule.
+
+The fast entries decline every call that the reference binding would not run
+exactly as given, with defined behaviour, or that the fast path cannot run;
+a declined call writes nothing, and the selected wrapper then runs the
+reference with the same arguments, so its result, or its exception (type and
+message), is the reference's. Each row is a call of the shared decline corpus
+(``grid_cases.CORPUS``, labelled with what the reference does with it) or a
+row of this lane (:data:`LANE_ROWS`, labelled the same way and checked
+against ``grid_cases.classify``), and gives, for each entry:
+
+* the path of the extension's entry (``"fast"`` or ``"declined"``; a declined
+  call leaves every array, and every padded parent, as it was);
+* the rule that declines it, from the private entry ``_grid_blocked``
+  (``stats["reason"]``), or none;
+* the trace line of the call through the switch's hooked entry with
+  ``ASTROVIPER_KERNELS=grid=fast`` (path ``"declined"`` or ``"fast"``), and
+  its outcome: for a declined call the reference's result or exception, for
+  an accepted one the bits of the reference at one thread (NaN-aware), on
+  aligned copies of a misaligned call's arrays.
+
+User decision U3 makes a complex64 ``vis_data`` of ``anti_alias_grid`` a
+positive row; a float64, ``>c16``, ``>c8``, non-contiguous complex64 or list
+``vis_data`` still declines. Every entry has positive controls on each dtype
+pair it takes, the subset rule of the shared corpus (fast takes => the
+reference runs the call as given) holds on every row, and the ``int`` range
+predicate is tested through ``_exceeds_int`` on shapes only (such arrays are
+never allocated). Every array here is tiny: the corpus row with an 8 MB
+kernel table (``oversampling_2pow20_plus_1``) is replaced by a lane row with
+two table values that the reference reads only inside of.
+"""
+
+import json
+
+import numpy as np
+import pytest
+
+from tests.unit.kernels import grid_cases as gc
+
+ext = pytest.importorskip(
+    "astroviper._kernels.fast.grid._grid_fast_ext",
+    reason="fast gridder module not built",
+)
+
+from astroviper._kernels import _switch  # noqa: E402
+from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (  # noqa: E402
+    _anti_alias_grid_ext as reference,
+)
+
+GRID, UV, DEGRID = gc.ENTRIES
+REFERENCE = {entry: getattr(reference, entry) for entry in gc.ENTRIES}
+C64, C128 = np.complex64, np.complex128
+
+#: The rules, as ``_grid_blocked`` names them (``python/bindings.cpp``);
+#: FAST: the call runs.
+BINDING = "rule 1: arguments"
+GRID_TYPE = "rule 2: grid type"
+VIS_TYPE = "rule 2: vis_data type"
+ARRAY_TYPE = "rule 2: array type"
+CAST = "rule 2: n_uv or delta_lm"
+INT = "rule 2: int argument"
+DIMENSIONS = "rule 3: dimensions"
+CONTIGUITY = "rule 3: C-contiguity"
+READ_ONLY = "rule 3: read-only output"
+INT_RANGE = "rule 4: int range"
+SHAPES = "rule 4: shapes"
+MAP_VALUES = "rule 4: map values"
+LIMITS = "rule 4: support or oversampling"
+TABLE = "rule 4: kernel table"
+MISALIGNED_OUTPUT = "rule 5: misaligned output"
+OVERLAP = "rule 5: overlap"
+FAST = None
+
+
+def _gridders(reason, degrid):
+    return {GRID: reason, UV: reason, DEGRID: degrid}
+
+
+#: What the fast entries do with each row of the shared corpus: the rule that
+#: declines it (one for every entry, or ``{entry: rule}``), or FAST.
+CORPUS_EXPECTED = {
+    "all_positional": FAST,
+    "defaults_absent": FAST,
+    "too_many_positionals": BINDING,
+    "unknown_keyword": BINDING,
+    "threads_given_twice": BINDING,
+    "missing_oversampling": BINDING,
+    "grid_complex64": FAST,
+    "grid_list": GRID_TYPE,
+    "grid_float64": GRID_TYPE,
+    "grid_transposed": CONTIGUITY,
+    "grid_big_endian": GRID_TYPE,
+    "grid_readonly": _gridders(READ_ONLY, FAST),
+    "grid_misaligned": _gridders(MISALIGNED_OUTPUT, FAST),
+    "grid_taylor_view": FAST,
+    "normalization_float32": ARRAY_TYPE,
+    "normalization_big_endian": ARRAY_TYPE,
+    "normalization_strided": ARRAY_TYPE,
+    "normalization_list": ARRAY_TYPE,
+    "normalization_readonly": READ_ONLY,
+    "normalization_misaligned": MISALIGNED_OUTPUT,
+    "normalization_short": SHAPES,
+    "normalization_in_grid": OVERLAP,
+    "vis_complex64": FAST,  # U3 for anti_alias_grid
+    "vis_float64": VIS_TYPE,
+    "vis_strided": {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
+    "vis_list": VIS_TYPE,
+    "vis_big_endian": VIS_TYPE,
+    "vis_readonly": {GRID: FAST, DEGRID: READ_ONLY},
+    "vis_misaligned": FAST,
+    "vis_short": SHAPES,
+    "vis_in_grid": OVERLAP,
+    "weight_float32": ARRAY_TYPE,
+    "weight_strided": ARRAY_TYPE,
+    "weight_misaligned": FAST,
+    "weight_short": SHAPES,
+    "uvw_float32": ARRAY_TYPE,
+    "uvw_two_columns": DIMENSIONS,
+    "uvw_flat": DIMENSIONS,
+    "uvw_misaligned": FAST,
+    "frequency_coord_longer": SHAPES,
+    "frequency_coord_2d": SHAPES,
+    "frequency_coord_float32": ARRAY_TYPE,
+    "frequency_coord_short": SHAPES,
+    "frequency_map_int32": ARRAY_TYPE,
+    "frequency_map_misaligned": FAST,
+    "pol_map_permuted": FAST,
+    "pol_map_repeated": FAST,
+    "time_map_longer": SHAPES,
+    "time_map_short": SHAPES,
+    "frequency_map_out_of_range": MAP_VALUES,
+    "time_map_out_of_range": MAP_VALUES,
+    "pol_map_negative": MAP_VALUES,
+    "cgk_2d": TABLE,
+    "cgk_float32": ARRAY_TYPE,
+    "cgk_misaligned": FAST,
+    "cgk_nan_entry": FAST,
+    "cgk_one_short_linear": TABLE,
+    "cgk_short_linear": TABLE,
+    "cgk_minimal_nearest_os1": FAST,
+    "cgk_production_nearest_os1": TABLE,
+    "support_0": LIMITS,
+    "support_negative": LIMITS,
+    "support_129": LIMITS,
+    "support_float": INT,
+    "support_numpy_float32": FAST,
+    "oversampling_0_linear": LIMITS,
+    "oversampling_0_nearest": LIMITS,
+    "oversampling_2pow20_plus_1": LIMITS,
+    "interpolation_2": FAST,
+    "interpolation_minus_1": FAST,
+    "interpolation_float": INT,
+    "threads_string": INT,
+    "threads_float": INT,
+    "threads_2pow31": INT,
+    "threads_6": FAST,
+    "threads_0": FAST,
+    "threads_minus_1": FAST,
+    "n_uv_list": FAST,
+    "n_uv_int32": FAST,
+    "n_uv_float": FAST,
+    "n_uv_string": CAST,
+    "delta_lm_float32": FAST,
+    "delta_lm_list": FAST,
+    "delta_lm_3": FAST,
+    "delta_lm_2d": DIMENSIONS,
+    "delta_lm_size_1": SHAPES,
+    "no_rows": FAST,
+    "no_polarizations": FAST,
+    "no_channels": FAST,
+    "no_rows_frequency_coord_short": SHAPES,
+    "no_rows_delta_lm_size_1": SHAPES,
+}
+#: Corpus rows not run here: its arrays are not tiny (an 8 MB kernel table);
+#: ``oversampling_2pow20_plus_1_two_values`` is the same rule on two values.
+NOT_TINY = {"oversampling_2pow20_plus_1"}
+
+
+# ------------------------------------------------------------ lane rows
+def _changed(**changes):
+    """A builder of the base call with ``changes[name](value, call)`` (or a
+    plain value) for each argument the entry takes."""
+
+    def build(entry, fill=0):
+        call = gc.base_call(entry)
+        for name, change in changes.items():
+            if name in call.values:
+                value = call.values[name]
+                if callable(change):
+                    call.values[name] = change(value, call)
+                else:  # a plain value (an array copied)
+                    call.values[name] = (
+                        change.copy() if isinstance(change, np.ndarray) else change
+                    )
+        return call
+
+    return build
+
+
+def _strided_complex64(vis, call):
+    return np.repeat(vis.astype(C64), 2, axis=-1)[..., ::2]
+
+
+def _integer_uvw(uvw, call):
+    """Whole metres: every offset is 0 (1 and 2 cells per metre), so a
+    support-1 linear lookup reads the table values 0 and 1 only."""
+    return np.round(uvw)
+
+
+def _view_of(name, dtype):
+    """A change that puts the value into the first bytes of argument
+    ``name`` and returns it as a view of them."""
+
+    def change(value, call):
+        value = np.asarray(value)
+        target = call.values[name].reshape(-1).view(np.uint8)
+        view = target[: value.nbytes].view(dtype).reshape(value.shape)
+        view[...] = value
+        return view
+
+    return change
+
+
+def _no_rows(n_baseline):
+    """No rows (``n_time = 0``) and ``n_baseline`` baselines: arrays of 0 bytes."""
+
+    def change(value, call):
+        v = call.values
+        v["uvw"] = np.zeros((0, n_baseline, 3))
+        v["time_map"] = np.zeros(0, np.int64)
+        for name in ("vis_data", "weight"):
+            if name in v:
+                v[name] = np.zeros((0, n_baseline, *v[name].shape[2:]), v[name].dtype)
+        return v["uvw"]
+
+    return change
+
+
+def _empty_planes_over_int(grid, call):
+    """A grid of 0 bytes, (0, 3, 1, 32768, 32768), whose trailing products
+    exceed int, and its normalization."""
+    _no_rows(5)(None, call)
+    call.values["pol_map"] = np.zeros(2, np.int64)
+    if "normalization" in call.values:
+        call.values["normalization"] = np.zeros((0, 3, 1))
+    return np.zeros((0, 3, 1, 32768, 32768), grid.dtype)
+
+
+def _labels(grid, uv, degrid):
+    return {GRID: grid, UV: uv, DEGRID: degrid}
+
+
+#: This lane's rows: ``(Row, expected)``, the expected rules as in
+#: :data:`CORPUS_EXPECTED`.
+LANE_ROWS = [
+    (
+        gc.Row(
+            "vis_complex64_big_endian",
+            {GRID: gc.CONVERTS, DEGRID: gc.RAISES},
+            _changed(vis_data=lambda vis, call: vis.astype(">c8")),
+        ),
+        VIS_TYPE,
+    ),
+    (
+        gc.Row(
+            "vis_complex64_strided",
+            {GRID: gc.CONVERTS, DEGRID: gc.RAISES},
+            _changed(vis_data=_strided_complex64),
+        ),
+        {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
+    ),
+    (
+        gc.Row(
+            "oversampling_2pow20_plus_1_two_values",
+            dict.fromkeys(gc.ENTRIES, gc.RUNS),
+            _changed(
+                support=1,
+                oversampling=2**20 + 1,
+                interpolation=1,
+                uvw=_integer_uvw,
+                cgk_1D=np.array([1.0, 0.5]),
+            ),
+            "above the fast path's static limit; the reference reads cgk_1D[0:2]",
+        ),
+        LIMITS,
+    ),
+    (
+        gc.Row(
+            "normalization_in_weight",
+            dict.fromkeys(gc.GRID_ENTRIES, gc.ALIASED),
+            _changed(normalization=_view_of("weight", np.float64)),
+        ),
+        OVERLAP,
+    ),
+    (
+        gc.Row(
+            "uvw_in_vis",
+            {GRID: gc.RUNS, DEGRID: gc.ALIASED},
+            _changed(uvw=_view_of("vis_data", np.float64)),
+            "anti_alias_grid only reads vis_data",
+        ),
+        {GRID: FAST, DEGRID: OVERLAP},
+    ),
+    (
+        gc.Row(
+            "n_uv_in_grid",
+            _labels(gc.ALIASED, gc.ALIASED, gc.RUNS),
+            _changed(n_uv=_view_of("grid", np.int64)),
+            "the degrid only reads the grid",
+        ),
+        _gridders(OVERLAP, FAST),
+    ),
+    (
+        gc.Row(
+            "cgk_in_grid",
+            _labels(gc.ALIASED, gc.ALIASED, gc.RUNS),
+            _changed(cgk_1D=_view_of("grid", np.float64)),
+            "the degrid only reads the grid",
+        ),
+        _gridders(OVERLAP, FAST),
+    ),
+    (
+        gc.Row(
+            "support_1",
+            dict.fromkeys(gc.ENTRIES, gc.RUNS),
+            _changed(support=1, cgk_1D=gc.kernel_table(1, 10, 1)),
+        ),
+        FAST,
+    ),
+    (
+        gc.Row(
+            "support_128",
+            dict.fromkeys(gc.ENTRIES, gc.RUNS),
+            _changed(support=128, cgk_1D=gc.kernel_table(128, 10, 1)),
+            "every stencil is wider than the grid",
+        ),
+        FAST,
+    ),
+    (
+        gc.Row(
+            "oversampling_1_linear",
+            dict.fromkeys(gc.ENTRIES, gc.RUNS),
+            _changed(oversampling=1, cgk_1D=gc.kernel_table(7, 1, 1)),
+        ),
+        FAST,
+    ),
+    (
+        gc.Row(
+            "int_range_empty_planes",
+            dict.fromkeys(gc.ENTRIES, gc.UNDEFINED),
+            _changed(grid=_empty_planes_over_int),
+            "a grid of 0 bytes whose strides exceed int; no rows",
+            run=False,
+        ),
+        INT_RANGE,
+    ),
+    (
+        gc.Row(
+            "int_range_many_baselines",
+            dict.fromkeys(gc.ENTRIES, gc.UNDEFINED),
+            _changed(uvw=_no_rows(715827883)),
+            "715,827,883 baselines of 0 rows: uvw.size and the vis strides exceed int",
+            run=False,
+        ),
+        INT_RANGE,
+    ),
+]
+
+
+def _expected(expected, entry):
+    return expected.get(entry) if isinstance(expected, dict) else expected
+
+
+ROWS = [
+    (row, entry, _expected(CORPUS_EXPECTED[row.name], entry))
+    for row in gc.CORPUS
+    if row.name not in NOT_TINY
+    for entry in row.labels
+]
+ROWS += [
+    (row, entry, _expected(expected, entry))
+    for row, expected in LANE_ROWS
+    for entry in row.labels
+]
+IDS = [f"{row.name}-{entry}" for row, entry, _ in ROWS]
+
+
+def test_every_corpus_row_has_its_rule():
+    assert set(CORPUS_EXPECTED) == {row.name for row in gc.CORPUS}
+    for row in gc.CORPUS:
+        expected = CORPUS_EXPECTED[row.name]
+        if isinstance(expected, dict):
+            assert set(expected) == set(row.labels), row.name
+
+
+@pytest.mark.parametrize(
+    "row, entry",
+    [(row, entry) for row, _ in LANE_ROWS for entry in row.labels],
+    ids=[f"{row.name}-{entry}" for row, _ in LANE_ROWS for entry in row.labels],
+)
+def test_each_lane_row_is_labelled_as_classify_says(row, entry):
+    label, reason = gc.classify(row.call(entry))
+    assert label == row.labels[entry], reason
+
+
+# --------------------------------------------------------------- helpers
+@pytest.fixture
+def switched(monkeypatch, tmp_path):
+    """``switched(call)``: ``(path, error, arrays)`` of ``call`` run through
+    the switch's hooked entry with ``ASTROVIPER_KERNELS=grid=fast`` and a
+    trace directory: its trace line's path, and the exception (type name and
+    message) and the arrays afterwards (:func:`grid_cases.outcome`)."""
+    monkeypatch.setenv(_switch.ENV, "grid=fast")
+    monkeypatch.setenv(_switch.TRACE_ENV, str(tmp_path))
+    hooked = {entry: _switch.dispatch("grid", REFERENCE[entry]) for entry in gc.ENTRIES}
+
+    def run(call):
+        with np.errstate(all="ignore"):
+            error, arrays = gc.outcome(hooked[call.entry], call)
+        (trace,) = tmp_path.glob("kernels-*.jsonl")
+        record = json.loads(trace.read_text().splitlines()[-1])
+        assert (record["kernel"], record["entry"], record["impl"]) == (
+            "grid",
+            call.entry,
+            "fast",
+        )
+        assert record["error"] == (error[0] if error else None)
+        return record["path"], error, arrays
+
+    return run
+
+
+def _oracle(call, label):
+    """The reference's run of an accepted ``call`` at one thread (on aligned
+    copies of a misaligned call's arrays): the call afterwards."""
+    if label == gc.MISALIGNED:
+        call = gc.aligned(call)
+    if "processing_function_threads" in call.values:
+        call.values["processing_function_threads"] = 1
+    with np.errstate(all="ignore"):
+        call.run(REFERENCE[call.entry])
+    return call
+
+
+def _assert_oracle(entry, arrays, oracle):
+    """The arrays of an accepted call against its oracle's: the written ones
+    (and their padded parents) NaN-aware bitwise, the others byte for byte."""
+    written = set(gc.WRITTEN[entry]) | {f"parent of {w}" for w in gc.WRITTEN[entry]}
+    expected = oracle.arrays()
+    assert set(expected) <= set(arrays)
+    for name, value in expected.items():
+        assert gc.same_bits(arrays[name], value, nan_payload=name not in written), name
+
+
+def _untouched(call, before):
+    return [k for k, v in call.arrays().items() if not gc.same_bits(v, before[k])]
+
+
+# ------------------------------------------------------------------ rows
+@pytest.mark.parametrize("row, entry, rule", ROWS, ids=IDS)
+def test_each_row(row, entry, rule, switched):
+    """The row's path from the extension's entry, the rule that declines it,
+    and its outcome through the switch: the reference's result or exception
+    for a declined call, the reference's bits at one thread for an accepted
+    one."""
+    path = "fast" if rule is None else "declined"
+    call = row.call(entry)
+    before = {k: v.copy() for k, v in call.arrays().items()}
+    with np.errstate(all="ignore"):
+        assert getattr(ext, entry)(*call.args, **call.kwargs) == path
+    if rule is not None:
+        assert _untouched(call, before) == []
+    blocked = row.call(entry)
+    with np.errstate(all="ignore"):
+        blocked_path, stats = ext._grid_blocked(entry, *blocked.args, **blocked.kwargs)
+    assert (blocked_path, stats["reason"]) == (path, rule)
+    if rule is not None and not row.run:
+        return  # never run on the reference as given (see the row's note)
+    traced, error, arrays = switched(row.call(entry))
+    assert traced == path
+    if rule is None:
+        assert error is None
+        _assert_oracle(entry, arrays, _oracle(row.call(entry), row.labels[entry]))
+        return
+    ref_error, ref_arrays = gc.outcome(REFERENCE[entry], row.call(entry))
+    assert error == ref_error
+    assert set(arrays) == set(ref_arrays)
+    assert [k for k in arrays if not gc.same_bits(arrays[k], ref_arrays[k])] == []
+
+
+@pytest.mark.parametrize("entry", gc.ENTRIES)
+def test_the_subset_rule_holds(entry):
+    """Fast takes a call => the reference runs it as given (the shared
+    corpus's rule, INTEGRATION P3), over every row of the entry."""
+
+    def fast_takes(call):
+        with np.errstate(all="ignore"):
+            return getattr(ext, entry)(*call.args, **call.kwargs) == "fast"
+
+    calls = [
+        (row.name, lambda row=row: row.call(entry))
+        for row, row_entry, _ in ROWS
+        if row_entry == entry
+    ]
+    assert gc.check_subset(entry, calls, None, fast_takes) == []
+
+
+DTYPE_PAIRS = [
+    (GRID, C128, C128),
+    (GRID, C64, C128),
+    (GRID, C128, C64),
+    (GRID, C64, C64),
+    (UV, C128, C128),
+    (UV, C64, C128),
+    (DEGRID, C128, C128),
+    (DEGRID, C128, C64),
+    (DEGRID, C64, C128),
+    (DEGRID, C64, C64),
+]
+
+
+@pytest.mark.parametrize(
+    "entry, grid_dtype, vis_dtype",
+    DTYPE_PAIRS,
+    ids=[f"{e}-{np.dtype(g).name}-vis_{np.dtype(v).name}" for e, g, v in DTYPE_PAIRS],
+)
+def test_positive_controls(entry, grid_dtype, vis_dtype, switched):
+    """The base call of each entry on each dtype pair it takes (U3: a
+    complex64 ``vis_data`` of ``anti_alias_grid``) runs fast, through the
+    switch, with the reference's bits at one thread."""
+    traced, error, arrays = switched(gc.base_call(entry, grid_dtype, vis_dtype, 6))
+    assert (traced, error) == ("fast", None)
+    oracle = _oracle(gc.base_call(entry, grid_dtype, vis_dtype), gc.RUNS)
+    _assert_oracle(entry, arrays, oracle)
+    written = gc.WRITTEN[entry][0]
+    initial = gc.base_call(entry, grid_dtype, vis_dtype).values[written]
+    assert not gc.same_bits(arrays[written], initial)  # it wrote
+
+
+# ------------------------------------------------------------ int range
+#: More shapes at the ``int`` limit, as :data:`grid_cases.INT_LIMITS`.
+MORE_LIMITS = [
+    ("grid_size_at_limit", (gc.INT_MAX, 1, 1, 1, 1), (1, 1, 1, 1), (1, 1, 3), False),
+    ("grid_extent_over", (1, 1, 1, 1, 2**31), (1, 1, 1, 1), (1, 1, 3), True),
+    (
+        "normalization_over",
+        (2**16, 2**16, 1, 0, 0),
+        (1, 1, 1, 1),
+        (1, 1, 3),
+        True,
+    ),
+    (
+        "uvw_at_limit",
+        (1, 1, 1, 8, 8),
+        (1, 715827882, 1, 1),
+        (1, 715827882, 3),
+        False,
+    ),
+    ("empty_everything", (0, 0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 3), False),
+]
+
+
+@pytest.mark.parametrize(
+    "grid_shape, vis_shape, uvw_shape, exceeds",
+    [limit[1:] for limit in gc.INT_LIMITS + MORE_LIMITS],
+    ids=[limit[0] for limit in gc.INT_LIMITS + MORE_LIMITS],
+)
+def test_exceeds_int(grid_shape, vis_shape, uvw_shape, exceeds):
+    assert ext._exceeds_int(grid_shape, vis_shape, uvw_shape) is exceeds
+    assert gc.exceeds_int(grid_shape, vis_shape, uvw_shape) is exceeds
+
+
+def test_exceeds_int_is_the_corpus_predicate():
+    """On 2,000 random shapes of extents around the limits, the rule's
+    predicate is the corpus's (shapes only)."""
+    rng = np.random.default_rng(20261124)
+    pool = [0, 1, 2, 3, 7, 46340, 46341, 2**15, 2**16, 2**30, gc.INT_MAX, 2**31]
+    for _ in range(2000):
+        grid, vis, uvw = (tuple(int(x) for x in rng.choice(pool, n)) for n in (5, 4, 2))
+        uvw = (*uvw, 3)
+        assert ext._exceeds_int(grid, vis, uvw) is gc.exceeds_int(grid, vis, uvw), (
+            grid,
+            vis,
+            uvw,
+        )
+
+
+def test_exceeds_int_takes_shapes_only():
+    with pytest.raises(ValueError, match="grid_shape must have 5 extents"):
+        ext._exceeds_int((1, 1, 1, 1), (1, 1, 1, 1), (1, 1, 3))
+    with pytest.raises(ValueError, match="vis_shape has a negative extent"):
+        ext._exceeds_int((1, 1, 1, 1, 1), (1, -1, 1, 1), (1, 1, 3))
+
+
+# ---------------------------------------------------------- binding edge
+def test_an_unencodable_keyword_is_the_reference(run_python):
+    """A keyword name that UTF-8 cannot encode (a lone surrogate) declines,
+    writing nothing (names are compared in place, by no conversion that could
+    raise), and the call is then the reference's. Each outcome is that of a
+    fresh interpreter, compared whole: exit status and standard error."""
+    code = (
+        "import sys\n"
+        "import numpy as np\n"
+        "from astroviper._kernels import impl\n"
+        "from astroviper._kernels.fast.grid import _grid_fast_ext as ext\n"
+        "sys.path.insert(0, sys.argv[2])\n"
+        "from tests.unit.kernels import grid_cases as gc\n"
+        "call = gc.base_call('anti_alias_grid')\n"
+        "kwargs = call.kwargs | {'\\udcff': 1}\n"
+        "if sys.argv[1] == 'fast':\n"
+        "    before = call.values['grid'].tobytes()\n"
+        "    print(ext.anti_alias_grid(*call.args, **kwargs), flush=True)\n"
+        "    assert call.values['grid'].tobytes() == before\n"
+        "impl('grid', 'anti_alias_grid', sys.argv[1])(*call.args, **kwargs)\n"
+    )
+    root = str(__import__("pathlib").Path(__file__).parents[3])
+    quiet = {"PYTHONFAULTHANDLER": "", "PYTHONDEVMODE": ""}  # its frames differ
+    fast_run, ref_run = (
+        run_python("-c", code, name, root, check=False, **quiet)
+        for name in ("fast", "ref")
+    )
+    assert fast_run.stdout == "declined\n" and ref_run.returncode != 0
+    assert (fast_run.returncode, fast_run.stderr) == (
+        ref_run.returncode,
+        ref_run.stderr,
+    )

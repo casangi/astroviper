@@ -24,9 +24,26 @@ own chains. A complex64 ``vis_data`` of ``anti_alias_grid``, which the
 reference binding converts into a complex128 copy, is read in place and
 widened exactly (user decision U3): the same bits, without the copy.
 
-In this version the three entries decline every call, so a selected
-``grid=fast`` runs the reference; the private test entry ``_grid_blocked``
-of the extension runs calls of the three entries through the fast drivers.
+The extension declines every call that the reference binding would not run
+exactly as given, with defined behaviour, or that the fast path cannot run
+(``python/bindings.cpp``, in this order): arguments that do not bind to the
+reference's parameters; an argument that pybind11 would convert into a copy,
+or refuse (another dtype or byte order, a list, a non-contiguous array, an
+int it cannot cast), the complex64 ``vis_data`` above excepted; the
+reference binding's own checks (dimensions, C-contiguity, a read-only
+output); what the reference would run as undefined behaviour (an extent or
+size beyond ``int``, shapes it never checks, map values outside the grid)
+and the fast path's limits (support 1 to 128, oversampling 1 to 2^20, a
+kernel table that every offset reads inside of); a misaligned grid or
+normalization of the gridders, which the reference adds to atomically, or a
+written array that shares memory with another argument; and a scratch
+allocation that fails. Every other array is read at any alignment (a
+misaligned ``cgk_1D`` through an aligned copy). In this version the accepted
+calls run at one thread, whatever ``processing_function_threads`` is (the
+bits do not depend on it). The extension's private entries ``_grid_blocked``
+(the same rules and drivers with a given block length; it returns the path
+and the stats, with the rule a declined call breaks) and ``_exceeds_int``
+(the rule on ``int`` ranges, on shapes only) are for the tests.
 
 Each declined call is reported to the kernel switch as path ``"declined"``
 for its trace line, and the reference binding then runs with the same

@@ -7,9 +7,11 @@ every other element equal as unsigned integers; every input array is
 compared byte for byte (neither writes one).
 
 The three entries run through the extension's private test entry
-``_grid_blocked``, which takes the block length R of the gridders' records
-(0: the design's formula), so that one call spans many blocks; the degrid
-takes its samples in chunks of 1,024 and groups of 4:
+``_grid_blocked`` (the public entries' rules and drivers), which takes the
+block length R of the gridders' records (0: the design's formula), so that
+one call spans many blocks, or, where said, through the public entries; the
+degrid takes its samples in chunks of 1,024 and groups of 4. The decline
+rules are tested in ``test_grid_fast_decline.py``.
 
 * ``test_bitwise_cases``: grid-fast's edge suite (70 cases of every kind:
   zero, -0.0 and NaN weights, NaN-heavy uvw, infinite visibilities and
@@ -22,7 +24,14 @@ takes its samples in chunks of 1,024 and groups of 4:
   {64, 100, 1000} and the formula's, ``anti_alias_grid`` with complex64
   visibilities too (user decision U3: the reference converts them into a
   complex128 copy, the fast path widens each one exactly as it reads it), and
-  ``anti_alias_degrid`` on every grid x visibility dtype pair;
+  ``anti_alias_degrid`` on every grid x visibility dtype pair; and the same
+  calls through the extension's public entries (which the selected wrapper
+  calls: the decline rules, then the drivers);
+* ``test_misaligned_inputs``: every array the fast path reads at any
+  alignment (all but a gridder's grid and normalization; the degrid's
+  vis_data, which it writes, and grid too) at byte offsets 1 to 7 of a
+  buffer: the public entries take the call and give the reference's bits on
+  the aligned arrays;
 * ``test_complex64_vis_widened`` (U3): complex64 visibilities with quiet and
   signalling NaN parts, signed zeros, subnormals and extremes: the bits of the
   reference called with the same complex64 array, which are those of the
@@ -68,26 +77,36 @@ BLOCKS = {"R64": 64, "R100": 100, "R1000": 1000, "Rformula": 0}
 #: The samples of a degrid chunk and of a degrid group (DESIGN section 4.2).
 CHUNK, GROUP = 1024, 4
 
-#: The calls of ``test_bitwise_cases``: (entry, grid dtype, vis dtype, block).
+#: The calls of ``test_bitwise_cases``: (entry, grid dtype, vis dtype, block,
+#: through the public entry rather than ``_grid_blocked``).
 VARIANTS = [
-    pytest.param((GRID, g, "c128", BLOCKS[b]), id=f"grid-{g}-{b}")
+    pytest.param((GRID, g, "c128", BLOCKS[b], False), id=f"grid-{g}-{b}")
     for g in DTYPES
     for b in BLOCKS
 ]
 VARIANTS += [
-    pytest.param((GRID, g, "c64", BLOCKS[b]), id=f"grid-{g}-vis_c64-{b}")
+    pytest.param((GRID, g, "c64", BLOCKS[b], False), id=f"grid-{g}-vis_c64-{b}")
     for g in DTYPES
     for b in BLOCKS
 ]
 VARIANTS += [
-    pytest.param((UV, g, None, BLOCKS[b]), id=f"uv-{g}-{b}")
+    pytest.param((UV, g, None, BLOCKS[b], False), id=f"uv-{g}-{b}")
     for g in DTYPES
     for b in BLOCKS
 ]
 VARIANTS += [
-    pytest.param((DEGRID, g, v, None), id=f"degrid-{g}-vis_{v}")
+    pytest.param((DEGRID, g, v, None, False), id=f"degrid-{g}-vis_{v}")
     for g in DTYPES
     for v in DTYPES
+]
+VARIANTS += [
+    pytest.param((entry, g, v, None, True), id=f"public-{name}-{g}-vis_{v}")
+    for entry, name in ((GRID, "grid"), (DEGRID, "degrid"))
+    for g in DTYPES
+    for v in DTYPES
+]
+VARIANTS += [
+    pytest.param((UV, g, None, None, True), id=f"public-uv-{g}") for g in DTYPES
 ]
 
 CASES = [
@@ -165,8 +184,16 @@ def assert_stats(case, entry, block, stats):
 @pytest.mark.parametrize("variant", VARIANTS)
 @pytest.mark.parametrize("spec", CASES)
 def test_bitwise_cases(spec, variant):
-    entry, grid, vis, block = variant
+    entry, grid, vis, block, public = variant
     case = _case(spec)
+    if public:  # the extension's entry, which the selected wrapper calls
+        dtypes = DTYPES[grid], DTYPES[vis or "c128"]
+        ref_call, fast_call = case.call(entry, *dtypes), case.call(entry, *dtypes)
+        with np.errstate(all="ignore"):
+            ref_call.run(getattr(reference, entry))
+            assert fast_call.run(getattr(ext, entry)) == "fast"
+        assert_same(ref_call, fast_call)
+        return
     ref_call, fast_call, path, stats = run_both(
         case, entry, DTYPES[grid], DTYPES[vis or "c128"], block or 0
     )
@@ -236,6 +263,72 @@ def test_complex64_vis_widened(kind, grid_dtype, block):
         assert gc.same_bits(ref_call.values[name], calls[2].values[name]), name
     added = gc.bits(fast_call.values["grid"]) != gc.bits(case.grid.astype(grid_dtype))
     assert added.sum() > 100
+
+
+# --------------------------------------------------------------- alignment
+def _at_offset(array, offset):
+    """A copy of ``array`` at byte ``offset`` of a uint8 buffer: C-contiguous
+    and writeable, misaligned unless ``offset`` is a multiple of its
+    alignment (as Dask hands its workers arrays at arbitrary offsets of the
+    frames it received)."""
+    buffer = np.zeros(array.nbytes + 8, np.uint8)
+    copy = buffer[offset : offset + array.nbytes].view(array.dtype).reshape(array.shape)
+    copy[...] = array
+    return copy
+
+
+_INPUTS = ("uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "cgk_1D")
+#: The arrays of each entry that the fast path reads (the degrid's vis_data:
+#: also writes) at any alignment: all but a gridder's grid and normalization.
+MISALIGNABLE = {
+    GRID: ("vis_data", *_INPUTS, "weight", "n_uv", "delta_lm"),
+    UV: (*_INPUTS, "weight", "n_uv", "delta_lm"),
+    DEGRID: ("grid", "vis_data", *_INPUTS, "n_uv", "delta_lm"),
+}
+MISALIGNED_VARIANTS = [
+    (GRID, "c128", "c128"),
+    (GRID, "c64", "c64"),
+    (UV, "c128", "c128"),
+    (UV, "c64", "c128"),
+    (DEGRID, "c128", "c128"),
+    (DEGRID, "c64", "c128"),
+    (DEGRID, "c64", "c64"),
+]
+
+
+@pytest.mark.parametrize("offset", range(1, 8))
+@pytest.mark.parametrize(
+    "variant",
+    MISALIGNED_VARIANTS,
+    ids=[f"{e.split('_', 2)[-1]}-{g}-vis_{v}" for e, g, v in MISALIGNED_VARIANTS],
+)
+def test_misaligned_inputs(variant, offset):
+    """Every array the fast path reads (and the degrid's vis_data and grid) at
+    byte offsets 1 to 7 of a buffer: the extension's entry takes the call
+    (path ``"fast"``, a misaligned cgk_1D read through an aligned copy) and
+    gives the bits of the reference on the aligned arrays, at one thread; the
+    inputs are not written."""
+    entry, grid, vis = variant
+    case = gc.random_case(
+        20261125 + offset,
+        "mixed",
+        support=7,
+        oversampling=100,
+        interpolation=1,
+        plane=(64, 64),
+        rows=(2, 250, 4, 2),
+    )
+    assert case.samples == 2000
+    ref_call = case.call(entry, DTYPES[grid], DTYPES[vis])
+    fast_call = case.call(entry, DTYPES[grid], DTYPES[vis])
+    for name in MISALIGNABLE[entry]:
+        fast_call.values[name] = _at_offset(fast_call.values[name], offset)
+        if fast_call.values[name].dtype.alignment == 8:
+            assert not fast_call.values[name].flags.aligned, name
+    with np.errstate(all="ignore"):
+        ref_call.run(getattr(reference, entry))
+        assert fast_call.run(getattr(ext, entry)) == "fast"
+    assert_same(ref_call, fast_call)
 
 
 # ------------------------------------------------------------------ degrid
