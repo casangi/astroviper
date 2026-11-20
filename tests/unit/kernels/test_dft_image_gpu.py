@@ -12,7 +12,9 @@ exceptions for every call that the shared predicate
   (``test_dft_phasor``'s); the core of path 1 (``_core_turns``, with and
   without dmul_emu) gives it on 2^18 turns of |t| <= 1/8, signed zeros,
   subnormals and the bounds included. The device's tile test (``_paths``) is
-  the reference's on every corpus case.
+  the reference's on the corpus cases of mixed w and odd shapes; the host's
+  pixel list is tile-major in the reference's tiles, and its n, n - 1 and
+  tile maxima are the reference's bits.
 * **Source.** No truncated expansion in ``cuda/dft_image.cu`` or
   ``cuda/dft_phasor.cuh``: no series constant (1/6, 1/24, 1/120, 1/720, -0.5,
   in any spelling), no small-angle function; the only polynomials are the
