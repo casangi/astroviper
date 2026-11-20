@@ -578,6 +578,7 @@ def prepare_model_uv_continuum_single_field(
     image_data_group_out_name="model",
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Prepare the Fourier-domain continuum model for the next imaging cycle.
@@ -706,6 +707,18 @@ def prepare_model_uv_continuum_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         gridders' that sum times the kernel's stencil sums.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -852,6 +865,7 @@ def prepare_model_uv_continuum_single_field(
         gridding_kernel=make_gridding_kernel(
             gridding_kernel_params, image_params["fft_padding"]
         ),
+        kernels=kernels,
     )
 
     output_data_groups = model_uv_xds.attrs.get("data_groups", {})
@@ -1020,6 +1034,7 @@ def prepare_model_uv_mvc_single_field(
     image_data_group_out_name="model",
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Construct a local MVC model UV cube in the channel-PB convention.
@@ -1137,6 +1152,18 @@ def prepare_model_uv_mvc_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         gridders' that sum times the kernel's stencil sums.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1331,6 +1358,7 @@ def prepare_model_uv_mvc_single_field(
         gridding_kernel=make_gridding_kernel(
             gridding_kernel_params, image_params["fft_padding"]
         ),
+        kernels=kernels,
     )
 
     return mvc_xds
@@ -2406,6 +2434,7 @@ def residual_update_continuum_single_field(
     mvc_model_update_approximation="local_beam_moments",
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Perform one continuum imaging-cycle update for a single frequency chunk.
@@ -2639,6 +2668,18 @@ def residual_update_continuum_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         gridders' that sum times the kernel's stencil sums.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -2766,6 +2807,7 @@ def residual_update_continuum_single_field(
         visibility_memory_mode=visibility_memory_mode,
         observed_visibility_grid_xds=observed_visibility_grid_xds,
         gridding_kernel_params=gridding_kernel_params,
+        kernels=kernels,
         input_checked=True,
     )
 
@@ -2820,6 +2862,7 @@ def residual_update_continuum_single_field(
             fft_backend=fft_backend,
             complex_dtype=(np.complex64 if single_precision_image else np.complex128),
             gridding_kernel=gridding_kernel,
+            kernels=kernels,
         )
 
         if "SKY_RESIDUAL_MVC_CUBE" not in img_xds:
@@ -2843,6 +2886,7 @@ def residual_update_continuum_single_field(
                     np.complex64 if single_precision_image else np.complex128
                 ),
                 gridding_kernel=gridding_kernel,
+                kernels=kernels,
             )
 
             if "POINT_SPREAD_FUNCTION_MVC_CUBE" not in img_xds:
@@ -3678,6 +3722,7 @@ def model_update_mtmfs_single_field(
     image_data_group_out_name="model",
     write_back_deconvolver_residual=False,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
     product_config=None,
     hessian_cache=None,
@@ -3794,6 +3839,18 @@ def model_update_mtmfs_single_field(
         they work on a view of that term, they have updated it in place
         already, and the copy changes nothing. Native MT-MFS always updates
         the residual in place.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -4089,6 +4146,7 @@ def model_update_mtmfs_single_field(
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
+        kernels=kernels,
         input_checked=True,
     )
 

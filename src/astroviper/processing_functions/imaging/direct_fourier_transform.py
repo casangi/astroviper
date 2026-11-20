@@ -600,6 +600,8 @@ def predict_dft_visibilities_single_field(
     overwrite=True,
     chan_mode="cube",
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Predict the model visibilities of one measurement set by the direct Fourier transform.
 
@@ -642,6 +644,9 @@ def predict_dft_visibilities_single_field(
     processing_function_threads : int, optional
         Threads of the C++ kernel (``<= 0``: the hardware concurrency). The
         result does not depend on it.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -657,6 +662,11 @@ def predict_dft_visibilities_single_field(
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
         dft_predict,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_predict = resolve(kernels, "dft", "dft_predict")
 
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}
@@ -707,6 +717,8 @@ def make_dft_visibility_model_single_field(
     ms_data_group_out_modified=None,
     image_data_group_in_name="model",
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Predict the model visibilities of every measurement set by the direct Fourier transform.
 
@@ -734,6 +746,9 @@ def make_dft_visibility_model_single_field(
         Image data group holding the model image. Default ``"model"``.
     processing_function_threads : int, optional
         Threads handed to the C++ kernel. Default ``1``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -750,6 +765,7 @@ def make_dft_visibility_model_single_field(
             overwrite=True,
             chan_mode="cube",
             processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
 
 
@@ -1334,6 +1350,7 @@ def make_dft_visibility_model_continuum_single_field(
     image_data_group_in_name="model",
     processing_function_threads=1,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Predict channel-dependent model visibilities from a Taylor model by the direct Fourier transform.
@@ -1377,6 +1394,9 @@ def make_dft_visibility_model_continuum_single_field(
         Image data group of the model. Default ``"model"``.
     processing_function_threads : int, optional
         Threads of the C++ kernel. The result does not depend on it.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     input_checked : bool, optional
         Skip configuration validation when the caller checked these unchanged
@@ -1414,6 +1434,11 @@ def make_dft_visibility_model_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
         dft_predict,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_predict = resolve(kernels, "dft", "dft_predict")
 
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}

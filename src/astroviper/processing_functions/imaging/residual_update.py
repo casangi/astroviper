@@ -26,6 +26,7 @@ def imaging_setup_single_field(
     gridding_kernel_params=None,
     primary_beam_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Perform the once-per-chunk imaging setup before the imaging cycle loop.
@@ -174,6 +175,18 @@ def imaging_setup_single_field(
         ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
         Zernike aperture models and Jones images are not supported: they are
         not azimuthally symmetric and depend on the parallactic angle.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -273,6 +286,7 @@ def imaging_setup_single_field(
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
+        kernels=kernels,
     )
     T_make_point_spread_function = time.time() - T_start_psf
 
@@ -348,6 +362,7 @@ def residual_update_cube_single_field(
     last_residual_update=False,
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Run one residual update.
@@ -478,6 +493,18 @@ def residual_update_cube_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         gridders' that sum times the kernel's stencil sums.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"``,
+        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -573,6 +600,7 @@ def residual_update_cube_single_field(
                 complex_dtype=complex_dtype,
                 gridding_kernel=cgk_1D,
                 new_polarization_basis=instrument_polarization_basis,
+                kernels=kernels,
             )
             T_fft_degrid += time.time() - start
         model_name = img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
@@ -613,6 +641,7 @@ def residual_update_cube_single_field(
                 },
                 image_data_group_in_name=image_data_group_in_name,
                 processing_function_threads=processing_function_threads,
+                kernels=kernels,
             )
             T_degrid += time.time() - start
             del img_xds[model_name]
@@ -723,6 +752,7 @@ def residual_update_cube_single_field(
             fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gridding_kernel=cgk_1D,
+            kernels=kernels,
         )
         T_fft_grid += time.time() - start
 
