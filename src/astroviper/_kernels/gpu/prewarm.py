@@ -1,23 +1,27 @@
 """
-``python -m astroviper._kernels.gpu.prewarm``: get the GPU kernels ready ahead
-of the first timed call.
+``python -m astroviper._kernels.gpu.prewarm [--kernels KERNELS]``: get the GPU
+kernels ready ahead of the first timed call.
 
-Checks the environment as ``python -m astroviper._kernels --check`` does,
+Checks ``KERNELS`` (a ``kernels`` value: a selection string, or the dict form
+as a JSON object) as ``python -m astroviper._kernels --check KERNELS`` does,
 creates the CUDA context, compiles the kernels (or loads them from CuPy's
-cache, ``CUPY_CACHE_DIR``) of the GPU implementations that
-``ASTROVIPER_KERNELS`` selects (all of them when it selects none) and runs them
-once: each Hogbom entry for each image dtype, on a small cube, and each FFT
-entry for each complex dtype, on small planes of even and odd sizes (which
-loads cuFFT), then prints the timings as one JSON line. Exits with status 1
-and the reason on standard error when the GPU cannot run them (no CuPy, no
-device, no NVRTC, no cuFFT, an invalid ``CUPY_GPU_MEMORY_LIMIT``,
+cache, ``CUPY_CACHE_DIR``) of the GPU implementations that it selects (all of
+them when it selects none) and runs them once, within its
+``gpu_memory_limit``: each Hogbom entry for each image dtype, on a small cube,
+and each FFT entry for each complex dtype, on small planes of even and odd
+sizes (which loads cuFFT), then prints the timings as one JSON line. Without
+``--kernels`` the selection is ``ASTROVIPER_KERNELS``'s, until the environment
+switch is removed. Exits with status 1 and the reason on standard error when
+the GPU cannot run them (an invalid ``KERNELS``, no CuPy, no device, no NVRTC,
+no cuFFT, an invalid ``CUPY_GPU_MEMORY_LIMIT``,
 ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` or
 ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, a compile error, a plane that does
 not fit in the device memory that is free and allowed). :func:`prewarm` does
 the same in the calling process, which then pays none of it at its first
-call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``,
-or ``DASK_DISTRIBUTED__WORKER__PRELOAD``) it prewarms each worker, and a worker
-that cannot use the GPU fails to start.
+call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``
+with ``--preload-argv --kernels KERNELS``, or Dask's configuration keys
+``distributed.worker.preload`` and ``distributed.worker.preload-argv``) it
+prewarms each worker, and a worker that cannot use the GPU fails to start.
 """
 
 import argparse
@@ -26,9 +30,10 @@ import os
 import sys
 import time
 
+import click
 import numpy as np
 
-from astroviper._kernels._switch import selected
+from astroviper._kernels._switch import check, kernels_argument, memory_limit, selected
 from astroviper._kernels.gpu import _runtime, fft, hogbom
 
 #: The GPU implementation of each kernel that has one.
@@ -65,12 +70,20 @@ def _bound(call, kernel, entry):
     return call
 
 
-def prewarm():
-    """Initialize CUDA, compile the selected GPU kernels (see the module
-    docstring) and run them once; returns the timings (seconds), the kernels
-    and the device, as a dict."""
-    kernels = [k for k, name in selected().items() if name == "gpu"] or list(MODULES)
+def prewarm(kernels=None):
+    """Initialize CUDA, compile the GPU kernels that ``kernels`` selects (see
+    the module docstring; ``None``: those that ``ASTROVIPER_KERNELS`` selects,
+    until it is removed) and run them once; returns the timings (seconds),
+    the kernels and the device, as a dict."""
     t0 = time.perf_counter()
+    limit = None
+    if kernels is None:
+        selection = selected()
+    else:
+        choice = check(kernels)
+        selection = choice.selection
+        limit = memory_limit(choice.gpu_memory_limit, "kernels['gpu_memory_limit']")
+    kernels = [k for k, name in selection.items() if name == "gpu"] or list(MODULES)
     for kernel in kernels:
         MODULES[kernel].check_environment()
     device = _runtime.require_device()
@@ -79,7 +92,7 @@ def prewarm():
         for entry in hogbom._ENTRIES:
             for dtype in (np.float32, np.float64):
                 call = hogbom._bind(entry, (), _cube(dtype))
-                hogbom._run(_bound(call, "hogbom", entry))
+                hogbom._run(_bound(call, "hogbom", entry), limit=limit)
     if "fft" in kernels:
         for entry in fft._INPUT:
             reference = fft.impl("fft", entry, "ref")
@@ -88,7 +101,8 @@ def prewarm():
                     # scipy.fft is always installed, and no backend changes the GPU's work
                     args, kwargs = (np.ones(shape, dtype),), {"fft_backend": "scipy"}
                     call = fft._bind(entry, reference, args, kwargs)
-                    fft._run(_bound(call, "fft", entry))  # _DoesNotFit: RuntimeError
+                    # _DoesNotFit: a RuntimeError
+                    fft._run(_bound(call, "fft", entry), limit=limit)
     t2 = time.perf_counter()
     return {
         "kernels": kernels,
@@ -103,17 +117,28 @@ def prewarm():
     }
 
 
-def dask_setup(worker):
-    """Dask's hook of a worker preload: prewarm the worker's process."""
-    prewarm()
+_KERNELS_HELP = (
+    "the kernels value whose GPU kernels to prewarm: a selection string, or the "
+    "dict form as a JSON object (default: those that ASTROVIPER_KERNELS selects)"
+)
+
+
+@click.command()
+@click.option("--kernels", default=None, metavar="KERNELS", help=_KERNELS_HELP)
+def dask_setup(worker, kernels):
+    """Dask's hook of a worker preload: prewarm the worker's process (Dask
+    passes ``--kernels`` from the preload's argv)."""
+    prewarm(None if kernels is None else kernels_argument(kernels))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m astroviper._kernels.gpu.prewarm")
-    parser.parse_args(argv)
+    parser.add_argument("--kernels", metavar="KERNELS", help=_KERNELS_HELP)
+    args = parser.parse_args(argv)
     try:
-        timings = prewarm()
-    except (RuntimeError, ValueError) as e:
+        kernels = None if args.kernels is None else kernels_argument(args.kernels)
+        timings = prewarm(kernels)
+    except (RuntimeError, ValueError, TypeError, ImportError, OSError) as e:
         print(f"GPU prewarm failed: {e}", file=sys.stderr)
         return 1
     print(json.dumps(timings))

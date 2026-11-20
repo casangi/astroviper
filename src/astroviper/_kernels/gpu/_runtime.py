@@ -43,6 +43,8 @@ import time
 import traceback
 from pathlib import Path
 
+from astroviper._kernels._switch import memory_limit
+
 #: The memory limit of CuPy's pool, in bytes or as a percentage.
 LIMIT_ENV = "CUPY_GPU_MEMORY_LIMIT"
 #: CuPy's kernel cache, which should not default to the home directory.
@@ -97,6 +99,34 @@ def parse_memory_limit(value):
     raise ValueError(
         f"{LIMIT_ENV}={value!r}: expected a byte count (such as 6442450944) "
         "or a percentage of the device memory (such as 25%)"
+    )
+
+
+def bind_options(gpu_min_size, gpu_memory_limit):
+    """``(floor, limit)``: the options of a GPU module's ``bind``, validated.
+
+    ``gpu_min_size`` is ``None`` (the module's default) or a pixel count
+    ``>= 0`` (an int; ``TypeError`` for another type, ``ValueError`` for a
+    negative one). ``gpu_memory_limit`` is ``None`` or a limit as
+    ``kernels["gpu_memory_limit"]`` takes it; ``limit`` is what it sets, as
+    :meth:`Device.available` takes it."""
+    if gpu_min_size is not None:
+        expected = f"gpu_min_size={gpu_min_size!r}: expected a pixel count >= 0"
+        if type(gpu_min_size) is bool or not isinstance(gpu_min_size, int):
+            raise TypeError(f"{expected}, not {type(gpu_min_size).__name__}")
+        if gpu_min_size < 0:
+            raise ValueError(expected)
+        gpu_min_size = int(gpu_min_size)
+    return gpu_min_size, memory_limit(gpu_memory_limit, "gpu_memory_limit")
+
+
+def limit_text(cap):
+    """The words of a fit message for the cap of :meth:`Device.available`."""
+    if not cap:
+        return "no limit set by kernels['gpu_memory_limit'] or CuPy's pool"
+    return (
+        f"a limit of {cap} bytes, the smaller of kernels['gpu_memory_limit'] "
+        "and CuPy's pool limit"
     )
 
 
@@ -191,17 +221,27 @@ class Device:
         self._modules[key] = functions
         return functions
 
-    def available(self):
-        """``(bytes, limit)``: the device memory a call can still allocate
-        (the device's free memory and the pool's free blocks, within the
-        pool's limit, never negative) and the pool's limit (0: none)."""
-        free, _ = self.cp.cuda.runtime.memGetInfo()
+    def available(self, limit=None):
+        """``(bytes, cap)``: the device memory a call can still allocate and
+        the most the pool may hold for it (0: no cap).
+
+        ``bytes`` is the device's free memory and the pool's free blocks,
+        within ``cap`` less what the pool already holds, never negative.
+        ``cap`` is the smaller of the pool's own limit and ``limit``, the
+        call's (``None``, ``("bytes", n)`` or ``("fraction", f)`` of the
+        device's memory: see ``kernels["gpu_memory_limit"]``), ignoring
+        those that are unset. The pool's limit is only read, never set."""
+        free, total = self.cp.cuda.runtime.memGetInfo()
         pool = self.pool
         available = free + pool.free_bytes()
-        limit = pool.get_limit()
-        if limit:
-            available = min(available, limit - pool.used_bytes())
-        return max(available, 0), limit
+        cap = pool.get_limit()
+        if limit is not None:
+            kind, value = limit
+            option = value if kind == "bytes" else int(value * total)
+            cap = min(cap, option) if cap else option
+        if cap:
+            available = min(available, cap - pool.used_bytes())
+        return max(available, 0), cap
 
     def reclaim(self):
         """Drop what the GPU kernels keep on the device between their calls

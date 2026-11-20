@@ -1,10 +1,14 @@
-"""Tests of the ``ASTROVIPER_KERNELS`` grammar, registry, dispatch and trace.
+"""Tests of the kernel switch: the ``kernels`` value (its strict grammar, the
+dict form and its options, every error of DESIGN section 2.4), ``resolve``,
+``wrap``, ``check``, ``impl``'s options, the caches and the trace; and the
+``ASTROVIPER_KERNELS`` grammar, dispatch and trace, until they are removed.
 
 The in-process tests drive ``astroviper._kernels._switch`` directly; whatever
 the shims of this session look like, they wrap the reference entries
 themselves. A fake ``hogbom=fast`` implementation (this module's
 ``clean_cube``) shows the grammar and the call-time switching with a second
-implementation. Import-time behaviour runs in subprocesses.
+implementation, and a fake ``hogbom=gpu`` module the options. Import-time
+behaviour runs in subprocesses.
 """
 
 import functools
@@ -18,11 +22,12 @@ import sys
 import textwrap
 import threading
 from importlib import import_module
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from astroviper._kernels import _switch
+from astroviper._kernels import _switch, check, resolve
 from astroviper._kernels.__main__ import main as check_main
 from astroviper._kernels._switch import ENV, RESERVED, TRACE_ENV, dispatch, impl, parse
 from astroviper.processing_functions.imaging.deconvolvers.hogbom import _hogbom_ext
@@ -590,3 +595,652 @@ def test_hooked_entries_pickle_by_reference(run_python):
         ]
     )
     run_python("-c", code, ASTROVIPER_KERNELS=ALL_REF)
+
+
+# ---------------------------------------------------------------- the kernels value
+@pytest.fixture
+def fresh(monkeypatch):
+    """Empty caches of the switch for one test (their values depend on the
+    registry, which a test may change)."""
+    for name in ("_resolved", "_choices", "_plans", "_originals"):
+        monkeypatch.setattr(_switch, name, {})
+    monkeypatch.setattr(_switch, "_logged", set())
+
+
+@pytest.fixture
+def fake_impl(fresh, monkeypatch, tmp_path):
+    """``fake_impl(name, source)`` registers module ``_kernels_fake_<name>``,
+    written from ``source``, as ``hogbom=<name>``."""
+    names = []
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def register(name, source):
+        module = f"_kernels_fake_{name}"
+        (tmp_path / f"{module}.py").write_text(textwrap.dedent(source))
+        importlib.invalidate_caches()
+        monkeypatch.setitem(_switch._REGISTRY["hogbom"], name, module)
+        names.append(module)
+        return module
+
+    yield register
+    for module in names:
+        sys.modules.pop(module, None)
+
+
+#: A fake ``hogbom=gpu`` module: its entries return ``"gpu"``, and those that
+#: its ``bind`` makes return the options they were bound to.
+FAKE_GPU = """
+def clean_cube(*args, **kwargs):
+    return "gpu"
+
+
+clean_cube_many_threads = clean_cube
+
+
+def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None, force=None):
+    def bound(*args, **kwargs):
+        return {"entry": entry, "gpu_min_size": gpu_min_size,
+                "gpu_memory_limit": gpu_memory_limit, "force": force}
+    return bound
+"""
+
+#: The messages of DESIGN section 2.4 (exact), one value each.
+INVALID_VALUES = [
+    ([], TypeError, "kernels must be None, a str or a dict, not list"),
+    (3, TypeError, "kernels must be None, a str or a dict, not int"),
+    (
+        "",
+        ValueError,
+        "kernels='': expected a selection such as 'fast' "
+        "(None selects the reference kernels)",
+    ),
+    *[
+        (
+            value,
+            ValueError,
+            f"kernels={value!r}, token {token!r}: expected '<impl>' or "
+            "'<kernel>=<impl>', lowercase, without spaces",
+        )
+        for value, token in [
+            ("Fast", "Fast"),
+            ("hogbom = gpu", "hogbom = gpu"),
+            ("*=fast", "*=fast"),
+            ("hogbom=gpu:g2", "hogbom=gpu:g2"),
+            ("FAST", "FAST"),
+            ("hogbom=GPU", "hogbom=GPU"),
+            (" fast", " fast"),
+            ("fast,", ""),
+            (",fast", ""),
+            ("ref,,dft=ref", ""),
+            ("dft=", "dft="),
+            ("=ref", "=ref"),
+            ("dft==ref", "dft==ref"),
+            ("dft=ref=ref", "dft=ref=ref"),
+        ]
+    ],
+    (
+        "fast,hogbom=gpux",
+        ValueError,
+        "kernels='fast,hogbom=gpux', token 'hogbom=gpux': unknown implementation "
+        "'gpux'; implementations: fast, gpu, ref, ref1",
+    ),
+    (
+        "hogbum=fast",
+        ValueError,
+        "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
+        "kernels: asp, dft, fft, hogbom",
+    ),
+    *[
+        (
+            f"{kernel}=fast",
+            ValueError,
+            f"kernels='{kernel}=fast', token '{kernel}=fast': kernel {kernel!r} is "
+            "reserved, not implemented yet",
+        )
+        for kernel in RESERVED
+    ],
+    (
+        "asp=gpu",
+        ValueError,
+        "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation 'gpu'; "
+        "its implementations: fast, ref",
+    ),
+    (
+        "fft=fast",
+        ValueError,
+        "kernels='fft=fast', token 'fft=fast': 'fft' has no implementation 'fast'; "
+        "its implementations: gpu, ref",
+    ),
+    (
+        "ref1",
+        ValueError,
+        "kernels='ref1', token 'ref1': no kernel implements 'ref1' yet",
+    ),
+    (
+        "hogbom=gpu,fast",
+        ValueError,
+        "kernels='hogbom=gpu,fast', token 'fast': a bare implementation must be "
+        "the first token",
+    ),
+    (
+        "hogbom=gpu,hogbom=fast",
+        ValueError,
+        "kernels='hogbom=gpu,hogbom=fast': kernel 'hogbom' is named twice",
+    ),
+    (
+        {"trce": "x"},
+        ValueError,
+        "kernels: unknown key 'trce'; keys: gpu_memory_limit, gpu_min_size, "
+        "selection, trace",
+    ),
+    (
+        {"selection": {"hogbom": "gpu"}},
+        TypeError,
+        "kernels['selection'] must be a str, not dict",
+    ),
+    (
+        {"selection": ""},
+        ValueError,
+        "kernels['selection']='': expected a selection such as 'fast' "
+        "(None selects the reference kernels)",
+    ),
+    (
+        {"selection": "Fast"},
+        ValueError,
+        "kernels['selection']='Fast', token 'Fast': expected '<impl>' or "
+        "'<kernel>=<impl>', lowercase, without spaces",
+    ),
+    (
+        {"trace": Path("trace")},
+        TypeError,
+        f"kernels['trace'] must be None or a str, not {type(Path()).__name__}",
+    ),
+    ({"trace": ""}, ValueError, "kernels['trace']='': expected a directory path"),
+    (
+        {"gpu_min_size": 0},
+        TypeError,
+        "kernels['gpu_min_size'] must be a dict {kernel: int}, not int",
+    ),
+    *[
+        (
+            {"gpu_min_size": {kernel: 0}},
+            ValueError,
+            f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
+            "kernels with one: fft, hogbom",
+        )
+        for kernel in ("asp", "dft", "hogbum")
+    ],
+    (
+        {"gpu_min_size": {"hogbom": -1}},
+        ValueError,
+        "kernels['gpu_min_size']['hogbom']=-1: expected an integer >= 0",
+    ),
+    (
+        {"gpu_min_size": {"hogbom": True}},
+        TypeError,
+        "kernels['gpu_min_size']['hogbom']=True: expected an integer >= 0, not bool",
+    ),
+    (
+        {"gpu_min_size": {"fft": 1.5}},
+        TypeError,
+        "kernels['gpu_min_size']['fft']=1.5: expected an integer >= 0, not float",
+    ),
+    *[
+        (
+            {"gpu_memory_limit": limit},
+            ValueError,
+            f"kernels['gpu_memory_limit']={limit!r}: expected a byte count > 0 (such "
+            "as 6442450944) or a percentage of the device memory (such as '25%')",
+        )
+        for limit in (
+            "4GiB",
+            0,
+            -1,
+            "0%",
+            "0.0%",
+            "100.5%",
+            "101%",
+            "-5%",
+            "25 %",
+            " 25%",
+            "25%%",
+            "1e2%",
+            "nan%",
+            "6442450944",
+            "",
+        )
+    ],
+    *[
+        (
+            {"gpu_memory_limit": limit},
+            TypeError,
+            "kernels['gpu_memory_limit'] must be None, an int or a str, not "
+            + type(limit).__name__,
+        )
+        for limit in (True, 1.5e9, [1])
+    ],
+]
+
+
+@pytest.mark.parametrize(
+    "value, error, message", INVALID_VALUES, ids=[repr(v[0]) for v in INVALID_VALUES]
+)
+def test_invalid_kernels_values_raise_the_documented_errors(
+    fresh, value, error, message
+):
+    for function in (_switch.parse_kernels, check):
+        with pytest.raises(error) as raised:
+            function(value)
+        assert type(raised.value) is error and str(raised.value) == message
+    with pytest.raises(error, match=re.escape(message)):
+        resolve(value, "hogbom", "clean_cube")
+    with pytest.raises(error, match=re.escape(message)):
+        _switch.wrap(value, "hogbom", _hogbom_ext.clean_cube)
+
+
+def test_none_is_not_parsed():
+    with pytest.raises(TypeError, match="kernels=None selects the reference kernels"):
+        _switch.parse_kernels(None)
+
+
+@pytest.mark.parametrize(
+    "value, selection, named",
+    [
+        ("ref", "ref ref ref ref", ()),
+        ("fast", "fast fast fast ref", ()),
+        ("gpu", "ref gpu ref gpu", ()),
+        ("gpu,fft=ref", "ref gpu ref ref", ("fft",)),
+        ("fast,hogbom=gpu", "fast gpu fast ref", ("hogbom",)),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu", ("hogbom", "fft")),
+        ("dft=fast", "fast ref ref ref", ("dft",)),
+        ("ref,hogbom=fast", "ref fast ref ref", ("hogbom",)),
+        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref", ("hogbom", "dft", "asp")),
+        ({}, "ref ref ref ref", ()),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu", ("fft",)),
+    ],
+    ids=str,
+)
+def test_valid_selections(fresh, value, selection, named):
+    """A leading bare implementation for every kernel that has it, then one
+    kernel per token; kernels no token names stay ``ref``."""
+    choice = _switch.parse_kernels(value)
+    expected = dict(
+        zip(("dft", "hogbom", "asp", "fft"), selection.split(), strict=True)
+    )
+    assert choice.selection == expected and choice.named == named
+    assert (choice.gpu_min_size, choice.gpu_memory_limit, choice.trace) == (
+        {},
+        None,
+        None,
+    )
+
+
+def test_the_dict_form_keeps_its_options_and_the_callers_dict(fresh, tmp_path):
+    value = {
+        "selection": "fast,hogbom=gpu",
+        "gpu_min_size": {"hogbom": 0, "fft": 5},
+        "gpu_memory_limit": "25%",
+        "trace": str(tmp_path),
+    }
+    before = json.dumps(value, sort_keys=True)
+    choice = _switch.parse_kernels(value)
+    assert isinstance(choice, _switch.KernelChoice)
+    assert choice.gpu_min_size == {"hogbom": 0, "fft": 5}
+    assert (choice.gpu_memory_limit, choice.trace) == ("25%", str(tmp_path))
+    assert json.dumps(value, sort_keys=True) == before
+    with pytest.raises(TypeError):
+        choice.selection["dft"] = "ref"
+    with pytest.raises(TypeError):
+        choice.gpu_min_size["hogbom"] = 1
+    with pytest.raises(AttributeError):
+        choice.trace = None
+    # A floor of a kernel that is not selected as gpu is accepted.
+    assert _switch.parse_kernels({"gpu_min_size": {"fft": 0}}).selection["fft"] == "ref"
+
+
+@pytest.mark.parametrize(
+    "value, limit",
+    [
+        (None, None),
+        (1, ("bytes", 1)),
+        (6442450944, ("bytes", 6442450944)),
+        ("25%", ("fraction", 0.25)),
+        ("100%", ("fraction", 1.0)),
+        ("0.5%", ("fraction", 0.005)),
+        ("12.5%", ("fraction", 0.125)),
+    ],
+)
+def test_memory_limits(value, limit):
+    assert _switch.memory_limit(value, "gpu_memory_limit") == limit
+    assert _switch.parse_kernels({"gpu_memory_limit": value}).gpu_memory_limit == value
+
+
+def test_choices_are_cached_per_value(fresh):
+    assert _switch.parse_kernels("fast") is _switch.parse_kernels("fast")
+    value = {"selection": "fast", "gpu_min_size": {"hogbom": 0}}
+    choice = _switch.parse_kernels(value)
+    same = {"gpu_min_size": {"hogbom": 0}, "selection": "fast"}
+    assert _switch.parse_kernels(same) is choice
+    value["gpu_min_size"]["hogbom"] = 1  # a changed dict is parsed again
+    assert _switch.parse_kernels(value).gpu_min_size == {"hogbom": 1}
+    assert _switch.parse_kernels({"selection": "fast"}) is not _switch.parse_kernels(
+        "fast"
+    )
+
+
+def test_the_gpu_min_size_units_cover_the_gpu_kernels():
+    with_gpu = {k for k, impls in _switch._REGISTRY.items() if "gpu" in impls}
+    assert set(_switch.GPU_MIN_SIZE_UNITS) == with_gpu
+
+
+def test_the_package_exports_the_api():
+    import astroviper._kernels as kernels
+
+    for name in ("check", "impl", "parse_kernels", "report_path", "resolve"):
+        assert getattr(kernels, name) is getattr(_switch, name)
+
+
+def test_kernels_argument():
+    assert _switch.kernels_argument("fast,hogbom=gpu") == "fast,hogbom=gpu"
+    value = '{"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 0}}'
+    assert _switch.kernels_argument(value) == json.loads(value)
+    with pytest.raises(ValueError, match=r"kernels='\{\"selection\"': not a JSON"):
+        _switch.kernels_argument('{"selection"')
+
+
+def test_ref_resolves_to_the_reference_entries_themselves(fresh):
+    for kernel, entries in _switch._ENTRIES.items():
+        for entry in entries:
+            reference = impl(kernel, entry, "ref")
+            assert resolve("ref", kernel, entry) is reference
+            assert resolve({"selection": "ref"}, kernel, entry) is reference
+            assert resolve({"gpu_min_size": {"fft": 0}}, kernel, entry) is reference
+    assert resolve("fast,hogbom=ref", "hogbom", "clean_cube") is _hogbom_ext.clean_cube
+
+
+def test_resolve_runs_the_selection(fake_fast, fresh):
+    assert resolve("hogbom=fast", "hogbom", "clean_cube") is clean_cube
+    assert resolve("fast", "hogbom", "clean_cube")() == "fast"
+    with pytest.raises(ValueError, match="'clean' is not a hooked entry of kernel"):
+        resolve("ref", "hogbom", "clean")
+    with pytest.raises(ValueError, match="'clean' is not a hooked entry of kernel"):
+        resolve("ref", "pol", "clean")
+
+
+def test_resolve_binds_the_gpu_options_only(fake_impl):
+    fake_impl("gpu", FAKE_GPU)
+    module = import_module("_kernels_fake_gpu")
+    bound = {"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 7}}
+    assert resolve(bound, "hogbom", "clean_cube_many_threads")() == {
+        "entry": "clean_cube_many_threads",
+        "gpu_min_size": 7,
+        "gpu_memory_limit": None,
+        "force": None,
+    }
+    limited = {"selection": "hogbom=gpu", "gpu_memory_limit": "25%"}
+    assert resolve(limited, "hogbom", "clean_cube")()["gpu_memory_limit"] == "25%"
+    # Without options, and with options of another kernel: the module's entry.
+    assert resolve("hogbom=gpu", "hogbom", "clean_cube") is module.clean_cube
+    other = {"selection": "hogbom=gpu", "gpu_min_size": {"fft": 0}}
+    assert resolve(other, "hogbom", "clean_cube") is module.clean_cube
+    # gpu options do not reach another implementation.
+    assert resolve(
+        {"selection": "ref", "gpu_memory_limit": 5}, "hogbom", "clean_cube"
+    ) is (_hogbom_ext.clean_cube)
+    # The bound entry is impl()'s, cached with its options.
+    entry = resolve(bound, "hogbom", "clean_cube")
+    assert entry is impl("hogbom", "clean_cube", "gpu", gpu_min_size=7)
+    assert entry is not impl("hogbom", "clean_cube", "gpu", gpu_min_size=8)
+
+
+def test_resolve_is_cached_per_value_kernel_and_entry(fake_fast, fresh, monkeypatch):
+    first = resolve("hogbom=fast", "hogbom", "clean_cube")
+    assert ("hogbom=fast", "hogbom", "clean_cube") in _switch._plans
+
+    def not_again(kernels):
+        raise AssertionError("parsed again")
+
+    monkeypatch.setattr(_switch, "parse_kernels", not_again)
+    assert resolve("hogbom=fast", "hogbom", "clean_cube") is first
+    with pytest.raises(AssertionError, match="parsed again"):
+        resolve("hogbom=fast", "hogbom", "clean_cube_many_threads")
+
+
+def test_impl_options(fake_impl):
+    fake_impl("gpu", FAKE_GPU)
+    with pytest.raises(TypeError) as raised:
+        impl("hogbom", "clean_cube", "ref", isa="best")
+    assert str(raised.value) == "hogbom=ref has no option 'isa'; it takes none"
+    with pytest.raises(TypeError) as raised:
+        impl("hogbom", "clean_cube", "gpu", isa="generic")
+    assert str(raised.value) == (
+        "hogbom=gpu has no option 'isa'; its options: force, gpu_memory_limit, "
+        "gpu_min_size"
+    )
+    entry = impl("hogbom", "clean_cube", "gpu", gpu_min_size=0, gpu_memory_limit=9)
+    assert (
+        impl("hogbom", "clean_cube", "gpu", gpu_memory_limit=9, gpu_min_size=0) is entry
+    )
+    assert entry()["gpu_min_size"] == 0 and entry()["gpu_memory_limit"] == 9
+    # An option value that cannot be hashed: bound, not cached.
+    forced = impl("hogbom", "clean_cube", "gpu", force=["fail@3"])
+    assert forced()["force"] == ["fail@3"]
+    assert impl("hogbom", "clean_cube", "gpu", force=["fail@3"]) is not forced
+
+
+def test_the_real_gpu_modules_take_their_options(fresh):
+    """``gpu_min_size`` and ``gpu_memory_limit``, checked when bound; without
+    options the module's own entry (importing them needs no CuPy)."""
+    for kernel, entries in (("hogbom", ("clean_cube",)), ("fft", ("ifft_uv_to_lm",))):
+        module = import_module(_switch._REGISTRY[kernel]["gpu"])
+        for entry in entries:
+            assert impl(kernel, entry, "gpu") is getattr(module, entry)
+            bound = impl(kernel, entry, "gpu", gpu_min_size=0)
+            assert bound is not getattr(module, entry)
+            assert bound.__wrapped__ is getattr(module, entry)
+            with pytest.raises(
+                TypeError, match="its options: gpu_memory_limit, gpu_min"
+            ):
+                impl(kernel, entry, "gpu", isa="best")
+            with pytest.raises(ValueError) as raised:
+                impl(kernel, entry, "gpu", gpu_min_size=-1)
+            assert str(raised.value) == "gpu_min_size=-1: expected a pixel count >= 0"
+            with pytest.raises(TypeError) as raised:
+                impl(kernel, entry, "gpu", gpu_min_size=True)
+            assert str(raised.value) == (
+                "gpu_min_size=True: expected a pixel count >= 0, not bool"
+            )
+            with pytest.raises(ValueError) as raised:
+                impl(kernel, entry, "gpu", gpu_memory_limit="4GiB")
+            assert str(raised.value) == (
+                "gpu_memory_limit='4GiB': expected a byte count > 0 (such as "
+                "6442450944) or a percentage of the device memory (such as '25%')"
+            )
+            with pytest.raises(ValueError, match="is not an entry of"):
+                module.bind("clean")
+
+
+def test_resolve_names_kernels_for_a_module_that_is_not_built(fake_module, fresh):
+    module = fake_module("_kernels_fake_not_built")
+    with pytest.raises(ImportError) as raised:
+        resolve("hogbom=fast", "hogbom", "clean_cube")
+    assert str(raised.value) == (
+        f"kernels: hogbom=fast: module {module} is not available (not built, or "
+        "skipped at configure time for the compiler, its floating-point flags or "
+        "the module's compile probe; see the build's 'AstroVIPER: skipping' "
+        "messages)"
+    )
+    assert raised.value.name == module
+    assert isinstance(raised.value.__cause__, ModuleNotFoundError)
+    with pytest.raises(
+        ImportError, match=re.escape(f"kernels: hogbom=fast: module {module}")
+    ):
+        check("hogbom=fast")
+    fake_module(
+        "_kernels_fake_broken_value", "import _kernels_fake_missing_dependency\n"
+    )
+    with pytest.raises(ModuleNotFoundError) as raised:
+        resolve("hogbom=fast", "hogbom", "clean_cube")
+    assert raised.value.name == "_kernels_fake_missing_dependency"
+
+
+def test_a_trace_set_by_the_value(fresh, fake_module, monkeypatch, tmp_path, caplog):
+    """``ref`` and the other implementations are traced when ``trace`` is set,
+    with the path an implementation reports; an unwritable trace never changes
+    a call, and its warning names ``kernels['trace']``."""
+    fake_module(
+        "_kernels_fake_traced",
+        """
+        from astroviper._kernels._switch import report_path
+
+        def clean_cube(*args, **kwargs):
+            report_path("hogbom", "S")
+            return "fast"
+
+        clean_cube_many_threads = clean_cube
+        """,
+    )
+    trace = tmp_path / "trace"
+    traced = resolve({"selection": "ref", "trace": str(trace)}, "hogbom", "clean_cube")
+    assert traced is not _hogbom_ext.clean_cube
+    direct, switched = _hogbom_inputs(), _hogbom_inputs()
+    expected = _hogbom_ext.clean_cube(**direct)
+    result = traced(**switched)
+    for key, value in expected.items():
+        assert np.array_equal(result[key], value)
+    for key in ("residual_cube", "model_cube"):
+        assert direct[key].tobytes() == switched[key].tobytes()
+    fast = resolve(
+        {"selection": "hogbom=fast", "trace": str(trace)}, "hogbom", "clean_cube"
+    )
+    assert fast() == "fast"
+    (path,) = trace.iterdir()
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(r["kernel"], r["entry"], r["impl"], r["path"]) for r in records] == [
+        ("hogbom", "clean_cube", "ref", "ref"),
+        ("hogbom", "clean_cube", "fast", "S"),
+    ]
+    assert records[0]["shapes"]["residual_cube"] == [1, 1, 1, 8, 8]
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    unwritable = {"selection": "hogbom=fast", "trace": str(blocker)}
+    monkeypatch.setattr(_switch, "_trace_failed", set())
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        assert resolve(unwritable, "hogbom", "clean_cube")() == "fast"
+    (warning,) = caplog.records
+    assert warning.getMessage().startswith(
+        f"kernels['trace']={blocker}: cannot write trace lines"
+    )
+
+
+def test_wrap_carries_the_shim_names_and_runs_the_selection(fake_fast, fresh):
+    cases = [(k, shim, e) for k, (shim, _, e) in SHIMS.items()]
+    cases += [(k, name, e) for k, (name, e, _) in SELF_HOOKED.items()]
+    for kernel, shim, entries in cases:
+        for entry in entries:
+            function = impl(kernel, entry, "ref")
+            wrapper = _switch.wrap("ref", kernel, function)
+            assert wrapper.__wrapped__ is function
+            assert wrapper.__module__ == shim
+            assert wrapper.__name__ == wrapper.__qualname__ == entry
+            assert wrapper.__doc__ == function.__doc__
+    value = {"selection": "hogbom=fast"}
+    wrapper = _switch.wrap(value, "hogbom", _hogbom_ext.clean_cube)
+    value["selection"] = "ref"  # the wrapper keeps the value it was given
+    assert wrapper(**_hogbom_inputs()) == "fast"
+    reference = _switch.wrap("ref", "hogbom", _hogbom_ext.clean_cube)
+    direct, switched = _hogbom_inputs(), _hogbom_inputs()
+    expected = _hogbom_ext.clean_cube(**direct)
+    result = reference(**switched)
+    for key, value in expected.items():
+        assert np.array_equal(result[key], value)
+    with pytest.raises(ValueError, match="'clean' is not a hooked entry"):
+        _switch.wrap("ref", "hogbom", _hogbom_ext.clean)
+
+
+def test_a_wrapped_self_hooked_reference_is_the_modules_own_function(
+    fresh, monkeypatch
+):
+    """The plugin replaces the FFT module's functions with wrappers: the
+    reference stays the module's own function (not the wrapper, which would
+    call itself, nor a spy set later), and the wrappers pickle by reference."""
+    import pickle
+
+    name, entries, _ = SELF_HOOKED["fft"]
+    module = import_module(name)
+    for entry in entries:
+        own = getattr(module, entry)
+        own = getattr(own, "__wrapped__", own)
+        wrapper = _switch.wrap("fft=ref", "fft", own)
+        monkeypatch.setattr(module, entry, wrapper)
+        assert impl("fft", entry, "ref") is own
+        assert pickle.loads(pickle.dumps(wrapper)) is wrapper
+        monkeypatch.setattr(module, entry, _spy(wrapper))  # set after the hook
+        assert resolve("fft=ref", "fft", entry) is own
+    plane = np.zeros((8, 8))
+    plane[4, 3] = 1.0
+    np.testing.assert_allclose(
+        module.ifft_uv_to_lm(module.fft_lm_to_uv(plane)), plane, rtol=0, atol=1e-15
+    )
+
+
+def test_wrapped_extension_entries_pickle_by_reference(fresh, monkeypatch):
+    import pickle
+
+    for kernel, (shim, _, entries) in SHIMS.items():
+        module = import_module(shim)
+        for entry in entries:
+            wrapper = _switch.wrap("ref", kernel, impl(kernel, entry, "ref"))
+            monkeypatch.setattr(module, entry, wrapper)
+            assert pickle.loads(pickle.dumps(wrapper)) is wrapper
+
+
+def test_check_validates_imports_and_checks_the_trace(fresh, tmp_path):
+    choice = check({"selection": "ref", "trace": str(tmp_path / "trace")})
+    assert choice.selection == ALL_REFERENCE
+    assert list((tmp_path / "trace").iterdir()) == []
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    with pytest.raises(OSError) as raised:
+        check({"trace": str(blocker)})
+    assert str(raised.value).startswith(
+        f"kernels['trace']={str(blocker)!r}: cannot write a trace file there: "
+    )
+
+
+def test_check_of_gpu_without_cupy(fresh, monkeypatch):
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args: None if name == "cupy" else find_spec(name, *args),
+    )
+    with pytest.raises(RuntimeError) as raised:
+        check("hogbom=gpu")
+    assert str(raised.value) == (
+        "kernels: hogbom=gpu: CuPy is not available (install the gpu extra, pip "
+        "install 'astroviper[gpu]', on Linux x86-64): no module named 'cupy'"
+    )
+
+
+def test_check_command_of_a_value(fresh, tmp_path, capsys):
+    assert check_main(["--check", "ref"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "kernels='ref': asp=ref, dft=ref, fft=ref, hogbom=ref"
+    )
+    trace = tmp_path / "trace"
+    value = json.dumps({"selection": "ref", "trace": str(trace)})
+    assert check_main(["--check", value]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        f"kernels={value!r}: asp=ref, dft=ref, fft=ref, hogbom=ref"
+    )
+    assert trace.is_dir()
+    for value, reason in [
+        ("asp=gpu", "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation"),
+        ('{"selection": "ref", "trce": 1}', "kernels: unknown key 'trce'"),
+        ('{"selection"', "not a JSON object"),
+        ('{"trace": 5}', "kernels['trace'] must be None or a str, not int"),
+    ]:
+        assert check_main(["--check", value]) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("kernels check failed: ") and reason in err, err

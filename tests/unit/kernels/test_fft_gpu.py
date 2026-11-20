@@ -47,7 +47,7 @@ import sys
 import numpy as np
 import pytest
 
-from astroviper._kernels import impl
+from astroviper._kernels import impl, resolve
 from astroviper._kernels.__main__ import main as check_main
 from astroviper._kernels._switch import ENV, TRACE_ENV, dispatch
 from astroviper._kernels.gpu import _runtime, fft, prewarm
@@ -75,9 +75,9 @@ def gpu(device, monkeypatch):
     monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")
     runs, run = [], fft._run
 
-    def counted(call, stats=None):
+    def counted(call, stats=None, limit=None):
         runs.append(call.entry)
-        return run(call, stats)
+        return run(call, stats, limit)
 
     monkeypatch.setattr(fft, "_run", counted)
     return runs
@@ -432,8 +432,8 @@ def test_a_backend_the_reference_cannot_import_is_declined(monkeypatch, paths, e
 @pytest.mark.parametrize(
     "shape, floor, reason",
     [
-        ((64, 64), None, f"below {fft.MIN_PIXELS_ENV}={fft.DEFAULT_MIN_PIXELS}"),
-        ((2, 100, 50), "5001", "below ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS=5001"),
+        ((64, 64), None, f"below gpu_min_size={fft.DEFAULT_MIN_SIZE}"),
+        ((2, 100, 50), "5001", "below gpu_min_size=5001"),
         ((1, 64), "0", "an axis of one pixel"),
         ((3, 64, 1), "0", "an axis of one pixel"),
     ],
@@ -463,6 +463,98 @@ def test_the_pixel_floor_is_validated(monkeypatch, capsys):
         assert f"{fft.MIN_PIXELS_ENV}={value!r}" in capsys.readouterr().err
     monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")
     assert fft.min_pixels() == 0
+
+
+# ---------------------------------------------------------------- options of a call
+def test_the_options_of_bind_are_validated():
+    assert fft.bind("ifft_uv_to_lm") is fft.ifft_uv_to_lm
+    with pytest.raises(ValueError, match="'clean' is not an entry of"):
+        fft.bind("clean")
+    for options, error, message in [
+        (
+            {"gpu_min_size": -1},
+            ValueError,
+            "gpu_min_size=-1: expected a pixel count >= 0",
+        ),
+        (
+            {"gpu_min_size": 2.0},
+            TypeError,
+            "gpu_min_size=2.0: expected a pixel count >= 0, not float",
+        ),
+        (
+            {"gpu_memory_limit": 0},
+            ValueError,
+            "gpu_memory_limit=0: expected a byte count > 0",
+        ),
+        ({"gpu_memory_limit": "50% "}, ValueError, "gpu_memory_limit='50% ': expected"),
+        (
+            {"gpu_memory_limit": 1.0},
+            TypeError,
+            "gpu_memory_limit must be None, an int or a str, not float",
+        ),
+    ]:
+        with pytest.raises(error, match=re.escape(message)):
+            fft.bind("fft_lm_to_uv", **options)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_gpu_min_size_sets_the_floor_of_a_call(monkeypatch, paths, entry):
+    """``impl(..., "gpu", gpu_min_size=n)``, and so ``kernels["gpu_min_size"]``,
+    sets the floor whatever the module's default."""
+    monkeypatch.delenv(fft.MIN_PIXELS_ENV, raising=False)
+    monkeypatch.setattr(fft, "_run", None)  # the GPU must not run
+    make = _args(plane=lambda: _plane((2, 100, 50), np.complex128, "random", seed=11))
+    bound = impl("fft", entry, "gpu", gpu_min_size=5001)
+    assert _outcome(bound, make) == _outcome(REFERENCE[entry], make)
+    value = {"selection": "fft=gpu", "gpu_min_size": {"fft": 5001}}
+    assert resolve(value, "fft", entry) is bound
+    ((path, fields),) = paths
+    assert path == "routed" and "below gpu_min_size=5001" in fields["reason"]
+
+
+def test_gpu_min_size_zero_runs_small_planes_on_the_gpu(device, monkeypatch, paths):
+    """A 64 x 64 plane, below the default floor: on the CPU by default, on the
+    GPU with ``gpu_min_size=0``, with the GPU's bits whichever way the floor
+    is given."""
+    x = _plane((64, 64), np.complex128, "random", seed=13)
+    for entry in ENTRIES:
+        monkeypatch.delenv(fft.MIN_PIXELS_ENV, raising=False)
+        default = GPU[entry](x.copy())
+        assert default.tobytes() == REFERENCE[entry](x.copy()).tobytes()
+        result = impl("fft", entry, "gpu", gpu_min_size=0)(x.copy())
+        value = {"selection": "fft=gpu", "gpu_min_size": {"fft": 0}}
+        assert resolve(value, "fft", entry)(x.copy()).tobytes() == result.tobytes()
+        monkeypatch.setenv(fft.MIN_PIXELS_ENV, "0")  # the module's own entry
+        assert GPU[entry](x.copy()).tobytes() == result.tobytes()
+    assert [path for path, _ in paths] == ["routed", "gpu", "gpu", "gpu"] * 2
+
+
+def test_gpu_memory_limit_caps_a_call(device, monkeypatch, paths):
+    """With a 1 MiB limit, as a byte count and as a percentage of the device's
+    memory, a plane of 64 x 64 (64 KiB) runs on the GPU and one of 512 x 512
+    (4 MiB) on the CPU, as the reference runs it; without the option it runs
+    on the GPU. The pool's own limit never changes."""
+    monkeypatch.setattr(fft, "_warned", False)
+    pool_limit = device.pool.get_limit()
+    _, total = device.cp.cuda.runtime.memGetInfo()
+    rng = np.random.default_rng(14)
+    planes = {
+        n: rng.standard_normal((2, n, n)).astype(np.complex128) for n in (64, 512)
+    }
+    for limit in (2**20, f"{100 * 2**20 / total:.6f}%"):
+        bound = fft.bind("ifft_uv_to_lm", gpu_min_size=0, gpu_memory_limit=limit)
+        bound(planes[64].copy())
+        result = bound(planes[512].copy())
+        assert (
+            result.tobytes() == REFERENCE["ifft_uv_to_lm"](planes[512].copy()).tobytes()
+        )
+        assert device.pool.get_limit() == pool_limit
+    assert [path for path, _ in paths] == ["gpu", "routed"] * 2
+    for _, fields in paths[1::2]:
+        assert "bytes of device memory and a cuFFT plan" in fields["reason"]
+        assert "kernels['gpu_memory_limit']" in fields["reason"]
+    impl("fft", "ifft_uv_to_lm", "gpu", gpu_min_size=0)(planes[512].copy())
+    assert paths[-1][0] == "gpu" and device.pool.get_limit() == pool_limit
 
 
 def _trace(monkeypatch, tmp_path):

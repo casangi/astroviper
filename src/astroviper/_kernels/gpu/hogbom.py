@@ -44,9 +44,11 @@ Each call takes one path, reported to the kernel switch for its trace line:
     (whose version keys CuPy's cache of the compiled kernels).
 ``"routed"``
     The fast CPU kernel (``hogbom=fast``, bit for bit the same) ran it: the
-    calls whose planes with a budget search fewer than
-    ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` pixels each (the pixels of the clean
-    box inside the mask; default ``DEFAULT_MIN_PIXELS``), the calls whose
+    calls whose planes with a budget search fewer than ``gpu_min_size``
+    pixels each (the pixels of the clean box inside the mask; the option of
+    :func:`bind`, ``kernels["gpu_min_size"]["hogbom"]``; default
+    ``DEFAULT_MIN_SIZE``, or ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` until the
+    environment switch is removed), the calls whose
     planes the GPU cannot clean in short launches (see ``_iteration_ms``),
     whatever the floor, and every call the GPU entries do not take as given:
     an argument of another type than the production callers pass (an array
@@ -62,7 +64,7 @@ Each call takes one path, reported to the kernel switch for its trace line:
 The floor counts searched pixels because the fast kernel's iterations cost
 what a plane searches, the GPU's what it holds (every iteration subtracts the
 PSF over its footprint and scans the rows of the search box). In the WP9
-measurements the GPU won only on planes that search about DEFAULT_MIN_PIXELS
+measurements the GPU won only on planes that search about DEFAULT_MIN_SIZE
 pixels or more. The kernels plugin (``tests/kernels_plugin.py``) sets the
 floor to 0 for a ``hogbom=gpu`` session, so that the tests' planes run on the
 GPU.
@@ -70,9 +72,10 @@ GPU.
 Errors are not retried on the CPU. ``RuntimeError``, raised before the call
 writes anything: CuPy or a CUDA device is missing (at the first call that
 needs them), the process was forked after its parent had opened the device,
-or the call needs more device memory than is free or than
-``CUPY_GPU_MEMORY_LIMIT`` allows once the cuFFT plans that ``fft=gpu`` keeps
-are dropped (see ``_runtime``; an invalid value of it raises ``ValueError``).
+or the call needs more device memory than is free or than its
+``gpu_memory_limit`` (and CuPy's pool limit) allows once the cuFFT plans that
+``fft=gpu`` keeps are dropped (see ``_runtime``; an invalid
+``CUPY_GPU_MEMORY_LIMIT`` raises ``ValueError``).
 ``RuntimeError`` too when a launch fails or the
 watchdog aborts it: the planes before that plane are cleaned and written,
 that plane and the later ones are as they were, and the device stays usable
@@ -99,10 +102,11 @@ from astroviper._kernels.gpu import _runtime
 
 __all__ = [
     "DECLINED",
-    "DEFAULT_MIN_PIXELS",
+    "DEFAULT_MIN_SIZE",
     "GPU",
     "MIN_PIXELS_ENV",
     "ROUTED",
+    "bind",
     "check_environment",
     "clean_cube",
     "clean_cube_many_threads",
@@ -112,7 +116,8 @@ __all__ = [
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 #: Calls whose planes search fewer pixels run on the CPU.
 MIN_PIXELS_ENV = "ASTROVIPER_KERNELS_GPU_MIN_PIXELS"
-DEFAULT_MIN_PIXELS = 1536 * 1536
+#: The default of ``gpu_min_size``, in pixels that a plane searches.
+DEFAULT_MIN_SIZE = 1536 * 1536
 #: The grid barrier's watchdog: a wait of more spins aborts the launch (about
 #: 0.24 us a spin, so a barrier that cannot complete ends the launch in about
 #: 0.25 s; a wait lasts one phase of an iteration, under 1 ms on a 4000 x 4000
@@ -185,22 +190,72 @@ def clean_cube(*args, **kwargs):
     Cleans the cube in place on the GPU, or on the CPU (see the module
     docstring), which also raises the reference's exceptions.
     """
-    return _call("clean_cube", args, kwargs)
+    return _call("clean_cube", None, None, args, kwargs)
 
 
 def clean_cube_many_threads(*args, **kwargs):
     """``clean_cube_many_threads`` of the reference, with the same arguments
     and results; see :func:`clean_cube`."""
-    return _call("clean_cube_many_threads", args, kwargs)
+    return _call("clean_cube_many_threads", None, None, args, kwargs)
+
+
+def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
+    """Entry ``entry`` of this module with its options.
+
+    Parameters
+    ----------
+    entry : str
+        ``"clean_cube"`` or ``"clean_cube_many_threads"``.
+    gpu_min_size : int or None
+        The calls whose planes with a budget search fewer pixels run on the
+        CPU (``hogbom=fast``); 0 runs on the GPU every call it can clean in
+        short launches. None: ``DEFAULT_MIN_SIZE``.
+    gpu_memory_limit : int, str or None
+        The most device memory a call may use, as
+        ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
+        ``"<p>%"`` of the device's memory); a call that does not fit raises
+        ``RuntimeError`` having written nothing. None: no limit but CuPy's.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and results (the module's
+        own entry when both options are None).
+
+    Raises
+    ------
+    TypeError, ValueError
+        For another entry (``ValueError``) or an invalid option.
+    """
+    function = {
+        "clean_cube": clean_cube,
+        "clean_cube_many_threads": clean_cube_many_threads,
+    }.get(entry)
+    if function is None:
+        raise ValueError(
+            f"{entry!r} is not an entry of {__name__}: "
+            "clean_cube, clean_cube_many_threads"
+        )
+    floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
+    if floor is None and limit is None:
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _call(entry, floor, limit, args, kwargs)
+
+    return bound
 
 
 def min_pixels():
-    """``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``: calls whose planes search fewer
-    pixels run on the CPU (default ``DEFAULT_MIN_PIXELS``; 0 runs every call
-    on the GPU that it can clean in short launches)."""
+    """``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``, the floor of the calls whose
+    ``gpu_min_size`` is not set (the environment switch's, until it is
+    removed): calls whose planes search fewer pixels run on the CPU (default
+    ``DEFAULT_MIN_SIZE``; 0 runs every call on the GPU that it can clean in
+    short launches)."""
     value = os.environ.get(MIN_PIXELS_ENV)
     if value is None:
-        return DEFAULT_MIN_PIXELS
+        return DEFAULT_MIN_SIZE
     try:
         pixels = int(value)
     except ValueError:
@@ -220,14 +275,16 @@ def check_environment():
     _runtime.check_environment()
 
 
-def _call(entry, args, kwargs):
-    floor = min_pixels()
+def _call(entry, floor, limit, args, kwargs):
+    """A call of ``entry`` with the floor (None: ``min_pixels()``) and the
+    device memory limit of :func:`bind`."""
+    floor = min_pixels() if floor is None else floor
     call = _bind(entry, args, kwargs)
     if call is None or not _on_gpu(call, floor):
         return _on_cpu(entry, args, kwargs)
     stats = {}
     try:
-        return _run(call, stats)
+        return _run(call, stats, limit)
     finally:
         report_path(
             "hogbom",
@@ -492,11 +549,12 @@ def _bind(entry, args, kwargs):
 
 
 # ---------------------------------------------------------------------------------------------- the GPU
-def _run(call, stats=None):
+def _run(call, stats=None, limit=None):
     """Clean the call's cube on the GPU and return the reference's results.
 
     ``stats``, a dict, receives timings and every launch (for the trace, tests
-    and benchmarks)."""
+    and benchmarks). ``limit`` is the call's device memory limit, as
+    ``_runtime.Device.available`` takes it."""
     stats = {} if stats is None else stats
     t0 = time.perf_counter()
     try:
@@ -504,7 +562,7 @@ def _run(call, stats=None):
     finally:
         stats["open_s"] = time.perf_counter() - t0
     with device.lock, device.cp.cuda.Device(device.id), device.stream:
-        return _Cleaner(device, call, stats).run()
+        return _Cleaner(device, call, stats, limit).run()
 
 
 _clear_frames = _runtime.clear_frames  # shared with fft=gpu
@@ -560,8 +618,9 @@ def _threshold_factors(dtype, speedup, begin, end):
 class _Cleaner:
     """One call on the GPU: its device buffers, and its planes in order."""
 
-    def __init__(self, device, call, stats):
+    def __init__(self, device, call, stats, limit=None):
         self.device, self.cp, self.call = device, device.cp, call
+        self.limit = limit  # the call's device memory limit (Device.available)
         self.stats = {} if stats is None else stats
         self.stats.update(
             init_s=device.init_s, versions=device.versions, launches=[], planes=[]
@@ -640,16 +699,16 @@ class _Cleaner:
             -(-int(np.prod(s)) * np.dtype(d).itemsize // 512) * 512
             for s, d in sizes.values()
         )
-        available, limit = self.device.available()
+        available, cap = self.device.available(self.limit)
         # What other GPU kernels keep between calls (fft=gpu's cuFFT plans)
         # gives way to a call that would not fit otherwise.
         if needed > available and self.device.reclaim():
-            available, limit = self.device.available()
+            available, cap = self.device.available(self.limit)
         self.stats["device_bytes"] = needed
         if needed > available:
             raise RuntimeError(
                 f"hogbom=gpu: the call needs {needed} bytes of device memory, "
-                f"{available} are available ({_runtime.LIMIT_ENV}: {limit or 'unset'}; "
+                f"{available} are available ({_runtime.limit_text(cap)}; "
                 f"{item * n} per image plane)"
             )
         self.buffers = {k: cp.empty(s, d) for k, (s, d) in sizes.items()}
