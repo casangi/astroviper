@@ -50,6 +50,9 @@
 #include "asp_fft2.hpp"
 #include "asp_lbfgs.hpp"
 #include "strict_fp.hpp"
+#if ASP_DEVICE
+#include "asp_device.hpp"
+#endif
 
 namespace aspclean_fast {
 
@@ -613,9 +616,17 @@ private:
     int stopCode_ = deconvolvers::STOP_NONE;
     double maximumResidual_ = 0.0, totalFlux_ = 0.0;
     std::vector<double> goodAspActiveSet_, goodAspAmplitude_;
+#if ASP_DEVICE
+    aspdev::CertifiedStopTest stopTest_;  // PlaneStopTest<double> on sums with a radius
+#else
     deconvolvers::PlaneStopTest<double> stopTest_;
+#endif
     double sumSquares_ = 0.0;
     double bboxSumSquares_ = 0.0;
+#if ASP_DEVICE
+    double sumSquaresErr_ = 0.0;      // radius of sumSquares_ (aspdev::Sum); 0: exact
+    double bboxSumSquaresErr_ = 0.0;  // radius of bboxSumSquares_; 0: exact
+#endif
     AspResult timing_;
     std::vector<double> components_;
 
@@ -1560,6 +1571,10 @@ private:
             }
         }
         peakSigned_ = std::fabs(maxVal) >= std::fabs(minVal) ? maxVal : minVal;
+#if ASP_DEVICE
+        sumSquaresErr_ = 0.0;  // the serial sums above are the reference's
+        bboxSumSquaresErr_ = 0.0;
+#endif
         return std::max(std::fabs(maxVal), std::fabs(minVal));
     }
 
@@ -1604,6 +1619,9 @@ private:
         const int num = std::max(1, (trc0_ - blc0_) * (trc1_ - blc1_));
         auto rmsResidual = [&]() { return bboxSumSquares_ / num; };
         initRMSResidual = rmsResidual();
+#if ASP_DEVICE
+        const double initRMSRadius = bboxSumSquaresErr_;  // the radius of the sum each RMS is taken from
+#endif
 
         auto clock = std::chrono::steady_clock::now();
         for (int ii = startingIter_; ii < maxNiter_; ++ii) {
@@ -1611,6 +1629,9 @@ private:
             lap(clock);
             const auto iterationStart = clock;
             const double rms = rmsResidual();
+#if ASP_DEVICE
+            const double rmsRadius = bboxSumSquaresErr_;
+#endif
             double usedScale = switchedToHogbom_ ? 0.0 : optimumScaleSize_;
             timing_.t_bookkeeping += lap(clock);
 
@@ -1618,6 +1639,9 @@ private:
                 if (!switchedToHogbom_ &&
                     (std::abs(peakResidual_) < fusedThreshold_ ||
                      ((std::abs(strengthOptimum_) < (5e-4 * fusedThreshold_)) && (numNoChange_ >= 2)))) {
+#if ASP_DEVICE
+                    aspdev::require_exact("the runlong test", initRMSRadius, rmsRadius);
+#endif
                     bool runlong = (initRMSResidual > rms && initRMSResidual / rms < 1.5);
                     switchedToHogbom(runlong);
                     timing_.n_switch_fused += switchedToHogbom_;
@@ -1625,6 +1649,9 @@ private:
                 }
                 if (!switchedToHogbom_ && numNoChange_ >= 2) {
                     numNoChange_ = 0;
+#if ASP_DEVICE
+                    aspdev::require_exact("the runlong test", initRMSRadius, rmsRadius);
+#endif
                     bool runlong = (initRMSResidual > rms && initRMSResidual / rms < 1.5);
                     switchedToHogbom(runlong);
                     timing_.n_switch_no_change += switchedToHogbom_;
@@ -1657,8 +1684,13 @@ private:
                 switchedToHogbom_ = false;
                 break;
             }
+#if ASP_DEVICE
+            if (stopTest_.check_divergence(std::abs(peakResidual_), aspdev::Sum{sumSquares_, sumSquaresErr_},
+                                           divergence_) != deconvolvers::STOP_NONE) {
+#else
             if (stopTest_.check_divergence(std::abs(peakResidual_), sumSquares_, divergence_) !=
                 deconvolvers::STOP_NONE) {
+#endif
                 converged = -3;
                 stopCode_ = deconvolvers::STOP_DIVERGED;
                 switchedToHogbom_ = false;
@@ -1745,6 +1777,10 @@ private:
             if (switchedToHogbom_) {
                 if (numHogbomIter_ == 0) {
                     switchedToHogbom_ = false;
+#if ASP_DEVICE
+                    if (stopAfterHogbomRun_)
+                        aspdev::require_exact("the stop after a Hogbom run", initRMSRadius, rmsRadius);
+#endif
                     if (stopAfterHogbomRun_ && !(initRMSResidual > rms && initRMSResidual / rms < 1.5)) {
                         converged = 1;
                         stopCode_ = deconvolvers::STOP_ALGORITHM;

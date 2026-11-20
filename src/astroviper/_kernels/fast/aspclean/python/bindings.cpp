@@ -40,6 +40,179 @@
 
 namespace py = pybind11;
 
+#if ASP_DEVICE
+// The dev module (_aspclean_dev_ext, asp=gpu's host side) adds test entries:
+//  * _stop_test_trace: aspdev::CertifiedStopTest on a sequence of (peak, sum,
+//    radius) beside deconvolvers::PlaneStopTest<double> on a sequence of exact
+//    sums, with each one's return code and state after every call. The
+//    reference's state is private, so it is read by probes: calls on copies
+//    of the test whose return code shows one value (a bisection over the
+//    doubles for the start peak and the lowest sum, over the counts for the
+//    counter);
+//  * _parse_test_knobs: aspdev::parse_test_knobs on a dict of variables.
+#include <climits>
+#include <limits>
+
+#include "asp_device.hpp"
+
+namespace stop_trace {
+
+using Control = deconvolvers::DivergenceControl<double>;
+using Reference = deconvolvers::PlaneStopTest<double>;
+constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// The doubles that are not NaN in their order, as integers: -0 and +0 are 0,
+// -inf and +inf the ends.
+std::int64_t key(double x) {
+    std::uint64_t b;
+    std::memcpy(&b, &x, sizeof b);
+    const auto magnitude = static_cast<std::int64_t>(b & 0x7fffffffffffffffULL);
+    return (b >> 63) ? -magnitude : magnitude;
+}
+
+double of_key(std::int64_t k) {
+    const std::uint64_t b = k < 0 ? (static_cast<std::uint64_t>(-k) | (1ULL << 63)) : static_cast<std::uint64_t>(k);
+    double x;
+    std::memcpy(&x, &b, sizeof x);
+    return x;
+}
+
+// The least k in [lo, hi] for which `holds` (false, then true) is true, or hi + 1.
+// hi - lo can exceed the range of int64 (the keys of -inf and +inf), so the
+// half span is taken in uint64, where the difference is exact (below 2^64).
+template <typename P>
+std::int64_t least(std::int64_t lo, std::int64_t hi, P holds) {
+    while (lo <= hi) {
+        const std::uint64_t span = static_cast<std::uint64_t>(hi) - static_cast<std::uint64_t>(lo);
+        const std::int64_t mid = lo + static_cast<std::int64_t>(span / 2);
+        if (holds(mid))
+            hi = mid - 1;
+        else
+            lo = mid + 1;
+    }
+    return lo;
+}
+
+// Whether s is above the lowest sum of `test` (rms_factor 1; a NaN peak
+// factor keeps the peak test off): a call that is above it stops at once.
+bool above(const Reference& test, double s) {
+    Reference copy = test;
+    return copy.check_divergence(1.0, s, Control{1, 1.0, kNaN}) == deconvolvers::STOP_DIVERGED;
+}
+
+// The lowest sum of a started test: the double below the least sum above it;
+// +inf or NaN when no sum is (told apart by a sum 0, which lowers +inf only).
+double lowest_sum(const Reference& test) {
+    const std::int64_t hi = key(kInf);
+    const std::int64_t k = least(key(-kInf), hi, [&](std::int64_t k) { return above(test, of_key(k)); });
+    if (k <= hi) return of_key(k - 1);
+    Reference copy = test;
+    copy.check_divergence(1.0, 0.0, Control{-1, 1.0, 1.0});
+    return above(copy, of_key(1)) ? kInf : kNaN;
+}
+
+// The counter of calls above the lowest sum, or -1 when no sum is above it
+// (a lowest sum of +inf or NaN; then every call that tests resets it). A call
+// above it with max_iter_divergence = M stops when counter + 1 >= M, so the
+// least M at which it carries on is counter + 2.
+int counter(const Reference& test) {
+    if (!above(test, kInf)) return -1;
+    const std::int64_t m = least(1, INT_MAX, [&](std::int64_t limit) {
+        Reference copy = test;
+        return copy.check_divergence(1.0, kInf, Control{static_cast<int>(limit), 1.0, kNaN}) ==
+               deconvolvers::STOP_NONE;
+    });
+    return static_cast<int>(m - 2);
+}
+
+// The start peak of a started test: the double below the least finite peak
+// that stops it with peak_factor 1 (a NaN sum is never above).
+double start_peak(const Reference& test) {
+    const double kMax = std::numeric_limits<double>::max();
+    const std::int64_t hi = key(kMax);
+    const std::int64_t k = least(key(-kMax), hi, [&](std::int64_t k) {
+        Reference copy = test;
+        return copy.check_divergence(of_key(k), kNaN, Control{0, 1.0, 1.0}) == deconvolvers::STOP_DIVERGED;
+    });
+    return k <= hi ? of_key(k - 1) : kMax;
+}
+
+using Doubles = py::array_t<double, py::array::c_style | py::array::forcecast>;
+
+// Code -1: the certified test threw Uncertain; -2: not called after that.
+py::dict trace(const Doubles& peaks, const Doubles& values, const Doubles& radii, const Doubles& exact,
+               int max_iter_divergence, double rms_factor, double peak_factor) {
+    const py::ssize_t n = peaks.size();
+    if (values.size() != n || radii.size() != n || exact.size() != n)
+        throw std::invalid_argument("_stop_test_trace: peaks, values, radii and exact differ in length");
+    const Control control{max_iter_divergence, rms_factor, peak_factor};
+    py::array_t<int> code(n), n_above(n), ref_code(n), ref_n_above(n);
+    py::array_t<std::int8_t> is_above(n), started(n), ref_started(n);
+    py::array_t<double> start(n), min_lo(n), min_hi(n), ref_start(n), ref_min(n);
+    aspdev::CertifiedStopTest certified;
+    Reference reference;
+    bool certain = true, refStarted = false;
+    for (py::ssize_t k = 0; k < n; ++k) {
+        if (certain) {
+            try {
+                code.mutable_at(k) =
+                    certified.check_divergence(peaks.at(k), aspdev::Sum{values.at(k), radii.at(k)}, control);
+            } catch (const aspdev::Uncertain&) {
+                code.mutable_at(k) = -1;
+                certain = false;
+            }
+        } else {
+            code.mutable_at(k) = -2;
+        }
+        is_above.mutable_at(k) = static_cast<std::int8_t>(certain ? certified.last_above() : -1);
+        started.mutable_at(k) = static_cast<std::int8_t>(certified.started());
+        n_above.mutable_at(k) = certified.n_above();
+        start.mutable_at(k) = certified.start_peak();
+        min_lo.mutable_at(k) = certified.min_lo();
+        min_hi.mutable_at(k) = certified.min_hi();
+
+        ref_code.mutable_at(k) = reference.check_divergence(peaks.at(k), exact.at(k), control);
+        refStarted = refStarted || std::isfinite(peaks.at(k));
+        ref_started.mutable_at(k) = static_cast<std::int8_t>(refStarted);
+        ref_n_above.mutable_at(k) = refStarted ? counter(reference) : -1;
+        ref_start.mutable_at(k) = refStarted ? start_peak(reference) : kNaN;
+        ref_min.mutable_at(k) = refStarted ? lowest_sum(reference) : kNaN;
+    }
+    py::dict r;
+    r["code"] = code;
+    r["above"] = is_above;
+    r["started"] = started;
+    r["n_above"] = n_above;
+    r["start_peak"] = start;
+    r["min_lo"] = min_lo;
+    r["min_hi"] = min_hi;
+    r["ref_code"] = ref_code;
+    r["ref_started"] = ref_started;
+    r["ref_n_above"] = ref_n_above;
+    r["ref_start_peak"] = ref_start;
+    r["ref_min"] = ref_min;
+    return r;
+}
+
+py::dict parse_knobs(const py::dict& environ) {
+    std::string value;
+    const aspdev::TestKnobs knobs = aspdev::parse_test_knobs([&](const char* name) -> const char* {
+        if (!environ.contains(name)) return nullptr;
+        value = py::cast<std::string>(environ[name]);
+        return value.c_str();
+    });
+    py::dict r;
+    r["radius_scale"] = knobs.radius_scale;
+    r["nonfinite_at"] = knobs.nonfinite_at;
+    r["fail_at"] = knobs.fail_at;
+    r["poison"] = knobs.poison;
+    return r;
+}
+
+}  // namespace stop_trace
+
+#endif
 // Compare dtype values: pickle/Dask may reconstruct an equivalent NumPy dtype
 // with a different descriptor object, while the underlying buffer is unchanged.
 
@@ -666,10 +839,19 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
     throw std::runtime_error("residual must be float32 or float64");
 }
 
+#if ASP_DEVICE
+PYBIND11_MODULE(_aspclean_dev_ext, m) {
+    m.doc() =
+        "The host side of asp=gpu (astroviper._kernels.gpu.aspclean): the fast "
+        "Asp model update compiled with its device sites (ASP_DEVICE). With no "
+        "device attached, clean and clean_cube are those of the fast module, "
+        "bit for bit.";
+#else
 PYBIND11_MODULE(_aspclean_fast_ext, m) {
     m.doc() =
         "Fast Asp model update: clean and clean_cube of the reference "
         "(deconvolvers.aspclean), with its arguments and results, bit for bit.";
+#endif
     // Every fast module reads ASTROVIPER_KERNELS_ISA at its import (an unknown
     // value fails it); this one has the baseline routines only.
     static_cast<void>(astroviper::fast::select_isa());
@@ -769,4 +951,19 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("asp_significance_gain") = 0.0, py::arg("asp_no_change_tolerance") = 0.0,
           py::arg("record_iteration_history") = false,
           py::arg("asp_min_mask_coverage") = 0.995);
+#if ASP_DEVICE
+
+    m.def("_stop_test_trace", &stop_trace::trace,
+          "Tests: aspdev::CertifiedStopTest on (peaks, values, radii) and "
+          "deconvolvers::PlaneStopTest<double> on (peaks, exact), with the "
+          "control (max_iter_divergence, rms_factor, peak_factor); a dict of "
+          "the return codes (-1: Uncertain, -2: not called after it) and the "
+          "states after each call.",
+          py::arg("peaks"), py::arg("values"), py::arg("radii"), py::arg("exact"),
+          py::arg("max_iter_divergence"), py::arg("rms_factor"), py::arg("peak_factor"));
+    m.def("_parse_test_knobs", &stop_trace::parse_knobs,
+          "Tests: the ASTROVIPER_KERNELS_TEST_ASP_<KNOB> overrides read from "
+          "the dict `environ`, as the module reads them from the environment.",
+          py::arg("environ"));
+#endif
 }
