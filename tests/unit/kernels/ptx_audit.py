@@ -147,20 +147,24 @@ DFT_PRELUDES = ("exact_fp.cuh", "dft_phasor.cuh")
 #: :data:`DFT_PRELUDES`: for ``i < n_t``, ``cs[4i:4i+4]`` = the cosine and
 #: sine of the turns ``t[i]`` by G1 (``cos_sin<1>``), then by G2
 #: (``cos_sin<2>``); for ``i < n_p``, ``p[3i:3i+3]`` = ``dmul_emu(a[i], b[i])``,
-#: ``mulx<true>`` and ``mulx<false>`` (``__dmul_rn``) of the same operands. It
+#: ``mulx<true>`` and ``mulx<false>`` (``__dmul_rn``) of the same operands,
+#: and ``emulated[i]`` the branch the first two took (bit 0 ``dmul_emu``'s,
+#: bit 1 ``mulx<true>``'s: set where the integer pipe formed the product). It
 #: has no float conversion.
 DFT_PHASOR_PROBE = """
 __global__ void dft_phasor_probe(const double* t, long long n_t, double* cs, const double* a,
-                                 const double* b, long long n_p, double* p) {
+                                 const double* b, long long n_p, double* p, unsigned int* emulated) {
     const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
     if (i < n_t) {
         dft_phasor::cos_sin<1>(t[i], cs[4 * i], cs[4 * i + 1]);
         dft_phasor::cos_sin<2>(t[i], cs[4 * i + 2], cs[4 * i + 3]);
     }
     if (i < n_p) {
-        p[3 * i] = dft_phasor::dmul_emu(a[i], b[i]);
-        p[3 * i + 1] = dft_phasor::mulx<true>(a[i], b[i]);
+        bool by_emu = false, by_mulx = false;
+        p[3 * i] = dft_phasor::dmul_emu(a[i], b[i], &by_emu);
+        p[3 * i + 1] = dft_phasor::mulx<true>(a[i], b[i], &by_mulx);
         p[3 * i + 2] = dft_phasor::mulx<false>(a[i], b[i]);
+        emulated[i] = (unsigned int)by_emu | (unsigned int)by_mulx << 1;
     }
 }
 """

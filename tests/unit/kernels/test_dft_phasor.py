@@ -17,7 +17,9 @@ transform kernels (``dft=gpu``, ``dft_image=gpu``) in one copy.
   bit on 2^20 operand pairs of each of seven classes (random wide and unit
   ranges, short significands whose products are ties, products near underflow
   and overflow) and on every pair of 15 special values, and NumPy's product
-  wherever that is not NaN; each class takes the emulated branch.
+  wherever that is not NaN. Each call reports the branch it took: the integer
+  pipe exactly where the operands are normal and the product's exponent is
+  normal (:func:`_emulated`), which every class has some pairs of.
 
 Without CuPy or a device the device tests skip.
 """
@@ -112,8 +114,10 @@ def probe(device):
 
 
 def _run(device, probe, t=None, a=None, b=None):
-    """``(cs, p)`` of the probe: the (n_t, 4) G1 and G2 cosines and sines of
-    the turns ``t``, and the (n_p, 3) products of ``a`` and ``b``."""
+    """``(cs, p, emulated)`` of the probe: the (n_t, 4) G1 and G2 cosines and
+    sines of the turns ``t``, the (n_p, 3) products of ``a`` and ``b``, and
+    the (n_p,) branches of the first two products (bit 0 ``dmul_emu``'s, bit
+    1 ``mulx<true>``'s: set where the integer pipe formed it)."""
     one = np.zeros(1)
     t = one[:0] if t is None else t
     a, b = (one[:0], one[:0]) if a is None else (a, b)
@@ -124,9 +128,10 @@ def _run(device, probe, t=None, a=None, b=None):
         d_t, d_a, d_b = (cp.asarray(x if x.size else one) for x in (t, a, b))
         cs = cp.zeros((max(n_t, 1), 4))
         p = cp.zeros((max(n_p, 1), 3))
-        args = (d_t, np.int64(n_t), cs, d_a, d_b, np.int64(n_p), p)
+        emulated = cp.full(max(n_p, 1), 4, dtype=cp.uint32)  # bit 2: not written
+        args = (d_t, np.int64(n_t), cs, d_a, d_b, np.int64(n_p), p, emulated)
         probe(((n + 255) // 256,), (256,), args)
-        return cs.get()[:n_t], p.get()[:n_p]
+        return cs.get()[:n_t], p.get()[:n_p], emulated.get()[:n_p]
 
 
 def test_device_module_keys_the_tuple_of_preludes(device, probe):
@@ -174,7 +179,7 @@ def test_g1_and_g2_are_the_references_cos_sin_turns(device, probe):
     classes = _turn_classes()
     t = np.concatenate(list(classes.values()))
     assert t.size == TURNS and np.isfinite(t).all()
-    cs, _ = _run(device, probe, t=t)
+    cs, _, _ = _run(device, probe, t=t)
     want_c, want_s = cos_sin_turns(t)
     want = np.stack([want_c, want_s], axis=1).view(np.uint64)
     g1, g2 = cs[:, :2].copy().view(np.uint64), cs[:, 2:].copy().view(np.uint64)
@@ -192,7 +197,7 @@ def test_g1_and_g2_are_the_references_cos_sin_turns(device, probe):
 
 def test_non_finite_turns_give_nan(device, probe):
     t = np.array([np.inf, -np.inf, np.nan])
-    cs, _ = _run(device, probe, t=t)
+    cs, _, _ = _run(device, probe, t=t)
     want_c, want_s = cos_sin_turns(t)
     assert np.isnan(cs).all() and np.isnan(want_c).all() and np.isnan(want_s).all()
 
@@ -269,7 +274,12 @@ def test_dmul_emu_is_dmul_rn(device, probe, name):
     assert emulated.any()
     if name in ("near_underflow", "near_overflow", "specials"):
         assert not emulated.all()
-    _, p = _run(device, probe, a=a, b=b)
+    _, p, took = _run(device, probe, a=a, b=b)
+    assert int((took > 3).sum()) == 0  # every pair written
+    # the branch each call took: the integer pipe exactly where expected
+    by_emu, by_mulx = (took & 1) == 1, (took & 2) == 2
+    assert int((by_emu != emulated).sum()) == 0  # dmul_emu
+    assert int((by_mulx != emulated).sum()) == 0  # mulx<true>
     bits = p.copy().view(np.uint64)
     rn = bits[:, 2]
     assert int((bits[:, 0] != rn).sum()) == 0  # dmul_emu

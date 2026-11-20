@@ -23,7 +23,10 @@
 //   rounded to nearest even) for normal operands whose product is normal and finite, and __dmul_rn itself otherwise
 //   (a zero, subnormal, infinite or NaN operand, or a product outside the normal range): a speed choice only, for
 //   devices whose FP64 rate is a small fraction of their FP32 rate;
-// * mulx<E>(a, b): dmul_emu when E, else __dmul_rn.
+// * mulx<E>(a, b): dmul_emu when E, else __dmul_rn;
+// * both take an optional third argument, a bool* (nullptr by default, which compiles the stores out): where it
+//   points, the routine stores whether the integer pipe formed the product (true only on that branch's return), so
+//   that tests/unit/kernels/test_dft_phasor.py sees which branch each call took.
 #ifndef ASTROVIPER_DFT_PHASOR_CUH
 #define ASTROVIPER_DFT_PHASOR_CUH
 
@@ -136,13 +139,15 @@ __device__ __forceinline__ void cos_sin(double t, double& c, double& s) {
 // significands comes from four 32 x 32-bit products; it is normalised by its top bit (s = 52 or 53 keeps the
 // remainder inside the low word), rounded to nearest even against half, and packed with the sign and the exponent
 // (a round-up to 2^53 carries into the exponent by itself), so the result is normal and finite.
-__device__ __forceinline__ double dmul_emu(double a, double b) {
+__device__ __forceinline__ double dmul_emu(double a, double b, bool* emulated = nullptr) {
     const u64 ua = bits_of(a), ub = bits_of(b);
     const unsigned ha = (unsigned)(ua >> 32), hb = (unsigned)(ub >> 32);
     const int ea = (int)((ha >> 20) & 0x7ffu), eb = (int)((hb >> 20) & 0x7ffu);
     const int e = ea + eb - 1023;
-    if ((unsigned)(ea - 1) >= 2046u || (unsigned)(eb - 1) >= 2046u || (unsigned)(e - 1) >= 2044u)
+    if ((unsigned)(ea - 1) >= 2046u || (unsigned)(eb - 1) >= 2046u || (unsigned)(e - 1) >= 2044u) {
+        if (emulated) *emulated = false;
         return __dmul_rn(a, b);
+    }
     const unsigned a1 = (ha & 0xfffffu) | 0x100000u, a0 = (unsigned)ua;
     const unsigned b1 = (hb & 0xfffffu) | 0x100000u, b0 = (unsigned)ub;
     const u64 p00 = (u64)a0 * b0;
@@ -156,11 +161,16 @@ __device__ __forceinline__ double dmul_emu(double a, double b) {
     const u64 rest = lo & ((1ull << s) - 1ull), half = 1ull << (s - 1u);
     m += (rest > half || (rest == half && (m & 1ull))) ? 1ull : 0ull;
     const u64 bits = ((ua ^ ub) & 0x8000000000000000ull) + ((u64)(e + (int)top - 1) << 52) + m;
+    if (emulated) *emulated = true;
     return of_bits(bits);
 }
 
 template <bool E>
-__device__ __forceinline__ double mulx(double a, double b) { return E ? dmul_emu(a, b) : __dmul_rn(a, b); }
+__device__ __forceinline__ double mulx(double a, double b, bool* emulated = nullptr) {
+    if (E) return dmul_emu(a, b, emulated);
+    if (emulated) *emulated = false;
+    return __dmul_rn(a, b);
+}
 
 }  // namespace dft_phasor
 
