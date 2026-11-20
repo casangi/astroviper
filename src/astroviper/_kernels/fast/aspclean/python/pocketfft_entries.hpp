@@ -22,8 +22,10 @@
 //    "in_place", "uses_scratch", per launch "kernel" (a list of name
 //    expressions), "factor", "ip", "l1", "ido", "tw", "src", "dst" (0 the
 //    input, 1 the output, 2 the scratch), "scale" (0 never, 1 unless fct is
-//    1, 2 always) and "items" (threads per column), and the plan's complex
-//    "twiddles". ValueError for a length that stays on the host.
+//    1, 2 always) and "items" (threads per column), "steps" (the int32 table
+//    of a block that runs them, 8 per launch: ip (0 for the final step),
+//    l1, ido, tw, src, dst, scale, items), and the plan's complex "twiddles".
+//    ValueError for a length that stays on the host.
 //  * _pocketfft_column_kernels(): the name expressions of the column engine's
 //    kernels.
 //  * _pocketfft_row_schedule(n, forward, shared_bytes=101376,
@@ -41,6 +43,22 @@
 //    length off the engine.
 //  * _pocketfft_row_kernels(): the name expressions of the row engine's
 //    kernels.
+//  * _pocketfft_grid_schedule(nx, ny, forward, shared_bytes=101376,
+//    allow_block=True, force_global=False): the 2-D transform of a [ny][nx]
+//    grid on the device (pocketfft_plans::grid_schedule; forward
+//    rfft2_half, else irfft2_half), as a dict: "nx", "ny", "hx", "forward",
+//    "path" ("host", "launches" or "block"), "reason" (why a grid stays on
+//    the host, else ""), "row_fct" (the rows' factor), "grid_bytes" (16 ny
+//    hx); except on the host, "rows" (the row schedule, as
+//    _pocketfft_row_schedule) and "columns" (the column schedule, as
+//    _pocketfft_column_schedule, with "steps", its int32 table of 8 per
+//    launch: ip (0 the final step), l1, ido, tw, src, dst, scale, items);
+//    "launches": "rows_src", "rows_dst", per column launch "column_src" and
+//    "column_dst" (0 the image, 1 the spectrum, 2 the work spectrum),
+//    "result" (the columns' result) and "uses_work"; "block": "kernel",
+//    "block_threads", "block_shared_bytes" and "block_work_doubles".
+//    ValueError for an empty grid.
+//  * _pocketfft_grid_kernels(): the name expressions of the 2-D kernels.
 //  * _pocketfft_lines(kind, x, fct, n=0): pocketfft::r2c, c2r or c2c (kind
 //    "r2c", "c2r", "c2c_forward", "c2c_backward") along the rows of the 2-D
 //    array x with the factor fct, at one thread: r2c takes float64 [L][n] to
@@ -94,6 +112,14 @@ inline py::array_t<std::int64_t> int_array(const std::vector<T>& items,
     return a;
 }
 
+// A [rows][fields] int32 array of a step table.
+inline py::array_t<std::int32_t> int32_table(const std::vector<std::int32_t>& table, std::size_t rows,
+                                            std::size_t fields) {
+    py::array_t<std::int32_t> a({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(fields)});
+    if (!table.empty()) std::memcpy(a.mutable_data(), table.data(), table.size() * sizeof(std::int32_t));
+    return a;
+}
+
 inline py::dict execution_dict(const pocketfft_plans::Execution& e) {
     using pocketfft_plans::Step;
     py::dict d;
@@ -141,10 +167,8 @@ inline py::dict constants() {
     return d;
 }
 
-inline py::dict column_schedule(std::size_t n, bool forward, bool in_place) {
+inline py::dict column_schedule_dict(const pocketfft_plans::Plan& p, const pocketfft_plans::ColumnSchedule& s) {
     using pocketfft_plans::ColumnLaunch;
-    const pocketfft_plans::Plan p = pocketfft_plans::make_plan(n, false);
-    const pocketfft_plans::ColumnSchedule s = pocketfft_plans::column_schedule(p, forward, in_place);
     py::dict d;
     d["n"] = s.n;
     d["forward"] = s.forward;
@@ -163,10 +187,16 @@ inline py::dict column_schedule(std::size_t n, bool forward, bool in_place) {
     d["dst"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return std::size_t(l.dst); });
     d["scale"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return std::size_t(l.scale); });
     d["items"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.items; });
+    d["steps"] = int32_table(pocketfft_plans::column_step_table(s), ls.size(), pocketfft_plans::kColumnFields);
     py::array_t<cd> table(static_cast<py::ssize_t>(p.twsize));
     if (p.twsize) std::memcpy(table.mutable_data(), p.table.data(), p.twsize * sizeof(cd));
     d["twiddles"] = table;
     return d;
+}
+
+inline py::dict column_schedule(std::size_t n, bool forward, bool in_place) {
+    const pocketfft_plans::Plan p = pocketfft_plans::make_plan(n, false);
+    return column_schedule_dict(p, pocketfft_plans::column_schedule(p, forward, in_place));
 }
 
 inline py::list column_kernels() {
@@ -175,10 +205,8 @@ inline py::list column_kernels() {
     return names;
 }
 
-inline py::dict row_schedule(std::size_t n, bool forward, std::size_t shared_bytes, bool force_global) {
+inline py::dict row_schedule_dict(const pocketfft_plans::Plan& p, const pocketfft_plans::RowSchedule& s) {
     using pocketfft_plans::RowStep;
-    const pocketfft_plans::Plan p = pocketfft_plans::make_plan(n, true);
-    const pocketfft_plans::RowSchedule s = pocketfft_plans::row_schedule(p, forward, shared_bytes, force_global);
     py::dict d;
     d["n"] = s.n;
     d["forward"] = s.forward;
@@ -200,20 +228,67 @@ inline py::dict row_schedule(std::size_t n, bool forward, std::size_t shared_byt
     d["dst"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.dst); });
     d["out"] = int_array<RowStep>(st, [](const RowStep& r) { return std::size_t(r.out); });
     d["items"] = int_array<RowStep>(st, [](const RowStep& r) { return r.items; });
-    const std::vector<std::int32_t> table = pocketfft_plans::row_step_table(s);
-    py::array_t<std::int32_t> steps({static_cast<py::ssize_t>(st.size()),
-                                     static_cast<py::ssize_t>(pocketfft_plans::kRowFields)});
-    if (!table.empty()) std::memcpy(steps.mutable_data(), table.data(), table.size() * sizeof(std::int32_t));
-    d["steps"] = steps;
+    d["steps"] = int32_table(pocketfft_plans::row_step_table(s), st.size(), pocketfft_plans::kRowFields);
     py::array_t<double> twiddles(static_cast<py::ssize_t>(p.twsize));
     if (p.twsize) std::memcpy(twiddles.mutable_data(), p.table.data(), p.twsize * sizeof(double));
     d["twiddles"] = twiddles;
     return d;
 }
 
+inline py::dict row_schedule(std::size_t n, bool forward, std::size_t shared_bytes, bool force_global) {
+    const pocketfft_plans::Plan p = pocketfft_plans::make_plan(n, true);
+    return row_schedule_dict(p, pocketfft_plans::row_schedule(p, forward, shared_bytes, force_global));
+}
+
 inline py::list row_kernels() {
     py::list names;
     for (const std::string& name : pocketfft_plans::row_kernels()) names.append(name);
+    return names;
+}
+
+inline py::array_t<std::int64_t> buffer_array(const std::vector<int>& b) {
+    py::array_t<std::int64_t> a(static_cast<py::ssize_t>(b.size()));
+    for (std::size_t k = 0; k < b.size(); ++k) a.mutable_data()[k] = b[k];
+    return a;
+}
+
+inline py::dict grid_schedule(std::size_t nx, std::size_t ny, bool forward, std::size_t shared_bytes, bool allow_block,
+                              bool force_global) {
+    if (nx == 0 || ny == 0) throw py::value_error("a grid needs nx >= 1 and ny >= 1");
+    namespace pp = pocketfft_plans;
+    const pp::Plan rp = pp::make_plan(nx, true), cp = pp::make_plan(ny, false);
+    const pp::GridSchedule g = pp::grid_schedule(rp, cp, forward, shared_bytes, allow_block, force_global);
+    py::dict d;
+    d["nx"] = g.nx;
+    d["ny"] = g.ny;
+    d["hx"] = g.hx;
+    d["forward"] = g.forward;
+    d["path"] = g.path == pp::kGridHost ? "host" : (g.path == pp::kGridBlock ? "block" : "launches");
+    d["reason"] = g.host_reason;
+    d["row_fct"] = g.row_fct;
+    d["grid_bytes"] = g.grid_bytes;
+    if (g.path == pp::kGridHost) return d;
+    d["rows"] = row_schedule_dict(rp, g.rows);
+    d["columns"] = column_schedule_dict(cp, g.columns);
+    if (g.path == pp::kGridBlock) {
+        d["kernel"] = pp::grid_kernel(forward);
+        d["block_threads"] = g.block_threads;
+        d["block_shared_bytes"] = g.block_shared_bytes;
+        d["block_work_doubles"] = g.block_work_doubles;
+        return d;
+    }
+    d["rows_src"] = g.rows_src;
+    d["rows_dst"] = g.rows_dst;
+    d["column_src"] = buffer_array(g.column_src);
+    d["column_dst"] = buffer_array(g.column_dst);
+    d["result"] = g.result;
+    d["uses_work"] = g.uses_work;
+    return d;
+}
+
+inline py::list grid_kernels() {
+    py::list names;
+    for (const std::string& name : pocketfft_plans::grid_kernels()) names.append(name);
     return names;
 }
 
@@ -340,6 +415,13 @@ inline void add_pocketfft_entries(pybind11::module_& m) {
           py::arg("force_global") = false);
     m.def("_pocketfft_row_kernels", &pocketfft_entries::row_kernels,
           "The name expressions of the row engine's kernels (test entry of asp=gpu).");
+    m.def("_pocketfft_grid_schedule", &pocketfft_entries::grid_schedule,
+          "The schedule of the exact GPU port's 2-D transforms (rfft2_half forward, irfft2_half "
+          "backward) of a [ny][nx] grid (test entry of asp=gpu).",
+          py::arg("nx"), py::arg("ny"), py::arg("forward"), py::arg("shared_bytes") = pocketfft_plans::kRowSharedBytes,
+          py::arg("allow_block") = true, py::arg("force_global") = false);
+    m.def("_pocketfft_grid_kernels", &pocketfft_entries::grid_kernels,
+          "The name expressions of the 2-D kernels (test entry of asp=gpu).");
     m.def("_pocketfft_lines", &pocketfft_entries::lines,
           "pocketfft::r2c, c2r or c2c of the reference's header along the rows "
           "of x, at one thread (test oracle of asp=gpu).",

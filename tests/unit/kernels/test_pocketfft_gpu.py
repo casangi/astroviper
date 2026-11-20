@@ -60,9 +60,23 @@ Host part (no GPU):
   offsets, the item counts (radfg/radbg: their widest phase), the result's buffer,
   the scaling, the layout (shared when 16 n bytes fit), the kernel, the block size
   and the device's step table of an independent transcription; the named lengths
-  567, 1323 and 6534 (factors 7, 7 7, 11 11) in full; lengths off the device raise.
+  567, 1323 and 6534 (factors 7, 7 7, 11 11) in full; lengths off the device raise;
+* the 2-D schedule (``_pocketfft_grid_schedule``, rfft2_half and irfft2_half) of
+  every pair of 19 lengths (1 to 9000, on and off the device), both directions,
+  with and without the one-block path and the global rows: the path (the host when
+  a length is off the device, one block for a half spectrum of at most 48 KiB that
+  fits the shared memory with its work area, else the launches), the rows' factor
+  1/(nx ny), the row and column schedules, and for the launches the buffer of each
+  launch by the parity of the column passes, of an independent transcription; no
+  pass reads the buffer it writes, the forward never writes the image and ends in
+  the spectrum, the backward's rows read the columns' result; T15's placement:
+  1023 x 1536 and 1536 x 1023 (31 | 1023) and other grids off the device go to the
+  host with the reason, and for every length up to 8192, as a row and as a column,
+  the grid is on the device exactly when the length is 11-smooth, the host's reason
+  naming Bluestein exactly for pocketfft's Bluestein lengths (its rule,
+  transcribed).
 
-Device part (T14 complete; skipped without a GPU, the PTX audit without NVRTC):
+Device part (T14 and T15; skipped without a GPU, the PTX audit without NVRTC):
 
 * the device's pass constants are the host's, bit for bit;
 * T14, c2c forward and backward: every supported length 1-8192 (483) and 6400 and
@@ -83,10 +97,25 @@ Device part (T14 complete; skipped without a GPU, the PTX audit without NVRTC):
   -0, +0 and +1 on lengths of one to four passes (radix 2-5, 7 and 11, and two
   generic passes, twiddled); the named lengths 567, 1323 and 6534 on 64 lines,
   both layouts;
-* the PTX audit (``ptx_audit``) of every kernel of ``pocketfft_exact.cu`` at
-  compute 75, 86, 100 and 120: no ``.ftz``, no fma, mad, neg, abs, min, max, div
-  or rcp, every add, sub and mul ``.rn``, no float conversion; NVRTC's time is
-  recorded.
+* T15, rfft2_half and irfft2_half: 1 x n and n x 1 (n up to 9000), 2 x 2, 77 x
+  121, 121 x 77, 72^2 (one block), 567^2, 1024 x 1536 and 1536 x 1024, each on the
+  schedule's path, on the launches and on the launches with global rows, against
+  ``_pocketfft_rfft2_half`` and ``_pocketfft_irfft2_half`` (the reference's
+  ``asp_fft.hpp``): 0 differing words (counts recorded); the forward without
+  pruning, with the device's zero-row test and with the caller's flags (+0 rows
+  skipped, -0 rows transformed), the inverse on all rows and on row ranges; the
+  inputs are not written; a 1440^2 row-pruned grid (a box of rows, a -0 row and a
+  subnormal outside it; the inverse of the rows below the box's top edge); the
+  one-block path with zero rows, zero images and row ranges; the pruned r2c rows
+  on their own (+0 rows pruned next to -0, subnormal and mixed-zero rows, both
+  layouts, fct 1 and 0.375) against the header's r2c; the zero-row spectra
+  (computed once per length) are the header's r2c of a zero row, with signed
+  zeros; the device's zero-row test; grids off the device run on the host
+  (bitwise, with the reason); the 2-D driver checks its arguments;
+* the PTX audit (``ptx_audit``) of every kernel of ``pocketfft_exact.cu`` (the
+  column, row and 2-D kernels) at compute 75, 86, 100 and 120: no ``.ftz``, no fma,
+  mad, neg, abs, min, max, div or rcp, every add, sub and mul ``.rn``, no float
+  conversion; NVRTC's time is recorded.
 """
 
 import functools
@@ -822,7 +851,8 @@ def test_the_column_kernels():
     ]
     assert names == [*passes, "pocketfft_col_final"]
     rows = ext._pocketfft_row_kernels()
-    assert driver.kernel_names(ext) == (*names, *rows, driver.CONSTANTS_KERNEL)
+    grid = ext._pocketfft_grid_kernels()
+    assert driver.kernel_names(ext) == (*names, *rows, *grid, driver.CONSTANTS_KERNEL)
 
 
 def expected_column_launches(p, forward, in_place):
@@ -1113,6 +1143,199 @@ def test_the_row_schedule_of_the_named_generic_lengths():
 def test_lengths_off_the_device_have_no_row_schedule(n):
     with pytest.raises(ValueError, match="host only"):
         ext._pocketfft_row_schedule(n, True)
+
+
+# ---------------------------------------------------------------------------
+# The 2-D schedule (host)
+# ---------------------------------------------------------------------------
+
+GRID_IMAGE, GRID_SPECTRUM, GRID_WORK = (
+    driver.GRID_IMAGE,
+    driver.GRID_SPECTRUM,
+    driver.GRID_WORK,
+)
+#: The half spectra of the grids that one block transforms: at most 48 KiB.
+GRID_BLOCK_BYTES = 48 * 1024
+GRID_KERNELS = ["pocketfft_zero_rows", "pocketfft_grid_r2c", "pocketfft_grid_c2r"]
+#: Lengths of the 2-D schedule's test: 1, one pass and several, odd and even
+#: numbers of column passes, factors 7 and 11, the global rows (6534, 9000), and
+#: lengths off the device (13: passg / radfg; 1023 = 3 11 31; 2017: Bluestein).
+GRID_LENGTHS = (
+    1, 2, 3, 4, 7, 8, 13, 16, 64, 72, 77, 121, 567, 1023, 1024, 1536, 2017, 6534,
+    9000,
+)  # fmt: skip
+
+
+def test_the_grid_kernels():
+    assert ext._pocketfft_grid_kernels() == GRID_KERNELS
+    assert set(GRID_KERNELS) <= set(driver.kernel_names(ext))
+    assert driver.ZERO_ROWS_KERNEL == GRID_KERNELS[0]
+
+
+def expected_grid_schedule(nx, ny, forward, shared_bytes, allow_block, force):
+    """The rule of ``grid_schedule``, transcribed: the path, the rows' factor,
+    and for the launches the column schedule's mode and each launch's buffers."""
+    hx = nx // 2 + 1
+    rp, cp = plan(nx, True), plan(ny, False)
+    fct = 1.0 if forward else 1.0 / (float(nx) * float(ny))
+    want = {"hx": hx, "grid_bytes": 16 * ny * hx, "row_fct": fct.hex()}
+    if not (rp["supported"] and cp["supported"]):
+        return {**want, "path": "host"}
+    want["rows"] = expected_row_schedule(rp, forward, shared_bytes, force)
+    work = max(2 * ny * hx, 2 * nx)
+    block_bytes = 16 * ny * hx + 8 * work
+    if allow_block and 16 * ny * hx <= GRID_BLOCK_BYTES and block_bytes <= shared_bytes:
+        want["columns"] = expected_column_launches(cp, forward, True)
+        want.update(path="block", block_bytes=block_bytes, block_work=work)
+        return want
+    odd = len(cp["factors"]) % 2 == 1
+    first = GRID_WORK if forward and odd else GRID_SPECTRUM
+    second = GRID_SPECTRUM if first == GRID_WORK else GRID_WORK
+    if odd:  # out of place: the input and the scratch on first, the output on second
+        physical = {IN: first, SCRATCH: first, OUT: second}
+    else:  # in place on first (the header's line), the scratch on second
+        physical = {OUT: first, SCRATCH: second}
+    want["columns"] = expected_column_launches(cp, forward, not odd)
+    want["column_src"] = [physical[launch[6]] for launch in want["columns"]]
+    want["column_dst"] = [physical[launch[7]] for launch in want["columns"]]
+    want["result"] = second if odd else first
+    rows = (GRID_IMAGE, first) if forward else (want["result"], GRID_IMAGE)
+    want["rows_src"], want["rows_dst"] = rows
+    used = {*want["column_src"], *want["column_dst"], *rows}
+    want.update(path="launches", uses_work=GRID_WORK in used)
+    return want
+
+
+def grid_schedule_of(s):
+    """The fields of an exported 2-D schedule that ``expected_grid_schedule``
+    gives."""
+    got = {key: s[key] for key in ("hx", "grid_bytes", "path")}
+    got["row_fct"] = float.hex(s["row_fct"])
+    if s["path"] == "host":
+        return got
+    got["rows"] = row_schedule_of(s["rows"])
+    keys = ("factor", "ip", "l1", "ido", "tw", "src", "dst", "scale", "items")
+    columns = [s["columns"]["kernel"], *(s["columns"][key].tolist() for key in keys)]
+    got["columns"] = list(zip(*columns, strict=True))
+    if s["path"] == "block":
+        got["block_bytes"] = s["block_shared_bytes"]
+        got["block_work"] = s["block_work_doubles"]
+        assert s["block_threads"] == 256
+        assert s["kernel"] == GRID_KERNELS[1 if s["forward"] else 2]
+        return got
+    got["column_src"] = s["column_src"].tolist()
+    got["column_dst"] = s["column_dst"].tolist()
+    got.update({key: s[key] for key in ("result", "rows_src", "rows_dst", "uses_work")})
+    return got
+
+
+def test_the_grid_schedule():
+    paths = {"host": 0, "launches": 0, "block": 0}
+    for ny in GRID_LENGTHS:
+        for nx in GRID_LENGTHS:
+            for forward in (True, False):
+                for shared_bytes, allow_block, force in (
+                    (ROW_SHARED_BYTES, True, False),
+                    (ROW_SHARED_BYTES, False, True),
+                    (48 * 1024, True, False),
+                ):
+                    args = (nx, ny, forward, shared_bytes, allow_block, force)
+                    s = ext._pocketfft_grid_schedule(*args)
+                    assert (s["nx"], s["ny"], s["forward"]) == (nx, ny, forward)
+                    want = expected_grid_schedule(*args)
+                    assert grid_schedule_of(s) == want, args
+                    paths[s["path"]] += 1
+                    assert (s["reason"] == "") == (s["path"] != "host")
+                    if s["path"] != "launches":
+                        continue
+                    # the forward never writes the image and ends in the spectrum; no
+                    # pass reads the buffer it writes; the rows meet the columns
+                    src, dst = s["column_src"].tolist(), s["column_dst"].tolist()
+                    for k, ip in enumerate(s["columns"]["ip"].tolist()):
+                        assert ip == 0 or src[k] != dst[k], (args, k)
+                        assert GRID_IMAGE not in (src[k], dst[k])
+                    assert dst[-1] == s["result"]
+                    if forward:
+                        assert s["result"] == GRID_SPECTRUM
+                        assert s["rows_dst"] == src[0] != GRID_IMAGE
+                    else:
+                        assert src[0] == GRID_SPECTRUM and s["rows_src"] == s["result"]
+    assert min(paths.values()) > 0, paths
+
+
+def test_the_grid_schedule_of_a_few_grids():
+    # 72^2: 42,624 bytes of half spectrum, one block (+ the columns' scratch)
+    s = ext._pocketfft_grid_schedule(72, 72, True)
+    assert s["path"] == "block" and s["grid_bytes"] == 42624
+    assert s["block_shared_bytes"] == 2 * 42624 and s["columns"]["in_place"]
+    assert ext._pocketfft_grid_schedule(72, 72, True, 85247)["path"] == "launches"
+    assert ext._pocketfft_grid_schedule(72, 72, True, allow_block=False)["path"] == (
+        "launches"
+    )
+    # 1 x 1000: the row's line and scratch (16,000 bytes) set the work area
+    s = ext._pocketfft_grid_schedule(1000, 1, False)
+    assert s["path"] == "block" and s["block_work_doubles"] == 2000
+    # 2048^2: columns 8 8 8 4 (even), in place on the spectrum, no final copy
+    s = ext._pocketfft_grid_schedule(2048, 2048, True)
+    assert s["path"] == "launches" and s["columns"]["ip"].tolist() == [8, 8, 8, 4]
+    assert s["rows_dst"] == GRID_SPECTRUM and s["column_dst"].tolist() == [2, 1, 2, 1]
+    # 4000 rows: columns 8 4 5 5 5 (odd): the rows write the work spectrum, the
+    # first pass the spectrum
+    s = ext._pocketfft_grid_schedule(4000, 4000, True)
+    assert s["columns"]["ip"].tolist() == [8, 4, 5, 5, 5] and s["rows_dst"] == GRID_WORK
+    assert s["column_src"].tolist() == [2, 1, 2, 1, 2]
+    assert s["column_dst"].tolist() == [1, 2, 1, 2, 1]
+    # backward, odd: the columns end in the work spectrum, which the rows read
+    s = ext._pocketfft_grid_schedule(4000, 4000, False)
+    assert s["result"] == GRID_WORK == s["rows_src"]
+    assert s["row_fct"] == 1.0 / (4000.0 * 4000.0)
+    # one column (ny = 1): c[0] *= 1 in place, no work spectrum
+    s = ext._pocketfft_grid_schedule(6534, 1, True)
+    assert s["path"] == "launches" and s["columns"]["kernel"] == ["pocketfft_col_final"]
+    assert not s["uses_work"] and s["rows"]["layout"] == "global"
+    with pytest.raises(ValueError, match="nx >= 1"):
+        ext._pocketfft_grid_schedule(0, 4, True)
+
+
+@pytest.mark.parametrize(
+    "shape, reason",
+    [
+        ((1023, 1536), "column length 1023 has the factor 31 (above 11)"),
+        ((1536, 1023), "row length 1023 has the factor 31 (above 11)"),
+        ((2017, 2017), "row length 2017 takes Bluestein; column length 2017 takes"),
+        ((16, 13), "row length 13 has the factor 13 (above 11)"),
+    ],
+    ids=["1023x1536", "1536x1023", "2017x2017", "16x13"],
+)
+def test_t15_grids_off_the_device_are_placed_on_the_host(shape, reason):
+    ny, nx = shape
+    for forward in (True, False):
+        s = ext._pocketfft_grid_schedule(nx, ny, forward)
+        assert s["path"] == "host" and s["reason"].startswith(reason)
+        assert "rows" not in s and "columns" not in s
+
+
+def test_t15_the_placement_follows_pocketffts_plan_rule():
+    # every length up to 8192 as a row (rfftp or Bluestein) and as a column (cfftp
+    # or Bluestein): on the device exactly when 11-smooth; Bluestein's (pocketfft's
+    # rule, transcribed) and other plans with a factor above 11 on the host
+    counts = {"device": 0, "bluestein": 0, "factor": 0}
+    for n in range(1, 8193):
+        for real in (True, False):
+            nx, ny = (n, 1) if real else (1, n)
+            s = ext._pocketfft_grid_schedule(nx, ny, True)
+            assert (s["path"] != "host") == smooth(n), (n, real)
+            bluestein = takes_bluestein(n, real)
+            assert ("takes Bluestein" in s["reason"]) == bluestein, (n, real)
+            if s["path"] != "host":
+                counts["device"] += 1
+            else:
+                counts["bluestein" if bluestein else "factor"] += 1
+    assert counts == {
+        "device": 966,
+        "bluestein": 4294 + 3189,
+        "factor": 16384 - 966 - 7483,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1481,6 +1704,293 @@ def test_the_row_engine_checks_its_input(engine):
         s = engine.row_schedule(1024, True, force_global=True)
         with pytest.raises(ValueError, match="work array"):
             engine.run_rows(s, None, None, 1, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# The device engine (GPU): T15, the 2-D transforms
+# ---------------------------------------------------------------------------
+
+#: T15's shapes (ny, nx): 1 x n and n x 1 (one block, the launches, the global
+#: rows: 6534, 9000), 2 x 2, 77 x 121 and 121 x 77 (7 11, 11^2), 72^2 (one
+#: block), 567^2 (3^4 7), 1024 x 1536 and 1536 x 1024.
+T15_SHAPES = [
+    *((1, n) for n in (1, 2, 7, 64, 77, 1000, 6534, 9000)),
+    *((n, 1) for n in (2, 7, 64, 77, 1000, 6534, 9000)),
+    (2, 2), (77, 121), (121, 77), (72, 72), (567, 567), (1024, 1536), (1536, 1024),
+]  # fmt: skip
+#: The 2-D paths of T15 (allow_block, force_global): one block allowed (the
+#: schedule's choice), the launches forced, the launches with global rows.
+T15_PATHS = {
+    "scheduled": (True, False),
+    "launches": (False, False),
+    "global": (False, True),
+}
+
+
+def zero_row_flags(x):
+    """The rows of x whose bits are all +0."""
+    return ~(words(x).reshape(x.shape) != 0).any(axis=1)
+
+
+def expected_path(nx, ny, allow_block, shared_bytes):
+    return ext._pocketfft_grid_schedule(nx, ny, True, shared_bytes, allow_block)["path"]
+
+
+@pytest.mark.parametrize("path", sorted(T15_PATHS))
+@pytest.mark.parametrize("shape", T15_SHAPES, ids=lambda s: f"{s[0]}x{s[1]}")
+def test_t15_rfft2_half_is_the_headers(engine, shape, path, record):
+    ny, nx = shape
+    allow_block, force = T15_PATHS[path]
+    x = image(np.random.default_rng([ny, nx, 15]), ny, nx)
+    want = ext._pocketfft_rfft2_half(x)
+    flags = zero_row_flags(x)
+    total = differing = 0
+    for zero_rows in (None, "detect", flags):
+        info, keep = {}, []
+        got = engine.rfft2_half(x, zero_rows, allow_block, force, info, keep)
+        assert differing_words(keep[0], x) == 0  # the input is not written
+        assert info["path"] == expected_path(nx, ny, allow_block, engine.shared_bytes)
+        assert info["skipped"] == (0 if zero_rows is None else flags.sum())
+        total += output_words(got)
+        differing += differing_words(got, want)
+    record("path", info["path"])
+    record("skipped_rows", int(flags.sum()))
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+@pytest.mark.parametrize("path", sorted(T15_PATHS))
+@pytest.mark.parametrize("shape", T15_SHAPES, ids=lambda s: f"{s[0]}x{s[1]}")
+def test_t15_irfft2_half_is_the_headers(engine, shape, path, record):
+    ny, nx = shape
+    allow_block, force = T15_PATHS[path]
+    spec = spectrum(np.random.default_rng([ny, nx, 16]), ny, nx)
+    want = ext._pocketfft_irfft2_half(spec, nx, ny)
+    total = differing = 0
+    # all rows, the rows below a box edge, a middle range, the last row and none
+    ranges = {
+        (0, ny),
+        (0, ny // 2 + 1),
+        (ny // 3, ny - ny // 4),
+        (ny - 1, ny),
+        (ny, ny),
+    }
+    for rows in (None, *sorted(ranges)):
+        info, keep = {}, []
+        got = engine.irfft2_half(spec, nx, rows, allow_block, force, info, keep)
+        assert differing_words(keep[0], spec) == 0  # the input is not written
+        assert info["path"] == expected_path(nx, ny, allow_block, engine.shared_bytes)
+        r0, r1 = (0, ny) if rows is None else rows
+        assert got.shape == (r1 - r0, nx)
+        total += output_words(got)
+        differing += differing_words(got, np.ascontiguousarray(want[r0:r1]))
+    record("path", info["path"])
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+@pytest.mark.parametrize("path", sorted(T15_PATHS))
+def test_t15_the_row_pruned_1440_grid(engine, path, record):
+    # HL Tau's residual-component box grid: the forward of an image that is +0
+    # outside the box rows [300, 1100), but for a row of -0 and one with a
+    # subnormal, with the zero rows found by the device or given by the caller
+    # (all of them, or only those below the box); the inverse of the rows below the
+    # box's top edge, by = 1100
+    n, by = 1440, 1100
+    allow_block, force = T15_PATHS[path]
+    rng = np.random.default_rng([n, 17])
+    x = np.zeros((n, n))
+    x[300:by, 200:1240] = rng.standard_normal((by - 300, 1040))
+    x[1200] = -0.0
+    x[1300, 7] = 5e-324
+    flags = zero_row_flags(x)
+    assert flags.sum() == n - (by - 300) - 2
+    want = ext._pocketfft_rfft2_half(x)
+    total = differing = 0
+    for zero_rows, skipped in (
+        ("detect", flags.sum()),
+        (flags, flags.sum()),
+        (np.arange(n) < 300, 300),
+    ):
+        info = {}
+        got = engine.rfft2_half(x, zero_rows, allow_block, force, info)
+        assert info["path"] == "launches" and info["skipped"] == skipped
+        total += output_words(got)
+        differing += differing_words(got, want)
+    back = ext._pocketfft_irfft2_half(want, n, n)
+    got = engine.irfft2_half(want, n, (0, by), allow_block, force)
+    total += output_words(got)
+    differing += differing_words(got, np.ascontiguousarray(back[:by]))
+    record("skipped_rows", int(flags.sum()))
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+#: Grids of the one-block path: rows whose zero-row spectrum has a -0 (8, 72,
+#: 1000), radix 2 to 11, a single column.
+BLOCK_SHAPES = [(72, 72), (2, 2), (16, 16), (40, 77), (30, 8), (6, 1000), (64, 1)]
+
+
+@pytest.mark.parametrize("shape", BLOCK_SHAPES, ids=str)
+def test_t15_one_block_prunes_and_limits_rows(engine, shape, record):
+    # the one-block path with zero rows (+0 rows skipped; a -0 row transformed) and
+    # row ranges, on an image and on a zero image (every row pruned: the zero-row
+    # spectrum's signed zeros survive the columns), against the header
+    ny, nx = shape
+    rng = np.random.default_rng([ny, nx, 18])
+    x = rng.standard_normal((ny, nx))
+    x[rng.random(ny) < 0.5] = 0.0
+    x[0] = -0.0
+    total = differing = 0
+    for picture in (x, np.zeros((ny, nx))):
+        want = ext._pocketfft_rfft2_half(picture)
+        for zero_rows in (None, "detect", zero_row_flags(picture)):
+            info = {}
+            got = engine.rfft2_half(picture, zero_rows, info=info)
+            assert info["path"] == "block"
+            total += output_words(got)
+            differing += differing_words(got, want)
+        back = ext._pocketfft_irfft2_half(want, nx, ny)
+        for r0, r1 in ((0, ny), (1, ny // 2 + 1), (ny // 2, ny // 2)):
+            info = {}
+            got = engine.irfft2_half(want, nx, (r0, r1), info=info)
+            assert info["path"] == "block"
+            total += output_words(got)
+            differing += differing_words(got, np.ascontiguousarray(back[r0:r1]))
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+#: Row lengths of the zero-row spectra: radix 2-5, 7, 11 and generic passes, both
+#: layouts.
+ZERO_SPECTRUM_LENGTHS = (
+    1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 22, 72, 77, 121, 567, 1000, 1323, 6534, 9000,
+)  # fmt: skip
+
+
+def test_t15_the_zero_row_spectra_are_the_headers(engine, record):
+    differing, negative = 0, []
+    device = engine.device
+    for n in ZERO_SPECTRUM_LENGTHS:
+        with device.lock, device.cp.cuda.Device(device.id), device.stream:
+            first = engine.zero_spectrum(n)
+            assert engine.zero_spectrum(n) is first  # computed once per length
+            got = first.get()
+            device.stream.synchronize()
+        want = ext._pocketfft_lines("r2c", np.zeros((1, n)), 1.0)[0]
+        differing += differing_words(got, want)
+        if np.signbit(got.view(np.float64)).any():
+            negative.append(n)
+    record("lengths_with_negative_zeros", " ".join(map(str, negative)))
+    record("differing_words", differing)
+    assert differing == 0
+    assert negative  # signed zeros: a zero row's spectrum is not all +0
+
+
+def test_t15_the_device_finds_the_zero_rows(engine):
+    rng = np.random.default_rng(19)
+    x = rng.standard_normal((40, 333))
+    x[[1, 5, 6, 39]] = 0.0
+    x[7] = -0.0  # not +0
+    x[8] = 0.0
+    x[8, 100] = 5e-324  # not +0
+    x[9] = 0.0
+    x[9, 332] = -0.0
+    device, cp = engine.device, engine.device.cp
+    with device.lock, cp.cuda.Device(device.id), device.stream:
+        flags = engine.zero_rows(cp.asarray(x)).get()
+        assert engine.zero_rows(cp.zeros((0, 8))).size == 0
+        device.stream.synchronize()
+    assert flags.dtype == np.uint8 and np.flatnonzero(flags).tolist() == [1, 5, 6, 39]
+
+
+#: Row lengths of the pruned r2c rows: radix 2-5, 7 and 11, both layouts.
+PRUNED_ROW_LENGTHS = (1, 2, 7, 8, 64, 72, 77, 121, 567, 1000, 6534, 9000)
+
+
+@pytest.mark.parametrize("layout", sorted(ROW_LAYOUTS))
+def test_t15_pruned_rows_are_the_headers_r2c(engine, layout, record):
+    # the r2c rows of rfft2_half's pruning on their own (in the 2-D result the
+    # column sums absorb most signed zeros): rows of +0 (pruned) next to rows of
+    # -0, of a subnormal, of +0 and -0 and random rows (transformed), with the
+    # device's test and the caller's flags, fct 1 and 0.375 (the zero-row spectrum
+    # of that fct), against the header's r2c of every row
+    force = ROW_LAYOUTS[layout]
+    total = differing = skipped = 0
+    for n in PRUNED_ROW_LENGTHS:
+        rng = np.random.default_rng([n, 21])
+        x = rng.standard_normal((12, n))
+        x[[0, 3, 4, 11]] = 0.0
+        x[5] = -0.0
+        x[6] = 0.0
+        x[6, n - 1] = 5e-324
+        x[7] = np.where(rng.random(n) < 0.5, -0.0, 0.0)
+        flags = zero_row_flags(x)
+        for fct in (1.0, 0.375):
+            want = ext._pocketfft_lines("r2c", x, fct)
+            for zero_rows in ("detect", flags):
+                got = engine.r2c_rows(x, fct, force, zero_rows=zero_rows)
+                total += output_words(got)
+                differing += differing_words(got, want)
+        skipped += int(flags.sum())
+    record("skipped_rows", skipped)
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+@pytest.mark.parametrize(
+    "shape", [(1023, 1536), (1536, 1023), (89, 64), (13, 13)], ids=str
+)
+def test_t15_grids_off_the_device_run_on_the_host(engine, shape):
+    ny, nx = shape
+    rng = np.random.default_rng([ny, nx, 20])
+    x = rng.standard_normal((ny, nx))
+    info = {}
+    got = engine.rfft2_half(x, "detect", info=info)
+    assert info["path"] == "host" and info["reason"]
+    want = ext._pocketfft_rfft2_half(x)
+    assert differing_words(got, want) == 0
+    info = {}
+    got = engine.irfft2_half(want, nx, (1, ny - 1), info=info)
+    assert info["path"] == "host"
+    back = ext._pocketfft_irfft2_half(want, nx, ny)
+    assert differing_words(got, np.ascontiguousarray(back[1 : ny - 1])) == 0
+
+
+def test_the_2d_engine_checks_its_input(engine):
+    with pytest.raises(ValueError, match="float64"):
+        engine.rfft2_half(np.zeros((4, 4), np.complex128))
+    with pytest.raises(ValueError, match="C-ordered"):
+        engine.rfft2_half(np.zeros((8, 4)).T)
+    with pytest.raises(ValueError, match="one flag per row"):
+        engine.rfft2_half(np.zeros((4, 4)), np.zeros(3, bool))
+    with pytest.raises(ValueError, match="detect"):
+        engine.rfft2_half(np.zeros((4, 4)), "all")
+    with pytest.raises(ValueError, match="complex128"):
+        engine.irfft2_half(np.zeros((4, 3)), 4)
+    with pytest.raises(ValueError, match="nx/2 \\+ 1"):
+        engine.irfft2_half(np.zeros((4, 3), np.complex128), 6)
+    for rows in ((3, 2), (0, 5), (-1, 2)):
+        with pytest.raises(ValueError, match="r0 <= r1"):
+            engine.irfft2_half(np.zeros((4, 3), np.complex128), 4, rows)
+    # empty grids: the header's (nothing to transform)
+    for empty in (np.zeros((0, 8)), np.zeros((3, 0))):
+        want = ext._pocketfft_rfft2_half(empty)
+        assert differing_words(engine.rfft2_half(empty), want) == 0
+    assert engine.irfft2_half(np.zeros((0, 5), np.complex128), 8).shape == (0, 8)
+    device = engine.device
+    with device.lock, device.cp.cuda.Device(device.id), device.stream:
+        s = engine.grid_schedule(4000, 4000, True)
+        with pytest.raises(ValueError, match="work spectrum"):
+            engine.rfft2_half_device(s, None, None)
+        s = engine.grid_schedule(13, 16, True)
+        with pytest.raises(ValueError, match="host"):
+            engine.rfft2_half_device(s, None, None)
 
 
 # ---------------------------------------------------------------------------

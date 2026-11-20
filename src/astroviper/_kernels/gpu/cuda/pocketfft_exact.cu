@@ -39,6 +39,14 @@
 // shared memory (16 n bytes), or, the same code, in a global work array of 2 n doubles per line (a ping-pong for
 // lines longer than the shared memory holds). The schedule (pocketfft_plans::row_schedule) gives the passes, the
 // result's buffer and the layout.
+//
+// Part 3, the 2-D transforms of the reference's asp_fft.hpp: rfft2_half (r2c of the rows with fct 1, then the columns
+// forward with fct 1) and irfft2_half (the columns backward with fct 1, then c2r of the rows with fct 1/(nx ny)). The
+// schedule (pocketfft_plans::grid_schedule) runs a grid either as the launches of parts 1 and 2 on three buffers, or,
+// for a grid whose half spectrum takes at most 48 KiB, in one block (pocketfft_grid_r2c, pocketfft_grid_c2r: the
+// spectrum and a work area in shared memory, the same passes by block_columns and the row bodies). Pruning: r2c rows
+// whose bits are all +0 (pocketfft_zero_rows' flags, or the caller's) get the zero-row spectrum instead of a transform;
+// the c2r rows are limited to the rows the caller reads.
 
 namespace pocketfft_exact {
 
@@ -394,12 +402,21 @@ __device__ __forceinline__ cplx load_nc(const cplx* p) {
     return {v.x, v.y};
 }
 __device__ __forceinline__ void store(cplx* p, cplx v) { *reinterpret_cast<double2*>(p) = make_double2(v.r, v.i); }
+// A load through the read-only path (NC: global memory that no thread writes during the kernel), else a plain one
+// (shared memory, or what the block itself wrote).
+template <bool NC>
+__device__ __forceinline__ cplx load_cplx(const cplx* p) {
+    if constexpr (NC) return load_nc(p);
+    const double2 v = *reinterpret_cast<const double2*>(p);
+    return {v.x, v.y};
+}
 
 // CC(i, j, k) = cc[i + ido*(j + ip*k)] of a column: at + j*step, step = ido*m.
+template <bool NC>
 struct ColumnIn {
     const cplx* __restrict__ at;
     size_t step;
-    __device__ __forceinline__ cplx operator()(int j) const { return load_nc(at + j * step); }
+    __device__ __forceinline__ cplx operator()(int j) const { return load_cplx<NC>(at + j * step); }
 };
 // CH(i, k, j) = ch[i + ido*(k + l1*j)] of a column: at + j*step, step = ido*l1*m; scale: the stores are multiplied by
 // fct (pass_all's final ch[i]*fct or c[i] *= fct, fused).
@@ -416,6 +433,55 @@ struct Twiddles {
     int stride;                   // ido - 1
     __device__ __forceinline__ cplx operator()(int x) const { return load_nc(at + x * stride); }
 };
+
+// Butterfly t of one pass of radix IP over the m columns of a C-ordered [n][m] array: (i, k) = ((t / m) % ido,
+// t / m / ido) of column t % m, from cc (the pass's input, loaded through the read-only path when NC) to ch, with the
+// factor's twiddles wa; the stores multiplied by fct when scale.
+template <int IP, bool FWD, bool NC>
+__device__ __forceinline__ void column_butterfly(long long t, const cplx* cc, cplx* ch, const cplx* wa, int ido,
+                                                 int l1, int m, double fct, bool scale) {
+    const int col = (int)(t % m);
+    const long long r = t / m;
+    const int i = (int)(r % ido), k = (int)(r / ido);
+    const size_t mm = (size_t)m;
+    const ColumnIn<NC> in{cc + ((size_t)i + (size_t)ido * IP * k) * mm + col, (size_t)ido * mm};
+    const ColumnOut out{ch + ((size_t)i + (size_t)ido * k) * mm + col, (size_t)ido * l1 * mm, fct, scale};
+    const Twiddles tw{i > 0 ? wa + (i - 1) : wa, ido - 1};
+    pass<IP, FWD>(i == 0, in, out, tw);
+}
+
+// A column schedule (pocketfft_plans::column_schedule, in place) run by the block on m columns in its shared memory:
+// the data in `line` (the schedule's buffer 1), the scratch in `scratch` (2); steps its int32 table (kColumnFields per
+// launch: ip (0 for the final step), l1, ido, tw, src, dst, scale, items), tw the plan's complex table, a barrier after
+// each launch. A launch multiplies by fct when its scale is 2 (always) or 1 and unless_one (the host's fct != 1.).
+constexpr int kColumnFields = 8;
+template <bool FWD>
+__device__ __forceinline__ void block_columns(cplx* line, cplx* scratch, const cplx* tw, const int* steps, int nsteps,
+                                              int m, double fct, bool unless_one) {
+    for (int s = 0; s < nsteps; ++s) {
+        const int* st = steps + kColumnFields * s;
+        const int ip = __ldg(st), l1 = __ldg(st + 1), ido = __ldg(st + 2), scale = __ldg(st + 6);
+        const cplx* wa = tw + __ldg(st + 3);
+        cplx* cc = __ldg(st + 4) == 1 ? line : scratch;
+        cplx* ch = __ldg(st + 5) == 1 ? line : scratch;
+        const bool flag = scale == 2 || (scale == 1 && unless_one);
+        const long long total = (long long)m * __ldg(st + 7);
+        for (long long t = threadIdx.x; t < total; t += blockDim.x) {
+            if (ip == 0) {  // pass_all's final step: c[i] = ch[i]*fct or the copy; c[0] *= fct (cc may be ch)
+                const cplx v = load_cplx<false>(cc + t);
+                store(ch + t, flag ? times(v, fct) : v);
+            }
+            if (ip == 2) column_butterfly<2, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+            if (ip == 3) column_butterfly<3, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+            if (ip == 4) column_butterfly<4, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+            if (ip == 5) column_butterfly<5, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+            if (ip == 7) column_butterfly<7, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+            if (ip == 8) column_butterfly<8, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+            if (ip == 11) column_butterfly<11, FWD, false>(t, cc, ch, wa, ido, l1, m, fct, flag);
+        }
+        __syncthreads();
+    }
+}
 
 // ---------------------------------------------------------------------------------------------- the real passes
 // rfftp's radf2/3/4/5 and radb2/3/4/5 (pocketfft_hdronly.h:1757-2258) on the line buffers cc (read) and ch
@@ -1032,6 +1098,11 @@ struct HalfOut {
     cplx* __restrict__ at;
     __device__ __forceinline__ void operator()(int ii, cplx v) const { store(at + ii, v); }
 };
+// A half spectrum in the block's shared memory.
+struct BlockHalfIn {
+    const cplx* at;
+    __device__ __forceinline__ cplx operator()(int ii) const { return load_cplx<false>(at + ii); }
+};
 
 }  // namespace pocketfft_exact
 
@@ -1047,14 +1118,7 @@ __global__ void pocketfft_col_pass(const pocketfft_exact::cplx* __restrict__ cc,
     using namespace pocketfft_exact;
     const long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= (long long)m * l1 * ido) return;
-    const int col = (int)(t % m);
-    const long long r = t / m;
-    const int i = (int)(r % ido), k = (int)(r / ido);
-    const size_t mm = (size_t)m;
-    const ColumnIn in{cc + ((size_t)i + (size_t)ido * IP * k) * mm + col, (size_t)ido * mm};
-    const ColumnOut out{ch + ((size_t)i + (size_t)ido * k) * mm + col, (size_t)ido * l1 * mm, fct, scale != 0};
-    const Twiddles tw{i > 0 ? wa + (i - 1) : wa, ido - 1};
-    pass<IP, FWD>(i == 0, in, out, tw);
+    column_butterfly<IP, FWD, true>(t, cc, ch, wa, ido, l1, m, fct, scale != 0);
 }
 
 // pass_all's last step on count elements: dst[e] = src[e] * fct when scale != 0 (c[i] = ch[i]*fct; the length-1 case
@@ -1072,15 +1136,25 @@ __global__ void pocketfft_col_final(const pocketfft_exact::cplx* src, pocketfft_
 // pocketfft::r2c (forward) of the L = gridDim.x lines of a C-ordered [L][n] float64 array into [L][n/2+1] complex128,
 // and pocketfft::c2r (backward) of [L][n/2+1] complex128 into [L][n] float64, one block per line; tw, steps (nsteps of
 // them), result and scale from the row schedule, fct the factor. SHARED: the line and its scratch in 16 n bytes of
-// dynamic shared memory; else in work, 2 n doubles per line (line, then scratch), which the caller allocates.
-extern __shared__ double pocketfft_row_shared[];
+// dynamic shared memory; else in work, 2 n doubles per line (line, then scratch), which the caller allocates. r2c
+// prunes zero rows: when skip is not null and skip[line] is not 0 (the row's bits are all +0, the caller's flag or
+// pocketfft_zero_rows'), the block stores the zero-row spectrum zero (n/2 + 1 values: the r2c of one zero row with
+// the same fct, which the caller made with this kernel) instead of transforming the row.
+extern __shared__ __align__(16) double pocketfft_row_shared[];
 
 template <bool SHARED>
 __global__ void pocketfft_row_r2c(const double* __restrict__ in, pocketfft_exact::cplx* __restrict__ out,
                                   const double* __restrict__ tw, const int* __restrict__ steps, int nsteps, int n,
-                                  int result, double fct, int scale, double* work) {
+                                  int result, double fct, int scale, double* work,
+                                  const unsigned char* __restrict__ skip,
+                                  const pocketfft_exact::cplx* __restrict__ zero) {
     using namespace pocketfft_exact;
     const size_t line = blockIdx.x;
+    if (skip != nullptr && __ldg(skip + line) != 0) {
+        cplx* o = out + (size_t)(n / 2 + 1) * line;
+        for (int ii = threadIdx.x; ii < n / 2 + 1; ii += blockDim.x) store(o + ii, load_nc(zero + ii));
+        return;
+    }
     double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * line;
     const RowPlan r{tw, steps, nsteps, n, result, fct, scale != 0};
     row_r2c(RealIn{in + (size_t)n * line}, HalfOut{out + (size_t)(n / 2 + 1) * line}, c, c + n, r);
@@ -1095,6 +1169,76 @@ __global__ void pocketfft_row_c2r(const pocketfft_exact::cplx* __restrict__ in, 
     double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * line;
     const RowPlan r{tw, steps, nsteps, n, result, fct, scale != 0};
     row_c2r(HalfIn{in + (size_t)(n / 2 + 1) * line}, RealOut{out + (size_t)n * line}, c, c + n, r);
+}
+
+// ------------------------------------------------------------------------------------------------ the 2-D kernels
+// The zero-row test of rfft2_half's pruning: flags[row] = 1 when the bits of every element of the row (of the L =
+// gridDim.x rows of a C-ordered [L][n] float64 array) are those of +0, else 0. Integer operations only (a -0 or a
+// subnormal is not +0). One block per row.
+__global__ void pocketfft_zero_rows(const double* __restrict__ x, int n, unsigned char* __restrict__ flags) {
+    const unsigned long long* row = reinterpret_cast<const unsigned long long*>(x) + (size_t)n * blockIdx.x;
+    unsigned long long bits = 0;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) bits |= __ldg(row + e);
+    const int nonzero = __syncthreads_or(bits != 0);
+    if (threadIdx.x == 0) flags[blockIdx.x] = nonzero ? 0 : 1;
+}
+
+// One block transforms a whole grid in its shared memory (pocketfft_plans::grid_schedule's kGridBlock): the half
+// spectrum G ([ny][hx] complex128, hx = nx/2 + 1) and after it a work area W of work doubles (max(2 ny hx, 2 nx)):
+// the columns' scratch, and one row's line and scratch at a time.
+//  * pocketfft_grid_r2c (aspfft::rfft2_half): each row j in turn r2c'd (the row schedule: rtw, rsteps, rresult, rfct,
+//    rscale) from in into G's row j, or, when skip is not null and skip[j] is not 0, G's row j = zero (the zero-row
+//    spectrum); then the columns forward in place on G (the column schedule: ctw, csteps, cfct, cunless_one); then G
+//    to out.
+//  * pocketfft_grid_c2r (aspfft::irfft2_half): in to G, the columns backward in place, then the rows j in [r0, r1)
+//    c2r'd from G's row j into out's row j - r0 (the rows' fct 1/(double(nx)*double(ny)) as rfct).
+template <bool FWD>
+__device__ __forceinline__ void grid_columns(pocketfft_exact::cplx* G, double* W, const pocketfft_exact::cplx* ctw,
+                                             const int* csteps, int ncsteps, int hx, double cfct, int cunless_one) {
+    pocketfft_exact::block_columns<FWD>(G, reinterpret_cast<pocketfft_exact::cplx*>(W), ctw, csteps, ncsteps, hx, cfct,
+                                        cunless_one != 0);
+}
+
+__global__ void pocketfft_grid_r2c(const double* __restrict__ in, pocketfft_exact::cplx* __restrict__ out, int nx,
+                                   int ny, const double* __restrict__ rtw, const int* __restrict__ rsteps, int nrsteps,
+                                   int rresult, double rfct, int rscale, const pocketfft_exact::cplx* __restrict__ ctw,
+                                   const int* __restrict__ csteps, int ncsteps, double cfct, int cunless_one,
+                                   const unsigned char* __restrict__ skip,
+                                   const pocketfft_exact::cplx* __restrict__ zero) {
+    using namespace pocketfft_exact;
+    const int hx = nx / 2 + 1;
+    cplx* G = reinterpret_cast<cplx*>(pocketfft_row_shared);
+    double* W = pocketfft_row_shared + 2 * (size_t)ny * hx;
+    const RowPlan r{rtw, rsteps, nrsteps, nx, rresult, rfct, rscale != 0};
+    for (int j = 0; j < ny; ++j) {
+        if (skip != nullptr && __ldg(skip + j) != 0) {
+            for (int ii = threadIdx.x; ii < hx; ii += blockDim.x) store(G + (size_t)hx * j + ii, load_nc(zero + ii));
+        } else {
+            row_r2c(RealIn{in + (size_t)nx * j}, HalfOut{G + (size_t)hx * j}, W, W + nx, r);
+        }
+        __syncthreads();
+    }
+    grid_columns<true>(G, W, ctw, csteps, ncsteps, hx, cfct, cunless_one);
+    for (int e = threadIdx.x; e < ny * hx; e += blockDim.x) store(out + e, load_cplx<false>(G + e));
+}
+
+__global__ void pocketfft_grid_c2r(const pocketfft_exact::cplx* __restrict__ in, double* __restrict__ out, int nx,
+                                   int ny, int r0, int r1, const double* __restrict__ rtw,
+                                   const int* __restrict__ rsteps, int nrsteps, int rresult, double rfct, int rscale,
+                                   const pocketfft_exact::cplx* __restrict__ ctw, const int* __restrict__ csteps,
+                                   int ncsteps, double cfct, int cunless_one) {
+    using namespace pocketfft_exact;
+    const int hx = nx / 2 + 1;
+    cplx* G = reinterpret_cast<cplx*>(pocketfft_row_shared);
+    double* W = pocketfft_row_shared + 2 * (size_t)ny * hx;
+    for (int e = threadIdx.x; e < ny * hx; e += blockDim.x) store(G + e, load_nc(in + e));
+    __syncthreads();
+    grid_columns<false>(G, W, ctw, csteps, ncsteps, hx, cfct, cunless_one);
+    const RowPlan r{rtw, rsteps, nrsteps, nx, rresult, rfct, rscale != 0};
+    for (int j = r0; j < r1; ++j) {
+        row_c2r(BlockHalfIn{G + (size_t)hx * j}, RealOut{out + (size_t)nx * (j - r0)}, W, W + nx, r);
+        __syncthreads();
+    }
 }
 
 // The pass constants of this file, for the test that they are the host's (pocketfft_plans::kPassConstants), in its

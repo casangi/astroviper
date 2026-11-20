@@ -18,6 +18,15 @@ same schedules through the driver API.
   a C-ordered array, one block per line, with the line in shared memory or, for
   long lines or when forced, in a global work array (the schedule's
   ``_pocketfft_row_schedule`` layout).
+* :meth:`Engine.rfft2_half`, :meth:`Engine.irfft2_half`: the 2-D transforms of
+  the reference's ``asp_fft.hpp`` (``_pocketfft_grid_schedule``): the rows'
+  and the columns' launches on three buffers, or one block for a grid whose
+  half spectrum takes at most 48 KiB, or the host (the oracle) for a grid with
+  a length off the device; forward with zero rows pruned (the caller's flags
+  or the device's row test, :meth:`Engine.zero_rows`; the zero-row spectrum
+  :meth:`Engine.zero_spectrum`), backward on a range of rows.
+  :meth:`Engine.rfft2_half_device` and :meth:`Engine.irfft2_half_device` run
+  them on device arrays (benchmarks).
 * :meth:`Engine.constants`: the pass constants the device's kernels use, by
   name, for the test that they are the host's.
 """
@@ -33,6 +42,8 @@ THREADS = 256
 #: The kernel that writes the device's pass constants, and their names in the
 #: order it writes them.
 CONSTANTS_KERNEL = "pocketfft_constants"
+#: The device's zero-row test of the 2-D forward's pruning.
+ZERO_ROWS_KERNEL = "pocketfft_zero_rows"
 DEVICE_CONSTANTS = (
     "pass3.tw1r", "pass3.tw1i",
     "pass5.tw1r", "pass5.tw1i", "pass5.tw2r", "pass5.tw2i",
@@ -50,6 +61,8 @@ IN, OUT, SCRATCH = 0, 1, 2
 SCALE_NEVER, SCALE_UNLESS_ONE, SCALE_ALWAYS = 0, 1, 2
 #: A row schedule's buffers: the line and its scratch.
 LINE, LINE_SCRATCH = 0, 1
+#: A 2-D schedule's buffers: the image, the half spectrum, a second one.
+GRID_IMAGE, GRID_SPECTRUM, GRID_WORK = 0, 1, 2
 #: Dynamic shared memory a kernel takes without opting in.
 DEFAULT_SHARED_BYTES = 48 * 1024
 
@@ -62,13 +75,14 @@ def fast_module():
 
 
 def kernel_names(ext=None):
-    """Every name expression of ``pocketfft_exact.cu``: the column engine's and
-    the row engine's kernels (as the host lists them) and
+    """Every name expression of ``pocketfft_exact.cu``: the column engine's, the
+    row engine's and the 2-D kernels (as the host lists them) and
     :data:`CONSTANTS_KERNEL`."""
     ext = fast_module() if ext is None else ext
     return (
         *ext._pocketfft_column_kernels(),
         *ext._pocketfft_row_kernels(),
+        *ext._pocketfft_grid_kernels(),
         CONSTANTS_KERNEL,
     )
 
@@ -98,7 +112,12 @@ class Engine:
             #: The device's dynamic shared memory per block, opted in: the row
             #: schedules' limit of the shared layout.
             self.shared_bytes = int(properties["sharedMemPerBlockOptin"])
+            #: Empty arrays: null pointers for the kernels' optional arguments.
             self._null = cp.empty(0, np.float64)
+            self._null_flags = cp.empty(0, np.uint8)
+            self._null_spectrum = cp.empty(0, np.complex128)
+        if any(a.data.ptr for a in (self._null, self._null_flags, self._null_spectrum)):
+            raise RuntimeError("an empty CuPy array is not a null pointer")
         key = (SOURCE, tuple(self.names), False, PRELUDE)
         #: Seconds of the module's compile (NVRTC, or CuPy's cache) in this process.
         self.compile_s = self.device.compile_s.get(key, 0.0)
@@ -119,25 +138,30 @@ class Engine:
             self._schedules[key] = s
         return s
 
-    def run_columns(self, s, buffers, m, fct):
+    def run_columns(self, s, buffers, m, fct, src=None, dst=None):
         """Launch the schedule ``s`` on ``buffers`` (``{IN, OUT, SCRATCH}`` to
         CuPy arrays of ``[n][m]`` complex128; IN is OUT in place) on the current
-        stream. The caller holds the device lock."""
+        stream; ``src`` and ``dst`` the keys of ``buffers`` that each launch reads
+        and writes (the schedule's ``"src"`` and ``"dst"`` by default; a 2-D
+        schedule's ``"column_src"`` and ``"column_dst"``). The caller holds the
+        device lock."""
         if m == 0:
             return
         twiddles = s["device_twiddles"]
+        src = s["src"] if src is None else src
+        dst = s["dst"] if dst is None else dst
         for j, name in enumerate(s["kernel"]):
             kernel = self.functions[name]
-            src, dst = buffers[int(s["src"][j])], buffers[int(s["dst"][j])]
+            a, b = buffers[int(src[j])], buffers[int(dst[j])]
             flag = np.int32(scale_flag(int(s["scale"][j]), fct))
             total = m * int(s["items"][j])
             grid = (total + THREADS - 1) // THREADS
             if int(s["ip"][j]) == 0:  # the final step
-                args = (src, dst, np.int64(total), np.float64(fct), flag)
+                args = (a, b, np.int64(total), np.float64(fct), flag)
             else:
                 wa = twiddles[int(s["tw"][j]) :]
                 ido, l1 = np.int32(s["ido"][j]), np.int32(s["l1"][j])
-                args = (src, dst, wa, ido, l1, np.int32(m), np.float64(fct), flag)
+                args = (a, b, wa, ido, l1, np.int32(m), np.float64(fct), flag)
             kernel((grid,), (THREADS,), args)
 
     def c2c_columns(self, x, forward, fct, in_place=False, keep=None):
@@ -186,14 +210,18 @@ class Engine:
             self._schedules[key] = s
         return s
 
-    def run_rows(self, s, src, dst, lines, fct, work=None, threads=None):
+    def run_rows(
+        self, s, src, dst, lines, fct, work=None, threads=None, skip=None, zero=None
+    ):
         """Launch the row schedule ``s`` on ``lines`` lines, one block each:
         ``src`` and ``dst`` CuPy arrays (r2c ``[lines][n]`` float64 to
         ``[lines][n/2+1]`` complex128, c2r the reverse), ``work`` a float64
         array of ``lines * s["work_doubles"]`` for the global layout,
         ``threads`` the block size (the schedule's by default; the bits do not
-        depend on it). On the current stream; the caller holds the device
-        lock."""
+        depend on it). r2c: ``skip`` (a uint8 CuPy array of ``lines`` flags, or
+        None) marks the rows that get ``zero``, the zero-row spectrum
+        (:meth:`zero_spectrum` of ``fct``), instead of a transform. On the
+        current stream; the caller holds the device lock."""
         if lines == 0:
             return
         name = s["kernel"]
@@ -218,12 +246,42 @@ class Engine:
             np.int32(scale_flag(int(s["scale"]), fct)),
             self._null if work is None else work,
         )
+        if s["forward"]:
+            if (skip is None) != (zero is None):
+                raise ValueError("skip and zero go together")
+            args += (
+                self._null_flags if skip is None else skip,
+                self._null_spectrum if zero is None else zero,
+            )
         block = int(s["threads"]) if threads is None else int(threads)
         kernel((lines,), (block,), args, shared_mem=shared)
 
-    def _rows(self, x, n, forward, fct, force_global, keep, threads):
+    @staticmethod
+    def _zero_rows_flags(zero_rows, lines):
+        """The caller's ``zero_rows`` checked: None, ``"detect"``, or a bool
+        NumPy array of ``lines`` flags."""
+        if zero_rows is None or (isinstance(zero_rows, str) and zero_rows == "detect"):
+            return zero_rows
+        if isinstance(zero_rows, str):
+            raise ValueError('zero_rows must be None, "detect" or one flag per row')
+        flags = np.ascontiguousarray(zero_rows, dtype=bool)
+        if flags.shape != (lines,):
+            raise ValueError("zero_rows must hold one flag per row")
+        return flags
+
+    def _skip(self, zero_rows, x):
+        """The device flags of ``zero_rows`` (checked) for the CuPy rows ``x``:
+        None, the device's zero-row test, or the caller's flags uploaded."""
+        if zero_rows is None:
+            return None
+        if isinstance(zero_rows, str):
+            return self.zero_rows(x)
+        return self.device.cp.asarray(zero_rows.view(np.uint8))
+
+    def _rows(self, x, n, forward, fct, force_global, keep, threads, zero_rows=None):
         device, cp = self.device, self.device.cp
         lines = x.shape[0]
+        zero_rows = self._zero_rows_flags(zero_rows, lines)
         with device.lock, cp.cuda.Device(device.id), device.stream:
             s = self.row_schedule(n, forward, force_global)
             data = cp.asarray(x)
@@ -234,22 +292,29 @@ class Engine:
             work = None
             if int(s["work_doubles"]):
                 work = cp.empty(lines * int(s["work_doubles"]), np.float64)
-            self.run_rows(s, data, out, lines, float(fct), work, threads)
+            skip = self._skip(zero_rows, data) if forward else None
+            zero = None if skip is None else self.zero_spectrum(n, float(fct))
+            self.run_rows(s, data, out, lines, float(fct), work, threads, skip, zero)
             result = out.get()
             if keep is not None:
                 keep.append(data.get())
             device.stream.synchronize()
         return result
 
-    def r2c_rows(self, x, fct, force_global=False, keep=None, threads=None):
+    def r2c_rows(
+        self, x, fct, force_global=False, keep=None, threads=None, zero_rows=None
+    ):
         """``pocketfft::r2c`` (forward) of the lines of ``x`` (a C-ordered
         ``[L][n]`` float64 NumPy array) with the factor ``fct``: a new
         ``[L][n/2+1]`` complex128 array. ``force_global``: the global layout
         whatever ``n``. ``keep``: a list that gets the device input after the
-        call (it must be ``x``). ``threads``: the block size."""
+        call (it must be ``x``). ``threads``: the block size. ``zero_rows``:
+        None, ``"detect"`` or ``L`` flags, as :meth:`rfft2_half`: the lines
+        of +0 get :meth:`zero_spectrum` of ``fct`` instead of a transform."""
         if x.dtype != np.float64 or x.ndim != 2 or not x.flags.c_contiguous:
             raise ValueError("x must be a C-ordered 2-D float64 array")
-        return self._rows(x, x.shape[1], True, fct, force_global, keep, threads)
+        n = x.shape[1]
+        return self._rows(x, n, True, fct, force_global, keep, threads, zero_rows)
 
     def c2r_rows(self, x, n, fct, force_global=False, keep=None, threads=None):
         """``pocketfft::c2r`` (backward) of the half spectra of ``x`` (a
@@ -261,6 +326,258 @@ class Engine:
         if n < 1 or x.shape[1] != n // 2 + 1:
             raise ValueError("x must have n/2 + 1 columns")
         return self._rows(x, n, False, fct, force_global, keep, threads)
+
+    # ------------------------------------------------------------------ 2-D
+    def grid_schedule(self, nx, ny, forward, allow_block=True, force_global=False):
+        """The host's 2-D schedule of a ``[ny][nx]`` grid (a dict, see
+        ``_pocketfft_grid_schedule``; forward rfft2_half, else irfft2_half) with
+        the device's shared memory per block as its limit and, off the host, the
+        tables of its ``"rows"`` and ``"columns"`` on the device
+        (``"device_twiddles"``, ``"device_steps"``). The caller holds the device
+        lock, on the device and its stream."""
+        key = ("grid", nx, ny, forward, allow_block, force_global)
+        s = self._schedules.get(key)
+        if s is None:
+            s = dict(
+                self.ext._pocketfft_grid_schedule(
+                    nx, ny, forward, self.shared_bytes, allow_block, force_global
+                )
+            )
+            if s["path"] != "host":
+                cp = self.device.cp
+                for part in ("rows", "columns"):
+                    t = dict(s[part])
+                    t["device_twiddles"] = cp.asarray(t["twiddles"])
+                    t["device_steps"] = cp.asarray(t["steps"])
+                    s[part] = t
+            self._schedules[key] = s
+        return s
+
+    def zero_rows(self, x):
+        """The device's zero-row test of a C-ordered ``[ny][nx]`` float64 CuPy
+        array: a uint8 CuPy array of ``ny`` flags, 1 where every element of the
+        row has the bits of +0. The caller holds the device lock."""
+        cp = self.device.cp
+        ny, nx = x.shape
+        flags = cp.empty(ny, np.uint8)
+        if ny:
+            kernel = self.functions[ZERO_ROWS_KERNEL]
+            kernel((ny,), (THREADS,), (x, np.int32(nx), flags))
+        return flags
+
+    def zero_spectrum(self, n, fct=1.0):
+        """The zero-row spectrum of rows of length ``n``: the row engine's r2c
+        of one zero row with the factor ``fct`` (a ``[n/2+1]`` complex128 CuPy
+        array), computed once per (n, fct) on the device and kept. The caller
+        holds the device lock, on the device and its stream."""
+        key = ("zero", n, float(fct).hex())
+        z = self._schedules.get(key)
+        if z is None:
+            cp = self.device.cp
+            s = self.row_schedule(n, True)
+            work = None
+            if int(s["work_doubles"]):
+                work = cp.empty(int(s["work_doubles"]), np.float64)
+            z = cp.empty((1, n // 2 + 1), np.complex128)
+            self.run_rows(s, cp.zeros((1, n), np.float64), z, 1, float(fct), work)
+            z = z.reshape(-1)
+            self._schedules[key] = z
+        return z
+
+    def _row_work(self, rows, lines):
+        if not int(rows["work_doubles"]) or lines == 0:
+            return None
+        return self.device.cp.empty(lines * int(rows["work_doubles"]), np.float64)
+
+    def _block(self, s, src, dst, extra):
+        name = s["kernel"]
+        kernel = self.functions[name]
+        shared = int(s["block_shared_bytes"])
+        if shared > DEFAULT_SHARED_BYTES and name not in self._opted_in:
+            kernel.max_dynamic_shared_size_bytes = self.shared_bytes
+            self._opted_in.add(name)
+        threads = int(s["block_threads"])
+        if kernel.max_threads_per_block < threads:
+            raise RuntimeError(
+                f"{name} takes at most {kernel.max_threads_per_block} threads"
+            )
+        rows, columns, fct = s["rows"], s["columns"], float(s["row_fct"])
+        row_args = (
+            rows["device_twiddles"],
+            rows["device_steps"],
+            np.int32(len(rows["ip"])),
+            np.int32(rows["result"]),
+            np.float64(fct),
+            np.int32(scale_flag(int(rows["scale"]), fct)),
+        )
+        # the columns' fct is 1 both ways: no multiply unless the scale is "always"
+        column_args = (
+            columns["device_twiddles"],
+            columns["device_steps"],
+            np.int32(len(columns["kernel"])),
+            np.float64(1.0),
+            np.int32(0),
+        )
+        size = (np.int32(s["nx"]), np.int32(s["ny"]))
+        if s["forward"]:
+            args = (src, dst, *size, *row_args, *column_args, *extra)
+        else:
+            args = (src, dst, *size, *extra, *row_args, *column_args)
+        kernel((1,), (threads,), args, shared_mem=shared)
+
+    def rfft2_half_device(self, s, x, out, work=None, skip=None):
+        """aspfft::rfft2_half of the C-ordered ``[ny][nx]`` float64 CuPy array
+        ``x`` into ``out`` (``[ny][nx/2+1]`` complex128) by the 2-D schedule
+        ``s`` (path "launches" or "block"); ``work`` an array like ``out`` when
+        ``s["uses_work"]``; ``skip`` a uint8 CuPy array of ``ny`` flags of zero
+        rows (or None: no row is skipped). On the current stream; the caller
+        holds the device lock. Returns ``out``."""
+        nx, ny = int(s["nx"]), int(s["ny"])
+        zero = None if skip is None else self.zero_spectrum(nx, 1.0)
+        if s["path"] == "block":
+            nulls = (self._null_flags, self._null_spectrum)
+            self._block(s, x, out, nulls if skip is None else (skip, zero))
+            return out
+        if s["path"] != "launches":
+            raise ValueError("the grid stays on the host: " + s["reason"])
+        if s["uses_work"] and work is None:
+            raise ValueError("this grid needs a work spectrum")
+        buffers = {GRID_IMAGE: x, GRID_SPECTRUM: out, GRID_WORK: work}
+        rows = s["rows"]
+        dst = buffers[int(s["rows_dst"])]
+        work_rows = self._row_work(rows, ny)
+        self.run_rows(rows, x, dst, ny, 1.0, work_rows, skip=skip, zero=zero)
+        columns, hx = s["columns"], int(s["hx"])
+        self.run_columns(columns, buffers, hx, 1.0, s["column_src"], s["column_dst"])
+        return out
+
+    def irfft2_half_device(self, s, spec, out, work=None, rows=None):
+        """aspfft::irfft2_half of the C-ordered ``[ny][nx/2+1]`` complex128 CuPy
+        array ``spec`` (overwritten on the path "launches", as the reference
+        overwrites it) into ``out``, the rows ``rows = (r0, r1)`` of the image
+        (all by default): a ``[r1 - r0][nx]`` float64 CuPy array; ``work`` and
+        the rest as :meth:`rfft2_half_device`. Returns ``out``."""
+        ny = int(s["ny"])
+        r0, r1 = (0, ny) if rows is None else rows
+        if s["path"] == "block":
+            self._block(s, spec, out, (np.int32(r0), np.int32(r1)))
+            return out
+        if s["path"] != "launches":
+            raise ValueError("the grid stays on the host: " + s["reason"])
+        if s["uses_work"] and work is None:
+            raise ValueError("this grid needs a work spectrum")
+        buffers = {GRID_SPECTRUM: spec, GRID_WORK: work}
+        columns, hx = s["columns"], int(s["hx"])
+        self.run_columns(columns, buffers, hx, 1.0, s["column_src"], s["column_dst"])
+        src = buffers[int(s["rows_src"])][r0:r1]
+        lines, fct = r1 - r0, float(s["row_fct"])
+        work_rows = self._row_work(s["rows"], lines)
+        self.run_rows(s["rows"], src, out, lines, fct, work_rows)
+        return out
+
+    def grid_buffers(self, s):
+        """``(out, work)`` for a 2-D schedule ``s``: the forward's spectrum (None
+        backward) and the work spectrum when the schedule uses one (else
+        None)."""
+        cp = self.device.cp
+        shape = (int(s["ny"]), int(s["hx"]))
+        out = cp.empty(shape, np.complex128) if s["forward"] else None
+        work = cp.empty(shape, np.complex128) if s.get("uses_work") else None
+        return out, work
+
+    def rfft2_half(
+        self,
+        x,
+        zero_rows=None,
+        allow_block=True,
+        force_global=False,
+        info=None,
+        keep=None,
+    ):
+        """aspfft::rfft2_half of ``x`` (a C-ordered ``[ny][nx]`` float64 NumPy
+        array): a new ``[ny][nx/2+1]`` complex128 array, on the device or, for a
+        grid with a length off the device, by the reference header on the host.
+        ``zero_rows``: None (no pruning), ``"detect"`` (the device's row test)
+        or ``ny`` booleans (the caller's flags of rows of +0 only); those rows
+        get the zero-row spectrum. ``allow_block``: whether a small grid may run
+        as one block; ``force_global``: the rows in the global layout. ``info``:
+        a dict that gets ``"path"`` (host, launches or block), ``"reason"`` and
+        ``"skipped"`` (rows pruned). ``keep``: a list that gets the device input
+        after the call (the host input on the host)."""
+        if x.dtype != np.float64 or x.ndim != 2 or not x.flags.c_contiguous:
+            raise ValueError("x must be a C-ordered 2-D float64 array")
+        ny, nx = x.shape
+        zero_rows = self._zero_rows_flags(zero_rows, ny)
+        skipped = 0
+        if ny == 0 or nx == 0:
+            s = {"path": "host", "reason": "an empty grid"}
+        else:
+            device, cp = self.device, self.device.cp
+            with device.lock, cp.cuda.Device(device.id), device.stream:
+                s = self.grid_schedule(nx, ny, True, allow_block, force_global)
+                if s["path"] != "host":
+                    d_x = cp.asarray(x)
+                    skip = self._skip(zero_rows, d_x)
+                    out, work = self.grid_buffers(s)
+                    self.rfft2_half_device(s, d_x, out, work, skip)
+                    result = out.get()
+                    skipped = 0 if skip is None else int(skip.sum(dtype=np.int64).get())
+                    if keep is not None:
+                        keep.append(d_x.get())
+                    device.stream.synchronize()
+        if s["path"] == "host":
+            result = self.ext._pocketfft_rfft2_half(x)
+            if keep is not None:
+                keep.append(x.copy())
+        if info is not None:
+            info.update(path=s["path"], reason=s["reason"], skipped=skipped)
+        return result
+
+    def irfft2_half(
+        self,
+        spec,
+        nx,
+        rows=None,
+        allow_block=True,
+        force_global=False,
+        info=None,
+        keep=None,
+    ):
+        """aspfft::irfft2_half of ``spec`` (a C-ordered ``[ny][nx/2+1]``
+        complex128 NumPy array, not written) to an image of width ``nx``: a new
+        ``[r1 - r0][nx]`` float64 array of its rows ``rows = (r0, r1)`` (all by
+        default), on the device or on the host as :meth:`rfft2_half`; ``info``
+        gets ``"path"`` and ``"reason"``. ``keep``: a list that gets ``spec``
+        after the call."""
+        if spec.dtype != np.complex128 or spec.ndim != 2 or not spec.flags.c_contiguous:
+            raise ValueError("spec must be a C-ordered 2-D complex128 array")
+        if nx < 1 or spec.shape[1] != nx // 2 + 1:
+            raise ValueError("spec must have nx/2 + 1 columns")
+        ny = spec.shape[0]
+        r0, r1 = (0, ny) if rows is None else (int(rows[0]), int(rows[1]))
+        if not 0 <= r0 <= r1 <= ny:
+            raise ValueError("rows must be (r0, r1) with 0 <= r0 <= r1 <= ny")
+        if ny == 0:
+            s = {"path": "host", "reason": "an empty grid"}
+        else:
+            device, cp = self.device, self.device.cp
+            with device.lock, cp.cuda.Device(device.id), device.stream:
+                s = self.grid_schedule(nx, ny, False, allow_block, force_global)
+                if s["path"] != "host":
+                    d_spec = cp.asarray(spec)
+                    _, work = self.grid_buffers(s)
+                    out = cp.empty((r1 - r0, nx), np.float64)
+                    self.irfft2_half_device(s, d_spec, out, work, (r0, r1))
+                    result = out.get()
+                    device.stream.synchronize()
+        if s["path"] == "host":
+            whole = self.ext._pocketfft_irfft2_half(spec, nx, ny)
+            result = np.ascontiguousarray(whole[r0:r1])
+        if keep is not None:
+            keep.append(spec.copy())
+        if info is not None:
+            info.update(path=s["path"], reason=s["reason"])
+        return result
 
     def constants(self):
         """The device's pass constants by name (:data:`DEVICE_CONSTANTS`)."""

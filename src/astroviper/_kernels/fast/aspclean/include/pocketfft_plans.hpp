@@ -42,7 +42,8 @@
 //    radfg/radbg for 7 and 11): the 11-smooth lengths, none of which takes
 //    Bluestein. Other lines stay on the host;
 //  * the launch schedules of the device's complex column engine
-//    (column_schedule) and of its real row engine (row_schedule), at the end.
+//    (column_schedule), of its real row engine (row_schedule) and of its 2-D
+//    transforms (grid_schedule), at the end.
 // The device transforms are tested bit for bit against the header's own
 // (tests/unit/kernels/test_pocketfft_gpu.py, T14-T15), which proves these
 // tables bit for bit.
@@ -689,6 +690,169 @@ inline std::vector<std::int32_t> row_step_table(const RowSchedule& s) {
         for (std::size_t v : {r.ip, r.l1, r.ido, r.tw, r.tws, std::size_t(r.src), std::size_t(r.dst), r.items})
             t.push_back(static_cast<std::int32_t>(v));
     return t;
+}
+
+// The device's step table of a column schedule, for a block that runs it
+// (pocketfft_grid_r2c/c2r): kColumnFields int32 per launch: ip (0 for the
+// final step), l1, ido, tw, src, dst, scale, items.
+inline constexpr std::size_t kColumnFields = 8;
+
+inline std::vector<std::int32_t> column_step_table(const ColumnSchedule& s) {
+    std::vector<std::int32_t> t;
+    for (const ColumnLaunch& l : s.launches)
+        for (std::size_t v : {l.ip, l.l1, l.ido, l.tw, std::size_t(l.src), std::size_t(l.dst), std::size_t(l.scale),
+                              l.items})
+            t.push_back(static_cast<std::int32_t>(v));
+    return t;
+}
+
+// ---------------------------------------------------------------------------
+// The 2-D transforms of the reference's asp_fft.hpp on the device: the
+// schedule of aspfft::rfft2_half (forward) and aspfft::irfft2_half (backward)
+// of a C-ordered [ny][nx] float64 image and its [ny][hx] complex128 half
+// spectrum, hx = nx/2 + 1.
+//  * rfft2_half is pocketfft::r2c over the axes {0, 1}: r2c of the rows
+//    (pocketfft_r(nx)) with fct 1, then c2c of the columns forward
+//    (pocketfft_c(ny)) with fct 1. irfft2_half: c2c of the columns backward
+//    with fct 1, then c2r of the rows with fct = 1/(double(nx)*double(ny))
+//    (row_fct, as the reference computes it). Each line is the 1-D engine's
+//    (row_schedule, column_schedule), so the bits are the header's.
+//  * The path. kGridHost when the row or the column length is not supported
+//    (Bluestein, or a factor above 11: such grids stay on the host, reason
+//    in host_reason); kGridBlock when the half spectrum takes at most
+//    kGridBlockBytes (48 KiB, e.g. 72^2: 42,624 bytes) and it and its work
+//    area fit the device's shared memory per block (shared_bytes): one block
+//    of kGridBlockThreads transforms the whole grid in shared memory (the
+//    spectrum, then a work area of max(2 ny hx, 2 nx) doubles: the columns'
+//    scratch and, before or after the columns, one row's line and scratch at
+//    a time; the columns in place on the spectrum, the header's buffers);
+//    otherwise kGridLaunches: one launch of the row engine (one block per row,
+//    the row schedule's layout) and the column engine's launches.
+//  * The buffers of kGridLaunches: kGridImage (the image: the forward's
+//    input, read only; the backward's output), kGridSpectrum (the forward's
+//    output; the backward's input, which it overwrites, as the reference's
+//    in-place c2c does) and kGridWork (a second half spectrum). The column
+//    schedule is chosen by the parity of the number of column passes so that
+//    no final copy is needed: odd, the out-of-place schedule with its input
+//    and scratch on one buffer ("first") and its output on the other
+//    ("second"), which is safe since the first pass, the only one that reads
+//    the input, writes the output; even (or no pass, n = 1), the in-place
+//    schedule on "first" with its scratch on "second". The forward's rows
+//    write "first" = kGridWork for an odd count, else kGridSpectrum, so the
+//    columns end in kGridSpectrum; the backward's columns start in "first" =
+//    kGridSpectrum and end in `result` (kGridWork for an odd count), which
+//    the rows read. column_src/column_dst are each launch's buffers.
+//  * Pruning (the driver's, on these launches): a forward row whose bits are
+//    all +0 is not transformed; it gets the zero-row spectrum, the row
+//    engine's r2c of one zero row (computed once per length on the device);
+//    the backward's rows can be limited to [r0, r1) (rows nobody reads are
+//    not computed).
+// ---------------------------------------------------------------------------
+
+inline constexpr int kGridHost = 0;
+inline constexpr int kGridLaunches = 1;
+inline constexpr int kGridBlock = 2;
+inline constexpr int kGridImage = 0;
+inline constexpr int kGridSpectrum = 1;
+inline constexpr int kGridWork = 2;
+inline constexpr std::size_t kGridBlockBytes = 48 * 1024;
+inline constexpr std::size_t kGridBlockThreads = 256;
+inline constexpr const char* kZeroRowsKernel = "pocketfft_zero_rows";
+
+// The name expression of a one-block grid kernel of pocketfft_exact.cu.
+inline std::string grid_kernel(bool forward) { return forward ? "pocketfft_grid_r2c" : "pocketfft_grid_c2r"; }
+
+// The 2-D kernels: the device's zero-row test, the one-block r2c and c2r.
+inline std::vector<std::string> grid_kernels() { return {kZeroRowsKernel, grid_kernel(true), grid_kernel(false)}; }
+
+struct GridSchedule {
+    std::size_t nx = 0, ny = 0, hx = 0;
+    bool forward = true;
+    int path = kGridHost;
+    std::string host_reason;  // why the grid stays on the host (kGridHost)
+    double row_fct = 1.0;     // the rows' fct: 1 forward, 1/(double(nx)*double(ny)) backward
+    std::size_t grid_bytes = 0;  // 16 ny hx, the half spectrum
+    RowSchedule rows;            // the rows (not kGridHost)
+    ColumnSchedule columns;      // the columns (not kGridHost; in place for kGridBlock)
+    // kGridLaunches: the buffers
+    int rows_src = kGridImage, rows_dst = kGridSpectrum;
+    std::vector<int> column_src, column_dst;  // per launch of `columns`
+    int result = kGridSpectrum;               // the columns' result
+    bool uses_work = false;
+    // kGridBlock: the launch
+    std::size_t block_threads = 0, block_shared_bytes = 0, block_work_doubles = 0;
+};
+
+// Why a line of length n stays on the host ("" when its plan is supported).
+inline std::string host_reason(const Plan& p) {
+    if (p.supported) return "";
+    std::string what = p.real ? "row" : "column";
+    if (p.bluestein) return what + " length " + std::to_string(p.n) + " takes Bluestein";
+    std::size_t big = 0;
+    for (const Factor& f : p.factors) big = std::max(big, f.ip);
+    return what + " length " + std::to_string(p.n) + " has the factor " + std::to_string(big) + " (above 11)";
+}
+
+inline GridSchedule grid_schedule(const Plan& row_plan, const Plan& column_plan, bool forward,
+                                  std::size_t shared_bytes = kRowSharedBytes, bool allow_block = true,
+                                  bool force_global = false) {
+    if (!row_plan.real || column_plan.real)
+        throw std::invalid_argument("a grid schedule needs a real row plan and a complex column plan");
+    GridSchedule g;
+    g.nx = row_plan.n;
+    g.ny = column_plan.n;
+    g.hx = g.nx / 2 + 1;
+    g.forward = forward;
+    g.row_fct = forward ? 1.0 : 1.0 / (static_cast<double>(g.nx) * static_cast<double>(g.ny));
+    g.grid_bytes = 16 * g.ny * g.hx;
+    if (!row_plan.supported || !column_plan.supported) {
+        g.path = kGridHost;
+        g.host_reason = row_plan.supported ? host_reason(column_plan) : host_reason(row_plan);
+        if (!row_plan.supported && !column_plan.supported) g.host_reason += "; " + host_reason(column_plan);
+        return g;
+    }
+    if (g.ny > static_cast<std::size_t>(INT_MAX) / g.hx)
+        throw std::invalid_argument("a grid of " + std::to_string(g.ny) + " x " + std::to_string(g.nx) +
+                                    " is too large for the engine");
+    g.rows = row_schedule(row_plan, forward, shared_bytes, force_global);
+    const std::size_t work = std::max(2 * g.ny * g.hx, 2 * g.nx);  // doubles
+    if (allow_block && g.grid_bytes <= kGridBlockBytes && g.grid_bytes + 8 * work <= shared_bytes) {
+        g.path = kGridBlock;
+        g.columns = column_schedule(column_plan, forward, true);
+        g.block_threads = kGridBlockThreads;
+        g.block_work_doubles = work;
+        g.block_shared_bytes = g.grid_bytes + 8 * work;
+        return g;
+    }
+    g.path = kGridLaunches;
+    const bool odd = column_plan.factors.size() % 2 == 1;
+    g.columns = column_schedule(column_plan, forward, !odd);
+    const int first = (forward && odd) ? kGridWork : kGridSpectrum;
+    const int second = first == kGridWork ? kGridSpectrum : kGridWork;
+    // odd: out of place, its input and scratch on first, its output on second; else in place on first (the line)
+    const auto physical = [&](int b) { return (b == kColumnsOut) == odd ? second : first; };
+    for (const ColumnLaunch& l : g.columns.launches) {
+        const int src = physical(l.src), dst = physical(l.dst);
+        if (src == dst && l.factor < column_plan.factors.size())
+            throw std::logic_error("a column pass of a grid would read and write one buffer");
+        g.column_src.push_back(src);
+        g.column_dst.push_back(dst);
+    }
+    g.result = odd ? second : first;
+    if (g.column_dst.empty() || g.column_dst.back() != g.result)
+        throw std::logic_error("the columns of a grid do not end in their result");
+    if (forward) {
+        if (g.result != kGridSpectrum) throw std::logic_error("the forward columns do not end in the spectrum");
+        g.rows_src = kGridImage;
+        g.rows_dst = first;
+    } else {
+        g.rows_src = g.result;
+        g.rows_dst = kGridImage;
+    }
+    g.uses_work = g.rows_src == kGridWork || g.rows_dst == kGridWork;
+    for (std::size_t k = 0; k < g.column_src.size(); ++k)
+        if (g.column_src[k] == kGridWork || g.column_dst[k] == kGridWork) g.uses_work = true;
+    return g;
 }
 
 }  // namespace pocketfft_plans
