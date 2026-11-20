@@ -82,22 +82,25 @@ Each call takes one path, reported to the kernel switch for its trace line:
 
 Misaligned arrays (such as Dask's deserialised ones) are read through aligned
 copies, as much memory again as those arrays, and the residual and model
-written back. ``ISA`` is the instruction set of this process: ``"avx2"`` when
-the CPU has it, or ``"generic"`` (set ``ASTROVIPER_KERNELS_ISA=generic``
-before the import to force it, for tests).
+written back. ``ISA`` is the instruction set that the entries run
+(``isa="best"``): ``"avx2"`` when the CPU has it, or ``"generic"``;
+``bind(entry, isa="generic")`` runs the baseline routines instead.
 """
+
+import functools
 
 # The extension by its module path: when it is not built, the import raises
 # ModuleNotFoundError naming it (``from <package> import <module>`` would
 # raise a plain ImportError, which ``pytest.importorskip`` does not skip).
 import astroviper._kernels.fast.hogbom._hogbom_fast_ext as _fast
 from astroviper._kernels._switch import report_path
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.hogbom._hogbom_fast_ext import ISA
 from astroviper.processing_functions.imaging.deconvolvers.hogbom import (
     _hogbom_ext as _reference,
 )
 
-__all__ = ["DECLINED", "ISA", "clean_cube", "clean_cube_many_threads"]
+__all__ = ["DECLINED", "ISA", "bind", "clean_cube", "clean_cube_many_threads"]
 
 #: The path of a call that the reference ran.
 DECLINED = "declined"
@@ -110,18 +113,62 @@ def clean_cube(*args, **kwargs):
     it, by the reference binding (which also raises the reference's
     exceptions).
     """
-    result = _fast.clean_cube(*args, **kwargs)
-    if result is None:
-        report_path("hogbom", DECLINED)
-        return _reference.clean_cube(*args, **kwargs)
-    return result
+    return _clean("clean_cube", "best", args, kwargs)
 
 
 def clean_cube_many_threads(*args, **kwargs):
     """``clean_cube_many_threads`` of the reference, with the same arguments
     and results; see :func:`clean_cube`."""
-    result = _fast.clean_cube_many_threads(*args, **kwargs)
+    return _clean("clean_cube_many_threads", "best", args, kwargs)
+
+
+def bind(entry, *, isa="best"):
+    """Entry ``entry`` of this module with the routines that ``isa`` names.
+
+    Parameters
+    ----------
+    entry : str
+        ``"clean_cube"`` or ``"clean_cube_many_threads"``.
+    isa : str
+        ``"best"`` (the default: the module's entry itself, with the routines
+        ``ISA`` names) or ``"generic"`` (the baseline routines). Both give the
+        same results.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and results.
+
+    Raises
+    ------
+    ValueError
+        For another entry or another ``isa``.
+    """
+    function = {
+        "clean_cube": clean_cube,
+        "clean_cube_many_threads": clean_cube_many_threads,
+    }.get(entry)
+    if function is None:
+        raise ValueError(
+            f"{entry!r} is not an entry of {__name__}: "
+            "clean_cube, clean_cube_many_threads"
+        )
+    if check_isa(isa) == "best":
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _clean(entry, isa, args, kwargs)
+
+    return bound
+
+
+def _clean(entry, isa, args, kwargs):
+    # A keyword named isa is not one of the reference's, which refuses it.
+    result = None
+    if "isa" not in kwargs:
+        result = getattr(_fast, entry)(*args, isa=isa, **kwargs)
     if result is None:
         report_path("hogbom", DECLINED)
-        return _reference.clean_cube_many_threads(*args, **kwargs)
+        return getattr(_reference, entry)(*args, **kwargs)
     return result

@@ -70,6 +70,7 @@
 
 #include "hclean.hpp"
 #include "hclean_fast_kernels.hpp"
+#include "isa.hpp"
 
 namespace hclean_fast {
 
@@ -101,6 +102,7 @@ struct Cube {
     T gain, speedup;
     DivergenceControl<T> divergence;
     int threads;  // processing_function_threads
+    astroviper::fast::Isa isa;  // the routines of the call (the entry's isa option)
     // The results, per plane. The history is null when it is not recorded.
     int* iterations;
     int* stop_code;
@@ -117,10 +119,10 @@ struct Cube {
 template <typename T>
 bool clean_cube(const Cube<T>& cube);
 
-// The routines of the instruction set chosen for this process
-// (astroviper::fast::select_isa of fast/common/isa.hpp), read once, at the
-// first call (the module's import makes it).
-const Kernels& kernels();
+// The routines of instruction set isa (fast/common/isa.hpp), which a call
+// chooses (parse_isa of its isa option). isa is avx2 only where best_isa()
+// returns it.
+const Kernels& kernels(astroviper::fast::Isa isa);
 
 extern template bool clean_cube<float>(const Cube<float>&);
 extern template bool clean_cube<double>(const Cube<double>&);

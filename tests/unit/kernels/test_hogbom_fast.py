@@ -33,9 +33,11 @@ compares NaN bits too.
   production paths: crews of several threads on a plane, side by side or one
   after another, rows of several chunks, zero peaks flushed by a crew.
 * Invariance: bitwise across thread counts (0, -1 and 1 to 24) and between the
-  generic and AVX2 routines (two subprocesses); the bitwise tests of this
-  file pass with the generic routines too (a subprocess). The AVX2 unit
-  defines no weak symbol at -O0 either (an empty CMAKE_BUILD_TYPE).
+  generic and AVX2 routines (``isa="generic"`` and ``"best"``, in process);
+  the bitwise tests of this file pass with the generic routines too (a pytest
+  subprocess with ``--kernels-isa=generic``, the suite's option that sets the
+  ``isa`` of ``FAST``); an unknown ``isa`` raises ``ValueError``. The AVX2
+  unit defines no weak symbol at -O0 either (an empty CMAKE_BUILD_TYPE).
 * Declined calls are the reference's, bit for bit and exception for
   exception; arrays the call writes that share memory with another argument
   decline; misaligned arrays take the fast path through aligned copies.
@@ -69,14 +71,16 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import impl
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.hogbom._hogbom_fast_ext",
     reason="fast Hogbom module not built",
 )
+fast_hogbom = pytest.importorskip("astroviper._kernels.fast.hogbom")
 
 ENTRIES = ("clean_cube", "clean_cube_many_threads")
-FAST = {entry: impl("hogbom", entry, "fast") for entry in ENTRIES}
+FAST = {entry: fast_hogbom.bind(entry, isa=OPTIONS["isa"]) for entry in ENTRIES}
 REFERENCE = {entry: impl("hogbom", entry, "ref") for entry in ENTRIES}
 HISTORY = (
     "iteration_peak_residual",
@@ -1185,35 +1189,9 @@ def test_rows_of_several_chunks_in_the_direct_pass_are_the_reference(
 
 
 # ---------------------------------------------------------------- invariance
-ISA_RUN = """
-import sys
-import numpy as np
-from astroviper._kernels import impl
-from astroviper._kernels.fast.hogbom import ISA
-for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
-    arrays = dict(np.load(source))
-    residual, model = arrays.pop("residual"), arrays.pop("model")
-    entry = str(arrays.pop("entry"))
-    arrays["clean_box"] = tuple(int(v) for v in arrays["clean_box"])
-    arrays["gain"] = float(arrays["gain"])
-    arrays["record_iteration_history"] = bool(arrays["record_iteration_history"])
-    for key in ("max_iter_divergence",):
-        arrays[key] = int(arrays[key])
-    for key in ("divergence_rms_factor", "divergence_peak_factor"):
-        arrays[key] = float(arrays[key])
-    result = impl("hogbom", entry, "fast")(
-        residual_cube=residual, model_cube=model, processing_function_threads=3, **arrays
-    )
-    history = [np.asarray(c) for k in sorted(result) if k.startswith("iteration_")
-               for a in result[k] for b in a for c in b]
-    np.savez(target, residual=residual, model=model,
-             **{k: np.asarray(v) for k, v in result.items() if not k.startswith("iteration_")},
-             **{f"h{i}": h for i, h in enumerate(history)})
-print(ISA)
-"""
-
-
-def test_generic_and_avx2_routines_give_the_same_bits(run_python, tmp_path):
+def test_generic_and_avx2_routines_give_the_same_bits():
+    if ext.ISA != "avx2":
+        pytest.skip("no AVX2 routines on this machine or build")
     cases = {
         "disk": (
             "clean_cube_many_threads",
@@ -1255,38 +1233,43 @@ def test_generic_and_avx2_routines_give_the_same_bits(run_python, tmp_path):
             _case(92, 97, np.float32, mask="runs", niter=150, seed=46),
         ),
     }
-    for name, (entry, case) in cases.items():
-        np.savez(
-            tmp_path / f"{name}.npz",
-            residual=case["residual"],
-            model=case["model"],
-            psf_cube=case["psf"],
-            entry=entry,
-            **case["kwargs"],
+    for entry, case in cases.values():
+        best, generic = (
+            _run(fast_hogbom.bind(entry, isa=isa), case, 3)
+            for isa in ("best", "generic")
         )
-    results = {}
-    for isa, env in (
-        ("default", {}),
-        ("generic", {"ASTROVIPER_KERNELS_ISA": "generic"}),
-    ):
-        files = []
-        for name in cases:
-            files += [
-                str(tmp_path / f"{name}.npz"),
-                str(tmp_path / f"{name}-{isa}.npz"),
-            ]
-        out = run_python("-c", ISA_RUN, *files, **env)
-        results[out.strip().splitlines()[-1]] = [
-            {
-                k: _bits(v).tobytes()
-                for k, v in np.load(tmp_path / f"{name}-{isa}.npz").items()
-            }
-            for name in cases
-        ]
-    if "avx2" not in results:
-        pytest.skip("no AVX2 routines on this machine or build")
-    assert set(results) == {"avx2", "generic"}
-    assert results["avx2"] == results["generic"]
+        _assert_same(best, generic)
+
+
+ISA_ERROR = (
+    r"^isa='avx512': expected 'best' \(the best instruction set of the CPU\) "
+    r"or 'generic' \(the baseline routines\)$"
+)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_an_unknown_isa_is_refused(entry):
+    """By bind() and by the extension's entry, before it looks at the call."""
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        fast_hogbom.bind(entry, isa="avx512")
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        getattr(ext, entry)(isa="avx512")
+    assert getattr(ext, entry)(isa="generic") is None  # no arguments: declined
+    assert fast_hogbom.bind(entry) is getattr(fast_hogbom, entry)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_an_isa_keyword_is_the_references(entry):
+    """``isa`` is not a parameter of the reference: a call of an entry that
+    names it is declined, and the reference raises its own error."""
+
+    def make():
+        return (), _arguments(isa="generic")
+
+    expected = _outcome(REFERENCE[entry], make)
+    assert expected[1][0] is TypeError
+    for isa in ("best", "generic"):
+        assert _outcome(fast_hogbom.bind(entry, isa=isa), make) == expected
 
 
 #: The C++ compiler and nm for a fresh compile of the AVX2 unit, if any.
@@ -1336,33 +1319,24 @@ def test_the_avx2_unit_defines_no_weak_symbol_at_o0(tmp_path):
     assert ["T", "_ZN11hclean_fast12avx2_kernelsEv"] in symbols
 
 
-def test_an_unknown_isa_override_fails_the_import(run_python):
-    done = run_python(
-        "-c",
-        "import astroviper._kernels.fast.hogbom",
-        check=False,
-        ASTROVIPER_KERNELS_ISA="avx512",
-    )
-    assert done.returncode != 0
-    assert "ASTROVIPER_KERNELS_ISA=avx512: expected 'generic'" in done.stderr
-
-
-def test_the_generic_routines_pass_the_bitwise_tests(run_python, tmp_path):
+@pytest.mark.skipif(
+    OPTIONS["isa"] == "generic", reason="this session runs them (--kernels-isa=generic)"
+)
+def test_the_generic_routines_pass_the_bitwise_tests(tmp_path):
     """The routines that every platform without AVX2 runs (aarch64, macOS):
     this module's comparisons with the reference, in a pytest subprocess with
-    ASTROVIPER_KERNELS_ISA=generic."""
-    isa = "from astroviper._kernels.fast.hogbom import ISA; print(ISA)"
-    assert run_python("-c", isa, ASTROVIPER_KERNELS_ISA="generic").strip() == "generic"
+    --kernels-isa=generic."""
     environ = {
         k: v for k, v in os.environ.items() if not k.startswith("ASTROVIPER_KERNELS")
     }
-    environ |= {"ASTROVIPER_KERNELS_ISA": "generic", "PYTEST_ADDOPTS": ""}
+    environ |= {"PYTEST_ADDOPTS": ""}
     done = subprocess.run(
         [
             sys.executable,
             "-m",
             "pytest",
             __file__,
+            "--kernels-isa=generic",
             "-q",
             "-p",
             "no:cacheprovider",

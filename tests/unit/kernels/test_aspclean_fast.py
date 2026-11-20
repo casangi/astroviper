@@ -68,13 +68,15 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import dispatch, impl
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
     reason="fast Asp module not built",
 )
+fast_aspclean = pytest.importorskip("astroviper._kernels.fast.aspclean")
 ENTRIES = ("clean", "clean_cube")
-FAST = {entry: impl("asp", entry, "fast") for entry in ENTRIES}
+FAST = {entry: fast_aspclean.bind(entry, isa=OPTIONS["isa"]) for entry in ENTRIES}
 REFERENCE = {entry: impl("asp", entry, "ref") for entry in ENTRIES}
 REFERENCE_THREADS = 4
 
@@ -1247,15 +1249,18 @@ def test_psf_gaussian_width_is_a_verbatim_copy_of_the_reference():
     assert reference.count("\n") > 60
 
 
-def test_an_unknown_isa_override_fails_the_import(run_python):
-    done = run_python(
-        "-c",
-        "import astroviper._kernels.fast.aspclean",
-        check=False,
-        ASTROVIPER_KERNELS_ISA="avx2",
-    )
-    assert done.returncode != 0
-    assert "ASTROVIPER_KERNELS_ISA=avx2: expected 'generic'" in done.stderr
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_the_isa_option_is_checked_and_selects_the_baseline_routines(entry):
+    """The module has the baseline routines only: both values of ``isa`` give
+    the extension's entry, and any other raises ``ValueError``."""
+    with pytest.raises(
+        ValueError,
+        match=r"^isa='avx2': expected 'best' \(the best instruction set of the CPU\) "
+        r"or 'generic' \(the baseline routines\)$",
+    ):
+        fast_aspclean.bind(entry, isa="avx2")
+    for isa in ("best", "generic"):
+        assert fast_aspclean.bind(entry, isa=isa) is getattr(ext, entry)
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

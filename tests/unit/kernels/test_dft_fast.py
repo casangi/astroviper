@@ -16,8 +16,11 @@ entry, which returns it. Small inputs only.
   result fails the bounds, and a right finite one at the float32 overflow
   edge passes them.
 * Path S is invariant: bitwise across thread counts, splits of the rows into
-  calls, concurrent calls, and the generic and AVX2 routines (two
-  subprocesses), also through the depth-blocked GEMM of wide images.
+  calls, concurrent calls, and the generic and AVX2 routines (``isa="generic"``
+  and ``"best"``, in process), also through the depth-blocked GEMM of wide
+  images; an unknown ``isa`` raises ``ValueError``. The suite's option
+  ``--kernels-isa`` sets the ``isa`` of the fast calls that the other tests
+  compare.
 * Coverage: every dtype pair, 1 to 4 polarizations, permuted and duplicated
   pol_map, several model planes, complex models, NaN outputs, skipped rows,
   misaligned arrays (read through aligned copies), the GIL released, and
@@ -48,11 +51,15 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
     cos_sin_turns as reference_cos_sin_turns,
 )
 from tests.unit.kernels import oracles
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
 )
-fast = impl("dft", "dft_predict", "fast")
+fast_dft = pytest.importorskip("astroviper._kernels.fast.dft")
+#: The isa of the fast calls that the tests compare (--kernels-isa).
+ISA = OPTIONS["isa"]
+fast = fast_dft.bind("dft_predict", isa=ISA)
 reference = impl("dft", "dft_predict", "ref")
 
 C = 299792458.0
@@ -140,7 +147,10 @@ def _run(function, call, dtype=np.complex128, threads=4, vis=None):
 
 def _path(call, dtype=np.complex128, threads=4, vis=None):
     vis = _vis(call, dtype) if vis is None else vis
-    return ext.dft_predict(*_args(call, vis), processing_function_threads=threads), vis
+    path = ext.dft_predict(
+        *_args(call, vis), processing_function_threads=threads, isa=ISA
+    )
+    return path, vis
 
 
 # ---------------------------------------------------------------- the oracle bounds
@@ -353,7 +363,7 @@ def test_phasors_are_bitwise_the_reference():
         ]
     )
     for got, expected in zip(
-        ext.cos_sin_turns(turns), reference_cos_sin_turns(turns), strict=True
+        ext.cos_sin_turns(turns, isa=ISA), reference_cos_sin_turns(turns), strict=True
     ):
         assert got.tobytes() == expected.tobytes()
 
@@ -720,56 +730,42 @@ def test_the_gil_is_released_during_path_s():
     assert during and done.is_set()
 
 
-ISA_RUN = """
-import sys
-import numpy as np
-from astroviper._kernels import impl
-from astroviper._kernels.fast.dft import ISA
-names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
-for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
-    arrays = np.load(source)
-    arguments = [arrays[k] for k in names]
-    impl("dft", "dft_predict", "fast")(*arguments, processing_function_threads=3)
-    np.save(target, arguments[1])
-print(ISA)
-"""
-
-
-def test_generic_and_avx2_routines_give_the_same_bits(run_python, tmp_path):
+def test_generic_and_avx2_routines_give_the_same_bits():
     """Also through the GEMM's depth steps of a wide image."""
-    calls = {"invariance": _invariance_call(), "depth_blocked": _depth_blocked_call()}
-    for name, call in calls.items():
-        np.savez(tmp_path / f"{name}.npz", vis_data=_vis(call), **call)
-    results = {}
-    for isa, env in (
-        ("default", {}),
-        ("generic", {"ASTROVIPER_KERNELS_ISA": "generic"}),
-    ):
-        files = []
-        for name in calls:
-            files += [
-                str(tmp_path / f"{name}.npz"),
-                str(tmp_path / f"{name}-{isa}.npy"),
-            ]
-        out = run_python("-c", ISA_RUN, *files, **env)
-        results[out.strip().splitlines()[-1]] = [
-            np.load(tmp_path / f"{name}-{isa}.npy").tobytes() for name in calls
-        ]
-    if "avx2" not in results:
+    if ext.ISA != "avx2":
         pytest.skip("no AVX2 routines on this machine or build")
-    assert set(results) == {"avx2", "generic"}
-    assert results["avx2"] == results["generic"]
+    best, generic = (fast_dft.bind("dft_predict", isa=i) for i in ("best", "generic"))
+    for call in (_invariance_call(), _depth_blocked_call()):
+        expected = _run(best, call, threads=3).tobytes()
+        assert _run(generic, call, threads=3).tobytes() == expected
 
 
-def test_an_unknown_isa_override_fails_the_import(run_python):
-    done = run_python(
-        "-c",
-        "import astroviper._kernels.fast.dft",
-        check=False,
-        ASTROVIPER_KERNELS_ISA="avx512",
-    )
-    assert done.returncode != 0
-    assert "ASTROVIPER_KERNELS_ISA=avx512: expected 'generic'" in done.stderr
+ISA_ERROR = (
+    r"^isa='avx512': expected 'best' \(the best instruction set of the CPU\) "
+    r"or 'generic' \(the baseline routines\)$"
+)
+
+
+def test_an_unknown_isa_is_refused():
+    """By bind() and by the extension's entries, before they look at the call."""
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        fast_dft.bind("dft_predict", isa="avx512")
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        ext.dft_predict(isa="avx512")
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        ext.cos_sin_turns(np.zeros(1), isa="avx512")
+    assert ext.dft_predict(isa="generic") == "declined"  # no arguments
+    assert fast_dft.bind("dft_predict") is fast_dft.dft_predict
+
+
+def test_an_isa_keyword_is_the_references():
+    """``isa`` is not a parameter of the reference: a call of the entry that
+    names it is declined, and the reference raises its own error."""
+    make = _declined(isa=lambda c: "generic")
+    expected = _outcome(reference, make)
+    assert expected[1][0] is TypeError
+    for isa in ("best", "generic"):
+        assert _outcome(fast_dft.bind("dft_predict", isa=isa), make) == expected
 
 
 # ---------------------------------------------------------------- paths

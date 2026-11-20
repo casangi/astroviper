@@ -65,10 +65,11 @@ otherwise drops first.
     never changes the call's result. Only hooked shims trace: setting the
     trace without ``ASTROVIPER_KERNELS`` traces nothing.
 
-``ASTROVIPER_KERNELS_ISA=generic``
-    A test override read once per process, at the import of a fast module:
-    its baseline instruction-set routines instead of the best ones the CPU
-    supports (they give the same bits). Any other value is an error.
+The fast modules choose their instruction set per call: ``bind(entry,
+isa="generic")`` of ``astroviper._kernels.fast.<kernel>`` gives the entry
+with the baseline routines instead of the best ones the CPU supports (they
+give the same bits); any other value than ``"best"`` and ``"generic"`` raises
+``ValueError``.
 
 Processes inherit the selection only through their environment: set the
 variable before a Dask cluster starts. A worker that imported a shim with it

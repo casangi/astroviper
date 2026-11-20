@@ -53,9 +53,40 @@ calling thread only is not supported: the reference's bits change with its
 thread count there.
 
 The module is built for the baseline instruction set only (``ISA`` is
-``"generic"``).
+``"generic"``), which both values of the ``isa`` option of :func:`bind`
+select.
 """
 
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.aspclean._aspclean_fast_ext import ISA, clean, clean_cube
 
-__all__ = ["ISA", "clean", "clean_cube"]
+__all__ = ["ISA", "bind", "clean", "clean_cube"]
+
+
+def bind(entry, *, isa="best"):
+    """Entry ``entry`` of this module with the routines that ``isa`` names.
+
+    Parameters
+    ----------
+    entry : str
+        ``"clean"`` or ``"clean_cube"``.
+    isa : str
+        ``"best"`` (the default) or ``"generic"``: both are the baseline
+        routines here, the only ones the module has.
+
+    Returns
+    -------
+    callable
+        The entry itself (the extension's, with the reference's parameters,
+        docstring and exceptions).
+
+    Raises
+    ------
+    ValueError
+        For another entry or another ``isa``.
+    """
+    function = {"clean": clean, "clean_cube": clean_cube}.get(entry)
+    if function is None:
+        raise ValueError(f"{entry!r} is not an entry of {__name__}: clean, clean_cube")
+    check_isa(isa)
+    return function

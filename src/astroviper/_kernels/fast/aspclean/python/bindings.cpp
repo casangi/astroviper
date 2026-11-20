@@ -35,7 +35,6 @@
 #include <vector>
 
 #include "asp_clean_fast.hpp"
-#include "isa.hpp"
 #include "strict_fp.hpp"
 
 namespace py = pybind11;
@@ -670,9 +669,9 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
     m.doc() =
         "Fast Asp model update: clean and clean_cube of the reference "
         "(deconvolvers.aspclean), with its arguments and results, bit for bit.";
-    // Every fast module reads ASTROVIPER_KERNELS_ISA at its import (an unknown
-    // value fails it); this one has the baseline routines only.
-    static_cast<void>(astroviper::fast::select_isa());
+    // The baseline routines only: what isa "best" and "generic" both select
+    // (the isa option is taken by bind() of __init__.py, so that these entries
+    // keep the reference's parameters, docstrings and exceptions).
     m.attr("ISA") = "generic";
 
     m.def("clean", &clean_dispatch,

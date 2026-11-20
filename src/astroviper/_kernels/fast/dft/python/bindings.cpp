@@ -1,11 +1,14 @@
 // Python entry of the fast dft_predict.
 //
-// dft_predict(*args, **kwargs) takes the reference's arguments and returns the
-// path it took: "S" (the visibilities are written) or "declined" (nothing was
-// written, and the caller runs the reference binding with the same
-// arguments). It never raises: it declines every call that the reference
-// binding would not run exactly as given, so that pybind11's conversions, the
-// defaults and every error message stay the reference's:
+// dft_predict(*args, isa="best", **kwargs) takes the reference's arguments and
+// returns the path it took: "S" (the visibilities are written) or "declined"
+// (nothing was written, and the caller runs the reference binding with the
+// same arguments). isa names the routines of path S (fast/common/isa.hpp):
+// "best" or "generic", which give the same bits; any other value raises
+// ValueError. For its other arguments it never raises: it declines every call
+// that the reference binding would not run exactly as given, so that
+// pybind11's conversions, the defaults and every error message stay the
+// reference's:
 //
 // * argument names, as pybind11 binds them to the reference's parameters
 //   (too many positional ones, an unknown, repeated or missing name);
@@ -34,6 +37,7 @@
 #include <complex>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "dft_fast.hpp"
@@ -169,7 +173,8 @@ struct Accepted {
 
 // The call as the fast path runs it, or nothing if it declines it before the
 // decision on the inputs' values.
-std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs) {
+std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs,
+                               astroviper::fast::Isa isa) {
     std::array<py::handle, kParameters.size()> bound{};
     if (!match(args, kwargs, bound)) return std::nullopt;
 
@@ -242,12 +247,13 @@ std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs) {
         static_cast<const double*>(l_in.data()),
         static_cast<const double*>(m_in.data()),
         m_time, m_chan, m_pol, n_l, n_m, n_time, n_baseline, n_vis_chan, n_pol,
-        *model_type, *vis_type, threads};
+        *model_type, *vis_type, threads, isa};
     return Accepted{call, std::move(inputs)};
 }
 
-py::str dft_predict(const py::args& args, const py::kwargs& kwargs) {
-    const std::optional<Accepted> accepted = accept(args, kwargs);
+py::str dft_predict(const py::args& args, const std::string& isa, const py::kwargs& kwargs) {
+    const std::optional<Accepted> accepted =
+        accept(args, kwargs, astroviper::fast::parse_isa(isa));
     if (!accepted) return kDeclined;
     dft_fast::Path path;
     {
@@ -257,11 +263,13 @@ py::str dft_predict(const py::args& args, const py::kwargs& kwargs) {
     return path == dft_fast::Path::separable ? kSeparable : kDeclined;
 }  // the inputs (and their aligned copies) are released here, with the GIL
 
-py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
+py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
+                        const std::string& isa) {
+    const dft_fast::Kernels& routines = dft_fast::kernels(astroviper::fast::parse_isa(isa));
     py::array_t<double> cos_values(turns.size());
     py::array_t<double> sin_values(turns.size());
-    dft_fast::kernels().cos_sin_turns(turns.data(), static_cast<i64>(turns.size()),
-                                      cos_values.mutable_data(), sin_values.mutable_data());
+    routines.cos_sin_turns(turns.data(), static_cast<i64>(turns.size()),
+                           cos_values.mutable_data(), sin_values.mutable_data());
     return py::make_tuple(cos_values, sin_values);
 }
 
@@ -271,17 +279,20 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
     module.doc() =
         "Fast dft_predict: the exact separable sum at w = 0 (path S), declining every "
         "other call to the reference";
-    module.attr("ISA") = dft_fast::kernels().isa;  // chosen once, at this import
+    // The routines that isa="best" selects in this process.
+    module.attr("ISA") = dft_fast::kernels(astroviper::fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     module.def("dft_predict", &dft_predict,
-               "dft_predict(*args, **kwargs) with the reference's arguments: writes the "
-               "visibilities and returns 'S', or writes nothing and returns 'declined' (the "
-               "caller then runs the reference).");
+               "dft_predict(*args, isa='best', **kwargs) with the reference's arguments: writes "
+               "the visibilities and returns 'S', or writes nothing and returns 'declined' (the "
+               "caller then runs the reference). isa: the routines of path S, 'best' (those "
+               "of ISA) or 'generic' (the baseline ones, the same bits).",
+               py::arg("isa") = "best");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
-               "phasors (the reference's cos_sin_of_turns, with the selected instruction set, "
-               "which path S evaluates at its exact reduced phases): bitwise the reference's "
-               "cos_sin_turns for finite turns (for NaN or infinite turns both give NaN, not "
-               "always with the same sign bit or payload).",
-               py::arg("turns"));
+               "phasors (the reference's cos_sin_of_turns, with the routines of isa, as for "
+               "dft_predict, which path S evaluates at its exact reduced phases): bitwise the "
+               "reference's cos_sin_turns for finite turns (for NaN or infinite turns both give "
+               "NaN, not always with the same sign bit or payload).",
+               py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
 }
