@@ -54,6 +54,8 @@ namespace py = pybind11;
 #include <limits>
 
 #include "asp_device.hpp"
+// asp=gpu stage 2a: the exact pocketfft port's plans and oracles (test entries).
+#include "pocketfft_entries.hpp"
 
 namespace stop_trace {
 
@@ -953,6 +955,7 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("asp_min_mask_coverage") = 0.995);
 #if ASP_DEVICE
 
+    add_pocketfft_entries(m);
     m.def("_stop_test_trace", &stop_trace::trace,
           "Tests: aspdev::CertifiedStopTest on (peaks, values, radii) and "
           "deconvolvers::PlaneStopTest<double> on (peaks, exact), with the "
