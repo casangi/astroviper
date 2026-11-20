@@ -1068,6 +1068,19 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "fft_backend": (
         'FFT backend used by the gridder normalization (``"pyfftw"`` or\n``"scipy"``).'
     ),
+    "kernels": (
+        "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
+        "the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->\n"
+        "lm FFTs (``fft``); not the gridding convolution kernel. ``None``\n"
+        "(default) calls the reference kernels, as without this parameter. A\n"
+        "string selects implementations: an optional leading ``<impl>`` for\n"
+        "every kernel that has it, then ``<kernel>=<impl>`` tokens, such as\n"
+        '``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.\n'
+        "``fast`` and ``gpu`` give the reference's results bit for bit except\n"
+        "``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the\n"
+        'string under ``"selection"`` with the options ``"gpu_min_size"``,\n'
+        '``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.'
+    ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
         '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
