@@ -475,6 +475,9 @@ def _edit(name, v, rng):
         uvw[0::4, 2], uvw[1::4, 2], uvw[2::4, 2] = -0.0, 5.0e-324, -5.0e-324
     elif name == "pols_equal":  # XX = YY: one chain for both in a fast engine
         vis[:, -1], weight[:, -1] = vis[:, 0], weight[:, 0]
+    elif name == "pols_equal_but_last":  # XX = YY on every sample but the last
+        vis[:, -1], weight[:, -1] = vis[:, 0], weight[:, 0]
+        vis[-1, -1] += 1.0
     elif name == "inf_weight_zero_vis":  # 0 * inf = NaN: skipped, not kept
         vis[0, 0], vis[1, 1], vis[2, :] = complex(0.0, 1.0), complex(1.0, 0.0), 0.0
         weight[0, 0], weight[1, 1], weight[2, :] = np.inf, np.inf, np.inf
@@ -620,6 +623,15 @@ CORPUS = {
     "pol6_repeated": dict(w="mixed", n_pol=6, m_pol=4, pol_map=(0, 1, 1, 3, 0, 2)),
     "pol_partial": dict(w="mixed", n_pol=2, m_pol=4, pol_map=(3, 0), prior="random"),
     "pol_collapse": dict(dtype="complex64", w="large", m_pol=2, pol_map=(0, 0, 1, 1)),
+    # dft_image=gpu (L10): the order of the adds into one image polarization
+    # (a prior image, or three into one), chains equal on all samples but one
+    "pol_collapse_prior": dict(
+        dtype="complex64", w="mixed", m_pol=2, pol_map=(0, 0, 1, 1), prior="random"
+    ),
+    "pol_three_to_one": dict(w="small", n_pol=3, m_pol=1, pol_map=(0, 0, 0)),
+    "pols_equal_but_last": dict(
+        w="mixed", weights="equal", edits=("pols_equal_but_last",)
+    ),
     # planes and channels
     "planes_2x3": dict(
         w="mixed",
