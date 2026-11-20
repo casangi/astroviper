@@ -52,7 +52,10 @@ namespace py = pybind11;
 //  * _parse_test_knobs: aspdev::parse_test_knobs on a dict of variables.
 // and the device entries (device_check below):
 //  * _set_device: the calling thread's aspdev::DeviceTable, from the dict that
-//    gpu/aspclean.py builds (None clears it);
+//    gpu/aspclean.py builds (None clears it), which clean and clean_cube then
+//    use (their planes' device mode: asp_clean_fast.cpp, aspdev::PlaneDevice);
+//  * _take_device_stats: the counts of the calls made with that table since
+//    the last take (aspdev::DeviceStats), for the trace;
 //  * _device_step_check: device steps (aspdev::DeviceLink) on given arrays,
 //    returned with the host step's values: the reference's lines for the
 //    point update, peakResidualMasked and the scale-0 find_max_abs_mask_box;
@@ -241,11 +244,13 @@ std::size_t bytes(const py::dict& d, const char* key) { return py::cast<std::siz
 
 // The table of the calling thread, from gpu/aspclean.py's dict (or None to
 // clear it): "context", "step_float32", "step_float64" (0: not compiled),
-// "finish", "floor" and "slots", each slot a dict of "stream", the device
-// buffers "residual", "psf", "mask", "rows" and "result" with their sizes
-// "<name>_bytes" (the result's is kResultBytes), and "pinned" (kResultBytes
-// of page-locked memory). The CUDA driver must be loaded (RuntimeError), and
-// the test knobs are read from the environment (ValueError).
+// "finish", "floor", "shared_psf" (optional, default False: every slot's
+// "psf" is then the same buffer) and "slots", each slot a dict of "stream",
+// the device buffers "residual", "psf", "mask", "rows" and "result" with their
+// sizes "<name>_bytes" (the result's is kResultBytes), and "pinned"
+// (kResultBytes of page-locked memory). The CUDA driver must be loaded
+// (RuntimeError), and the test knobs are read from the environment
+// (ValueError).
 void set_device(const py::object& table) {
     std::shared_ptr<aspdev::DeviceTable>& current = aspdev::thread_table();
     if (table.is_none()) {
@@ -281,11 +286,41 @@ void set_device(const py::object& table) {
         if (bytes(d, "result_bytes") < aspdev::kResultBytes)
             throw std::invalid_argument("_set_device: a slot's result buffer is under kResultBytes");
     }
+    made->shared_psf = t.contains("shared_psf") && py::cast<bool>(t["shared_psf"]);
+    for (const aspdev::Slot& slot : made->slots)
+        if (made->shared_psf && (slot.psf != made->slots[0].psf || slot.psfBytes != made->slots[0].psfBytes))
+            throw std::invalid_argument("_set_device: a shared PSF needs one psf buffer in every slot");
     made->knobs = aspdev::parse_test_knobs([](const char* name) -> const char* { return std::getenv(name); });
     std::string error;
     made->driver = cudadrv::load(error);
     if (made->driver == nullptr) throw std::runtime_error("asp=gpu: " + error);
     current = std::move(made);
+}
+
+// The counts of the calling thread's table since the last take (None without
+// a table), reset.
+py::object take_device_stats() {
+    const std::shared_ptr<aspdev::DeviceTable>& table = aspdev::thread_table();
+    if (!table) return py::none();
+    const aspdev::DeviceStats s = table->take_stats();
+    py::dict reasons;
+    reasons["uncertain"] = s.uncertain;
+    reasons["nonfinite"] = s.nonfinite;
+    reasons["device_failure"] = s.device_failure;
+    py::dict r;
+    r["planes"] = s.planes;
+    r["runs"] = s.runs;
+    r["iterations"] = s.iterations;
+    r["snapshots"] = s.snapshots;
+    r["replays"] = s.replays;
+    r["replay_reasons"] = reasons;
+    r["fp_state"] = s.fp_state;
+    r["failed"] = s.failed;
+    r["declined"] = s.declined;
+    r["upload_s"] = s.upload_s;
+    r["step_s"] = s.step_s;
+    r["download_s"] = s.download_s;
+    return r;
 }
 
 // A slot of the calling thread's table, taken for one check.
@@ -299,7 +334,7 @@ public:
     HeldSlot(const HeldSlot&) = delete;
     HeldSlot& operator=(const HeldSlot&) = delete;
     ~HeldSlot() { table_->return_slot(slot_); }
-    const aspdev::DeviceTable& table() const { return *table_; }
+    aspdev::DeviceTable& table() const { return *table_; }
     int slot() const { return slot_; }
 
 private:
@@ -710,6 +745,13 @@ static constexpr const char* kReference = "astroviper.processing_functions.imagi
 // its result, exception and bits are the reference's), after telling the
 // kernel switch, whose trace line of the call then has path "declined".
 static py::dict run_reference(const char* entry, const py::dict& arguments) {
+#if ASP_DEVICE
+    if (const std::shared_ptr<aspdev::DeviceTable>& table = aspdev::thread_table()) {
+        aspdev::DeviceStats declined;  // asp=gpu then keeps the "declined" trace line
+        declined.declined = true;
+        table->add_stats(declined);
+    }
+#endif
     py::module_::import("astroviper._kernels._switch").attr("report_path")("asp", "declined");
     return py::module_::import(kReference).attr(entry)(**arguments).cast<py::dict>();
 }
@@ -1297,6 +1339,15 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "buffers; None clears it. RuntimeError when the CUDA driver is not "
           "loaded, ValueError for an invalid table or test knob.",
           py::arg("table"));
+    m.def("_take_device_stats", &device_check::take_device_stats,
+          "The counts of the clean and clean_cube calls made with the calling "
+          "thread's device table since the last take, reset: planes (that "
+          "entered the device), runs (entries), iterations (device steps), "
+          "snapshots, replays and replay_reasons, fp_state (calls or planes "
+          "that the thread's MXCSR kept on the host), failed (a device "
+          "failure), declined (a call ran the reference), and the seconds of "
+          "uploads, steps and downloads, summed over the planes; None without "
+          "a table.");
     m.def("_device_step_check", &device_check::step_check,
           "Tests: the point updates of the components at positions[s] (i, j) "
           "with the factors factors[s] on a copy of residual, on the device "

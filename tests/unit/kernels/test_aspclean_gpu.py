@@ -49,6 +49,31 @@ which needs NVRTC only, and the module's own checks:
   prelude's conversions;
 * the module imports neither CuPy nor a compiled module; its floor and
   checks; the device table (``_set_device``) and the first-call self-test.
+
+asp=gpu's entries (``clean``, ``clean_cube``: the fast cleaner with its planes'
+Hogbom runs on the device), with the floor at 0:
+
+* T6: on point skies of 128^2 to 384^2 whose Hogbom runs are long (the fused
+  threshold above the peak, the no-change switch), the residual, the model and
+  every value of the result (the components and residual-shaped fits among
+  them; the wall times excepted) are the reference's and asp=fast's, byte for
+  byte, at 1, 2 and 6 threads, with every call running device steps: the
+  kernel's options and production's, masks none, all ones, a disk and a box at
+  the edges, both dtypes; stops inside runs (threshold, budget, divergence
+  with f = 1.0001, stop point mode, significance exit); cubes with one PSF
+  plane (one shared PSF buffer) and a PSF per plane, several planes holding
+  slots at once, one slot for three planes, and planes the device never takes
+  beside ones it does; misaligned arrays;
+* T7: the test knobs (``ASTROVIPER_KERNELS_TEST_ASP_UNCERTAIN``, ``_NONFINITE``,
+  ``_FAIL``, ``_POISON``) force each fallback, the bits stay the reference's,
+  and the replays are counted by reason; after a device failure the later
+  planes of the call stay on the host;
+* T11 and P5: the trace line of a call through the switch (path ``"gpu"`` and
+  the device fields; ``"routed"`` with ``reason="no_device_run"`` for a call
+  that had a table but no device step) and the routes of this step
+  (arguments, the floor, a busy device, a declined call);
+* the bound parameters are the binding's; the slots are D1 (DESIGN §10), cut to
+  the device memory.
 """
 
 import importlib.util
@@ -56,6 +81,7 @@ import io
 import json
 import logging
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -64,7 +90,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from astroviper._kernels import _knobs
+from astroviper._kernels import _knobs, dispatch
 from astroviper._kernels.gpu import aspclean as gpu_asp
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_aspclean_fast as fast_suite
@@ -1223,3 +1249,619 @@ def test_a_failed_self_test_routes_with_one_warning(device, monkeypatch, caplog)
 
 def _raise_cuda_error(*args, **kwargs):
     raise RuntimeError("asp device: a launch failed")
+
+
+# ---------------------------------------------------------------- the entries: T6, T7, T11, P5
+GPU = {"clean": gpu_asp.clean, "clean_cube": gpu_asp.clean_cube}
+KNOBS = ("uncertain", "nonfinite", "fail", "poison")
+
+
+@pytest.fixture
+def gpu(device, monkeypatch):
+    """asp=gpu's entries with the floor at 0 and no test knob; the list of
+    the reports (path and trace fields) of their calls."""
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    for knob in KNOBS:
+        monkeypatch.delenv(_knobs.override_name("asp", knob), raising=False)
+    reports = []
+
+    def record(kernel, path, **fields):
+        assert kernel == "asp"
+        reports.append(dict(fields, path=path))
+
+    monkeypatch.setattr(gpu_asp, "report_path", record)
+    return reports
+
+
+def _check_gpu(
+    reports, inputs, threads=(1, 2, 6), entry="clean", device_run=True, **options
+):
+    """asp=gpu gives the reference's outcome and asp=fast's, byte for byte (the
+    residual, the model and every value of the result, the wall times
+    excepted: the digests), at each thread count; with ``device_run`` every
+    call ran device steps (path "gpu") and no replay. Returns the reference's
+    outcome and the calls' reports."""
+    expected = fast_suite._call(
+        fast_suite.REFERENCE[entry], inputs, fast_suite.REFERENCE_THREADS, options
+    )
+    assert not isinstance(expected[0], type), expected  # the reference ran the call
+    runs = []
+    for n in threads:
+        fast = fast_suite._call(fast_suite.FAST[entry], inputs, n, options)
+        reports.clear()
+        got = fast_suite._call(GPU[entry], inputs, n, options)
+        fast_suite._assert_same(fast, expected, f"fast {entry} at {n} threads")
+        fast_suite._assert_same(got, expected, f"gpu {entry} at {n} threads")
+        assert len(reports) == 1, reports
+        runs.append(reports[0])
+        if device_run:
+            assert reports[0]["path"] == "gpu", reports[0]
+            assert reports[0]["device_iterations"] > 0 and reports[0]["replays"] == 0
+    return expected, runs
+
+
+def _points(n, seed=0, count=24):
+    """A point-dominated sky (``count`` points of 2e-3 to 1e-2 away from the
+    edges) convolved with the PSF, with PSF-smoothed noise of rms 2e-5."""
+    rng = np.random.default_rng(1000 * n + seed)
+    psf = fast_suite._psf(n, n)
+    sky = np.zeros((n, n))
+    margin = n // 10
+    ys = rng.integers(margin, n - margin, count)
+    xs = rng.integers(margin, n - margin, count)
+    np.add.at(sky, (ys, xs), rng.uniform(2e-3, 1e-2, count))
+    if seed % 2:
+        sky += fast_suite._gauss(n, n, n // 2, n // 3, n / 16, 4e-3)  # some extent
+    dirty = fast_suite._noisy(sky, psf, 4000 + seed, np.ones((n, n), bool), 2e-5)
+    return psf, dirty
+
+
+def _edge_box(n):
+    mask = np.zeros((n, n))
+    mask[: n // 3, n // 2 :] = 1.0  # touches the top and right edges
+    return mask
+
+
+MASKS = {
+    "none": lambda n: None,
+    "ones": lambda n: np.ones((n, n)),
+    "disk": lambda n: fast_suite._disk(n, n, n // 2, n // 2, 0.4 * n),
+    "edge_box": _edge_box,
+}
+
+
+def _peak(dirty, mask):
+    region = dirty if mask is None else dirty[mask > 0.99]
+    return float(np.abs(region).max())
+
+
+def _scene(n, mask, max_iter, seed=0, dtype=np.float64, threshold=1e-7):
+    """A ``clean`` call on a point sky of n x n pixels under ``mask``, and the
+    fused threshold above its peak (every Asp iteration then switches to a
+    Hogbom run)."""
+    psf, dirty = _points(n, seed)
+    m = MASKS[mask](n)
+    inputs = fast_suite._plane(psf, dirty, m, threshold, max_iter, dtype)
+    return inputs, 2.0 * _peak(dirty, m)
+
+
+#: Production's options (deconvolution.asp_clean: residual components, scale
+#: significance, positive only, significance gain 0.3, divergence (1, 1.3,
+#: inf)) with the components and residual fits returned.
+PRODUCTION = fast_suite.CORAL | {"record_components": True}
+#: The kernel's own (gain 0.3, no residual components, no significance).
+KERNEL = fast_suite.KERNEL | {"record_components": True}
+#: The same for clean_cube, which returns no components.
+KERNEL_CUBE, PRODUCTION_CUBE = fast_suite.KERNEL, fast_suite.CORAL
+
+
+@pytest.mark.parametrize(
+    "n, mask, base, long_runs, dtype",
+    [
+        (128, "none", "kernel", "fused", np.float64),
+        (128, "edge_box", "kernel", "fused", np.float64),
+        (256, "ones", "kernel", "fused", np.float64),
+        (320, "none", "kernel", "no_change", np.float32),
+        (384, "disk", "kernel", "fused", np.float64),
+        (384, "edge_box", "kernel", "no_change", np.float64),
+        (128, "disk", "production", "fused", np.float64),
+        (192, "edge_box", "production", "fused", np.float64),
+        (256, "disk", "production", "fused", np.float32),
+        (128, "ones", "production", "no_change", np.float64),
+        (160, "none", "production", "no_change", np.float64),
+    ],
+    ids=lambda v: np.dtype(v).name if isinstance(v, type) else str(v),
+)
+def test_long_hogbom_runs(gpu, n, mask, base, long_runs, dtype):
+    """T6: scenes of 128^2 to 384^2 whose Hogbom runs are long (the fused
+    threshold above the peak, or the no-change switch), with masks none, all
+    ones, a disk and a box at the edges, at 1, 2 and 6 threads. One plane: one
+    slot, entered at the second point update of each run; with the kernel's
+    options (no residual-shaped phase) most iterations run on the device."""
+    inputs, fused = _scene(
+        n, mask, 200 if base == "kernel" else 120, seed=n % 3, dtype=dtype
+    )
+    options = (KERNEL if base == "kernel" else PRODUCTION) | (
+        {"asp_fused_threshold": fused}
+        if long_runs == "fused"
+        else {"asp_no_change_tolerance": 0.5}
+    )
+    expected, runs = _check_gpu(gpu, inputs, **options)
+    iterations = expected[2]["iterations_performed"]
+    for r in runs:
+        assert r["slots"] == 1 and r["device_planes"] == 1 and r["device_runs"] >= 1
+        if base == "kernel":
+            assert r["device_iterations"] >= iterations // 2, (r, iterations)
+
+
+STOPS = {
+    "threshold": (0.25, {}, 400, 2),
+    "budget": (0.0, {}, 120, 1),
+    "divergence": (
+        0.0,
+        {
+            "max_iter_divergence": 1,
+            "divergence_rms_factor": 1.0001,
+            "divergence_peak_factor": np.inf,
+        },
+        300,
+        None,
+    ),
+    "stop_point_mode": (0.0, {"asp_stop_point_mode": 40}, 300, 5),
+    "significance": (
+        0.3,
+        {"asp_scale_significance": True, "asp_significance_gain": 0.3},
+        300,
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("stop", list(STOPS))
+def test_stops_inside_runs(gpu, stop):
+    """T6: the threshold, the budget, the divergence test (f = 1.0001, the
+    certified test on device sums), the stop point mode and the significance
+    exit end the model update inside a Hogbom run (stop codes 2, 1, -, 5, -)."""
+    share, options, max_iter, code = STOPS[stop]
+    inputs, fused = _scene(192, "disk", max_iter, seed=1)
+    if share:  # a threshold at this share of the peak, reached in the first runs
+        inputs = inputs | {"threshold_per_cycle": share * fused / 2.0}
+    expected, runs = _check_gpu(
+        gpu, inputs, **(KERNEL | {"asp_fused_threshold": fused} | options)
+    )
+    if code is not None:
+        assert expected[2]["stop_code"] == code
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+def test_float32_and_float64_planes(gpu, dtype):
+    inputs, fused = _scene(160, "ones", 150, seed=2, dtype=dtype)
+    _check_gpu(gpu, inputs, threads=(1, 6), **(KERNEL | {"asp_fused_threshold": fused}))
+
+
+def _point_cube(
+    n=128,
+    planes=3,
+    broadcast=False,
+    dtype=np.float64,
+    masks=("disk", "ones", "edge_box"),
+    max_iter=(150, 120, 90),
+):
+    """A 1 x 1 x planes cube of point skies, each with its mask, budget and PSF
+    (or one broadcast PSF), and the fused threshold above every peak."""
+    skies = [_points(n, seed) for seed in range(planes)]
+    stack = [MASKS[masks[p % len(masks)]](n) for p in range(planes)]
+    stack = [np.ones((n, n)) if m is None else m for m in stack]
+    psf = (
+        skies[0][0][None, None, None]
+        if broadcast
+        else np.stack([s[0] for s in skies]).reshape(1, 1, planes, n, n)
+    )
+    inputs = {
+        "residual": np.stack([s[1] for s in skies])
+        .reshape(1, 1, planes, n, n)
+        .astype(dtype),
+        "psf": np.ascontiguousarray(psf, dtype),
+        "mask": np.stack(stack).reshape(1, 1, planes, n, n).astype(dtype),
+        "threshold_per_cycle": np.full((1, 1, planes), 1e-7),
+        "max_iter_per_cycle_updated": np.array(
+            [max_iter[p % len(max_iter)] for p in range(planes)], np.int32
+        ).reshape(1, 1, planes),
+    }
+    inputs["model"] = np.zeros_like(inputs["residual"])
+    for value in inputs.values():
+        value.flags.writeable = False
+    fused = 2.0 * max(_peak(s[1], m) for s, m in zip(skies, stack, strict=True))
+    return inputs, fused
+
+
+@pytest.mark.parametrize("broadcast", [False, True], ids=["np_img_psfs", "np_psf_1"])
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+def test_cubes(gpu, dtype, broadcast):
+    """T6: cubes with a PSF per plane and with one broadcast PSF (the slots
+    then share one PSF buffer); at 2 and 6 threads several planes hold a
+    slot at once."""
+    inputs, fused = _point_cube(dtype=dtype, broadcast=broadcast)
+    _, runs = _check_gpu(
+        gpu,
+        inputs,
+        entry="clean_cube",
+        **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
+    )
+    assert [r["slots"] for r in runs] == [1, 2, 3]
+    assert all(r["device_planes"] == 3 for r in runs)
+
+
+def test_two_planes_with_slots_at_once(gpu):
+    """T6: production's options on a two-plane cube with one PSF plane."""
+    inputs, fused = _point_cube(planes=2, broadcast=True, max_iter=(200,))
+    _, runs = _check_gpu(
+        gpu,
+        inputs,
+        threads=(2,),
+        entry="clean_cube",
+        **(PRODUCTION_CUBE | {"asp_fused_threshold": fused}),
+    )
+    assert runs[0]["slots"] == 2 and runs[0]["device_planes"] == 2
+
+
+def test_planes_with_and_without_slots(gpu, monkeypatch):
+    """T6: one slot for three planes cleaned at once (the planes that find it
+    taken stay on the host, and one may take it when it is free again), and
+    planes the device never takes in the same cube: one without a budget, one
+    whose mask is below the search threshold, one declined (a PSF that is not
+    finite, which the reference cleans)."""
+    real = gpu_asp._layout
+    monkeypatch.setattr(
+        gpu_asp, "_layout", lambda *a: real(*a)._replace(slots=1, shared_psf=False)
+    )
+    inputs, fused = _point_cube(planes=3)
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    _, runs = _check_gpu(gpu, inputs, threads=(3, 6), entry="clean_cube", **options)
+    assert all(r["slots"] == 1 and r["device_planes"] >= 1 for r in runs)
+    monkeypatch.setattr(gpu_asp, "_layout", real)
+    inputs, fused = _point_cube(planes=6, max_iter=(150, 0, 120, 100, 90, 80))
+    edited = dict(inputs)
+    for name in ("mask", "psf"):
+        edited[name] = inputs[name].copy()
+    edited["mask"][0, 0, 4] = 0.5  # no search region
+    edited["psf"][0, 0, 5, 64, 64] = np.nan  # declined
+    for value in edited.values():
+        value.flags.writeable = False
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    _, runs = _check_gpu(gpu, edited, threads=(1, 6), entry="clean_cube", **options)
+    assert all(r["device_planes"] == 3 for r in runs)  # planes 0, 2 and 3
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_misaligned_arrays_on_the_device(gpu, entry):
+    """T6: every array at an address that is not a multiple of its item size
+    (Dask): the binding's aligned copies go to the device and come back."""
+    if entry == "clean":
+        inputs, fused = _scene(128, "disk", 150)
+    else:
+        inputs, fused = _point_cube()
+    options = (KERNEL if entry == "clean" else KERNEL_CUBE) | {
+        "asp_fused_threshold": fused
+    }
+    expected = fast_suite._call(fast_suite.REFERENCE[entry], inputs, 2, options)
+    shifted = {
+        k: fast_suite._misaligned(v) if isinstance(v, np.ndarray) else v
+        for k, v in inputs.items()
+    }
+    gpu.clear()
+    result = GPU[entry](**shifted, processing_function_threads=6, **options)
+    fast_suite._assert_same(
+        (shifted["residual"], shifted["model"], result), expected, entry
+    )
+    assert gpu[-1]["path"] == "gpu" and gpu[-1]["device_iterations"] > 0
+
+
+# ---------------------------------------------------------------- T7: forced replays
+def _knob(monkeypatch, knob, value):
+    monkeypatch.setenv(_knobs.override_name("asp", knob), value)
+
+
+#: The plane of T7 (no mask: a box of 256^2 pixels, so that UNCERTAIN's
+#: radius x 1e12 always straddles the divergence limit) with the divergence
+#: test on, as production has it.
+def _replay_case():
+    inputs, fused = _scene(256, "none", 150, seed=1)
+    options = KERNEL | {
+        "asp_fused_threshold": fused,
+        "max_iter_divergence": 1,
+        "divergence_rms_factor": 1.3,
+        "divergence_peak_factor": np.inf,
+    }
+    return inputs, options
+
+
+@pytest.mark.parametrize(
+    "knob, value, reason",
+    [
+        ("uncertain", "1", "uncertain"),
+        ("nonfinite", "3", "nonfinite"),
+        ("nonfinite", "40", "nonfinite"),
+        ("fail", "1", "device_failure"),
+        ("fail", "25", "device_failure"),
+        ("poison", "1", None),
+    ],
+)
+def test_forced_replays_are_the_references(gpu, monkeypatch, knob, value, reason):
+    """T7: each test knob forces its fallback, and the plane's bits are still
+    the reference's: UNCERTAIN (every device sum's radius x 1e12), NONFINITE=k
+    (the k-th device step reports a value that is not finite), FAIL=k (a
+    device failure at the k-th step) replay the plane from its snapshot;
+    POISON (the host residual NaN while the device holds it) needs none, as no
+    device site misses the residual. A failure at the first step leaves no
+    device step done: the call is then "routed" (P5), with its replay."""
+    inputs, options = _replay_case()
+    _knob(monkeypatch, knob, value)
+    _, runs = _check_gpu(gpu, inputs, threads=(1, 6), device_run=False, **options)
+    for r in runs:
+        if (knob, value) == ("fail", "1"):
+            assert (r["path"], r["reason"], r["device_iterations"]) == (
+                "routed",
+                "no_device_run",
+                0,
+            )
+            assert r["device_runs"] == 1
+        else:
+            assert r["path"] == "gpu" and r["device_iterations"] > 0
+        reasons = r["replay_reasons"]
+        if reason is None:
+            assert r["replays"] == 0 and set(reasons.values()) == {0}
+        else:
+            assert r["replays"] == 1 and reasons[reason] == 1
+            assert sum(reasons.values()) == 1
+
+
+def test_a_device_failure_keeps_the_later_planes_on_the_host(gpu, monkeypatch):
+    """T7: after a device failure in a cube's plane, that plane replays and the
+    later planes of the call stay on the host (one worker: in order); a
+    NONFINITE=k replays each plane at its own k-th step."""
+    inputs, fused = _point_cube(planes=3)
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    _knob(monkeypatch, "fail", "5")
+    _, (r,) = _check_gpu(
+        gpu, inputs, threads=(1,), entry="clean_cube", device_run=False, **options
+    )
+    assert r["replays"] == 1 and r["replay_reasons"]["device_failure"] == 1
+    assert r["device_planes"] == 1 and r["device_iterations"] == 4
+    monkeypatch.delenv(_knobs.override_name("asp", "fail"))
+    _knob(monkeypatch, "nonfinite", "7")
+    _, runs = _check_gpu(
+        gpu, inputs, threads=(1, 3), entry="clean_cube", device_run=False, **options
+    )
+    for r in runs:
+        assert r["replays"] == 3 and r["replay_reasons"]["nonfinite"] == 3
+        assert r["device_planes"] == 3 and r["device_iterations"] == 21
+
+
+# ---------------------------------------------------------------- T11 and P5: the trace
+def _switch_trace(monkeypatch, tmp_path, entry, inputs, threads=2, **options):
+    """The trace line of one call through the kernel switch with asp=gpu."""
+    trace = tmp_path / "trace"
+    monkeypatch.setenv("ASTROVIPER_KERNELS", "asp=gpu")
+    monkeypatch.setenv("ASTROVIPER_KERNELS_TRACE", str(trace))
+    outcome = fast_suite._call(
+        dispatch("asp", fast_suite.REFERENCE[entry]), inputs, threads, options
+    )
+    (path,) = trace.iterdir()
+    lines = path.read_text().splitlines()
+    path.unlink()
+    return outcome, json.loads(lines[-1])
+
+
+GPU_FIELDS = {
+    "init_s": float,
+    "device_s": float,
+    "versions": dict,
+    "slots": int,
+    "device_planes": int,
+    "device_runs": int,
+    "device_iterations": int,
+    "replays": int,
+    "replay_reasons": dict,
+    "upload_s": float,
+    "step_s": float,
+    "download_s": float,
+}
+
+
+def test_the_trace_of_a_device_call(device, monkeypatch, tmp_path):
+    """T11: a call through the switch is traced with path "gpu" and the device
+    fields; its outcome is the reference's."""
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    inputs, fused = _point_cube(planes=2, broadcast=True)
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    outcome, line = _switch_trace(
+        monkeypatch, tmp_path, "clean_cube", inputs, **options
+    )
+    expected = fast_suite._call(fast_suite.REFERENCE["clean_cube"], inputs, 2, options)
+    fast_suite._assert_same(outcome, expected, "traced clean_cube")
+    assert (line["kernel"], line["impl"], line["path"], line["error"]) == (
+        "asp",
+        "gpu",
+        "gpu",
+        None,
+    )
+    for name, kind in GPU_FIELDS.items():
+        assert type(line[name]) is kind, name
+    assert "reason" not in line
+    assert set(line["versions"]) == {"driver", "runtime", "nvrtc"}
+    assert line["slots"] == 2 and line["device_planes"] == 2
+    assert line["device_runs"] >= 2 and line["device_iterations"] > 0
+    assert line["replays"] == 0
+    assert line["replay_reasons"] == {
+        "uncertain": 0,
+        "nonfinite": 0,
+        "device_failure": 0,
+    }
+    assert (
+        line["device_s"] >= line["upload_s"] + line["step_s"] + line["download_s"] > 0
+    )
+    assert line["init_s"] >= 0
+
+
+def test_a_call_without_a_device_run_is_routed(device, monkeypatch, tmp_path):
+    """P5 (INTEGRATION): a call that had a table but never reached a Hogbom
+    run's second point update (here a budget of one iteration, which switches
+    to a run at once) is traced "routed", reason "no_device_run", with the
+    device fields; so is a call with no plane the device could take (no
+    budget). Its bits are the reference's."""
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    inputs, fused = _scene(128, "disk", 1)
+    options = KERNEL | {"asp_fused_threshold": fused}
+    outcome, line = _switch_trace(monkeypatch, tmp_path, "clean", inputs, **options)
+    expected = fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 2, options)
+    fast_suite._assert_same(outcome, expected, "one iteration")
+    assert (line["impl"], line["path"], line["reason"]) == (
+        "gpu",
+        "routed",
+        "no_device_run",
+    )
+    assert (
+        line["slots"] == 1
+        and line["device_iterations"] == 0
+        and line["device_runs"] == 0
+    )
+    for name, kind in GPU_FIELDS.items():
+        assert type(line[name]) is kind, name
+    inputs = inputs | {"max_iter_per_cycle_updated": 0}
+    outcome, line = _switch_trace(monkeypatch, tmp_path, "clean", inputs, **options)
+    fast_suite._assert_same(
+        outcome,
+        fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 2, options),
+        "no budget",
+    )
+    assert (line["path"], line["reason"]) == ("routed", "no_device_run")
+    assert "slots" not in line
+
+
+class _Sub(np.ndarray):
+    pass
+
+
+def test_routed_calls_name_their_reason(device, monkeypatch, tmp_path):
+    """The routes of this step, each with the reference's outcome: an argument
+    form production does not pass (an array subclass), planes under the floor
+    (the default 512^2), the device lock held by another call (P6: a call does
+    not wait for it), and a call that the fast module declines."""
+    inputs, fused = _scene(128, "disk", 60)
+    options = KERNEL | {"asp_fused_threshold": fused}
+    expected = fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 2, options)
+    monkeypatch.delenv(gpu_asp.MIN_PIXELS_ENV, raising=False)
+    outcome, line = _switch_trace(monkeypatch, tmp_path, "clean", inputs, **options)
+    fast_suite._assert_same(outcome, expected, "under the floor")
+    assert (line["path"], line["reason"]) == ("routed", "min_pixels")
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    sub = inputs | {"psf": inputs["psf"].view(_Sub)}
+    outcome, line = _switch_trace(monkeypatch, tmp_path, "clean", sub, **options)
+    fast_suite._assert_same(outcome, expected, "a subclass")
+    assert (line["path"], line["reason"]) == ("routed", "arguments")
+    with device.lock:  # another call holds the device
+        outcome, line = _switch_trace(monkeypatch, tmp_path, "clean", inputs, **options)
+    fast_suite._assert_same(outcome, expected, "device busy")
+    assert (line["path"], line["reason"]) == ("routed", "device_busy")
+    declined = fast_suite._edited("psf_nan_and_minus_inf", (64, 64))
+    outcome, line = _switch_trace(monkeypatch, tmp_path, "clean", declined, **KERNEL)
+    fast_suite._assert_same(
+        outcome,
+        fast_suite._call(fast_suite.REFERENCE["clean"], declined, 2, KERNEL),
+        "declined",
+    )
+    assert (line["impl"], line["path"]) == ("gpu", "declined")
+
+
+# ---------------------------------------------------------------- the binding and the slots
+def _signature(function):
+    """``(name, default)`` of each parameter in a pybind11 entry's docstring
+    signature (the default as the docstring prints it, None when required)."""
+    head = function.__doc__.split("\n", 1)[0]
+    inner = head[head.index("(") + 1 : head.rindex(") ->")]
+    parameters = []
+    for part in re.split(r", (?=\w+: )", inner):
+        name, _, rest = part.partition(": ")
+        default = rest.partition(" = ")[2] or None
+        parameters.append((name, default))
+    return parameters
+
+
+def _printed(default):
+    if default == ():
+        return "array([], dtype=float64)"
+    return repr(default)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_the_bound_parameters_are_the_bindings(entry):
+    """asp=gpu binds the arguments by the binding's own parameters, in order,
+    with its defaults."""
+    expected = [
+        (name, None if default is None else _printed(default))
+        for name, (_, default) in gpu_asp._PARAMETERS[entry].items()
+    ]
+    assert _signature(DEV[entry]) == expected
+    assert _signature(fast_suite.REFERENCE[entry]) == expected
+
+
+class _FakeDevice:
+    """``available()`` and ``reclaim()`` of a device with ``free`` bytes."""
+
+    def __init__(self, free, after_reclaim=None):
+        self.free, self.after, self.reclaimed = free, after_reclaim, 0
+
+    def available(self):
+        return self.free, 0
+
+    def reclaim(self):
+        self.reclaimed += 1
+        if self.after is not None:
+            self.free = self.after
+        return False
+
+
+def test_the_slots_are_d1_and_cut_to_the_memory():
+    """W = min(the planes cleaned at once, the planes that may use the device)
+    slots of D1 (DESIGN §10), with one PSF buffer for a cube with one PSF
+    plane; cut to what the memory holds, after a reclaim when it does not
+    hold them all; None when none fits."""
+    n = 64
+    inputs, _ = _point_cube(n=n, planes=4, broadcast=True, max_iter=(10, 0, 10, 10))
+    inputs = inputs | {k: inputs[k].copy() for k in ("residual", "model")}  # writeable
+    call = gpu_asp._bind("clean_cube", (), inputs | {"processing_function_threads": 6})
+    boxes = gpu_asp._boxes(call)
+    assert call.workers == 4 and call.one_psf
+
+    def box(mask):  # (rows, pixels) of the bounding box of mask > 0.99
+        rows, columns = np.nonzero(mask > 0.99)
+        height = rows.max() - rows.min() + 1
+        return int(height), int(height * (columns.max() - columns.min() + 1))
+
+    masks = inputs["mask"][0, 0]
+    assert boxes == [
+        box(masks[0]),
+        box(masks[2]),
+        box(masks[3]),
+    ]  # plane 1 has no budget
+    rows, pixels = max(b[0] for b in boxes), max(b[1] for b in boxes)
+    d1 = 8 * n * n + 8 * n * n + pixels + 48 * rows + 64
+    layout = gpu_asp._layout(_FakeDevice(1 << 30), call, boxes)
+    assert (layout.slots, layout.shared_psf) == (3, True)
+    assert sum(layout.sizes.values()) == d1
+    fits_two = 2 * d1 - 8 * n * n
+    fake = _FakeDevice(fits_two + 100)
+    assert gpu_asp._layout(fake, call, boxes)[:1] == (2,) and fake.reclaimed == 1
+    fake = _FakeDevice(10, after_reclaim=3 * d1)
+    assert gpu_asp._layout(fake, call, boxes).slots == 3
+    assert gpu_asp._layout(_FakeDevice(d1 - 1), call, boxes) is None
+    single = gpu_asp._layout(_FakeDevice(d1), call, boxes)
+    assert (single.slots, single.shared_psf) == (1, False)
+    cube = _point_cube(n=n)[0]
+    cube = cube | {k: cube[k].copy() for k in ("residual", "model")}
+    per_plane = gpu_asp._bind("clean_cube", (), cube)
+    assert not per_plane.one_psf and per_plane.workers == 1
+    assert (
+        gpu_asp._bind("clean_cube", (), _point_cube(n=n)[0]) is None
+    )  # read-only residual
