@@ -3,8 +3,9 @@
 Test code. The port's kernels (``gpu/cuda/pocketfft_exact.cu``, compiled after
 the prelude ``cuda/exact_fp.cuh``) run the launches that the host plan code
 lists (``fast/aspclean/include/pocketfft_plans.hpp``), reached through the
-private entries ``_pocketfft_column_schedule`` and ``_pocketfft_column_kernels``
-of the fast Asp module until asp=gpu's second module exists. This module runs
+private entries ``_pocketfft_column_schedule``, ``_pocketfft_row_schedule``,
+``_pocketfft_grid_schedule`` and the rest of asp=gpu's second module,
+``_aspclean_dev_ext`` (only that module has them). This module runs
 those launches as listed, with CuPy, under the device lock, for the tests
 (``test_pocketfft_gpu.py``) and the benchmarks; asp=gpu's C++ executor runs the
 same schedules through the driver API.
@@ -20,11 +21,13 @@ same schedules through the driver API.
   ``_pocketfft_row_schedule`` layout).
 * :meth:`Engine.rfft2_half`, :meth:`Engine.irfft2_half`: the 2-D transforms of
   the reference's ``asp_fft.hpp`` (``_pocketfft_grid_schedule``): the rows'
-  and the columns' launches on three buffers, or one block for a grid whose
-  half spectrum takes at most 48 KiB, or the host (the oracle) for a grid with
-  a length off the device; forward with zero rows pruned (the caller's flags
-  or the device's row test, :meth:`Engine.zero_rows`; the zero-row spectrum
-  :meth:`Engine.zero_spectrum`), backward on a range of rows.
+  and the columns' launches on three buffers (the default), or, when the
+  caller opts in (``allow_block``), one block for a grid whose half spectrum
+  takes at most 48 KiB (slower than the launches on the RTX 3090: B4), or the
+  host (the oracle) for a grid with a length off the device; forward with zero
+  rows pruned (the caller's flags or the device's row test,
+  :meth:`Engine.zero_rows`; the zero-row spectrum :meth:`Engine.zero_spectrum`),
+  backward on a range of rows.
   :meth:`Engine.rfft2_half_device` and :meth:`Engine.irfft2_half_device` run
   them on device arrays (benchmarks).
 * :meth:`Engine.constants`: the pass constants the device's kernels use, by
@@ -59,26 +62,27 @@ DEVICE_CONSTANTS = (
 #: The schedules' buffers and their ``scale`` codes (``pocketfft_plans.hpp``).
 IN, OUT, SCRATCH = 0, 1, 2
 SCALE_NEVER, SCALE_UNLESS_ONE, SCALE_ALWAYS = 0, 1, 2
-#: A row schedule's buffers: the line and its scratch.
-LINE, LINE_SCRATCH = 0, 1
+#: A row schedule's buffer: the line (1 is its scratch).
+LINE = 0
 #: A 2-D schedule's buffers: the image, the half spectrum, a second one.
 GRID_IMAGE, GRID_SPECTRUM, GRID_WORK = 0, 1, 2
 #: Dynamic shared memory a kernel takes without opting in.
 DEFAULT_SHARED_BYTES = 48 * 1024
 
 
-def fast_module():
-    """The fast Asp module, which holds the plans and the oracles."""
-    from astroviper._kernels.fast.aspclean import _aspclean_fast_ext
+def dev_module():
+    """asp=gpu's second module (``_aspclean_dev_ext``), which holds the plans
+    and the oracles (the fast module ``_aspclean_fast_ext`` does not)."""
+    from astroviper._kernels.fast.aspclean import _aspclean_dev_ext
 
-    return _aspclean_fast_ext
+    return _aspclean_dev_ext
 
 
 def kernel_names(ext=None):
     """Every name expression of ``pocketfft_exact.cu``: the column engine's, the
     row engine's and the 2-D kernels (as the host lists them) and
     :data:`CONSTANTS_KERNEL`."""
-    ext = fast_module() if ext is None else ext
+    ext = dev_module() if ext is None else ext
     return (
         *ext._pocketfft_column_kernels(),
         *ext._pocketfft_row_kernels(),
@@ -98,12 +102,15 @@ def scale_flag(scale, fct):
 class Engine:
     """The port's kernels on ``device`` (a ``_runtime.Device``), compiled at
     construction under the device lock; schedules and their device tables are
-    kept per (n, forward, in_place) for the columns and per (n, forward,
-    force_global) for the rows."""
+    kept per (n, forward, in_place) for the columns, per (n, forward,
+    force_global) for the rows and per grid, and the zero-row spectra per (n,
+    fct), until :meth:`clear` (the tests' fixture calls it at teardown). This
+    cache is the test driver's: it is not registered with
+    ``_runtime.register_cache``, so ``Device.reclaim`` does not free it."""
 
     def __init__(self, device=None, ext=None):
         self.device = _runtime.require_device() if device is None else device
-        self.ext = fast_module() if ext is None else ext
+        self.ext = dev_module() if ext is None else ext
         self.names = kernel_names(self.ext)
         cp = self.device.cp
         with self.device.lock, cp.cuda.Device(self.device.id):
@@ -124,10 +131,17 @@ class Engine:
         self._schedules = {}
         self._opted_in = set()
 
+    def clear(self):
+        """Drop the kept schedules, their device tables and the zero-row
+        spectra (their device memory returns to the pool). The caller holds
+        the device lock or knows that no call runs."""
+        self._schedules.clear()
+
     def schedule(self, n, forward, in_place=False):
         """The host's column schedule for lines of length ``n`` (a dict, see
         ``_pocketfft_column_schedule``) with ``"device_twiddles"``, its complex
-        table on the device. ValueError for a length that stays on the host."""
+        table on the device. ValueError for a length that stays on the host.
+        The caller holds the device lock."""
         key = (n, forward, in_place)
         s = self._schedules.get(key)
         if s is None:
@@ -174,9 +188,9 @@ class Engine:
         if x.dtype != np.complex128 or x.ndim != 2 or not x.flags.c_contiguous:
             raise ValueError("x must be a C-ordered 2-D complex128 array")
         n, m = x.shape
-        s = self.schedule(n, forward, in_place)
         device, cp = self.device, self.device.cp
         with device.lock, cp.cuda.Device(device.id), device.stream:
+            s = self.schedule(n, forward, in_place)
             data = cp.asarray(x)
             out = data if in_place else cp.empty_like(data)
             buffers = {IN: data, OUT: out}
@@ -328,9 +342,10 @@ class Engine:
         return self._rows(x, n, False, fct, force_global, keep, threads)
 
     # ------------------------------------------------------------------ 2-D
-    def grid_schedule(self, nx, ny, forward, allow_block=True, force_global=False):
+    def grid_schedule(self, nx, ny, forward, allow_block=False, force_global=False):
         """The host's 2-D schedule of a ``[ny][nx]`` grid (a dict, see
-        ``_pocketfft_grid_schedule``; forward rfft2_half, else irfft2_half) with
+        ``_pocketfft_grid_schedule``; forward rfft2_half, else irfft2_half; the
+        one-block path only with ``allow_block``) with
         the device's shared memory per block as its limit and, off the host, the
         tables of its ``"rows"`` and ``"columns"`` on the device
         (``"device_twiddles"``, ``"device_steps"``). The caller holds the device
@@ -453,8 +468,11 @@ class Engine:
 
     def irfft2_half_device(self, s, spec, out, work=None, rows=None):
         """aspfft::irfft2_half of the C-ordered ``[ny][nx/2+1]`` complex128 CuPy
-        array ``spec`` (overwritten on the path "launches", as the reference
-        overwrites it) into ``out``, the rows ``rows = (r0, r1)`` of the image
+        array ``spec`` (clobbered on the path "launches": the column-transformed
+        spectrum, as the reference leaves it, for an even number of column
+        passes, an intermediate pass's result for an odd number; the caller must
+        not read it afterwards; not written on the path "block") into ``out``,
+        the rows ``rows = (r0, r1)`` of the image
         (all by default): a ``[r1 - r0][nx]`` float64 CuPy array; ``work`` and
         the rest as :meth:`rfft2_half_device`. Returns ``out``."""
         ny = int(s["ny"])
@@ -489,7 +507,7 @@ class Engine:
         self,
         x,
         zero_rows=None,
-        allow_block=True,
+        allow_block=False,
         force_global=False,
         info=None,
         keep=None,
@@ -500,7 +518,8 @@ class Engine:
         ``zero_rows``: None (no pruning), ``"detect"`` (the device's row test)
         or ``ny`` booleans (the caller's flags of rows of +0 only); those rows
         get the zero-row spectrum. ``allow_block``: whether a small grid may run
-        as one block; ``force_global``: the rows in the global layout. ``info``:
+        as one block (opt-in; off by default, as the schedule's);
+        ``force_global``: the rows in the global layout. ``info``:
         a dict that gets ``"path"`` (host, launches or block), ``"reason"`` and
         ``"skipped"`` (rows pruned). ``keep``: a list that gets the device input
         after the call (the host input on the host)."""
@@ -538,17 +557,19 @@ class Engine:
         spec,
         nx,
         rows=None,
-        allow_block=True,
+        allow_block=False,
         force_global=False,
         info=None,
         keep=None,
     ):
         """aspfft::irfft2_half of ``spec`` (a C-ordered ``[ny][nx/2+1]``
-        complex128 NumPy array, not written) to an image of width ``nx``: a new
-        ``[r1 - r0][nx]`` float64 array of its rows ``rows = (r0, r1)`` (all by
-        default), on the device or on the host as :meth:`rfft2_half`; ``info``
-        gets ``"path"`` and ``"reason"``. ``keep``: a list that gets ``spec``
-        after the call."""
+        complex128 NumPy array, not written: the device transforms a copy) to an
+        image of width ``nx``: a new ``[r1 - r0][nx]`` float64 array of its rows
+        ``rows = (r0, r1)`` (all by default), on the device or on the host as
+        :meth:`rfft2_half`; ``info`` gets ``"path"`` and ``"reason"``.
+        ``keep``: a list that gets the device copy of ``spec`` after the call
+        (clobbered on the path "launches", see :meth:`irfft2_half_device`; the
+        host input on the host)."""
         if spec.dtype != np.complex128 or spec.ndim != 2 or not spec.flags.c_contiguous:
             raise ValueError("spec must be a C-ordered 2-D complex128 array")
         if nx < 1 or spec.shape[1] != nx // 2 + 1:
@@ -569,12 +590,14 @@ class Engine:
                     out = cp.empty((r1 - r0, nx), np.float64)
                     self.irfft2_half_device(s, d_spec, out, work, (r0, r1))
                     result = out.get()
+                    if keep is not None:
+                        keep.append(d_spec.get())
                     device.stream.synchronize()
         if s["path"] == "host":
             whole = self.ext._pocketfft_irfft2_half(spec, nx, ny)
             result = np.ascontiguousarray(whole[r0:r1])
-        if keep is not None:
-            keep.append(spec.copy())
+            if keep is not None:
+                keep.append(spec.copy())
         if info is not None:
             info.update(path=s["path"], reason=s["reason"])
         return result

@@ -3,10 +3,11 @@
 // Private test entries of the exact pocketfft port on the GPU (asp=gpu stage
 // 2a): the plans the port runs (pocketfft_plans.hpp) and the oracles it is
 // tested against, the public transforms of the header the reference uses
-// (pocketfft_hdronly.h through the reference's asp_fft.hpp). Not part of
-// asp=fast: its clean and clean_cube do not reach them. They are added to this
-// module by bindings.cpp until the second module of asp=gpu (_aspclean_dev_ext)
-// exists; there they move inside its #if ASP_DEVICE block.
+// (pocketfft_hdronly.h through the reference's asp_fft.hpp). Only the second
+// module of asp=gpu (_aspclean_dev_ext) has them: bindings.cpp includes this
+// header and calls add_pocketfft_entries inside its #if ASP_DEVICE blocks, so
+// the fast module (_aspclean_fast_ext) is built without them, from its base
+// bytes (check_device_blocks.py).
 //  * _pocketfft_plan(n, real): pocketfft's plan of a line of length n, as a
 //    dict: "kind" (cfftp, rfftp or bluestein), "bluestein_n2", "supported",
 //    per factor ("factors" = ip, "l1", "ido", "tw_offset", "tw_count",
@@ -44,9 +45,10 @@
 //  * _pocketfft_row_kernels(): the name expressions of the row engine's
 //    kernels.
 //  * _pocketfft_grid_schedule(nx, ny, forward, shared_bytes=101376,
-//    allow_block=True, force_global=False): the 2-D transform of a [ny][nx]
+//    allow_block=False, force_global=False): the 2-D transform of a [ny][nx]
 //    grid on the device (pocketfft_plans::grid_schedule; forward
-//    rfft2_half, else irfft2_half), as a dict: "nx", "ny", "hx", "forward",
+//    rfft2_half, else irfft2_half; the one-block path only when allow_block
+//    opts in), as a dict: "nx", "ny", "hx", "forward",
 //    "path" ("host", "launches" or "block"), "reason" (why a grid stays on
 //    the host, else ""), "row_fct" (the rows' factor), "grid_bytes" (16 ny
 //    hx); except on the host, "rows" (the row schedule, as
@@ -64,7 +66,9 @@
 //    array x with the factor fct, at one thread: r2c takes float64 [L][n] to
 //    complex128 [L][n/2+1] (forward), c2r complex128 [L][n/2+1] to float64
 //    [L][n] (backward; n, the length of the output lines, is required), c2c
-//    complex128 [L][n] to complex128 [L][n]. A new array is returned.
+//    complex128 [L][n] to complex128 [L][n]. A new array is returned. r2c
+//    refuses lines of length 0 (ValueError; the header would write nothing
+//    into its [L][1] output), as c2r refuses n = 0.
 //  * _pocketfft_rfft2_half(x, nthreads=1), _pocketfft_irfft2_half(spec, nx,
 //    ny, nthreads=1): aspfft::rfft2_half and aspfft::irfft2_half of the
 //    reference on a float64 [ny][nx] image and a complex128 [ny][nx/2+1] half
@@ -307,6 +311,10 @@ inline py::array lines(const std::string& kind, const py::array& x, double fct, 
             throw py::value_error("c2r needs n, the length of the output lines, with x.shape[1] = n/2 + 1");
     } else if (n != 0 && n != width) {
         throw py::value_error("n must be 0 or x.shape[1]");
+    } else if (kind == "r2c" && width == 0) {
+        // pocketfft::r2c returns at once on an empty shape and would leave the
+        // [L][1] output unwritten
+        throw py::value_error("r2c needs lines of length n >= 1");
     }
     const std::size_t len = kind == "c2r" ? n : width;
     const std::size_t half = len / 2 + 1;
@@ -419,7 +427,7 @@ inline void add_pocketfft_entries(pybind11::module_& m) {
           "The schedule of the exact GPU port's 2-D transforms (rfft2_half forward, irfft2_half "
           "backward) of a [ny][nx] grid (test entry of asp=gpu).",
           py::arg("nx"), py::arg("ny"), py::arg("forward"), py::arg("shared_bytes") = pocketfft_plans::kRowSharedBytes,
-          py::arg("allow_block") = true, py::arg("force_global") = false);
+          py::arg("allow_block") = false, py::arg("force_global") = false);
     m.def("_pocketfft_grid_kernels", &pocketfft_entries::grid_kernels,
           "The name expressions of the 2-D kernels (test entry of asp=gpu).");
     m.def("_pocketfft_lines", &pocketfft_entries::lines,

@@ -4,10 +4,12 @@ The port (``gpu/cuda/pocketfft_exact.cu``) runs pocketfft's own plans, made on t
 host from the header the reference transforms with
 (``fast/aspclean/include/pocketfft_plans.hpp``: ``pocketfft_hdronly.h`` of
 ``deconvolvers/aspclean``, read through the reference's ``asp_fft.hpp``), and is
-tested bit for bit against that header's public transforms. Until the second module
-of asp=gpu exists, the plans and the oracles are private entries of the fast Asp
-module: ``_aspclean_fast_ext._pocketfft_plan``, ``_pocketfft_constants``,
-``_pocketfft_lines``, ``_pocketfft_rfft2_half`` and ``_pocketfft_irfft2_half``.
+tested bit for bit against that header's public transforms. The plans and the
+oracles are private entries of asp=gpu's second module (inside its ``#if
+ASP_DEVICE`` blocks): ``_aspclean_dev_ext._pocketfft_plan``,
+``_pocketfft_constants``, ``_pocketfft_lines``, ``_pocketfft_rfft2_half``,
+``_pocketfft_irfft2_half`` and the schedules; the fast Asp module
+(``_aspclean_fast_ext``) does not have them.
 
 Host part (no GPU):
 
@@ -63,9 +65,10 @@ Host part (no GPU):
   567, 1323 and 6534 (factors 7, 7 7, 11 11) in full; lengths off the device raise;
 * the 2-D schedule (``_pocketfft_grid_schedule``, rfft2_half and irfft2_half) of
   every pair of 19 lengths (1 to 9000, on and off the device), both directions,
-  with and without the one-block path and the global rows: the path (the host when
-  a length is off the device, one block for a half spectrum of at most 48 KiB that
-  fits the shared memory with its work area, else the launches), the rows' factor
+  with and without the one-block path and the global rows, and with the defaults:
+  the path (the host when a length is off the device; one block, only when the
+  caller opts in, for a half spectrum of at most 48 KiB that fits the shared memory
+  with its work area; else the launches, the default), the rows' factor
   1/(nx ny), the row and column schedules, and for the launches the buffer of each
   launch by the parity of the column passes, of an independent transcription; no
   pass reads the buffer it writes, the forward never writes the image and ends in
@@ -98,20 +101,24 @@ Device part (T14 and T15; skipped without a GPU, the PTX audit without NVRTC):
   generic passes, twiddled); the named lengths 567, 1323 and 6534 on 64 lines,
   both layouts;
 * T15, rfft2_half and irfft2_half: 1 x n and n x 1 (n up to 9000), 2 x 2, 77 x
-  121, 121 x 77, 72^2 (one block), 567^2, 1024 x 1536 and 1536 x 1024, each on the
-  schedule's path, on the launches and on the launches with global rows, against
+  121, 121 x 77, 72^2, 567^2, 1024 x 1536 and 1536 x 1024, each with the one block
+  allowed (the opt-in path, taken by 72^2, 2 x 2 and the small 1 x n and n x 1),
+  on the launches (the default) and on the launches with global rows, against
   ``_pocketfft_rfft2_half`` and ``_pocketfft_irfft2_half`` (the reference's
   ``asp_fft.hpp``): 0 differing words (counts recorded); the forward without
   pruning, with the device's zero-row test and with the caller's flags (+0 rows
   skipped, -0 rows transformed), the inverse on all rows and on row ranges; the
-  inputs are not written; a 1440^2 row-pruned grid (a box of rows, a -0 row and a
+  host inputs are not written, nor the forward's device input, nor the inverse's
+  on the one-block path (the launches clobber it, by contract); a 1440^2
+  row-pruned grid (a box of rows, a -0 row and a
   subnormal outside it; the inverse of the rows below the box's top edge); the
   one-block path with zero rows, zero images and row ranges; the pruned r2c rows
   on their own (+0 rows pruned next to -0, subnormal and mixed-zero rows, both
   layouts, fct 1 and 0.375) against the header's r2c; the zero-row spectra
   (computed once per length) are the header's r2c of a zero row, with signed
-  zeros; the device's zero-row test; grids off the device run on the host
-  (bitwise, with the reason); the 2-D driver checks its arguments;
+  zeros; the device's zero-row test; the test driver falls back to the host for
+  grids off the device (path and reason; its result is the oracle's own); the 2-D
+  driver checks its arguments; only the dev module has the private entries;
 * the PTX audit (``ptx_audit``) of every kernel of ``pocketfft_exact.cu`` (the
   column, row and 2-D kernels) at compute 75, 86, 100 and 120: no ``.ftz``, no fma,
   mad, neg, abs, min, max, div or rcp, every add, sub and mul ``.rn``, no float
@@ -132,8 +139,8 @@ from tests.unit.kernels import pocketfft_exact_driver as driver
 from tests.unit.kernels import ptx_audit
 
 ext = pytest.importorskip(
-    "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
-    reason="fast Asp module not built",
+    "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
+    reason="asp=gpu's dev module not built (Linux x86-64 only)",
 )
 
 #: Lengths of the plan-rule scan beyond 1-8192: 9000 (a global-memory row of the
@@ -831,6 +838,29 @@ def test_the_entries_check_their_arguments():
     for kind in KINDS:  # no line, nothing to transform
         empty = np.zeros((0, 8), np.float64 if kind == "r2c" else np.complex128)
         assert lines(kind, empty, 1.0, 14 if kind == "c2r" else 0).shape[0] == 0
+    # lines of length 0: the header's r2c would leave its [L][1] output unwritten
+    for count in (0, 3):
+        with pytest.raises(ValueError, match="r2c needs lines of length n >= 1"):
+            lines("r2c", np.zeros((count, 0)), 1.0)
+    assert lines("c2c_forward", np.zeros((3, 0), np.complex128), 1.0).shape == (3, 0)
+
+
+def test_only_the_dev_module_has_the_entries():
+    # the entries are inside bindings.cpp's #if ASP_DEVICE blocks: the fast module
+    # is built from its base bytes, without them (DESIGN §4 P1, §6.1)
+    fast = pytest.importorskip(
+        "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
+        reason="fast Asp module not built",
+    )
+    names = {
+        "_pocketfft_plan", "_pocketfft_constants", "_pocketfft_column_schedule",
+        "_pocketfft_column_kernels", "_pocketfft_row_schedule", "_pocketfft_row_kernels",
+        "_pocketfft_grid_schedule", "_pocketfft_grid_kernels", "_pocketfft_lines",
+        "_pocketfft_rfft2_half", "_pocketfft_irfft2_half",
+    }  # fmt: skip
+    assert {name for name in dir(ext) if name.startswith("_pocketfft")} == names
+    assert not [name for name in dir(fast) if "pocketfft" in name]
+    assert ext.__name__.rsplit(".", 1)[-1] == "_aspclean_dev_ext"
 
 
 # ---------------------------------------------------------------------------
@@ -1235,12 +1265,17 @@ def test_the_grid_schedule():
         for nx in GRID_LENGTHS:
             for forward in (True, False):
                 for shared_bytes, allow_block, force in (
+                    (None, False, False),  # the defaults: the one block is opt-in
                     (ROW_SHARED_BYTES, True, False),
                     (ROW_SHARED_BYTES, False, True),
                     (48 * 1024, True, False),
                 ):
-                    args = (nx, ny, forward, shared_bytes, allow_block, force)
-                    s = ext._pocketfft_grid_schedule(*args)
+                    if shared_bytes is None:
+                        s = ext._pocketfft_grid_schedule(nx, ny, forward)
+                        args = (nx, ny, forward, ROW_SHARED_BYTES, False, False)
+                    else:
+                        args = (nx, ny, forward, shared_bytes, allow_block, force)
+                        s = ext._pocketfft_grid_schedule(*args)
                     assert (s["nx"], s["ny"], s["forward"]) == (nx, ny, forward)
                     want = expected_grid_schedule(*args)
                     assert grid_schedule_of(s) == want, args
@@ -1264,16 +1299,16 @@ def test_the_grid_schedule():
 
 
 def test_the_grid_schedule_of_a_few_grids():
-    # 72^2: 42,624 bytes of half spectrum, one block (+ the columns' scratch)
-    s = ext._pocketfft_grid_schedule(72, 72, True)
+    # 72^2: 42,624 bytes of half spectrum: the launches by default; one block (+ the
+    # columns' scratch) only when the caller opts in
+    assert ext._pocketfft_grid_schedule(72, 72, True)["path"] == "launches"
+    assert ext._pocketfft_grid_schedule(72, 72, False)["path"] == "launches"
+    s = ext._pocketfft_grid_schedule(72, 72, True, allow_block=True)
     assert s["path"] == "block" and s["grid_bytes"] == 42624
     assert s["block_shared_bytes"] == 2 * 42624 and s["columns"]["in_place"]
-    assert ext._pocketfft_grid_schedule(72, 72, True, 85247)["path"] == "launches"
-    assert ext._pocketfft_grid_schedule(72, 72, True, allow_block=False)["path"] == (
-        "launches"
-    )
+    assert ext._pocketfft_grid_schedule(72, 72, True, 85247, True)["path"] == "launches"
     # 1 x 1000: the row's line and scratch (16,000 bytes) set the work area
-    s = ext._pocketfft_grid_schedule(1000, 1, False)
+    s = ext._pocketfft_grid_schedule(1000, 1, False, allow_block=True)
     assert s["path"] == "block" and s["block_work_doubles"] == 2000
     # 2048^2: columns 8 8 8 4 (even), in place on the spectrum, no final copy
     s = ext._pocketfft_grid_schedule(2048, 2048, True)
@@ -1359,7 +1394,12 @@ def engine():
         device = _runtime.require_device()
     except RuntimeError as e:
         pytest.skip(f"no GPU: {e}")
-    return driver.Engine(device, ext)
+    engine = driver.Engine(device, ext)
+    yield engine
+    # the driver's cache of schedules and zero-row spectra (not registered with
+    # _runtime.register_cache): freed with the module's tests
+    with device.lock:
+        engine.clear()
 
 
 def test_the_device_constants_are_the_hosts(engine, record):
@@ -1710,18 +1750,19 @@ def test_the_row_engine_checks_its_input(engine):
 # The device engine (GPU): T15, the 2-D transforms
 # ---------------------------------------------------------------------------
 
-#: T15's shapes (ny, nx): 1 x n and n x 1 (one block, the launches, the global
-#: rows: 6534, 9000), 2 x 2, 77 x 121 and 121 x 77 (7 11, 11^2), 72^2 (one
-#: block), 567^2 (3^4 7), 1024 x 1536 and 1536 x 1024.
+#: T15's shapes (ny, nx): 1 x n and n x 1 (one block when allowed, the launches,
+#: the global rows: 6534, 9000), 2 x 2, 77 x 121 and 121 x 77 (7 11, 11^2), 72^2
+#: (one block when allowed), 567^2 (3^4 7), 1024 x 1536 and 1536 x 1024.
 T15_SHAPES = [
     *((1, n) for n in (1, 2, 7, 64, 77, 1000, 6534, 9000)),
     *((n, 1) for n in (2, 7, 64, 77, 1000, 6534, 9000)),
     (2, 2), (77, 121), (121, 77), (72, 72), (567, 567), (1024, 1536), (1536, 1024),
 ]  # fmt: skip
-#: The 2-D paths of T15 (allow_block, force_global): one block allowed (the
-#: schedule's choice), the launches forced, the launches with global rows.
+#: The 2-D paths of T15 (allow_block, force_global): one block allowed (opted in:
+#: the schedule takes it where the grid fits), the launches (the default), the
+#: launches with global rows.
 T15_PATHS = {
-    "scheduled": (True, False),
+    "block": (True, False),
     "launches": (False, False),
     "global": (False, True),
 }
@@ -1767,6 +1808,7 @@ def test_t15_irfft2_half_is_the_headers(engine, shape, path, record):
     allow_block, force = T15_PATHS[path]
     spec = spectrum(np.random.default_rng([ny, nx, 16]), ny, nx)
     want = ext._pocketfft_irfft2_half(spec, nx, ny)
+    before = spec.copy()
     total = differing = 0
     # all rows, the rows below a box edge, a middle range, the last row and none
     ranges = {
@@ -1779,7 +1821,9 @@ def test_t15_irfft2_half_is_the_headers(engine, shape, path, record):
     for rows in (None, *sorted(ranges)):
         info, keep = {}, []
         got = engine.irfft2_half(spec, nx, rows, allow_block, force, info, keep)
-        assert differing_words(keep[0], spec) == 0  # the input is not written
+        assert differing_words(spec, before) == 0  # the host input is not written
+        if info["path"] == "block":  # nor the device copy (the launches clobber it)
+            assert differing_words(keep[0], spec) == 0
         assert info["path"] == expected_path(nx, ny, allow_block, engine.shared_bytes)
         r0, r1 = (0, ny) if rows is None else rows
         assert got.shape == (r1 - r0, nx)
@@ -1836,27 +1880,33 @@ BLOCK_SHAPES = [(72, 72), (2, 2), (16, 16), (40, 77), (30, 8), (6, 1000), (64, 1
 
 @pytest.mark.parametrize("shape", BLOCK_SHAPES, ids=str)
 def test_t15_one_block_prunes_and_limits_rows(engine, shape, record):
-    # the one-block path with zero rows (+0 rows skipped; a -0 row transformed) and
-    # row ranges, on an image and on a zero image (every row pruned: the zero-row
-    # spectrum's signed zeros survive the columns), against the header
+    # the one-block path (opted in) with zero rows (+0 rows skipped; a -0 row
+    # transformed) and row ranges, on an image and on a zero image (every row
+    # pruned: the zero-row spectrum's signed zeros survive the columns), against
+    # the header; without the opt-in these grids take the launches
     ny, nx = shape
     rng = np.random.default_rng([ny, nx, 18])
     x = rng.standard_normal((ny, nx))
     x[rng.random(ny) < 0.5] = 0.0
     x[0] = -0.0
+    info = {}
+    engine.rfft2_half(x, info=info)
+    assert info["path"] == "launches"
+    engine.irfft2_half(ext._pocketfft_rfft2_half(x), nx, info=info)
+    assert info["path"] == "launches"
     total = differing = 0
     for picture in (x, np.zeros((ny, nx))):
         want = ext._pocketfft_rfft2_half(picture)
         for zero_rows in (None, "detect", zero_row_flags(picture)):
             info = {}
-            got = engine.rfft2_half(picture, zero_rows, info=info)
+            got = engine.rfft2_half(picture, zero_rows, allow_block=True, info=info)
             assert info["path"] == "block"
             total += output_words(got)
             differing += differing_words(got, want)
         back = ext._pocketfft_irfft2_half(want, nx, ny)
         for r0, r1 in ((0, ny), (1, ny // 2 + 1), (ny // 2, ny // 2)):
             info = {}
-            got = engine.irfft2_half(want, nx, (r0, r1), info=info)
+            got = engine.irfft2_half(want, nx, (r0, r1), allow_block=True, info=info)
             assert info["path"] == "block"
             total += output_words(got)
             differing += differing_words(got, np.ascontiguousarray(back[r0:r1]))
@@ -1946,20 +1996,24 @@ def test_t15_pruned_rows_are_the_headers_r2c(engine, layout, record):
 @pytest.mark.parametrize(
     "shape", [(1023, 1536), (1536, 1023), (89, 64), (13, 13)], ids=str
 )
-def test_t15_grids_off_the_device_run_on_the_host(engine, shape):
+def test_t15_the_driver_falls_back_to_the_host_off_the_device(engine, shape):
+    # the test driver's fallback: a grid off the device is not run on it (the path
+    # and the schedule's reason; the result is then the oracle's own, so it is not
+    # compared with the oracle here), with the requested rows
     ny, nx = shape
     rng = np.random.default_rng([ny, nx, 20])
     x = rng.standard_normal((ny, nx))
-    info = {}
-    got = engine.rfft2_half(x, "detect", info=info)
-    assert info["path"] == "host" and info["reason"]
-    want = ext._pocketfft_rfft2_half(x)
-    assert differing_words(got, want) == 0
-    info = {}
-    got = engine.irfft2_half(want, nx, (1, ny - 1), info=info)
-    assert info["path"] == "host"
-    back = ext._pocketfft_irfft2_half(want, nx, ny)
-    assert differing_words(got, np.ascontiguousarray(back[1 : ny - 1])) == 0
+    for forward in (True, False):
+        reason = ext._pocketfft_grid_schedule(nx, ny, forward)["reason"]
+        info = {}
+        if forward:
+            got = engine.rfft2_half(x, "detect", allow_block=True, info=info)
+            assert got.shape == (ny, nx // 2 + 1) and got.dtype == np.complex128
+        else:
+            spec = np.zeros((ny, nx // 2 + 1), np.complex128)
+            got = engine.irfft2_half(spec, nx, (1, ny - 1), True, info=info)
+            assert got.shape == (ny - 2, nx) and got.dtype == np.float64
+        assert info["path"] == "host" and info["reason"] == reason != ""
 
 
 def test_the_2d_engine_checks_its_input(engine):
@@ -1978,11 +2032,15 @@ def test_the_2d_engine_checks_its_input(engine):
     for rows in ((3, 2), (0, 5), (-1, 2)):
         with pytest.raises(ValueError, match="r0 <= r1"):
             engine.irfft2_half(np.zeros((4, 3), np.complex128), 4, rows)
-    # empty grids: the header's (nothing to transform)
+    # empty grids: nothing to transform, the host's (the oracle's) empty spectra
     for empty in (np.zeros((0, 8)), np.zeros((3, 0))):
-        want = ext._pocketfft_rfft2_half(empty)
-        assert differing_words(engine.rfft2_half(empty), want) == 0
-    assert engine.irfft2_half(np.zeros((0, 5), np.complex128), 8).shape == (0, 8)
+        info = {}
+        got = engine.rfft2_half(empty, info=info)
+        assert got.shape == (empty.shape[0], empty.shape[1] // 2 + 1)
+        assert got.dtype == np.complex128 and info["reason"] == "an empty grid"
+    info = {}
+    got = engine.irfft2_half(np.zeros((0, 5), np.complex128), 8, info=info)
+    assert got.shape == (0, 8) and info["reason"] == "an empty grid"
     device = engine.device
     with device.lock, device.cp.cuda.Device(device.id), device.stream:
         s = engine.grid_schedule(4000, 4000, True)

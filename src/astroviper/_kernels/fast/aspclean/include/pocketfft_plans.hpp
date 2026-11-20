@@ -719,19 +719,26 @@ inline std::vector<std::int32_t> column_step_table(const ColumnSchedule& s) {
 //    (row_schedule, column_schedule), so the bits are the header's.
 //  * The path. kGridHost when the row or the column length is not supported
 //    (Bluestein, or a factor above 11: such grids stay on the host, reason
-//    in host_reason); kGridBlock when the half spectrum takes at most
-//    kGridBlockBytes (48 KiB, e.g. 72^2: 42,624 bytes) and it and its work
-//    area fit the device's shared memory per block (shared_bytes): one block
-//    of kGridBlockThreads transforms the whole grid in shared memory (the
+//    in host_reason); kGridBlock only when the caller opts in (allow_block,
+//    false by default) and the half spectrum takes at most kGridBlockBytes
+//    (48 KiB, e.g. 72^2: 42,624 bytes) and it and its work area fit the
+//    device's shared memory per block (shared_bytes): one block of
+//    kGridBlockThreads transforms the whole grid in shared memory (the
 //    spectrum, then a work area of max(2 ny hx, 2 nx) doubles: the columns'
 //    scratch and, before or after the columns, one row's line and scratch at
 //    a time; the columns in place on the spectrum, the header's buffers);
 //    otherwise kGridLaunches: one launch of the row engine (one block per row,
-//    the row schedule's layout) and the column engine's launches.
+//    the row schedule's layout) and the column engine's launches. The one
+//    block is opt-in because it is slower than the launches on every grid
+//    measured above 2 x 2 (RTX 3090, B4: 72^2 0.30 ms against 0.04-0.05 ms;
+//    NOTES_l6.md), so a placement table must not pick it by default.
 //  * The buffers of kGridLaunches: kGridImage (the image: the forward's
 //    input, read only; the backward's output), kGridSpectrum (the forward's
-//    output; the backward's input, which it overwrites, as the reference's
-//    in-place c2c does) and kGridWork (a second half spectrum). The column
+//    output; the backward's input, which it clobbers: for an even number of
+//    column passes it ends holding the column-transformed spectrum, as the
+//    reference's in-place c2c leaves it, for an odd number an intermediate
+//    pass's result; callers must not read it after the inverse; kGridBlock
+//    does not write its input) and kGridWork (a second half spectrum). The column
 //    schedule is chosen by the parity of the number of column passes so that
 //    no final copy is needed: odd, the out-of-place schedule with its input
 //    and scratch on one buffer ("first") and its output on the other
@@ -794,7 +801,7 @@ inline std::string host_reason(const Plan& p) {
 }
 
 inline GridSchedule grid_schedule(const Plan& row_plan, const Plan& column_plan, bool forward,
-                                  std::size_t shared_bytes = kRowSharedBytes, bool allow_block = true,
+                                  std::size_t shared_bytes = kRowSharedBytes, bool allow_block = false,
                                   bool force_global = false) {
     if (!row_plan.real || column_plan.real)
         throw std::invalid_argument("a grid schedule needs a real row plan and a complex column plan");
