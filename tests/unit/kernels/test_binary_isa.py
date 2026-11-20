@@ -68,6 +68,7 @@ REFERENCE_MODULES = [
 #: The fast-kernel modules, relative to the ``astroviper`` package.
 FAST_MODULES = [
     "_kernels/fast/dft/_dft_fast_ext",
+    "_kernels/fast/dft_image/_dft_image_fast_ext",
     "_kernels/fast/hogbom/_hogbom_fast_ext",
 ]
 #: The fast-kernel modules with no AVX2 unit (no AVX2 code at all).
@@ -204,6 +205,8 @@ def test_fast_module_lists_are_complete():
         m for m, avx2 in declared.items() if not avx2
     )
     packages = {impls["fast"] for impls in _REGISTRY.values() if "fast" in impls}
+    # params: dft_image joins _REGISTRY with the kernels parameter (PLAN §3.2)
+    packages |= {"astroviper._kernels.fast.dft_image"}
     assert packages == {
         "astroviper." + module.rpartition("/")[0].replace("/", ".")
         for module in declared
