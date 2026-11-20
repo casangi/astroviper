@@ -1832,6 +1832,38 @@ def test_words_that_no_sample_adds_to_keep_their_bits(
     assert (normalization[..., 0] > 0).all()
 
 
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_subnormal_complex64_data_and_words_are_not_flushed(
+    on_gpu, entry, grid_dtype, vis_dtype
+):
+    """Complex64 visibilities of about 1e-41 (subnormal floats, widened
+    exactly; uv sampling: weights of about 1e-41) onto a grid of about 1e-41
+    (a complex64 grid's words and sums subnormal): no NaN, no infinity, so the
+    GPU runs it, with ref1's bits (CuPy compiles with -ftz=true)."""
+    rng = np.random.default_rng(41)
+    shape = (1, 40, 1, 2)
+    tiny = rng.uniform(0.5, 2.0, shape) * 1e-41
+    vis = (rng.uniform(-1.0, 1.0, shape) + 1j * rng.uniform(-1.0, 1.0, shape)) * 1e-41
+    if entry == "anti_alias_grid":
+        weight = np.full(shape, 1.5)
+    else:
+        weight = tiny
+    case = gc._edge("subnormal", rng.uniform(-6, 6, (40, 2)), vis=vis, weight=weight)
+    case.grid = case.grid * 1e-41
+    call, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    assert _final(on_gpu)[0] == "gpu"
+    if vis_dtype == C64 and entry == "anti_alias_grid":
+        parts = _parts(call.values["vis_data"])
+        assert (np.abs(parts) < np.finfo(np.float32).tiny).all() and parts.all()
+    if grid_dtype == C64:
+        words = _parts(expected.values["grid"])
+        before = _parts(case.call(entry, grid_dtype, vis_dtype).values["grid"])
+        changed = words != before
+        assert (
+            changed.any() and (np.abs(words[changed]) < np.finfo(np.float32).tiny).any()
+        )
+
+
 @pytest.mark.filterwarnings("error::RuntimeWarning")
 @pytest.mark.parametrize("entry", GRID_ENTRIES)
 def test_a_nan_the_gpu_would_make_reruns_the_whole_call_on_ref1(
