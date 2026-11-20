@@ -16,7 +16,8 @@ not just the reference behind them. The plugin:
   tests, writes a trace line, and for each selected ``gpu`` implementation
   its floor (``GPU_FLOORS``, the names of ``astroviper._kernels._knobs``:
   for ``hogbom=gpu`` ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``, for ``fft=gpu``
-  ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``) to 0 unless it is set, so that
+  ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, for ``asp=gpu``
+  ``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS``) to 0 unless it is set, so that
   the GPU runs the tests' calls, which are mostly below its default floor;
 * attributes each trace record, by its start time, to the test file that was
   running (setup, call or teardown), and prints the calls per file, kernel,
@@ -133,9 +134,15 @@ MANIFEST = {
 }
 
 _W_TERM = "its calls have w != 0, declined until path B (WP6)"
+_HISTORY = (
+    "its asp calls record the iteration history (record_iteration_history=True), "
+    "which asp=gpu routes to asp=fast by design: an exact sum of squares at every "
+    "iteration (asp-gpu DESIGN §9; measured under asp=gpu, L5 step 4)"
+)
 
 #: ``{(kernel, impl): {test file: reason}}``: files of ``MANIFEST`` whose calls
-#: all decline that implementation by design (measured under ``dft=fast``):
+#: all decline that implementation by design (measured under ``dft=fast``, and
+#: ``asp=gpu``: its calls that run no device step are routed to ``asp=fast``):
 #: their calls are parity evidence, so instead of an executed call they need
 #: one call of the implementation that did not raise (on any path, declined
 #: included), which shows that their calls go through the hook. The others
@@ -149,6 +156,10 @@ DECLINED_BY_DESIGN = {
         + " (the simulator's default w_term=True)",
         f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _W_TERM
         + " (w_term='large')",
+    },
+    ("asp", "gpu"): {
+        f"{_PF}/imaging/test_iteration_history.py": _HISTORY,
+        f"{_PF}/imaging/test_max_cycles_auto.py": _HISTORY,
     },
 }
 
@@ -191,13 +202,15 @@ def _records(trace_dir, since):
 #: executes on the path named after it. A ``dft=fast`` call that ``declined``
 #: ran the reference behind the fast entry's checks: parity evidence, not an
 #: execution of the fast kernel (path B joins ``"S"`` here when it lands). A
-#: ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
-#: on the CPU. ``grid=ref1`` reports no path: each of its calls executes it, on
-#: path ``"ref1"``.
+#: ``hogbom=gpu``, ``fft=gpu`` or ``asp=gpu`` call that was ``routed`` or
+#: ``declined`` ran on the CPU (an ``asp=gpu`` call is ``"gpu"`` only when a
+#: plane ran device steps, INTEGRATION P5). ``grid=ref1`` reports no path:
+#: each of its calls executes it, on path ``"ref1"``.
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S",),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
+    ("asp", "gpu"): ("gpu",),
 }
 
 

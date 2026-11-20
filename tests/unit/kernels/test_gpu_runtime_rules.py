@@ -312,7 +312,8 @@ def test_a_knob_is_parsed_or_named_in_its_error(monkeypatch):
 # ---------------------------------------------------------------- the prewarm
 def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft"]
+    built = ["asp"] if prewarm.MODULES["asp"].available() else []  # its host module
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *built]
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)

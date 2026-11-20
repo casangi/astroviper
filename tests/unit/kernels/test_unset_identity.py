@@ -7,7 +7,8 @@ the functions its source defines, which feather.py imports by name), no name
 is bound, ``astroviper._kernels`` is never imported, and the process ends up
 with the same threads, modules and shim namespaces as when the shims are
 imported with their hooks stripped from the source. A trace directory alone
-hooks nothing.
+hooks nothing, and the calls made then (Asp's among them, whose GPU side has a
+compiled host module of its own) import nothing of ``astroviper._kernels``.
 """
 
 import json
@@ -18,6 +19,7 @@ from tests.unit.kernels.conftest import (
     HOOK,
     SELF_HOOKED,
     SHIMS,
+    TINY_ASP,
     TINY_FFT,
     TINY_GRID,
     TINY_HOGBOM,
@@ -154,8 +156,8 @@ def test_same_footprint_as_hook_stripped_shims(run_python):
 def test_trace_alone_hooks_nothing(run_python, tmp_path):
     """``ASTROVIPER_KERNELS_TRACE`` without ``ASTROVIPER_KERNELS`` traces nothing."""
     trace = tmp_path / "trace"
-    calls = TINY_HOGBOM + TINY_FFT + TINY_GRID
-    calls += "\ntiny_hogbom()\ntiny_fft()\ntiny_grid()\n"
+    calls = TINY_HOGBOM + TINY_FFT + TINY_GRID + TINY_ASP
+    calls += "\ntiny_hogbom()\ntiny_fft()\ntiny_grid()\ntiny_asp()\n"
     out = run_python("-c", calls + IDENTITY, ASTROVIPER_KERNELS_TRACE=str(trace))
     result = json.loads(out.strip().splitlines()[-1])
     assert result.pop("switch_imported") is False
