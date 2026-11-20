@@ -73,7 +73,24 @@ Hogbom runs on the device), with the floor at 0:
   that had a table but no device step) and the routes of this step
   (arguments, the floor, a busy device, a declined call);
 * the bound parameters are the binding's; the slots are D1 (DESIGN §10), cut to
-  the device memory.
+  the device memory;
+* T8: the routes of DESIGN §9, each with the reference's outcome: the history,
+  the stop after a Hogbom run, a negative fused threshold, argument forms
+  production does not pass (the model being the residual among them), the
+  floor, a thread with flush-to-zero or directed rounding (a subprocess), no
+  slot and a device the table cannot use (one warning each), a device failure
+  that routes the later calls; declines by the shared binding (a PSF or a
+  searched residual that is not finite, an entangled model); the reference's
+  errors (dtype, shape, layout, missing arrays, scalars, refused controls),
+  type and message, with nothing written;
+* T9, in subprocesses: no CuPy gives RuntimeError with the arrays unchanged; a
+  16 MiB CUPY_GPU_MEMORY_LIMIT holds the slot of a 512^2 plane but not that of
+  a 1024^2 plane, which is routed with one warning; a lock held by another
+  thread routes the call (``"device_busy"``);
+* T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
+  cause, the prewarm's default set (P8) and its cube on the device (the
+  unset identity and the absence of a CuPy import are in
+  ``test_unset_identity`` and ``test_no_cupy_import``).
 """
 
 import importlib.util
@@ -1263,6 +1280,9 @@ def gpu(device, monkeypatch):
     monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
     for knob in KNOBS:
         monkeypatch.delenv(_knobs.override_name("asp", knob), raising=False)
+    # the process-wide state a test may change: a device failure, the warnings
+    monkeypatch.setattr(gpu_asp, "_failure", None)
+    monkeypatch.setattr(gpu_asp, "_warned", set())
     reports = []
 
     def record(kernel, path, **fields):
@@ -1279,8 +1299,9 @@ def _check_gpu(
     """asp=gpu gives the reference's outcome and asp=fast's, byte for byte (the
     residual, the model and every value of the result, the wall times
     excepted: the digests), at each thread count; with ``device_run`` every
-    call ran device steps (path "gpu") and no replay. Returns the reference's
-    outcome and the calls' reports."""
+    call ran device steps (path "gpu") and no replay. Each call runs as the
+    first of a process would (a forced device failure of one routes none of
+    the others). Returns the reference's outcome and the calls' reports."""
     expected = fast_suite._call(
         fast_suite.REFERENCE[entry], inputs, fast_suite.REFERENCE_THREADS, options
     )
@@ -1289,6 +1310,7 @@ def _check_gpu(
     for n in threads:
         fast = fast_suite._call(fast_suite.FAST[entry], inputs, n, options)
         reports.clear()
+        gpu_asp._failure = None  # the gpu fixture restores it
         got = fast_suite._call(GPU[entry], inputs, n, options)
         fast_suite._assert_same(fast, expected, f"fast {entry} at {n} threads")
         fast_suite._assert_same(got, expected, f"gpu {entry} at {n} threads")
@@ -1641,12 +1663,21 @@ def test_a_device_failure_keeps_the_later_planes_on_the_host(gpu, monkeypatch):
 # ---------------------------------------------------------------- T11 and P5: the trace
 def _switch_trace(monkeypatch, tmp_path, entry, inputs, threads=2, **options):
     """The trace line of one call through the kernel switch with asp=gpu."""
+    return _trace_of(
+        monkeypatch,
+        tmp_path,
+        entry,
+        lambda function: fast_suite._call(function, inputs, threads, options),
+    )
+
+
+def _trace_of(monkeypatch, tmp_path, entry, call):
+    """``call(function)``'s outcome and the trace line of its call of
+    ``function``, the entry hooked by the kernel switch with asp=gpu."""
     trace = tmp_path / "trace"
     monkeypatch.setenv("ASTROVIPER_KERNELS", "asp=gpu")
     monkeypatch.setenv("ASTROVIPER_KERNELS_TRACE", str(trace))
-    outcome = fast_suite._call(
-        dispatch("asp", fast_suite.REFERENCE[entry]), inputs, threads, options
-    )
+    outcome = call(dispatch("asp", fast_suite.REFERENCE[entry]))
     (path,) = trace.iterdir()
     lines = path.read_text().splitlines()
     path.unlink()
@@ -1865,3 +1896,593 @@ def test_the_slots_are_d1_and_cut_to_the_memory():
     assert (
         gpu_asp._bind("clean_cube", (), _point_cube(n=n)[0]) is None
     )  # read-only residual
+
+
+# ---------------------------------------------------------------- T8: routes, declines, errors
+#: The options that route a call before the device (DESIGN §9), by reason.
+ROUTES = {
+    "history": {"record_iteration_history": True},
+    "stop_after_hogbom": {"asp_stop_after_hogbom_run": True},
+    "fused_threshold": {"asp_fused_threshold": -1.0},
+}
+
+
+@pytest.mark.parametrize("reason", list(ROUTES))
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_options_that_route_the_call(gpu, entry, reason):
+    """T8: the iteration history and the stop after a Hogbom run (they read
+    exact sums at every iteration or at the end of each run) and a negative
+    fused threshold (no Hogbom runs) route the call before the device, with
+    the reference's outcome."""
+    if entry == "clean":
+        inputs, fused = _scene(128, "disk", 80)
+        base = KERNEL
+    else:
+        inputs, fused = _point_cube(planes=2, broadcast=True, max_iter=(80,))
+        base = KERNEL_CUBE
+    options = base | {"asp_fused_threshold": fused} | ROUTES[reason]
+    _, runs = _check_gpu(
+        gpu, inputs, threads=(1, 6), entry=entry, device_run=False, **options
+    )
+    assert runs == [{"path": "routed", "reason": reason}] * 2
+
+
+def _aliased(function, inputs, threads, options):
+    """``function`` with one array as the residual and the model."""
+    array = inputs["residual"].copy()
+    arguments = inputs | {"residual": array, "model": array}
+    result = function(**arguments, processing_function_threads=threads, **options)
+    return np.array(array), np.array(array), result
+
+
+def test_argument_forms_production_does_not_pass_are_routed(gpu):
+    """T8: an array subclass and the model being the residual (arrays that
+    share memory) run on asp=fast, routed ``"arguments"``, with the
+    reference's outcome; NumPy scalars, which production passes, do not."""
+    inputs, fused = _scene(128, "disk", 60)
+    options = KERNEL | {"asp_fused_threshold": fused}
+    sub = inputs | {"mask": inputs["mask"].view(_Sub)}
+    _, runs = _check_gpu(gpu, sub, threads=(2,), device_run=False, **options)
+    assert runs == [{"path": "routed", "reason": "arguments"}]
+    expected = _aliased(fast_suite.REFERENCE["clean"], inputs, 4, options)
+    gpu.clear()
+    fast_suite._assert_same(
+        _aliased(GPU["clean"], inputs, 2, options), expected, "model is residual"
+    )
+    assert gpu == [{"path": "routed", "reason": "arguments"}]
+    numpy = inputs | {
+        "threshold_per_cycle": np.float32(inputs["threshold_per_cycle"]),
+        "max_iter_per_cycle_updated": np.int64(60),
+    }
+    _check_gpu(gpu, numpy, threads=(2,), **options | {"gain": np.float64(0.3)})
+
+
+def test_the_floor_counts_the_plane_pixels(gpu, monkeypatch):
+    """T8: a plane of exactly the floor's pixels may use the device; one pixel
+    fewer is routed ``"min_pixels"``."""
+    inputs, fused = _scene(128, "disk", 60)
+    options = KERNEL | {"asp_fused_threshold": fused}
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, str(128 * 128))
+    _check_gpu(gpu, inputs, threads=(2,), **options)
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, str(128 * 128 + 1))
+    _, runs = _check_gpu(gpu, inputs, threads=(2,), device_run=False, **options)
+    assert runs == [{"path": "routed", "reason": "min_pixels"}]
+
+
+@pytest.mark.parametrize("name", ["psf_nan_and_minus_inf", "residual_nan_searched"])
+def test_declined_calls_are_traced_declined(device, monkeypatch, tmp_path, name):
+    """T8: a PSF or a searched residual with values that are not finite is
+    declined by the binding shared with asp=fast: the reference runs it, at
+    the call's thread count, and the trace says ``"declined"``."""
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    inputs = fast_suite._edited(name, (64, 64))
+    for threads in (1, 3):
+        outcome, line = _switch_trace(
+            monkeypatch, tmp_path, "clean", inputs, threads=threads, **KERNEL
+        )
+        expected = fast_suite._call(
+            fast_suite.REFERENCE["clean"], inputs, threads, KERNEL
+        )
+        fast_suite._assert_same(outcome, expected, f"{name} at {threads}")
+        assert (line["impl"], line["path"], line["error"]) == ("gpu", "declined", None)
+
+
+def test_an_entangled_model_is_declined(device, monkeypatch, tmp_path):
+    """T8: a model one row into the residual's buffer (it shares memory with
+    the residual without being it): routed, then declined by the shared
+    binding, so the reference runs it (it updates the two in one order)."""
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    inputs = fast_suite._scene("holes")
+
+    def run(function, threads=4):
+        n = inputs["residual"].shape[1]
+        buffer = np.zeros(inputs["residual"].size + n)
+        residual = buffer[: inputs["residual"].size].reshape(inputs["residual"].shape)
+        residual[...] = inputs["residual"]
+        model = buffer[n:].reshape(residual.shape)
+        arguments = inputs | {"residual": residual, "model": model}
+        result = function(**arguments, processing_function_threads=threads, **KERNEL)
+        return np.array(residual), np.array(model), result
+
+    expected = run(fast_suite.REFERENCE["clean"], 1)
+    outcome, line = _trace_of(monkeypatch, tmp_path, "clean", run)
+    fast_suite._assert_same(outcome, expected, "entangled model")
+    assert (line["impl"], line["path"]) == ("gpu", "declined")
+
+
+def _raised(function, arguments, threads):
+    """The type and message of the exception ``function`` raises on
+    ``arguments``, and whether it left the residual and the model as they
+    were."""
+    before = {
+        k: np.array(v, copy=True)
+        for k, v in arguments.items()
+        if k in ("residual", "model") and isinstance(v, np.ndarray)
+    }
+    with pytest.raises(Exception) as raised:
+        function(**arguments, processing_function_threads=threads)
+    unchanged = all(
+        np.asarray(arguments[k]).tobytes() == v.tobytes() for k, v in before.items()
+    )
+    return raised.type, str(raised.value), unchanged
+
+
+def _arguments(inputs, change, layout):
+    """Fresh arguments: ``inputs`` with ``change`` (None removes one) and the
+    array ``layout[0]`` laid out as ``layout[1]`` (``fast_suite._relaid``)."""
+    arguments = fast_suite._broken(inputs, **change)
+    for k in ("residual", "model"):
+        if isinstance(arguments.get(k), np.ndarray):
+            arguments[k] = arguments[k].copy()
+    if layout is not None:
+        name, how = layout
+        arguments[name] = fast_suite._relaid(arguments[name], how)
+    return arguments
+
+
+#: Calls the reference refuses (entry, change, layout): dtypes, shapes, missing
+#: arrays, layouts, scalars of another type, an unknown keyword and refused
+#: controls. Those the binding refuses after asp=gpu took them (the controls)
+#: raise on the device path, before anything is written.
+ERRORS = {
+    "residual_int64": ("clean", {"residual": np.zeros((64, 64), np.int64)}, None),
+    "psf_float32": ("clean", {"psf": np.zeros((64, 64), np.float32)}, None),
+    "psf_shape": ("clean", {"psf": np.zeros((64, 32))}, None),
+    "mask_shape": ("clean", {"mask": np.zeros((32, 64))}, None),
+    "psf_missing": ("clean", {"psf": None}, None),
+    "threshold_string": ("clean", {"threshold_per_cycle": "1e-3"}, None),
+    "gain_list": ("clean", {"gain": [0.3]}, None),
+    "unknown_keyword": ("clean", {"no_such_option": 1}, None),
+    "residual_fortran": ("clean", {}, ("residual", "fortran")),
+    "model_read_only": ("clean", {}, ("model", "read_only")),
+    "psf_strided": ("clean", {}, ("psf", "strided")),
+    "mask_fortran": ("clean", {}, ("mask", "fortran")),
+    "psf_width_0": ("clean", {"asp_psf_width": 0.0}, None),
+    "largest_scale_-2": ("clean", {"asp_largest_scale": -2}, None),
+    "stop_point_mode_0": ("clean", {"asp_stop_point_mode": 0}, None),
+    "normalization_3": ("clean", {"asp_scale_normalization_method": 3}, None),
+    "coverage_1.5": ("clean", {"asp_min_mask_coverage": 1.5}, None),
+    "cube_psf_planes": ("clean_cube", {"psf": np.zeros((1, 1, 3, 64, 64))}, None),
+    "cube_threshold_shape": (
+        "clean_cube",
+        {"threshold_per_cycle": np.zeros((1, 1, 1))},
+        None,
+    ),
+    "cube_max_iter_int64": (
+        "clean_cube",
+        {"max_iter_per_cycle_updated": np.zeros((1, 1, 2), np.int64)},
+        None,
+    ),
+    "cube_max_iter_missing": ("clean_cube", {"max_iter_per_cycle_updated": None}, None),
+    "cube_psf_width_nan": ("clean_cube", {"asp_psf_width": np.nan}, None),
+    "cube_residual_fortran": ("clean_cube", {}, ("residual", "fortran")),
+}
+
+
+@pytest.mark.parametrize("name", list(ERRORS))
+def test_gpu_errors_are_the_references(gpu, name):
+    """T8: the reference's exception, type and message, and nothing written."""
+    entry, change, layout = ERRORS[name]
+    if entry == "clean":
+        inputs, _ = _scene(64, "disk", 20)
+    else:
+        inputs, _ = _point_cube(n=64, planes=2, broadcast=False, max_iter=(20,))
+    expected = _raised(
+        fast_suite.REFERENCE[entry], _arguments(inputs, change, layout), 4
+    )
+    got = _raised(GPU[entry], _arguments(inputs, change, layout), 4)
+    assert got[:2] == expected[:2]
+    assert got[2] is True and expected[2] is True
+    assert len(gpu) == 1 and gpu[0]["path"] == "routed", gpu
+
+
+def test_a_device_failure_routes_the_later_calls(gpu, monkeypatch, caplog):
+    """T8 and DESIGN §3: a device failure (forced: FAIL=25) replays its plane
+    and completes the call with the reference's bits; one warning names it,
+    and the process's later calls are routed ``"device_failed"``."""
+    inputs, options = _replay_case()
+    expected = fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 4, options)
+    _knob(monkeypatch, "fail", "25")
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        outcomes = [fast_suite._call(GPU["clean"], inputs, 2, options)]
+        monkeypatch.delenv(_knobs.override_name("asp", "fail"))
+        outcomes += [fast_suite._call(GPU["clean"], inputs, n, options) for n in (1, 6)]
+    for k, outcome in enumerate(outcomes):
+        fast_suite._assert_same(outcome, expected, f"call {k}")
+    assert gpu[0]["path"] == "gpu" and gpu[0]["replay_reasons"]["device_failure"] == 1
+    assert gpu[1:] == [{"path": "routed", "reason": "device_failed"}] * 2
+    warnings = [
+        r.getMessage() for r in caplog.records if "device failed" in r.getMessage()
+    ]
+    assert len(warnings) == 1 and "_TEST_ASP_FAIL" in warnings[0], warnings
+
+
+def test_no_slot_and_a_table_the_device_refuses(gpu, device, monkeypatch, caplog):
+    """No slot fits (after a reclaim) or the pool refuses the table: routed
+    ``"no_slot"``, with one warning in the process; a CUDA error at the
+    table: the device failed (one warning), and later calls are routed."""
+    inputs, fused = _scene(128, "disk", 60)
+    options = KERNEL | {"asp_fused_threshold": fused}
+    real = device.available
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        monkeypatch.setattr(device, "available", lambda: (1000, 2000))
+        _, runs = _check_gpu(gpu, inputs, threads=(1, 2), device_run=False, **options)
+        monkeypatch.setattr(device, "available", real)
+
+        def oom(*args, **kwargs):
+            raise device.cp.cuda.memory.OutOfMemoryError(1 << 40, 0, 0)
+
+        monkeypatch.setattr(gpu_asp, "Table", oom)
+        _, more = _check_gpu(gpu, inputs, threads=(2,), device_run=False, **options)
+        assert runs + more == [{"path": "routed", "reason": "no_slot"}] * 3
+        no_slot = [r.getMessage() for r in caplog.records]
+        no_slot = [m for m in no_slot if m.startswith("asp=gpu")]
+        assert len(no_slot) == 1 and "does not fit" in no_slot[0], no_slot
+
+        def cuda_error(*args, **kwargs):
+            raise device.cp.cuda.runtime.CUDARuntimeError(700)
+
+        monkeypatch.setattr(gpu_asp, "Table", cuda_error)
+        expected = fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 4, options)
+        gpu.clear()
+        for n in (2, 3):
+            got = fast_suite._call(GPU["clean"], inputs, n, options)
+            fast_suite._assert_same(got, expected, f"after a CUDA error, at {n}")
+    assert gpu == [{"path": "routed", "reason": "device_failed"}] * 2
+    failed = [
+        r.getMessage() for r in caplog.records if "device failed" in r.getMessage()
+    ]
+    assert len(failed) == 1 and "CUDARuntimeError" in failed[0], failed
+
+
+#: The floating-point state of the calling thread through glibc's femode_t
+#: (x86-64: the x87 control word, then MXCSR at byte 4), as test_aspclean_fast
+#: sets it, and asp=gpu's reports.
+FP_ROUTE = """
+import ctypes, hashlib, json
+import numpy as np
+from astroviper._kernels import impl
+from astroviper._kernels.gpu import aspclean
+
+libm = ctypes.CDLL("libm.so.6")
+mode = ctypes.create_string_buffer(8)
+
+
+def mxcsr(value=None):
+    libm.fegetmode(mode)
+    if value is not None:
+        mode[4:8] = value.to_bytes(4, "little")
+        libm.fesetmode(mode)
+    return int.from_bytes(mode.raw[4:8], "little")
+
+
+reports = []
+aspclean.report_path = lambda kernel, path, **f: reports.append([path, f.get("reason")])
+n = 128
+yy, xx = np.mgrid[0:n, 0:n]
+psf = np.exp(-((xx - n // 2) ** 2 + (yy - n // 2) ** 2) / 8.0)
+# the point near a corner: its components' products reach the subnormal range
+dirty = 0.01 * np.roll(psf, (40, -45), (0, 1)) + 0.004 * np.roll(psf, (-20, 13), (0, 1))
+functions = {k: impl("asp", "clean", k) for k in ("fast", "ref")} | {"gpu": aspclean.clean}
+
+
+def run(kernel, threads, state):
+    r, m = dirty.copy(), np.zeros_like(dirty)
+    reports.clear()
+    mxcsr(state)
+    try:
+        functions[kernel](r, psf, m, threshold_per_cycle=1e-9, max_iter_per_cycle_updated=80,
+                          gain=0.3, asp_fused_threshold=1.0, processing_function_threads=threads)
+    finally:
+        mxcsr(default)
+    return hashlib.sha256(r.tobytes() + m.tobytes()).hexdigest(), list(reports)
+
+
+default = mxcsr()
+for kernel in ("fast", "ref"):  # the pools start in the default state
+    run(kernel, 4, default)
+states = {"default": default, "ftz_daz": default | 0x8040, "toward_zero": default | 0x6000}
+print("RESULT", json.dumps({f"{s} {k} {t}": run(k, t, v) for s, v in states.items()
+                           for k in ("gpu", "fast", "ref") for t in (1, 4)}))
+"""
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="sets MXCSR through glibc's femode_t"
+)
+def test_a_thread_with_flush_to_zero_or_directed_rounding_is_routed(device, run_python):
+    """T8 (DESIGN §5): the calling thread's MXCSR with flush-to-zero and
+    denormals-are-zero, or rounding toward zero: routed ``"fp_state"``, with
+    asp=fast's bits in that state (the reference's at 1 thread); in the
+    default state the call runs on the device, with the reference's bits."""
+    r = json.loads(
+        run_python("-c", FP_ROUTE, **{gpu_asp.MIN_PIXELS_ENV: "0"}).rpartition(
+            "RESULT "
+        )[2]
+    )
+    for t in (1, 4):
+        assert r[f"default gpu {t}"][1] == [["gpu", None]]
+        assert r[f"default gpu {t}"][0] == r[f"default ref {t}"][0]
+        for state in ("ftz_daz", "toward_zero"):
+            assert r[f"{state} gpu {t}"][1] == [["routed", "fp_state"]], state
+            assert r[f"{state} gpu {t}"][0] == r[f"{state} fast {t}"][0], state
+    assert r["ftz_daz gpu 1"][0] == r["ftz_daz ref 1"][0]
+
+
+# ---------------------------------------------------------------- T9: the environment, in subprocesses
+#: ``scene(n)``: a point sky of n x n pixels under a Gaussian PSF, the fused
+#: threshold above its peak, and a ``clean`` call's arguments; ``digest`` of a
+#: call's residual, model and result (the wall times excepted); asp=gpu's
+#: reports and its warnings recorded.
+SUBPROCESS = """
+import hashlib, json, logging, sys
+import numpy as np
+from astroviper._kernels import impl
+from astroviper._kernels.gpu import aspclean
+
+reports, warnings = [], []
+aspclean.report_path = lambda kernel, path, **f: reports.append([path, f.get("reason")])
+
+
+class Keep(logging.Handler):
+    def emit(self, record):
+        warnings.append(record.getMessage())
+
+
+logging.getLogger("astroviper.kernels").addHandler(Keep(logging.WARNING))
+reference = impl("asp", "clean", "ref")
+
+
+def scene(n):
+    y, x = np.mgrid[0:n, 0:n] - n // 2
+    psf = np.exp(-0.5 * (x**2 + y**2) / 4.0)
+    rng = np.random.default_rng(n)
+    dirty = np.zeros((n, n))
+    for dy, dx, flux in zip(rng.integers(-n // 3, n // 3, 8), rng.integers(-n // 3, n // 3, 8),
+                            rng.uniform(2e-3, 1e-2, 8)):
+        dirty += flux * np.roll(psf, (dy, dx), (0, 1))
+    options = {"threshold_per_cycle": 1e-7, "max_iter_per_cycle_updated": 40, "gain": 0.3,
+               "asp_fused_threshold": 2.0 * float(np.abs(dirty).max()),
+               "processing_function_threads": 2}
+    return dirty, psf, options
+
+
+def digest(function, n):
+    dirty, psf, options = scene(n)
+    r, m = dirty.copy(), np.zeros_like(dirty)
+    result = function(r, psf, m, **options)
+    result.pop("timing", None)
+    return hashlib.sha256(r.tobytes() + m.tobytes() + repr(sorted(result.items())).encode()).hexdigest()
+
+
+def same(n):
+    reports.clear()
+    gpu = digest(aspclean.clean, n)
+    return {"same": gpu == digest(reference, n), "reports": list(reports)}
+"""
+
+NO_CUPY = (
+    """
+import sys
+sys.modules["cupy"] = None  # CuPy is not installed, as far as this process can tell
+"""
+    + SUBPROCESS
+    + """
+out = {}
+for entry in ("clean", "clean_cube"):
+    dirty, psf, options = scene(64)
+    r, m = dirty.copy(), np.zeros_like(dirty)
+    if entry == "clean_cube":
+        r, m, psf = r[None, None, None], m[None, None, None], psf[None, None, None]
+        options |= {"threshold_per_cycle": np.full((1, 1, 1), 1e-7),
+                    "max_iter_per_cycle_updated": np.full((1, 1, 1), 40, np.intc)}
+    try:
+        getattr(aspclean, entry)(r, psf, m, **options)
+        out[entry] = "ran"
+    except RuntimeError as e:
+        out[entry] = [str(e), r.tobytes() == dirty.tobytes() and not m.any()]
+print("RESULT", json.dumps(out | {"cupy": sys.modules["cupy"] is None}))
+"""
+)
+
+
+def test_without_cupy_a_call_raises_before_writing(run_python):
+    """T9: no CuPy (in this process) gives RuntimeError at a call that would
+    use the GPU, with the residual and the model unchanged."""
+    out = run_python("-c", NO_CUPY, **{gpu_asp.MIN_PIXELS_ENV: "0"})
+    result = json.loads(out.rpartition("RESULT ")[2])
+    for entry in ENTRIES:
+        message, unchanged = result[entry]
+        assert message.startswith("CuPy is not available"), message
+        assert unchanged is True
+    assert result["cupy"] is True
+
+
+LIMITED = (
+    SUBPROCESS
+    + """
+print("RESULT", json.dumps({"512": same(512), "1024": same(1024), "1024 again": same(1024),
+                            "warnings": [w for w in warnings if w.startswith("asp=gpu")]}))
+"""
+)
+
+
+def test_a_slot_that_does_not_fit_the_limit_is_routed_with_a_warning(
+    device, run_python
+):
+    """T9: under CUPY_GPU_MEMORY_LIMIT=16 MiB a slot of a 512^2 float64 plane
+    (D1 = 8 N + 8 N + N + 48 * 512 + 64 bytes, about 4.3 MiB) fits and runs on
+    the device; one of a 1024^2 plane (about 17.0 MiB) does not: routed
+    ``"no_slot"``, with one warning in the process. Every call has the
+    reference's bits."""
+    out = run_python(
+        "-c",
+        LIMITED,
+        CUPY_GPU_MEMORY_LIMIT="16777216",
+        **{gpu_asp.MIN_PIXELS_ENV: "0"},
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result["512"] == {"same": True, "reports": [["gpu", None]]}
+    for key in ("1024", "1024 again"):
+        assert result[key] == {"same": True, "reports": [["routed", "no_slot"]]}, key
+    (warning,) = result["warnings"]
+    assert "does not fit" in warning and "CUPY_GPU_MEMORY_LIMIT=16777216" in warning
+
+
+BUSY = (
+    SUBPROCESS
+    + """
+import threading
+from astroviper._kernels.gpu import _runtime
+
+device = _runtime.require_device()
+held, release = threading.Event(), threading.Event()
+
+
+def other_call():  # another thread's GPU call holds the device
+    with device.lock:
+        held.set()
+        release.wait()
+
+
+thread = threading.Thread(target=other_call)
+thread.start()
+held.wait()
+busy = same(256)
+release.set()
+thread.join()
+print("RESULT", json.dumps({"busy": busy, "after": same(256)}))
+"""
+)
+
+
+def test_a_call_while_another_thread_holds_the_device_is_routed(device, run_python):
+    """T9 (P6): a call made while another thread holds the device lock does
+    not wait: routed ``"device_busy"``, the reference's bits; once the lock is
+    free the next call runs on the device."""
+    out = run_python("-c", BUSY, **{gpu_asp.MIN_PIXELS_ENV: "0"})
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result["busy"] == {"same": True, "reports": [["routed", "device_busy"]]}
+    assert result["after"] == {"same": True, "reports": [["gpu", None]]}
+
+
+# ---------------------------------------------------------------- T13: --check and the prewarm
+def test_the_check_of_asp_gpu(run_python):
+    """T13: ``--check`` with asp=gpu imports its module and checks CuPy, NVRTC
+    and the host module, touching no device."""
+    out = run_python(
+        "-m", "astroviper._kernels", "--check", ASTROVIPER_KERNELS="asp=gpu"
+    )
+    assert "asp=gpu" in out and "hooked" in out
+
+
+@pytest.mark.parametrize(
+    "case, message",
+    [
+        ("floor", "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS='-3': expected a pixel count"),
+        ("limit", "CUPY_GPU_MEMORY_LIMIT='4GiB': expected a byte count"),
+        ("no_cupy", "CuPy is not available"),
+        ("no_host_module", "asp=gpu needs astroviper._kernels.fast.aspclean._no_such"),
+    ],
+)
+def test_the_check_and_the_prewarm_name_what_asp_gpu_lacks(
+    monkeypatch, capsys, case, message
+):
+    """T13: ``--check`` and the prewarm fail with status 1, naming the cause:
+    an invalid floor or memory limit, no CuPy, no host module."""
+    from astroviper._kernels.__main__ import main as check_main
+    from astroviper._kernels.gpu import prewarm
+
+    monkeypatch.setenv("ASTROVIPER_KERNELS", "asp=gpu")
+    if case == "floor":
+        monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "-3")
+    elif case == "limit":
+        monkeypatch.setenv("CUPY_GPU_MEMORY_LIMIT", "4GiB")
+    elif case == "no_cupy":
+        find_spec = importlib.util.find_spec
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *args: None if name == "cupy" else find_spec(name, *args),
+        )
+    else:
+        monkeypatch.setattr(
+            gpu_asp, "DEV_MODULE", "astroviper._kernels.fast.aspclean._no_such"
+        )
+    assert check_main(["--check"]) == 1 and prewarm.main([]) == 1
+    prefixes = ("ASTROVIPER_KERNELS check failed: ", "GPU prewarm failed: ")
+    lines = capsys.readouterr().err.splitlines()
+    errors = [line for line in lines if line.startswith(prefixes)]
+    assert len(errors) == 2 and all(map(str.startswith, errors, prefixes)), lines
+    assert all(message in line for line in errors), errors
+
+
+def test_the_default_prewarm_set_has_asp_where_its_module_is_built(monkeypatch):
+    """T13 (P8): with no gpu selection the prewarm takes every GPU kernel whose
+    module is available, asp's only where its host module is built; an
+    explicit asp=gpu selection takes it whatever (and fails loudly)."""
+    from astroviper._kernels.gpu import prewarm
+
+    monkeypatch.delenv("ASTROVIPER_KERNELS", raising=False)
+    assert prewarm.MODULES["asp"] is gpu_asp
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "asp"]
+    monkeypatch.setattr(gpu_asp, "available", lambda: False)
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft"]
+    monkeypatch.setenv("ASTROVIPER_KERNELS", "asp=gpu")
+    assert prewarm.prewarm_kernels() == ["asp"]
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+def test_the_prewarm_cube_runs_on_the_device(gpu, monkeypatch, dtype):
+    """T13: the prewarm's cube (two planes of 64^2, one PSF plane, the fused
+    threshold above the peak) runs on the device in two slots with its floor
+    at 0 whatever the floor variable says, with the reference's bits; the
+    prewarm's call fails loudly when it does not run on the GPU."""
+    from astroviper._kernels.gpu import prewarm
+
+    kwargs = prewarm._asp_cube(dtype)
+    monkeypatch.delenv(gpu_asp.MIN_PIXELS_ENV)  # the default floor, 512^2
+    fields = gpu_asp._prewarm(prewarm._asp_cube(dtype))
+    monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
+    assert fields["slots"] == 2 and fields["device_planes"] == 2
+    assert fields["device_iterations"] > 0 and fields["replays"] == 0
+    threads = kwargs.pop("processing_function_threads")
+    options = {k: kwargs.pop(k) for k in ("gain", "asp_fused_threshold")}
+    _check_gpu(gpu, kwargs, threads=(threads,), entry="clean_cube", **options)
+    gpu_asp._failure = "a forced failure"  # the gpu fixture restores it
+    with pytest.raises(
+        RuntimeError, match=r"did not run on the GPU \(routed, device_failed\)"
+    ):
+        gpu_asp._prewarm(prewarm._asp_cube(dtype))
+
+
+def test_the_prewarm_of_asp_gpu(device, run_python):
+    """T13: ``python -m astroviper._kernels.gpu.prewarm`` with asp=gpu compiles
+    (or loads) and self-tests both dtypes' kernels and runs the cube on the
+    device: status 0 and one JSON line."""
+    out = run_python(
+        "-m", "astroviper._kernels.gpu.prewarm", ASTROVIPER_KERNELS="asp=gpu"
+    )
+    timings = json.loads(out.strip().splitlines()[-1])
+    assert timings["kernels"] == ["asp"]
+    assert timings["run_s"] > 0 and timings["total_s"] >= timings["run_s"]

@@ -461,6 +461,7 @@ struct DeviceStats {
     std::int64_t fp_state = 0;    // calls or planes kept on the host by the thread's MXCSR
     bool failed = false;          // a DeviceFailure: the later planes of the call stayed on the host
     bool declined = false;        // the call ran the reference (the fast's decline rule)
+    std::string failure;          // the first DeviceFailure's message (empty: none)
     double upload_s = 0.0, step_s = 0.0, download_s = 0.0;
 
     void add(const DeviceStats& o) {
@@ -468,6 +469,7 @@ struct DeviceStats {
         replays += o.replays; uncertain += o.uncertain; nonfinite += o.nonfinite;
         device_failure += o.device_failure; fp_state += o.fp_state;
         failed = failed || o.failed; declined = declined || o.declined;
+        if (failure.empty()) failure = o.failure;
         upload_s += o.upload_s; step_s += o.step_s; download_s += o.download_s;
     }
 };
@@ -870,6 +872,7 @@ public:
         if (dynamic_cast<const DeviceFailure*>(&why) != nullptr) {
             table_->fail();
             mine_.failed = true;
+            if (mine_.failure.empty()) mine_.failure = why.what();
         }
         ++mine_.replays;
         const std::string reason = why.reason();

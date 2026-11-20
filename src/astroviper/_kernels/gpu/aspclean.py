@@ -3,11 +3,16 @@ GPU Asp (Coral) model update, ``ASTROVIPER_KERNELS=asp=gpu`` (stage 1): the
 Hogbom-mode iterations of the fast Asp model update (``asp=fast``) run on the
 GPU, bit for bit the reference (``deconvolvers.aspclean``).
 
-``clean`` and ``clean_cube`` take the reference's arguments and give its
+The contract. ``clean`` and ``clean_cube`` take the reference's arguments,
+with its defaults, checks and exceptions (type and message), and give its
 results: the residual and the model, updated in place, and every value of the
-returned dict (the counts, components, residual-shaped fits and the per-plane
-arrays) have the reference's bits, and so ``asp=fast``'s, at any thread count;
-only the wall times in ``timing`` differ.
+returned dict (the counts, stop codes, components, residual-shaped fits, the
+iteration history and the per-plane arrays) have the reference's bits, and so
+``asp=fast``'s, at any ``processing_function_threads``, slot assignment and
+launch configuration; only the wall times in ``timing`` differ. Every path
+below keeps it: a call the GPU does not run, or runs only in part, runs on the
+CPU with the same bits. The only exceptions that are not the reference's are
+those of an environment that cannot run a call on the GPU (see Errors).
 
 The host side is ``_aspclean_dev_ext``: the fast module's C++ sources compiled
 again with their device sites (``_kernels/fast/aspclean``, ``ASP_DEVICE``), so
@@ -40,17 +45,45 @@ Each call takes one path, reported to the kernel switch for its trace line:
 ``"gpu"``
     A plane of the call ran device steps (``device_iterations > 0``).
 ``"routed"``
-    ``asp=fast`` ran the call (bit for bit the same), with ``reason``:
-    ``"arguments"`` (an argument of another form than production passes: an
-    array subclass, a scalar that is not a Python or NumPy number, an unknown
-    keyword, arrays that share memory, or a call the binding rejects),
-    ``"min_pixels"`` (planes under the floor), ``"device_busy"``,
-    ``"self_test"`` (the first-call self-test of the dtype failed),
-    ``"no_slot"`` (no slot fits the device memory), or ``"no_device_run"``:
-    the call had a table, but no plane reached a Hogbom run's second point
-    update (INTEGRATION P5).
+    ``asp=fast`` ran the call (bit for bit the same), with ``reason``, in the
+    order they are tested:
+
+    ``"arguments"``
+        An argument of another form than production passes (an array
+        subclass, a scalar that is not a Python or NumPy number, an unknown or
+        repeated keyword, a missing array, arrays that share memory, the model
+        being the residual among them) or a call the binding would reject
+        (another dtype, shape or layout): ``asp=fast`` converts, checks and
+        raises as the reference does.
+    ``"history"``, ``"stop_after_hogbom"``, ``"fused_threshold"``
+        ``record_iteration_history=True`` and ``asp_stop_after_hogbom_run=True``
+        read an exact sum of squares at every iteration or at the end of each
+        Hogbom run, and a negative ``asp_fused_threshold`` has no Hogbom runs.
+    ``"min_pixels"``
+        The planes have fewer pixels than the floor.
+    ``"no_device_run"``
+        No plane has a budget and a search region; or the call had a device
+        table, but no plane reached a Hogbom run's second point update
+        (INTEGRATION P5: most small scenes).
+    ``"device_failed"``
+        A device failure in an earlier call of the process (see Errors).
+    ``"fp_state"``
+        The calling thread's floating-point state is not the default one
+        (MXCSR flush-to-zero, denormals-are-zero or directed rounding): the
+        device never flushes, and ``asp=fast``'s bits in such a state are
+        the reference's at 1 thread (see ``astroviper._kernels.fast.aspclean``).
+    ``"device_busy"``
+        Another call holds the device (``_runtime.claim``: a call does not wait).
+    ``"self_test"``
+        The first-call self-test of the dtype failed (logged once).
+    ``"no_slot"``
+        Not one slot fits in the device memory that is free and allowed, even
+        after ``_runtime.Device.reclaim`` (logged once).
 ``"declined"``
-    The reference ran it, by the fast module's decline rule.
+    The reference ran it, by the fast module's decline rule (a value that is
+    not finite or of magnitude 2^64 or more in the PSF, the model or the
+    searched residual, or a model that overlaps the residual), which the
+    binding shared with ``asp=fast`` applies and reports.
 
 The trace line of a call that had a table also has ``init_s`` (the first use
 of CUDA, the kernels' compile or load and their self-test; about 0 later),
@@ -59,6 +92,21 @@ the steps summed over the planes), ``versions``, ``slots`` (W),
 ``device_planes``, ``device_runs`` (entries), ``device_iterations``,
 ``replays`` and ``replay_reasons`` (``uncertain``, ``nonfinite``,
 ``device_failure``), and ``upload_s``, ``step_s``, ``download_s``.
+
+Errors. A call that would run on the GPU (one that none of the routes above
+takes before the device is needed) raises, before it writes anything:
+``RuntimeError`` when CuPy, NVRTC and the CUDA headers, or a CUDA device are
+missing, when the process was forked after its parent had opened the device,
+when the CUDA driver is not loaded or the kernels do not compile;
+``ValueError`` for an invalid ``CUPY_GPU_MEMORY_LIMIT``, as ``hogbom=gpu``
+(an invalid floor raises it at every call); ``ImportError`` when
+``_aspclean_dev_ext`` is not built. A
+device failure during a call (a CUDA call that fails) replays that plane on
+the CPU from its snapshot, the call's later planes stay on the host and the
+call completes with the reference's bits; a warning is logged once, and the
+process's later calls are routed (``"device_failed"``). Any other exception
+is the reference's, raised by the binding with its message (a dtype, shape or
+layout the binding refuses, a refused control).
 
 This module also holds what the device side needs: the environment checks
 (:func:`check_environment`, :func:`require_device`), the kernels of each
@@ -125,6 +173,12 @@ ARGUMENTS, MIN_PIXELS, NO_SLOT, SELF_TEST = (
     "self_test",
 )
 NO_DEVICE_RUN, DEVICE_BUSY = "no_device_run", _runtime.DEVICE_BUSY
+HISTORY, STOP_AFTER_HOGBOM, FUSED_THRESHOLD = (
+    "history",
+    "stop_after_hogbom",
+    "fused_threshold",
+)
+DEVICE_FAILED, FP_STATE = "device_failed", "fp_state"
 
 #: The host module of asp=gpu.
 DEV_MODULE = "astroviper._kernels.fast.aspclean._aspclean_dev_ext"
@@ -138,6 +192,11 @@ _FLOATS = {np.dtype(np.float32): "float", np.dtype(np.float64): "double"}
 _logger = logging.getLogger("astroviper.kernels")
 _lock = threading.Lock()
 _self_tests = {}  # (device id, dtype) -> None (passed) or the reason it failed
+_failure = (
+    None  # an earlier call's device failure (its message): later calls are routed
+)
+_warned = set()  # the warnings logged once (their keys)
+_reports = threading.local()  # .value = (path, fields): this thread's last report
 
 
 def available():
@@ -157,7 +216,16 @@ def available():
 def dev():
     """The host module ``_aspclean_dev_ext``, imported at the first use
     (``ImportError`` when it is not built)."""
-    return importlib.import_module(DEV_MODULE)
+    try:
+        return importlib.import_module(DEV_MODULE)
+    except ModuleNotFoundError as e:
+        if e.name != DEV_MODULE:
+            raise
+        raise ImportError(
+            f"asp=gpu needs {DEV_MODULE}, which is built with the fast kernels "
+            "on Linux x86-64 only (not in this installation)",
+            name=DEV_MODULE,
+        ) from e
 
 
 def min_pixels():
@@ -497,6 +565,21 @@ class _Call(NamedTuple):
     max_iter: np.ndarray  # per plane
     workers: int  # the planes cleaned at once (the cube driver's threads)
     one_psf: bool  # every plane has the same PSF plane
+    route: str | None  # the reason its options route the call (None: none)
+
+
+def _options_route(values):
+    """The reason a call's options keep it off the device (DESIGN §9), or None:
+    the history and the stop after a Hogbom run read an exact sum of squares
+    at every iteration or at the end of each run, and a negative fused
+    threshold has no Hogbom runs."""
+    if values["record_iteration_history"]:
+        return HISTORY
+    if values["asp_stop_after_hogbom_run"]:
+        return STOP_AFTER_HOGBOM
+    if values["asp_fused_threshold"] < 0:
+        return FUSED_THRESHOLD
+    return None
 
 
 def _array(a, dtype, shape, writeable):
@@ -596,6 +679,7 @@ def _bind(entry, args, kwargs):
         max_iter,
         workers,
         psf_planes == 1,
+        _options_route(values),
     )
 
 
@@ -622,6 +706,19 @@ def _boxes(call):
     return boxes
 
 
+def _sizes(call, boxes):
+    """The buffers of one slot of the call (:func:`slot_sizes`, for its largest
+    box)."""
+    _, ny, nx = call.shape
+    return slot_sizes(
+        call.dtype,
+        ny,
+        nx,
+        box_pixels=max(b[1] for b in boxes),
+        box_rows=max(b[0] for b in boxes),
+    )
+
+
 class _Layout(NamedTuple):
     """The slots of a call: their number (W), the sizes of each one's buffers
     and whether they share one PSF buffer."""
@@ -637,15 +734,8 @@ def _layout(device, call, boxes):
     the largest box), cut to what the device memory holds (after
     :meth:`_runtime.Device.reclaim` when it does not hold them all); None when
     not one fits."""
-    _, ny, nx = call.shape
     wanted = min(call.workers, len(boxes))
-    sizes = slot_sizes(
-        call.dtype,
-        ny,
-        nx,
-        box_pixels=max(b[1] for b in boxes),
-        box_rows=max(b[0] for b in boxes),
-    )
+    sizes = _sizes(call, boxes)
     total = sum(sizes.values())
 
     def needed(w):
@@ -664,23 +754,64 @@ def _layout(device, call, boxes):
     return _Layout(w, sizes, call.one_psf and w > 1)
 
 
+def _report(path, **fields):
+    """The call's path (and trace fields) for the kernel switch, kept as this
+    thread's last report too (for :func:`_prewarm`)."""
+    report_path("asp", path, **fields)
+    _reports.value = (path, fields)
+
+
+def _warn_once(key, message, *args):
+    """Log ``message`` as a warning, once per process for ``key``."""
+    with _lock:
+        first = key not in _warned
+        _warned.add(key)
+    if first:
+        _logger.warning(message, *args)
+
+
+def _fail(message):
+    """A device failure (``message``): this call has completed on the host,
+    and the process's later calls are routed (``"device_failed"``), with one
+    warning."""
+    global _failure
+    with _lock:
+        first = _failure is None
+        if first:
+            _failure = message
+    if first:
+        _logger.warning(
+            "asp=gpu: the device failed (%s); this process's later asp=gpu calls "
+            "run on the CPU (bit for bit the same)",
+            message,
+        )
+
+
 def _routed(entry, args, kwargs, reason):
     """The call run by ``asp=fast`` (which declines what it declines)."""
-    report_path("asp", ROUTED, reason=reason)
+    _report(ROUTED, reason=reason)
     return impl("asp", entry, "fast")(*args, **kwargs)
 
 
-def _call(entry, args, kwargs):
-    floor = min_pixels()
+def _call(entry, args, kwargs, floor=None):
+    """The call by the routes of the module docstring, in their order; the
+    floor ``floor`` (None: :func:`min_pixels`)."""
+    floor = min_pixels() if floor is None else floor
     call = _bind(entry, args, kwargs)
     if call is None:
         return _routed(entry, args, kwargs, ARGUMENTS)
+    if call.route is not None:
+        return _routed(entry, args, kwargs, call.route)
     _, ny, nx = call.shape
     if ny * nx < floor:
         return _routed(entry, args, kwargs, MIN_PIXELS)
     boxes = _boxes(call)
     if not boxes:
         return _routed(entry, args, kwargs, NO_DEVICE_RUN)
+    if _failure is not None:
+        return _routed(entry, args, kwargs, DEVICE_FAILED)
+    if not dev()._fp_state_default():
+        return _routed(entry, args, kwargs, FP_STATE)
     t0 = time.perf_counter()
     device = require_device()
     with _runtime.claim(device, "asp") as held:
@@ -695,7 +826,7 @@ def _call(entry, args, kwargs):
             if k is None:
                 reason = SELF_TEST
             elif layout is None:
-                reason = NO_SLOT
+                reason = _no_slot(device, call, boxes)
             else:
                 t1 = time.perf_counter()
                 try:
@@ -708,7 +839,10 @@ def _call(entry, args, kwargs):
                     )
                 except device.cp.cuda.memory.OutOfMemoryError:
                     device.pool.free_all_blocks()
-                    reason = NO_SLOT
+                    reason = _no_slot(device, call, boxes)
+                except device.errors as e:  # the device cannot hold a table
+                    _fail(f"{type(e).__name__}: {e}")
+                    reason = DEVICE_FAILED
                 else:
                     setup_s = time.perf_counter() - t1
                     return _run(
@@ -717,10 +851,44 @@ def _call(entry, args, kwargs):
     return _routed(entry, args, kwargs, reason)
 
 
+def _no_slot(device, call, boxes):
+    """``"no_slot"``, with a warning once per process: not one slot of the call
+    fits in the device memory that is free and allowed."""
+    available, limit = device.available()
+    _warn_once(
+        NO_SLOT,
+        "asp=gpu: a device slot of %d bytes does not fit in the %d bytes of device "
+        "memory that are free and allowed (%s=%s), even after a reclaim: such calls "
+        "run on the CPU (bit for bit the same)",
+        sum(_sizes(call, boxes).values()),
+        available,
+        _runtime.LIMIT_ENV,
+        limit or "none",
+    )
+    return NO_SLOT
+
+
+def _prewarm(kwargs):
+    """The prewarm's call (``gpu/prewarm.py``): ``clean_cube`` on ``kwargs`` with
+    the floor at 0. Returns its trace fields; ``RuntimeError`` unless it ran
+    device steps (path ``"gpu"``)."""
+    _reports.value = None
+    _call("clean_cube", (), kwargs, floor=0)
+    path, fields = getattr(_reports, "value", None) or (DECLINED, {})
+    if path != GPU:
+        reason = f", {fields['reason']}" if "reason" in fields else ""
+        raise RuntimeError(
+            f"asp=gpu: the prewarm's clean_cube call did not run on the GPU ({path}{reason})"
+        )
+    return fields
+
+
 def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
     """The call on the host module with ``table`` set, then the table's
     buffers and the pool's cached blocks freed, and the trace reported (the
-    path by INTEGRATION P5: ``"gpu"`` when a plane ran device steps)."""
+    path by INTEGRATION P5: ``"gpu"`` when a plane ran device steps). A
+    device failure during the call (the host module completed it) routes
+    the process's later calls."""
     stats = None
     try:
         with table:
@@ -730,8 +898,13 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
                 stats = dev()._take_device_stats()
     finally:
         t0 = time.perf_counter()
+        if stats is not None and stats["failed"]:
+            _fail(stats["failure"] or "a CUDA call failed")
         table.close()
-        device.pool.free_all_blocks()
+        try:
+            device.pool.free_all_blocks()
+        except device.errors as e:  # after a failure: the call's results stand
+            _fail(f"{type(e).__name__}: {e}")
         free_s = time.perf_counter() - t0
         if stats is not None and not stats["declined"]:
             moved = stats["upload_s"] + stats["step_s"] + stats["download_s"]
@@ -750,6 +923,7 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
                 "download_s": stats["download_s"],
             }
             if stats["iterations"] > 0:
-                report_path("asp", GPU, **fields)
-            else:
-                report_path("asp", ROUTED, reason=NO_DEVICE_RUN, **fields)
+                _report(GPU, **fields)
+            else:  # P5 (C++ checks each plane's thread state too: "fp_state")
+                reason = FP_STATE if stats["fp_state"] else NO_DEVICE_RUN
+                _report(ROUTED, reason=reason, **fields)

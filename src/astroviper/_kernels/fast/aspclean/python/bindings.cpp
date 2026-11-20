@@ -56,6 +56,8 @@ namespace py = pybind11;
 //    use (their planes' device mode: asp_clean_fast.cpp, aspdev::PlaneDevice);
 //  * _take_device_stats: the counts of the calls made with that table since
 //    the last take (aspdev::DeviceStats), for the trace;
+//  * _fp_state_default: whether the calling thread's MXCSR lets a call use
+//    the device (aspdev::fp_state_default), for gpu/aspclean.py's route;
 //  * _device_step_check: device steps (aspdev::DeviceLink) on given arrays,
 //    returned with the host step's values: the reference's lines for the
 //    point update, peakResidualMasked and the scale-0 find_max_abs_mask_box;
@@ -317,6 +319,7 @@ py::object take_device_stats() {
     r["fp_state"] = s.fp_state;
     r["failed"] = s.failed;
     r["declined"] = s.declined;
+    r["failure"] = s.failure;
     r["upload_s"] = s.upload_s;
     r["step_s"] = s.step_s;
     r["download_s"] = s.download_s;
@@ -1345,9 +1348,13 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "entered the device), runs (entries), iterations (device steps), "
           "snapshots, replays and replay_reasons, fp_state (calls or planes "
           "that the thread's MXCSR kept on the host), failed (a device "
-          "failure), declined (a call ran the reference), and the seconds of "
-          "uploads, steps and downloads, summed over the planes; None without "
-          "a table.");
+          "failure) and failure (its message, \"\" without one), declined (a "
+          "call ran the reference), and the seconds of uploads, steps and "
+          "downloads, summed over the planes; None without a table.");
+    m.def("_fp_state_default", &aspdev::fp_state_default,
+          "Whether the calling thread's floating-point state is the default "
+          "one (MXCSR: flush-to-zero, denormals-are-zero and the rounding bits "
+          "clear), which a call needs to use the device.");
     m.def("_device_step_check", &device_check::step_check,
           "Tests: the point updates of the components at positions[s] (i, j) "
           "with the factors factors[s] on a copy of residual, on the device "
