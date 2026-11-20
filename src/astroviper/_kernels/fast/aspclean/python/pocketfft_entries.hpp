@@ -16,6 +16,16 @@
 //    order they run ("factor", "in", "out": 0 the line, 1 its scratch) and
 //    the "result" buffer.
 //  * _pocketfft_constants(): the pass constants by name.
+//  * _pocketfft_column_schedule(n, forward, in_place=False): the launches of
+//    the device's complex column engine for lines of length n
+//    (pocketfft_plans::column_schedule), as a dict: "n", "forward",
+//    "in_place", "uses_scratch", per launch "kernel" (a list of name
+//    expressions), "factor", "ip", "l1", "ido", "tw", "src", "dst" (0 the
+//    input, 1 the output, 2 the scratch), "scale" (0 never, 1 unless fct is
+//    1, 2 always) and "items" (threads per column), and the plan's complex
+//    "twiddles". ValueError for a length that stays on the host.
+//  * _pocketfft_column_kernels(): the name expressions of the column engine's
+//    kernels.
 //  * _pocketfft_lines(kind, x, fct, n=0): pocketfft::r2c, c2r or c2c (kind
 //    "r2c", "c2r", "c2c_forward", "c2c_backward") along the rows of the 2-D
 //    array x with the factor fct, at one thread: r2c takes float64 [L][n] to
@@ -114,6 +124,40 @@ inline py::dict constants() {
     py::dict d;
     for (const pocketfft_plans::PassConstant& c : pocketfft_plans::kPassConstants) d[c.name] = c.value;
     return d;
+}
+
+inline py::dict column_schedule(std::size_t n, bool forward, bool in_place) {
+    using pocketfft_plans::ColumnLaunch;
+    const pocketfft_plans::Plan p = pocketfft_plans::make_plan(n, false);
+    const pocketfft_plans::ColumnSchedule s = pocketfft_plans::column_schedule(p, forward, in_place);
+    py::dict d;
+    d["n"] = s.n;
+    d["forward"] = s.forward;
+    d["in_place"] = s.in_place;
+    d["uses_scratch"] = s.uses_scratch;
+    py::list kernels;
+    for (const ColumnLaunch& l : s.launches) kernels.append(l.kernel);
+    d["kernel"] = kernels;
+    const auto& ls = s.launches;
+    d["factor"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.factor; });
+    d["ip"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.ip; });
+    d["l1"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.l1; });
+    d["ido"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.ido; });
+    d["tw"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.tw; });
+    d["src"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return std::size_t(l.src); });
+    d["dst"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return std::size_t(l.dst); });
+    d["scale"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return std::size_t(l.scale); });
+    d["items"] = int_array<ColumnLaunch>(ls, [](const ColumnLaunch& l) { return l.items; });
+    py::array_t<cd> table(static_cast<py::ssize_t>(p.twsize));
+    if (p.twsize) std::memcpy(table.mutable_data(), p.table.data(), p.twsize * sizeof(cd));
+    d["twiddles"] = table;
+    return d;
+}
+
+inline py::list column_kernels() {
+    py::list names;
+    for (const std::string& name : pocketfft_plans::column_kernels()) names.append(name);
+    return names;
 }
 
 inline py::array lines(const std::string& kind, const py::array& x, double fct, std::size_t n) {
@@ -226,6 +270,12 @@ inline void add_pocketfft_entries(pybind11::module_& m) {
           py::arg("n"), py::arg("real"));
     m.def("_pocketfft_constants", &pocketfft_entries::constants,
           "The pass constants of pocketfft by name (test entry of asp=gpu).");
+    m.def("_pocketfft_column_schedule", &pocketfft_entries::column_schedule,
+          "The launches of the exact GPU port's complex column engine for lines of "
+          "length n (test entry of asp=gpu).",
+          py::arg("n"), py::arg("forward"), py::arg("in_place") = false);
+    m.def("_pocketfft_column_kernels", &pocketfft_entries::column_kernels,
+          "The name expressions of the column engine's kernels (test entry of asp=gpu).");
     m.def("_pocketfft_lines", &pocketfft_entries::lines,
           "pocketfft::r2c, c2r or c2c of the reference's header along the rows "
           "of x, at one thread (test oracle of asp=gpu).",

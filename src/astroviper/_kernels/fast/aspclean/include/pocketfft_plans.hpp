@@ -40,13 +40,16 @@
 //  * supported: the plan runs on the device, it is FFTPACK with every factor
 //    at most 11 (passes 2, 3, 4, 5, 7, 8, 11; radf/radb 2, 3, 4, 5 and
 //    radfg/radbg for 7 and 11): the 11-smooth lengths, none of which takes
-//    Bluestein. Other lines stay on the host.
+//    Bluestein. Other lines stay on the host;
+//  * the launch schedule of the device's complex column engine
+//    (column_schedule, at the end).
 // The device transforms are tested bit for bit against the header's own
 // (tests/unit/kernels/test_pocketfft_gpu.py, T14-T15), which proves these
 // tables bit for bit.
 
 #include <cstddef>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -387,6 +390,141 @@ inline Plan make_plan(std::size_t n, bool real) {
     for (const Factor& f : p.factors)
         if (f.ip > 11) p.supported = false;
     return p;
+}
+
+// ---------------------------------------------------------------------------
+// The column schedule of the complex engine (gpu/cuda/pocketfft_exact.cu,
+// part 1): the kernel launches that transform the m columns of a C-ordered
+// [n][m] complex128 array (element e of column c at e * m + c) as
+// cfftp::pass_all transforms a line (forward or backward, with a factor fct),
+// the same launches for every m. The test executor
+// (tests/unit/kernels/pocketfft_exact_driver.py) and asp=gpu's C++ executor
+// run them as listed, each launch over m * items threads.
+//  * A pass: pocketfft_col_pass<ip, fwd> reads the buffer src and writes the
+//    buffer dst (never src), with the factor's ip, l1, ido and twiddles (at
+//    offset tw of the plan's complex table).
+//  * The final step: pocketfft_col_final, dst = src * fct, or the copy.
+//  * scale: whether a launch multiplies what it stores by fct. kScaleUnlessOne
+//    is pass_all's final ch[i]*fct and c[i] *= fct, done when fct != 1 (the
+//    executor tests fct != 1. as the header does); kScaleAlways is the length-1
+//    case, c[0] *= fct whatever fct. On the last pass it multiplies the value
+//    that the pass would store, which is the value pass_all multiplies: the
+//    same bits.
+// Out of place (in_place false), the input buffer kColumnsIn is read, never
+// written: the passes alternate between kColumnsOut and kColumnsScratch so that
+// the last one writes kColumnsOut, and the final multiply is fused into it; a
+// length-1 line is one final step from kColumnsIn to kColumnsOut. In place,
+// the data are in kColumnsOut and the passes use the header's own buffers (the
+// line kColumnsOut, its scratch kColumnsScratch, Plan::forward/backward); a
+// result left in the scratch is copied back by the final step (c[i] =
+// ch[i]*fct or the copy), one in the line gets the multiply fused into the
+// last pass; a length-1 line is the final step in place.
+// Only supported plans have a schedule (std::invalid_argument otherwise: the
+// line stays on the host).
+// ---------------------------------------------------------------------------
+
+inline constexpr int kColumnsIn = 0;
+inline constexpr int kColumnsOut = 1;
+inline constexpr int kColumnsScratch = 2;
+
+inline constexpr int kScaleNever = 0;
+inline constexpr int kScaleUnlessOne = 1;
+inline constexpr int kScaleAlways = 2;
+
+inline constexpr std::size_t kComplexPasses[] = {2, 3, 4, 5, 7, 8, 11};
+inline constexpr const char* kColumnFinalKernel = "pocketfft_col_final";
+
+// The name expression of a pass kernel of pocketfft_exact.cu.
+inline std::string column_pass_kernel(std::size_t ip, bool forward) {
+    return "pocketfft_col_pass<" + std::to_string(ip) + ", " + (forward ? "true" : "false") + ">";
+}
+
+// Every kernel of the column engine: the passes forward, then backward, then
+// the final step.
+inline std::vector<std::string> column_kernels() {
+    std::vector<std::string> names;
+    for (bool forward : {true, false})
+        for (std::size_t ip : kComplexPasses) names.push_back(column_pass_kernel(ip, forward));
+    names.push_back(kColumnFinalKernel);
+    return names;
+}
+
+struct ColumnLaunch {
+    std::string kernel;      // the name expression
+    std::size_t factor = 0;  // a pass: its factor in Plan::factors; the final step: factors.size()
+    std::size_t ip = 0, l1 = 0, ido = 0, tw = 0;  // a pass's factor (0 for the final step)
+    int src = kColumnsIn, dst = kColumnsOut;
+    int scale = kScaleNever;
+    std::size_t items = 0;  // threads per column: l1 * ido for a pass, n for the final step
+};
+
+struct ColumnSchedule {
+    std::size_t n = 0;
+    bool forward = true, in_place = false;
+    bool uses_scratch = false;
+    std::vector<ColumnLaunch> launches;
+};
+
+inline ColumnSchedule column_schedule(const Plan& p, bool forward, bool in_place) {
+    if (p.real) throw std::invalid_argument("a column schedule needs a complex (cfftp) plan");
+    if (!p.supported)
+        throw std::invalid_argument("no column schedule for length " + std::to_string(p.n) +
+                                    ": its plan is not FFTPACK with factors of at most 11 (host only)");
+    ColumnSchedule s;
+    s.n = p.n;
+    s.forward = forward;
+    s.in_place = in_place;
+    const Execution& e = forward ? p.forward : p.backward;
+    const std::size_t count = e.steps.size();
+    auto pass = [&](std::size_t k, int src, int dst, int scale) {
+        const Factor& f = p.factors[e.steps[k].factor];
+        ColumnLaunch l;
+        l.kernel = column_pass_kernel(f.ip, forward);
+        l.factor = e.steps[k].factor;
+        l.ip = f.ip;
+        l.l1 = f.l1;
+        l.ido = f.ido;
+        l.tw = f.tw;
+        l.src = src;
+        l.dst = dst;
+        l.scale = scale;
+        l.items = f.l1 * f.ido;
+        s.launches.push_back(l);
+    };
+    auto final_step = [&](int src, int scale) {
+        ColumnLaunch l;
+        l.kernel = kColumnFinalKernel;
+        l.factor = p.factors.size();
+        l.src = src;
+        l.dst = kColumnsOut;
+        l.scale = scale;
+        l.items = p.n;
+        s.launches.push_back(l);
+    };
+    if (count == 0) {  // length 1: c[0] *= fct
+        final_step(in_place ? kColumnsOut : kColumnsIn, kScaleAlways);
+    } else if (!in_place) {
+        int src = kColumnsIn;
+        for (std::size_t k = 0; k < count; ++k) {
+            const int dst = (count - 1 - k) % 2 == 0 ? kColumnsOut : kColumnsScratch;
+            pass(k, src, dst, k + 1 == count ? kScaleUnlessOne : kScaleNever);
+            src = dst;
+        }
+    } else {
+        auto buffer = [](int b) { return b == kLine ? kColumnsOut : kColumnsScratch; };
+        for (std::size_t k = 0; k < count; ++k) {
+            const Step& step = e.steps[k];
+            const bool fused = k + 1 == count && e.result == kLine;
+            pass(k, buffer(step.in), buffer(step.out), fused ? kScaleUnlessOne : kScaleNever);
+        }
+        if (e.result == kScratch) final_step(kColumnsScratch, kScaleUnlessOne);
+    }
+    for (const ColumnLaunch& l : s.launches) {
+        if (l.src == kColumnsScratch || l.dst == kColumnsScratch) s.uses_scratch = true;
+        if (l.factor < p.factors.size() && l.src == l.dst)
+            throw std::logic_error("a column pass would read and write one buffer");
+    }
+    return s;
 }
 
 }  // namespace pocketfft_plans

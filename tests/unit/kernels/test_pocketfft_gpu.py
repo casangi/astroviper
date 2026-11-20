@@ -44,16 +44,44 @@ Host part (no GPU):
   c2c of the columns of the r2c rows and ``irfft2_half`` the c2r rows (factor
   1/(nx ny)) of the backward c2c columns, at 1 and 4 threads, on shapes with
   Bluestein, passg and radfg lengths and values with signed zeros, subnormals and
-  +-2^1000; the entries check their arguments and do not write their inputs.
+  +-2^1000; the entries check their arguments and do not write their inputs;
+* the column schedule of the complex engine (``_pocketfft_column_schedule``): for
+  every supported length, both directions, out of place and in place, the launches
+  are ``pass_all``'s passes in order (kernel, factor, l1, ido, twiddle offset) with
+  the buffers and the final multiply of an independent transcription of the rule
+  (out of place: the input is never written, the last pass writes the output and
+  multiplies; in place: the header's buffers, the final copy when the result is in
+  the scratch); no pass reads the buffer it writes; other lengths raise.
+
+Device part (T14, complex; skipped without a GPU, the PTX audit without NVRTC):
+
+* the device's pass constants are the host's, bit for bit;
+* T14, c2c forward and backward: every supported length 1-8192 (483) and 6400 and
+  9000, on 8 columns (random, a +-0 pattern, subnormals, +-2^1000, impulses at 0
+  and at a random index, a constant, values of exponents -300 to 300), with fct 1
+  and 1/(n m), out of place and in place, against ``_pocketfft_lines`` (the
+  reference header's c2c at one thread): 0 differing uint64 words (the counts are
+  recorded as junit properties); out of place the input is not written; other
+  column counts (1, 3, 37) bitwise too, and 4096 columns of parts -1, -0, +0 and +1
+  (exact cancellations: zeros of both signs) on lengths of one to four passes;
+* the PTX audit (``ptx_audit``) of every kernel of ``pocketfft_exact.cu`` at
+  compute 75, 86, 100 and 120: no ``.ftz``, no fma, mad, neg, abs, min, max, div
+  or rcp, every add, sub and mul ``.rn``, no float conversion; NVRTC's time is
+  recorded.
 """
 
 import functools
 import math
+import time
 from decimal import Decimal
 from fractions import Fraction
 
 import numpy as np
 import pytest
+
+from astroviper._kernels.gpu import _runtime
+from tests.unit.kernels import pocketfft_exact_driver as driver
+from tests.unit.kernels import ptx_audit
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
@@ -755,3 +783,276 @@ def test_the_entries_check_their_arguments():
     for kind in KINDS:  # no line, nothing to transform
         empty = np.zeros((0, 8), np.float64 if kind == "r2c" else np.complex128)
         assert lines(kind, empty, 1.0, 14 if kind == "c2r" else 0).shape[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# The column schedule (host)
+# ---------------------------------------------------------------------------
+
+#: The lengths of the complex engine's tests: the supported lengths and two longer.
+COLUMN_LENGTHS = [*SMOOTH, 6400, 9000]
+IN, OUT, SCRATCH = driver.IN, driver.OUT, driver.SCRATCH
+
+
+def test_the_column_kernels():
+    names = ext._pocketfft_column_kernels()
+    passes = [
+        f"pocketfft_col_pass<{ip}, {fwd}>"
+        for fwd in ("true", "false")
+        for ip in COMPLEX_PASSES
+    ]
+    assert names == [*passes, "pocketfft_col_final"]
+    assert driver.kernel_names(ext) == (*names, driver.CONSTANTS_KERNEL)
+
+
+def expected_column_launches(p, forward, in_place):
+    """The rule of ``column_schedule``, transcribed: (kernel, factor, ip, l1, ido,
+    tw, src, dst, scale, items) per launch, from the plan's execution order."""
+    n, e = p["n"], p["forward" if forward else "backward"]
+    columns = (e["factor"].tolist(), e["in"].tolist(), e["out"].tolist())
+    steps = list(zip(*columns, strict=True))
+    final = "pocketfft_col_final"
+    if not steps:  # c[0] *= fct
+        src = OUT if in_place else IN
+        return [(final, 0, 0, 0, 0, 0, src, OUT, driver.SCALE_ALWAYS, n)]
+    count = len(steps)
+    if in_place:  # the header's buffers: the line is OUT, its scratch SCRATCH
+        srcs = [OUT if i == 0 else SCRATCH for _, i, _ in steps]
+        dsts = [OUT if o == 0 else SCRATCH for _, _, o in steps]
+        fused = e["result"] == 0
+    else:  # the last pass writes OUT
+        dsts = [OUT if (count - 1 - j) % 2 == 0 else SCRATCH for j in range(count)]
+        srcs = [IN, *dsts[:-1]]
+        fused = True
+    scales = [driver.SCALE_NEVER] * count
+    if fused:
+        scales[-1] = driver.SCALE_UNLESS_ONE
+    launches = []
+    for (k, _, _), src, dst, scale in zip(steps, srcs, dsts, scales, strict=True):
+        ip, l1, ido = (int(p[key][k]) for key in ("factors", "l1", "ido"))
+        kernel = f"pocketfft_col_pass<{ip}, {'true' if forward else 'false'}>"
+        tw = int(p["tw_offset"][k])
+        launches.append((kernel, k, ip, l1, ido, tw, src, dst, scale, l1 * ido))
+    if not fused:  # c[i] = ch[i]*fct, or the copy
+        launches.append(
+            (final, count, 0, 0, 0, 0, SCRATCH, OUT, driver.SCALE_UNLESS_ONE, n)
+        )
+    return launches
+
+
+def test_the_column_schedule():
+    keys = ("factor", "ip", "l1", "ido", "tw", "src", "dst", "scale", "items")
+    for n in COLUMN_LENGTHS:
+        p = plan(n, False)
+        for forward in (True, False):
+            for in_place in (False, True):
+                s = ext._pocketfft_column_schedule(n, forward, in_place)
+                assert (s["n"], s["forward"], s["in_place"]) == (n, forward, in_place)
+                columns = [s["kernel"], *(s[key].tolist() for key in keys)]
+                got = list(zip(*columns, strict=True))
+                assert got == expected_column_launches(p, forward, in_place), n
+                buffers = {b for launch in got for b in launch[6:8]}
+                assert s["uses_scratch"] == (SCRATCH in buffers)
+                assert differing_words(s["twiddles"], p["twiddles"]) == 0
+                for launch in got:
+                    if launch[2]:  # a pass reads one buffer and writes another
+                        assert launch[6] != launch[7], (n, launch)
+                    assert launch[7] != IN, (n, launch)  # the input is not written
+                    assert IN not in launch[6:8] or not in_place
+                    assert launch[0] in driver.kernel_names(ext)
+                assert got[-1][7] == OUT
+
+
+def test_the_column_schedule_of_a_few_lengths():
+    # 1: the length-1 case, c[0] *= fct whatever fct
+    s = ext._pocketfft_column_schedule(1, True)
+    assert s["kernel"] == ["pocketfft_col_final"] and s["scale"].tolist() == [2]
+    assert not s["uses_scratch"]
+    # 8: one pass, from the input straight to the output, with the multiply
+    s = ext._pocketfft_column_schedule(8, False)
+    assert s["kernel"] == ["pocketfft_col_pass<8, false>"]
+    buffers = (s["src"].tolist(), s["dst"].tolist(), s["scale"].tolist())
+    assert buffers == ([0], [1], [1])
+    # 8 in place: the pass leaves its result in the scratch; the final copy
+    s = ext._pocketfft_column_schedule(8, True, True)
+    assert s["kernel"] == ["pocketfft_col_pass<8, true>", "pocketfft_col_final"]
+    assert s["src"].tolist() == [1, 2] and s["dst"].tolist() == [2, 1]
+    # 2048 = 8 8 8 4: out of place the passes write SCRATCH, OUT, SCRATCH, OUT
+    s = ext._pocketfft_column_schedule(2048, True)
+    assert s["ip"].tolist() == [8, 8, 8, 4] and s["dst"].tolist() == [2, 1, 2, 1]
+    assert s["src"].tolist() == [0, 2, 1, 2] and s["scale"].tolist() == [0, 0, 0, 1]
+
+
+@pytest.mark.parametrize("n", [13, 26, 89, 2017, 8191, 15015])
+def test_lengths_off_the_device_have_no_column_schedule(n):
+    with pytest.raises(ValueError, match="host only"):
+        ext._pocketfft_column_schedule(n, True)
+
+
+# ---------------------------------------------------------------------------
+# The device engine (GPU): T14 for c2c
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def record(request, record_testsuite_property):
+    """record(key, value): a measured value of this test, as the junit property
+    ``<test name>.<key>`` of the test suite (pytest's per-test properties are not
+    kept by the xunit2 format)."""
+    return lambda key, value: record_testsuite_property(
+        f"{request.node.name}.{key}", value
+    )
+
+
+@pytest.fixture(scope="module")
+def engine():
+    try:
+        device = _runtime.require_device()
+    except RuntimeError as e:
+        pytest.skip(f"no GPU: {e}")
+    return driver.Engine(device, ext)
+
+
+def test_the_device_constants_are_the_hosts(engine, record):
+    # the module compile (NVRTC, or CuPy's cache) of the engine fixture
+    record("module_s", round(engine.compile_s, 3))
+    host = ext._pocketfft_constants()
+    got = engine.constants()
+    assert set(got) == {name for name in host if name.startswith("pass")}
+    assert {name: float.hex(v) for name, v in got.items()} == {
+        name: float.hex(host[name]) for name in got
+    }
+
+
+def t14_columns(rng, n):
+    """T14's 8 columns of length n, a [n][8] complex128 array: random normal, a
+    pattern of +0 and -0, subnormals, +-2^1000, an impulse at 0, one at a random
+    index, a constant, and random values of exponents -300 to 300."""
+    x = np.zeros((n, 8), np.complex128)
+    x[:, 0] = complex_of(rng.standard_normal(n), rng.standard_normal(n))
+    signs = rng.random((2, n)) < 0.5
+    x[:, 1] = complex_of(np.where(signs[0], -0.0, 0.0), np.where(signs[1], -0.0, 0.0))
+    tiny = rng.integers(-1000, 1001, (2, n)) * 5e-324
+    x[:, 2] = complex_of(tiny[0], tiny[1])
+    big = np.where(rng.random((2, n)) < 0.5, -1.0, 1.0) * 2.0**1000
+    x[:, 3] = complex_of(big[0], rng.permutation(big[1]))
+    x[0, 4] = complex(1.5, -0.25)
+    x[rng.integers(n), 5] = complex(-0.75, 2.0)
+    x[:, 6] = complex(0.3, -1.1)
+    scale = 2.0 ** rng.integers(-300, 301, (2, n)).astype(np.float64)
+    wide = rng.standard_normal((2, n)) * scale
+    x[:, 7] = complex_of(wide[0], wide[1])
+    return x
+
+
+FACTORS = {
+    "fct_1": lambda n, m: 1.0,
+    "fct_1_over_nm": lambda n, m: 1.0 / (float(n) * float(m)),
+}
+
+
+@pytest.mark.parametrize("in_place", [False, True], ids=["out_of_place", "in_place"])
+@pytest.mark.parametrize("factor", sorted(FACTORS))
+@pytest.mark.parametrize("direction", ["forward", "backward"])
+def test_t14_c2c_columns_are_pocketffts(engine, direction, factor, in_place, record):
+    forward = direction == "forward"
+    words = differing = 0
+    bad = []
+    for n in COLUMN_LENGTHS:
+        x = t14_columns(np.random.default_rng([n, forward]), n)
+        fct = FACTORS[factor](n, x.shape[1])
+        want = ext._pocketfft_lines(f"c2c_{direction}", np.ascontiguousarray(x.T), fct)
+        keep = []
+        got = engine.c2c_columns(x, forward, fct, in_place, keep=keep)
+        d = differing_words(np.ascontiguousarray(got.T), want)
+        if not in_place:
+            assert differing_words(keep[0], x) == 0, n  # the input is not written
+        words += 2 * got.size
+        differing += d
+        if d:
+            bad.append((n, d))
+    record("lengths", len(COLUMN_LENGTHS))
+    record("words", words)
+    record("differing_words", differing)
+    assert bad == []
+    assert differing == 0
+
+
+@pytest.mark.parametrize("m", [1, 3, 37])
+def test_any_column_count_is_pocketffts(engine, m, record):
+    words = differing = 0
+    for n in (1, 2, 3, 7, 64, 77, 1323, 6534, 8192):
+        rng = np.random.default_rng([n, m])
+        x = complex_of(rng.standard_normal((n, m)), rng.standard_normal((n, m)))
+        x[rng.random((n, m)) < 0.1] = complex(-0.0, 0.0)
+        for direction in ("forward", "backward"):
+            for fct in (1.0, 0.375):
+                want = ext._pocketfft_lines(
+                    f"c2c_{direction}", np.ascontiguousarray(x.T), fct
+                )
+                got = engine.c2c_columns(x, direction == "forward", fct)
+                words += 2 * got.size
+                differing += differing_words(np.ascontiguousarray(got.T), want)
+    record("words", words)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+def zero_sign_columns(rng, n, m):
+    """m columns of length n whose parts are -1, -0, +0 or +1: sums cancel exactly
+    and give zeros of both signs, which only the header's own operations (sign
+    flips on the bits, its order of operands) give the same signs."""
+    parts = np.array([-1.0, -0.0, 0.0, 1.0])
+    return complex_of(
+        parts[rng.integers(4, size=(n, m))], parts[rng.integers(4, size=(n, m))]
+    )
+
+
+#: Lengths of one pass of each radix (the i = 0 butterflies), and of two to four
+#: passes (i > 0, the twiddled butterflies, and the order of the passes).
+ZERO_SIGN_LENGTHS = (2, 3, 4, 5, 7, 8, 11, 16, 24, 40, 56, 64, 77, 88, 121, 1000)
+
+
+@pytest.mark.parametrize("n", ZERO_SIGN_LENGTHS)
+def test_zeros_get_the_headers_signs(engine, n, record):
+    x = zero_sign_columns(np.random.default_rng([n, 0]), n, 4096 if n <= 121 else 256)
+    lines = np.ascontiguousarray(x.T)
+    words = differing = 0
+    for direction in ("forward", "backward"):
+        for fct, in_place in ((1.0, False), (0.5, True)):
+            want = ext._pocketfft_lines(f"c2c_{direction}", lines, fct)
+            got = engine.c2c_columns(x, direction == "forward", fct, in_place)
+            words += 2 * got.size
+            differing += differing_words(np.ascontiguousarray(got.T), want)
+    record("words", words)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+def test_the_engine_checks_its_input(engine):
+    with pytest.raises(ValueError, match="complex128"):
+        engine.c2c_columns(np.zeros((8, 2)), True, 1.0)
+    with pytest.raises(ValueError, match="C-ordered"):
+        engine.c2c_columns(np.zeros((2, 8), np.complex128).T, True, 1.0)
+    with pytest.raises(ValueError, match="host only"):
+        engine.c2c_columns(np.zeros((13, 2), np.complex128), True, 1.0)
+    empty = np.zeros((16, 0), np.complex128)
+    assert engine.c2c_columns(empty, True, 1.0).shape == (16, 0)
+
+
+# ---------------------------------------------------------------------------
+# The PTX audit (NVRTC, no device)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_engine_ptx_is_exact(arch, record):
+    names = driver.kernel_names(ext)
+    t0 = time.perf_counter()
+    ptx = ptx_audit.module_ptx(driver.SOURCE, names, arch, prelude=driver.PRELUDE)
+    record("nvrtc_s", round(time.perf_counter() - t0, 3))
+    assert ptx.count(".entry ") == len(names)
+    assert ptx_audit.violations(ptx, cvt=()) == []
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "sub.rn.f64", "mul.rn.f64"} <= ops
+    record("float_ops", " ".join(sorted(ops)))
