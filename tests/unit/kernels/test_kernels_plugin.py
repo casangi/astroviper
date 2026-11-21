@@ -394,11 +394,11 @@ def test_the_worker_preload_is_a_script_that_installs_the_value(tmp_path):
     script = kernels_plugin._preload_script(value)
     # Dask runs a preload with a space in it as script text, not as a module.
     assert " " in script and not script.endswith(".py")
-    (call,) = [
+    (call,) = (
         node
         for node in ast.walk(ast.parse(script))
         if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "install"
-    ]
+    )
     assert ast.literal_eval(call.args[0]) == value
     assert repr(str(ROOT.resolve())) in script
 
