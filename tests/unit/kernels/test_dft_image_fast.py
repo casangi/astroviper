@@ -35,15 +35,35 @@ its mode ``"R"`` (``test_dft_image_twin.py``). Small inputs only.
   mode.
 * ``bind``, the constants, ``_pack`` (the reference's stored samples),
   ``_image_part`` (any partition of the rows into parts starting on a
-  reference tile is the whole call), misaligned inputs and outputs, the GIL,
-  the vector ``cos_sin_of_turns`` (the reference's bits), and the sources:
-  no truncated series and no environment read.
+  reference tile is the whole call, every one for three cases of at most 20
+  rows), misaligned and pickled inputs and outputs, two concurrent calls,
+  keyword and positional calls, the default thread count, a call without a
+  valid sample, the GIL, the vector ``cos_sin_of_turns`` (the reference's
+  bits), and the sources: no truncated series, no environment read, the
+  module's own namespace and only the fast dft's three read-only files.
+* Accuracy (C-I4 of dft-image-fast DESIGN 2.2, ``oracles_image.ir_bound``):
+  engine IR and the reference meet the bound on the accuracy cases (small
+  angle as A3, |u l| of 6 turns, mixed small angle and full phase, a wide
+  field, 2.2e7-turn phases, a 6,000-sample chain, pixels near the horizon, a
+  prior image) at the four image dtypes, and the uv sampling; engine IR's
+  output with one value scaled by 1 + 1e-9, the twin with its small-angle
+  series cut to first order, and the twin with n - 1 off by one ulp of n at
+  |w (n - 1)| of 1e3 turns fail it.
+* Full-phase terms are ``dft_predict``'s: one sample of value 1 imaged at a
+  pixel q is n_q times the visibility the reference predicts from a model
+  n_q at q, conjugated, bit for bit.
+* The interface of the GPU imager (``decide``, ``_pack``, ``_image_part``,
+  the re-exports) and a subprocess importing the module and making a call
+  without importing CuPy.
 """
 
+import dataclasses
 import json
+import pickle
 import re
 import sys
 import threading
+import zlib
 from functools import cache
 from pathlib import Path
 
@@ -56,6 +76,7 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
 )
 from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import dft_image_twin as twin
+from tests.unit.kernels import oracles, oracles_image
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
@@ -834,6 +855,451 @@ def test_the_gil_is_released_during_a_call():
     assert during and done.is_set()
 
 
+def _check_twin(name, call, label):
+    """The call's outputs are ``ir_twin("P")``'s on the corpus case ``name``."""
+    twin_image, twin_normalization, _ = _twin_p(name)
+    image, normalization = _outputs(call)
+    assert _same_bits(image, twin_image), label
+    assert _same_bits(normalization, twin_normalization), label
+
+
+def test_two_concurrent_calls_on_two_images():
+    """Two Python threads call the entry at once (the GIL released), each on
+    its own image with 2 threads of its own: each gets its own bits."""
+    names = ["shape_64x64", "shape_33x17"]
+
+    def image(barrier, paths, i, call, isa):
+        barrier.wait()
+        paths[i] = _fast_path(call, isa)
+
+    for round_ in range(3):
+        calls = [cases.case(n).replace(processing_function_threads=2) for n in names]
+        barrier = threading.Barrier(len(calls))
+        paths = [None] * len(calls)
+        threads = [
+            threading.Thread(
+                target=image,
+                args=(barrier, paths, i, call, ISAS[(i + round_) % len(ISAS)]),
+            )
+            for i, call in enumerate(calls)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert paths == ["I", "I"]
+        for name, call in zip(names, calls, strict=True):
+            _check_twin(name, call, (name, round_))
+
+
+def _repickled(array):
+    """``array`` through pickle protocol 5, its buffer received at an odd
+    address (as Dask's deserialised frames): writable and misaligned."""
+    buffers = []
+    data = pickle.dumps(array, protocol=5, buffer_callback=buffers.append)
+    views = []
+    for buffer in buffers:
+        raw = buffer.raw()
+        store = bytearray(raw.nbytes + 1)
+        store[1:] = raw
+        views.append(memoryview(store)[1:])
+    return pickle.loads(data, buffers=views)
+
+
+@pytest.mark.parametrize("name", ["complex64_mixed", "uv_float32_true", "planes_2x3"])
+def test_pickled_arrays_are_written_in_place(name):
+    for isa in ISAS:
+        call = cases.case(name)
+        values = {
+            k: _repickled(v) if isinstance(v, np.ndarray) else v
+            for k, v in call.values.items()
+        }
+        for k, v in values.items():
+            if isinstance(v, np.ndarray):
+                assert v.flags.writeable and not v.flags.aligned, k
+                assert v.tobytes() == call.values[k].tobytes(), k
+        call = call.replace(**values)
+        image, normalization = values["image"], values["normalization"]
+        assert _fast_path(call, isa) == "I"
+        assert call.values["image"] is image
+        assert call.values["normalization"] is normalization
+        _check_twin(name, call, (name, isa))
+
+
+@pytest.mark.parametrize("name", ["complex64_mixed", "uv_float64_mixed", "planes_2x3"])
+def test_keyword_and_positional_calls_give_the_same_bits(name):
+    """By position but the thread count (the corpus' form), every argument by
+    name, the first three by position, and every argument by position."""
+    count = len(cases.PARAMETERS[cases.case(name).entry])
+    for positional in (None, 0, 3, count):
+        for isa in ISAS:
+            call = dataclasses.replace(cases.case(name), positional=positional)
+            if positional is not None:
+                assert len(call.args) == positional
+            assert _fast_path(call, isa) == "I"
+            _check_twin(name, call, (name, positional, isa))
+        call = dataclasses.replace(cases.case(name), positional=positional)
+        _run(call, fast.bind(call.entry))
+        _check_twin(name, call, (name, positional, "public"))
+
+
+def test_the_default_thread_count_is_the_references():
+    """A call without ``processing_function_threads`` (pybind11's default, 1,
+    as the reference's binding has it) and one with 1 give the same bits and
+    the same decision."""
+    name = "threads_default"
+    call = cases.case(name)
+    assert "processing_function_threads" not in call.values
+    named = cases.named(call.entry, call.args, call.kwargs)
+    assert (
+        named["processing_function_threads"]
+        == 1
+        == cases.DEFAULTS["processing_function_threads"]
+    )
+    explicit = cases.case(name).replace(processing_function_threads=1)
+    decided = fast.decide(call.entry, *call.args, **call.kwargs)
+    assert decided == fast.decide(explicit.entry, *explicit.args, **explicit.kwargs)
+    for run in (call, explicit):
+        assert _fast_path(run) == "I"
+        _check_twin(name, run, run.kwargs)
+    call = cases.case(name)
+    _run(call, fast.bind(call.entry))
+    _check_twin(name, call, "public")
+
+
+@pytest.mark.parametrize("entry", cases.ENTRIES)
+def test_a_call_without_a_valid_sample_takes_engine_ir_and_writes_nothing(entry):
+    """Every weight NaN or zero: the call is taken (``"I"``) and, as in the
+    reference, nothing is written, image or normalization."""
+    options = dict(entry=entry, dtype="float64", w="mixed", prior="random")
+    options |= dict(edits=("no_valid_sample",), seed=31)
+    ref_call = cases.synth(**options)
+    before = _outputs(ref_call)
+    _run(ref_call, getattr(reference, entry))
+    assert all(
+        _same_bits(a, b) for a, b in zip(_outputs(ref_call), before, strict=True)
+    )
+    for isa in ISAS:
+        call = cases.synth(**options)
+        path, info = fast.decide(entry, *call.args, **call.kwargs)
+        assert (path, info["samples"], info["planes_with_samples"]) == ("I", 0, 0)
+        assert _fast_path(call, isa) == "I"
+        assert all(
+            _same_bits(a, b) for a, b in zip(_outputs(call), before, strict=True)
+        )
+
+
+#: Cases of at most 20 rows (5 reference row tiles) whose every partition into
+#: parts of whole row tiles is run (PP 3.3, A P21).
+EVERY_PARTITION = ["shape_20x70", "shape_17x200", "uv_planes"]
+
+
+@pytest.mark.parametrize("name", EVERY_PARTITION)
+def test_every_partition_into_4_row_parts_is_the_whole_call(name):
+    """``_image_part(engine="I")`` on every subset of the cuts between the
+    reference's row tiles (the parts in order, or in reverse order every
+    other time; the part at row 0 writes the normalization; the instruction
+    set alternating): the whole call's bits, ``ir_twin("P")``'s."""
+    twin_image, _, _ = _twin_p(name)
+    n_l = twin_image.shape[3]
+    starts = list(range(4, n_l, 4))
+    assert n_l <= 20 and len(starts) >= 2
+    for subset in range(2 ** len(starts)):
+        cuts = [s for i, s in enumerate(starts) if subset >> i & 1]
+        bounds = [0, *cuts, n_l]
+        parts = list(zip(bounds[:-1], bounds[1:], strict=True))
+        call = cases.case(name)
+        for i, (r0, r1) in enumerate(parts if subset % 2 == 0 else parts[::-1]):
+            with np.errstate(all="ignore"):
+                path = fast._image_part(
+                    call.entry,
+                    *call.args,
+                    rows=(r0, r1),
+                    write_normalization=r0 == 0,
+                    engine="I",
+                    isa=ISAS[i % len(ISAS)],
+                    **call.kwargs,
+                )
+            assert path == "I", parts
+        _check_twin(name, call, parts)
+
+
+# ------------------------------------------------------- accuracy (C-I4)
+needs_oracle = pytest.mark.skipif(
+    not oracles.AVAILABLE, reason="long double is double precision here"
+)
+
+#: FD 9.1 item 5's accuracy cases (``synth()`` options), each run at the four
+#: image dtypes: every term on the reference's small-angle tiles (a 32 x 32
+#: grid of 1e-6 rad cells as A3's, and of 2e-9 rad cells with |u l| up to 6
+#: turns), small-angle and full-phase tiles mixed, a wide field, full phases
+#: of up to 2.2e7 turns, a chain of 6,000 samples on 8 x 8 pixels (390 kB of
+#: inputs, 3.8e5 oracle terms), pixels near the horizon (r^2 = 0.999) and a
+#: prior image.
+ACCURACY = {
+    "small_angle_a3": dict(
+        n_l=32, n_m=32, n_time=20, n_baseline=30, cell=1.0e-6, turns=3.0, w="true"
+    ),
+    "small_angle_6_turns": dict(
+        n_l=32, n_m=32, n_time=20, n_baseline=30, cell=2.0e-9, turns=6.0, w="true"
+    ),
+    "mixed_small_full": dict(
+        n_l=32, n_m=32, n_time=20, n_baseline=30, cell=2.0e-5, turns=20.0, w="mixed"
+    ),
+    "full_phase_wide": dict(
+        n_l=32, n_m=32, n_time=20, n_baseline=30, cell=3.0e-3, turns=300.0, w="true"
+    ),
+    "full_phase_2e7_turns": dict(
+        n_l=24, n_m=24, n_time=10, n_baseline=30, cell=1.0e-4, turns=1.1e7, w="large"
+    ),
+    "chain_6000": dict(
+        n_l=8,
+        n_m=8,
+        n_time=100,
+        n_baseline=60,
+        n_pol=2,
+        cell=1.0e-6,
+        turns=1.5,
+        w="true",
+    ),
+    "near_horizon": dict(cases.CORPUS["near_horizon"], n_time=20, n_baseline=30),
+    "prior_image": dict(
+        n_l=32,
+        n_m=32,
+        n_time=10,
+        n_baseline=30,
+        cell=2.0e-5,
+        turns=20.0,
+        w="mixed",
+        prior="random",
+    ),
+}
+IMAGE_DTYPES = ("complex128", "complex64", "float64", "float32")
+#: The accuracy cases also run through the uv sampling (float64 and float32).
+UV_ACCURACY = ["small_angle_a3", "full_phase_wide", "chain_6000"]
+
+
+def _accuracy_case(name, dtype, entry=cases.IMAGE):
+    seed = zlib.crc32(f"accuracy {name}".encode())
+    return cases.synth(entry=entry, dtype=dtype, **ACCURACY[name], seed=seed)
+
+
+def _bound_check(call):
+    """``excess(image)``: max |I - I_oracle| / C-I4's bound over the elements
+    and parts of a result of ``call`` (> 1: it fails C-I4); the oracle and
+    the prior are the call's as it stands now."""
+    prior = call.values["image"].copy()
+    with np.errstate(all="ignore"):
+        oracle = oracles_image.image(call.entry, *call.args, **call.kwargs)
+    pol_map = call.values["pol_map"]
+    want = oracles_image.expected(oracle, prior, pol_map)
+    bound = oracles_image.ir_bound(oracle, prior, pol_map, prior.dtype)
+
+    def excess(image):
+        parts = (image.real, image.imag) if image.dtype.kind == "c" else (image,)
+        worst = 0.0
+        for got, exact, limit in zip(parts, want, bound, strict=False):
+            error = np.abs(got.astype(oracles.LONG) - exact).astype(np.float64)
+            assert np.all(error[limit == 0] == 0)  # untouched: the prior
+            written = limit > 0
+            if written.any():
+                worst = max(worst, float(np.max(error[written] / limit[written])))
+        return worst
+
+    return excess
+
+
+def _accuracy(name, dtype, entry):
+    """``(excess of engine IR, excess of the reference)``; engine IR is also
+    ``ir_twin("P")`` bit for bit."""
+    call = _accuracy_case(name, dtype, entry)
+    assert call.reason() is None
+    excess = _bound_check(call)
+    assert _fast_path(call) == "I"
+    twin_call = _accuracy_case(name, dtype, entry)
+    with np.errstate(all="ignore"):
+        twin.ir_twin(entry, *twin_call.args, small_angle="P", **twin_call.kwargs)
+    assert all(
+        _same_bits(a, b)
+        for a, b in zip(_outputs(call), _outputs(twin_call), strict=True)
+    )
+    ref_call = _accuracy_case(name, dtype, entry)
+    _run(ref_call, getattr(reference, entry))
+    return excess(call.values["image"]), excess(ref_call.values["image"])
+
+
+@needs_oracle
+@pytest.mark.parametrize("dtype", IMAGE_DTYPES)
+@pytest.mark.parametrize("name", sorted(ACCURACY))
+def test_engine_ir_and_the_reference_meet_the_accuracy_bound(name, dtype):
+    fast_excess, ref_excess = _accuracy(name, dtype, cases.IMAGE)
+    assert fast_excess <= 1.0, f"engine IR: {fast_excess:.3g} of the bound"
+    assert ref_excess <= 1.0, f"reference: {ref_excess:.3g} of the bound"
+
+
+@needs_oracle
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("name", UV_ACCURACY)
+def test_the_uv_sampling_meets_the_accuracy_bound(name, dtype):
+    fast_excess, ref_excess = _accuracy(name, dtype, cases.UV)
+    assert fast_excess <= 1.0, f"engine IR: {fast_excess:.3g} of the bound"
+    assert ref_excess <= 1.0, f"reference: {ref_excess:.3g} of the bound"
+
+
+@needs_oracle
+@pytest.mark.parametrize("dtype", ["complex128", "float64"])
+def test_the_bound_catches_a_scaled_value_and_a_series_cut_to_first_order(
+    dtype, monkeypatch
+):
+    """On double-precision outputs (a float32 output's own rounding, 6e-8 of
+    the sums, would hide both): engine IR's output with its largest value
+    scaled by 1 + 1e-9, and the reference's arithmetic with its small-angle
+    series cut after its first term (cos x = 1, sin x = x) on a case whose
+    every term is on a small-angle tile, fail C-I4."""
+    name = "small_angle_a3"
+    call = _accuracy_case(name, dtype)
+    excess = _bound_check(call)
+    assert _fast_path(call) == "I"
+    image = call.values["image"].copy()
+    assert excess(image) <= 1.0
+    perturbed = image.copy()
+    flat = perturbed.reshape(-1)
+    flat[np.argmax(np.abs(flat))] *= 1.0 + 1.0e-9
+    assert excess(perturbed) > 1.0
+
+    def first_order(x):
+        return np.ones_like(x), x
+
+    monkeypatch.setattr(twin, "cos_sin_of_small_angle", first_order)
+    cut = _accuracy_case(name, dtype)
+    mask = twin.ir_twin(cut.entry, *cut.args, small_angle="R", **cut.kwargs)
+    assert mask.all()
+    assert excess(cut.values["image"]) > 1.0
+
+
+def _large_w_case(dtype):
+    """16 x 16 pixels of 1e-3 rad (|u l|, |v m| <= 8 turns), 40 samples with
+    |w| from 0.5 to 1 times 1e3 / max |n - 1| wavelengths: |w (n - 1)| up to
+    1e3 turns, every term on the reference's full-phase branch."""
+    call = cases.synth(dtype=dtype, n_l=16, n_m=16, cell=1.0e-3, w="zero", seed=37)
+    _, n_minus_one = cases.direction_n(call.values["l"], call.values["m"])
+    uvw = call.values["uvw"]
+    rng = np.random.default_rng(37)
+    rows = uvw.shape[0] * uvw.shape[1]
+    w = rng.choice([-1.0, 1.0], rows) * rng.uniform(0.5, 1.0, rows)
+    w *= 1.0e3 / np.abs(n_minus_one).max()
+    scale = call.values["frequency_coord"][0] / cases.C
+    uvw[..., 2] = (w / scale).reshape(uvw.shape[:2])
+    return call
+
+
+@needs_oracle
+@pytest.mark.parametrize("dtype", ["complex128", "float64"])
+def test_the_bound_catches_n_minus_one_off_by_one_ulp_of_n(dtype, monkeypatch):
+    """At |w (n - 1)| of 1e3 turns engine IR is the reference (full phase)
+    and meets C-I4; the twin with n - 1 shifted by one ulp of n (2^-53, the
+    error of forming n - 1 as fl(n) - 1) fails it. A shift of one ulp of
+    n - 1 itself stays within C-I4 by construction: it moves a phase by at
+    most 2 eps |w (n - 1)| turns, 4 pi T eps of the sum, below the bound's
+    6 pi T eps (so FD 9.1 item 6's "1 ulp" is n's)."""
+    call = _large_w_case(dtype)
+    excess = _bound_check(call)
+    terms, mixed = twin.w_paths(call.entry, *call.args, **call.kwargs)
+    assert terms[0] == terms[1] == mixed == 0 and terms[2] > 0
+    path, info = fast.decide(call.entry, *call.args, **call.kwargs)
+    assert (path, info["small_angle_tiles"]) == ("I", 0)
+    ref_call = _large_w_case(dtype)
+    _run(ref_call, getattr(reference, ref_call.entry))
+    assert _fast_path(call) == "I"
+    assert _same_bits(call.values["image"], ref_call.values["image"])
+    assert excess(call.values["image"]) <= 1.0
+    direction_n = cases.direction_n
+
+    def shifted(by):
+        def shifted_direction_n(l, m):
+            n, n_minus_one = direction_n(l, m)
+            return n, n_minus_one + by(n, n_minus_one)
+
+        run = _large_w_case(dtype)
+        with monkeypatch.context() as patch:
+            patch.setattr(cases, "direction_n", shifted_direction_n)
+            twin.ir_twin(run.entry, *run.args, small_angle="P", **run.kwargs)
+        return run.values["image"]
+
+    assert excess(shifted(lambda n, n_minus_one: np.spacing(n))) > 1.0
+    assert excess(shifted(lambda n, n_minus_one: np.spacing(n_minus_one))) <= 1.0
+
+
+# ------------------------------------------------- full phase = predict
+def _equal_as_values(a, b):
+    """Bitwise equal parts, zeros compared as values (+0 == -0)."""
+    return all(
+        np.array_equal(x, y)
+        and _same_bits(np.where(x == 0, 0, x), np.where(y == 0, 0, y))
+        for x, y in zip(
+            (a.real, a.imag) if a.dtype.kind == "c" else (a,),
+            (b.real, b.imag) if b.dtype.kind == "c" else (b,),
+            strict=True,
+        )
+    )
+
+
+def test_full_phase_terms_are_dft_predicts():
+    """FD 9.1 item 7. One sample of value 1 (weight 1) with w != 0 on the
+    reference's full-phase tiles, imaged at every pixel q, is the reference
+    extension's ``dft_predict`` of the model n_q at q (so M / n = 1),
+    conjugated: the image's parts are fl(n_q Re V) and fl(n_q (-Im V)) in the
+    image's precision, bit for bit (zeros compared as values), for the four
+    image dtypes and the uv sampling (fl(n_q Re V))."""
+    n_l, n_m, cell = 7, 6, 1.0e-2
+    l = (np.arange(n_l) - n_l // 2) * -cell
+    m = (np.arange(n_m) - n_m // 2) * cell
+    n, _ = cases.direction_n(l, m)
+    frequency = np.array([cases.C])  # fl(f / c) = 1: uvw in wavelengths
+    maps = {k: np.zeros(1, np.int64) for k in ("frequency_map", "time_map", "pol_map")}
+    rng = np.random.default_rng(41)
+    for k in range(6):
+        uvw = np.zeros((1, 1, 3))
+        uvw[0, 0, :2] = rng.uniform(-300.0, 300.0, 2)
+        uvw[0, 0, 2] = rng.choice([-1.0, 1.0]) * rng.uniform(1.0e3, 1.0e4)
+        predicted = np.empty((n_l, n_m), np.complex128)
+        for i in range(n_l):
+            for j in range(n_m):
+                model = np.zeros((1, 1, 1, n_l, n_m))
+                model[0, 0, 0, i, j] = n[i, j]
+                vis = np.zeros((1, 1, 1, 1), np.complex128)
+                reference.dft_predict(model, vis, uvw, frequency, *maps.values(), l, m)
+                predicted[i, j] = vis[0, 0, 0, 0]
+        for entry in cases.ENTRIES:
+            for dtype in cases.IMAGE_DTYPES[entry]:
+                values = dict(
+                    image=np.zeros((1, 1, 1, n_l, n_m), dtype),
+                    normalization=np.zeros((1, 1, 1)),
+                    vis_data=np.ones((1, 1, 1, 1), np.complex128),
+                    uvw=uvw,
+                    frequency_coord=frequency,
+                    **maps,
+                    weight=np.ones((1, 1, 1, 1)),
+                    l=l,
+                    m=m,
+                )
+                names = cases.PARAMETERS[entry]
+                call = cases.Call(entry, {p: values[p] for p in names if p in values})
+                terms, _ = twin.w_paths(entry, *call.args, **call.kwargs)
+                assert list(terms) == [0, 0, n_l * n_m]
+                for isa in ISAS:
+                    call.values["image"][...] = 0
+                    assert _fast_path(call, isa) == "I"
+                    image = call.values["image"][0, 0, 0]
+                    expected = np.empty(image.shape, image.dtype)
+                    if image.dtype.kind == "c":
+                        expected.real = n * predicted.real
+                        expected.imag = n * -predicted.imag
+                    else:
+                        expected[...] = n * predicted.real
+                    assert _equal_as_values(image, expected), (k, entry, dtype, isa)
+
+
 # ------------------------------------------------------- the phasors
 def _turns():
     rng = np.random.default_rng(7)
@@ -973,5 +1439,190 @@ def test_the_new_files_read_no_environment():
     pattern = re.compile("|".join(re.escape(w) for w in words))
     files = [*_sources(), MODULE / "__init__.py"]
     files += [REPO / "src/astroviper/_kernels/fast/common/pyaccept.hpp", Path(__file__)]
+    files += [Path(__file__).with_name("test_dft_image_fast_dask.py")]
     for path in files:
         assert not pattern.search(path.read_text()), path.name
+
+
+def test_the_module_keeps_to_its_namespace_and_the_fast_dfts_read_only_files():
+    """A P27: the module's code is in its own namespace, never the fast
+    dft's; it includes neither ``dft_call.hpp`` (its inline functions would
+    put weak symbols in the AVX2 objects) nor ``dft_b_kernels.inc`` (L3's
+    unmerged vector tree), and of ``fast/dft`` only its three read-only
+    files, by relative includes (no include directory)."""
+    from_fast_dft = set()
+    for path in _sources():
+        code = _code(path)
+        assert not re.search(r"\bnamespace\s+dft_fast\b", code), path.name
+        assert "dft_call" not in code and "dft_b_kernels" not in code, path.name
+        if path.suffix != ".txt":
+            included = re.findall(r'#include\s+"([^"]+)"', code)
+            from_fast_dft |= {name for name in included if "dft/" in name}
+    assert from_fast_dft == {
+        "../../dft/include/dft_fast.hpp",
+        "../../dft/include/dft_s_kernels.hpp",
+        "../../dft/src/dft_s_kernels.inc",
+    }
+    for name in ("include/dft_image_fast.hpp", "src/dft_image.cpp"):
+        assert "namespace dft_image_fast {" in _code(MODULE / name), name
+    assert "INCLUDE_DIRS" not in (MODULE / "CMakeLists.txt").read_text()
+
+
+# ----------------------------------------------- the GPU imager's interface
+def test_the_package_re_exports_what_the_gpu_imager_uses():
+    """A P19: the package holds ``decide``, ``DECLINED``, ``SMALL_ANGLE``,
+    ``_pack``, ``_image_part``, ``ISA`` and ``RATES``, and imports the
+    extension at import (a missing one is the package's ImportError)."""
+    for name in ("decide", "DECLINED", "SMALL_ANGLE", "_pack", "_image_part"):
+        assert callable(getattr(fast, name)) or isinstance(getattr(fast, name), str)
+    assert (fast.DECLINED, fast.SMALL_ANGLE, fast.ISA) == (
+        ext.DECLINED,
+        ext.SMALL_ANGLE,
+        ext.ISA,
+    )
+    assert set(fast.RATES) == {"I"}
+    assert fast._ext is ext
+    assert sys.modules[f"{fast.__name__}._dft_image_fast_ext"] is ext
+
+
+@pytest.mark.parametrize("name", ["planes_2x3", "uv_planes"])
+def test_the_interface_the_gpu_imager_uses(name):
+    """NOTES_l10's "Interface this step assumes from L9 S1", pinned:
+    ``decide(engine="I")`` takes the call with ``info["samples"]`` (an int) and
+    ``info["reason"]`` None; ``_pack`` gives ``plane_start`` (n_planes + 1,
+    int64, from 0 to the samples), ``u``, ``v``, ``w`` (float64, one per
+    sample) and ``values`` (float64, (samples, n_pol, 2), or 1 for the uv
+    sampling); neither writes; ``_image_part`` takes parts starting on a
+    reference row tile (else ValueError, nothing written), the GPU's share
+    ``(r_s, n_l)`` without the normalization writes only those rows, and with
+    the CPU's rest ``(0, r_s)`` and the normalization it is the whole call."""
+    call = cases.case(name)
+    before = _outputs(call)
+    path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
+    assert (path, info["reason"]) == ("I", None) and type(info["samples"]) is int
+    plane_start, u, v, w, values = fast._pack(
+        call.entry, *call.args, write_normalization=False, **call.kwargs
+    )
+    m_time, m_chan, _, n_l, _ = call.values["image"].shape
+    n_pol = len(call.values["pol_map"])
+    samples = info["samples"]
+    assert plane_start.dtype == np.int64 and plane_start.shape == (m_time * m_chan + 1,)
+    assert plane_start[0] == 0 and plane_start[-1] == samples > 0
+    for array in (u, v, w):
+        assert array.dtype == np.float64 and array.shape == (samples,)
+    components = 2 if call.entry == cases.IMAGE else 1
+    assert values.dtype == np.float64 and values.shape == (samples, n_pol, components)
+    assert all(_same_bits(a, b) for a, b in zip(_outputs(call), before, strict=True))
+    options = dict(engine="I", isa=ISAS[-1], **call.kwargs)
+    with pytest.raises(ValueError, match="rows="):
+        fast._image_part(call.entry, *call.args, rows=(2, n_l), **options)
+    r_s = 4 * (n_l // 8)
+    assert 0 < r_s < n_l
+    share = dict(rows=(r_s, n_l), write_normalization=False)
+    assert fast._image_part(call.entry, *call.args, **share, **options) == "I"
+    image, normalization = _outputs(call)
+    assert _same_bits(normalization, before[1])
+    assert _same_bits(image[..., :r_s, :], before[0][..., :r_s, :])
+    rest = dict(rows=(0, r_s), write_normalization=True)
+    assert fast._image_part(call.entry, *call.args, **rest, **options) == "I"
+    _check_twin(name, call, name)
+
+
+def test_the_gpu_imager_sees_a_declined_call_as_declined():
+    call, d = cases.decline("weight_inf")
+    before = _outputs(call)
+    n_l = call.values["image"].shape[3]
+    with np.errstate(all="ignore"):
+        path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
+        assert (path, info["reason"], info["samples"]) == (
+            fast.DECLINED,
+            d.reason,
+            None,
+        )
+        assert fast._pack(call.entry, *call.args, **call.kwargs) is None
+        rows = dict(rows=(0, n_l), write_normalization=True, engine="I")
+        assert fast._image_part(call.entry, *call.args, **rows, **call.kwargs) == (
+            fast.DECLINED
+        )
+    assert all(_same_bits(a, b) for a, b in zip(_outputs(call), before, strict=True))
+
+
+#: A fresh interpreter's script: every import of a ``cupy*`` package whose
+#: importing frame is AstroVIPER code is recorded and refused (a meta-path
+#: finder for first imports, wrappers of ``__import__`` and ``import_module``
+#: for cached ones, as ``test_no_cupy_import.py`` watches them: a third-party
+#: package, such as zarr, may import CuPy itself), then the package is
+#: imported and the case ``argv[1]`` run through ``bind`` and ``decide``; a
+#: positive control imports CuPy from a frame of the module's directory.
+NO_CUPY = r"""
+import builtins, importlib, importlib.abc, importlib.util, json, sys
+
+PACKAGE = importlib.util.find_spec("astroviper").submodule_search_locations[0] + "/"
+MACHINERY = ("<frozen importlib", importlib.__file__)
+attempts = []
+
+
+def is_cupy(name, level=0):
+    return level == 0 and name.partition(".")[0].startswith("cupy")
+
+
+def check(name, frame):
+    while frame and frame.f_code.co_filename.startswith(MACHINERY):
+        frame = frame.f_back
+    if frame and frame.f_code.co_filename.startswith(PACKAGE):
+        attempts.append(f"{name} from {frame.f_code.co_filename}:{frame.f_lineno}")
+        raise ModuleNotFoundError(f"{name} imported by AstroVIPER", name=name)
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if is_cupy(name):
+            check(name, sys._getframe(1))
+        return None
+
+
+plain_import, plain_import_module = builtins.__import__, importlib.import_module
+
+
+def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if is_cupy(name, level):
+        check(name, sys._getframe(1))
+    return plain_import(name, globals, locals, fromlist, level)
+
+
+def guarded_import_module(name, package=None):
+    if is_cupy(name):
+        check(name, sys._getframe(1))
+    return plain_import_module(name, package)
+
+
+sys.meta_path.insert(0, Finder())
+builtins.__import__ = guarded_import
+importlib.import_module = guarded_import_module
+
+from astroviper._kernels.fast import dft_image as fast
+from tests.unit.kernels import dft_image_cases as cases
+
+loaded = f"{fast.__name__}._dft_image_fast_ext" in sys.modules
+call = cases.case(sys.argv[1])
+fast.bind(call.entry)(*call.args, **call.kwargs)
+path = fast.decide(call.entry, *call.args, **call.kwargs)[0]
+found = list(attempts)
+control = compile("import cupy", PACKAGE + "_kernels/fast/dft_image/_control.py", "exec")
+try:
+    exec(control, {})
+    caught = False
+except ModuleNotFoundError:
+    caught = True
+result = {"loaded": loaded, "path": path, "attempts": found, "caught": caught}
+print("RESULT", json.dumps(result))
+"""
+
+
+def test_the_module_and_a_call_import_no_cupy(run_python):
+    """A fresh interpreter (the case name its only argument): importing the
+    package imports the extension, and neither the import nor a call makes
+    AstroVIPER code import CuPy (the control's import is caught)."""
+    out = run_python("-c", NO_CUPY, "complex64_mixed")
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result == {"loaded": True, "path": "I", "attempts": [], "caught": True}
