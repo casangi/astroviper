@@ -192,8 +192,9 @@ _GPU_PATH_FACTOR = {
     "dft_image": (1.0, 0.51, 0.56),
     "dft_image_uv_sampling": (1.0, 0.15, 0.15),
 }
-#: IR's rate per CPU thread (terms/s) by path, until the fast imager exports
-#: its measured ones (``RATES``).
+#: IR's rate per CPU thread (terms/s) by path, for each value that the fast
+#: imager's measured ``RATES`` lacks (``{"I": {entry: (path 0, path 1, path
+#: 2)}}`` in terms/s per core; ``{"I": None}`` until its benchmarks).
 _CPU_RATE = {
     "dft_image": (1.03e9, 0.37e9, 0.39e9),
     "dft_image_uv_sampling": (1.82e9, 0.4e9, 0.37e9),
@@ -553,18 +554,47 @@ def _dominant_code(call, tile_max):
     return 1 if 2 * int(np.count_nonzero(small & (w != 0.0))) >= w.size - zero else 2
 
 
-def _seconds(call, samples, code):
-    """The estimated seconds of the call on the GPU and on the CPU (IR at the
-    call's threads): routing only."""
+def _positive(value):
+    """``value`` as a float when it is a finite rate > 0, else None."""
+    if type(value) is bool or not isinstance(value, int | float):
+        return None
+    value = float(value)
+    return value if math.isfinite(value) and value > 0.0 else None
+
+
+def _cpu_rates(fast, entry):
+    """IR's rates per core (terms/s) of ``entry`` by path (0, 1, 2): the fast
+    imager's ``RATES["I"][entry]`` where it has a finite value > 0, else
+    :data:`_CPU_RATE`'s, value by value."""
+    rates = getattr(fast, "RATES", None)
+    rates = rates.get(_IR) if isinstance(rates, dict) else None
+    rates = rates.get(entry) if isinstance(rates, dict) else None
+    fallback = _CPU_RATE[entry]
+    if not isinstance(rates, tuple | list) or len(rates) != len(fallback):
+        return fallback
+    return tuple(_positive(r) or f for r, f in zip(rates, fallback, strict=True))
+
+
+def _rates(fast, call, code):
+    """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimated rate on the call's
+    pixels and dominant path, and IR's at the call's threads (min(T, cores))."""
     pixels = call.shape[3] * call.shape[4]
-    terms = samples * pixels
-    rows = math.prod(call["uvw"].shape[:2])
-    gpu = 0.01 + 0.25e-6 * rows + terms / _gpu_rate(call.entry, code, pixels)
     threads = min(call.threads, os.cpu_count() or 1)
-    return gpu, terms / (_CPU_RATE[call.entry][code] * threads)
+    return (
+        _gpu_rate(call.entry, code, pixels),
+        _cpu_rates(fast, call.entry)[code] * threads,
+    )
 
 
-def _route(call, info, options):
+def _seconds(call, samples, rates):
+    """The estimated seconds of the call on the GPU and on the CPU (IR at the
+    call's threads) at ``rates`` (:func:`_rates`): routing only."""
+    terms = samples * call.shape[3] * call.shape[4]
+    rows = math.prod(call["uvw"].shape[:2])
+    return 0.01 + 0.25e-6 * rows + terms / rates[0], terms / rates[1]
+
+
+def _route(fast, call, info, options):
     """The reason the CPU runs a call that the fast imager takes (``"floor"``,
     ``"fill"``, ``"fit"`` for shapes beyond the device's indices), or None:
     performance only, never bytes."""
@@ -576,7 +606,7 @@ def _route(call, info, options):
         return FIT
     if options.min_size:
         code = _dominant_code(call, call.geometry[2])
-        gpu, cpu = _seconds(call, samples, code)
+        gpu, cpu = _seconds(call, samples, _rates(fast, call, code))
         if gpu > 0.8 * cpu:
             return FILL
     return None
@@ -596,7 +626,7 @@ def _call(entry, options, args, kwargs):
     if path == fast.DECLINED:
         return _declined(entry, info.get("reason"), args, kwargs)
     call = _named(entry, args, kwargs)
-    reason = _route(call, info, options)
+    reason = _route(fast, call, info, options)
     if reason is None:
         device = _runtime.require_device()
         with _runtime.claim(device, KERNEL) as held:

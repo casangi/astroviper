@@ -965,7 +965,7 @@ def test_the_thread_count_changes_no_byte(request, fast, monkeypatch, threads, r
 
 def _no_fill(monkeypatch):
     """Estimates under which the GPU is always faster (no ``fill`` route)."""
-    monkeypatch.setattr(gpu, "_seconds", lambda call, samples, code: (0.0, 1.0))
+    monkeypatch.setattr(gpu, "_seconds", lambda call, samples, rates: (0.0, 1.0))
 
 
 @pytest.mark.parametrize("delta", (1, 0))
@@ -1019,7 +1019,7 @@ def test_the_fill_rule_at_four_fifths_of_the_cpu_time(
         request.getfixturevalue("device")
     estimates = []
 
-    def seconds(call, samples, code):
+    def seconds(call, samples, rates):
         estimates.append(samples)
         return float(t_gpu), 1.0
 
