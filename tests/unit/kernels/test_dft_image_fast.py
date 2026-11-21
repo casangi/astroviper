@@ -13,6 +13,10 @@ its mode ``"R"`` (``test_dft_image_twin.py``). Small inputs only.
   sets and at every thread count, and the reference's bytes on every element
   that no small-angle term reaches (so on every call without a w != 0 kept
   sample); ``small_angle_tiles`` counts the tiles where they can differ.
+  The same holds for every value of ``_image``'s work-cutting options alone
+  (band rows, sample block, column ranges, the w core) and for a seeded
+  sample of their combinations at every thread count; the reduction-free
+  core is ``cos_sin_of_turns`` bit for bit where engine IR uses it.
 * Acceptance and declines: ``decide()`` declines exactly the calls the
   predicate declines, for its reason, and gives the path that the entry
   takes; a declined call writes nothing and the entry then gives the
@@ -225,6 +229,163 @@ def test_engine_ir_bits_do_not_depend_on_the_threads(name, threads):
 def _fresh_outputs(name):
     fresh = cases.case(name)
     return {k: fresh.values[k] for k in cases.WRITTEN}
+
+
+def _check_engine_ir(name, call, label):
+    """The call's outputs are ``ir_twin("P")``'s and, outside the twin's
+    mask, the reference's."""
+    image, normalization = _outputs(call)
+    twin_image, twin_normalization, mask = _twin_p(name)
+    assert _same_bits(normalization, twin_normalization), label
+    assert _same_bits(image, twin_image), label
+    ref_image, _ = _reference_outputs(name)
+    assert not (_differs(image, ref_image) & ~mask).any(), label
+
+
+def _image(call, **options):
+    with np.errstate(all="ignore"):
+        return fast._image(call.entry, *call.args, **options, **call.kwargs)
+
+
+#: Each work-cutting option of ``_image`` alone (the others at their production
+#: values): none of them changes a bit.
+KNOBS = [
+    *(("band_rows", rows) for rows in (4, 8, 16, 64)),
+    *(("block", samples) for samples in (1, 7, 64)),
+    *(("c_tile", vectors) for vectors in (1, 3, 6)),
+    *(("core", core) for core in ("auto", "full")),
+    *(("share_chains", share) for share in (True, False)),
+]
+
+
+@pytest.mark.parametrize("isa", ISAS)
+@pytest.mark.parametrize("knob, value", KNOBS)
+def test_each_knob_alone_keeps_engine_irs_bits(knob, value, isa):
+    for name in sorted(cases.CORPUS):
+        call = cases.case(name)
+        assert _image(call, isa=isa, **{knob: value}) == "I", name
+        _check_engine_ir(name, call, (name, knob, value, isa))
+
+
+def _combinations():
+    """A seeded sample of the options' combinations, a few per thread count
+    (not their product), each run on the whole corpus."""
+    rng = np.random.default_rng(20261121)
+    for threads in (1, 2, 3, 7, 0, -1, 24):
+        for i in range(3):
+            yield pytest.param(
+                threads,
+                {
+                    "band_rows": int(rng.choice([0, 4, 8, 16, 64])),
+                    "block": int(rng.choice([0, 1, 7, 64])),
+                    "c_tile": int(rng.choice([0, 1, 3, 6])),
+                    "core": str(rng.choice(["auto", "full"])),
+                    "share_chains": bool(rng.choice([True, False])),
+                    "engine": str(rng.choice(["auto", "I"])),
+                },
+                ISAS[i % len(ISAS)],
+                id=f"threads{threads}-{i}",
+            )
+
+
+@pytest.mark.parametrize("threads, options, isa", list(_combinations()))
+def test_combinations_of_knobs_and_threads_keep_engine_irs_bits(threads, options, isa):
+    for name in sorted(cases.CORPUS):
+        call = cases.case(name).replace(processing_function_threads=threads)
+        assert _image(call, isa=isa, **options) == "I", name
+        _check_engine_ir(name, call, (name, threads, options, isa))
+
+
+def test_the_64x64_grid_in_3_column_ranges_is_the_whole_call():
+    """A 64-column grid is one reference column tile of 16 vectors, which
+    ``c_tile=6`` cuts into column ranges of 6, 6 and 4 vectors."""
+    name = "shape_64x64"
+    assert {(c.start, c.stop) for _, c in cases.reference_tiles(64, 64)} == {(0, 64)}
+    for isa in ISAS:
+        for band_rows in (0, 16):
+            call = cases.case(name)
+            assert _image(call, c_tile=6, band_rows=band_rows, isa=isa) == "I"
+            _check_engine_ir(name, call, (isa, band_rows))
+            whole = cases.case(name)
+            assert _fast_path(whole, isa) == "I"
+            assert all(
+                _same_bits(a, b)
+                for a, b in zip(_outputs(call), _outputs(whole), strict=True)
+            )
+
+
+def test_image_is_not_reported_and_takes_the_reference_arguments():
+    call = cases.case("keywords")  # every argument by name
+    assert call.args == () and set(call.kwargs) == set(cases.PARAMETERS[call.entry])
+    assert _image(call, block=7) == "I"
+    _check_engine_ir("keywords", call, "keywords")
+    declined, _ = cases.decline("weight_inf")
+    before = _outputs(declined)
+    assert _image(declined) == "declined"
+    assert all(
+        _same_bits(a, b) for a, b in zip(_outputs(declined), before, strict=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("band_rows", 2),
+        ("band_rows", 6),
+        ("band_rows", 68),
+        ("band_rows", -4),
+        ("band_rows", True),
+        ("band_rows", 4.0),
+        ("block", 65),
+        ("block", -1),
+        ("block", "64"),
+        ("c_tile", 65),
+        ("c_tile", -1),
+        ("c_tile", 1.5),
+        ("share_chains", 1),
+        ("share_chains", None),
+        ("core", "fast"),
+        ("core", None),
+        ("engine", "X"),
+        ("isa", "avx512"),
+    ],
+)
+def test_image_refuses_options_outside_their_ranges(option, value):
+    call = cases.case("complex128_small")
+    with pytest.raises(ValueError) as error:
+        fast._image(call.entry, *call.args, **{option: value}, **call.kwargs)
+    assert str(error.value).startswith(f"{option}={value!r}: expected ")
+    assert not call.values["image"].any()  # nothing written
+
+
+@pytest.mark.parametrize(
+    "position, value",
+    [(4, 6), (4, 68), (5, 65), (5, -1), (7, 65), (7, -1), (8, "fast"), (3, "X")],
+)
+def test_the_extension_checks_the_options_too(position, value):
+    """``image(entry, args, kwargs, engine, band_rows, block, share_chains,
+    c_tile, core, isa)``: the same messages as ``_image``."""
+    call = cases.case("complex128_small")
+    arguments = [
+        "dft_image",
+        call.args,
+        call.kwargs,
+        "auto",
+        0,
+        0,
+        True,
+        0,
+        "auto",
+        "best",
+    ]
+    arguments[position] = value
+    name = ["engine", "band_rows", "block", "share_chains", "c_tile", "core"][
+        position - 3
+    ]
+    with pytest.raises(ValueError) as error:
+        ext.image(*arguments)
+    assert str(error.value).startswith(f"{name}={value!r}: expected ")
+    assert not call.values["image"].any()
 
 
 def test_the_public_entries_write_engine_irs_bits():
@@ -574,6 +735,45 @@ def test_the_vector_phasors_are_the_references(isa):
             assert np.array_equal(a.view(np.uint64), b[:count].view(np.uint64))
 
 
+def _core_turns():
+    """10^6 turns with |t| <= 2^-7 (uniform, and log-uniform magnitudes of
+    either sign), the bound itself and the edge values."""
+    rng = np.random.default_rng(13)
+    bound = 2.0**-7
+    sign = rng.choice([-1.0, 1.0], 500_000)
+    edges = [0.0, -0.0, 5e-324, -5e-324, 2.2250738585072014e-308]
+    edges += [-2.2250738585072014e-308, bound, -bound, np.nextafter(bound, 0.0)]
+    return np.concatenate(
+        [
+            rng.uniform(-bound, bound, 500_000),
+            sign * np.exp(rng.uniform(np.log(1e-300), np.log(bound), 500_000)),
+            edges,
+        ]
+    )
+
+
+@pytest.mark.parametrize("isa", ISAS)
+def test_the_core_is_cos_sin_of_turns_where_engine_ir_uses_it(isa):
+    """Engine IR's w term on the reference's small-angle tiles, where
+    |fl(w (n - 1))| <= 2^-7 / (2 pi) (1 + 3 eps): the reduction-free core is
+    the reference's cos_sin_turns there, bit for bit (and +0 for t = -0)."""
+    turns = _core_turns()
+    assert turns.size >= 1_000_000 and np.abs(turns).max() == 2.0**-7
+    got = fast._core(turns, isa=isa)
+    expected = reference.cos_sin_turns(turns)
+    for a, b in zip(got, expected, strict=True):
+        assert np.array_equal(a.view(np.uint64), b.view(np.uint64))
+    (minus_zero,) = np.flatnonzero((turns == 0.0) & np.signbit(turns))
+    assert not np.signbit(got[1][minus_zero]) and not np.signbit(
+        expected[1][minus_zero]
+    )
+    # beyond a quarter turn the core is not the full function: it reduces nothing
+    far = np.array([0.3, -0.45, 3.0])
+    assert not np.array_equal(
+        fast._core(far, isa=isa)[0], reference.cos_sin_turns(far)[0]
+    )
+
+
 # ------------------------------------------------------------ the sources
 def _code(path):
     """A C++ source without its comments."""
@@ -605,6 +805,31 @@ def test_the_engine_has_no_truncated_series():
     tree = _code(MODULE / "src/dft_image_ir.inc")
     for name in [f"kSin{i}" for i in range(6)] + [f"kCos{i}" for i in range(6)]:
         assert tree.count(f"splat({name})") == 1, name
+
+
+def test_the_core_is_the_cephes_trees_without_their_reduction():
+    """The reduction-free core is fl(2 pi t) through the one copy of
+    cos_sin_of_turns's Cephes trees, which the full function shares, and the
+    engine's only floating constants are the reference's (its small-angle
+    tile bound 2^-7 and those of cos_sin_of_turns' reduction and trees): no
+    series coefficient anywhere."""
+    tree = _code(MODULE / "src/dft_image_ir.inc")
+    functions = re.findall(r"inline void (\w+)\(Vec", tree)
+    assert functions == ["cos_sin_of_x", "cos_sin_lanes", "core_lanes"]
+    core = re.search(r"inline void core_lanes\(Vec turns[^{]*\{(.*?)\n\}", tree, re.S)
+    assert (
+        core.group(1).split()
+        == "cos_sin_of_x(splat(kTwoPi) * turns, cos_value, sin_value);".split()
+    )
+    full = re.search(
+        r"inline void cos_sin_lanes\(Vec turns[^{]*\{(.*?)\n\}", tree, re.S
+    )
+    assert "cos_sin_of_x(x, cos_x, sin_x);" in full.group(1)
+    assert "kSin" not in full.group(1) and "kCos" not in full.group(1)
+    literals = re.findall(r"(?<![\w.])\d+\.\d*(?:e[+-]?\d+)?", tree)
+    assert set(literals) <= {"0.0078125", "0.0", "0.25", "0.5", "1.0", "2.0", "4.0"}
+    uses = re.findall(r"(?<!void )core_lanes\(([^,]*),", tree)
+    assert uses == ["load(in)", "splat(w[k]) * nm1"]  # the test entry, path 1
 
 
 def test_the_new_files_read_no_environment():
