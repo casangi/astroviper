@@ -59,8 +59,10 @@ Each call takes one path, reported to the kernel switch for its trace line:
     call spent on the first use of CUDA and on compiling or loading its
     kernels), ``device_s`` (its work on the device), ``versions`` (the CUDA
     driver, runtime and NVRTC), ``chunks`` (those the GPU ran), ``box_bytes``
-    (the grid cells the call reaches), ``device_bytes``, and for the grid
-    entries ``items``, ``launches`` and ``busiest_entries``. A degrid that
+    (the grid cells the call reaches), ``device_bytes`` (its device memory
+    at the peak; the grid entries count the buffers of their sorts as
+    ``_sort_bytes`` estimates them), and for the grid entries ``items``,
+    ``launches`` and ``busiest_entries``. A degrid that
     finished on the CPU path also has ``cpu_from_row`` (the first row, time
     x baseline in C order, that the CPU path ran), its ``reason`` (``"nan"``,
     ``"table"`` or ``"does not fit"``) and ``cpu_path``.
@@ -179,15 +181,15 @@ GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 #: Calls of fewer stencil updates run on the CPU path.
 MIN_UPDATES_ENV = _knobs.GPU_FLOORS["grid"]
 #: 1.2 x the crossover with grid=fast at 6 threads, 130 M stencil updates
-#: (lane l2 plan S6, B2, eval/phase4/impl/l2/bench_b2.json; RTX 3090, warm
-#: grids): grid=gpu's time per call, M, over Cygnus A prefixes of 2,000 to
-#: 1,262,520 visibilities at support 13 (17.6 ms at 9.5 M updates, 26.3 ms
-#: at 75.9 M, 33.3 ms at 142.2 M, 42.3 ms at 213.4 M), against grid=fast's
-#: 0.35 ms + 0.243 ns per update (E: its M median of 52.3 ms at 213.4 M,
-#: eval/phase4/grid-fast/judge_graft_cyg.json, and its fixed cost,
-#: perf_small_calls_spread.json), until grid=fast is built here. About
-#: 920,000 visibilities at support 13; the degrid's own crossover is lower
-#: (67 M).
+#: (RTX 3090 and 6 CPU threads, warm grids, anti_alias_grid of complex128):
+#: grid=gpu's measured time per call over prefixes of 2,000 to 1,262,520
+#: visibilities of a simulated Cygnus A observation at support 13 on a
+#: 4800 x 4800 grid (17.6 ms at 9.5 M updates, 26.3 ms at 75.9 M, 33.3 ms
+#: at 142.2 M, 42.3 ms at 213.4 M), against a linear model of grid=fast,
+#: 0.35 ms + 0.243 ns per update (its measured median of 52.3 ms at 213.4 M
+#: and its fixed cost per call), until it is measured against a built
+#: grid=fast. About 920,000 visibilities at support 13; the degrid's own
+#: crossover is lower (67 M).
 DEFAULT_MIN_UPDATES = 156_000_000
 #: The largest support that the GPU runs; larger ones are routed.
 S_MAX = 32
@@ -644,14 +646,17 @@ FOLD_PIECE = 2**16
 #: The transfer rule: a call runs on the CPU path when moving its box (up,
 #: and its runs back) costs more than the GPU saves, ``box_bytes *
 #: _NS_PER_BOX_BYTE > updates * (_NS_PER_UPDATE_CPU - _NS_PER_UPDATE_GPU)``
-#: nanoseconds (not at a floor of 0). From lane l2 plan S6, B2
-#: (eval/phase4/impl/l2/bench_b2.json; RTX 3090, warm grids): a least-squares
-#: fit of grid=gpu's time per call over 16 Cygnus A calls (prefixes, rows
-#: thinned to the outer spiral, coverage scaled x2 and x3: 0.34 M to 213 M
-#: updates, boxes of 13.8 to 248 MB) is 7.2 ms + 0.128 ns per update +
-#: 0.297 ns per box byte (M; the box's upload alone is 0.086 ns per byte
-#: warm, 0.240 fresh); grid=fast at 6 threads takes 0.243 ns per update (E,
-#: from its M median at Cygnus, judge_graft_cyg.json) until it is built here.
+#: nanoseconds (not at a floor of 0). On the machine and calls of
+#: ``DEFAULT_MIN_UPDATES``: a least-squares fit of grid=gpu's measured time
+#: per anti_alias_grid call over 16 Cygnus A calls (prefixes, rows thinned
+#: to the outer spiral, coverage scaled x2 and x3: 0.34 M to 213 M updates,
+#: boxes of 13.8 to 248 MB) is 7.2 ms + 0.128 ns per update + 0.297 ns per
+#: box byte (the box's upload alone is 0.086 ns per byte warm, 0.240
+#: fresh); grid=fast at 6 threads takes 0.243 ns per update (its model
+#: above) until it is measured. The degrid applies the same rule with these
+#: gridder constants, which are not fitted to it: it copies no box back and
+#: saves less per update (measured 0.050 ns per update on the GPU, against
+#: 0.101 in grid=fast's model), so its decisions are provisional too.
 _NS_PER_BOX_BYTE = 0.30
 _NS_PER_UPDATE_GPU = 0.13
 _NS_PER_UPDATE_CPU = 0.24
@@ -1412,6 +1417,22 @@ class _Gridder(_Device):
         )
         return before - row0, (np.cumsum(lengths) - lengths, lengths, self.words)
 
+    def _sort(self, array):
+        """``array.sort()`` on the device (a method, so that tests can make a
+        sort fail). CuPy's thrust allocator throws ``std::bad_alloc`` when
+        the pool cannot give the sort its buffers, which reaches Python as a
+        plain ``MemoryError``: it is raised as CuPy's ``OutOfMemoryError``,
+        so that the call is routed ``"does not fit"`` as for any other
+        allocation that fails before the write-back."""
+        oom = self.cp.cuda.memory.OutOfMemoryError
+        try:
+            array.sort()
+        except oom:
+            raise
+        except MemoryError as e:
+            size = _sort_bytes(array.size, array.itemsize)
+            raise oom(size, self.device.pool.total_bytes()) from e
+
     def _chunk(self, kernels, first, end, box, flags, box_upload, sums, touched):
         """Chunk ``[first, end)`` of rows on the GPU (see the class), the box
         copied up first when ``box_upload`` is ``(groups, allocated)``."""
@@ -1427,6 +1448,9 @@ class _Gridder(_Device):
             if host is not None:
                 self.up(chunk[-1], host)
             return chunk[-1]
+
+        def held():  # the device bytes of the call's and the chunk's arrays
+            return sum(_aligned(a.nbytes) for a in [*b.values(), *chunk])
 
         if "uvw" in b and end - first == self.rows:
             uvw = b["uvw"]
@@ -1498,13 +1522,15 @@ class _Gridder(_Device):
                 keys,
             ),
         )
-        keys.sort()
+        peak = held() + _sort_bytes(n_keys, 8)  # with thrust's buffers
+        self._sort(keys)
         bound = min(n_keys, self.n_tiles) + 1  # the tiles' starts and the end
         starts, count = array(bound, np.int32), array(1, np.uint32)
         self.runtime.memsetAsync(starts.data.ptr, 0x7F, starts.nbytes, self.stream.ptr)
         self.runtime.memsetAsync(count.data.ptr, 0, count.nbytes, self.stream.ptr)
         _launch(tile_starts, -(-n_keys // _THREADS), (keys, i64(n_keys), starts, count))
-        starts.sort()  # the unused slots (0x7f7f7f7f) last
+        peak = max(peak, held() + _sort_bytes(bound, 4))
+        self._sort(starts)  # the unused slots (0x7f7f7f7f) last
         tiles = array(bound, np.int32)
         _launch(tile_of, -(-bound // _THREADS), (keys, starts, count, tiles))
         if box_upload is not None:
@@ -1528,8 +1554,7 @@ class _Gridder(_Device):
             items = array(items.shape, np.int32, items)
         if box_upload is not None:
             self.stream.wait_event(box_ready)
-        held = sum(_aligned(a.nbytes) for a in [*b.values(), *chunk])
-        self.stats["device_bytes"] = max(self.stats["device_bytes"], held)
+        self.stats["device_bytes"] = max(self.stats["device_bytes"], held(), peak)
         if n_tiles > 0:
             offset, plane_groups = 0, n_pol // self.planes_per_block
             for n_items in launches.tolist():

@@ -418,8 +418,8 @@ __global__ void __launch_bounds__(TU * TV * PB) grid_tiles(
                         sh_d[i][b][j] = __ldg(datum + ((i64)s * n_pol + blockIdx.y * PB + b) * D + j);
             } else {
                 sh_s[i] = 0;
-                sh_du[i] = -S;  // covers nothing
-                sh_dv[i] = -S;
+                sh_du[i] = S;  // covers no cell: du = S + r >= S (-S would cover r >= S when S < TU)
+                sh_dv[i] = S;
 #pragma unroll
                 for (int b = 0; b < PB; ++b)
 #pragma unroll

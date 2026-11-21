@@ -7,7 +7,7 @@ process).
 The driver submits to each worker one task per entry, each given the shim's
 entry (``gridders.anti_alias_grid_cpp``), which pickles by reference and so
 arrives as the worker's own hooked entry, and the arrays of a small case (a
-64 x 64 grid of 2 polarizations, 540 samples). The grids and normalizations
+64 x 64 grid of 2 polarizations, 270 samples). The grids and normalizations
 that the workers write are ref1's bit for bit, and their degridded
 visibilities the reference's, both computed in the driver; every gridder
 record of the workers' trace files ran on the GPU (implementation and path

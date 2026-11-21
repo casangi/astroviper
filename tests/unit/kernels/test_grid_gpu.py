@@ -106,6 +106,12 @@ import pytest
 from astroviper._kernels import _switch, impl
 from astroviper._kernels.gpu import _runtime, prewarm
 from astroviper._kernels.gpu import grid as gpu_grid
+from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+    DEFAULT_GRIDDING_KERNEL_PARAMS,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_lookup import (
+    INTERPOLATIONS,
+)
 from tests.unit.kernels import grid_cases as gc
 from tests.unit.kernels import ptx_audit
 
@@ -922,9 +928,10 @@ def test_a_failing_cpu_path_keeps_its_report(
 def test_the_trace_line_has_the_path_reason_and_cpu_path(
     default_floor, no_fast, tmp_path
 ):
-    """Through the switch's traced call (the module has no registry row yet):
-    a reason and cpu_path on every CPU-path line, and a declined call that
-    the reference refuses keeps its path with the reference's error (P4)."""
+    """Through the switch's traced call (``_switch._call_traced``, which a
+    hooked shim makes): a reason and cpu_path on every CPU-path line, and a
+    declined call that the reference refuses keeps its path with the
+    reference's error (P4)."""
 
     def traced(entry, call):
         return _switch._call_traced(
@@ -1864,6 +1871,46 @@ def test_words_that_no_sample_adds_to_keep_their_bits(
     assert (normalization[..., 0] > 0).all()
 
 
+#: (support, polarizations) of the padding test: the supports smaller than
+#: a tile's ``TILE_U`` rows, at each tile shape (4 x 8 for 1 polarization,
+#: 4 x 4 for 2 and 4).
+SMALL_SUPPORTS = list(itertools.product((1, 2, 3), (1, 2, 4)))
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+@pytest.mark.parametrize(
+    "index", range(len(SMALL_SUPPORTS)), ids=[f"S{s}-P{p}" for s, p in SMALL_SUPPORTS]
+)
+def test_a_tiles_padding_entries_add_nothing(on_gpu, index, entry):
+    """Supports 1 to 3 on a grid and a normalization of -0.0, with tiles of
+    1, 2, 3 and 5 samples: the tile kernel pads each batch of keys to a
+    multiple of ``U`` with entries that cover no cell, so the words that no
+    sample adds to keep their -0.0; ref1's bits, on the GPU (the entry's
+    dtype pairs in turn)."""
+    support, n_pol = SMALL_SUPPORTS[index]
+    corners = [(-8.0, -8.0), (-8.0, 4.0), (4.0, -8.0), (4.0, 4.0)]
+    positions = [
+        (u + 0.1 + 0.02 * i, v + 0.15 - 0.02 * i)
+        for (u, v), samples in zip(corners, (1, 2, 3, 5), strict=True)
+        for i in range(samples)
+    ]
+    case = gc._edge(
+        f"padding-S{support}-P{n_pol}",
+        positions,
+        support=support,
+        plane=(32, 32),
+        n_pol=n_pol,
+    )
+    case.cgk_1D = 0.5 + 0.5 * np.cos(np.linspace(0.0, 1.5, case.cgk_1D.size))
+    case.grid[...] = complex(-0.0, -0.0)
+    case.normalization[...] = -0.0
+    grid_dtype, vis_dtype = DTYPES[entry][index % len(DTYPES[entry])]
+    _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    assert _final(on_gpu)[0] == "gpu"
+    parts = _parts(expected.values["grid"])
+    assert (parts != 0).any() and (np.signbit(parts) & (parts == 0)).any()
+
+
 @pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
 def test_subnormal_complex64_data_and_words_are_not_flushed(
     on_gpu, entry, grid_dtype, vis_dtype
@@ -2449,6 +2496,47 @@ def test_an_allocation_that_fails_before_the_write_back_reruns_the_call(
     assert gc.same_bits(normalization, before["normalization"])
 
 
+class _NoSortBuffers:
+    """An array whose sort fails as CuPy's thrust fails when the pool cannot
+    give it its buffers: a plain ``MemoryError`` (``std::bad_alloc``)."""
+
+    size, itemsize = 2**20, 8
+
+    def sort(self):
+        raise MemoryError("std::bad_alloc")
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+@pytest.mark.parametrize("which", ["keys", "starts"])
+def test_a_sort_that_cannot_allocate_routes_the_call(
+    on_gpu, copies, cpu_saw, small_chunks, monkeypatch, device, entry, which
+):
+    """A plain ``MemoryError`` from chunk 2's sort of its tile keys, or of
+    its tiles' starts (of 5 chunks): raised as ``OutOfMemoryError``, so
+    ``"does not fit"``, ref1 runs the whole call on the caller's arrays as
+    they were, and the pool holds nothing afterwards."""
+    sort, sorts = gpu_grid._Gridder._sort, []
+
+    def failing(self, array):
+        sorts.append(np.dtype(array.dtype).name)
+        if len(sorts) == (3 if which == "keys" else 4):
+            return sort(self, _NoSortBuffers())
+        return sort(self, array)
+
+    monkeypatch.setattr(gpu_grid._Gridder, "_sort", failing)
+    case, used = _five_chunks(nan=False), device.pool.used_bytes()
+    _check_grid(case, entry, C128, C128, 1)
+    assert _final(on_gpu) == ("routed", {"reason": "does not fit", "cpu_path": "ref1"})
+    expected = ["uint64", "int32", "uint64", "int32"]
+    assert sorts == expected[: 3 if which == "keys" else 4]
+    assert _down(copies, device) == []
+    before = case.call(entry).values
+    ((name, grid, normalization),) = cpu_saw
+    assert name == "ref1" and gc.same_bits(grid, before["grid"])
+    assert gc.same_bits(normalization, before["normalization"])
+    assert device.pool.used_bytes() == used and device.pool.free_bytes() == 0
+
+
 #: Budgets of the gridder's chunk plan, and the chunks of 5,120 rows they give.
 GRID_BUDGETS = {
     "one chunk": 1,
@@ -2729,6 +2817,66 @@ def test_a_call_that_fits_once_a_registered_cache_is_evicted_runs(device, run_py
     )
     assert (evicted["path"], evicted["chunks"], evicted["same"]) == ("gpu", 1, True)
     assert result["held"] == [] and evicted["used"] == evicted["free"] == 0
+
+
+SORT_FAILS = (
+    PLANE_CASE
+    + """
+device = _runtime.require_device()
+case = plane_case(13, rows=(4, 1250, 4, 2))  # 20,000 samples
+gg._sort_bytes = lambda n, itemsize: 0  # the plan leaves the sorts' buffers out
+needs, failed = [], []
+plan, sort = gg._Device.plan, gg._Gridder._sort
+def counting(self, call_bytes):
+    rows = plan(self, call_bytes)
+    if rows is not None:
+        needs.append(device.pool.used_bytes() + call_bytes + self._chunk_bytes(rows))
+    return rows
+def recording(self, array):
+    try:
+        return sort(self, array)
+    except BaseException as e:
+        failed.append([type(e).__name__, type(e.__cause__).__name__])
+        raise
+gg._Device.plan, gg._Gridder._sort = counting, recording
+out = {}
+for entry in gc.GRID_ENTRIES:
+    needs.clear()
+    out[entry] = {"alone": run(case, entry)}  # what the call needs, but its sorts
+    device.pool.set_limit(size=max(needs) + 65536)  # its plan fits, thrust's buffers not
+    out[entry]["limited"] = run(case, entry)
+    out[entry]["failed"] = failed[:]
+    failed.clear()
+    device.pool.set_limit(size=0)
+    out[entry]["after"] = run(case, entry)
+print("RESULT", json.dumps(out))
+"""
+)
+
+
+def test_a_sort_that_the_pool_cannot_hold_routes_the_call(device, run_python):
+    """A pool limit that holds the call's planned bytes, but not thrust's
+    buffers of its tile keys' sort (the plan's sort term made 0): the sort's
+    ``MemoryError`` becomes ``OutOfMemoryError``, the call is routed
+    ``"does not fit"`` with the CPU path's bits, the pool holds nothing, and
+    the next call, without the limit, runs on the GPU."""
+    out = run_python(
+        "-c",
+        SORT_FAILS,
+        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
+        PYTHONPATH=PYTHONPATH,
+    )
+    for entry, result in json.loads(out.rpartition("RESULT ")[2]).items():
+        alone, limited, after = result["alone"], result["limited"], result["after"]
+        assert (alone["path"], alone["chunks"], alone["same"]) == ("gpu", 1, True)
+        assert (limited["path"], limited["reason"], limited["cpu_path"]) == (
+            "routed",
+            "does not fit",
+            "ref1",
+        ), (entry, limited)
+        assert limited["same"] is True and limited["used"] == limited["free"] == 0
+        assert result["failed"] == [["OutOfMemoryError", "MemoryError"]], entry
+        assert (after["path"], after["same"]) == ("gpu", True)
 
 
 @pytest.mark.parametrize("entry", GRID_ENTRIES)
@@ -3044,7 +3192,8 @@ def test_the_prewarm_calls_cover_the_production_signatures():
     """16 calls, each bound (none declined) and kept on the GPU at a floor
     of 0: the linear lookup, 2 polarizations, 2,000 samples, every stencil
     on the 128 x 128 grid, the benchmark's kernel (support 13 at 10000) and
-    the default gridding kernel's (9 at 300)."""
+    the default gridding kernel's (``DEFAULT_GRIDDING_KERNEL_PARAMS``: its
+    support, oversampling and lookup)."""
     calls = gpu_grid._prewarm_calls()
     seen = [
         (c.entry, c.grid.dtype, None if c.vis is None else c.vis.dtype)
@@ -3052,10 +3201,15 @@ def test_the_prewarm_calls_cover_the_production_signatures():
         for c in calls
     ]
     assert len(calls) == len(set(seen)) == 16 and set(seen) == PREWARMED
-    assert gpu_grid.PREWARM_KERNELS == ((13, 10000), (9, 300))
+    default = DEFAULT_GRIDDING_KERNEL_PARAMS
+    assert gpu_grid.PREWARM_KERNELS == (
+        (13, 10000),
+        (default["support"], default["oversampling"]),
+    )
     for c in calls:
         assert isinstance(c, gpu_grid._Call) and gpu_grid._routing(c, 0) is None
-        assert (c.interpolation, c.shape) == (1, (4, 50, 10, 2))
+        assert c.interpolation == INTERPOLATIONS[default["interpolation"]]
+        assert c.shape == (4, 50, 10, 2)
         assert c.grid.shape == (1, 1, 2, 128, 128)
         g = gc.geometry(
             c.uvw,
@@ -3132,8 +3286,9 @@ def test_the_prewarm_signatures_ptx_is_exact(arch):
     assert {"cvt.rn.f32.f64", "cvt.f64.f32"} <= ops
 
 
-#: The case of the ISA test: 540 samples on a 64 x 64 grid, no NaN that the
-#: GPU would make (``gc.random_case(71, "base", **ISA_CASE)``).
+#: The case of the ISA test: 270 samples (540 visibilities) on a 64 x 64
+#: grid, no NaN that the GPU would make (``gc.random_case(71, "base",
+#: **ISA_CASE)``).
 ISA_CASE = {
     "support": 7,
     "oversampling": 100,
