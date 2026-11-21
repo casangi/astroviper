@@ -38,8 +38,9 @@ rules are tested in ``test_grid_fast_decline.py``.
 * ``test_threads_and_cap``: the thread count with its cap by work (a call
   of 24 x 2^21 cell updates on up to 24 threads, a 300-sample call on one),
   the same bits, and no thread left after a call;
-* ``test_pages``: a fresh 32 MB ``np.zeros`` grid has the same resident
-  pages (``mincore``) after the fast path as after the reference;
+* ``test_pages``: a fresh 32 MB zero grid (freshly mapped, as ``np.zeros``
+  gives it) has the same resident pages (``mincore``) after the fast path as
+  after the reference;
 * ``test_scratch_formula``: the scratch bytes are DESIGN section 8's formula
   at T in {1, 3, 6} and k in {1, 2, 4}, histogram bins of several rows
   included;
@@ -79,6 +80,7 @@ rules are tested in ``test_grid_fast_decline.py``.
 
 import ctypes
 import json
+import mmap
 import os
 import platform
 import sys
@@ -457,9 +459,15 @@ def _pages(array):
 
 
 def _fresh_zeros(shape, dtype):
-    """``np.zeros``: memory mapped fresh, untouched; transparent huge pages
-    off for it (``MADV_NOHUGEPAGE``), so that its residency is per page."""
-    array = np.zeros(shape, dtype)
+    """Zeros on memory mapped fresh, untouched, as ``np.zeros`` gives when
+    malloc maps the block: mapped here directly (private, anonymous), so that a
+    large free block that earlier tests left in malloc's heap, which
+    ``calloc`` would clear and so commit, cannot serve it; transparent huge
+    pages off for it (``MADV_NOHUGEPAGE``), so that its residency is per
+    page."""
+    dtype = np.dtype(dtype)
+    memory = mmap.mmap(-1, int(np.prod(shape)) * dtype.itemsize, flags=mmap.MAP_PRIVATE)
+    array = np.frombuffer(memory, dtype).reshape(shape)
     if _libc().madvise(*_pages(array), 15) != 0:
         raise OSError(ctypes.get_errno(), "madvise")
     return array
@@ -507,10 +515,10 @@ def _pages_case():
 @pytest.mark.parametrize("requested", [1, 6])
 @pytest.mark.parametrize("entry", [GRID, UV], ids=["grid", "uv"])
 def test_pages(entry, requested):
-    """A fresh ``np.zeros((1, 1, 2, 1024, 1024), complex128)`` grid (32 MB)
-    and 5,000 samples: the fast path (at T = 1 and 6) commits exactly the
-    pages the reference does (``mincore``), no zeroing and no private grid,
-    and gives its bits."""
+    """A fresh zero ``(1, 1, 2, 1024, 1024)`` complex128 grid (32 MB, as
+    ``np.zeros`` maps it, :func:`_fresh_zeros`) and 5,000 samples: the fast
+    path (at T = 1 and 6) commits exactly the pages the reference does
+    (``mincore``), no zeroing and no private grid, and gives its bits."""
     case = _pages_case()
     ref_call, fast_call = case.call(entry), case.call(entry, threads=requested)
     ref_call.values["grid"] = _fresh_zeros(case.grid.shape, np.complex128)
