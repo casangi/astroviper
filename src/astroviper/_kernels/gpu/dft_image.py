@@ -52,7 +52,11 @@ Private options, for tests and benchmarks only (no byte depends on them):
 ``",emu<mask>"``, mask 0 to 15: the cos/sin variant and the products formed on
 the integer pipe), ``_share`` (``"auto"``, ``"off"`` or the GPU's fraction of
 the rows in [0, 1]: the last rows, in whole 4-row tiles, run on the CPU
-meanwhile), ``_fail_plane`` (k: the k-th plane with samples, 1 the first,
+meanwhile, by IR with the whole call's tiling; ``"auto"`` shares when the
+CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
+[0.1, 0.9] and each part takes at least 0.2 s, the rates being the GPU's
+estimate and the fast imager's ``RATES`` per core, both scaled by the walls
+of the last shared call), ``_fail_plane`` (k: the k-th plane with samples, 1 the first,
 fails at its first launch), ``_cpu_isa`` (``"best"`` or ``"generic"``: the
 instruction set of the CPU routes and share), ``_block`` (samples per launch)
 and ``_band_rows`` (image rows per pixel band, a multiple of 4).
@@ -89,7 +93,8 @@ blocks are freed at the end of every call.
 
 Errors are not retried on the CPU: ``RuntimeError`` when CuPy, a device or
 NVRTC is missing, the process was forked after its parent opened the device,
-or a compile, an allocation or a launch fails. A failure before the
+or a compile, an allocation or a launch fails, and, after the GPU part, when
+the CPU band raised or returned another path than IR's. A failure before the
 normalization's write leaves both outputs untouched; a later one carries
 ``planes_written``, the planes with samples whose image was written (in order;
 the later ones are untouched), and a note.
@@ -199,6 +204,10 @@ _CPU_RATE = {
     "dft_image": (1.03e9, 0.37e9, 0.39e9),
     "dft_image_uv_sampling": (1.82e9, 0.4e9, 0.37e9),
 }
+#: The "auto" share (GD §5.3): the CPU's fraction of the call's rates within
+#: these bounds, and each part at least this many seconds at its rate.
+_SHARE_BOUNDS = (0.1, 0.9)
+_SHARE_MIN_S = 0.2
 #: The EMU mask of the "auto" variant by the call's dominant path (GD §7.5, J
 #: B): dft_image, below and from 2^16 band pixels; the uv sampling uses none.
 _AUTO_EMU = {0: (3, 6), 1: (7, 7), 2: (6, 6)}
@@ -612,6 +621,93 @@ def _route(fast, call, info, options):
     return None
 
 
+# ---------------------------------------------------------------------------------------------- sharing (v1.1)
+def _tile_rows(fraction, n_l):
+    """The first rows [0, r_s) of a GPU fraction of the rows, in whole 4-row
+    tiles: r_s = min(n_l, 4 round(fraction ceil(n_l / 4))), the nearest tile
+    count (ties to even)."""
+    return min(n_l, 4 * round(fraction * -(-n_l // 4)))
+
+
+def _share_rows(share, n_l, terms, rates, factors=(1.0, 1.0)):
+    """r_s, the rows [0, r_s) that the GPU computes of a call of ``n_l`` rows
+    and ``terms`` terms; the CPU band has the rows [r_s, n_l) (none at n_l).
+
+    ``share`` ``"off"``: no band; a GPU fraction in [0, 1]: its whole tiles
+    (:func:`_tile_rows`); ``"auto"`` (GD §5.3): with the rates ``(R_gpu,
+    R_cpu(T))`` times their calibration ``factors``, the CPU's fraction
+    f = R_cpu / (R_cpu + R_gpu) must lie in :data:`_SHARE_BOUNDS`; then r_s
+    is the GPU's 1 - f in whole tiles, with at least one tile on each side,
+    and each part must take at least :data:`_SHARE_MIN_S` seconds at its
+    rate; else no band. Timing only: no byte depends on r_s."""
+    if share == "off":
+        return n_l
+    if share != "auto":
+        return _tile_rows(share, n_l)
+    r_gpu, r_cpu = rates[0] * factors[0], rates[1] * factors[1]
+    if not (r_gpu > 0.0 and r_cpu > 0.0):
+        return n_l
+    f = r_cpu / (r_cpu + r_gpu)
+    low, high = _SHARE_BOUNDS
+    if not low <= f <= high:
+        return n_l
+    r_s = _tile_rows(1.0 - f, n_l)
+    if r_s < 4 or r_s >= n_l:  # at least one tile on each side
+        return n_l
+    gpu_s = terms * r_s / n_l / r_gpu
+    cpu_s = terms * (n_l - r_s) / n_l / r_cpu
+    if min(gpu_s, cpu_s) < _SHARE_MIN_S:
+        return n_l
+    return r_s
+
+
+def _calibrated(rates, gpu_terms, device_s, cpu_terms, cpu_s):
+    """The calibration factors ``(GPU, CPU)`` of a shared call's walls: each
+    part's measured rate (its terms over ``device_s``, the CPU band's over
+    ``cpu_s``) over its estimate in ``rates`` (:func:`_rates`); None when a
+    wall is shorter than :data:`_SHARE_MIN_S` (no measure of a rate)."""
+    if not (device_s >= _SHARE_MIN_S and cpu_s >= _SHARE_MIN_S):
+        return None
+    return gpu_terms / device_s / rates[0], cpu_terms / cpu_s / rates[1]
+
+
+class _Calibration:
+    """The factors of the "auto" share's rates by (entry, dominant path), from
+    the last shared call's walls: process state under a lock (timing only)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.factors = {}
+
+    def get(self, key):
+        with self.lock:
+            return self.factors.get(key, (1.0, 1.0))
+
+    def set(self, key, factors):
+        with self.lock:
+            self.factors[key] = factors
+
+
+_calibration = _Calibration()
+
+
+def _calibrate(run, stats):
+    """After a shared call whose two parts both ran: its walls' factors
+    (:func:`_calibrated`) for the next "auto" share of its entry and path."""
+    if not 0 < run.r_gpu < run.n_l:
+        return
+    per_row = run.samples * run.n_m
+    factors = _calibrated(
+        run.rates,
+        per_row * run.r_gpu,
+        stats["device_s"],
+        per_row * (run.n_l - run.r_gpu),
+        stats["cpu_s"],
+    )
+    if factors is not None:
+        _calibration.set((run.call.entry, run.code), factors)
+
+
 def _call(entry, options, args, kwargs):
     fast = _fast()
     names = _PARAMETERS[entry]
@@ -804,7 +900,7 @@ def _rounded(*sizes):
 class _Run:
     """One call on the GPU: its plan, device buffers and planes in order."""
 
-    def __init__(self, device, call, info, options, stats):
+    def __init__(self, device, fast, call, info, options, stats):
         self.device, self.cp, self.call, self.options = device, device.cp, call, options
         self.stats = stats
         m_time, m_chan, self.m_pol, self.n_l, self.n_m = call.shape
@@ -812,7 +908,15 @@ class _Run:
         self.samples = int(info["samples"])
         self.n_pol = call["weight"].shape[3]
         self.n, self.nm1, self.tile_max = call.geometry
-        self.r_gpu = self._gpu_rows()
+        self.code = _dominant_code(call, self.tile_max)
+        self.rates = _rates(fast, call, self.code)  # the estimates, uncalibrated
+        self.r_gpu = _share_rows(
+            options.share,
+            self.n_l,
+            self.samples * self.n_l * self.n_m,
+            self.rates,
+            _calibration.get((call.entry, self.code)),
+        )
         rows = options.band_rows or max(4, _BAND_PIXELS // max(self.n_m, 1) // 4 * 4)
         self.bands = [
             (r, min(r + rows, self.r_gpu)) for r in range(0, self.r_gpu, rows)
@@ -820,12 +924,12 @@ class _Run:
         band_pixels = (
             (self.bands[0][1] - self.bands[0][0]) * self.n_m if self.bands else 0
         )
-        self.code = _dominant_code(call, self.tile_max)
         self.var, self.emu = _variant(device, call, options, self.code, band_pixels)
         if not self.cplx:
             self.emu &= ~4
         self.written = 0
         self.packed = False  # whether the normalization was written
+        self.band_failure = None  # how the CPU band failed: "raised" or its path
         stats.update(
             mode=BUILT_MODE,
             variant=f"g{self.var},emu{self.emu}",
@@ -843,14 +947,6 @@ class _Run:
             cpu_path=None,
             device_bytes=0,
         )
-
-    def _gpu_rows(self):
-        """The rows the GPU computes, [0, r_s): all, or with a CPU band the
-        first ones in whole 4-row tiles."""
-        share, n_l = self.options.share, self.n_l
-        if share == "off" or share == "auto":
-            return n_l  # v1.1: "auto" shares no rows yet
-        return min(n_l, 4 * round(share * -(-n_l // 4)))  # whole row tiles
 
     def _block(self, r0, r1):
         """Samples per launch: about TARGET_MS of work, and phasors within
@@ -1083,7 +1179,7 @@ def _gpu(device, fast, call, info, options, args, kwargs):
     report = False
     try:
         with cp.cuda.Device(device.id), device.stream:
-            run = _Run(device, call, info, options, stats)
+            run = _Run(device, fast, call, info, options, stats)
             try:
                 run.prepare()
             except _DoesNotFit:
@@ -1097,8 +1193,11 @@ def _gpu(device, fast, call, info, options, args, kwargs):
             share = _start_share(fast, call, options, run, args, kwargs)
             try:
                 run.run(packed)
-            finally:
-                _join_share(share, stats)
+            except BaseException:
+                _join_share(share, stats, run, check=False)  # the GPU's error wins
+                raise
+            _join_share(share, stats, run)  # a failed band raises here
+            _calibrate(run, stats)
     except BaseException as e:
         _runtime.clear_frames(e)  # a kept exception must not keep the buffers
         error = e
@@ -1108,20 +1207,7 @@ def _gpu(device, fast, call, info, options, args, kwargs):
             error = RuntimeError(f"dft_image=gpu: CUDA error: {e}")
         written = run.written if run is not None else 0
         error.planes_written = written
-        if run is None or not run.packed:
-            error.add_note("dft_image=gpu: the call wrote nothing")
-        else:
-            error.add_note(
-                f"dft_image=gpu: the call wrote the normalization and the image of "
-                f"{written} of its planes with samples (in order), the later ones "
-                "unchanged"
-                + (
-                    f" (but for the rows {run.r_gpu} to {run.n_l - 1}, which its CPU "
-                    "band wrote in every plane)"
-                    if run.r_gpu < run.n_l
-                    else ""
-                )
-            )
+        error.add_note(_note(run))
         if error is e:
             raise
         raise error from e
@@ -1162,19 +1248,53 @@ def _start_share(fast, call, options, run, args, kwargs):
     return thread
 
 
-def _join_share(share, stats):
+def _join_share(share, stats, run, check=True):
+    """Wait for the CPU band and trace it; with ``check``, a band that raised
+    or returned another path than IR's raises ``RuntimeError`` (after the
+    GPU part: the GPU's rows are written)."""
     if share is None:
         return
     share.join()
     result = share.result
-    stats["cpu_s"] = result.get("seconds")
+    stats["cpu_s"] = result.get("seconds", 0.0)
     stats["cpu_path"] = result.get("path")
+    rows = f"the CPU band (rows {run.r_gpu} to {run.n_l - 1})"
     if "error" in result:
-        raise result["error"]
-    if result.get("path") != _IR:
-        raise RuntimeError(
-            f"dft_image=gpu: the CPU band returned {result.get('path')!r}, not {_IR!r}"
+        run.band_failure = "raised"
+        if check:
+            e = result["error"]
+            raise RuntimeError(
+                f"dft_image=gpu: {rows} raised {type(e).__name__}: {e}"
+            ) from e
+    elif result.get("path") != _IR:
+        run.band_failure = result.get("path")
+        if check:
+            raise RuntimeError(
+                f"dft_image=gpu: {rows} returned {result.get('path')!r}, not {_IR!r}"
+            )
+
+
+def _note(run):
+    """The note of an error raised once the call had started: what it wrote."""
+    if run is None or not run.packed:
+        return "dft_image=gpu: the call wrote nothing"
+    note = (
+        f"dft_image=gpu: the call wrote the normalization and the image of "
+        f"{run.written} of its planes with samples (in order), the later ones "
+        "unchanged"
+    )
+    if run.r_gpu >= run.n_l:
+        return note
+    rows = f"the rows {run.r_gpu} to {run.n_l - 1}"
+    if run.band_failure is None:
+        band = "which its CPU band wrote in every plane"
+    elif run.band_failure == "raised":
+        band = "which its CPU band, which raised, may have written in part"
+    else:
+        band = (
+            f"which its CPU band, which returned {run.band_failure!r}, left unchanged"
         )
+    return f"{note} (but for {rows}, {band})"
 
 
 # ---------------------------------------------------------------------------------------------- tests
