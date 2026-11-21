@@ -149,20 +149,40 @@ template <int Components, bool ComplexImage>
 }
 
 // The separable phasors of a block (FD 3.2.4 items 2-3), for the samples
-// whose t.phasors entry is set: the rows' fl(u l) and its cos_sin_of_turns
-// (the scalar function), and the columns' fl(v m) and its cos_sin_of_turns
-// (the vector function) as panels [vector][sample][4 lanes]. fl(u l) and
-// fl(v m) are stored for every sample (path 2 adds them).
+// whose t.phasors entry is set: the rows' fl(u l) and its cos_sin_of_turns,
+// 4 samples at a time (the vector function, whose lanes are the scalar
+// function's values; a group is evaluated when one of its samples needs it,
+// lanes past the block's last sample compute on u = 0 and are never read),
+// and the columns' fl(v m) and its cos_sin_of_turns as panels
+// [vector][sample][4 lanes]. fl(u l) and fl(v m) are stored for every sample
+// (path 2 adds them).
 [[gnu::always_inline]] inline void block_phasors(const IrUnit& t, const double* u,
                                                  const double* v, i64 count) {
+    alignas(32) double u_block[kMaxBlock];
+    bool needed[kMaxBlock / 4];
+    const i64 groups = (count + 3) / 4;
+    for (i64 g = 0; g < groups; ++g) {
+        bool any = false;
+        for (i64 k = 4 * g; k < 4 * g + 4; ++k) {
+            u_block[k] = k < count ? u[k] : 0.0;
+            any = any || (k < count && t.phasors[k]);
+        }
+        needed[g] = any;
+    }
     for (i64 r = 0; r < t.rows; ++r) {
-        const double l = t.l[r];
+        const Vec l = splat(t.l[r]);
         double* turns = t.row_turns + r * kMaxBlock;
         double* cos_row = t.row_cos + r * kMaxBlock;
         double* sin_row = t.row_sin + r * kMaxBlock;
-        for (i64 k = 0; k < count; ++k) {
-            turns[k] = u[k] * l;
-            if (t.phasors[k]) cos_sin_of_turns(turns[k], cos_row[k], sin_row[k]);
+        for (i64 g = 0; g < groups; ++g) {
+            const Vec ul = load(u_block + 4 * g) * l;
+            store(turns + 4 * g, ul);
+            if (needed[g]) {
+                Vec c, s;
+                cos_sin_lanes(ul, c, s);
+                store(cos_row + 4 * g, c);
+                store(sin_row + 4 * g, s);
+            }
         }
     }
     for (i64 q = 0; q < t.vectors; ++q) {
