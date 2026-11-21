@@ -1661,7 +1661,8 @@ def test_the_trace_line_of_each_path(request, fast, monkeypatch, tmp_path, kind)
                 call.args,
                 call.kwargs,
             )
-    ((line,),) = [p.read_text().splitlines() for p in tmp_path.glob("kernels-*.jsonl")]
+    (trace,) = tmp_path.glob("kernels-*.jsonl")
+    (line,) = trace.read_text().splitlines()
     record = json.loads(line)
     assert record["kernel"] == "dft_image" and record["entry"] == call.entry
     assert record["impl"] == "gpu" and record["error"] is None
