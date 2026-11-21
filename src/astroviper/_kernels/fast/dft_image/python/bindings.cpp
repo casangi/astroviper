@@ -27,8 +27,8 @@
 // any alignment. The domain's checks of the values and the path are decided
 // in C++ (src/dft_image.cpp), without the GIL, before anything is written.
 //
-// The private entries (decide, pack, image_part, cos_sin_turns) serve the
-// module's private Python functions, its tests and the GPU imager.
+// The private entries (decide, pack, image_part, image, cos_sin_turns, core)
+// serve the module's private Python functions, its tests and the GPU imager.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -49,12 +49,14 @@ namespace py = pybind11;
 namespace pa = astroviper::fast::pyaccept;
 
 using dft_image_fast::Call;
+using dft_image_fast::Core;
 using dft_image_fast::Decision;
 using dft_image_fast::Element;
 using dft_image_fast::Engine;
 using dft_image_fast::Entry;
 using dft_image_fast::i64;
 using dft_image_fast::Isa;
+using dft_image_fast::Knobs;
 using dft_image_fast::Path;
 using dft_image_fast::Reason;
 
@@ -92,6 +94,38 @@ Engine parse_engine(const std::string& engine) {
     if (engine == "I") return Engine::ir;
     throw std::invalid_argument("engine='" + engine +
                                 "': expected 'auto' (the routing rule) or 'I' (engine IR)");
+}
+
+// The work-cutting options of the private image entry (dft_image_fast.hpp,
+// Knobs), none of which changes a bit; 0 and "auto" are the production rule.
+Knobs parse_knobs(i64 band_rows, i64 block, bool share_chains, i64 c_tile,
+                  const std::string& core) {
+    using dft_image_fast::kMaxBandRows;
+    using dft_image_fast::kMaxBlock;
+    using dft_image_fast::kMaxColumnVectors;
+    if (band_rows != 0 && (band_rows < 4 || band_rows > kMaxBandRows || band_rows % 4 != 0))
+        throw std::invalid_argument("band_rows=" + std::to_string(band_rows) +
+                                    ": expected 0 (the production rule) or a multiple of 4 "
+                                    "from 4 to 64");
+    if (block < 0 || block > kMaxBlock)
+        throw std::invalid_argument("block=" + std::to_string(block) +
+                                    ": expected 0 (the production block, 64 samples) or a "
+                                    "sample count from 1 to 64");
+    if (c_tile < 0 || c_tile > kMaxColumnVectors)
+        throw std::invalid_argument("c_tile=" + std::to_string(c_tile) +
+                                    ": expected 0 (the production rule) or a column range of "
+                                    "1 to 64 vectors of 4 columns");
+    Core evaluation;
+    if (core == "auto") {
+        evaluation = Core::automatic;
+    } else if (core == "full") {
+        evaluation = Core::full;
+    } else {
+        throw std::invalid_argument("core='" + core +
+                                    "': expected 'auto' (the reduction-free core on the "
+                                    "small-angle tiles) or 'full' (the full cos_sin_of_turns)");
+    }
+    return {band_rows, block, share_chains, c_tile, evaluation};
 }
 
 const char* path_name(Path path) {
@@ -349,13 +383,34 @@ py::str image_part_entry(const std::string& entry, const py::tuple& args, const 
     return path_name(path);
 }
 
-py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
-                        const std::string& isa) {
+py::str image_knobs_entry(const std::string& entry, const py::tuple& args, const py::dict& kwargs,
+                          const std::string& engine, i64 band_rows, i64 block, bool share_chains,
+                          i64 c_tile, const std::string& core, const std::string& isa) {
+    const Entry which = parse_entry(entry);
+    const Engine selected = parse_engine(engine);
+    const Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
+    const Isa routines = parse_isa(isa);
+    const auto [accepted, reason] = accept(which, args, kwargs);
+    if (!accepted) return kDeclined;
+    const Call& call = accepted->call;
+    Path path;
+    {
+        py::gil_scoped_release release;
+        path = dft_image_fast::run(call, selected, routines, {0, call.n_l, true}, knobs);
+    }
+    return path_name(path);
+}
+
+// (cos, sin) of 2 pi turns by the vector cos_sin_of_turns of isa's routines,
+// or by its reduction-free core.
+py::tuple turns_entry(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
+                      const std::string& isa, bool core) {
     const dft_image_fast::Kernels& routines = dft_image_fast::kernels(parse_isa(isa));
     py::array_t<double> cos_values(turns.size());
     py::array_t<double> sin_values(turns.size());
-    routines.cos_sin_turns(turns.data(), static_cast<i64>(turns.size()),
-                           cos_values.mutable_data(), sin_values.mutable_data());
+    (core ? routines.core : routines.cos_sin_turns)(turns.data(), static_cast<i64>(turns.size()),
+                                                    cos_values.mutable_data(),
+                                                    sin_values.mutable_data());
     return py::make_tuple(cos_values, sin_values);
 }
 
@@ -402,8 +457,26 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
                py::arg("entry"), py::arg("args"), py::arg("kwargs"), py::arg("r0"),
                py::arg("r1"), py::arg("write_normalization"), py::arg("engine"),
                py::arg("isa"));
-    module.def("cos_sin_turns", &cos_sin_turns,
-               "cos(2 pi t) and sin(2 pi t) of angles t in turns by engine IR's vector "
-               "cos_sin_of_turns, with the routines of isa.",
-               py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
+    module.def("image", &image_knobs_entry,
+               "image(entry, args, kwargs, engine, band_rows, block, share_chains, c_tile, core, "
+               "isa) -> path: the whole call as the entry runs it, its work cut by the knobs "
+               "(0 and 'auto': the production rule), with the same bits. Tests only.",
+               py::arg("entry"), py::arg("args"), py::arg("kwargs"), py::arg("engine"),
+               py::arg("band_rows"), py::arg("block"), py::arg("share_chains"),
+               py::arg("c_tile"), py::arg("core"), py::arg("isa"));
+    module.def(
+        "cos_sin_turns",
+        [](py::array_t<double, py::array::c_style | py::array::forcecast> turns,
+           const std::string& isa) { return turns_entry(std::move(turns), isa, false); },
+        "cos(2 pi t) and sin(2 pi t) of angles t in turns by engine IR's vector "
+        "cos_sin_of_turns, with the routines of isa.",
+        py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
+    module.def(
+        "core",
+        [](py::array_t<double, py::array::c_style | py::array::forcecast> turns,
+           const std::string& isa) { return turns_entry(std::move(turns), isa, true); },
+        "cos(2 pi t) and sin(2 pi t) by the reduction-free core of engine IR's vector "
+        "cos_sin_of_turns (its bits for |t| < 1/8, where engine IR uses it), with the "
+        "routines of isa.",
+        py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
 }

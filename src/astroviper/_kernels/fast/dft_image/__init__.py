@@ -84,6 +84,8 @@ ENTRIES = ("dft_image", "dft_image_uv_sampling")
 ISAS = ("best", "generic")
 #: The values of the private ``engine`` option: the routing rule, or engine IR.
 ENGINES = ("auto", "I")
+#: The values of ``_image``'s ``core`` option.
+CORES = ("auto", "full")
 #: Measured rates per path, terms (kept samples x pixels) per second and core
 #: on the benchmark machine, from the lane's G9 benchmarks; None until then.
 RATES = {"I": None}
@@ -246,7 +248,122 @@ def _image_part(
     )
 
 
+def _image(
+    entry,
+    *args,
+    engine="auto",
+    band_rows=0,
+    block=0,
+    share_chains=True,
+    c_tile=0,
+    core="auto",
+    isa="best",
+    **kwargs,
+):
+    """The path of the whole call, as ``bind(entry, isa=isa)`` runs it (not
+    reported to the switch), with engine IR's work cut by the options, none
+    of which changes a bit (tests only). 0 and ``"auto"`` are the production
+    rule.
+
+    Engine IR's unit is (plane, band of rows, range of pixel vectors), a
+    pixel vector being 4 consecutive columns of one row inside one reference
+    column tile (the reference's tiles of 4 rows by ceil(n_m / ceil(n_m /
+    64)) columns, whose max |n - 1| selects the w evaluation of each sample,
+    are always the whole call's); a unit takes its plane's samples in blocks
+    and writes its pixels after the last one.
+
+    band_rows : int
+        Rows per band, a multiple of 4 from 4 to 64 (bands start on a
+        reference tile's first row); 0: ceil(3 workers / planes) bands per
+        plane, rounded up to a multiple of 4 rows within 4 .. 64.
+    block : int
+        Samples per block, 1 .. 64; 0: 64.
+    share_chains : bool
+        Whether polarizations with bitwise equal values on every sample
+        share one chain of sums; this build gives every polarization its own
+        sums, so both values run the same code.
+    c_tile : int
+        In this stage, the width of engine IR's column ranges in vectors of 4
+        columns, 1 .. 64, the ranges also cut at every reference column
+        tile's boundary (so ``c_tile=6`` cuts a 64-column grid, one reference
+        tile of 16 vectors, into ranges of 6, 6 and 4 vectors); 0: ranges of
+        whole reference column tiles of at most min(256, 4096 / band rows)
+        padded columns (at least one tile). Stage 2 gives the name to engine
+        XA's C tile.
+    core : str
+        How the w term is evaluated on the reference's small-angle tiles:
+        ``"auto"``, the reduction-free core of ``cos_sin_of_turns`` (there
+        |w (n - 1)| < 1/8 turn, where the core is the full function bit for
+        bit), or ``"full"``, the full function.
+    engine, isa
+        As ``_image_part``'s (``engine="X"`` is refused: engine XA is not in
+        this build).
+
+    Raises ValueError naming the option for a value outside its range.
+    """
+    _check_entry(entry)
+    return _ext.image(
+        entry,
+        args,
+        kwargs,
+        _check_engine(engine),
+        _check_count("band_rows", band_rows, _BAND_ROWS),
+        _check_count("block", block, _BLOCK),
+        _check_flag("share_chains", share_chains),
+        _check_count("c_tile", c_tile, _C_TILE),
+        _check_core(core),
+        _check_isa(isa),
+    )
+
+
+#: The knobs' values (0 = the production rule) and what ``_image`` says of them.
+_BAND_ROWS = (
+    {0, *range(4, 65, 4)},
+    "expected 0 (the production rule) or a multiple of 4 from 4 to 64",
+)
+_BLOCK = (
+    set(range(65)),
+    "expected 0 (the production block, 64 samples) or a sample count from 1 to 64",
+)
+_C_TILE = (
+    set(range(65)),
+    "expected 0 (the production rule) or a column range of 1 to 64 vectors of 4 columns",
+)
+
+
+def _check_count(name, value, rule):
+    values, expected = rule
+    if not isinstance(value, int) or isinstance(value, bool) or value not in values:
+        raise ValueError(f"{name}={value!r}: {expected}")
+    return int(value)
+
+
+def _check_flag(name, value):
+    if not isinstance(value, bool):
+        raise ValueError(f"{name}={value!r}: expected True or False")
+    return value
+
+
+def _check_core(core):
+    if type(core) is not str or core not in CORES:
+        raise ValueError(
+            f"core={core!r}: expected 'auto' (the reduction-free core on the "
+            "small-angle tiles) or 'full' (the full cos_sin_of_turns)"
+        )
+    return core
+
+
 def _cos_sin_turns(turns, isa="best"):
     """``(cos, sin)`` of 2 pi ``turns`` by engine IR's vector
     ``cos_sin_of_turns`` (tests only)."""
     return _ext.cos_sin_turns(turns, isa=_check_isa(isa))
+
+
+def _core(turns, isa="best"):
+    """``(cos, sin)`` of 2 pi ``turns`` by the reduction-free core of engine
+    IR's vector ``cos_sin_of_turns``: x = fl(2 pi t), then its Cephes trees,
+    without the reductions to the nearest turn and quarter turn; for every
+    |t| < 1/8 this is the full function's value bit for bit (tests only;
+    engine IR evaluates it on the reference's small-angle tiles, where
+    |fl(w (n - 1))| < 1/8)."""
+    return _ext.core(turns, isa=_check_isa(isa))
