@@ -25,5 +25,5 @@ namespace {
 }  // namespace
 
 dft_image_fast::Kernels dft_image_fast::generic_kernels() {
-    return {"generic", cos_sin_turns_lanes, ir_tile};
+    return {"generic", cos_sin_turns_lanes, core_turns_lanes, ir_block};
 }

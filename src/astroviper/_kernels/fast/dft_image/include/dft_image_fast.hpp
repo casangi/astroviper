@@ -106,13 +106,46 @@ struct Part {
     bool write_normalization;
 };
 
+// How engine IR evaluates the w term on the reference's small-angle tiles:
+// the reduction-free core of cos_sin_of_turns (there |w (n - 1)| < 1/8 turn,
+// where the core is the full function bit for bit), or the full function.
+enum class Core { automatic, full };
+
+// How engine IR cuts a call into work, none of which changes a bit (each
+// element's sums keep their start, terms and order; the tiling that selects
+// the w evaluation is always the whole call's reference tiling). The
+// defaults are the production rule.
+struct Knobs {
+    // Rows per band, a multiple of 4 from 4 to 64; 0: the production rule,
+    // ceil(3 workers / planes) bands per plane rounded up to a multiple of 4
+    // rows, clamped to 4 .. 64 rows.
+    i64 band_rows = 0;
+    // Samples per block, 1 .. kMaxBlock; 0: kMaxBlock.
+    i64 block = 0;
+    // Whether polarizations with bitwise equal values share one chain of
+    // sums. This build gives every polarization its own sums.
+    bool share_chains = true;
+    // Vectors of 4 columns per column range, 1 .. kMaxColumnVectors, the
+    // ranges also cut at every reference column tile's boundary; 0: the
+    // production rule, ranges of whole reference column tiles holding at
+    // most min(256, 4096 / band rows) padded columns (at least one tile).
+    i64 column_vectors = 0;
+    Core core = Core::automatic;
+};
+
+// The largest block (samples) and column range (vectors of 4 columns).
+constexpr i64 kMaxBlock = 64;
+constexpr i64 kMaxColumnVectors = 64;
+constexpr i64 kMaxBandRows = 64;
+
 // Decides the path of a call and, unless it declines, writes the
 // normalization (if part asks for it) and the image rows of part, each element
 // with the bits it has in the whole call (the reference's tiling of the
-// whole image is kept). Called without the GIL. Raises nothing for a resource
-// failure: a call that cannot allocate or start its threads declines with
-// both outputs untouched.
-Path run(const Call& call, Engine engine, Isa isa, const Part& part);
+// whole image is kept), whatever the knobs. Called without the GIL. Raises
+// nothing for a resource failure: a call that cannot allocate or start its
+// threads declines with both outputs untouched. The knobs must be in their
+// ranges (the binding checks them).
+Path run(const Call& call, Engine engine, Isa isa, const Part& part, const Knobs& knobs = {});
 
 // The kept samples of a call that decide() takes, as the reference's
 // collect_samples stores them (cpp:225-320): u, v, w (n_samples) and values
@@ -127,29 +160,47 @@ void pack(const Call& call, const i64* plane_start, double* u, double* v, double
 // built once per instruction set (src/dft_image_ir.inc, compiled by
 // src/dft_image_generic.cpp and src/dft_image_avx2.cpp)
 
-// One unit of engine IR: rows of one reference tile (at most 4) by its
-// columns, for the samples of one plane in their stored order. The columns
-// are padded to `vectors` vectors of 4 (the padded lanes repeat the last
-// column and are never written).
-struct IrTile {
-    const double* u;  // n_samples, then v, w and values likewise
+// One unit of engine IR, as the routines see it: one plane's samples in
+// their stored order, a band of the image's rows (its first row a multiple
+// of 4, so that rows 4 q .. 4 q + 3 of the band lie in its q-th reference row
+// tile) and a range of pixel vectors (4 consecutive columns of one row inside
+// one reference column tile; a tile's last vector is padded with its last
+// column, whose padded lanes are computed and never written). The routines
+// add one block of the plane's samples to the unit's sums, which stay in
+// memory between blocks.
+struct IrUnit {
+    const double* u;       // the plane's samples (n_samples each), then v and w
     const double* v;
     const double* w;
     const double* values;  // n_samples x n_pol x components
-    i64 n_samples;
     i64 n_pol;
-    int components;      // 2 (dft_image) or 1 (the uv sampling)
-    bool complex_image;  // whether the imaginary sums are needed
-    double tile_max;     // max |n - 1| over the whole reference tile
-    const double* l;     // rows values of l
-    i64 rows;            // 1 .. 4
-    const double* m;     // 4 vectors values of m (64-byte aligned)
-    const double* nm1;   // rows x 4 vectors values of n - 1 (64-byte aligned)
-    i64 vectors;
-    double* cos_v;   // scratch, 4 vectors values each (64-byte aligned)
-    double* sin_v;
-    double* acc_re;  // the sums, n_pol x rows x 4 vectors each (64-byte aligned)
-    double* acc_im;  // (written only for a complex image)
+    int components;        // 2 (dft_image) or 1 (the uv sampling)
+    bool complex_image;    // whether the imaginary sums are needed
+    Core core;
+    const double* l;       // the band's rows values of l
+    i64 rows;              // 1 .. kMaxBandRows
+    i64 vectors;           // 1 .. kMaxColumnVectors
+    const double* m;       // 4 vectors values of m, padded (32-byte aligned)
+    const double* nm1;     // n - 1, padded: row r at nm1 + r nm1_stride (32-byte aligned)
+    i64 nm1_stride;
+    // max |n - 1| over the whole reference tile: the band's row tile q and the
+    // c-th column tile of the range at tile_max[q tile_max_stride + c]
+    const double* tile_max;
+    i64 tile_max_stride;
+    i64 column_tiles;          // reference column tiles the range reaches
+    const unsigned char* vector_tile;  // per vector, its column tile in the range (0 based)
+    // scratch, sized for kMaxBlock samples and the unit (64-byte aligned)
+    double* row_turns;     // rows x kMaxBlock: fl(u l), then its cos and sin
+    double* row_cos;
+    double* row_sin;
+    double* column_turns;  // vectors x kMaxBlock x 4: fl(v m), then its cos and sin
+    double* column_cos;
+    double* column_sin;
+    double* stage;         // kMaxBlock x 2 x 4: a pixel vector's (cos, sin) per sample
+    unsigned char* paths;  // kMaxBlock x row tiles x column_tiles: the w evaluation
+    unsigned char* phasors;  // kMaxBlock: whether a sample needs the separable phasors
+    double* acc_re;        // the sums: n_pol x rows x 4 vectors each
+    double* acc_im;        // (only for a complex image)
 };
 
 struct Kernels {
@@ -160,9 +211,14 @@ struct Kernels {
     void (*cos_sin_turns)(const double* turns, i64 count, double* cos_values,
                           double* sin_values);
 
-    // The sums of one IR unit (acc_re, and acc_im for a complex image), each
-    // from +0 in sample order, with the reference's operations per term.
-    void (*ir_tile)(const IrTile& tile);
+    // The same by the reduction-free core of cos_sin_of_turns, the bits of the
+    // full function wherever |t| < 1/8 (no reduction happens there).
+    void (*core)(const double* turns, i64 count, double* cos_values, double* sin_values);
+
+    // Adds samples first .. first + count - 1 (count <= kMaxBlock) of the
+    // unit's plane to its sums, each term with the reference's operations, in
+    // sample order.
+    void (*ir_block)(const IrUnit& unit, i64 first, i64 count);
 };
 
 // The AVX2 routines exist where the build adds the AVX2 unit (AV_HAVE_AVX2)

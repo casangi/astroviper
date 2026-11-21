@@ -7,14 +7,16 @@
 //              walks them (cpp:266-279): the kept samples per plane, and the
 //              checks of the domain (range, values); then the reference's
 //              tiles and their max |n - 1|, and the path. Nothing is written.
-//   allocate   the samples, the geometry (n, n - 1 per pixel), the scratch
-//              of every worker, and the team of workers (std::bad_alloc,
+//   allocate   the samples, the units, the geometry (n per pixel; m and
+//              n - 1 on the padded column grid), the scratch of every
+//              worker, and the team of workers (std::bad_alloc,
 //              std::system_error: declined).
 //   pass 2     the reference's collect_samples (cpp:282-318), serial: the
 //              stored samples and the normalization (the first write).
-//   image      engine IR's units on the team, each one (plane, the part's
-//              rows of one reference tile), writing its own pixels after its
-//              last sample, with the reference's write (cpp:443-454).
+//   image      engine IR's units on the team (FD 3.2.2), each one (plane,
+//              band of rows, range of pixel vectors), its plane's samples in
+//              blocks (the routines' ir_block), writing its own pixels after
+//              its last block, with the reference's write (cpp:443-454).
 
 #include <algorithm>
 #include <cmath>
@@ -276,56 +278,166 @@ inline void add_pixel(unsigned char* pixel, double re, double im) {
     std::memcpy(pixel, x, sizeof x);
 }
 
-// Per worker: the unit's padded m and n - 1, the column phasors and the sums.
-struct Scratch {
-    dft_fast::Buffer m, nm1, cos_v, sin_v, acc_re, acc_im;
+// The padded column grid of the whole call (FD 3.2.2): each reference column
+// tile's columns as vectors of 4 consecutive columns, its last vector padded
+// with the tile's last column (padded lanes are computed, never written), so
+// that every lane of a vector lies in one reference tile. Vector g holds
+// columns column[g] .. column[g] + lanes[g] - 1 of tile tile[g]; tile ct's
+// vectors are first[ct] .. first[ct + 1] - 1.
+struct Grid {
+    i64 vectors = 0;
+    std::vector<i64> first, column, lanes, tile;
 };
 
-// One unit of engine IR: a plane with samples and one reference tile.
+Grid grid(const Tiling& tiles, i64 n_m) {
+    Grid g;
+    g.first.push_back(0);
+    for (i64 ct = 0; ct < tiles.column_tiles; ++ct) {
+        const i64 begin = ct * tiles.tile_columns;
+        const i64 columns = std::min(tiles.tile_columns, n_m - begin);
+        for (i64 j = 0; j < columns; j += 4) {
+            g.column.push_back(begin + j);
+            g.lanes.push_back(std::min<i64>(4, columns - j));
+            g.tile.push_back(ct);
+        }
+        g.first.push_back(static_cast<i64>(g.column.size()));
+    }
+    g.vectors = static_cast<i64>(g.column.size());
+    return g;
+}
+
+// A range of the grid's vectors: begin .. end - 1, in reference column tiles
+// first_tile .. first_tile + tiles - 1.
+struct Range {
+    i64 begin, end, first_tile, tiles;
+};
+
+// The column ranges (FD 3.2.2): of whole reference column tiles holding at most
+// min(256, 4096 / band_rows) padded columns (at least one tile) by default;
+// else of at most column_vectors vectors, cut at every tile's boundary.
+std::vector<Range> column_ranges(const Grid& g, i64 column_tiles, i64 band_rows,
+                                 i64 column_vectors) {
+    std::vector<Range> ranges;
+    if (column_vectors > 0) {
+        for (i64 ct = 0; ct < column_tiles; ++ct) {
+            for (i64 q = g.first[ct]; q < g.first[ct + 1]; q += column_vectors) {
+                ranges.push_back({q, std::min(q + column_vectors, g.first[ct + 1]), ct, 1});
+            }
+        }
+        return ranges;
+    }
+    const i64 limit = std::min<i64>(256, 4096 / band_rows) / 4;  // vectors
+    for (i64 ct = 0; ct < column_tiles;) {
+        i64 end_tile = ct + 1;
+        while (end_tile < column_tiles && g.first[end_tile + 1] - g.first[ct] <= limit) ++end_tile;
+        ranges.push_back({g.first[ct], g.first[end_tile], ct, end_tile - ct});
+        ct = end_tile;
+    }
+    return ranges;
+}
+
+// The rows of a band (FD 3.2.2): knobs.band_rows, or ceil(3 workers / planes)
+// bands per plane of n_l rows, rounded up to a multiple of 4 and clamped to
+// 4 .. kMaxBandRows rows, workers being the threads that the call asks for.
+i64 band_rows(const Knobs& knobs, int threads, i64 planes, i64 n_l) {
+    if (knobs.band_rows > 0) return knobs.band_rows;
+    const i64 workers =
+        dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
+    const i64 bands = (3 * workers + planes - 1) / planes;
+    const i64 rows = ((n_l + bands - 1) / bands + 3) / 4 * 4;
+    return std::clamp<i64>(rows, 4, kMaxBandRows);
+}
+
+// One unit of engine IR (FD 3.2.2): a plane with samples, a band of rows
+// (row_begin a multiple of 4, the bands of the whole image clipped by the
+// part) and a column range.
 struct Unit {
-    i64 plane, row_tile, column_tile;
+    i64 plane, row_begin, row_end;
+    std::size_t range;
 };
 
-// The reference's write of a unit's sums (cpp:443-454): for every visibility
-// polarization p in order, every pixel of image polarization pol_map[p] of
-// the unit gets n times its sums added, narrowed to the image's parts.
+// Per worker: the scratch of a unit (IrUnit).
+struct Scratch {
+    dft_fast::Buffer row_turns, row_cos, row_sin, column_turns, column_cos, column_sin, stage,
+        paths, phasors, acc_re, acc_im;
+};
+
+// The reference's write of a unit's sums (cpp:443-454), after its last block:
+// for every visibility polarization p in order, every pixel of image
+// polarization pol_map[p] of the unit gets n times its sums added, narrowed to
+// the image's parts.
 template <typename Scalar, int Parts>
-void write_unit(const Call& call, const IrTile& tile, i64 plane, i64 row_begin, i64 column_begin,
-                i64 columns, const double* n) {
+void write_unit(const Call& call, const Grid& g, const Unit& unit, const Range& range,
+                const double* acc_re, const double* acc_im, const double* n) {
     constexpr std::size_t kSize = Parts * sizeof(Scalar);
     const i64 n_pixels = call.n_l * call.n_m;
-    const i64 stride = 4 * tile.vectors;
+    const i64 rows = unit.row_end - unit.row_begin;
+    const i64 stride = 4 * (range.end - range.begin);
     auto* image = static_cast<unsigned char*>(call.image);
     for (i64 p = 0; p < call.n_pol; ++p) {
         unsigned char* out =
-            image + (plane * call.m_pol + call.pol_map[p]) * n_pixels * static_cast<i64>(kSize);
-        for (i64 r = 0; r < tile.rows; ++r) {
-            const i64 pixel = (row_begin + r) * call.n_m + column_begin;
-            const double* acc_re = tile.acc_re + (p * tile.rows + r) * stride;
-            const double* acc_im =
-                Parts == 2 ? tile.acc_im + (p * tile.rows + r) * stride : nullptr;
-            for (i64 j = 0; j < columns; ++j) {
-                const double re = n[pixel + j] * acc_re[j];
-                const double im = Parts == 2 ? n[pixel + j] * acc_im[j] : 0.0;
-                add_pixel<Scalar, Parts>(out + (pixel + j) * static_cast<i64>(kSize), re, im);
+            image + (unit.plane * call.m_pol + call.pol_map[p]) * n_pixels * static_cast<i64>(kSize);
+        for (i64 r = 0; r < rows; ++r) {
+            const i64 row = (unit.row_begin + r) * call.n_m;
+            const double* sum_re = acc_re + (p * rows + r) * stride;
+            const double* sum_im = Parts == 2 ? acc_im + (p * rows + r) * stride : nullptr;
+            for (i64 q = 0; q < range.end - range.begin; ++q) {
+                const i64 vector = range.begin + q;
+                for (i64 lane = 0; lane < g.lanes[vector]; ++lane) {
+                    const i64 pixel = row + g.column[vector] + lane;
+                    const double re = n[pixel] * sum_re[4 * q + lane];
+                    const double im = Parts == 2 ? n[pixel] * sum_im[4 * q + lane] : 0.0;
+                    add_pixel<Scalar, Parts>(out + pixel * static_cast<i64>(kSize), re, im);
+                }
             }
         }
     }
 }
 
-Path run_call(const Call& call, Engine engine, Isa isa, const Part& part) {
+void write(const Call& call, const Grid& g, const Unit& unit, const Range& range,
+           const double* acc_re, const double* acc_im, const double* n) {
+    switch (call.image_type) {
+        case Element::float32:
+            write_unit<float, 1>(call, g, unit, range, acc_re, acc_im, n);
+            break;
+        case Element::float64:
+            write_unit<double, 1>(call, g, unit, range, acc_re, acc_im, n);
+            break;
+        case Element::complex64:
+            write_unit<float, 2>(call, g, unit, range, acc_re, acc_im, n);
+            break;
+        case Element::complex128:
+            write_unit<double, 2>(call, g, unit, range, acc_re, acc_im, n);
+            break;
+    }
+}
+
+unsigned char* bytes(dft_fast::Buffer& buffer, i64 count) {
+    return reinterpret_cast<unsigned char*>(buffer.get((count + 7) / 8));
+}
+
+Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const Knobs& knobs) {
+    static_cast<void>(knobs.share_chains);  // no chains in this build: every polarization sums alone
     const Kernels& routines = kernels(isa);
     const i64 planes = n_planes(call);
     const int components = call.entry == Entry::image ? 2 : 1;
     const bool complex_image =
         call.image_type == Element::complex64 || call.image_type == Element::complex128;
+    const i64 block = knobs.block > 0 ? knobs.block : kMaxBlock;
     // Everything that can fail, before the first write.
     std::vector<i64> plane_start, cursor;
-    std::vector<double> maxima, u, v, w, values, n, nm1, scale;
+    std::vector<double> maxima, u, v, w, values, n, scale;
+    dft_fast::Buffer m_grid, nm1_grid;
+    double* m_pad = nullptr;
+    double* nm1_pad = nullptr;
+    std::vector<unsigned char> vector_tile;
+    Grid g;
+    std::vector<Range> ranges;
     std::vector<Unit> units;
     std::vector<Scratch> scratch;
     std::unique_ptr<dft_fast::Team> team;
     Tiling tiles{};
+    i64 band = 4, max_vectors = 0, max_tiles = 0;
     try {
         plane_start.resize(static_cast<std::size_t>(planes + 1));
         const Decision d = decide_call(call, engine, plane_start.data(), &maxima);
@@ -337,34 +449,74 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part) {
         values.resize(static_cast<std::size_t>(d.n_samples * call.n_pol * components));
         scale.resize(static_cast<std::size_t>(call.n_vis_chan));
         cursor.resize(static_cast<std::size_t>(planes));
-        const i64 first_tile = part.row_begin / kTileRows;
-        const i64 end_tile = (part.row_end + kTileRows - 1) / kTileRows;
-        for (i64 plane = 0; plane < planes; ++plane) {
-            if (plane_start[plane + 1] == plane_start[plane]) continue;
-            for (i64 rt = first_tile; rt < end_tile; ++rt) {
-                for (i64 ct = 0; ct < tiles.column_tiles; ++ct) units.push_back({plane, rt, ct});
+        if (d.planes_with_samples > 0 && part.row_end > part.row_begin) {
+            band = band_rows(knobs, call.threads, d.planes_with_samples, call.n_l);
+            g = grid(tiles, call.n_m);
+            ranges = column_ranges(g, tiles.column_tiles, band, knobs.column_vectors);
+            for (i64 plane = 0; plane < planes; ++plane) {
+                if (plane_start[plane + 1] == plane_start[plane]) continue;
+                for (i64 b = part.row_begin / band * band; b < part.row_end; b += band) {
+                    const i64 row_begin = std::max(b, part.row_begin);
+                    const i64 row_end = std::min(b + band, part.row_end);
+                    for (std::size_t r = 0; r < ranges.size(); ++r) {
+                        units.push_back({plane, row_begin, row_end, r});
+                    }
+                }
             }
         }
         if (!units.empty()) {
+            // The geometry of the part's rows: n per pixel, and m and n - 1 on
+            // the padded grid.
+            const i64 grid_stride = 4 * g.vectors;
             n.resize(static_cast<std::size_t>(call.n_l * call.n_m));
-            nm1.resize(n.size());
-            for (i64 i = 0; i < call.n_l; ++i) {
+            m_pad = m_grid.get(grid_stride);
+            nm1_pad = nm1_grid.get(call.n_l * grid_stride);
+            vector_tile.resize(static_cast<std::size_t>(g.vectors));
+            for (const Range& range : ranges) {
+                for (i64 q = range.begin; q < range.end; ++q) {
+                    vector_tile[q] = static_cast<unsigned char>(g.tile[q] - range.first_tile);
+                }
+                max_vectors = std::max(max_vectors, range.end - range.begin);
+                max_tiles = std::max(max_tiles, range.tiles);
+            }
+            for (i64 q = 0; q < g.vectors; ++q) {
+                for (i64 lane = 0; lane < 4; ++lane) {
+                    m_pad[4 * q + lane] = call.m[g.column[q] + std::min(lane, g.lanes[q] - 1)];
+                }
+            }
+            for (i64 i = part.row_begin; i < part.row_end; ++i) {
+                double* n_row = n.data() + i * call.n_m;
+                double* nm1_row = nm1_pad + i * grid_stride;
                 for (i64 j = 0; j < call.n_m; ++j) {
-                    direction_n(call.l[i], call.m[j], n[i * call.n_m + j], nm1[i * call.n_m + j]);
+                    double nm1;
+                    direction_n(call.l[i], call.m[j], n_row[j], nm1);
+                }
+                for (i64 q = 0; q < g.vectors; ++q) {
+                    for (i64 lane = 0; lane < 4; ++lane) {
+                        const i64 j = g.column[q] + std::min(lane, g.lanes[q] - 1);
+                        double n_ij;
+                        direction_n(call.l[i], call.m[j], n_ij, nm1_row[4 * q + lane]);
+                    }
                 }
             }
         }
         const int workers =
             dft_fast::resolve_threads(call.threads, static_cast<i64>(units.size()));
         scratch.resize(static_cast<std::size_t>(workers));
-        const i64 stride = 4 * ((tiles.tile_columns + 3) / 4);
+        const i64 sums = call.n_pol * band * 4 * max_vectors;
         for (Scratch& s : scratch) {
-            s.m.get(stride);
-            s.nm1.get(kTileRows * stride);
-            s.cos_v.get(stride);
-            s.sin_v.get(stride);
-            s.acc_re.get(call.n_pol * kTileRows * stride);
-            if (complex_image) s.acc_im.get(call.n_pol * kTileRows * stride);
+            if (units.empty()) break;
+            s.row_turns.get(band * kMaxBlock);
+            s.row_cos.get(band * kMaxBlock);
+            s.row_sin.get(band * kMaxBlock);
+            s.column_turns.get(max_vectors * kMaxBlock * 4);
+            s.column_cos.get(max_vectors * kMaxBlock * 4);
+            s.column_sin.get(max_vectors * kMaxBlock * 4);
+            s.stage.get(kMaxBlock * 8);
+            bytes(s.paths, kMaxBlock * ((band + 3) / 4) * max_tiles);
+            bytes(s.phasors, kMaxBlock);
+            s.acc_re.get(sums);
+            if (complex_image) s.acc_im.get(sums);
         }
         team = std::make_unique<dft_fast::Team>(workers);
     } catch (const std::bad_alloc&) {
@@ -377,63 +529,54 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part) {
          part.write_normalization, scale, cursor);  // the first write
 
     if (units.empty()) return Path::ir;
+    const i64 grid_stride = 4 * g.vectors;
     team->run(static_cast<i64>(units.size()), [&](int worker, i64 item) {
         const Unit& unit = units[static_cast<std::size_t>(item)];
+        const Range& range = ranges[unit.range];
         Scratch& s = scratch[static_cast<std::size_t>(worker)];
-        const i64 row_begin = unit.row_tile * kTileRows;
-        const i64 row_end = std::min({row_begin + kTileRows, part.row_end, call.n_l});
-        const i64 rows = row_end - row_begin;
-        const i64 column_begin = unit.column_tile * tiles.tile_columns;
-        const i64 columns = std::min(tiles.tile_columns, call.n_m - column_begin);
-        const i64 vectors = (columns + 3) / 4;
-        const i64 stride = 4 * vectors;
-        const i64 max_stride = 4 * ((tiles.tile_columns + 3) / 4);
-        double* m_pad = s.m.get(max_stride);
-        double* nm1_pad = s.nm1.get(kTileRows * max_stride);
-        for (i64 j = 0; j < stride; ++j) m_pad[j] = call.m[column_begin + std::min(j, columns - 1)];
-        for (i64 r = 0; r < rows; ++r) {
-            const double* row = nm1.data() + (row_begin + r) * call.n_m + column_begin;
-            for (i64 j = 0; j < stride; ++j) nm1_pad[r * stride + j] = row[std::min(j, columns - 1)];
-        }
+        const i64 rows = unit.row_end - unit.row_begin;
+        const i64 vectors = range.end - range.begin;
         const i64 k0 = plane_start[unit.plane], k1 = plane_start[unit.plane + 1];
-        const IrTile tile{u.data() + k0,
+        const IrUnit view{u.data() + k0,
                           v.data() + k0,
                           w.data() + k0,
                           values.data() + k0 * call.n_pol * components,
-                          k1 - k0,
                           call.n_pol,
                           components,
                           complex_image,
-                          maxima[unit.row_tile * tiles.column_tiles + unit.column_tile],
-                          call.l + row_begin,
+                          knobs.core,
+                          call.l + unit.row_begin,
                           rows,
-                          m_pad,
-                          nm1_pad,
                           vectors,
-                          s.cos_v.get(max_stride),
-                          s.sin_v.get(max_stride),
-                          s.acc_re.get(call.n_pol * kTileRows * max_stride),
-                          complex_image ? s.acc_im.get(call.n_pol * kTileRows * max_stride)
+                          m_pad + 4 * range.begin,
+                          nm1_pad + unit.row_begin * grid_stride +
+                              4 * range.begin,
+                          grid_stride,
+                          maxima.data() + (unit.row_begin / kTileRows) * tiles.column_tiles +
+                              range.first_tile,
+                          tiles.column_tiles,
+                          range.tiles,
+                          vector_tile.data() + range.begin,
+                          s.row_turns.get(band * kMaxBlock),
+                          s.row_cos.get(band * kMaxBlock),
+                          s.row_sin.get(band * kMaxBlock),
+                          s.column_turns.get(max_vectors * kMaxBlock * 4),
+                          s.column_cos.get(max_vectors * kMaxBlock * 4),
+                          s.column_sin.get(max_vectors * kMaxBlock * 4),
+                          s.stage.get(kMaxBlock * 8),
+                          bytes(s.paths, kMaxBlock * ((band + 3) / 4) * max_tiles),
+                          bytes(s.phasors, kMaxBlock),
+                          s.acc_re.get(call.n_pol * band * 4 * max_vectors),
+                          complex_image ? s.acc_im.get(call.n_pol * band * 4 * max_vectors)
                                         : nullptr};
-        routines.ir_tile(tile);
-        switch (call.image_type) {
-            case Element::float32:
-                write_unit<float, 1>(call, tile, unit.plane, row_begin, column_begin, columns,
-                                     n.data());
-                break;
-            case Element::float64:
-                write_unit<double, 1>(call, tile, unit.plane, row_begin, column_begin, columns,
-                                      n.data());
-                break;
-            case Element::complex64:
-                write_unit<float, 2>(call, tile, unit.plane, row_begin, column_begin, columns,
-                                     n.data());
-                break;
-            case Element::complex128:
-                write_unit<double, 2>(call, tile, unit.plane, row_begin, column_begin, columns,
-                                      n.data());
-                break;
+        // the sums from +0, in memory between blocks (FD 3.2.4)
+        const i64 sums = call.n_pol * rows * 4 * vectors;
+        std::fill(view.acc_re, view.acc_re + sums, 0.0);
+        if (complex_image) std::fill(view.acc_im, view.acc_im + sums, 0.0);
+        for (i64 k = 0; k < k1 - k0; k += block) {
+            routines.ir_block(view, k, std::min(block, k1 - k0 - k));
         }
+        write(call, g, unit, range, view.acc_re, view.acc_im, n.data());  // after the last block
     });
     return Path::ir;
 }
@@ -448,8 +591,8 @@ Decision decide(const Call& call, Engine engine, i64* plane_start) {
     }
 }
 
-Path run(const Call& call, Engine engine, Isa isa, const Part& part) {
-    return run_call(call, engine, isa, part);
+Path run(const Call& call, Engine engine, Isa isa, const Part& part, const Knobs& knobs) {
+    return run_call(call, engine, isa, part, knobs);
 }
 
 void pack(const Call& call, const i64* plane_start, double* u, double* v, double* w,
