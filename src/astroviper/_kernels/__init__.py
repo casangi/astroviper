@@ -70,12 +70,16 @@ otherwise drops first.
 ``grid=gpu`` (CuPy, see ``_kernels.gpu.grid``) writes ``grid=ref1``'s grids
 and normalizations, and the reference's degridded visibilities, bit for bit.
 It runs on the CPU, with ``grid=fast`` (``grid=ref1``, or for the degrid
-the reference, when that is not built), the calls of fewer than
-``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES`` stencil updates, those that do
-not fit in ``CUPY_GPU_MEMORY_LIMIT``, those in which the GPU would make a
-NaN, and those that find the device busy; and the calls that it declines
-(those that the reference would not run exactly as given) on that CPU path,
-which then runs the reference as given.
+the reference, when that is not built), the calls that it routes there
+(``_kernels.gpu.grid`` lists the reasons): those of fewer than
+``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES`` stencil updates or of no
+visibility, those whose ``pol_map`` is not ``arange`` of 1, 2 or 4
+polarizations, whose support is above 32 or whose rows have more channels
+than a chunk holds, those that do not fit in ``CUPY_GPU_MEMORY_LIMIT``,
+those whose grid cells would cost more to move than the GPU saves, those in
+which the GPU would make a NaN, and those that find the device busy; and
+the calls that it declines (those that the reference would not run exactly
+as given) on that CPU path, which then runs the reference as given.
 
 ``ASTROVIPER_KERNELS_TRACE=<dir>``
     Each wrapped call appends one JSON line to
