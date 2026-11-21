@@ -405,16 +405,17 @@ std::vector<Range> column_ranges(const Grid& g, i64 column_tiles, i64 band_rows,
     return ranges;
 }
 
-// The rows of a band (FD 3.2.2): knobs.band_rows, or ceil(3 workers / planes)
-// bands per plane of n_l rows, rounded up to a multiple of 4 and clamped to
-// 4 .. kMaxBandRows rows, workers being the threads that the call asks for.
+// The rows of a band (FD 3.2.2, tuned on the S1.3 probe): knobs.band_rows, or
+// ceil(2 workers / planes) bands per plane of n_l rows, rounded up to a
+// multiple of 4 and clamped to 4 .. kProductionBandRows rows, workers being
+// the threads that the call asks for.
 i64 band_rows(const Knobs& knobs, int threads, i64 planes, i64 n_l) {
     if (knobs.band_rows > 0) return knobs.band_rows;
     const i64 workers =
         dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
-    const i64 bands = (3 * workers + planes - 1) / planes;
+    const i64 bands = (2 * workers + planes - 1) / planes;
     const i64 rows = ((n_l + bands - 1) / bands + 3) / 4 * 4;
-    return std::clamp<i64>(rows, 4, kMaxBandRows);
+    return std::clamp<i64>(rows, 4, kProductionBandRows);
 }
 
 // One unit of engine IR (FD 3.2.2): a plane with samples, a band of rows

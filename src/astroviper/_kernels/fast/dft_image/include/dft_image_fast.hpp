@@ -117,8 +117,8 @@ enum class Core { automatic, full };
 // defaults are the production rule.
 struct Knobs {
     // Rows per band, a multiple of 4 from 4 to 64; 0: the production rule,
-    // ceil(3 workers / planes) bands per plane rounded up to a multiple of 4
-    // rows, clamped to 4 .. 64 rows.
+    // ceil(2 workers / planes) bands per plane rounded up to a multiple of 4
+    // rows, clamped to 4 .. kProductionBandRows rows.
     i64 band_rows = 0;
     // Samples per block, 1 .. kMaxBlock; 0: kMaxBlock.
     i64 block = 0;
@@ -140,6 +140,9 @@ struct Knobs {
 constexpr i64 kMaxBlock = 64;
 constexpr i64 kMaxColumnVectors = 64;
 constexpr i64 kMaxBandRows = 64;
+// The most rows of a production band (the S1.3 probe: 32-row bands beat
+// 56 and 64 at one thread, 16-row bands beat 12 at six).
+constexpr i64 kProductionBandRows = 32;
 
 // Decides the path of a call and, unless it declines, writes the
 // normalization (if part asks for it) and the image rows of part, each element

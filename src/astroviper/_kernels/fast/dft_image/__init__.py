@@ -276,8 +276,8 @@ def _image(
 
     band_rows : int
         Rows per band, a multiple of 4 from 4 to 64 (bands start on a
-        reference tile's first row); 0: ceil(3 workers / planes) bands per
-        plane, rounded up to a multiple of 4 rows within 4 .. 64.
+        reference tile's first row); 0: ceil(2 workers / planes) bands per
+        plane, rounded up to a multiple of 4 rows within 4 .. 32.
     block : int
         Samples per block, 1 .. 64; 0: 64.
     share_chains : bool
