@@ -289,6 +289,7 @@ py::tuple decide_entry(const std::string& entry, const py::tuple& args, const py
     const bool taken = d.path != Path::declined;
     info["engine"] = taken ? py::object(py::str(path_name(d.path))) : py::object(py::none());
     info["F"] = taken ? py::object(py::float_(d.fold)) : py::object(py::none());
+    info["samples"] = taken ? py::object(py::int_(d.n_samples)) : py::object(py::none());
     info["planes_with_samples"] =
         taken ? py::object(py::int_(d.planes_with_samples)) : py::object(py::none());
     info["small_angle_tiles"] =

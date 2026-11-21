@@ -147,7 +147,10 @@ def decide(entry, *args, engine="auto", **kwargs):
 
     ``info`` holds ``"engine"`` (the engine of a call that is taken),
     ``"F"`` (the grid's fold factor, n_l n_m over the product of the row and
-    column classes, mirror pairs counting once), ``"planes_with_samples"``,
+    column classes, mirror pairs counting once), ``"samples"`` (the kept
+    samples of the whole call, those the reference images: a finite uvw row
+    and at least one valid polarization; the GPU imager's terms are this
+    times n_l n_m), ``"planes_with_samples"``,
     ``"small_angle_tiles"`` (the (plane, reference tile) pairs that a term on
     the reference's small-angle branch reaches: where small-angle mode P can
     differ from the reference; 0 means the call is the reference's bytes),

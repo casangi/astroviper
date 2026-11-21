@@ -263,6 +263,8 @@ def test_decide_takes_the_corpus_and_reports_what_it_found(name):
         call.values["normalization"].copy(),
     )
     assert info["planes_with_samples"] == np.count_nonzero(np.diff(samples.plane_start))
+    assert type(info["samples"]) is int
+    assert info["samples"] == samples.u.size == samples.plane_start[-1]
     l, m = call.values["l"], call.values["m"]
     assert info["F"] == len(l) * len(m) / (_classes(l) * _classes(m))
     assert fast.decide(call.entry, *call.args, engine="I", **call.kwargs) == (
