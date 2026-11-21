@@ -491,8 +491,41 @@ def _edit(name, v, rng):
         weight[0::2, 0] = 0.0
     elif name == "range_below":  # (|u| + |v|) + |w| = 2^50 - 2^-3 (frequency c)
         uvw[0] = (2.0**50 - 2.0**-3, 0.0, 0.0)
+    # chains of a fast engine (dft_image=fast, FD 3.2.3): polarizations with
+    # bitwise equal stored values share one, one stored as +-0 needs none
+    elif name == "pols_all_equal":  # Stokes I or a PSF: one chain
+        weight[:, 1:] = weight[:, :1]
+        if vis is not None:
+            vis[:, 1:] = vis[:, :1]
+    elif name == "pols_cross_zero":  # XY = YX = 0 (some -0 parts) over a -0 prior
+        vis[:, 1:3] = 0.0
+        vis[0::3, 1], vis[1::3, 2] = complex(-0.0, 0.0), complex(0.0, -0.0)
+        vis[2::3, 1:3] = complex(-0.0, -0.0)
+        _negative_zero_prior(v["image"], [1, 2])
+    elif name == "pols_negative_zero":  # one all -0; one = another but zero signs
+        vis[:, 3] = complex(-0.0, -0.0)
+        vis[0::4, 0] = complex(0.0, 1.0)
+        vis[:, 1], weight[:, 1] = vis[:, 0], weight[:, 0]
+        vis[0::4, 1] = complex(-0.0, 1.0)
+        _negative_zero_prior(v["image"], [3])
+    elif name == "pols_6_shared":  # 1 = 2 and 0 = 4, which pol_map writes alike
+        vis[:, 2], weight[:, 2] = vis[:, 1], weight[:, 1]
+        vis[:, 4], weight[:, 4] = vis[:, 0], weight[:, 0]
+    elif name == "pols_three_chains":  # 2 = 0: three chains
+        vis[:, 2], weight[:, 2] = vis[:, 0], weight[:, 0]
+    elif name == "pols_equal_but_one_flag":  # equal but for one flag on one sample
+        weight[:, 1:] = weight[:, :1]
+        weight[len(weight) // 2, 2] = 0.0
     else:
         raise ValueError(f"unknown edit {name!r}")
+
+
+def _negative_zero_prior(image, pols):
+    """Set the prior image of the image polarizations ``pols`` to -0 (both
+    parts of a complex image), which only a write turns into +0."""
+    image[:, :, pols] = -0.0
+    if image.dtype.kind == "c":
+        image.imag[:, :, pols] = -0.0
 
 
 def synth(
@@ -699,6 +732,36 @@ CORPUS = {
     "threads_numpy": dict(w="small", threads=np.int64(3)),
     "threads_default": dict(w="large", threads=None),
     "keywords": dict(dtype="complex64", w="mixed", threads=2, keywords=True),
+    # chains (dft_image=fast, L9 S1.3; FD 9.1 item 10): one chain for a PSF
+    # with equal weights or for Stokes I, none for XY = YX = 0 or an all -0
+    # polarization (written over a -0 prior), values equal up to zero signs,
+    # equal values that pol_map sends to one image polarization, 3 chains
+    "chains_uv_psf_float32": dict(
+        entry=UV, dtype="float32", w="zero", weights="equal", edits=("pols_all_equal",)
+    ),
+    "chains_uv_one_flag": dict(
+        entry=UV, dtype="float64", w="zero", edits=("pols_equal_but_one_flag",)
+    ),
+    "chains_stokes_i": dict(w="zero", edits=("pols_all_equal",)),
+    "chains_stokes_i_float64": dict(
+        dtype="float64", w="mixed", edits=("pols_all_equal",)
+    ),
+    "chains_cross_zero": dict(w="zero", edits=("pols_cross_zero",)),
+    "chains_cross_zero_float32": dict(
+        dtype="float32", w="mixed", edits=("pols_cross_zero",)
+    ),
+    "chains_negative_zero": dict(
+        dtype="complex64", w="mixed", edits=("pols_negative_zero",)
+    ),
+    "chains_pol6_shared": dict(
+        w="zero",
+        n_pol=6,
+        m_pol=4,
+        pol_map=(0, 1, 1, 3, 0, 2),
+        prior="random",
+        edits=("pols_6_shared",),
+    ),
+    "chains_three": dict(w="zero", edits=("pols_three_chains",)),
 }
 
 
