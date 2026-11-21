@@ -17,6 +17,13 @@ its mode ``"R"`` (``test_dft_image_twin.py``). Small inputs only.
   (band rows, sample block, column ranges, the w core) and for a seeded
   sample of their combinations at every thread count; the reduction-free
   core is ``cos_sin_of_turns`` bit for bit where engine IR uses it.
+* Chains and the fused path-0 kernel: the corpus with and without shared
+  chains, in sample blocks of 1, 7 and 64 (blocks whose samples all have
+  w == 0 take the fused kernel); the chain cases of FD 9.1 item 10 (a PSF
+  with equal weights, XY = YX = 0 over a -0 prior, -0 values, a repeated
+  ``pol_map``, equal on all samples but one) have the chains named and the
+  bits of a chain per polarization; every register block's row and vector
+  remainders (images of 1-7 rows by 1-9 columns) give the reference's bits.
 * Acceptance and declines: ``decide()`` declines exactly the calls the
   predicate declines, for its reason, and gives the path that the entry
   takes; a declined call writes nothing and the entry then gives the
@@ -312,6 +319,135 @@ def test_the_64x64_grid_in_3_column_ranges_is_the_whole_call():
                 _same_bits(a, b)
                 for a, b in zip(_outputs(call), _outputs(whole), strict=True)
             )
+
+
+# ------------------------------------------------------------------ chains
+@pytest.mark.parametrize("isa", ISAS)
+@pytest.mark.parametrize("share_chains", [True, False])
+@pytest.mark.parametrize("block", [1, 7, 64])
+def test_chains_and_blocks_keep_engine_irs_bits(block, share_chains, isa):
+    """The corpus with and without shared chains, in blocks of 1, 7 and 64
+    samples: a block whose samples all have w == 0 takes the fused kernel,
+    the others stage P and A (blocks of 1 and 7 mix them in one unit)."""
+    for name in sorted(cases.CORPUS):
+        call = cases.case(name)
+        assert _image(call, isa=isa, block=block, share_chains=share_chains) == "I"
+        _check_engine_ir(name, call, (name, block, share_chains, isa))
+
+
+def _chains(plane_start, values):
+    """FD 3.2.3's chains of each plane from ``_pack``'s stored values: per
+    polarization its chain (``None``: stored as +-0 on every sample), a chain
+    being the first earlier polarization's whose words are equal on every
+    sample."""
+    words = values.view(np.uint64)
+    planes = []
+    for k0, k1 in zip(plane_start[:-1], plane_start[1:], strict=True):
+        plane = words[k0:k1]
+        first, chain = [], []
+        for p in range(plane.shape[1]):
+            own = plane[:, p]
+            if not (own & np.uint64(0x7FFFFFFFFFFFFFFF)).any():
+                chain.append(None)
+                continue
+            equal = [h for h, q in enumerate(first) if np.array_equal(own, plane[:, q])]
+            chain.append(equal[0] if equal else len(first))
+            if not equal:
+                first.append(p)
+        planes.append(chain)
+    return planes
+
+
+#: FD 9.1 item 10: corpus cases whose polarizations share chains or need none,
+#: with their chains (one plane each).
+CHAIN_CASES = {
+    "uv_float64_zero_equal": [[0, 0, 0, 0]],  # a PSF with equal weights
+    "chains_uv_psf_float32": [[0, 0, 0, 0]],
+    "chains_uv_one_flag": [[0, 0, 1, 0]],  # one flag on one sample
+    "chains_stokes_i": [[0, 0, 0, 0]],
+    "chains_stokes_i_float64": [[0, 0, 0, 0]],
+    "chains_cross_zero": [[0, None, None, 1]],  # XY = YX = 0
+    "chains_cross_zero_float32": [[0, None, None, 1]],
+    "chains_negative_zero": [[0, 1, 2, None]],  # 1 = 0 but for zero signs; 3 = -0
+    "chains_pol6_shared": [[0, 1, 1, 2, 0, 3]],  # pol_map (0, 1, 1, 3, 0, 2)
+    "pol6_repeated": [[0, 1, 2, 3, 4, 5]],
+    "chains_three": [[0, 1, 0, 2]],
+    "pols_equal": [[0, 1, 2, 0]],
+    "pols_equal_but_last": [[0, 1, 2, 3]],  # L10's: equal on all samples but the last
+}
+
+
+@pytest.mark.parametrize("name", sorted(CHAIN_CASES))
+def test_shared_and_missing_chains_change_no_bit(name):
+    """The cases' stored values give the chains named, and engine IR writes
+    the same bits with them as with a chain per polarization (and the twin's,
+    and the reference's where exact). A polarization without a chain is
+    still written: its -0 prior becomes +0, as in the reference."""
+    call = cases.case(name)
+    plane_start, *_, values = fast._pack(
+        call.entry, *call.args, write_normalization=False, **call.kwargs
+    )
+    assert _chains(plane_start, values) == CHAIN_CASES[name]
+    pol_map = call.values["pol_map"]
+    for isa in ISAS:
+        for share_chains in (True, False):
+            run = cases.case(name)
+            prior = run.values["image"].copy()
+            assert _image(run, isa=isa, share_chains=share_chains) == "I"
+            _check_engine_ir(name, run, (name, isa, share_chains))
+            image = run.values["image"]
+            for p, chain in enumerate(CHAIN_CASES[name][0]):
+                if chain is None:
+                    target = pol_map[p]
+                    assert (prior[:, :, target] == 0).all()
+                    assert not any(w.any() for w in _words(image[:, :, target]))
+
+
+#: The fused kernel's register blocks (FD 3.2.4 item 4), w == 0 everywhere:
+#: synth() options giving 4, 3, 2 or 1 chains for a complex image, a real
+#: image or the uv sampling.
+REGISTER_BLOCKS = {
+    "complex_4_chains": dict(dtype="complex128"),
+    "complex_3_chains": dict(dtype="complex64", edits=("pols_three_chains",)),
+    "complex_2_chains": dict(dtype="complex128", n_pol=2),
+    "complex_1_chain": dict(dtype="complex128", edits=("pols_all_equal",)),
+    "real_4_chains": dict(dtype="float64"),
+    "real_1_chain": dict(dtype="float32", edits=("pols_all_equal",)),
+    "uv_2_chains": dict(entry=cases.UV, dtype="float32", n_pol=2),
+    "uv_1_chain": dict(entry=cases.UV, dtype="float64", edits=("pols_all_equal",)),
+    "complex_6_chains": dict(
+        dtype="complex128", n_pol=6, m_pol=4, pol_map=(0, 1, 1, 3, 0, 2)
+    ),
+}
+
+
+@pytest.mark.parametrize("config", sorted(REGISTER_BLOCKS))
+def test_register_block_remainders_keep_the_references_bits(config):
+    """Every image of 1-7 rows by 1-9 columns, in bands of 4 rows (rows 1-4
+    of a band) and of 8 (1-7), and in column ranges of 1 vector or of the
+    whole tile (1-3 vectors): the row and vector remainders of each register
+    block give the reference's bits (w == 0: no small-angle term)."""
+    options = REGISTER_BLOCKS[config] | dict(
+        n_time=2, n_baseline=5, w="zero", prior="random"
+    )
+    for n_l in range(1, 8):
+        for n_m in range(1, 10):
+            shape = dict(n_l=n_l, n_m=n_m, seed=97 * n_l + n_m)
+            entry = getattr(reference, options.get("entry", cases.IMAGE))
+            reference_outputs = _run(cases.synth(**options, **shape), entry)[1:]
+            for isa in ISAS:
+                for band_rows in (0, 8):
+                    for c_tile in (0, 1):
+                        call = cases.synth(**options, **shape)
+                        knobs = dict(isa=isa, band_rows=band_rows, c_tile=c_tile)
+                        assert _image(call, **knobs) == "I"
+                        label = (config, n_l, n_m, knobs)
+                        assert all(
+                            _same_bits(a, b)
+                            for a, b in zip(
+                                _outputs(call), reference_outputs, strict=True
+                            )
+                        ), label
 
 
 def test_image_is_not_reported_and_takes_the_reference_arguments():
