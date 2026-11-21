@@ -62,11 +62,14 @@ Paths (the trace line of each call, ``report_path("dft_image", path, ...)``)
 ``"gpu"``
     The GPU ran the call (with ``mode``, ``variant``, ``samples``, ``pixels``,
     ``planes``, ``chains``, ``bands``, ``launches``, ``init_s``,
-    ``device_s``, ``host_s``, ``cpu_rows``, ``cpu_s``).
+    ``device_s``, ``host_s``, ``cpu_rows``, ``cpu_s``, ``cpu_path``: the
+    path of its CPU band, or None without one, and ``device_bytes``).
 ``"routed"``
-    IR ran it on the CPU, ``reason`` ``"floor"``, ``"fill"``, ``"fit"`` or
-    ``"device_busy"`` (another call held the device: ``_runtime.claim``);
-    ``cpu_path`` ``"I"``, or ``"ref"`` when IR declined it.
+    IR ran it on the CPU, ``reason`` ``"floor"``, ``"fill"``, ``"fit"``,
+    ``"device_busy"`` (another call held the device: ``_runtime.claim``) or
+    ``"resources"`` (the fast imager could not store the call's samples
+    after it had taken the call; nothing was written); ``cpu_path`` ``"I"``,
+    or ``"ref"`` when IR declined it.
 ``"declined"``
     The reference ran it: the fast imager's predicate declined it (every call
     the reference binding would convert or reject, outputs that overlap an
@@ -125,8 +128,10 @@ GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 BUILT_MODE = "P"
 #: The default of ``gpu_min_size``, in terms (kept samples x image pixels).
 DEFAULT_MIN_SIZE = 20_000_000
-#: The reasons of a routed call.
-FLOOR, FILL, FIT = "floor", "fill", "fit"
+#: The reasons of a routed call (and ``_runtime.DEVICE_BUSY``): below the
+#: floor, not faster on the GPU, beyond the device memory it may use, and the
+#: fast imager's decline of ``_pack`` for lack of resources.
+FLOOR, FILL, FIT, RESOURCES = "floor", "fill", "fit", "resources"
 #: The time a launch aims at, in ms (as hogbom=gpu: no launch holds the display).
 TARGET_MS = 25.0
 
@@ -794,8 +799,13 @@ class _Run:
             chains=[],
             bands=len(self.bands),
             launches=0,
-            cpu_rows=self.n_l - self.r_gpu,
             init_s=device.init_s,
+            device_s=0.0,
+            host_s=0.0,
+            cpu_rows=self.n_l - self.r_gpu,
+            cpu_s=0.0,
+            cpu_path=None,
+            device_bytes=0,
         )
 
     def _gpu_rows(self):
@@ -1010,8 +1020,11 @@ def _write(target, pol_map, chain_of, sums, n):
 
 
 def _gpu(device, fast, call, info, options, args, kwargs):
-    """Run the call on the GPU, holding the device: None, or ``"fit"`` when
-    it does not fit (nothing written)."""
+    """Run the call on the GPU, holding the device: None, or the reason the
+    CPU runs it, nothing written: ``"fit"`` when it does not fit the device
+    memory it may use, ``"resources"`` when the fast imager declines to store
+    its samples (``_pack`` returns None: an allocation failed after
+    ``decide`` took the call)."""
     stats = {}
     cp = device.cp
     run = None
@@ -1023,9 +1036,11 @@ def _gpu(device, fast, call, info, options, args, kwargs):
                 run.prepare()
             except _DoesNotFit:
                 return FIT
-            report = True
             # The first write: the normalization, as the reference writes it.
             packed = fast._pack(call.entry, *args, write_normalization=True, **kwargs)
+            if packed is None:  # declined: nothing written
+                return RESOURCES
+            report = True
             run.packed = True
             share = _start_share(fast, call, options, run, args, kwargs)
             try:
@@ -1101,6 +1116,7 @@ def _join_share(share, stats):
     share.join()
     result = share.result
     stats["cpu_s"] = result.get("seconds")
+    stats["cpu_path"] = result.get("path")
     if "error" in result:
         raise result["error"]
     if result.get("path") != _IR:
