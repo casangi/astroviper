@@ -36,15 +36,19 @@
 // between c and the scratch ch with a barrier after each, and stores copy_and_norm's c[i] = fct*p1[i] (or the value
 // when fct is 1; c[0] *= fct for a line of length 1) from the result's buffer (general_r2c's packing in the store).
 // The kernels pocketfft_row_r2c<shared> and pocketfft_row_c2r<shared> keep the line and its scratch in the block's
-// shared memory (16 n bytes), or, the same code, in a global work array of 2 n doubles per line (a ping-pong for
-// lines longer than the shared memory holds). The schedule (pocketfft_plans::row_schedule) gives the passes, the
-// result's buffer and the layout.
+// shared memory (16 n bytes), or, the same code, in a global work array of 2 n doubles per block (a ping-pong for
+// lines longer than the shared memory holds); a block loops over the lines b + k gridDim.x, so the global layout's
+// work is 16 n bytes per block of the grid, not per line. The schedule (pocketfft_plans::row_schedule) gives the
+// passes, the result's buffer and the layout.
 //
 // Part 3, the 2-D transforms of the reference's asp_fft.hpp: rfft2_half (r2c of the rows with fct 1, then the columns
 // forward with fct 1) and irfft2_half (the columns backward with fct 1, then c2r of the rows with fct 1/(nx ny)). The
-// schedule (pocketfft_plans::grid_schedule) runs a grid either as the launches of parts 1 and 2 on three buffers, or,
+// schedule (pocketfft_plans::grid_schedule) runs a grid as the launches of parts 1 and 2 on three buffers (the
+// default), or, only when the caller opts in (allow_block; off by default, slower than the launches on the RTX 3090),
 // for a grid whose half spectrum takes at most 48 KiB, in one block (pocketfft_grid_r2c, pocketfft_grid_c2r: the
-// spectrum and a work area in shared memory, the same passes by block_columns and the row bodies). Pruning: r2c rows
+// spectrum and a work area in shared memory, the same passes by block_columns and the row bodies; no test catches a
+// missing barrier of these two kernels on the RTX 3090, so a caller that opts in needs a compute-sanitizer racecheck
+// run of them first). Pruning: r2c rows
 // whose bits are all +0 (pocketfft_zero_rows' flags, or the caller's) get the zero-row spectrum instead of a transform;
 // the c2r rows are limited to the rows the caller reads.
 
@@ -1133,11 +1137,15 @@ __global__ void pocketfft_col_final(const pocketfft_exact::cplx* src, pocketfft_
 }
 
 // ---------------------------------------------------------------------------------------------- the row kernels
-// pocketfft::r2c (forward) of the L = gridDim.x lines of a C-ordered [L][n] float64 array into [L][n/2+1] complex128,
-// and pocketfft::c2r (backward) of [L][n/2+1] complex128 into [L][n] float64, one block per line; tw, steps (nsteps of
-// them), result and scale from the row schedule, fct the factor. SHARED: the line and its scratch in 16 n bytes of
-// dynamic shared memory; else in work, 2 n doubles per line (line, then scratch), which the caller allocates. r2c
-// prunes zero rows: when skip is not null and skip[line] is not 0 (the row's bits are all +0, the caller's flag or
+// pocketfft::r2c (forward) of the L = lines lines of a C-ordered [L][n] float64 array into [L][n/2+1] complex128, and
+// pocketfft::c2r (backward) of [L][n/2+1] complex128 into [L][n] float64; tw, steps (nsteps of them), result and scale
+// from the row schedule, fct the factor. Block b transforms the lines b, b + gridDim.x, b + 2 gridDim.x, ... < L, one
+// after another (any grid of at least one block; each line is one block's whole transform, so the bits do not depend
+// on the grid), with a barrier between two lines (the next line's loads overwrite the buffers the last one's stores
+// read). SHARED: the line and its scratch in 16 n bytes of dynamic shared memory; else in work, 2 n doubles per block
+// of the grid (block b's line, then its scratch, at 2 n b), which the caller allocates: 16 n gridDim.x bytes, so a
+// grid of at most the blocks the device holds at once bounds the work by the device, not by L. r2c prunes zero rows:
+// when skip is not null and skip[line] is not 0 (the row's bits are all +0, the caller's flag or
 // pocketfft_zero_rows'), the block stores the zero-row spectrum zero (n/2 + 1 values: the r2c of one zero row with
 // the same fct, which the caller made with this kernel) instead of transforming the row.
 extern __shared__ __align__(16) double pocketfft_row_shared[];
@@ -1145,30 +1153,34 @@ extern __shared__ __align__(16) double pocketfft_row_shared[];
 template <bool SHARED>
 __global__ void pocketfft_row_r2c(const double* __restrict__ in, pocketfft_exact::cplx* __restrict__ out,
                                   const double* __restrict__ tw, const int* __restrict__ steps, int nsteps, int n,
-                                  int result, double fct, int scale, double* work,
+                                  int lines, int result, double fct, int scale, double* work,
                                   const unsigned char* __restrict__ skip,
                                   const pocketfft_exact::cplx* __restrict__ zero) {
     using namespace pocketfft_exact;
-    const size_t line = blockIdx.x;
-    if (skip != nullptr && __ldg(skip + line) != 0) {
-        cplx* o = out + (size_t)(n / 2 + 1) * line;
-        for (int ii = threadIdx.x; ii < n / 2 + 1; ii += blockDim.x) store(o + ii, load_nc(zero + ii));
-        return;
-    }
-    double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * line;
+    double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * blockIdx.x;
     const RowPlan r{tw, steps, nsteps, n, result, fct, scale != 0};
-    row_r2c(RealIn{in + (size_t)n * line}, HalfOut{out + (size_t)(n / 2 + 1) * line}, c, c + n, r);
+    for (size_t line = blockIdx.x; line < (size_t)lines; line += gridDim.x) {
+        if (line != blockIdx.x) __syncthreads();  // the last line's stores have read c
+        if (skip != nullptr && __ldg(skip + line) != 0) {
+            cplx* o = out + (size_t)(n / 2 + 1) * line;
+            for (int ii = threadIdx.x; ii < n / 2 + 1; ii += blockDim.x) store(o + ii, load_nc(zero + ii));
+            continue;
+        }
+        row_r2c(RealIn{in + (size_t)n * line}, HalfOut{out + (size_t)(n / 2 + 1) * line}, c, c + n, r);
+    }
 }
 
 template <bool SHARED>
 __global__ void pocketfft_row_c2r(const pocketfft_exact::cplx* __restrict__ in, double* __restrict__ out,
                                   const double* __restrict__ tw, const int* __restrict__ steps, int nsteps, int n,
-                                  int result, double fct, int scale, double* work) {
+                                  int lines, int result, double fct, int scale, double* work) {
     using namespace pocketfft_exact;
-    const size_t line = blockIdx.x;
-    double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * line;
+    double* c = SHARED ? pocketfft_row_shared : work + 2 * (size_t)n * blockIdx.x;
     const RowPlan r{tw, steps, nsteps, n, result, fct, scale != 0};
-    row_c2r(HalfIn{in + (size_t)(n / 2 + 1) * line}, RealOut{out + (size_t)n * line}, c, c + n, r);
+    for (size_t line = blockIdx.x; line < (size_t)lines; line += gridDim.x) {
+        if (line != blockIdx.x) __syncthreads();  // the last line's stores have read c
+        row_c2r(HalfIn{in + (size_t)(n / 2 + 1) * line}, RealOut{out + (size_t)n * line}, c, c + n, r);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ the 2-D kernels
@@ -1192,6 +1204,9 @@ __global__ void pocketfft_zero_rows(const double* __restrict__ x, int n, unsigne
 //    to out.
 //  * pocketfft_grid_c2r (aspfft::irfft2_half): in to G, the columns backward in place, then the rows j in [r0, r1)
 //    c2r'd from G's row j into out's row j - r0 (the rows' fct 1/(double(nx)*double(ny)) as rfct).
+// Opt-in only (allow_block). Their barriers are not test-covered: on the RTX 3090 the tests give the same bits with
+// either barrier of pocketfft_grid_c2r (after the spectrum's load, after each row) or the forward's between-rows one
+// removed, so a caller that opts in needs a compute-sanitizer racecheck run of these kernels first.
 template <bool FWD>
 __device__ __forceinline__ void grid_columns(pocketfft_exact::cplx* G, double* W, const pocketfft_exact::cplx* ctw,
                                              const int* csteps, int ncsteps, int hx, double cfct, int cunless_one) {

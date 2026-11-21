@@ -22,7 +22,7 @@ Host part (no GPU):
 * the supported lengths are the 483 11-smooth lengths up to 8192: none takes
   Bluestein, 316 have a real factor 7 or 11 (radfg/radbg), none a complex factor
   above 11 (passg), and the other 167 are the 5-smooth lengths;
-* the factors of the design's named lengths (``asp-gpu/pocketfft_plans.json``: the
+* the factors of the design's named lengths (the design's scan of named lengths: the
   image, padded-grid, box and objective-grid lengths of HL Tau and Cygnus A);
 * the twiddle tables: their sizes are the header's ``twsize()`` and each factor's
   offsets and counts follow ``comp_twiddle()``; every value is, bit for bit, the
@@ -55,9 +55,9 @@ Host part (no GPU):
   multiplies; in place: the header's buffers, the final copy when the result is in
   the scratch); no pass reads the buffer it writes; other lengths raise;
 * the row schedule of the real engine (``_pocketfft_row_schedule``): for every
-  supported length up to 8192, 6400 and 9000, r2c and c2r, with the default and
-  other shared-memory limits and forced to the global layout, the steps are
-  ``rfftp::exec``'s passes (r2hc in reverse, hc2r in order) with the header's
+  supported length up to 8192 (6400 among them) and 9000, r2c and c2r, with the
+  default and other shared-memory limits and forced to the global layout, the
+  steps are ``rfftp::exec``'s passes (r2hc in reverse, hc2r in order) with the header's
   buffers (radfg keeps its result in the buffer it reads), l1, ido, twiddle and tws
   offsets, the item counts (radfg/radbg: their widest phase), the result's buffer,
   the scaling, the layout (shared when 16 n bytes fit), the kernel, the block size
@@ -82,24 +82,31 @@ Host part (no GPU):
 Device part (T14 and T15; skipped without a GPU, the PTX audit without NVRTC):
 
 * the device's pass constants are the host's, bit for bit;
-* T14, c2c forward and backward: every supported length 1-8192 (483) and 6400 and
-  9000, on 8 columns (random, a +-0 pattern, subnormals, +-2^1000, impulses at 0
-  and at a random index, a constant, values of exponents -300 to 300), with fct 1
-  and 1/(n m), out of place and in place, against ``_pocketfft_lines`` (the
-  reference header's c2c at one thread): 0 differing uint64 words (the counts are
-  recorded as junit properties); out of place the input is not written; other
-  column counts (1, 3, 37) bitwise too, and 4096 columns of parts -1, -0, +0 and +1
-  (exact cancellations: zeros of both signs) on lengths of one to four passes;
+* T14, c2c forward and backward: every supported length 1-8192 (483, 6400 among
+  them) and 9000, on 8 columns (random, a +-0 pattern, subnormals, +-2^1000,
+  impulses at 0 and at a random index, a constant, values of exponents -300 to
+  300), with fct 1 and 1/(n m), out of place and in place, against
+  ``_pocketfft_lines`` (the reference header's c2c at one thread): 0 differing
+  uint64 words (the counts are recorded as junit properties); out of place the
+  input is not written; other column counts (1, 3, 37) bitwise too, and 4096
+  columns of parts -1, -0, +0 and +1 (exact cancellations: zeros of both signs)
+  on lengths of one to four passes;
 * T14, r2c and c2r rows: every supported length 1-8192 (483: radf/radb 2-5 and
-  radfg/radbg 7 and 11) and 6400 and 9000, on 8 lines of the same kinds, with fct
-  1 and 1/(n m), in the layout the schedule picks (shared memory up to the
-  device's limit, global beyond) and forced to the global layout, against
+  radfg/radbg 7 and 11; 6400 among them) and 9000, on 8 lines of the same kinds,
+  with fct 1 and 1/(n m), in the layout the schedule picks (shared memory up to
+  the device's limit, global beyond) and forced to the global layout, against
   ``_pocketfft_lines`` (the reference header's r2c and c2r at one thread): 0
   differing uint64 words (counts recorded); the input is not written; other line
   counts (1, 3, 37) and block sizes (32, 96) bitwise too, and lines of parts -1,
   -0, +0 and +1 on lengths of one to four passes (radix 2-5, 7 and 11, and two
   generic passes, twiddled); the named lengths 567, 1323 and 6534 on 64 lines,
-  both layouts;
+  both layouts; the row kernels' loop over their lines (fewer blocks than lines,
+  1, 3 and 5 blocks, both layouts, r2c with pruned rows, and the 2-D transforms on
+  such grids) bitwise; the global layout's work is 2 n doubles per block of the
+  launch, the launch at most the blocks the device holds at once (the memory
+  pool's requests of a 2-D forward and inverse, by a memory hook: rows of 64 on
+  more rows than the device's blocks, and rows of 6534, 9000 and 6000 with the
+  launch held to 8 blocks; no large allocation);
 * T15, rfft2_half and irfft2_half: 1 x n and n x 1 (n up to 9000), 2 x 2, 77 x
   121, 121 x 77, 72^2, 567^2, 1024 x 1536 and 1536 x 1024, each with the one block
   allowed (the opt-in path, taken by 72^2, 2 x 2 and the small 1 x n and n x 1),
@@ -127,6 +134,7 @@ Device part (T14 and T15; skipped without a GPU, the PTX audit without NVRTC):
 
 import functools
 import math
+import re
 import time
 from decimal import Decimal
 from fractions import Fraction
@@ -150,8 +158,7 @@ LARGER = (
     100000, 131072, 131074,
 )  # fmt: skip
 
-#: The named lengths of ``asp-gpu/pocketfft_plans.json``: n -> (rfftp factors,
-#: cfftp factors).
+#: The design's scan of named lengths: n -> (rfftp factors, cfftp factors).
 NAMED = {
     2048: ([2, 4, 4, 4, 4, 4], [8, 8, 8, 4]),  # HL Tau image
     3072: ([4, 4, 4, 4, 4, 3], [2, 8, 8, 8, 3]),  # HL Tau padded grid
@@ -375,7 +382,7 @@ def test_the_plan_rule_is_pocketffts():
 
 
 def test_the_counts_of_the_scan():
-    """The design's scan (``pocketfft_plans.json``): Bluestein plans in 1-8192."""
+    """The design's scan of the plans: Bluestein plans in 1-8192."""
     lengths = range(1, 8193)
     blue = {
         r: [n for n in lengths if summary(n, r)[0] == "bluestein"]
@@ -449,7 +456,7 @@ def expected_layout(p):
 
 
 def layout_lengths():
-    return [*SMOOTH, 6400, 9000, 13, 26, 169, 2197, 15015, 28561]
+    return [*SMOOTH, 9000, 13, 26, 169, 2197, 15015, 28561]
 
 
 def test_the_twiddle_tables_have_the_headers_layout():
@@ -867,8 +874,9 @@ def test_only_the_dev_module_has_the_entries():
 # The column schedule (host)
 # ---------------------------------------------------------------------------
 
-#: The lengths of the complex engine's tests: the supported lengths and two longer.
-COLUMN_LENGTHS = [*SMOOTH, 6400, 9000]
+#: The lengths of the complex engine's tests: the 483 supported lengths up to 8192
+#: (6400 among them, a global-memory row on an RTX 3090) and 9000, 484 distinct.
+COLUMN_LENGTHS = [*SMOOTH, 9000]
 IN, OUT, SCRATCH = driver.IN, driver.OUT, driver.SCRATCH
 
 
@@ -880,9 +888,18 @@ def test_the_column_kernels():
         for ip in COMPLEX_PASSES
     ]
     assert names == [*passes, "pocketfft_col_final"]
-    rows = ext._pocketfft_row_kernels()
-    grid = ext._pocketfft_grid_kernels()
-    assert driver.kernel_names(ext) == (*names, *rows, *grid, driver.CONSTANTS_KERNEL)
+    assert len(set(COLUMN_LENGTHS)) == len(COLUMN_LENGTHS) == 484
+
+
+def test_every_kernel_of_the_source_is_named():
+    # every __global__ of pocketfft_exact.cu has a name expression (the driver's,
+    # from the host's lists), and every name expression is one of them; the PTX
+    # audit's .entry count then checks that each name compiles to one kernel
+    source = _runtime.module_source(driver.SOURCE)
+    defined = re.findall(r"__global__\s+void\s+(\w+)\s*\(", source)
+    assert len(defined) == len(set(defined))
+    named = {name.split("<", 1)[0] for name in driver.kernel_names(ext)}
+    assert named == set(defined)
 
 
 def expected_column_launches(p, forward, in_place):
@@ -975,8 +992,8 @@ def test_lengths_off_the_device_have_no_column_schedule(n):
 
 FIVE_SMOOTH = [n for n in SMOOTH if smooth(n, (2, 3, 5))]
 #: The lengths of the row engine's tests: the supported lengths 1-8192 (483: the
-#: 167 5-smooth ones, radf/radb 2-5 only, and 316 with radfg/radbg 7 or 11), 6400
-#: and 9000; beyond 6336 the global layout on an RTX 3090.
+#: 167 5-smooth ones, radf/radb 2-5 only, and 316 with radfg/radbg 7 or 11; 6400
+#: among them) and 9000; beyond 6336 the global layout on an RTX 3090.
 ROW_LENGTHS = COLUMN_LENGTHS
 #: The row schedule's default limit of the shared layout: 99 KiB, 16 * 6336 bytes.
 ROW_SHARED_BYTES = 101376
@@ -1006,7 +1023,7 @@ def expected_row_schedule(p, forward, shared_bytes=ROW_SHARED_BYTES, force=False
     """The rule of ``row_schedule``, transcribed: the steps (factor, ip, l1, ido,
     tw, tws, src, dst, out, items) of rfftp::exec's order with the header's buffers
     (the pass reads src and writes dst, the other buffer; its result is in out),
-    and the launch: layout, kernel, shared bytes, work per line, threads, result,
+    and the launch: layout, kernel, shared bytes, work per block, threads, result,
     scale."""
     n, e = p["n"], p["forward" if forward else "backward"]
     steps = []
@@ -1050,11 +1067,10 @@ def test_the_row_kernels():
         "pocketfft_row_c2r<true>",
         "pocketfft_row_c2r<false>",
     ]
-    assert set(names) <= set(driver.kernel_names(ext))
 
 
 def test_the_row_schedule():
-    assert len(FIVE_SMOOTH) == 167 and 6400 in FIVE_SMOOTH and len(ROW_LENGTHS) == 485
+    assert len(FIVE_SMOOTH) == 167 and 6400 in FIVE_SMOOTH and len(ROW_LENGTHS) == 484
     generic = 0
     for n in ROW_LENGTHS:
         p = plan(n, True)
@@ -1198,7 +1214,6 @@ GRID_LENGTHS = (
 
 def test_the_grid_kernels():
     assert ext._pocketfft_grid_kernels() == GRID_KERNELS
-    assert set(GRID_KERNELS) <= set(driver.kernel_names(ext))
     assert driver.ZERO_ROWS_KERNEL == GRID_KERNELS[0]
 
 
@@ -1744,6 +1759,11 @@ def test_the_row_engine_checks_its_input(engine):
         s = engine.row_schedule(1024, True, force_global=True)
         with pytest.raises(ValueError, match="work array"):
             engine.run_rows(s, None, None, 1, 1.0)
+        # the global layout's work: 2 n doubles per block of the launch
+        blocks = engine.row_blocks(s, 3)
+        short = device.cp.empty(blocks * 2 * 1024 - 1, np.float64)
+        with pytest.raises(ValueError, match="work array of 2 n per block"):
+            engine.run_rows(s, None, None, 3, 1.0, short)
 
 
 # ---------------------------------------------------------------------------
@@ -1988,6 +2008,219 @@ def test_t15_pruned_rows_are_the_headers_r2c(engine, layout, record):
                 differing += differing_words(got, want)
         skipped += int(flags.sum())
     record("skipped_rows", skipped)
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+#: Row lengths of the loop tests: radix 2-5, 7 and 11, the shared layout (up to
+#: 1000) and the global one (6534, 9000: beyond 6336 on an RTX 3090).
+ROW_LOOP_LENGTHS = (1, 2, 7, 64, 77, 1000, 6534, 9000)
+
+
+def hold_row_blocks(monkeypatch, blocks):
+    """Launch the row kernels with at most ``blocks`` blocks (both layouts), so
+    that each block loops over several lines."""
+    monkeypatch.setattr(
+        driver.Engine,
+        "row_blocks",
+        lambda self, s, lines, threads=None: min(lines, blocks),
+    )
+
+
+@pytest.mark.parametrize("blocks", [1, 3, 5])
+def test_the_row_kernels_loop_over_their_lines(engine, monkeypatch, blocks, record):
+    # a launch of fewer blocks than lines (as the global layout's grid when the
+    # lines outnumber the blocks the device holds at once): block b transforms the
+    # lines b, b + blocks, ...; 13 lines, both layouts, r2c without pruning, with
+    # the device's zero-row test and with the caller's flags (pruned rows inside a
+    # block's loop, next to transformed ones), c2r, fct 1 and 0.375, against the
+    # header; the work array is 2 n doubles per block
+    hold_row_blocks(monkeypatch, blocks)
+    lines = 13
+    total = differing = 0
+    layouts = set()
+    device, cp = engine.device, engine.device.cp
+    for n in ROW_LOOP_LENGTHS:
+        rng = np.random.default_rng([n, blocks, 22])
+        x = rng.standard_normal((lines, n))
+        x[[0, 4, 5, 12]] = 0.0
+        x[6] = -0.0
+        flags = zero_row_flags(x)
+        h = n // 2 + 1
+        z = complex_of(rng.standard_normal((lines, h)), rng.standard_normal((lines, h)))
+        for force in (False, True):
+            with device.lock, cp.cuda.Device(device.id), device.stream:
+                for forward in (True, False):
+                    s = engine.row_schedule(n, forward, force)
+                    work = engine.row_work(s, lines)
+                    if s["layout"] == "global":
+                        assert work.size == blocks * 2 * n
+                    else:
+                        assert work is None
+                    layouts.add(s["layout"])
+                del work
+            for fct in (1.0, 0.375):
+                want = ext._pocketfft_lines("r2c", x, fct)
+                for zero_rows in (None, "detect", flags):
+                    got = engine.r2c_rows(x, fct, force, zero_rows=zero_rows)
+                    total += output_words(got)
+                    differing += differing_words(got, want)
+                got, want = row_transform(engine, "c2r", z, n, fct, force)
+                total += output_words(got)
+                differing += differing_words(got, want)
+    assert layouts == {"shared", "global"}
+    record("blocks", blocks)
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+#: Grids of the 2-D loop test (ny, nx): rows of the shared layout and of the
+#: global one (6534, 9000), radix 7 and 11, more rows than blocks; every column
+#: length on the device (11-smooth).
+LOOP_GRIDS = [(14, 9000), (33, 6534), (40, 77), (64, 1000), (121, 77)]
+
+
+@pytest.mark.parametrize("path", ["launches", "global"])
+@pytest.mark.parametrize("shape", LOOP_GRIDS, ids=lambda s: f"{s[0]}x{s[1]}")
+def test_t15_on_fewer_row_blocks_than_rows(engine, monkeypatch, shape, path, record):
+    # rfft2_half (unpruned, pruned by the device's test) and irfft2_half (all rows,
+    # a row range) with the row launches held to 3 blocks, against the header
+    hold_row_blocks(monkeypatch, 3)
+    ny, nx = shape
+    allow_block, force = T15_PATHS[path]
+    rng = np.random.default_rng([ny, nx, 23])
+    x = image(rng, ny, nx)
+    x[[0, ny - 1]] = 0.0
+    want = ext._pocketfft_rfft2_half(x)
+    total = differing = 0
+    for zero_rows in (None, "detect"):
+        info = {}
+        got = engine.rfft2_half(x, zero_rows, allow_block, force, info)
+        assert info["path"] == "launches"
+        total += output_words(got)
+        differing += differing_words(got, want)
+    spec = spectrum(rng, ny, nx)
+    back = ext._pocketfft_irfft2_half(spec, nx, ny)
+    for r0, r1 in ((0, ny), (1, ny - 2)):
+        got = engine.irfft2_half(spec, nx, (r0, r1), allow_block, force)
+        total += output_words(got)
+        differing += differing_words(got, np.ascontiguousarray(back[r0:r1]))
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+#: Grids of the work test (ny, nx) with the row launches held to 8 blocks: rows of
+#: the global layout (6534 and 9000, beyond 6336 on an RTX 3090) and of the shared
+#: one (6000).
+WORK_GRIDS = [(64, 6534), (48, 9000), (64, 6000)]
+
+
+def pool_requests(cp, stream, call, *args):
+    """The bytes of each request to CuPy's memory pool (``cp.empty`` and the
+    like) that ``call(*args)`` makes, in order, recorded by a memory hook
+    whether the pool serves it from a cached block or a new one. The caller
+    holds the device lock, on its stream."""
+    sizes = []
+
+    class Requests(cp.cuda.MemoryHook):
+        name = "pocketfft_exact_requests"
+
+        def malloc_preprocess(self, device_id, size, mem_size):
+            sizes.append(int(size))
+
+    with Requests():
+        call(*args)
+    stream.synchronize()
+    return sizes
+
+
+def grid_requests(engine, ny, nx, force_global):
+    """A 2-D forward and inverse of a ``[ny][nx]`` grid on the launches: the
+    rows' layout, the row launches' blocks (forward, inverse), the pool
+    requests of each call (their image, spectra and work spectrum are the
+    caller's), and the output words and differing words against the header."""
+    device, cp, stream = engine.device, engine.device.cp, engine.device.stream
+    x = image(np.random.default_rng([ny, nx, 24]), ny, nx)
+    want = ext._pocketfft_rfft2_half(x)
+    back = ext._pocketfft_irfft2_half(want, nx, ny)
+    with device.lock, cp.cuda.Device(device.id), stream:
+        sf = engine.grid_schedule(nx, ny, True, False, force_global)
+        sb = engine.grid_schedule(nx, ny, False, False, force_global)
+        assert sf["path"] == sb["path"] == "launches"
+        blocks = tuple(engine.row_blocks(s["rows"], ny) for s in (sf, sb))
+        d_x, d_spec = cp.asarray(x), cp.asarray(want)
+        out, work = engine.grid_buffers(sf)
+        _, work_b = engine.grid_buffers(sb)
+        img = cp.empty((ny, nx), np.float64)
+        run_f, run_b = engine.rfft2_half_device, engine.irfft2_half_device
+        requests = (
+            pool_requests(cp, stream, run_f, sf, d_x, out, work),
+            pool_requests(cp, stream, run_b, sb, d_spec, img, work_b),
+        )
+        got_f, got_b = out.get(), img.get()
+        stream.synchronize()
+        del d_x, d_spec, out, work, work_b, img
+    words = output_words(got_f) + output_words(got_b)
+    differing = differing_words(got_f, want) + differing_words(got_b, back)
+    return sf["rows"]["layout"], blocks, requests, words, differing
+
+
+def test_t15_the_global_rows_work_is_per_block(engine, monkeypatch, record):
+    # The global row layout's work array is 2 n doubles per block of the launch,
+    # and the launch takes at most the blocks the device holds at once (B), so the
+    # row work of a grid is 16 n min(ny, B) bytes, not 16 n ny. The pool requests
+    # of a 2-D forward and inverse (a memory hook) are that work array and nothing
+    # else, none in the shared layout; outputs bitwise. (1) B of the global row
+    # kernels of 6534 (256 threads): any number of lines takes at most B blocks, B
+    # within the threads a multiprocessor runs (no allocation). (2) The device's
+    # own B: rows of 64 forced to the global layout, on more rows than B (1320 x
+    # 64 on an RTX 3090). (3) B held to 8, so that small grids of long rows have
+    # more rows than blocks.
+    device, cp = engine.device, engine.device.cp
+    properties = cp.cuda.runtime.getDeviceProperties(device.id)
+    per_sm = int(properties["maxThreadsPerMultiProcessor"])
+    resident = {}
+    with device.lock, cp.cuda.Device(device.id), device.stream:
+        for forward in (True, False):
+            s = engine.row_schedule(6534, forward)
+            assert s["layout"] == "global" and s["threads"] == 256
+            blocks = engine.row_blocks(s, 10**6)
+            assert 1 <= blocks <= device.sm_count * (per_sm // 256)
+            assert blocks == device.max_blocks(engine.functions[s["kernel"]], 256)
+            resident[s["kernel"]] = blocks
+        # (2): the device's B of the forced global rows of 64, both ways
+        nx = 64
+        own = tuple(
+            engine.row_blocks(engine.row_schedule(nx, f, True), 10**6)
+            for f in (True, False)
+        )
+    record("resident_blocks", " ".join(f"{k}={v}" for k, v in resident.items()))
+    record("multiprocessors", device.sm_count)
+    total = differing = 0
+    ny = next(m for m in SMOOTH if m > max(own))
+    layout, blocks, requests, words, bad = grid_requests(engine, ny, nx, True)
+    assert layout == "global" and blocks == own
+    assert requests == ([16 * nx * own[0]], [16 * nx * own[1]]), (ny, own)
+    record(f"{ny}x{nx}_global_row_blocks", " ".join(map(str, blocks)))
+    record(f"{ny}x{nx}_row_work_bytes", " ".join(str(r[0]) for r in requests))
+    total, differing = total + words, differing + bad
+    # (3)
+    held = 8
+    monkeypatch.setattr(_runtime.Device, "max_blocks", lambda self, k, t: held)
+    for ny, nx in WORK_GRIDS:
+        layout, blocks, requests, words, bad = grid_requests(engine, ny, nx, False)
+        assert layout == ("global" if 16 * nx > engine.shared_bytes else "shared")
+        if layout == "global":
+            assert blocks == (held, held) and 16 * nx * held < 16 * nx * ny
+            assert requests == ([16 * nx * held], [16 * nx * held]), (ny, nx)
+        else:
+            assert blocks == (ny, ny) and requests == ([], []), (ny, nx)
+        work_bytes = " ".join(map(str, sum(requests, []))) or "0"
+        record(f"{ny}x{nx}_row_work_bytes", work_bytes)
+        total, differing = total + words, differing + bad
     record("words", total)
     record("differing_words", differing)
     assert differing == 0

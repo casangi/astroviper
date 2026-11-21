@@ -33,7 +33,7 @@
 //    force_global=False): the launch of the device's real row engine for
 //    lines of length n (pocketfft_plans::row_schedule; forward r2c, else c2r),
 //    as a dict: "n", "forward", "layout" ("shared" or "global"), "kernel" (a
-//    name expression), "shared_bytes" (per block), "work_doubles" (per line),
+//    name expression), "shared_bytes" (per block), "work_doubles" (per block),
 //    "threads", "result" (0 the line, 1 its scratch), "scale" (1 unless fct
 //    is 1, 2 always), per step "factor", "ip", "l1", "ido", "tw", "tws"
 //    (the offset of radfg/radbg's tws), "src" and "dst" (the buffers it

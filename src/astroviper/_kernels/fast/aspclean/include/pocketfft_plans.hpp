@@ -533,8 +533,9 @@ inline ColumnSchedule column_schedule(const Plan& p, bool forward, bool in_place
 
 // ---------------------------------------------------------------------------
 // The row schedule of the real engine (gpu/cuda/pocketfft_exact.cu, part 2):
-// one block per line, as pocketfft::r2c (forward) and pocketfft::c2r
-// (backward) transform the L lines of a C-ordered array with a factor fct.
+// each line is one block's, as pocketfft::r2c (forward) and pocketfft::c2r
+// (backward) transform the L lines of a C-ordered array with a factor fct
+// (block b of a launch of B blocks takes the lines b, b + B, b + 2 B, ...).
 //  * r2c: a [L][n] float64 array to its [L][n/2+1] complex128 half spectra:
 //    the line loaded into the header's line buffer (copy_input), the passes
 //    of rfftp::exec(r2hc) (Plan::forward), copy_and_norm and general_r2c's
@@ -566,8 +567,15 @@ inline ColumnSchedule column_schedule(const Plan& p, bool forward, bool in_place
 //    opt-in shared memory per block (by default kRowSharedBytes = 101,376
 //    bytes, the RTX 3090's 99 KiB: n <= 6336, the design's limit).
 //    kRowGlobal: the same code on a global-memory ping-pong, a work array of
-//    2 n doubles per line (the line, then its scratch) that the executor
-//    allocates; for longer lines, or for every line when force_global.
+//    2 n doubles (work_doubles) per block of the launch (the block's line,
+//    then its scratch) that the executor allocates; for longer lines, or for
+//    every line when force_global. The executor launches B = min(L, the
+//    blocks of the kernel the device holds at once at `threads`) blocks, so
+//    the work is 16 n B bytes, bounded by the device and not by L (on the
+//    RTX 3090 at 256 threads, 82 SMs: B = 410 for r2c and 328 for c2r, so
+//    16 n 410 bytes: 43 MB for n = 6534, where one per line took 401 MB at
+//    L = 3840).
+//    kRowShared launches one block per line (no work array).
 //  * threads: the block size, the smallest multiple of 32 that is at least
 //    the largest item count and n/2 + 1, at most 256 (the bits do not depend
 //    on it: each item and each element is one thread's).
@@ -630,7 +638,7 @@ struct RowSchedule {
     int layout = kRowShared;
     std::string kernel;
     std::size_t shared_bytes = 0;  // dynamic shared memory per block (kRowShared)
-    std::size_t work_doubles = 0;  // global work per line (kRowGlobal)
+    std::size_t work_doubles = 0;  // global work per block of the launch (kRowGlobal)
     std::size_t threads = 0;
     int result = kLine;  // the buffer copy_and_norm reads
     int scale = kScaleUnlessOne;
@@ -727,11 +735,15 @@ inline std::vector<std::int32_t> column_step_table(const ColumnSchedule& s) {
 //    spectrum, then a work area of max(2 ny hx, 2 nx) doubles: the columns'
 //    scratch and, before or after the columns, one row's line and scratch at
 //    a time; the columns in place on the spectrum, the header's buffers);
-//    otherwise kGridLaunches: one launch of the row engine (one block per row,
-//    the row schedule's layout) and the column engine's launches. The one
+//    otherwise kGridLaunches: one launch of the row engine (the row
+//    schedule's layout and grid) and the column engine's launches. The one
 //    block is opt-in because it is slower than the launches on every grid
-//    measured above 2 x 2 (RTX 3090, B4: 72^2 0.30 ms against 0.04-0.05 ms;
-//    NOTES_l6.md), so a placement table must not pick it by default.
+//    measured above 2 x 2 (RTX 3090, the design's benchmark B4, DESIGN §15:
+//    72^2 0.30 ms against 0.04-0.05 ms), so a placement table must not pick
+//    it by default. Its barriers are not test-covered (on the RTX 3090 the
+//    tests give the same bits with any one of them removed), so a caller
+//    that sets allow_block needs a compute-sanitizer racecheck run of
+//    pocketfft_grid_r2c and pocketfft_grid_c2r first.
 //  * The buffers of kGridLaunches: kGridImage (the image: the forward's
 //    input, read only; the backward's output), kGridSpectrum (the forward's
 //    output; the backward's input, which it clobbers: for an even number of

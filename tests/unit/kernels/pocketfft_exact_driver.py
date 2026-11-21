@@ -16,9 +16,11 @@ same schedules through the driver API.
   in place.
 * :meth:`Engine.r2c_rows`, :meth:`Engine.c2r_rows`: the real row engine,
   ``pocketfft::r2c`` (forward) and ``pocketfft::c2r`` (backward) of the lines of
-  a C-ordered array, one block per line, with the line in shared memory or, for
-  long lines or when forced, in a global work array (the schedule's
-  ``_pocketfft_row_schedule`` layout).
+  a C-ordered array, each line one block's, with the line in shared memory (one
+  block per line) or, for long lines or when forced, in a global work array of
+  2 n doubles per block (the schedule's ``_pocketfft_row_schedule`` layout),
+  with at most the blocks the device holds at once looping over the lines
+  (:meth:`Engine.row_blocks`), so that the work does not grow with the lines.
 * :meth:`Engine.rfft2_half`, :meth:`Engine.irfft2_half`: the 2-D transforms of
   the reference's ``asp_fft.hpp`` (``_pocketfft_grid_schedule``): the rows'
   and the columns' launches on three buffers (the default), or, when the
@@ -224,13 +226,31 @@ class Engine:
             self._schedules[key] = s
         return s
 
+    def row_blocks(self, s, lines, threads=None):
+        """The blocks of a launch of the row schedule ``s`` on ``lines`` lines
+        at ``threads`` threads per block (the schedule's by default): one per
+        line in the shared layout; in the global layout at most the blocks of
+        the kernel that the device holds at once (``Device.max_blocks``), each
+        looping over the lines ``b, b + blocks, ...``, so that the work array,
+        ``row_blocks * s["work_doubles"]`` doubles (16 n bytes per block), is
+        bounded by the device and not by ``lines``. Any count of at least one
+        gives the same bits. The caller holds the device lock."""
+        if lines == 0:
+            return 0
+        if not int(s["work_doubles"]):
+            return lines
+        block = int(s["threads"]) if threads is None else int(threads)
+        kernel = self.functions[s["kernel"]]
+        return min(lines, self.device.max_blocks(kernel, block))
+
     def run_rows(
         self, s, src, dst, lines, fct, work=None, threads=None, skip=None, zero=None
     ):
-        """Launch the row schedule ``s`` on ``lines`` lines, one block each:
-        ``src`` and ``dst`` CuPy arrays (r2c ``[lines][n]`` float64 to
-        ``[lines][n/2+1]`` complex128, c2r the reverse), ``work`` a float64
-        array of ``lines * s["work_doubles"]`` for the global layout,
+        """Launch the row schedule ``s`` on ``lines`` lines in
+        :meth:`row_blocks` blocks: ``src`` and ``dst`` CuPy arrays (r2c
+        ``[lines][n]`` float64 to ``[lines][n/2+1]`` complex128, c2r the
+        reverse), ``work`` a float64 array of at least ``row_blocks *
+        s["work_doubles"]`` for the global layout (:meth:`row_work`),
         ``threads`` the block size (the schedule's by default; the bits do not
         depend on it). r2c: ``skip`` (a uint8 CuPy array of ``lines`` flags, or
         None) marks the rows that get ``zero``, the zero-row spectrum
@@ -244,10 +264,14 @@ class Engine:
         if shared > DEFAULT_SHARED_BYTES and name not in self._opted_in:
             kernel.max_dynamic_shared_size_bytes = self.shared_bytes
             self._opted_in.add(name)
+        block = int(s["threads"]) if threads is None else int(threads)
+        blocks = self.row_blocks(s, lines, block)
         if int(s["work_doubles"]) and (
-            work is None or work.size < lines * int(s["work_doubles"])
+            work is None or work.size < blocks * int(s["work_doubles"])
         ):
-            raise ValueError("the global row layout needs a work array of 2 n per line")
+            raise ValueError(
+                "the global row layout needs a work array of 2 n per block"
+            )
         args = (
             src,
             dst,
@@ -255,6 +279,7 @@ class Engine:
             s["device_steps"],
             np.int32(len(s["ip"])),
             np.int32(s["n"]),
+            np.int32(lines),
             np.int32(s["result"]),
             np.float64(fct),
             np.int32(scale_flag(int(s["scale"]), fct)),
@@ -267,8 +292,7 @@ class Engine:
                 self._null_flags if skip is None else skip,
                 self._null_spectrum if zero is None else zero,
             )
-        block = int(s["threads"]) if threads is None else int(threads)
-        kernel((lines,), (block,), args, shared_mem=shared)
+        kernel((blocks,), (block,), args, shared_mem=shared)
 
     @staticmethod
     def _zero_rows_flags(zero_rows, lines):
@@ -303,9 +327,7 @@ class Engine:
                 out = cp.empty((lines, n // 2 + 1), np.complex128)
             else:
                 out = cp.empty((lines, n), np.float64)
-            work = None
-            if int(s["work_doubles"]):
-                work = cp.empty(lines * int(s["work_doubles"]), np.float64)
+            work = self.row_work(s, lines, threads)
             skip = self._skip(zero_rows, data) if forward else None
             zero = None if skip is None else self.zero_spectrum(n, float(fct))
             self.run_rows(s, data, out, lines, float(fct), work, threads, skip, zero)
@@ -390,19 +412,23 @@ class Engine:
         if z is None:
             cp = self.device.cp
             s = self.row_schedule(n, True)
-            work = None
-            if int(s["work_doubles"]):
-                work = cp.empty(int(s["work_doubles"]), np.float64)
+            work = self.row_work(s, 1)
             z = cp.empty((1, n // 2 + 1), np.complex128)
             self.run_rows(s, cp.zeros((1, n), np.float64), z, 1, float(fct), work)
             z = z.reshape(-1)
             self._schedules[key] = z
         return z
 
-    def _row_work(self, rows, lines):
-        if not int(rows["work_doubles"]) or lines == 0:
+    def row_work(self, s, lines, threads=None):
+        """The work array of a launch of the row schedule ``s`` on ``lines``
+        lines at ``threads`` threads per block: a float64 CuPy array of
+        :meth:`row_blocks` times ``s["work_doubles"]`` (the global layout), or
+        None (the shared layout, or no line). The caller holds the device
+        lock."""
+        blocks = self.row_blocks(s, lines, threads)
+        if not int(s["work_doubles"]) or blocks == 0:
             return None
-        return self.device.cp.empty(lines * int(rows["work_doubles"]), np.float64)
+        return self.device.cp.empty(blocks * int(s["work_doubles"]), np.float64)
 
     def _block(self, s, src, dst, extra):
         name = s["kernel"]
@@ -460,7 +486,7 @@ class Engine:
         buffers = {GRID_IMAGE: x, GRID_SPECTRUM: out, GRID_WORK: work}
         rows = s["rows"]
         dst = buffers[int(s["rows_dst"])]
-        work_rows = self._row_work(rows, ny)
+        work_rows = self.row_work(rows, ny)
         self.run_rows(rows, x, dst, ny, 1.0, work_rows, skip=skip, zero=zero)
         columns, hx = s["columns"], int(s["hx"])
         self.run_columns(columns, buffers, hx, 1.0, s["column_src"], s["column_dst"])
@@ -489,7 +515,7 @@ class Engine:
         self.run_columns(columns, buffers, hx, 1.0, s["column_src"], s["column_dst"])
         src = buffers[int(s["rows_src"])][r0:r1]
         lines, fct = r1 - r0, float(s["row_fct"])
-        work_rows = self._row_work(s["rows"], lines)
+        work_rows = self.row_work(s["rows"], lines)
         self.run_rows(s["rows"], src, out, lines, fct, work_rows)
         return out
 
