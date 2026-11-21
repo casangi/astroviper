@@ -117,6 +117,10 @@ as given grids reproducibly from end to end.
     (``tests/kernels_plugin.py``) sets it to 0 for a ``grid=gpu`` session,
     so that the tests' small calls run on the GPU.
 
+``python -m astroviper._kernels.gpu.prewarm`` runs one small call of each
+production signature on the GPU (``_prewarm_calls``), which compiles their
+kernels (or loads them from CuPy's cache) ahead of the first timed call.
+
 ``processing_function_threads`` does not change the GPU's work or bits; it
 keeps its meaning on the CPU path. Errors are not retried on the CPU: without
 CuPy or a CUDA device the first call that runs on the GPU raises
@@ -154,6 +158,7 @@ __all__ = [
     "GPU",
     "MIN_CHUNK_SAMPLES",
     "MIN_UPDATES_ENV",
+    "PREWARM_KERNELS",
     "ROUTED",
     "SPLIT_ENTRIES",
     "S_MAX",
@@ -263,7 +268,8 @@ def _call(entry, args, kwargs):
     reason = _routing(call, floor)
     if reason is not None:
         return _on_cpu(entry, args, kwargs, ROUTED, reason)
-    return _run(call, floor)
+    _run(call, floor)
+    return None
 
 
 # ---------------------------------------------------------------------------------------------- binding
@@ -701,7 +707,9 @@ def _run(call, floor):
     the module docstring): then, with the lock released, the CPU path runs
     the whole call (``"transfer"``, ``"does not fit"``, ``"nan"``,
     ``"table"``), or the rows that the GPU has not written (``cpu_from_row``,
-    the degrid only).
+    the degrid only). Returns the call's path and reason: ``("gpu", None)``
+    when the GPU ran all of it, ``("gpu", reason)`` when the CPU path ran its
+    later rows, else the path and reason with which the CPU path ran it.
     """
     worker = _Degridder if call.entry == "anti_alias_degrid" else _Gridder
     stats = {}
@@ -719,13 +727,16 @@ def _run(call, floor):
             finally:
                 report_path("grid", GPU, **_fields(stats))
     if not held:
-        return _on_cpu(call.entry, call.args, call.kwargs, ROUTED, _runtime.DEVICE_BUSY)
-    if rest is not None:
-        path, reason, row = rest
-        if row is None:
-            return _on_cpu(call.entry, call.args, call.kwargs, path, reason)
-        _rest_on_cpu(call, row, reason, _fields(stats))
-    return None
+        _on_cpu(call.entry, call.args, call.kwargs, ROUTED, _runtime.DEVICE_BUSY)
+        return ROUTED, _runtime.DEVICE_BUSY
+    if rest is None:
+        return GPU, None
+    path, reason, row = rest
+    if row is None:
+        _on_cpu(call.entry, call.args, call.kwargs, path, reason)
+        return path, reason
+    _rest_on_cpu(call, row, reason, _fields(stats))
+    return GPU, reason
 
 
 class _Device:
@@ -1666,3 +1677,51 @@ class _Gridder(_Device):
                         self.stream.ptr,
                     )
         self.stream.synchronize()
+
+
+# ---------------------------------------------------------------------------------------------- the prewarm
+#: The kernel signatures of the prewarm, ``(support, oversampling)`` at the
+#: linear lookup: the benchmark's (13 at 10000) and the default gridding
+#: kernel's (9 at 300, ``DEFAULT_GRIDDING_KERNEL_PARAMS``).
+PREWARM_KERNELS = ((13, 10000), (9, 300))
+
+
+def _prewarm_calls():
+    """The calls that ``python -m astroviper._kernels.gpu.prewarm`` runs on
+    the GPU, bound by ``_bind``: for each kernel of ``PREWARM_KERNELS`` and
+    each grid type (complex64 and complex128), ``anti_alias_grid`` with
+    complex128 visibilities and with complex64 ones (U3),
+    ``anti_alias_grid_uv_sampling``, and ``anti_alias_degrid`` with
+    complex128 visibilities: one call of each production signature, on a
+    128 x 128 grid of 2 polarizations and 2,000 samples (4 times x 50
+    baselines x 10 channels) whose stencils are all on the grid."""
+    rng = np.random.default_rng(0)
+    n_time, n_baseline, n_chan, n_pol, m = 4, 50, 10, 2, 128
+    frequency = np.linspace(0.95e9, 1.05e9, n_chan)
+    # u = uvw_u * f / c cells from the grid's centre, at most 0.4 m
+    uvw = rng.uniform(-0.4, 0.4, (n_time, n_baseline, 3))
+    uvw *= m * _SPEED_OF_LIGHT / frequency.max()
+    shape = (n_time, n_baseline, n_chan, n_pol)
+    vis = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    weight = rng.uniform(0.5, 2.0, shape)
+    maps = (np.zeros(n_chan, np.int64), np.zeros(n_time, np.int64))
+    axes = (uvw, frequency, *maps, np.arange(n_pol, dtype=np.int64))
+    plane = (np.array([m, m], np.int64), np.array([-1.0 / m, 1.0 / m]))
+    planes = (1, 1, n_pol, m, m)
+    model = rng.standard_normal(planes) + 1j * rng.standard_normal(planes)
+    calls = []
+    for support, oversampling in PREWARM_KERNELS:
+        half = oversampling * (support // 2 + 1)
+        table = np.cos(np.linspace(0.0, 1.5, half)) ** 2
+        tail = (table, *plane, support, oversampling, _LINEAR, 1)
+        for dtype in (_C64, _C128):
+            for data in (vis, vis.astype(_C64)):
+                grid, normalization = np.zeros(planes, dtype), np.zeros(planes[:3])
+                args = (grid, normalization, data, *axes, weight, *tail)
+                calls.append(_bind("anti_alias_grid", args, {}))
+            grid, normalization = np.zeros(planes, dtype), np.zeros(planes[:3])
+            args = (grid, normalization, *axes, weight, *tail)
+            calls.append(_bind("anti_alias_grid_uv_sampling", args, {}))
+            args = (model.astype(dtype), np.zeros(shape, _C128), *axes, *tail)
+            calls.append(_bind("anti_alias_degrid", args, {}))
+    return calls

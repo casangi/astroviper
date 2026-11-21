@@ -74,9 +74,17 @@ the corpus's views included).
   copy back (its note); in subprocesses, ``CUPY_GPU_MEMORY_LIMIT`` of 64 MiB
   (chunks) and 8 MiB (``"does not fit"``, logged once), a call that fits
   only once a registered cache is evicted, the pool empty after each call,
-  the host's resident set after a first call, and a forked child; and the
+  the host's resident set after the prewarm, and a forked child; and the
   host scratch (``tracemalloc``) and the pages of a fresh grid
   (``/proc/self/pagemap``) within their bounds.
+* The prewarm and the ISA (sections 7.4, 10.11 and 10.13): the prewarm's
+  16 calls are one of each production signature, all on the grid;
+  ``prewarm()`` with grid=gpu runs every one on the GPU and leaves its
+  module on the device, and fails with its reason under a memory limit that
+  holds no box (a subprocess); the PTX of exactly those signatures is exact
+  at each architecture; and a routed call gives the GPU's bits here and in
+  subprocesses under ``ASTROVIPER_KERNELS_ISA=generic`` and the default ISA.
+  The Dask workers' calls are ``test_grid_gpu_dask``'s.
 """
 
 import itertools
@@ -96,7 +104,7 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import _switch, impl
-from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import _runtime, prewarm
 from astroviper._kernels.gpu import grid as gpu_grid
 from tests.unit.kernels import grid_cases as gc
 from tests.unit.kernels import ptx_audit
@@ -2880,17 +2888,28 @@ def status(field):
         return next(int(line.split()[1]) * 1024 for line in f if line.startswith(field))
 
 
-case = plane_case(13)
-out = {}
-for entry in gc.ENTRIES:
-    case.call(entry).run(getattr(gg, entry))  # the first call of the signature
-    call = case.call(entry)
-    inputs = sum(a.nbytes for a in call.arrays().values())
+for call in gg._prewarm_calls():  # the prewarm's grid branch
+    assert gg._run(call, 0) == (gg.GPU, None), call.entry
+device = _runtime.require_device()
+case = plane_case(13)  # a prewarmed signature: support 13, linear, 2 polarizations, complex128
+
+
+def growth(call):
     with open("/proc/self/clear_refs", "w") as f:
         f.write("5")  # the peak resident set is now the current one
     base = status("VmRSS:")
-    call.run(getattr(gg, entry))
-    out[entry] = {"inputs": inputs, "growth": status("VmHWM:") - base, "path": reports[-1][0]}
+    call.run(getattr(gg, call.entry))
+    return status("VmHWM:") - base
+
+
+out = {}
+for entry in gc.ENTRIES:
+    modules = len(device._modules)
+    first = {"growth": growth(case.call(entry))}  # the first call of this shape
+    first |= {"compiled": len(device._modules) - modules, "path": reports[-1][0]}
+    call = case.call(entry)
+    inputs = sum(a.nbytes for a in call.arrays().values())
+    out[entry] = {"inputs": inputs, "growth": growth(call), "path": reports[-1][0], "first": first}
 print("RESULT", json.dumps(out))
 """
 )
@@ -2899,19 +2918,25 @@ print("RESULT", json.dumps(out))
 def test_the_resident_set_stays_within_the_inputs(
     device, run_python, record_testsuite_property
 ):
-    """After a first call of the signature (what the prewarm does), a call
-    of the 512 x 512 x 2 case grows the peak resident set by at most 10 % of
-    its inputs (their pages, the grid's runs included, are resident: the
-    grid holds random values), on the GPU (a subprocess; recorded as a
-    property of the junit file)."""
+    """After the prewarm's calls (``grid._prewarm_calls``, run as its grid
+    branch runs them), the first call of the 512 x 512 x 2 case, and a
+    second one (as ``test_hogbom_gpu``'s), each grow the peak resident set
+    by at most 10 % of the inputs (their pages, the grid's runs included,
+    are resident: the grid holds random values), on the GPU (a subprocess;
+    recorded as a property of the junit file). The case's signature is a
+    prewarmed one (support 13, linear, 2 polarizations, complex128; its
+    oversampling, 100, is not part of a kernel's signature): its first call
+    compiles or loads no module."""
     out = run_python(
         "-c", MEMORY, ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0", PYTHONPATH=PYTHONPATH
     )
     result = json.loads(out.rpartition("RESULT ")[2])
     record_testsuite_property("resident_set_growth", json.dumps(result))
     for entry, got in result.items():
-        assert got["path"] == "gpu", (entry, got)
-        assert got["growth"] <= 0.1 * got["inputs"], (entry, got)
+        first = got["first"]
+        assert got["path"] == first["path"] == "gpu", (entry, got)
+        assert first["compiled"] == 0, (entry, got)
+        assert max(first["growth"], got["growth"]) <= 0.1 * got["inputs"], (entry, got)
 
 
 FORKED = """
@@ -2974,3 +2999,224 @@ def test_a_forked_child_raises_at_its_first_gpu_call(device, run_python):
         and not m.endswith("(written)")
         for m in result["child"]
     ), result["child"]
+
+
+# ---------------------------------------------------------------- the prewarm and the ISA
+def _signature(call):
+    """The kernels that the GPU compiles for the bound ``call``: its
+    worker's ``names()``, from the call alone (no device)."""
+    n_pol = call.shape[3]
+    if call.entry == DEGRID:
+        worker = types.SimpleNamespace(
+            call=call, n_pol=n_pol, vis_part=gpu_grid._PART[call.vis.dtype]
+        )
+        return gpu_grid._Degridder.names(worker)
+    psf = call.entry == "anti_alias_grid_uv_sampling"
+    planes = min(n_pol, 2)
+    worker = types.SimpleNamespace(
+        call=call,
+        n_pol=n_pol,
+        psf=psf,
+        planes_per_block=planes,
+        tile=(gpu_grid.TILE_U, gpu_grid._WARP // (gpu_grid.TILE_U * planes)),
+        vis_part=gpu_grid._F64 if psf else gpu_grid._PART[call.vis.dtype],
+    )
+    return gpu_grid._Gridder.names(worker)
+
+
+#: What the prewarm's calls cover (grid-gpu 7.4): each kernel of
+#: ``PREWARM_KERNELS`` x each grid type x anti_alias_grid with complex128 and
+#: complex64 visibilities, the uv sampling and the degrid with complex128 ones.
+PREWARMED = {
+    (entry, np.dtype(g), None if v is None else np.dtype(v), support, oversampling)
+    for support, oversampling in gpu_grid.PREWARM_KERNELS
+    for g in (C64, C128)
+    for entry, v in (
+        ("anti_alias_grid", C128),
+        ("anti_alias_grid", C64),
+        ("anti_alias_grid_uv_sampling", None),
+        (DEGRID, C128),
+    )
+}
+
+
+def test_the_prewarm_calls_cover_the_production_signatures():
+    """16 calls, each bound (none declined) and kept on the GPU at a floor
+    of 0: the linear lookup, 2 polarizations, 2,000 samples, every stencil
+    on the 128 x 128 grid, the benchmark's kernel (support 13 at 10000) and
+    the default gridding kernel's (9 at 300)."""
+    calls = gpu_grid._prewarm_calls()
+    seen = [
+        (c.entry, c.grid.dtype, None if c.vis is None else c.vis.dtype)
+        + (c.support, c.oversampling)
+        for c in calls
+    ]
+    assert len(calls) == len(set(seen)) == 16 and set(seen) == PREWARMED
+    assert gpu_grid.PREWARM_KERNELS == ((13, 10000), (9, 300))
+    for c in calls:
+        assert isinstance(c, gpu_grid._Call) and gpu_grid._routing(c, 0) is None
+        assert (c.interpolation, c.shape) == (1, (4, 50, 10, 2))
+        assert c.grid.shape == (1, 1, 2, 128, 128)
+        g = gc.geometry(
+            c.uvw,
+            c.frequency_coord,
+            c.delta_lm,
+            c.grid.shape[3:],
+            c.support,
+            c.oversampling,
+            c.interpolation,
+        )
+        assert g.placed.all()
+
+
+def test_the_prewarm_runs_every_production_signature_on_the_gpu(
+    on_gpu, device, monkeypatch
+):
+    """``prewarm()`` with grid=gpu selected, at the default floor, runs each
+    of the 16 calls on the GPU at a floor of 0 (``_run`` gives ``("gpu",
+    None)``; every report is ``"gpu"``, without a reason), which leaves the
+    module of each signature compiled or loaded on the device."""
+    monkeypatch.delenv(gpu_grid.MIN_UPDATES_ENV)
+    ran = []
+    run = gpu_grid._run
+
+    def spy(call, floor):
+        ran.append((floor, run(call, floor)))
+        return ran[-1][1]
+
+    monkeypatch.setattr(gpu_grid, "_run", spy)
+    monkeypatch.setattr(prewarm, "prewarm_kernels", lambda: ["grid"])
+    assert prewarm.prewarm()["kernels"] == ["grid"]
+    assert ran == [(0, (gpu_grid.GPU, None))] * 16
+    assert {path for _, path, _ in on_gpu} == {"gpu"}
+    assert not any("reason" in fields for *_, fields in on_gpu)
+    for call in gpu_grid._prewarm_calls():
+        key = ("grid_exact", _signature(call), False, gpu_grid._PRELUDE)
+        assert key in device._modules, key
+
+
+def test_a_prewarm_whose_grid_does_not_fit_fails(device, run_python):
+    """Under a limit that holds no 128 x 128 box, ``python -m
+    astroviper._kernels.gpu.prewarm`` with grid=gpu exits with status 1 and
+    the reason (the CPU path ran the call, not the GPU), as for its other
+    failures."""
+    done = run_python(
+        "-m",
+        "astroviper._kernels.gpu.prewarm",
+        check=False,
+        ASTROVIPER_KERNELS="grid=gpu",
+        CUPY_GPU_MEMORY_LIMIT="65536",
+    )
+    assert done.returncode == 1, done.stderr
+    line = (
+        "GPU prewarm failed: grid=gpu: the GPU did not run the prewarm's "
+        "anti_alias_grid call (routed: does not fit)"
+    )
+    assert line in done.stderr.splitlines(), done.stderr
+    assert "Traceback" not in done.stderr and done.stdout == ""
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_prewarm_signatures_ptx_is_exact(arch):
+    """G8: the PTX of exactly the prewarm's signatures (``_prewarm_calls``)
+    at each architecture, audited as every grid and degrid signature is
+    (``test_the_grid_ptx_is_exact``, ``test_the_degrid_ptx_is_exact``)."""
+    names = {name for call in gpu_grid._prewarm_calls() for name in _signature(call)}
+    assert len(names) == 24
+    ptx = ptx_audit.module_ptx(
+        "grid_exact", sorted(names), arch, prelude="exact_fp.cuh"
+    )
+    assert ptx_audit.violations(ptx, allow=("div.rn.f64",), cvt=EXACT_CVT) == []
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "mul.rn.f64", "add.rn.f32", "div.rn.f64"} <= ops
+    assert {"cvt.rn.f32.f64", "cvt.f64.f32"} <= ops
+
+
+#: The case of the ISA test: 540 samples on a 64 x 64 grid, no NaN that the
+#: GPU would make (``gc.random_case(71, "base", **ISA_CASE)``).
+ISA_CASE = {
+    "support": 7,
+    "oversampling": 100,
+    "interpolation": 1,
+    "plane": [64, 64],
+    "rows": [3, 30, 3, 2],
+    "arange_pols": True,
+}
+#: The subprocess of the ISA test: the case's calls, routed below the floor
+#: (grid=fast not blocked: the CPU path is grid=fast when it is built).
+ROUTED = """
+import json, sys
+import numpy as np
+from astroviper._kernels.gpu import grid as gg
+from tests.unit.kernels import grid_cases as gc
+
+reports = []
+gg.report_path = lambda kernel, path, **fields: reports.append((path, fields))
+case = gc.random_case(71, "base", **json.loads(sys.argv[1]))
+out, arrays = {}, {}
+for entry in gc.ENTRIES:
+    call = case.call(entry, threads=6)
+    call.run(getattr(gg, entry))
+    path, fields = reports[-1]
+    out[entry] = [path, fields.get("reason"), fields.get("cpu_path")]
+    arrays |= {f"{entry}.{name}": call.values[name] for name in gc.WRITTEN[entry]}
+np.savez(sys.argv[2], **arrays)
+print("RESULT", json.dumps(out))
+"""
+
+
+def _written(case, entry, function, threads=6):
+    """The arrays that ``function`` writes for ``case``'s ``entry`` call, by
+    ``"<entry>.<name>"``."""
+    call = case.call(entry, threads=threads)
+    assert call.run(function) is None
+    return {f"{entry}.{name}": call.values[name] for name in gc.WRITTEN[entry]}
+
+
+def test_routed_calls_give_the_gpus_bits_under_either_isa(
+    on_gpu, monkeypatch, run_python, tmp_path
+):
+    """grid-gpu 10.13: a call that the GPU runs (a floor of 0) and the same
+    call routed below the floor give the same bits, here and in subprocesses
+    under ``ASTROVIPER_KERNELS_ISA=generic`` and under the default ISA (their
+    CPU path is grid=fast once it is built; ref1, or the reference for the
+    degrid, before): grid and uv sampling ref1's, the degrid the
+    reference's, on unsigned-integer views. Until grid=fast is built the CPU
+    path does not depend on the ISA, so this checks the plumbing (the real
+    ISA dependence is re-tested after lane l1 merges)."""
+    case = gc.random_case(71, "base", **ISA_CASE)
+    call = case.call(DEGRID)
+    floor = gpu_grid._bind(DEGRID, call.args, call.kwargs).updates + 1
+    expected, runs = {}, {"gpu": {}, "routed": {}}
+    for entry in ENTRIES:
+        cpu = REFERENCE[entry] if entry == DEGRID else REF1[entry]
+        expected |= _written(case, entry, cpu, threads=1)
+        runs["gpu"] |= _written(case, entry, GPU[entry])
+        assert _final(on_gpu)[0] == "gpu"
+    initial = {
+        f"{entry}.{name}": case.call(entry).values[name]
+        for entry in ENTRIES
+        for name in gc.WRITTEN[entry]
+    }
+    assert [k for k in expected if gc.same_bits(expected[k], initial[k])] == []
+    monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, str(floor))
+    for entry in ENTRIES:
+        runs["routed"] |= _written(case, entry, GPU[entry])
+        cpu_path = "ref" if entry == DEGRID else "ref1"
+        assert _final(on_gpu) == ("routed", {"reason": "floor", "cpu_path": cpu_path})
+    for isa in ("generic", None):
+        saved = tmp_path / f"routed_{isa or 'default'}.npz"
+        env = {gpu_grid.MIN_UPDATES_ENV: str(floor), "PYTHONPATH": PYTHONPATH}
+        if isa is not None:
+            env["ASTROVIPER_KERNELS_ISA"] = isa
+        args = ("-c", ROUTED, json.dumps(ISA_CASE), str(saved))
+        paths = json.loads(run_python(*args, **env).rpartition("RESULT ")[2])
+        for entry, (path, reason, cpu_path) in paths.items():
+            assert (path, reason) == ("routed", "floor"), (isa, entry)
+            assert cpu_path in {"fast", "ref" if entry == DEGRID else "ref1"}, isa
+        with np.load(saved) as arrays:
+            runs[f"routed, ISA {isa or 'default'}"] = {k: arrays[k] for k in arrays}
+    for label, got in runs.items():
+        assert got.keys() == expected.keys(), label
+        differ = [k for k in expected if not gc.same_bits(got[k], expected[k])]
+        assert differ == [], label
