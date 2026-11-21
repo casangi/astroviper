@@ -16,7 +16,8 @@ not just the reference behind them. The plugin:
   tests, writes a trace line, and for each selected ``gpu`` implementation
   its floor (``GPU_FLOORS``, the names of ``astroviper._kernels._knobs``:
   for ``hogbom=gpu`` ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``, for ``fft=gpu``
-  ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``) to 0 unless it is set, so that
+  ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, for ``grid=gpu``
+  ``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``) to 0 unless it is set, so that
   the GPU runs the tests' calls, which are mostly below its default floor;
 * attributes each trace record, by its start time, to the test file that was
   running (setup, call or teardown), and prints the calls per file, kernel,
@@ -46,13 +47,14 @@ ENV = "ASTROVIPER_KERNELS"
 TRACE_ENV = "ASTROVIPER_KERNELS_TRACE"
 GPU_FLOOR_ENV = "ASTROVIPER_KERNELS_GPU_MIN_PIXELS"
 GPU_FFT_FLOOR_ENV = "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS"
+GPU_GRID_FLOOR_ENV = "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES"
 #: The floor of each ``gpu`` implementation: ``_knobs.GPU_FLOORS``, written
 #: out so that the plugin imports nothing of AstroVIPER before collection
 #: (``test_kernels_plugin`` checks that they are the same).
 GPU_FLOORS = {
     "hogbom": GPU_FLOOR_ENV,
     "fft": GPU_FFT_FLOOR_ENV,
-    "grid": "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES",
+    "grid": GPU_GRID_FLOOR_ENV,
     "dft": "ASTROVIPER_KERNELS_GPU_DFT_MIN_TERMS",
     "asp": "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS",
 }
@@ -191,13 +193,15 @@ def _records(trace_dir, since):
 #: executes on the path named after it. A ``dft=fast`` call that ``declined``
 #: ran the reference behind the fast entry's checks: parity evidence, not an
 #: execution of the fast kernel (path B joins ``"S"`` here when it lands). A
-#: ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
-#: on the CPU. ``grid=ref1`` reports no path: each of its calls executes it, on
-#: path ``"ref1"``.
+#: ``hogbom=gpu``, ``fft=gpu`` or ``grid=gpu`` call that was ``routed`` or
+#: ``declined`` ran on the CPU (a ``grid=gpu`` degrid whose later rows the CPU
+#: ran is still ``"gpu"``). ``grid=ref1`` reports no path: each of its calls
+#: executes it, on path ``"ref1"``.
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S",),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
+    ("grid", "gpu"): ("gpu",),
 }
 
 

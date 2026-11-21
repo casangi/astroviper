@@ -312,11 +312,11 @@ def test_a_knob_is_parsed_or_named_in_its_error(monkeypatch):
 # ---------------------------------------------------------------- the prewarm
 def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft"]
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "grid"]
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom"]
+    assert prewarm.prewarm_kernels() == ["hogbom", "grid"]
     monkeypatch.setenv(ENV, "fft=gpu")
     assert prewarm.prewarm_kernels() == ["fft"]  # selected: prewarmed whatever it is
 

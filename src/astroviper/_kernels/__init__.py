@@ -12,8 +12,9 @@ imported and nothing can switch later in that process.
     Comma-separated, case-insensitive, whitespace ignored, later tokens win.
     ``<impl>`` (or ``*=<impl>``) selects ``<impl>`` for every kernel that has
     it; ``<kernel>=<impl>`` for one kernel; unnamed kernels stay ``ref``.
-    So a bare ``gpu`` selects ``hogbom=gpu`` and, since ``fft=gpu`` exists,
-    ``fft=gpu`` too (``gpu,fft=ref`` keeps the transforms on the CPU), and a
+    So a bare ``gpu`` selects ``hogbom=gpu`` and, since ``fft=gpu`` and
+    ``grid=gpu`` exist, ``fft=gpu`` and ``grid=gpu`` too (``gpu,fft=ref``
+    keeps the transforms on the CPU), and a
     bare ``ref1`` selects ``grid=ref1``. A bare token takes in every kernel
     that registers its implementation, later ones included, so it selects
     more as implementations land; a selection that must stay the same names
@@ -34,7 +35,7 @@ kernel      entries                           implementations
 ``asp``     ``clean``, ``clean_cube``         ``ref``, ``fast``
 ``fft``     ``ifft_uv_to_lm``,                ``ref``, ``gpu``
             ``fft_lm_to_uv``
-``grid``    ``anti_alias_grid``,              ``ref``, ``ref1``
+``grid``    ``anti_alias_grid``,              ``ref``, ``gpu``, ``ref1``
             ``anti_alias_grid_uv_sampling``,
             ``anti_alias_degrid``
 ==========  ================================  ===============
@@ -64,8 +65,17 @@ to the rounding of an FFT, not bit for bit; it runs on the CPU, with the
 reference, the calls whose planes have fewer than
 ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS`` pixels or that do not fit in
 ``CUPY_GPU_MEMORY_LIMIT``. It keeps the cuFFT plans of its last plane shapes
-on the device, which a GPU call (of either kernel) that would not fit
+on the device, which a GPU call (of any of these kernels) that would not fit
 otherwise drops first.
+``grid=gpu`` (CuPy, see ``_kernels.gpu.grid``) writes ``grid=ref1``'s grids
+and normalizations, and the reference's degridded visibilities, bit for bit.
+It runs on the CPU, with ``grid=fast`` (``grid=ref1``, or for the degrid
+the reference, when that is not built), the calls of fewer than
+``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES`` stencil updates, those that do
+not fit in ``CUPY_GPU_MEMORY_LIMIT``, those in which the GPU would make a
+NaN, and those that find the device busy; and the calls that it declines
+(those that the reference would not run exactly as given) on that CPU path,
+which then runs the reference as given.
 
 ``ASTROVIPER_KERNELS_TRACE=<dir>``
     Each wrapped call appends one JSON line to

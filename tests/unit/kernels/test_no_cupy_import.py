@@ -7,7 +7,8 @@ finder for first imports, and wrappers of ``builtins.__import__`` and
 ``importlib.import_module`` for every import, cached or not. Each records and
 refuses an import of a ``cupy*`` package whose importing frame is AstroVIPER
 code. A hooked process then checks its selection, imports every shim and the
-production modules that call them, and makes a hooked call. A positive
+production modules that call them, and makes hooked calls (Hogbom, the FFT
+and the three gridder entries). A positive
 control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
 The FFT module hooks its own functions: it is imported with the shims, and
 feather.py, which imports them by name, with the callers.
@@ -28,6 +29,7 @@ from tests.unit.kernels.conftest import (
     SELF_HOOKED,
     SHIMS,
     TINY_FFT,
+    TINY_GRID,
     TINY_HOGBOM,
 )
 
@@ -94,8 +96,9 @@ for module in {HOOKED!r} + {CALLERS!r}:
     importlib.import_module(module)
 {TINY_HOGBOM}
 {TINY_FFT}
+{TINY_GRID}
 errors = {{}}
-for kernel, call in (("hogbom", tiny_hogbom), ("fft", tiny_fft)):
+for kernel, call in (("hogbom", tiny_hogbom), ("fft", tiny_fft), ("grid", tiny_grid)):
     try:
         call()
     except RuntimeError as e:  # a gpu call, without CuPy
@@ -149,9 +152,11 @@ FAST_ASP = pytest.param(
 )
 
 # A hogbom=gpu or fft=gpu call of 8 x 8 pixels runs on the CPU (below the
-# pixel floor).
+# pixel floor), and so does a grid=gpu call of one visibility (below the
+# stencil-update floor).
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
+GPU_GRID = "grid=gpu"
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
 
@@ -170,7 +175,17 @@ def _gpu_check(selection):
 
 @pytest.mark.parametrize(
     "selection",
-    ["ref", ALL_REF, FAST_DFT, FAST_HOGBOM, FAST_ASP, GPU_HOGBOM, GPU_FFT, "gpu"],
+    [
+        "ref",
+        ALL_REF,
+        FAST_DFT,
+        FAST_HOGBOM,
+        FAST_ASP,
+        GPU_HOGBOM,
+        GPU_FFT,
+        GPU_GRID,
+        "gpu",
+    ],
 )
 def test_hooked_process_never_imports_cupy(run_python, selection):
     out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=selection)
@@ -187,10 +202,11 @@ def test_hooked_process_never_imports_cupy(run_python, selection):
     [
         ("hogbom", "ASTROVIPER_KERNELS_GPU_MIN_PIXELS"),
         ("fft", "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS"),
+        ("grid", "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES"),
     ],
 )
 def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel, floor):
-    """The same process with its Hogbom or FFT calls on the GPU: the one
+    """The same process with its Hogbom, FFT or gridder calls on the GPU: the one
     AstroVIPER import of CuPy is the GPU runtime's, at that call, which then
     raises RuntimeError (here because the import is refused)."""
     out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=f"{kernel}=gpu", **{floor: "0"})

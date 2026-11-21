@@ -98,6 +98,28 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
     assert kernels_plugin._executed(record, {"fft": "gpu"}) is executed
 
 
+#: A gridder file of the MANIFEST and the entry it lists.
+GRID_FILE = (
+    "tests/unit/processing_functions/imaging/gridders/test_anti_alias_degrid_cpp.py"
+)
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_grid_gpu_executes_on_path_gpu_only(path, executed):
+    """A routed or declined grid=gpu call ran on the CPU path (grid=fast,
+    ref1 or the reference)."""
+    assert MANIFEST[GRID_FILE] == {"grid": ("anti_alias_degrid",)}
+    record = _record(15.0, impl="gpu", path=path, entry="anti_alias_degrid")
+    record["kernel"] = "grid"
+    selection = {"grid": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    intervals = [(10.0, 20.0, GRID_FILE)]
+    _, missing, _ = summarize([record], selection, selection, intervals, {GRID_FILE})
+    assert (missing == []) is executed
+
+
 @pytest.mark.parametrize(
     "name, executed, foreign",
     [("ref1", True, {}), ("ref", False, {("grid", "ref"): 1})],
@@ -248,6 +270,11 @@ def test_bare_defaults_are_refused(value):
         ("dft=gpu", kernels_plugin.GPU_FLOORS["dft"], None, "0"),
         ("asp=gpu", kernels_plugin.GPU_FLOORS["asp"], None, "0"),
         ("dft=fast,asp=gpu", kernels_plugin.GPU_FLOORS["grid"], None, None),
+        ("grid=gpu", kernels_plugin.GPU_GRID_FLOOR_ENV, None, "0"),
+        ("grid=gpu", kernels_plugin.GPU_GRID_FLOOR_ENV, "4096", "4096"),
+        ("grid=ref", kernels_plugin.GPU_GRID_FLOOR_ENV, None, None),
+        ("grid=gpu", kernels_plugin.GPU_FLOOR_ENV, None, None),
+        ("hogbom=gpu,fft=gpu", kernels_plugin.GPU_GRID_FLOOR_ENV, None, None),
     ],
 )
 def test_a_gpu_session_runs_the_tests_planes_on_the_gpu(
@@ -274,6 +301,14 @@ def test_the_floors_are_the_knobs_floors():
     from astroviper._kernels import _knobs
 
     assert kernels_plugin.GPU_FLOORS == _knobs.GPU_FLOORS
+
+
+def test_the_grid_floor_is_grid_gpus():
+    """``GPU_GRID_FLOOR_ENV`` is the floor that grid=gpu reads."""
+    from astroviper._kernels.gpu import grid
+
+    assert kernels_plugin.GPU_GRID_FLOOR_ENV == grid.MIN_UPDATES_ENV
+    assert kernels_plugin.GPU_FLOORS["grid"] == kernels_plugin.GPU_GRID_FLOOR_ENV
 
 
 def test_the_gridder_rows_were_measured_under_grid_ref():

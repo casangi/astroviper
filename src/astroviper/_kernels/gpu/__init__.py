@@ -7,6 +7,8 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
     gpu/_runtime.py     CuPy, the device, CUPY_GPU_MEMORY_LIMIT, the NVRTC modules
     gpu/hogbom.py       hogbom=gpu: clean_cube, clean_cube_many_threads
     gpu/fft.py          fft=gpu: ifft_uv_to_lm, fft_lm_to_uv (CuPy's cuFFT)
+    gpu/grid.py         grid=gpu: anti_alias_grid, anti_alias_grid_uv_sampling,
+                        anti_alias_degrid (cuda/grid_exact.cu, bit for bit)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
     gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact

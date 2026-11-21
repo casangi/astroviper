@@ -7,14 +7,17 @@ creates the CUDA context, compiles the kernels (or loads them from CuPy's
 cache, ``CUPY_CACHE_DIR``) of the GPU implementations that
 ``ASTROVIPER_KERNELS`` selects (when it selects none, every one whose compiled
 extension is available, :func:`prewarm_kernels`) and runs them
-once: each Hogbom entry for each image dtype, on a small cube, and each FFT
+once: each Hogbom entry for each image dtype, on a small cube, each FFT
 entry for each complex dtype, on small planes of even and odd sizes (which
-loads cuFFT), then prints the timings as one JSON line. Exits with status 1
-and the reason on standard error when the GPU cannot run them (no CuPy, no
-device, no NVRTC, no cuFFT, an invalid ``CUPY_GPU_MEMORY_LIMIT``,
-``ASTROVIPER_KERNELS_GPU_MIN_PIXELS`` or
-``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``, a compile error, a plane that does
-not fit in the device memory that is free and allowed). :func:`prewarm` does
+loads cuFFT), and each gridder entry in each production signature, on a
+small grid (``grid._prewarm_calls``), then prints the timings as one JSON
+line. Exits with status 1 and the reason on standard error when the GPU
+cannot run them (no CuPy, no device, no NVRTC, no cuFFT, an invalid
+``CUPY_GPU_MEMORY_LIMIT``, ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``,
+``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS`` or
+``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``, a compile error, a plane or a
+gridder call that does not fit in the device memory that is free and
+allowed). :func:`prewarm` does
 the same in the calling process, which then pays none of it at its first
 call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``,
 or ``DASK_DISTRIBUTED__WORKER__PRELOAD``) it prewarms each worker, and a worker
@@ -30,12 +33,13 @@ import time
 import numpy as np
 
 from astroviper._kernels._switch import selected
-from astroviper._kernels.gpu import _runtime, fft, hogbom
+from astroviper._kernels.gpu import _runtime, fft, grid, hogbom
 
 #: The GPU implementation of each kernel that has one. Each imports with
 #: neither CuPy nor a fast module; one that needs a compiled extension says
-#: whether it is there with ``available()`` (hogbom's and fft's need none).
-MODULES = {"hogbom": hogbom, "fft": fft}
+#: whether it is there with ``available()`` (hogbom's, fft's and grid's need
+#: none: grid=gpu runs without grid=fast).
+MODULES = {"hogbom": hogbom, "fft": fft, "grid": grid}
 
 
 def prewarm_kernels():
@@ -108,6 +112,14 @@ def prewarm():
                     args, kwargs = (np.ones(shape, dtype),), {"fft_backend": "scipy"}
                     call = fft._bind(entry, reference, args, kwargs)
                     fft._run(_bound(call, "fft", entry))  # _DoesNotFit: RuntimeError
+    if "grid" in kernels:
+        for call in grid._prewarm_calls():
+            path, reason = grid._run(call, 0)  # at a floor of 0, whatever is set
+            if (path, reason) != (grid.GPU, None):
+                raise RuntimeError(
+                    f"grid=gpu: the GPU did not run the prewarm's {call.entry} "
+                    f"call ({path}: {reason})"
+                )
     t2 = time.perf_counter()
     return {
         "kernels": kernels,
