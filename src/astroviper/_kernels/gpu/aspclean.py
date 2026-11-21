@@ -184,8 +184,10 @@ DEVICE_FAILED, FP_STATE = "device_failed", "fp_state"
 DEV_MODULE = "astroviper._kernels.fast.aspclean._aspclean_dev_ext"
 #: Planes of fewer pixels stay on the CPU (``_knobs.GPU_FLOORS["asp"]``).
 MIN_PIXELS_ENV = _knobs.GPU_FLOORS["asp"]
-#: The default floor, 512 x 512 pixels (DESIGN §9; calibrated in step 5).
-DEFAULT_MIN_PIXELS = 512 * 512
+#: The default floor, 128 x 128 pixels: the smallest of the central cuts of the
+#: Cygnus A plane (128^2 to 2048^2) measured, on every one of which asp=gpu was
+#: faster than asp=fast (x1.2 at 128^2, x6.5 at 512^2; DESIGN §9 estimated 512^2).
+DEFAULT_MIN_PIXELS = 128 * 128
 #: The kernel source (``cuda/asp_exact.cu``) and its prelude.
 SOURCE, PRELUDE = "asp_exact", "exact_fp.cuh"
 _FLOATS = {np.dtype(np.float32): "float", np.dtype(np.float64): "double"}

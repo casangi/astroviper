@@ -87,10 +87,16 @@ Hogbom runs on the device), with the floor at 0:
   16 MiB CUPY_GPU_MEMORY_LIMIT holds the slot of a 512^2 plane but not that of
   a 1024^2 plane, which is routed with one warning; a lock held by another
   thread routes the call (``"device_busy"``);
+* T12, in a subprocess: on 1024^2 planes (a plane, and a cube of two planes
+  in two slots sharing one PSF buffer) the host memory asp=gpu adds at its
+  peak is at most asp=fast's + 2 b N per plane with a slot + 5 %, and the
+  pool's high-water is W D1 (DESIGN §10), in under 10 s per call;
 * T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
   cause, the prewarm's default set (P8) and its cube on the device (the
   unset identity and the absence of a CuPy import are in
   ``test_unset_identity`` and ``test_no_cupy_import``).
+
+T10, a node task in a spawned Dask worker, is ``test_aspclean_gpu_dask.py``.
 """
 
 import importlib.util
@@ -744,12 +750,12 @@ def test_the_module_imports_neither_cupy_nor_a_compiled_module():
 
 
 def test_the_floor_and_the_checks(monkeypatch):
-    """The floor ``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS`` (default 512^2), and
+    """The floor ``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS`` (default 128^2), and
     the host module's absence as ImportError from the checks (and False from
     ``available``)."""
     assert gpu_asp.MIN_PIXELS_ENV == "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS"
     monkeypatch.delenv(gpu_asp.MIN_PIXELS_ENV, raising=False)
-    assert gpu_asp.min_pixels() == gpu_asp.DEFAULT_MIN_PIXELS == 512 * 512
+    assert gpu_asp.min_pixels() == gpu_asp.DEFAULT_MIN_PIXELS == 128 * 128
     monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
     assert gpu_asp.min_pixels() == 0
     monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "4k")
@@ -1777,9 +1783,9 @@ class _Sub(np.ndarray):
 def test_routed_calls_name_their_reason(device, monkeypatch, tmp_path):
     """The routes of this step, each with the reference's outcome: an argument
     form production does not pass (an array subclass), planes under the floor
-    (the default 512^2), the device lock held by another call (P6: a call does
+    (the default 128^2), the device lock held by another call (P6: a call does
     not wait for it), and a call that the fast module declines."""
-    inputs, fused = _scene(128, "disk", 60)
+    inputs, fused = _scene(96, "disk", 60)
     options = KERNEL | {"asp_fused_threshold": fused}
     expected = fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 2, options)
     monkeypatch.delenv(gpu_asp.MIN_PIXELS_ENV, raising=False)
@@ -2386,6 +2392,172 @@ def test_a_call_while_another_thread_holds_the_device_is_routed(device, run_pyth
     assert result["after"] == {"same": True, "reports": [["gpu", None]]}
 
 
+# ---------------------------------------------------------------- T12: memory, in a subprocess
+#: A 1024^2 float64 point sky under a Gaussian PSF and a disk mask, cleaned
+#: with production's options but the residual components and the fused
+#: threshold above its peak (long Hogbom runs): ``clean``, and ``clean_cube``
+#: of two such planes (two polarizations) with one PSF plane at 2 threads
+#: (W = 2 slots sharing one PSF buffer). The residual components are off:
+#: their residual-shaped phase is host work (14.0 s of a 14.3 s call at one
+#: thread) whose scratch sets the host peak, where asp=gpu's then equals
+#: asp=fast's and the snapshot's term goes untested; B5 measures production's
+#: call on the Cygnus plane. After a warm-up of both (the device's first use,
+#: the kernels, the FFT plans), each call of asp=fast and asp=gpu is measured
+#: twice: the host memory it adds at its peak (malloc_trim(0), so that pages
+#: the allocator kept from earlier calls do not absorb the call's, then
+#: 5 > /proc/self/clear_refs and VmHWM - VmRSS; the residual and model copies
+#: are made before), the high-water of CuPy's pool (a MemoryHook at every pool
+#: malloc and free), the wall, the digest of its outcome and asp=gpu's report.
+MEMORY = """
+import ctypes, hashlib, json, time
+import numpy as np
+from astroviper._kernels import impl
+from astroviper._kernels.gpu import aspclean
+
+N = 1024
+OPTIONS = {"gain": 0.3, "max_iter_divergence": 1, "divergence_rms_factor": 1.3,
+           "divergence_peak_factor": float("inf"), "asp_scale_significance": True,
+           "asp_residual_components": False, "asp_residual_component_positive_only": True,
+           "asp_significance_gain": 0.3}
+
+
+def status_kib(key):
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith(key + ":"):
+                return int(line.split()[1])
+    raise KeyError(key)
+
+
+def reset_peak():
+    ctypes.CDLL(None).malloc_trim(0)
+    with open("/proc/self/clear_refs", "w") as f:
+        f.write("5")
+    return status_kib("VmRSS")
+
+
+device = aspclean.require_device()
+pool = device.pool
+
+
+class PoolPeak(device.cp.cuda.memory_hook.MemoryHook):
+    name = "PoolPeak"
+
+    def __init__(self):
+        self.peak = pool.total_bytes()
+
+    def malloc_postprocess(self, **kwargs):
+        self.peak = max(self.peak, pool.total_bytes())
+
+    def free_postprocess(self, **kwargs):
+        self.peak = max(self.peak, pool.total_bytes())
+
+
+def scene(seed):
+    y, x = np.mgrid[0:N, 0:N] - N // 2
+    psf = np.exp(-0.5 * (x**2 + y**2) / 4.0)
+    rng = np.random.default_rng(seed)
+    sky = np.zeros((N, N))
+    ys, xs = rng.integers(N // 5, N - N // 5, (2, 24))
+    np.add.at(sky, (ys, xs), rng.uniform(2e-3, 1e-2, 24))
+    kernel = np.fft.rfft2(np.fft.ifftshift(psf))
+    noise = np.fft.irfft2(np.fft.rfft2(rng.standard_normal((N, N))) * kernel, (N, N))
+    return psf, np.fft.irfft2(np.fft.rfft2(sky) * kernel, (N, N)) + 2e-5 * noise / noise.std()
+
+
+psf, dirty = scene(0)
+_, dirty2 = scene(1)
+mask = (np.hypot(*(np.mgrid[0:N, 0:N] - N // 2)) < 0.4 * N).astype(np.float64)
+fused = 2.0 * max(float(np.abs(d[mask > 0.99]).max()) for d in (dirty, dirty2))
+CALLS = {
+    "clean": dict(residual=dirty, psf=psf, model=np.zeros_like(dirty), mask=mask,
+                  threshold_per_cycle=1e-7, max_iter_per_cycle_updated=200,
+                  processing_function_threads=1),
+    "clean_cube": dict(residual=np.stack([dirty, dirty2]).reshape(1, 1, 2, N, N),
+                       psf=psf.reshape(1, 1, 1, N, N), model=np.zeros((1, 1, 2, N, N)),
+                       mask=np.stack([mask, mask]).reshape(1, 1, 2, N, N),
+                       threshold_per_cycle=np.full((1, 1, 2), 1e-7),
+                       max_iter_per_cycle_updated=np.full((1, 1, 2), 200, np.intc),
+                       processing_function_threads=2),
+}
+functions = {(e, k): impl("asp", e, k) for e in CALLS for k in ("fast", "ref")}
+functions |= {(e, "gpu"): getattr(aspclean, e) for e in CALLS}
+
+
+def call(entry, kernel, measure=True):
+    arguments = dict(CALLS[entry])
+    arguments["residual"], arguments["model"] = arguments["residual"].copy(), arguments["model"].copy()
+    aspclean._reports.value = None
+    hook = PoolPeak()
+    rss = reset_peak() if measure else 0
+    t0 = time.perf_counter()
+    with hook:
+        result = functions[entry, kernel](**arguments, asp_fused_threshold=fused, **OPTIONS)
+    wall = time.perf_counter() - t0
+    added = (status_kib("VmHWM") - rss) * 1024 if measure else 0
+    timing = result.pop("timing", {})  # clean's: its wall times out, its counts kept
+    result["counts"] = repr(sorted((k, v) for k, v in timing.items() if k.startswith("n_")))
+    outcome = [arguments["residual"], arguments["model"], *(result[k] for k in sorted(result))]
+    digest = hashlib.sha256(b"".join(np.asarray(a).tobytes() for a in outcome)).hexdigest()
+    path, fields = aspclean._reports.value or (kernel, {})
+    report = {k: fields.get(k) for k in ("reason", "slots", "device_planes", "device_iterations", "replays")}
+    return {"added": added, "pool_peak": hook.peak, "wall": wall, "digest": digest, "path": path, **report}
+
+
+out = {"layout": aspclean.dev()._DEVICE_LAYOUT}
+for entry in CALLS:
+    reference = call(entry, "ref", measure=False)["digest"]
+    for kernel in ("gpu", "fast"):  # the warm-up
+        call(entry, kernel, measure=False)
+    out[entry] = {"reference": reference, "fast": [], "gpu": []}
+    for _ in range(2):
+        for kernel in ("fast", "gpu"):
+            out[entry][kernel].append(call(entry, kernel))
+print("RESULT", json.dumps(out))
+"""
+
+
+def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
+    """T12 (DESIGN §10): on 1024^2 float64 planes asp=gpu adds at most
+    asp=fast's host memory + 2 b N per plane with a slot (its replay snapshot)
+    + 5 %, and the pool's high-water is W D1 (+ 5 % at most; the 8 N PSF counted
+    once in the cube of one PSF plane); every call ran device steps without a
+    replay, with the reference's bits, in under 10 s.
+
+    asp=fast's host memory is per plane, that of ``clean`` at one thread (the
+    same within 0.1 MB in every call); the cube's two planes, one thread each,
+    peak together in some of asp=fast's calls and not in others (about 290 or
+    252 MB), so its asp=fast memory is two planes' (and each of its asp=fast
+    calls within that + 5 %)."""
+    out = run_python("-c", MEMORY, **{gpu_asp.MIN_PIXELS_ENV: "0"})
+    result = json.loads(out.rpartition("RESULT ")[2])
+    n, b = 1024 * 1024, 8
+    disk = np.hypot(*(np.mgrid[0:1024, 0:1024] - 512)) < 0.4 * 1024
+    rows, columns = np.flatnonzero(disk.any(axis=1)), np.flatnonzero(disk.any(axis=0))
+    height, width = int(rows[-1] - rows[0] + 1), int(columns[-1] - columns[0] + 1)
+    layout = result["layout"]
+    d1 = b * n + 8 * n + height * width
+    d1 += layout["row_bytes"] * height + layout["result_bytes"]
+    plane = max(c["added"] for c in result["clean"]["fast"])
+    for entry, slots in {"clean": 1, "clean_cube": 2}.items():  # a slot per plane
+        calls = result[entry]
+        fast_added = slots * plane
+        pool = slots * d1 - (slots - 1) * 8 * n  # one PSF buffer for every slot
+        for c in calls["gpu"]:
+            assert (c["path"], c["reason"], c["replays"]) == ("gpu", None, 0), c
+            assert (c["slots"], c["device_planes"]) == (slots, slots), c
+            assert c["device_iterations"] > 0, c
+            assert c["digest"] == calls["reference"], entry
+            assert c["wall"] < 10.0, c
+            bound = 1.05 * (fast_added + slots * 2 * b * n)
+            assert c["added"] <= bound, (entry, c["added"], fast_added, bound)
+            assert pool <= c["pool_peak"] <= 1.05 * pool, (entry, c["pool_peak"], pool)
+        for c in calls["fast"]:
+            assert c["digest"] == calls["reference"], entry
+            assert c["pool_peak"] == 0, c
+            assert c["added"] <= 1.05 * fast_added, (entry, c["added"], fast_added)
+
+
 # ---------------------------------------------------------------- T13: --check and the prewarm
 def test_the_check_of_asp_gpu(run_python):
     """T13: ``--check`` with asp=gpu imports its module and checks CuPy, NVRTC
@@ -2461,7 +2633,7 @@ def test_the_prewarm_cube_runs_on_the_device(gpu, monkeypatch, dtype):
     from astroviper._kernels.gpu import prewarm
 
     kwargs = prewarm._asp_cube(dtype)
-    monkeypatch.delenv(gpu_asp.MIN_PIXELS_ENV)  # the default floor, 512^2
+    monkeypatch.delenv(gpu_asp.MIN_PIXELS_ENV)  # the default floor, 128^2
     fields = gpu_asp._prewarm(prewarm._asp_cube(dtype))
     monkeypatch.setenv(gpu_asp.MIN_PIXELS_ENV, "0")
     assert fields["slots"] == 2 and fields["device_planes"] == 2
