@@ -122,8 +122,11 @@ struct Knobs {
     i64 band_rows = 0;
     // Samples per block, 1 .. kMaxBlock; 0: kMaxBlock.
     i64 block = 0;
-    // Whether polarizations with bitwise equal values share one chain of
-    // sums. This build gives every polarization its own sums.
+    // Whether the polarizations of a plane share chains of sums (FD 3.2.3):
+    // none for a polarization stored as +-0 on every sample (its sums stay
+    // +0, and it is still written), one chain for polarizations whose stored
+    // values are bitwise equal on every sample. false: every polarization
+    // has its own chain.
     bool share_chains = true;
     // Vectors of 4 columns per column range, 1 .. kMaxColumnVectors, the
     // ranges also cut at every reference column tile's boundary; 0: the
@@ -166,14 +169,19 @@ void pack(const Call& call, const i64* plane_start, double* u, double* v, double
 // tile) and a range of pixel vectors (4 consecutive columns of one row inside
 // one reference column tile; a tile's last vector is padded with its last
 // column, whose padded lanes are computed and never written). The routines
-// add one block of the plane's samples to the unit's sums, which stay in
-// memory between blocks.
+// add one block of the plane's samples to the sums of each of the plane's
+// chains (a chain sums the terms of one polarization's values, which other
+// polarizations with the same values share), the sums staying in memory
+// between blocks. A block whose samples all have w == 0 takes the fused
+// kernel of the separable product, the others stage P and stage A.
 struct IrUnit {
     const double* u;       // the plane's samples (n_samples each), then v and w
     const double* v;
     const double* w;
     const double* values;  // n_samples x n_pol x components
     i64 n_pol;
+    i64 chains;               // the plane's chains, 0 .. n_pol
+    const i64* chain_pol;     // per chain, the polarization whose values it sums
     int components;        // 2 (dft_image) or 1 (the uv sampling)
     bool complex_image;    // whether the imaginary sums are needed
     Core core;
@@ -199,7 +207,7 @@ struct IrUnit {
     double* stage;         // kMaxBlock x 2 x 4: a pixel vector's (cos, sin) per sample
     unsigned char* paths;  // kMaxBlock x row tiles x column_tiles: the w evaluation
     unsigned char* phasors;  // kMaxBlock: whether a sample needs the separable phasors
-    double* acc_re;        // the sums: n_pol x rows x 4 vectors each
+    double* acc_re;        // the sums: chains x rows x 4 vectors each
     double* acc_im;        // (only for a complex image)
 };
 
@@ -216,8 +224,8 @@ struct Kernels {
     void (*core)(const double* turns, i64 count, double* cos_values, double* sin_values);
 
     // Adds samples first .. first + count - 1 (count <= kMaxBlock) of the
-    // unit's plane to its sums, each term with the reference's operations, in
-    // sample order.
+    // unit's plane to the sums of its chains, each term with the reference's
+    // operations, in sample order.
     void (*ir_block)(const IrUnit& unit, i64 first, i64 count);
 };
 

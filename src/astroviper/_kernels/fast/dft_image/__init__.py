@@ -14,11 +14,13 @@ field ``small_angle``:
 ``"I"``
     Engine IR: the reference's own arithmetic, vectorised across pixels,
     with its tiles, its choice of the w evaluation per sample and tile, its
-    sums in sample order and its write, except for the one place where the
-    reference truncates a series: on its small-angle tiles it evaluates
-    exp(2 pi i w (n - 1)) by a Taylor polynomial, which engine IR replaces by
-    the function it truncates, the reference's ``cos_sin_of_turns`` of
-    fl(w (n - 1)) (small-angle mode ``SMALL_ANGLE = "P"``). So:
+    sums in sample order (shared by polarizations with bitwise equal values,
+    and kept at +0 for one whose values are all zero) and its write, except
+    for the one place where the reference truncates a series: on its
+    small-angle tiles it evaluates exp(2 pi i w (n - 1)) by a Taylor
+    polynomial, which engine IR replaces by the function it truncates, the
+    reference's ``cos_sin_of_turns`` of fl(w (n - 1)) (small-angle mode
+    ``SMALL_ANGLE = "P"``). So:
 
     * the normalization is the reference's, bit for bit;
     * every image element that no small-angle term reaches is the
@@ -279,9 +281,10 @@ def _image(
     block : int
         Samples per block, 1 .. 64; 0: 64.
     share_chains : bool
-        Whether polarizations with bitwise equal values on every sample
-        share one chain of sums; this build gives every polarization its own
-        sums, so both values run the same code.
+        Whether the polarizations of a plane share chains of sums: none for
+        a polarization stored as +-0 on every sample (it is still written,
+        its sums being +0), one for polarizations whose stored values are
+        bitwise equal on every sample; ``False``: a chain per polarization.
     c_tile : int
         In this stage, the width of engine IR's column ranges in vectors of 4
         columns, 1 .. 64, the ranges also cut at every reference column

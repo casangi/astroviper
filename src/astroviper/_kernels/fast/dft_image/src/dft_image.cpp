@@ -13,10 +13,14 @@
 //              std::system_error: declined).
 //   pass 2     the reference's collect_samples (cpp:282-318), serial: the
 //              stored samples and the normalization (the first write).
+//   chains     per plane, which polarizations share a chain of sums and
+//              which need none (FD 3.2.3, find_chains).
 //   image      engine IR's units on the team (FD 3.2.2), each one (plane,
 //              band of rows, range of pixel vectors), its plane's samples in
-//              blocks (the routines' ir_block), writing its own pixels after
-//              its last block, with the reference's write (cpp:443-454).
+//              blocks (the routines' ir_block: the fused path-0 kernel for a
+//              block whose samples all have w == 0, else stage P and stage
+//              A), writing its own pixels after its last block, with the
+//              reference's write (cpp:443-454).
 
 #include <algorithm>
 #include <cmath>
@@ -267,6 +271,71 @@ void fill(const Call& call, const i64* plane_start, double* u, double* v, double
     }
 }
 
+// The chains of the planes (FD 3.2.3), after pass 2. Per plane: no chain for a
+// polarization whose stored values are +-0 on every sample (its sums stay +0
+// whatever the terms, a sum from +0 never being -0, L2); else the chain of
+// the first earlier polarization whose stored (re, im) words are equal
+// (memcmp) on every sample (bitwise equal values give bitwise equal terms,
+// L3), or a new chain. Without sharing, every polarization has its own chain.
+// count[plane] chains; chain_pol[plane n_pol + h] the polarization chain h
+// sums; pol_chain[plane n_pol + p] the chain of polarization p, -1 for none.
+struct Chains {
+    std::vector<i64> count, chain_pol, pol_chain;
+};
+
+inline bool all_zero(const double* values, i64 n_samples, i64 sample_stride, int components) {
+    for (i64 k = 0; k < n_samples; ++k) {
+        for (int i = 0; i < components; ++i) {
+            std::uint64_t word;
+            std::memcpy(&word, values + k * sample_stride + i, sizeof word);
+            if ((word & 0x7fffffffffffffffULL) != 0) return false;
+        }
+    }
+    return true;
+}
+
+inline bool same_words(const double* a, const double* b, i64 n_samples, i64 sample_stride,
+                       int components) {
+    const std::size_t size = static_cast<std::size_t>(components) * sizeof(double);
+    for (i64 k = 0; k < n_samples; ++k) {
+        if (std::memcmp(a + k * sample_stride, b + k * sample_stride, size) != 0) return false;
+    }
+    return true;
+}
+
+void find_chains(const Call& call, const i64* plane_start, const double* values, int components,
+                 bool share, Chains& chains) {
+    const i64 n_pol = call.n_pol;
+    const i64 sample_stride = n_pol * components;
+    for (i64 plane = 0; plane < n_planes(call); ++plane) {
+        const i64 k0 = plane_start[plane], n_samples = plane_start[plane + 1] - k0;
+        const double* plane_values = values + k0 * sample_stride;
+        i64* chain_pol = chains.chain_pol.data() + plane * n_pol;
+        i64* pol_chain = chains.pol_chain.data() + plane * n_pol;
+        i64 count = 0;
+        for (i64 p = 0; p < n_pol; ++p) {
+            const double* own = plane_values + p * components;
+            i64 chain = -1;
+            if (share && all_zero(own, n_samples, sample_stride, components)) {
+                pol_chain[p] = -1;
+                continue;
+            }
+            for (i64 h = 0; share && h < count && chain < 0; ++h) {
+                if (same_words(own, plane_values + chain_pol[h] * components, n_samples,
+                               sample_stride, components)) {
+                    chain = h;
+                }
+            }
+            if (chain < 0) {
+                chain = count++;
+                chain_pol[chain] = p;
+            }
+            pol_chain[p] = chain;
+        }
+        chains.count[plane] = count;
+    }
+}
+
 // add_to_pixel of the reference (cpp:178-187) at any alignment: the values
 // narrowed to the image's part type, then added part by part.
 template <typename Scalar, int Parts>
@@ -364,29 +433,38 @@ struct Scratch {
 
 // The reference's write of a unit's sums (cpp:443-454), after its last block:
 // for every visibility polarization p in order, every pixel of image
-// polarization pol_map[p] of the unit gets n times its sums added, narrowed to
-// the image's parts.
+// polarization pol_map[p] of the unit gets n times the sums of p's chain
+// added, narrowed to the image's parts; a polarization without a chain gets
+// n times its sums +0 added (the reference's write of its +0 sums).
 template <typename Scalar, int Parts>
 void write_unit(const Call& call, const Grid& g, const Unit& unit, const Range& range,
-                const double* acc_re, const double* acc_im, const double* n) {
+                const i64* pol_chain, const double* acc_re, const double* acc_im,
+                const double* n) {
     constexpr std::size_t kSize = Parts * sizeof(Scalar);
     const i64 n_pixels = call.n_l * call.n_m;
     const i64 rows = unit.row_end - unit.row_begin;
     const i64 stride = 4 * (range.end - range.begin);
     auto* image = static_cast<unsigned char*>(call.image);
     for (i64 p = 0; p < call.n_pol; ++p) {
+        const i64 chain = pol_chain[p];
         unsigned char* out =
             image + (unit.plane * call.m_pol + call.pol_map[p]) * n_pixels * static_cast<i64>(kSize);
         for (i64 r = 0; r < rows; ++r) {
             const i64 row = (unit.row_begin + r) * call.n_m;
-            const double* sum_re = acc_re + (p * rows + r) * stride;
-            const double* sum_im = Parts == 2 ? acc_im + (p * rows + r) * stride : nullptr;
+            const double* sum_re = chain < 0 ? nullptr : acc_re + (chain * rows + r) * stride;
+            const double* sum_im =
+                Parts == 2 && chain >= 0 ? acc_im + (chain * rows + r) * stride : nullptr;
             for (i64 q = 0; q < range.end - range.begin; ++q) {
                 const i64 vector = range.begin + q;
                 for (i64 lane = 0; lane < g.lanes[vector]; ++lane) {
                     const i64 pixel = row + g.column[vector] + lane;
-                    const double re = n[pixel] * sum_re[4 * q + lane];
-                    const double im = Parts == 2 ? n[pixel] * sum_im[4 * q + lane] : 0.0;
+                    const double acc_re_value = chain < 0 ? 0.0 : sum_re[4 * q + lane];
+                    const double re = n[pixel] * acc_re_value;
+                    double im = 0.0;
+                    if constexpr (Parts == 2) {
+                        const double acc_im_value = chain < 0 ? 0.0 : sum_im[4 * q + lane];
+                        im = n[pixel] * acc_im_value;
+                    }
                     add_pixel<Scalar, Parts>(out + pixel * static_cast<i64>(kSize), re, im);
                 }
             }
@@ -395,19 +473,19 @@ void write_unit(const Call& call, const Grid& g, const Unit& unit, const Range& 
 }
 
 void write(const Call& call, const Grid& g, const Unit& unit, const Range& range,
-           const double* acc_re, const double* acc_im, const double* n) {
+           const i64* pol_chain, const double* acc_re, const double* acc_im, const double* n) {
     switch (call.image_type) {
         case Element::float32:
-            write_unit<float, 1>(call, g, unit, range, acc_re, acc_im, n);
+            write_unit<float, 1>(call, g, unit, range, pol_chain, acc_re, acc_im, n);
             break;
         case Element::float64:
-            write_unit<double, 1>(call, g, unit, range, acc_re, acc_im, n);
+            write_unit<double, 1>(call, g, unit, range, pol_chain, acc_re, acc_im, n);
             break;
         case Element::complex64:
-            write_unit<float, 2>(call, g, unit, range, acc_re, acc_im, n);
+            write_unit<float, 2>(call, g, unit, range, pol_chain, acc_re, acc_im, n);
             break;
         case Element::complex128:
-            write_unit<double, 2>(call, g, unit, range, acc_re, acc_im, n);
+            write_unit<double, 2>(call, g, unit, range, pol_chain, acc_re, acc_im, n);
             break;
     }
 }
@@ -417,7 +495,6 @@ unsigned char* bytes(dft_fast::Buffer& buffer, i64 count) {
 }
 
 Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const Knobs& knobs) {
-    static_cast<void>(knobs.share_chains);  // no chains in this build: every polarization sums alone
     const Kernels& routines = kernels(isa);
     const i64 planes = n_planes(call);
     const int components = call.entry == Entry::image ? 2 : 1;
@@ -435,6 +512,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     std::vector<Range> ranges;
     std::vector<Unit> units;
     std::vector<Scratch> scratch;
+    Chains chains;
     std::unique_ptr<dft_fast::Team> team;
     Tiling tiles{};
     i64 band = 4, max_vectors = 0, max_tiles = 0;
@@ -449,6 +527,9 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         values.resize(static_cast<std::size_t>(d.n_samples * call.n_pol * components));
         scale.resize(static_cast<std::size_t>(call.n_vis_chan));
         cursor.resize(static_cast<std::size_t>(planes));
+        chains.count.resize(static_cast<std::size_t>(planes));
+        chains.chain_pol.resize(static_cast<std::size_t>(planes * call.n_pol));
+        chains.pol_chain.resize(chains.chain_pol.size());
         if (d.planes_with_samples > 0 && part.row_end > part.row_begin) {
             band = band_rows(knobs, call.threads, d.planes_with_samples, call.n_l);
             g = grid(tiles, call.n_m);
@@ -529,6 +610,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
          part.write_normalization, scale, cursor);  // the first write
 
     if (units.empty()) return Path::ir;
+    find_chains(call, plane_start.data(), values.data(), components, knobs.share_chains, chains);
     const i64 grid_stride = 4 * g.vectors;
     team->run(static_cast<i64>(units.size()), [&](int worker, i64 item) {
         const Unit& unit = units[static_cast<std::size_t>(item)];
@@ -537,11 +619,14 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         const i64 rows = unit.row_end - unit.row_begin;
         const i64 vectors = range.end - range.begin;
         const i64 k0 = plane_start[unit.plane], k1 = plane_start[unit.plane + 1];
+        const i64 n_chains = chains.count[unit.plane];
         const IrUnit view{u.data() + k0,
                           v.data() + k0,
                           w.data() + k0,
                           values.data() + k0 * call.n_pol * components,
                           call.n_pol,
+                          n_chains,
+                          chains.chain_pol.data() + unit.plane * call.n_pol,
                           components,
                           complex_image,
                           knobs.core,
@@ -569,14 +654,15 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                           s.acc_re.get(call.n_pol * band * 4 * max_vectors),
                           complex_image ? s.acc_im.get(call.n_pol * band * 4 * max_vectors)
                                         : nullptr};
-        // the sums from +0, in memory between blocks (FD 3.2.4)
-        const i64 sums = call.n_pol * rows * 4 * vectors;
+        // the chains' sums from +0, in memory between blocks (FD 3.2.4)
+        const i64 sums = n_chains * rows * 4 * vectors;
         std::fill(view.acc_re, view.acc_re + sums, 0.0);
         if (complex_image) std::fill(view.acc_im, view.acc_im + sums, 0.0);
         for (i64 k = 0; k < k1 - k0; k += block) {
             routines.ir_block(view, k, std::min(block, k1 - k0 - k));
         }
-        write(call, g, unit, range, view.acc_re, view.acc_im, n.data());  // after the last block
+        write(call, g, unit, range, chains.pol_chain.data() + unit.plane * call.n_pol,
+              view.acc_re, view.acc_im, n.data());  // after the last block
     });
     return Path::ir;
 }

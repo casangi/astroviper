@@ -121,17 +121,17 @@ void core_turns_lanes(const double* turns, i64 count, double* cos_values, double
 
 // Stage A of one pixel vector: the block's terms value * exp(-i phase) =
 // (re c + im s) + i (im c - re s) (cpp:104-133), or weight c for the uv
-// sampling, added to each polarization's sums in sample order, the sums in
+// sampling, added to each chain's sums in sample order, the sums in
 // registers within the block and in memory between blocks.
 template <int Components, bool ComplexImage>
 [[gnu::always_inline]] inline void stage_a(const IrUnit& t, const double* values, i64 count,
                                            const double* stage, double* sums_re,
-                                           double* sums_im, i64 pol_stride) {
+                                           double* sums_im, i64 chain_stride) {
     const i64 sample_stride = t.n_pol * Components;
-    for (i64 p = 0; p < t.n_pol; ++p) {
-        const double* value = values + Components * p;
-        Vec acc_re = load(sums_re + p * pol_stride);
-        Vec acc_im = ComplexImage ? load(sums_im + p * pol_stride) : splat(0.0);
+    for (i64 h = 0; h < t.chains; ++h) {
+        const double* value = values + Components * t.chain_pol[h];
+        Vec acc_re = load(sums_re + h * chain_stride);
+        Vec acc_im = ComplexImage ? load(sums_im + h * chain_stride) : splat(0.0);
         for (i64 k = 0; k < count; ++k) {
             const Vec c = load(stage + 8 * k), s = load(stage + 8 * k + 4);
             const Vec re = splat(value[k * sample_stride]);
@@ -143,28 +143,249 @@ template <int Components, bool ComplexImage>
                 acc_re = acc_re + re * c;
             }
         }
-        store(sums_re + p * pol_stride, acc_re);
-        if constexpr (ComplexImage) store(sums_im + p * pol_stride, acc_im);
+        store(sums_re + h * chain_stride, acc_re);
+        if constexpr (ComplexImage) store(sums_im + h * chain_stride, acc_im);
     }
 }
 
-// One block of samples of a unit (FD 3.2.4 items 1-3 and 5), mode P: per
-// sample its w evaluation on each reference tile of the unit as the reference
-// chooses it (w == 0: the separable product; the small-angle tiles: the
-// separable product rotated by cos_sin_of_turns(fl(w (n - 1))), the function
-// whose Taylor polynomial the reference evaluates there, here by its
+// The separable phasors of a block (FD 3.2.4 items 2-3), for the samples
+// whose t.phasors entry is set: the rows' fl(u l) and its cos_sin_of_turns
+// (the scalar function), and the columns' fl(v m) and its cos_sin_of_turns
+// (the vector function) as panels [vector][sample][4 lanes]. fl(u l) and
+// fl(v m) are stored for every sample (path 2 adds them).
+[[gnu::always_inline]] inline void block_phasors(const IrUnit& t, const double* u,
+                                                 const double* v, i64 count) {
+    for (i64 r = 0; r < t.rows; ++r) {
+        const double l = t.l[r];
+        double* turns = t.row_turns + r * kMaxBlock;
+        double* cos_row = t.row_cos + r * kMaxBlock;
+        double* sin_row = t.row_sin + r * kMaxBlock;
+        for (i64 k = 0; k < count; ++k) {
+            turns[k] = u[k] * l;
+            if (t.phasors[k]) cos_sin_of_turns(turns[k], cos_row[k], sin_row[k]);
+        }
+    }
+    for (i64 q = 0; q < t.vectors; ++q) {
+        const Vec m = load(t.m + 4 * q);
+        double* turns = t.column_turns + q * kMaxBlock * 4;
+        double* cos_column = t.column_cos + q * kMaxBlock * 4;
+        double* sin_column = t.column_sin + q * kMaxBlock * 4;
+        for (i64 k = 0; k < count; ++k) {
+            const Vec vm = splat(v[k]) * m;
+            store(turns + 4 * k, vm);
+            if (t.phasors[k]) {
+                Vec c, s;
+                cos_sin_lanes(vm, c, s);
+                store(cos_column + 4 * k, c);
+                store(sin_column + 4 * k, s);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------- the fused path-0 kernel
+// (FD 3.2.4 item 4) of a block whose samples all have w == 0, so that every
+// term of the unit is on the reference's path 0: per pixel vector and sample
+// the separable product c = ca cv - sa sv, s = ca sv + sa cv (stage P's path
+// 0), and per chain stage A's term added to its sums, without the stage
+// buffer. A register block of RB rows by VB vectors keeps its chains' sums in
+// registers over the block's samples (in memory between blocks); each sum
+// gets the same terms in the same order as in stage P and stage A.
+
+// RB x VB per chain group (FD's table, 8 vectors of sums each): a complex
+// image 1 x 1 for 4 chains, 1 x 2 for 2, 2 x 2 for 1; a real image or the
+// uv sampling 1 x 2 for 4 chains, 2 x 2 for 2, 4 x 2 for 1.
+constexpr int register_rows(bool complex_image, int chains) {
+    return complex_image ? (chains == 1 ? 2 : 1) : (chains == 4 ? 1 : chains == 2 ? 2 : 4);
+}
+
+constexpr int register_vectors(bool complex_image, int chains) {
+    return complex_image && chains == 4 ? 1 : 2;
+}
+
+// One register block: rows r0 .. r0 + RB - 1 and vectors q0 .. q0 + VB - 1
+// of the unit, chains h0 .. h0 + C - 1.
+template <int Components, bool ComplexImage, int C, int RB, int VB>
+[[gnu::always_inline]] inline void fused_tile(const IrUnit& t, const double* values, i64 count,
+                                              i64 r0, i64 q0, i64 h0, i64 stride,
+                                              i64 chain_stride) {
+    constexpr int CI = ComplexImage ? C : 1;
+    const i64 sample_stride = t.n_pol * Components;
+    const double* value[C];
+#pragma GCC unroll 4
+    for (int h = 0; h < C; ++h) value[h] = values + Components * t.chain_pol[h0 + h];
+    Vec acc_re[C][RB][VB];
+    Vec acc_im[CI][RB][VB];
+#pragma GCC unroll 4
+    for (int h = 0; h < C; ++h) {
+#pragma GCC unroll 4
+        for (int i = 0; i < RB; ++i) {
+#pragma GCC unroll 4
+            for (int j = 0; j < VB; ++j) {
+                const i64 at = (h0 + h) * chain_stride + (r0 + i) * stride + 4 * (q0 + j);
+                acc_re[h][i][j] = load(t.acc_re + at);
+                if constexpr (ComplexImage) acc_im[h][i][j] = load(t.acc_im + at);
+            }
+        }
+    }
+    const double* cos_row = t.row_cos + r0 * kMaxBlock;
+    const double* sin_row = t.row_sin + r0 * kMaxBlock;
+    const double* cos_column = t.column_cos + q0 * kMaxBlock * 4;
+    const double* sin_column = t.column_sin + q0 * kMaxBlock * 4;
+    // A sample's values are broadcast once per sample where the register block
+    // has several tiles to share them, else where they are used (fewer
+    // registers live).
+    constexpr bool kShared = RB * VB > 1;
+    for (i64 k = 0; k < count; ++k) {
+        Vec re[C], im[C];
+        if constexpr (kShared) {
+#pragma GCC unroll 4
+            for (int h = 0; h < C; ++h) {
+                re[h] = splat(value[h][k * sample_stride]);
+                if constexpr (Components == 2) im[h] = splat(value[h][k * sample_stride + 1]);
+            }
+        }
+        Vec cv[VB], sv[VB];
+#pragma GCC unroll 4
+        for (int j = 0; j < VB; ++j) {
+            cv[j] = load(cos_column + j * kMaxBlock * 4 + 4 * k);
+            sv[j] = load(sin_column + j * kMaxBlock * 4 + 4 * k);
+        }
+#pragma GCC unroll 4
+        for (int i = 0; i < RB; ++i) {
+            const Vec ca = splat(cos_row[i * kMaxBlock + k]), sa = splat(sin_row[i * kMaxBlock + k]);
+#pragma GCC unroll 4
+            for (int j = 0; j < VB; ++j) {
+                const Vec c = ca * cv[j] - sa * sv[j];
+                const Vec s = ca * sv[j] + sa * cv[j];
+#pragma GCC unroll 4
+                for (int h = 0; h < C; ++h) {
+                    if constexpr (!kShared) {
+                        re[h] = splat(value[h][k * sample_stride]);
+                        if constexpr (Components == 2) {
+                            im[h] = splat(value[h][k * sample_stride + 1]);
+                        }
+                    }
+                    if constexpr (Components == 2) {
+                        acc_re[h][i][j] = acc_re[h][i][j] + (re[h] * c + im[h] * s);
+                        if constexpr (ComplexImage) {
+                            acc_im[h][i][j] = acc_im[h][i][j] + (im[h] * c - re[h] * s);
+                        }
+                    } else {
+                        acc_re[h][i][j] = acc_re[h][i][j] + re[h] * c;
+                    }
+                }
+            }
+        }
+    }
+#pragma GCC unroll 4
+    for (int h = 0; h < C; ++h) {
+#pragma GCC unroll 4
+        for (int i = 0; i < RB; ++i) {
+#pragma GCC unroll 4
+            for (int j = 0; j < VB; ++j) {
+                const i64 at = (h0 + h) * chain_stride + (r0 + i) * stride + 4 * (q0 + j);
+                store(t.acc_re + at, acc_re[h][i][j]);
+                if constexpr (ComplexImage) store(t.acc_im + at, acc_im[h][i][j]);
+            }
+        }
+    }
+}
+
+// The register blocks of rows r0 .. r0 + RB - 1 along the unit's vectors,
+// the vector remainder one vector at a time.
+template <int Components, bool ComplexImage, int C, int RB, int VB>
+[[gnu::always_inline]] inline void fused_row_block(const IrUnit& t, const double* values,
+                                                   i64 count, i64 r0, i64 h0, i64 stride,
+                                                   i64 chain_stride) {
+    i64 q = 0;
+    for (; q + VB <= t.vectors; q += VB) {
+        fused_tile<Components, ComplexImage, C, RB, VB>(t, values, count, r0, q, h0, stride,
+                                                        chain_stride);
+    }
+    if constexpr (VB > 1) {
+        for (; q < t.vectors; ++q) {
+            fused_tile<Components, ComplexImage, C, RB, 1>(t, values, count, r0, q, h0, stride,
+                                                           chain_stride);
+        }
+    }
+}
+
+// Chains h0 .. h0 + C - 1 over the unit's rows in register blocks of RB rows,
+// the row remainder by blocks of 2 rows, then of 1.
+template <int Components, bool ComplexImage, int C>
+void fused_chains(const IrUnit& t, const double* values, i64 count, i64 h0, i64 stride,
+                  i64 chain_stride) {
+    constexpr int RB = register_rows(ComplexImage, C);
+    constexpr int VB = register_vectors(ComplexImage, C);
+    i64 r = 0;
+    for (; r + RB <= t.rows; r += RB) {
+        fused_row_block<Components, ComplexImage, C, RB, VB>(t, values, count, r, h0, stride,
+                                                             chain_stride);
+    }
+    if constexpr (RB > 2) {
+        if (r + 2 <= t.rows) {
+            fused_row_block<Components, ComplexImage, C, 2, VB>(t, values, count, r, h0, stride,
+                                                                chain_stride);
+            r += 2;
+        }
+    }
+    if constexpr (RB > 1) {
+        for (; r < t.rows; ++r) {
+            fused_row_block<Components, ComplexImage, C, 1, VB>(t, values, count, r, h0, stride,
+                                                                chain_stride);
+        }
+    }
+}
+
+// The fused kernel of a block: the chains in groups of 4, then 2, then 1
+// (3 chains = 2 + 1, 6 = 4 + 2; each chain's sums are its own, so the
+// grouping changes no bit).
+template <int Components, bool ComplexImage>
+void fused_block(const IrUnit& t, const double* values, i64 count) {
+    const i64 stride = 4 * t.vectors;       // doubles per row of a chain's sums
+    const i64 chain_stride = t.rows * stride;  // doubles per chain's sums
+    i64 h = 0;
+    for (; h + 4 <= t.chains; h += 4) {
+        fused_chains<Components, ComplexImage, 4>(t, values, count, h, stride, chain_stride);
+    }
+    if (h + 2 <= t.chains) {
+        fused_chains<Components, ComplexImage, 2>(t, values, count, h, stride, chain_stride);
+        h += 2;
+    }
+    if (h < t.chains) {
+        fused_chains<Components, ComplexImage, 1>(t, values, count, h, stride, chain_stride);
+    }
+}
+
+// One block of samples of a unit (FD 3.2.4), mode P. A block whose samples
+// all have w == 0 takes the fused kernel. Otherwise: per sample its w
+// evaluation on each reference tile of the unit as the reference chooses it
+// (w == 0: the separable product; the small-angle tiles: the separable
+// product rotated by cos_sin_of_turns(fl(w (n - 1))), the function whose
+// Taylor polynomial the reference evaluates there, here by its
 // reduction-free core unless FullCore; else the full phase ((u l) + (v m)) +
 // w (n - 1)); the row phasors and the column panels of the block; then per
 // pixel vector stage P, its (cos, sin) per sample in sample order, and stage
-// A.
+// A. A plane without chains (every polarization stored as +-0) adds nothing.
 template <int Components, bool ComplexImage, bool FullCore>
 void ir_block_typed(const IrUnit& t, i64 first, i64 count) {
+    if (t.chains == 0) return;  // every sum stays +0
     const i64 row_tiles = (t.rows + 3) / 4;
     const i64 sample_paths = row_tiles * t.column_tiles;
     const double* u = t.u + first;
     const double* v = t.v + first;
     const double* w = t.w + first;
     const double* values = t.values + first * t.n_pol * Components;
+
+    bool fused = true;
+    for (i64 k = 0; k < count && fused; ++k) fused = w[k] == 0.0;
+    if (fused) {
+        for (i64 k = 0; k < count; ++k) t.phasors[k] = 1;
+        block_phasors(t, u, v, count);
+        fused_block<Components, ComplexImage>(t, values, count);
+        return;
+    }
 
     // 1. the w evaluation per (sample, row tile, column tile), as the reference
     // tests it on the whole tile (cpp:378-382)
@@ -185,41 +406,12 @@ void ir_block_typed(const IrUnit& t, i64 first, i64 count) {
         t.phasors[k] = separable;
     }
 
-    // 2. the rows: fl(u l) and, for a sample on the separable product in some
-    // tile, cos_sin_of_turns of it (the scalar function)
-    for (i64 r = 0; r < t.rows; ++r) {
-        const double l = t.l[r];
-        double* turns = t.row_turns + r * kMaxBlock;
-        double* cos_row = t.row_cos + r * kMaxBlock;
-        double* sin_row = t.row_sin + r * kMaxBlock;
-        for (i64 k = 0; k < count; ++k) {
-            turns[k] = u[k] * l;
-            if (t.phasors[k]) cos_sin_of_turns(turns[k], cos_row[k], sin_row[k]);
-        }
-    }
-
-    // 3. the columns: fl(v m) and its cos_sin_of_turns where needed, as panels
-    // [vector][sample][4 lanes]
-    for (i64 q = 0; q < t.vectors; ++q) {
-        const Vec m = load(t.m + 4 * q);
-        double* turns = t.column_turns + q * kMaxBlock * 4;
-        double* cos_column = t.column_cos + q * kMaxBlock * 4;
-        double* sin_column = t.column_sin + q * kMaxBlock * 4;
-        for (i64 k = 0; k < count; ++k) {
-            const Vec vm = splat(v[k]) * m;
-            store(turns + 4 * k, vm);
-            if (t.phasors[k]) {
-                Vec c, s;
-                cos_sin_lanes(vm, c, s);
-                store(cos_column + 4 * k, c);
-                store(sin_column + 4 * k, s);
-            }
-        }
-    }
+    // 2-3. the row phasors and the column panels where needed
+    block_phasors(t, u, v, count);
 
     // 4. per pixel vector: stage P into the stage buffer, then stage A
-    const i64 stride = 4 * t.vectors;         // doubles per row of a polarization's sums
-    const i64 pol_stride = t.rows * stride;  // doubles per polarization's sums
+    const i64 stride = 4 * t.vectors;          // doubles per row of a chain's sums
+    const i64 chain_stride = t.rows * stride;  // doubles per chain's sums
     for (i64 r = 0; r < t.rows; ++r) {
         const unsigned char* row_paths = t.paths + (r / 4) * t.column_tiles;
         const double* nm1_row = t.nm1 + r * t.nm1_stride;
@@ -263,7 +455,8 @@ void ir_block_typed(const IrUnit& t, i64 first, i64 count) {
             }
             const i64 at = r * stride + 4 * q;
             stage_a<Components, ComplexImage>(t, values, count, t.stage, t.acc_re + at,
-                                              ComplexImage ? t.acc_im + at : nullptr, pol_stride);
+                                              ComplexImage ? t.acc_im + at : nullptr,
+                                              chain_stride);
         }
     }
 }
