@@ -88,9 +88,23 @@ ISAS = ("best", "generic")
 ENGINES = ("auto", "I")
 #: The values of ``_image``'s ``core`` option.
 CORES = ("auto", "full")
-#: Measured rates per path, terms (kept samples x pixels) per second and core
-#: on the benchmark machine, from the lane's G9 benchmarks; None until then.
-RATES = {"I": None}
+#: Engine IR's measured rates, terms (kept samples x pixels) per second and
+#: thread, by the reference's w evaluation of the terms: (path 0: w = 0,
+#: path 1: the small-angle tiles, path 2: the full phase), for each entry
+#: (``{"I": {entry: (path 0, path 1, path 2)}}``, the GPU imager's routing
+#: layout). Measured (M) at one thread, isa "best" (AVX2), on the lane's
+#: benchmark machine (AMD Ryzen 9 5900X), L9 S1.5's G9 benchmarks in
+#: eval/phase4/impl/l9/: paths 0 and 1 from B1 (memo A2, 451,500 rows, 160^2;
+#: complex64 image and float32 PSF, w zeroed and true w, 100 % of the terms
+#: on the path: g9_b1_s1_5_1.json), path 2 from B2 (memo A3 at 100x its
+#: cell, true w, 92.8 % of the terms on the full phase; complex64 image and
+#: float64 uv sampling: g9_b2_s1_5_1.json). Routing only: no bit depends on it.
+RATES = {
+    "I": {
+        "dft_image": (1.21e9, 4.93e8, 3.93e8),
+        "dft_image_uv_sampling": (5.96e9, 6.76e8, 5.00e8),
+    }
+}
 
 
 def dft_image(*args, **kwargs):
