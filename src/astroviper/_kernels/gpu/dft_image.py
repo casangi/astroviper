@@ -79,10 +79,13 @@ Paths (the trace line of each call, ``report_path("dft_image", path, ...)``)
     reference's.
 
 Memory. Host: the plane's sums (16 bytes a chain and pixel), the geometry
-(about 40 bytes a pixel) and the fast imager's stored samples. Device: per
-pixel band (at most 2^20 pixels) its pixel list and sums, and per launch the
-samples' phasors (``_PHASOR_BYTES`` at most); the pool's cached blocks are
-freed at the end of every call.
+(n and n - 1, 16 bytes a pixel, formed with 24 at most), the fast imager's
+stored samples, and per pixel band its pixel list and the write's
+temporaries (12 bytes a band pixel). Device (``_Run.need``, checked before
+anything is written): per pixel band (at most 2^20 pixels) its pixel list
+and sums, and per launch the samples' phasors (``_PHASOR_BYTES`` at most);
+a band's buffers are released before the next band's, and the pool's cached
+blocks are freed at the end of every call.
 
 Errors are not retried on the CPU: ``RuntimeError`` when CuPy, a device or
 NVRTC is missing, the process was forked after its parent opened the device,
@@ -641,12 +644,16 @@ def _geometry(l, m):
     l = np.array(l, np.float64)
     m = np.array(m, np.float64)
     r2 = (l * l)[:, None] + (m * m)[None, :]
-    n = np.sqrt(1.0 - r2)
-    nm1 = -r2 / (1.0 + n)
+    n = np.subtract(1.0, r2)
+    np.sqrt(n, out=n)
+    one_plus_n = np.add(1.0, n)
+    nm1 = np.negative(r2, out=r2)  # in place: three arrays of 8 bytes a pixel at most
+    np.divide(nm1, one_plus_n, out=nm1)
+    del one_plus_n
     n_ct, tc = _column_tiles(m.size)
     n_rt = -(-l.size // 4)
     padded = np.zeros((4 * n_rt, n_ct * tc))
-    padded[: l.size, : m.size] = np.abs(nm1)
+    np.abs(nm1, out=padded[: l.size, : m.size])
     tile_max = padded.reshape(n_rt, 4, n_ct, tc).max(axis=(1, 3))
     return n, nm1, tile_max
 
@@ -661,16 +668,15 @@ def _pixels(r0, r1, n_m):
     """The pixels of rows [r0, r1) (r0 a multiple of 4) in tile-major order:
     ``(i, j, tile)``, int32, tile counted in the band."""
     n_ct, tc = _column_tiles(n_m)
-    i = np.arange(r0, r1)[:, None]
-    j = np.arange(n_m)[None, :]
-    tile = ((i - r0) // 4) * n_ct + j // tc
-    key = (tile * 4 + (i - r0) % 4) * tc + j % tc
-    order = np.argsort(key.reshape(-1), kind="stable")
-    i, j = np.broadcast_to(i, key.shape), np.broadcast_to(j, key.shape)
-    return tuple(
-        a.reshape(-1)[order].astype(np.int32)
-        for a in (i, j, np.broadcast_to(tile, key.shape))
-    )
+    n_rt = -(-(r1 - r0) // 4)
+    # (row tile, column tile, row in the tile, column in the tile), in C order
+    rt = np.arange(n_rt, dtype=np.int32)[:, None, None, None]
+    ct = np.arange(n_ct, dtype=np.int32)[None, :, None, None]
+    i = r0 + 4 * rt + np.arange(4, dtype=np.int32)[None, None, :, None]
+    j = tc * ct + np.arange(tc, dtype=np.int32)[None, None, None, :]
+    shape = (n_rt, n_ct, 4, tc)
+    inside = (i < r1) & (j < n_m)  # one byte a pixel of the padded tiles
+    return tuple(np.broadcast_to(a, shape)[inside] for a in (i, j, n_ct * rt + ct))
 
 
 def _chains(values):
@@ -902,16 +908,24 @@ class _Run:
                 t0 = time.perf_counter()
                 a_time, a_chan = divmod(plane, m_chan)
                 _write(
-                    image[a_time, a_chan], pol_map, chain_of, sums, self.n[: self.r_gpu]
+                    image[a_time, a_chan],
+                    pol_map,
+                    chain_of,
+                    sums,
+                    self.n[: self.r_gpu],
+                    self.bands[0][1] - self.bands[0][0],  # the bands' rows
                 )
-                self.stats["host_s"] = (
-                    self.stats.get("host_s", 0.0) + time.perf_counter() - t0
-                )
+                self.stats["host_s"] += time.perf_counter() - t0
             self.written = position
             self.stats["planes"] = position
 
     def _plane(self, position, smp, values):
-        """The sums (n_chains, 2, r_gpu, n_m) of one plane on the device."""
+        """The sums (n_chains, 2, r_gpu, n_m) of one plane on the device.
+
+        A band's buffers are released before the next band's are allocated,
+        and an upload chunk's before the next chunk's, so that the pool holds
+        at most what :meth:`need` counts (the pool orders a reuse on the
+        stream after the launches that used a block)."""
         cp, f = self.cp, self.functions
         n_chains, n_s = values.shape[1], smp.shape[0]
         groups = [list(range(g, min(g + 4, n_chains))) for g in range(0, n_chains, 4)]
@@ -932,13 +946,16 @@ class _Run:
                 np.ascontiguousarray(self.tile_max[r0 // 4 : -(-r1 // 4)])
             )
             accs = [cp.zeros((n_px, len(g), 2)) for g in groups]
-            block = self._block(r0, r1)
+            # no launch has more samples than an upload chunk of the plane
+            block = min(self._block(r0, r1), n_s, _CHUNK)
             d_ru = cp.empty((block, n_lb, 2))
             d_rv = cp.empty((block, self.n_m, 2))
             d_paths = cp.empty((block, n_tb), np.uint8)
             px_grid = (-(-n_px // _THREADS),)
+            d_smp = d_vals = d_s = None
             for c0 in range(0, n_s, _CHUNK):
                 c1 = min(n_s, c0 + _CHUNK)
+                d_smp = d_vals = d_s = d_v = None  # the previous chunk's, first
                 d_smp = cp.asarray(smp[c0:c1])
                 d_vals = [
                     cp.asarray(np.ascontiguousarray(values[c0:c1, g])) for g in groups
@@ -985,9 +1002,11 @@ class _Run:
                 for h, chain in enumerate(g):
                     for part in (0, 1):
                         sums[chain, part, pix[0], pix[1]] = host[:, h, part]
-            self.stats["device_s"] = (
-                self.stats.get("device_s", 0.0) + time.perf_counter() - t0
-            )
+                del host
+            # every reference to the band's buffers, the loop variables included
+            del d_pix, d_nm1, d_tiles, accs, acc, d_ru, d_rv, d_paths
+            del d_smp, d_vals, d_v, d_s
+            self.stats["device_s"] += time.perf_counter() - t0
         return sums
 
 
@@ -997,26 +1016,29 @@ def _launch(kernel, grid, threads, args):
     kernel((grid,), (threads,), args)
 
 
-def _write(target, pol_map, chain_of, sums, n):
+def _write(target, pol_map, chain_of, sums, n, band_rows):
     """The plane's write (``cpp:443-454``, ``add_to_pixel``): for each
     visibility polarization p in order, every pixel of rows [0, r_gpu) of
     ``target[pol_map[p]]`` += narrow(n acc), the narrowing IEEE's (overflow to
     inf), the addition one IEEE operation per component in the image's
     arithmetic with the pixel first; acc = +0 for a polarization without a
-    chain."""
+    chain (n +0 = +0). Band by band of ``band_rows`` rows, so that its
+    temporaries are 12 bytes a band pixel; each pixel still takes the
+    polarizations in order."""
     rows = n.shape[0]
-    zero = np.zeros(n.shape)
     with np.errstate(over="ignore", invalid="ignore"):
-        for p, q in enumerate(pol_map):
-            h = chain_of[p]
-            re, im = (zero, zero) if h < 0 else (n * sums[h, 0], n * sums[h, 1])
-            out = target[q, :rows]
-            if out.dtype.kind == "c":
-                part = out.real.dtype
-                out.real += re.astype(part)
-                out.imag += im.astype(part)
-            else:
-                out += re.astype(out.dtype)
+        for r0 in range(0, rows, band_rows):
+            r1 = min(rows, r0 + band_rows)
+            for p, q in enumerate(pol_map):
+                h = chain_of[p]
+                out = target[q, r0:r1]
+                parts = (out.real, out.imag) if out.dtype.kind == "c" else (out,)
+                for k, part in enumerate(parts):
+                    if h < 0:
+                        part += part.dtype.type(0.0)
+                    else:
+                        term = n[r0:r1] * sums[h, k, r0:r1]
+                        part += term.astype(part.dtype, copy=False)
 
 
 def _gpu(device, fast, call, info, options, args, kwargs):
