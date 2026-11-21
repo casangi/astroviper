@@ -1485,6 +1485,22 @@ def test_the_package_re_exports_what_the_gpu_imager_uses():
     assert sys.modules[f"{fast.__name__}._dft_image_fast_ext"] is ext
 
 
+def test_rates_are_the_measured_terms_per_second_of_each_entry_and_path():
+    """A P31, in the GPU imager's layout: ``RATES = {"I": {entry: (path 0,
+    path 1, path 2)}}``, engine IR's terms (kept samples x pixels) per second
+    and thread by the reference's w evaluation (w = 0, small-angle tiles,
+    full phase), for both entries; each a finite float > 0, path 0 (the
+    separable product without a w term) the fastest."""
+    assert set(fast.RATES) == {"I"}
+    rates = fast.RATES["I"]
+    assert type(rates) is dict and set(rates) == set(fast.ENTRIES)
+    for entry, by_path in rates.items():
+        assert type(by_path) is tuple and len(by_path) == 3, entry
+        for rate in by_path:
+            assert type(rate) is float and np.isfinite(rate) and rate > 0, entry
+        assert by_path[0] == max(by_path), entry
+
+
 @pytest.mark.parametrize("name", ["planes_2x3", "uv_planes"])
 def test_the_interface_the_gpu_imager_uses(name):
     """NOTES_l10's "Interface this step assumes from L9 S1", pinned:
