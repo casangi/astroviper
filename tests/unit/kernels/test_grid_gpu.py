@@ -670,13 +670,13 @@ def _reason(call, floor):
 
 def test_the_floor_and_its_defaults():
     assert gpu_grid.MIN_UPDATES_ENV == "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES"
-    assert gpu_grid.DEFAULT_MIN_UPDATES == 2**25
+    assert gpu_grid.DEFAULT_MIN_UPDATES == 156_000_000
     assert gpu_grid.S_MAX == 32 and gpu_grid.CHUNK_SAMPLES == 2**20
 
 
 @pytest.mark.parametrize(
     "value, floor",
-    [(None, 2**25), ("0", 0), (" 288 ", 288), ("33554433", 2**25 + 1)],
+    [(None, 156_000_000), ("0", 0), (" 288 ", 288), ("33554433", 2**25 + 1)],
 )
 def test_the_floor_is_read(monkeypatch, value, floor):
     if value is None:

@@ -109,10 +109,13 @@ of a measurement set's data), is taken (U3), so a session whose calls bind
 as given grids reproducibly from end to end.
 
 ``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``
-    The floor (default ``DEFAULT_MIN_UPDATES``, provisional until it is
-    calibrated against ``grid=fast``): calls of fewer stencil updates run on
-    the CPU path; 0 sends every call that the GPU can take to the GPU (the
-    transfer rule too is then off). Any other value than a count >= 0
+    The floor (default ``DEFAULT_MIN_UPDATES``, 156,000,000: about 920,000
+    visibilities at support 13, where the GPU becomes faster than
+    ``grid=fast`` at 6 threads, plus 20 %; set from ``grid=fast``'s measured
+    times at Cygnus A's shape, so provisional until it is measured against a
+    built ``grid=fast``): calls of fewer stencil updates run on the CPU path;
+    0 sends every call that the GPU can take to the GPU (the transfer rule
+    too is then off). Any other value than a count >= 0
     raises ``ValueError`` at every call. The kernels plugin
     (``tests/kernels_plugin.py``) sets it to 0 for a ``grid=gpu`` session,
     so that the tests' small calls run on the GPU.
@@ -175,9 +178,17 @@ __all__ = [
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 #: Calls of fewer stencil updates run on the CPU path.
 MIN_UPDATES_ENV = _knobs.GPU_FLOORS["grid"]
-#: Provisional (about 200,000 visibilities at support 13), until the floor is
-#: calibrated against grid=fast's per-call times.
-DEFAULT_MIN_UPDATES = 2**25
+#: 1.2 x the crossover with grid=fast at 6 threads, 130 M stencil updates
+#: (lane l2 plan S6, B2, eval/phase4/impl/l2/bench_b2.json; RTX 3090, warm
+#: grids): grid=gpu's time per call, M, over Cygnus A prefixes of 2,000 to
+#: 1,262,520 visibilities at support 13 (17.6 ms at 9.5 M updates, 26.3 ms
+#: at 75.9 M, 33.3 ms at 142.2 M, 42.3 ms at 213.4 M), against grid=fast's
+#: 0.35 ms + 0.243 ns per update (E: its M median of 52.3 ms at 213.4 M,
+#: eval/phase4/grid-fast/judge_graft_cyg.json, and its fixed cost,
+#: perf_small_calls_spread.json), until grid=fast is built here. About
+#: 920,000 visibilities at support 13; the degrid's own crossover is lower
+#: (67 M).
+DEFAULT_MIN_UPDATES = 156_000_000
 #: The largest support that the GPU runs; larger ones are routed.
 S_MAX = 32
 #: The most samples (rows x channels) of a chunk: the sample field of a tile
@@ -630,15 +641,20 @@ BATCH, U = 128, 4
 #: The normalization terms are copied to the host and added there in pieces
 #: of at most ``FOLD_PIECE`` terms (one reused buffer of 8 * FOLD_PIECE bytes).
 FOLD_PIECE = 2**16
-#: The transfer rule: a call runs on the CPU path when copying its box up
-#: costs more than the GPU saves, ``box_bytes * _NS_PER_BOX_BYTE > updates *
-#: (_NS_PER_UPDATE_CPU - _NS_PER_UPDATE_GPU)`` nanoseconds (not at a floor of
-#: 0). Provisional, from the design's measurements at Cygnus (a fresh box of
-#: 28.5 MB up in 7.6 ms; 213 M updates in 12.7 ms on the GPU and in 50 ms in
-#: grid=fast), until they are calibrated against grid=fast.
-_NS_PER_BOX_BYTE = 0.27
-_NS_PER_UPDATE_GPU = 0.06
-_NS_PER_UPDATE_CPU = 0.23
+#: The transfer rule: a call runs on the CPU path when moving its box (up,
+#: and its runs back) costs more than the GPU saves, ``box_bytes *
+#: _NS_PER_BOX_BYTE > updates * (_NS_PER_UPDATE_CPU - _NS_PER_UPDATE_GPU)``
+#: nanoseconds (not at a floor of 0). From lane l2 plan S6, B2
+#: (eval/phase4/impl/l2/bench_b2.json; RTX 3090, warm grids): a least-squares
+#: fit of grid=gpu's time per call over 16 Cygnus A calls (prefixes, rows
+#: thinned to the outer spiral, coverage scaled x2 and x3: 0.34 M to 213 M
+#: updates, boxes of 13.8 to 248 MB) is 7.2 ms + 0.128 ns per update +
+#: 0.297 ns per box byte (M; the box's upload alone is 0.086 ns per byte
+#: warm, 0.240 fresh); grid=fast at 6 threads takes 0.243 ns per update (E,
+#: from its M median at Cygnus, judge_graft_cyg.json) until it is built here.
+_NS_PER_BOX_BYTE = 0.30
+_NS_PER_UPDATE_GPU = 0.13
+_NS_PER_UPDATE_CPU = 0.24
 
 _THREADS = 128  # per block of the kernels (their __launch_bounds__)
 _WARP = 32  # threads per block of the tile kernel (TILE_U x 4 x 2 or x 8 x 1)
