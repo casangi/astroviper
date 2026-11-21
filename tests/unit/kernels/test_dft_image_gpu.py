@@ -54,6 +54,18 @@ exceptions for every call that the shared predicate
   the reference when IR declines too); a stub ``decide`` that declines runs
   the reference and never touches the device. Each routed call has IR's
   bytes; there is no ``cpu_engine`` route.
+* **Rates and sharing** (GD 7, v1.1): IR's rates per core are the fast
+  imager's ``RATES`` value by value (else the module's table), at the call's
+  threads, in the fill rule and the share; forced GPU fractions {one tile,
+  0, 0.3, 0.5, all but the last tile, 1} on four cases (33 rows, a
+  non-injective map, planes, 13 rows: a band of only the last row) run the
+  CPU band through ``_image_part(rows=(r_s, n_l), write_normalization=False,
+  engine="I")`` and equal the unshared call and IR bit for bit, also at
+  ``_cpu_isa="generic"`` and threads {1, 6, 0}; ``"auto"`` shares by the
+  rates (patched) and their calibration; the rule's bounds (f = 0.1, 0.9,
+  parts of 0.2 s, whole tiles with one on each side) and the calibration by
+  a shared call's walls; a CPU band that declines or raises gives
+  ``RuntimeError`` after the GPU part, with ``planes_written`` and the note.
 * **No CUDA below the floor** (GD 10): in a fresh interpreter, floor-routed
   calls import no CuPy from AstroVIPER code and open no device.
 * **Errors and memory** (GD 11): an injected launch failure in plane 2 of 3,
@@ -81,6 +93,8 @@ import importlib
 import importlib.resources
 import inspect
 import json
+import math
+import os
 import re
 import subprocess
 import sys
@@ -186,6 +200,15 @@ def fast(monkeypatch):
     module = _real_fast() or TwinFast()
     monkeypatch.setattr(gpu, "_fast", lambda: module)
     return module
+
+
+@pytest.fixture(autouse=True)
+def calibration(monkeypatch):
+    """A fresh calibration of the "auto" share for each test (process state
+    that only timing reads)."""
+    fresh = gpu._Calibration()
+    monkeypatch.setattr(gpu, "_calibration", fresh)
+    return fresh
 
 
 @pytest.fixture(scope="module")
@@ -548,28 +571,6 @@ def test_a_memo_shaped_call_is_ir_bit_for_bit(device, fast):
     assert stats["pixels"] == 6400 and stats["planes"] == 1 and stats["bands"] == 1
     paths = twin.w_paths(call.entry, *call.args, **call.kwargs)[0]
     assert (paths[1:] > 0).all()  # small-angle and full-phase terms
-
-
-@pytest.mark.parametrize("share", ("rows_4", 0.0, 0.3, 0.5, 1.0))
-@pytest.mark.parametrize("name", ("shape_33x17", "pol_collapse", "planes_2x3"))
-def test_a_shared_call_is_ir_bit_for_bit(device, fast, monkeypatch, name, share):
-    call = cases.case(name)
-    n_l = call.values["image"].shape[3]
-    fraction = 4 / n_l if share == "rows_4" else share
-    reports = []
-    monkeypatch.setattr(gpu, "report_path", lambda k, p, **f: reports.append((p, f)))
-    _check(call, _share=fraction, _cpu_isa="generic")
-    ((path, fields),) = reports
-    want = min(n_l, 4 * round(fraction * -(-n_l // 4)))
-    assert path == gpu.GPU and fields["cpu_rows"] == n_l - want
-    if isinstance(fast, TwinFast):
-        parts = [c for c in fast.calls if c[0] == "_image_part"]
-        if want < n_l:
-            assert parts == [
-                ("_image_part", call.entry, (want, n_l), False, "I", "generic")
-            ]
-        else:
-            assert parts == []
 
 
 # ---------------------------------------------------------------------------------------------- without fast
@@ -1155,6 +1156,431 @@ def test_the_routes_are_the_designs():
     assert "cpu_engine" not in source
     assert re.findall(r"\bengine=(\w+)", source) == ["_IR"] * 3
     assert gpu._IR == "I"
+
+
+# ---------------------------------------------------------------------------------------------- rates and sharing (GD 7)
+class _Rated:
+    """A fast imager with only ``RATES`` (for ``_cpu_rates`` and ``_rates``)."""
+
+    def __init__(self, rates):
+        self.RATES = rates
+
+
+_IR_RATE = gpu._CPU_RATE["dft_image"]
+
+
+@pytest.mark.parametrize(
+    "rates, want",
+    [
+        (None, _IR_RATE),  # no RATES at all (the stand-in)
+        ({"I": None}, _IR_RATE),  # the fast imager's until its benchmarks
+        ({"I": {"dft_image": (2.0e9, 1.0e9, 0.5e9)}}, (2.0e9, 1.0e9, 0.5e9)),
+        ({"I": {"dft_image": [2.0e9, None, 5]}}, (2.0e9, _IR_RATE[1], 5.0)),
+        ({"I": {"dft_image": (True, -1.0, math.nan)}}, _IR_RATE),
+        ({"I": {"dft_image": (math.inf, 0.0, "1e9")}}, _IR_RATE),
+        ({"I": {"dft_image": (2.0e9, 1.0e9)}}, _IR_RATE),  # not one per path
+        ({"I": {"dft_image_uv_sampling": (2.0e9, 1.0e9, 0.5e9)}}, _IR_RATE),
+        ({"X": {"dft_image": (2.0e9, 1.0e9, 0.5e9)}}, _IR_RATE),  # another engine
+    ],
+)
+def test_irs_rates_are_the_fast_imagers_where_it_has_them(rates, want):
+    """``RATES = {"I": {entry: (path 0, path 1, path 2)}}`` in terms/s per
+    core, value by value; the module's table for every missing or invalid one."""
+    fast = object() if rates is None else _Rated(rates)
+    got = gpu._cpu_rates(fast, "dft_image")
+    assert got == want and all(type(r) is float for r in got)
+
+
+@pytest.mark.parametrize("threads", (1, 2, 0))
+def test_the_estimates_take_irs_rates_at_the_calls_threads(threads):
+    fast = _Rated({"I": {"dft_image": (4.0e9, 2.0e9, 1.0e9)}})
+    case = cases.case("planes_2x3").replace(processing_function_threads=threads)
+    call = gpu._named(case.entry, case.args, case.kwargs)
+    cores = os.cpu_count() or 1
+    used = min(threads if threads > 0 else cores, cores)
+    for code in (0, 1, 2):
+        assert gpu._rates(fast, call, code) == (
+            gpu._gpu_rate("dft_image", code, 12 * 10),
+            (4.0e9, 2.0e9, 1.0e9)[code] * used,
+        )
+    rows = case.values["uvw"].shape[0] * case.values["uvw"].shape[1]
+    assert gpu._seconds(call, 50, (1.0e6, 2.0e6)) == (
+        0.01 + 0.25e-6 * rows + 50 * 120 / 1.0e6,
+        50 * 120 / 2.0e6,
+    )
+
+
+def test_the_fill_rule_reads_the_fast_imagers_rates(device, fast, monkeypatch):
+    """The tiny call that the estimates route ``fill`` (above) runs on the GPU
+    when IR's rates per core are 1 term/s."""
+    rates = {"I": {e: (1.0, 1.0, 1.0) for e in gpu._PARAMETERS}}
+    monkeypatch.setattr(fast, "RATES", rates, raising=False)
+    reports = _traced(monkeypatch)
+    _check(cases.case("complex64_mixed"), gpu_min_size=1)
+    ((path, fields),) = reports
+    assert path == "gpu" and fields["cpu_rows"] == 0
+
+
+def _auto(n_l, terms, rates, factors=(1.0, 1.0)):
+    return gpu._share_rows("auto", n_l, terms, rates, factors)
+
+
+def _f(rates):
+    """The CPU's fraction R_cpu / (R_cpu + R_gpu) of ``(R_gpu, R_cpu)``."""
+    return rates[1] / (rates[1] + rates[0])
+
+
+def _step(rates, side, predicate):
+    """``rates`` with the rate of ``side`` (0 the GPU's, 1 the CPU's) moved up
+    by ulps until ``predicate(f)``."""
+    rates = list(rates)
+    for _ in range(64):
+        rates[side] = float(np.nextafter(rates[side], np.inf))
+        if predicate(_f(rates)):
+            return tuple(rates)
+    raise AssertionError("no such rates")
+
+
+def test_auto_shares_between_a_tenth_and_nine_tenths_on_the_cpu():
+    """f in [0.1, 0.9], both bounds included (40 rows: 10 tiles; parts of
+    100 s)."""
+    low, high = (9.0, 1.0), (1.0, 9.0)
+    assert _f(low) == 0.1 and _f(high) == 0.9
+    assert _auto(40, 1e3, low) == 36  # the GPU's 0.9 of 10 tiles
+    assert _auto(40, 1e3, high) == 4  # its 1 - 0.9 = 0.0999...: 1 tile
+    below = _step(low, 0, lambda f: f < 0.1)
+    above = _step(high, 1, lambda f: f > 0.9)
+    assert _auto(40, 1e3, below) == 40 and _auto(40, 1e3, above) == 40
+    assert _auto(40, 1e3, (1.0, 1.0)) == 20
+
+
+@pytest.mark.parametrize(
+    "rates, r_s, short",
+    [
+        ((1.0, 1.0), 8, "both"),  # f = 1/2: 2 of 4 tiles, both parts terms / 2
+        ((1.0, 2.0), 4, "gpu"),  # f = 2/3: 1 tile, the GPU's part terms / 4
+        ((2.0, 1.0), 12, "cpu"),  # f = 1/3: 3 tiles, the CPU's part terms / 4
+    ],
+)
+def test_auto_needs_parts_of_at_least_a_fifth_of_a_second(rates, r_s, short):
+    """16 rows (4 tiles), at the terms that make the shorter part exactly
+    0.2 s, and at one ulp fewer terms."""
+    terms = 0.4 if short == "both" else 0.8
+    parts = (terms * r_s / 16 / rates[0], terms * (16 - r_s) / 16 / rates[1])
+    assert min(parts) == 0.2
+    assert _auto(16, terms, rates) == r_s
+    assert _auto(16, float(np.nextafter(terms, 0.0)), rates) == 16
+
+
+@pytest.mark.parametrize(
+    "n_l, rates, r_s",
+    [
+        (40, (2.0, 1.0), 28),  # the GPU's 2/3 of 10 tiles: 6.67 -> 7
+        (40, (1.0, 2.0), 12),  # its 1/3 of 10 tiles: 3.33 -> 3
+        (40, (7.0, 3.0), 28),  # its 0.7 of 10 tiles: 7
+        (12, (1.0, 1.0), 8),  # 1/2 of 3 tiles: 1.5 -> 2 (ties to even)
+        (20, (1.0, 1.0), 8),  # 1/2 of 5 tiles: 2.5 -> 2 (ties to even)
+        (13, (3.0, 1.0), 12),  # 3/4 of 4 tiles: the CPU has the last row only
+        (5, (1.0, 1.0), 4),  # 1/2 of 2 tiles: the CPU has row 4 only
+        (8, (9.0, 1.0), 8),  # 0.9 of 2 tiles: 1.8 -> 2, none left to the CPU
+        (8, (1.0, 9.0), 8),  # 0.1 of 2 tiles: 0.2 -> 0, none to the GPU
+        (4, (1.0, 1.0), 4),  # one tile: never shared
+    ],
+)
+def test_auto_rounds_to_whole_tiles_with_one_on_each_side(monkeypatch, n_l, rates, r_s):
+    assert _auto(n_l, 1e6, rates) == r_s
+    # also without the parts' minimum (which a tile-less side never reaches)
+    monkeypatch.setattr(gpu, "_SHARE_MIN_S", 0.0)
+    assert _auto(n_l, 1e6, rates) == r_s
+
+
+def test_auto_takes_the_rates_times_their_calibration():
+    assert _auto(16, 1e6, (1.0, 1.0)) == 8
+    assert _auto(16, 1e6, (1.0, 1.0), (1.0, 3.0)) == 4  # f = 3/4
+    assert _auto(16, 1e6, (1.0, 1.0), (3.0, 1.0)) == 12  # f = 1/4
+    assert _auto(16, 1e6, (1.0, 1.0), (1.0, 0.0)) == 16  # no CPU rate
+    assert _auto(16, 1e6, (math.nan, 1.0)) == 16
+    assert _auto(16, 1e6, (1.0, math.inf)) == 16
+
+
+@pytest.mark.parametrize(
+    "share, n_l, r_s",
+    [
+        ("off", 13, 13),
+        (0.0, 13, 0),
+        (4 / 13, 13, 4),
+        (0.3, 13, 4),  # 1.2 tiles
+        (0.5, 13, 8),
+        (0.75, 13, 12),
+        (1.0, 13, 13),
+        (0.3, 33, 12),  # 2.7 tiles
+        (0.5, 33, 16),  # 4.5 tiles: 4 (ties to even)
+    ],
+)
+def test_a_forced_share_is_its_whole_tiles(share, n_l, r_s):
+    """A GPU fraction (or ``"off"``) whatever the rates and the terms."""
+    for terms, rates in ((1e-9, (1.0, 1.0)), (1e9, (1.0, 0.0))):
+        assert gpu._share_rows(share, n_l, terms, rates) == r_s
+
+
+def test_the_calibration_of_a_shared_calls_walls():
+    """Measured terms/s over the estimate, for each part; no measure from a
+    wall below the parts' minimum."""
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 3.0, 0.25) == (10.0, 3.0)
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.2, 3.0, 0.2) == pytest.approx(
+        (25.0, 3.75), rel=1e-15
+    )
+    short = float(np.nextafter(0.2, 0.0))
+    assert gpu._calibrated((2.0, 4.0), 10.0, short, 3.0, 0.5) is None
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 3.0, short) is None
+
+
+def test_a_shared_call_sets_the_calibration_of_its_entry_and_path(calibration):
+    def run(code, r_gpu):
+        return types.SimpleNamespace(
+            call=types.SimpleNamespace(entry="dft_image"),
+            code=code,
+            samples=10,
+            n_l=12,
+            n_m=5,
+            r_gpu=r_gpu,
+            rates=(100.0, 50.0),
+        )
+
+    # the GPU: 10 x 5 x 8 = 400 terms in 0.5 s, estimated 100 terms/s; the
+    # CPU: 10 x 5 x 4 = 200 terms in 0.25 s, estimated 50
+    gpu._calibrate(run(1, 8), {"device_s": 0.5, "cpu_s": 0.25})
+    assert calibration.factors == {("dft_image", 1): (8.0, 16.0)}
+    assert calibration.get(("dft_image", 1)) == (8.0, 16.0)
+    assert calibration.get(("dft_image", 0)) == (1.0, 1.0)
+    # no CPU band, no GPU rows, a short wall: no measure
+    for r_gpu, walls in ((12, (0.5, 0.25)), (0, (0.5, 0.25)), (8, (0.1, 0.25))):
+        gpu._calibrate(run(2, r_gpu), {"device_s": walls[0], "cpu_s": walls[1]})
+    assert set(calibration.factors) == {("dft_image", 1)}
+
+
+def _parts(monkeypatch, fast):
+    """The fast imager's ``_image_part`` calls (the stand-in's or the built
+    module's) as ``(rows, write_normalization, engine, isa)``."""
+    parts = []
+    image_part = fast._image_part
+
+    def spy(entry, *args, rows, write_normalization=False, engine="auto", **kwargs):
+        parts.append((rows, write_normalization, engine, kwargs.get("isa", "best")))
+        return image_part(
+            entry,
+            *args,
+            rows=rows,
+            write_normalization=write_normalization,
+            engine=engine,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(fast, "_image_part", spy)
+    return parts
+
+
+def _assert_same(call, expected, what):
+    image, normalization = expected
+    differ = (
+        _differing(call.values["image"], image),
+        _differing(call.values["normalization"], normalization),
+    )
+    assert differ == (0, 0), (
+        f"differing (image, normalization) elements, {what}: {differ}"
+    )
+
+
+def _shared(call, monkeypatch, fast, **options):
+    """Run ``call`` by ``bind(entry, gpu_min_size=0, **options)`` and check
+    both outputs' bytes against the unshared call's (``_share="off"``, on
+    copies) and IR's; the trace line's fields and the ``_image_part`` calls of
+    the shared call."""
+    ir = _expected(call)
+    unshared = call.replace(
+        image=call.values["image"].copy(),
+        normalization=call.values["normalization"].copy(),
+    )
+    unshared.run(gpu.bind(call.entry, gpu_min_size=0, _share="off"))
+    _assert_same(unshared, ir, "unshared against IR")
+    parts = _parts(monkeypatch, fast)
+    reports = _traced(monkeypatch)
+    call.run(gpu.bind(call.entry, **({"gpu_min_size": 0} | options)))
+    _assert_same(call, ir, "against IR")
+    _assert_same(
+        call,
+        (unshared.values["image"], unshared.values["normalization"]),
+        "against the unshared call",
+    )
+    ((path, fields),) = reports
+    assert path == gpu.GPU
+    return fields, parts
+
+
+#: Forced GPU fractions (GD 7): one tile (the GPU's first 4 rows), none (a
+#: band from row 0), 0.3, 0.5, all but the last tile (the CPU has 1 row of 13
+#: or 33, 4 of 12) and every row.
+FORCED = ("rows_4", 0.0, 0.3, 0.5, "last_tile", 1.0)
+#: An odd shape (33 rows), a non-injective map, planes, and 13 rows.
+SHARED = ("shape_33x17", "pol_collapse", "planes_2x3", "rows_13")
+ROWS_13 = dict(w="mixed", n_l=13, n_m=9, m_time=2, n_time=6, prior="random", seed=13)
+
+
+def _shared_case(name):
+    return cases.synth(**ROWS_13) if name == "rows_13" else cases.case(name)
+
+
+def _fraction(share, n_l):
+    tiles = -(-n_l // 4)
+    if share == "rows_4":
+        return 4 / n_l
+    if share == "last_tile":
+        return (tiles - 1) / tiles
+    return share
+
+
+@pytest.mark.parametrize("share", FORCED, ids=str)
+@pytest.mark.parametrize("name", SHARED)
+def test_a_forced_share_is_the_unshared_call_and_ir(
+    device, fast, monkeypatch, name, share
+):
+    """Through ``_image_part(rows=(r_s, n_l), write_normalization=False,
+    engine="I")`` (P21), traced ``cpu_rows``, ``cpu_path`` and ``cpu_s``."""
+    call = _shared_case(name)
+    n_l = call.values["image"].shape[3]
+    fraction = _fraction(share, n_l)
+    r_s = min(n_l, 4 * round(fraction * -(-n_l // 4)))
+    fields, parts = _shared(call, monkeypatch, fast, _share=fraction)
+    assert fields["cpu_rows"] == n_l - r_s
+    if r_s < n_l:
+        assert parts == [((r_s, n_l), False, "I", "best")]
+        assert fields["cpu_path"] == "I" and fields["cpu_s"] > 0.0
+    else:
+        assert parts == [] and fields["cpu_path"] is None and fields["cpu_s"] == 0.0
+    if share == "last_tile":
+        assert n_l - r_s == (n_l - 1) % 4 + 1
+    if share == 0.0:
+        assert r_s == 0 and fields["bands"] == 0
+
+
+def test_a_shared_band_runs_at_the_cpu_isa(device, fast, monkeypatch):
+    call = cases.case("pol_collapse")
+    fields, parts = _shared(call, monkeypatch, fast, _share=0.5, _cpu_isa="generic")
+    assert parts == [((8, 12), False, "I", "generic")] and fields["cpu_rows"] == 4
+
+
+@pytest.mark.parametrize("threads", (1, 6, 0))
+def test_a_shared_call_at_any_thread_count(device, fast, monkeypatch, threads):
+    call = cases.case("planes_2x3").replace(processing_function_threads=threads)
+    fields, parts = _shared(call, monkeypatch, fast, _share=0.5)
+    assert parts == [((8, 12), False, "I", "best")] and fields["cpu_rows"] == 4
+
+
+def _rated(monkeypatch, fast, gpu_rate, cpu_rate):
+    """IR's rate per core (every entry and path) in the fast imager's
+    ``RATES``, and the GPU's estimate, for the "auto" share."""
+    rates = {"I": {e: (cpu_rate,) * 3 for e in gpu._PARAMETERS}}
+    monkeypatch.setattr(fast, "RATES", rates, raising=False)
+    monkeypatch.setattr(gpu, "_gpu_rate", lambda entry, code, pixels: gpu_rate)
+
+
+@pytest.mark.parametrize("cpu_rate, cpu_rows", [(1.0e3, 4), (1.0e2, 0), (1.0e5, 0)])
+def test_auto_shares_a_call_by_the_rates(
+    device, fast, monkeypatch, calibration, cpu_rate, cpu_rows
+):
+    """The default ``_share="auto"`` with the GPU's estimate at 3e3 terms/s
+    and IR's ``RATES`` at 1e3 (f = 1/4: the last of 3 tiles on the CPU), 1e2
+    (f = 1/31) and 1e5 (f = 0.97): every part takes seconds at these rates.
+    The walls of these tiny parts calibrate nothing."""
+    _rated(monkeypatch, fast, 3.0e3, cpu_rate)
+    fields, parts = _shared(cases.case("planes_2x3"), monkeypatch, fast)
+    assert fields["cpu_rows"] == cpu_rows
+    assert parts == ([((8, 12), False, "I", "best")] if cpu_rows else [])
+    assert fields["cpu_path"] == ("I" if cpu_rows else None)
+    assert calibration.factors == {}
+
+
+def test_auto_takes_the_calibrated_rates(device, fast, monkeypatch, calibration):
+    """f = 1/31 by the estimates (no share, above); the calibration of the
+    entry's dominant path, 10 times IR's estimate, makes it 1/4."""
+    _rated(monkeypatch, fast, 3.0e3, 1.0e2)
+    call = cases.case("planes_2x3")
+    named = gpu._named(call.entry, call.args, call.kwargs)
+    code = gpu._dominant_code(named, named.geometry[2])
+    calibration.set((call.entry, code), (1.0, 10.0))
+    fields, parts = _shared(call, monkeypatch, fast)
+    assert fields["cpu_rows"] == 4 and parts == [((8, 12), False, "I", "best")]
+
+
+def test_a_shared_call_calibrates_the_next_auto_share(
+    device, fast, monkeypatch, calibration
+):
+    """With the walls' minimum at 0 s, a forced share's ``device_s`` and
+    ``cpu_s`` set the factors of its entry and dominant path."""
+    monkeypatch.setattr(gpu, "_SHARE_MIN_S", 0.0)
+    call = cases.case("planes_2x3")
+    named = gpu._named(call.entry, call.args, call.kwargs)
+    code = gpu._dominant_code(named, named.geometry[2])
+    rates = gpu._rates(fast, named, code)
+    fields, parts = _shared(call, monkeypatch, fast, _share=0.5)
+    per_row = fields["samples"] * 10
+    want = (
+        per_row * 8 / fields["device_s"] / rates[0],
+        per_row * 4 / fields["cpu_s"] / rates[1],
+    )
+    assert set(calibration.factors) == {(call.entry, code)}
+    assert calibration.factors[(call.entry, code)] == pytest.approx(want, rel=1e-12)
+
+
+@pytest.mark.parametrize("failure", ("declined", "raises", "after_a_gpu_failure"))
+def test_a_failed_cpu_band_raises_after_the_gpu_part(
+    device, fast, monkeypatch, failure
+):
+    """A band whose ``_image_part`` declines or raises (a stub that writes
+    nothing): ``RuntimeError`` once the GPU has written its rows of every
+    plane (``planes_written``), the note, the band's rows unchanged; a GPU
+    failure (``_fail_plane=2``) wins over a band that raised."""
+    call = _three_planes()
+    prior = call.values["image"].copy()
+    image, normalization = _ir(call)
+
+    def band(entry, *args, rows, **kwargs):
+        if failure == "declined":
+            return fast.DECLINED
+        raise ValueError("a stub band")
+
+    monkeypatch.setattr(fast, "_image_part", band)
+    reports = _traced(monkeypatch)
+    options = {"_fail_plane": 2} if failure == "after_a_gpu_failure" else {}
+    message = {
+        "declined": "the CPU band (rows 8 to 11) returned 'declined', not 'I'",
+        "raises": "the CPU band (rows 8 to 11) raised ValueError: a stub band",
+        "after_a_gpu_failure": "injected launch failure at plane 2",
+    }[failure]
+    with pytest.raises(RuntimeError, match=re.escape(message)) as e:
+        call.run(gpu.bind(call.entry, gpu_min_size=0, _share=0.5, **options))
+    written = 1 if failure == "after_a_gpu_failure" else 3
+    band_clause = (
+        "which its CPU band, which returned 'declined', left unchanged"
+        if failure == "declined"
+        else "which its CPU band, which raised, may have written in part"
+    )
+    assert e.value.planes_written == written
+    assert e.value.__notes__ == [
+        "dft_image=gpu: the call wrote the normalization and the image of "
+        f"{written} of its planes with samples (in order), the later ones "
+        f"unchanged (but for the rows 8 to 11, {band_clause})"
+    ]
+    if failure == "raises":
+        assert isinstance(e.value.__cause__, ValueError)
+    got = call.values["image"]
+    assert _differing(call.values["normalization"], normalization) == 0
+    assert _differing(got[:written, ..., :8, :], image[:written, ..., :8, :]) == 0
+    assert _differing(got[written:], prior[written:]) == 0
+    assert _differing(got[..., 8:, :], prior[..., 8:, :]) == 0
+    ((path, fields),) = reports
+    assert path == "gpu" and fields["planes"] == written and fields["cpu_rows"] == 4
+    assert fields["cpu_path"] == ("declined" if failure == "declined" else None)
 
 
 # ---------------------------------------------------------------------------------------------- no CUDA below the floor (GD 10)
