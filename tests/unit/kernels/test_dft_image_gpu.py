@@ -40,19 +40,54 @@ exceptions for every call that the shared predicate
   a call below the floor's shape bound runs IR without asking ``decide``; a
   call below it by its kept samples runs IR; a keyword that is not the
   reference's is declined, and the reference raises its ``TypeError``.
+* **Declines** (GD 5): each of the 56 calls of the decline corpus that the
+  reference survives (the 13 of its ``test_binding_validation`` among them)
+  is traced ``declined`` with the predicate's reason and gives the
+  reference's exception (type and message) or bytes, without a device claim
+  or ``_pack``; n_m = 0 (the reference's SIGFPE) only in a fresh interpreter
+  with the reference replaced by a recorder.
+* **Routes** (GD 6): the thread counts {1, 3, 0, -1, True, numpy 3} change
+  no byte; the floors of the shape bound and of the terms and the fill rule
+  at their boundaries +-1; ``fit`` by a tiny ``gpu_memory_limit`` (bytes and
+  percent) and by ``_DoesNotFit``; ``device_busy`` with the device claimed
+  by another thread; ``resources`` when ``_pack`` returns None (then IR, or
+  the reference when IR declines too); a stub ``decide`` that declines runs
+  the reference and never touches the device. Each routed call has IR's
+  bytes; there is no ``cpu_engine`` route.
+* **No CUDA below the floor** (GD 10): in a fresh interpreter, floor-routed
+  calls import no CuPy from AstroVIPER code and open no device.
+* **Errors and memory** (GD 11): an injected launch failure in plane 2 of 3,
+  with and without a CPU band (``planes_written``, the note, the planes
+  written and untouched); a process forked during a GPU call raises; for a
+  2 x 256 x 256 call of 3,000 samples the pool's high-water mark is within
+  ``_Run.need()``, which is within GD §6, and the host's tracemalloc peak is
+  within GD §6 as amended + 512 B.
+* **Concurrency** (GD 12): two threads at once give the serial bytes; the
+  GIL is released while the host waits for the device.
+* **Trace** (GD 13): one call per path through ``_switch._call_traced``, each
+  line with GD §7.6's fields as amended.
 
 Until the fast imager is built (lane L9 S1), :class:`TwinFast` stands in for
 it: its ``decide`` is the shared predicate, its ``_pack`` the twin's
 ``collect_samples`` and its ``_image_part`` the twin in mode P, so that the
 GPU's own arithmetic is checked against IR's oracle. Once
-``astroviper._kernels.fast.dft_image`` is importable, the fixture uses it.
+``astroviper._kernels.fast.dft_image`` is importable, the fixture uses it,
+and the fresh interpreters use it too (else they register the stand-in
+under its name).
 """
 
+import contextlib
 import importlib
 import importlib.resources
+import inspect
+import json
 import re
 import subprocess
 import sys
+import threading
+import time
+import tracemalloc
+import types
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +96,7 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
     cos_sin_turns,
 )
 
+from astroviper._kernels import _switch
 from astroviper._kernels.gpu import _runtime
 from astroviper._kernels.gpu import dft_image as gpu
 from tests.unit.kernels import dft_image_cases as cases
@@ -69,8 +105,9 @@ from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_dft_phasor as phasor_tests
 
 CUDA = importlib.resources.files("astroviper._kernels.gpu").joinpath("cuda")
+REPO = Path(__file__).parents[3]
 REFERENCE = (
-    Path(__file__).parents[3] / "src/astroviper/processing_functions/imaging"
+    REPO / "src/astroviper/processing_functions/imaging"
     "/gridders/direct_fourier_transform_cpp/src/direct_fourier_transform.cpp"
 )
 
@@ -183,10 +220,11 @@ def _expected(call):
 
 
 def _check(call, **options):
-    """Run ``call`` by ``bind(entry, gpu_min_size=0, **options)`` and compare
-    both outputs' bytes with the twin's (mode P)."""
+    """Run ``call`` by ``bind(entry, gpu_min_size=0, **options)`` (an option
+    ``gpu_min_size`` replaces the 0) and compare both outputs' bytes with the
+    twin's (mode P)."""
     image, normalization = _expected(call)
-    call.run(gpu.bind(call.entry, gpu_min_size=0, **options))
+    call.run(gpu.bind(call.entry, **({"gpu_min_size": 0} | options)))
     differ = (
         _differing(call.values["image"], image),
         _differing(call.values["normalization"], normalization),
@@ -692,29 +730,957 @@ def test_a_keyword_that_is_not_the_references_is_declined(fast, monkeypatch, key
     assert np.array_equal(_bits(call.values["normalization"]), before[1])
 
 
-@pytest.mark.parametrize(
-    "name", ["l_list", "n_l_zero", "weight_inf", "image_read_only"]
+def _wrap(calls, name, function):
+    """``function``, recording ``name`` in ``calls`` at each call."""
+
+    def wrapper(*args, **kwargs):
+        calls.append(name)
+        return function(*args, **kwargs)
+
+    return wrapper
+
+
+def _spy(monkeypatch, fast):
+    """The names of the fast imager's private entries as they are called (the
+    stand-in's or the built module's)."""
+    calls = []
+    for name in ("decide", "_pack", "_image_part"):
+        monkeypatch.setattr(fast, name, _wrap(calls, name, getattr(fast, name)))
+    return calls
+
+
+def _untouched_device(monkeypatch):
+    """Fail the test at any use of the device (``require_device``, ``claim``)."""
+
+    def touched(*args, **kwargs):
+        raise AssertionError("the call used the device")
+
+    monkeypatch.setattr(_runtime, "require_device", touched)
+    monkeypatch.setattr(_runtime, "claim", touched)
+
+
+def _plane_start(call):
+    """The starts of each plane's kept samples (the reference's ``collect_samples``)."""
+    v = cases.named(call.entry, call.args, call.kwargs)
+    return twin.collect_samples(call.entry, v, v["normalization"].copy()).plane_start
+
+
+def _kept(call):
+    """The kept samples of ``call``."""
+    return int(_plane_start(call)[-1])
+
+
+def _outputs(call):
+    return call.values["image"].copy(), call.values["normalization"].copy()
+
+
+def _ir(call):
+    """IR's outputs of ``call`` (the twin in mode P), on copies."""
+    return _expected(call)
+
+
+def _same(call, expected):
+    """Whether both outputs of ``call`` have the bytes of ``expected``."""
+    image, normalization = expected
+    return (
+        _differing(call.values["image"], image) == 0
+        and _differing(call.values["normalization"], normalization) == 0
+    )
+
+
+# ---------------------------------------------------------------------------------------------- declines (GD 5)
+ERRORS = {"RuntimeError": RuntimeError, "TypeError": TypeError}
+#: The declines run in process (n_m = 0 kills the process in the reference).
+RUN_DECLINES = sorted(k for k, d in cases.DECLINES.items() if d.label != cases.CRASHES)
+#: The imager calls of the reference's ``test_binding_validation``
+#: (``test_direct_fourier_transform_cpp.py:427-470``), in its order.
+BINDING_VALIDATION = (
+    "image_4d",
+    "normalization_shape",
+    "normalization_float32",
+    "image_int64",
+    "image_read_only",
+    "image_not_c_contiguous",
+    "frequency_map_outside",
+    "pol_map_length",
+    "weight_shape",
+    "l_hemisphere",
+    "m_length",
+    "vis_complex64",
+    "uv_image_complex",
 )
-def test_a_declined_call_runs_the_reference(fast, monkeypatch, name):
-    reports = _traced(monkeypatch)
-    call, decline = cases.decline(name)
+
+
+def _outcome(call, function):
+    """``("raises", type name, message)`` or ``("runs", image, normalization)``."""
+    try:
+        with np.errstate(all="ignore"):
+            call.run(function)
+    except (RuntimeError, TypeError) as error:
+        return ("raises", type(error).__name__, str(error))
+    return ("runs", *_outputs(call))
+
+
+def test_the_decline_corpus_has_the_designs_calls():
+    assert len(cases.DECLINES) == 57 and len(RUN_DECLINES) == 56
+    assert set(BINDING_VALIDATION) <= set(RUN_DECLINES)
+    assert {cases.DECLINES[n].label for n in BINDING_VALIDATION} == {cases.RAISES}
+    assert {cases.DECLINES[n].reason for n in RUN_DECLINES} == set(cases.REASONS)
+    labels = {cases.DECLINES[n].label for n in RUN_DECLINES}
+    assert labels == set(cases.LABELS) - {cases.CRASHES}
+
+
+@pytest.mark.parametrize("name", RUN_DECLINES)
+def test_a_declined_call_is_the_reference(fast, monkeypatch, name):
+    """Declined with the predicate's reason, then the reference's exception
+    (type and message) or bytes; no device claim, no ``_pack``."""
+    call, d = cases.decline(name)
     reference = importlib.import_module(gpu._REFERENCE)
-    if decline.label == cases.RAISES:  # it raises before it writes anything
-        with pytest.raises(RuntimeError) as want:
-            call.run(getattr(reference, call.entry))
-        with pytest.raises(RuntimeError) as got:
-            call.run(gpu.bind(call.entry, gpu_min_size=0))
-        assert str(got.value) == str(want.value)
+    expected = _outcome(call, getattr(reference, call.entry))
+    call, _ = cases.decline(name)  # fresh arrays
+    reports = _traced(monkeypatch)
+    calls = _spy(monkeypatch, fast)
+    _untouched_device(monkeypatch)
+    got = _outcome(call, gpu.bind(call.entry, gpu_min_size=0))
+    assert reports == [("declined", {"reason": d.reason})]
+    assert set(calls) <= {"decide"}
+    assert got[0] == expected[0] == ("raises" if d.label == cases.RAISES else "runs")
+    if got[0] == "raises":
+        assert got[1:] == expected[1:]
+        error, pattern = d.error
+        assert got[1] == error and (pattern is None or re.search(pattern, got[2]))
     else:
-        copies = call.replace(
-            image=call.values["image"].copy(),
-            normalization=call.values["normalization"].copy(),
+        assert _differing(got[1], expected[1]) == 0
+        assert _differing(got[2], expected[2]) == 0
+
+
+#: Run in a fresh interpreter: argv[1] the repository (for ``tests``),
+#: argv[2] the source of :class:`TwinFast`. The built fast imager when it
+#: imports, else the stand-in registered in ``sys.modules`` under its name.
+FAST_SETUP = r"""
+import importlib
+import sys
+import types
+
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+
+from astroviper._kernels.gpu import dft_image as gpu
+from tests.unit.kernels import dft_image_cases as cases
+from tests.unit.kernels import dft_image_twin as twin
+
+try:
+    importlib.import_module(gpu._FAST)
+    FAST = "built"
+except ImportError:
+    namespace = {"cases": cases, "twin": twin, "np": np}
+    exec(sys.argv[2], namespace)
+    standin = namespace["TwinFast"]()
+    module = types.ModuleType(gpu._FAST)
+    for name in ("DECLINED", "SMALL_ANGLE", "ISA", "decide", "_pack", "_image_part"):
+        setattr(module, name, getattr(standin, name))
+    sys.modules[gpu._FAST] = module
+    FAST = "stand-in"
+"""
+
+N_M_ZERO = (
+    FAST_SETUP
+    + r"""
+import json
+
+called = []
+
+
+class Recorder:  # in place of the reference, which dies of SIGFPE on n_m = 0
+    def __getattr__(self, entry):
+        return lambda *args, **kwargs: called.append(entry)
+
+
+gpu._reference = Recorder
+reports = []
+gpu.report_path = lambda kernel, path, **fields: reports.append([path, fields])
+out = {"fast": FAST}
+for label, options in (("gpu_min_size=0", {"gpu_min_size": 0}), ("default", {})):
+    call, _ = cases.decline(sys.argv[3])
+    reports.clear()
+    called.clear()
+    gpu.bind(call.entry, **options)(*call.args, **call.kwargs)
+    out[label] = [list(reports), list(called), call.values["image"].shape[4]]
+print("RESULT", json.dumps(out))
+"""
+)
+
+
+def _fresh(run_python, script, *argv):
+    """The ``RESULT`` of ``script`` in a fresh interpreter (argv only)."""
+    out = run_python(
+        "-W",
+        "ignore::DeprecationWarning",
+        "-c",
+        script,
+        str(REPO),
+        inspect.getsource(TwinFast),
+        *argv,
+    )
+    return json.loads(out.rpartition("RESULT ")[2])
+
+
+def test_n_m_zero_is_declined_and_the_reference_never_runs(run_python):
+    result = _fresh(run_python, N_M_ZERO, "n_m_zero")
+    assert result["gpu_min_size=0"] == [
+        [["declined", {"reason": "empty"}]],
+        ["dft_image"],
+        0,
+    ]
+    # by default the shape bound (0) is below the floor: IR declines, then the reference
+    assert result["default"] == [
+        [
+            ["routed", {"reason": "floor", "cpu_path": "I"}],
+            ["routed", {"reason": "floor", "cpu_path": "ref"}],
+        ],
+        ["dft_image"],
+        0,
+    ]
+
+
+# ---------------------------------------------------------------------------------------------- routes (GD 6)
+#: The thread counts of GD test 6 (and NumPy's int).
+THREADS = (1, 3, 0, -1, True, np.int64(3))
+
+
+@pytest.mark.parametrize("route", ("gpu", "floor"))
+@pytest.mark.parametrize("threads", THREADS, ids=lambda t: f"{type(t).__name__}{t}")
+def test_the_thread_count_changes_no_byte(request, fast, monkeypatch, threads, route):
+    if route == "gpu":
+        request.getfixturevalue("device")
+    reports = _traced(monkeypatch)
+    call = cases.case("planes_2x3")
+    call = call.replace(processing_function_threads=threads)
+    _check(call, gpu_min_size=0 if route == "gpu" else 10**12)
+    ((path, fields),) = reports
+    assert (path, fields.get("reason")) == (
+        ("gpu", None) if route == "gpu" else ("routed", "floor")
+    )
+
+
+def _no_fill(monkeypatch):
+    """Estimates under which the GPU is always faster (no ``fill`` route)."""
+    monkeypatch.setattr(gpu, "_seconds", lambda call, samples, code: (0.0, 1.0))
+
+
+@pytest.mark.parametrize("delta", (1, 0))
+def test_the_floor_of_the_shape_bound(request, fast, monkeypatch, delta):
+    """n_time n_baseline n_chan n_l n_m < gpu_min_size: IR, without ``decide``."""
+    call = cases.case("complex128_mixed")
+    bound = 5 * 8 * 1 * 12 * 10
+    assert gpu._shape_bound(call.entry, call.args, call.kwargs) == bound
+    assert _kept(call) * 12 * 10 == bound  # every sample kept: terms = bound
+    if not delta:
+        request.getfixturevalue("device")
+    _no_fill(monkeypatch)
+    reports = _traced(monkeypatch)
+    calls = _spy(monkeypatch, fast)
+    _check(call, gpu_min_size=bound + delta)
+    if delta:
+        assert calls == ["_image_part"]
+        assert reports == [("routed", {"reason": "floor", "cpu_path": "I"})]
+    else:
+        assert calls == ["decide", "_pack"] and reports[0][0] == "gpu"
+
+
+@pytest.mark.parametrize("delta", (1, 0))
+def test_the_floor_of_the_terms(request, fast, monkeypatch, delta):
+    """kept samples x n_l n_m < gpu_min_size: IR after ``decide``."""
+    call = cases.case("weights_nan_zero")
+    terms = _kept(call) * 12 * 10
+    assert terms + 1 < gpu._shape_bound(call.entry, call.args, call.kwargs)
+    if not delta:
+        request.getfixturevalue("device")
+    _no_fill(monkeypatch)
+    reports = _traced(monkeypatch)
+    calls = _spy(monkeypatch, fast)
+    _check(call, gpu_min_size=terms + delta)
+    if delta:
+        assert calls == ["decide", "_image_part"]
+        assert reports == [("routed", {"reason": "floor", "cpu_path": "I"})]
+    else:
+        assert calls == ["decide", "_pack"] and reports[0][0] == "gpu"
+
+
+@pytest.mark.parametrize(
+    "t_gpu, path",
+    [(np.nextafter(0.8, 0.0), "gpu"), (0.8, "gpu"), (np.nextafter(0.8, 1.0), "fill")],
+)
+def test_the_fill_rule_at_four_fifths_of_the_cpu_time(
+    request, fast, monkeypatch, t_gpu, path
+):
+    """t_gpu > 0.8 t_cpu: IR (``fill``), with the floor above 0 (here 1)."""
+    if path == "gpu":
+        request.getfixturevalue("device")
+    estimates = []
+
+    def seconds(call, samples, code):
+        estimates.append(samples)
+        return float(t_gpu), 1.0
+
+    monkeypatch.setattr(gpu, "_seconds", seconds)
+    reports = _traced(monkeypatch)
+    call = cases.case("complex64_mixed")
+    _check(call, gpu_min_size=1)
+    assert estimates == [_kept(call)]
+    if path == "fill":
+        assert reports == [("routed", {"reason": "fill", "cpu_path": "I"})]
+    else:
+        assert reports[0][0] == "gpu"
+
+
+def test_the_fill_rule_routes_a_tiny_call_by_its_estimates(fast, monkeypatch):
+    reports = _traced(monkeypatch)
+    _check(cases.case("complex64_mixed"), gpu_min_size=1)
+    assert reports == [("routed", {"reason": "fill", "cpu_path": "I"})]
+
+
+def _does_not_fit(self):
+    raise gpu._DoesNotFit("by the test")
+
+
+@pytest.mark.parametrize(
+    "options, patch",
+    [
+        ({"gpu_memory_limit": 1}, None),
+        ({"gpu_memory_limit": "0.00001%"}, None),  # about 2.6 kB of 24 GB
+        ({}, _does_not_fit),
+    ],
+    ids=("bytes", "percent", "_DoesNotFit"),
+)
+def test_a_call_that_does_not_fit_runs_on_ir(device, fast, monkeypatch, options, patch):
+    if patch is not None:
+        monkeypatch.setattr(gpu._Run, "prepare", patch)
+    reports = _traced(monkeypatch)
+    calls = _spy(monkeypatch, fast)
+    _check(cases.case("planes_2x3"), **options)
+    assert reports == [("routed", {"reason": "fit", "cpu_path": "I"})]
+    assert calls == ["decide", "_image_part"]
+
+
+class _Held:
+    """The device claimed by another thread within the ``with`` block."""
+
+    def __init__(self, device):
+        self.device = device
+        self.held, self.release = threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self._hold)
+
+    def _hold(self):
+        with _runtime.claim(self.device, gpu.KERNEL) as held:
+            assert held
+            self.held.set()
+            self.release.wait(60)
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.held.wait(60)
+        return self
+
+    def __exit__(self, *exc):
+        self.release.set()
+        self.thread.join()
+
+
+def test_a_busy_device_routes_the_call_to_ir(device, fast, monkeypatch):
+    reports = _traced(monkeypatch)
+    calls = _spy(monkeypatch, fast)
+    with _Held(device):
+        _check(cases.case("pol6_repeated"))
+    assert reports == [("routed", {"reason": "device_busy", "cpu_path": "I"})]
+    assert calls == ["decide", "_image_part"]
+
+
+def test_a_stub_decide_that_declines_runs_the_reference_and_no_device(
+    fast, monkeypatch
+):
+    """P20: no GPU branch for a call fast declines; here one that it takes."""
+    name = "complex128_mixed"
+    reference = importlib.import_module(gpu._REFERENCE)
+    expected = _outcome(cases.case(name), reference.dft_image)
+    assert _differing(expected[1], _ir(cases.case(name))[0]) > 0  # mode P is not R
+
+    def decide(entry, *args, engine="auto", **kwargs):
+        return fast.DECLINED, {"reason": "values"}
+
+    monkeypatch.setattr(fast, "decide", decide)
+    calls = _spy(monkeypatch, fast)
+    _untouched_device(monkeypatch)
+    reports = _traced(monkeypatch)
+    call = cases.case(name)
+    got = _outcome(call, gpu.bind(call.entry, gpu_min_size=0))
+    assert reports == [("declined", {"reason": "values"})] and calls == ["decide"]
+    assert got[0] == "runs" and _same(call, expected[1:])
+
+
+@pytest.mark.parametrize("ir_declines", (False, True), ids=("ir", "ir_declines"))
+def test_a_call_whose_pack_declines_runs_on_the_cpu(
+    device, fast, monkeypatch, ir_declines
+):
+    """``_pack`` returns None (fast's allocation decline after ``decide``
+    took the call): nothing written, then IR, or the reference when IR
+    declines too; traced ``routed``, ``resources``."""
+    name = "planes_2x3"
+    reference = importlib.import_module(gpu._REFERENCE)
+    if ir_declines:
+        expected = _outcome(cases.case(name), reference.dft_image)[1:]
+    else:
+        expected = _ir(cases.case(name))
+    calls = []
+    monkeypatch.setattr(fast, "_pack", _wrap(calls, "_pack", lambda *a, **k: None))
+    image_part = (lambda *a, **k: fast.DECLINED) if ir_declines else fast._image_part
+    monkeypatch.setattr(fast, "_image_part", _wrap(calls, "_image_part", image_part))
+    reports = _traced(monkeypatch)
+    call = cases.case(name)
+    call.run(gpu.bind(call.entry, gpu_min_size=0))
+    assert calls == ["_pack", "_image_part"]
+    want = [("routed", {"reason": "resources", "cpu_path": "I"})]
+    if ir_declines:
+        want.append(("routed", {"reason": "resources", "cpu_path": "ref"}))
+    assert reports == want
+    assert _same(call, expected)  # the normalization written once
+
+
+def test_the_routes_are_the_designs():
+    """U-I2 (b): the CPU routes and the decision run engine IR; there is no
+    ``cpu_engine`` route."""
+    reasons = (gpu.FLOOR, gpu.FILL, gpu.FIT, _runtime.DEVICE_BUSY, gpu.RESOURCES)
+    assert reasons == ("floor", "fill", "fit", "device_busy", "resources")
+    source = Path(gpu.__file__).read_text(encoding="utf-8")
+    assert "cpu_engine" not in source
+    assert re.findall(r"\bengine=(\w+)", source) == ["_IR"] * 3
+    assert gpu._IR == "I"
+
+
+# ---------------------------------------------------------------------------------------------- no CUDA below the floor (GD 10)
+#: Every import of a ``cupy*`` package whose importing frame is AstroVIPER's
+#: is recorded (a meta-path finder for first imports; ``__import__`` and
+#: ``importlib.import_module`` for the cached ones, as zarr imports CuPy
+#: itself when the reference's package is imported).
+WATCH = r"""
+import builtins, importlib, importlib.abc, importlib.util, os, sys
+
+PACKAGE = os.path.dirname(importlib.util.find_spec("astroviper").origin) + os.sep
+MACHINERY = ("<frozen importlib", importlib.__file__)
+imported = []
+
+
+def is_cupy(name, level=0):
+    return level == 0 and isinstance(name, str) and name.partition(".")[0].startswith("cupy")
+
+
+def record(name, frame):
+    while frame and frame.f_code.co_filename.startswith(MACHINERY):
+        frame = frame.f_back
+    if frame and frame.f_code.co_filename.startswith(PACKAGE):
+        imported.append(f"{name} from {frame.f_code.co_filename}:{frame.f_lineno}")
+
+
+class Watch(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if is_cupy(name):
+            record(name, sys._getframe(1))
+        return None
+
+
+original_import, original_import_module = builtins.__import__, importlib.import_module
+
+
+def watched_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if is_cupy(name, level):
+        record(name, sys._getframe(1))
+    return original_import(name, globals, locals, fromlist, level)
+
+
+def watched_import_module(name, package=None):
+    if is_cupy(name):
+        record(name, sys._getframe(1))
+    return original_import_module(name, package)
+
+
+sys.meta_path.insert(0, Watch())
+builtins.__import__ = watched_import
+importlib.import_module = watched_import_module
+"""
+
+NO_CUPY = (
+    WATCH
+    + FAST_SETUP
+    + r"""
+import json
+
+from astroviper._kernels.gpu import _runtime
+
+reports = []
+gpu.report_path = lambda kernel, path, **fields: reports.append([path, fields])
+same = []
+for name, extra in (("complex128_mixed", 1), ("weights_nan_zero", 0)):
+    call = cases.case(name)
+    bound = gpu._shape_bound(call.entry, call.args, call.kwargs)
+    copies = call.replace(
+        image=call.values["image"].copy(),
+        normalization=call.values["normalization"].copy(),
+    )
+    twin.ir_twin(call.entry, *copies.args, small_angle="P", **copies.kwargs)
+    # above the shape bound: the floor before decide; at it: by the kept terms
+    gpu.bind(call.entry, gpu_min_size=bound + extra)(*call.args, **call.kwargs)
+    same.append(
+        all(
+            np.array_equal(
+                np.ascontiguousarray(call.values[k]).view(np.uint8),
+                np.ascontiguousarray(copies.values[k]).view(np.uint8),
+            )
+            for k in ("image", "normalization")
         )
-        copies.run(getattr(reference, call.entry))
+    )
+print("RESULT", json.dumps({
+    "fast": FAST,
+    "reports": reports,
+    "same": same,
+    "imported": imported,
+    "device": _runtime._device is not None,
+    "cupy": "cupy" in sys.modules,
+}))
+"""
+)
+
+
+def test_a_call_below_the_floor_imports_no_cupy(run_python):
+    result = _fresh(run_python, NO_CUPY)
+    routed = ["routed", {"reason": "floor", "cpu_path": "I"}]
+    assert result["reports"] == [routed, routed] and result["same"] == [True, True]
+    assert result["imported"] == [] and result["device"] is False
+    if result["fast"] == "stand-in":  # else the reference's package imports zarr
+        assert result["cupy"] is False
+
+
+# ---------------------------------------------------------------------------------------------- errors and memory (GD 11)
+def _three_planes():
+    """Three planes with samples, 12 x 10 pixels, a random prior image."""
+    return cases.synth(w="mixed", m_time=3, n_time=6, prior="random", seed=20261121)
+
+
+@pytest.mark.parametrize("share", ("off", 0.5))
+def test_a_launch_failure_in_plane_2_of_3(device, fast, monkeypatch, share):
+    call = _three_planes()
+    prior = call.values["image"].copy()
+    image, normalization = _ir(call)
+    reports = _traced(monkeypatch)
+    with pytest.raises(RuntimeError, match="injected launch failure at plane 2") as e:
+        call.run(gpu.bind(call.entry, gpu_min_size=0, _fail_plane=2, _share=share))
+    assert e.value.planes_written == 1
+    rows = 12 if share == "off" else 8  # the GPU's rows: [0, r_s)
+    note = (
+        "dft_image=gpu: the call wrote the normalization and the image of 1 of its "
+        "planes with samples (in order), the later ones unchanged"
+    )
+    if share != "off":
+        note += " (but for the rows 8 to 11, which its CPU band wrote in every plane)"
+    assert e.value.__notes__ == [note]
+    got = call.values["image"]
+    assert _differing(call.values["normalization"], normalization) == 0
+    assert _differing(got[0], image[0]) == 0
+    assert _differing(got[1:, ..., :rows, :], prior[1:, ..., :rows, :]) == 0
+    assert _differing(got[1:, ..., rows:, :], image[1:, ..., rows:, :]) == 0
+    assert _differing(got[1:], prior[1:]) > 0 or rows == 12
+    ((path, fields),) = reports
+    assert path == "gpu" and fields["planes"] == 1 and fields["cpu_rows"] == 12 - rows
+
+
+FORKED = (
+    FAST_SETUP
+    + r"""
+import json, os, signal, threading
+
+from astroviper._kernels.gpu import _runtime
+
+
+def bits(a):
+    return np.ascontiguousarray(a).reshape(-1).view(np.uint8)
+
+
+def right():
+    call = cases.case("complex128_mixed")
+    copies = call.replace(
+        image=call.values["image"].copy(),
+        normalization=call.values["normalization"].copy(),
+    )
+    twin.ir_twin(call.entry, *copies.args, small_angle="P", **copies.kwargs)
+    call.run(gpu.bind(call.entry, gpu_min_size=0))
+    return all(
+        np.array_equal(bits(call.values[k]), bits(copies.values[k]))
+        for k in ("image", "normalization")
+    )
+
+
+first = right()
+device = _runtime.require_device()
+held, release = threading.Event(), threading.Event()
+
+
+def gpu_call():  # in flight at the fork: holds the device
+    with device.lock:
+        held.set()
+        release.wait()
+
+
+thread = threading.Thread(target=gpu_call)
+thread.start()
+held.wait()
+read, write = os.pipe()
+pid = os.fork()
+if pid == 0:
+    signal.alarm(30)
+    call = cases.case("complex128_mixed")
+    before = [bits(call.values[k]).copy() for k in ("image", "normalization")]
+    try:
         call.run(gpu.bind(call.entry, gpu_min_size=0))
-        assert _differing(call.values["image"], copies.values["image"]) == 0
-        assert (
-            _differing(call.values["normalization"], copies.values["normalization"])
-            == 0
-        )
-    assert reports == [("declined", {"reason": decline.reason})]
+        message = "ran"
+    except RuntimeError as e:
+        message = str(e)
+    unchanged = all(
+        np.array_equal(bits(call.values[k]), b)
+        for k, b in zip(("image", "normalization"), before)
+    )
+    os.write(write, json.dumps([message, unchanged]).encode())
+    os._exit(0)
+os.close(write)
+release.set()
+thread.join()
+status = os.waitpid(pid, 0)[1]
+child = json.loads(os.read(read, 9999).decode())
+print("RESULT", json.dumps(
+    {"fast": FAST, "first": first, "status": status, "child": child, "after": right()}
+))
+"""
+)
+
+
+def test_a_process_forked_during_a_gpu_call_raises(device, run_python):
+    """The child of a process that opened the device raises at once and
+    writes nothing; the parent's calls before and after are IR's bytes."""
+    result = _fresh(run_python, FORKED)
+    assert result["first"] is True and result["after"] is True
+    assert result["status"] == 0
+    message, unchanged = result["child"]
+    assert message.startswith("the CUDA device was opened before this process")
+    assert unchanged is True
+
+
+def _high_water():
+    """A CuPy memory hook: the high-water mark of the pool memory that the
+    hooked thread's allocations hold (bytes, rounded as the pool rounds)."""
+    from cupy.cuda import memory_hook
+
+    class HighWater(memory_hook.MemoryHook):
+        name = "dft_image_gpu_high_water"
+
+        def __init__(self):
+            self.live, self.used, self.high = {}, 0, 0
+
+        def malloc_postprocess(self, **kwargs):
+            self.live[kwargs["mem_ptr"]] = kwargs["mem_size"]
+            self.used += kwargs["mem_size"]
+            self.high = max(self.high, self.used)
+
+        def free_postprocess(self, **kwargs):
+            self.used -= self.live.pop(kwargs["mem_ptr"], 0)
+
+    return HighWater()
+
+
+def _memory_case():
+    """GD 11's size: 2 planes of 256 x 256 pixels, 3,000 samples (one
+    polarization, complex128, true w)."""
+    return cases.synth(
+        n_l=256,
+        n_m=256,
+        cell=1.0e-4,
+        n_time=30,
+        n_baseline=100,
+        n_pol=1,
+        m_time=2,
+        w="true",
+        turns=40.0,
+        seed=20261122,
+    )
+
+
+def _gd_device_bytes(run, c, nc, n_plane):
+    """GD §6's device memory of a call: the pixel list 20 P_b and sums
+    16 NC P_b of its largest band, the tile maxima 8 n_tiles, a plane's
+    samples once (32 + 8 c NC) N_plane (they fit), and per sample block,
+    twice, the phasors 16 (n_lb + n_m) S_B and the path bytes n_t S_B, with
+    GD's S_B the plan's samples per launch (``_block``)."""
+    r0, r1 = max(run.bands, key=lambda b: b[1] - b[0])
+    n_lb, n_ct = r1 - r0, gpu._column_tiles(run.n_m)[0]
+    p_b, n_t = n_lb * run.n_m, -(-n_lb // 4) * n_ct
+    n_tiles = -(-run.n_l // 4) * n_ct
+    s_b = run._block(r0, r1)
+    return (
+        (20 + 16 * nc) * p_b
+        + 8 * n_tiles
+        + (32 + 8 * c * nc) * n_plane
+        + 2 * (16 * (n_lb + run.n_m) + n_t) * s_b
+    )
+
+
+def _gd_host_bytes(run, c, nc, n_s, n_rows, n_vis_chan, n_pol):
+    """GD §6's host memory of a call, as amended by step 1 (one plane's sums,
+    16 B a chain and pixel): the stored samples (32 + 8 c NC_tot) N_s, the
+    collect temporaries 50 B x rows x n_vis_chan x n_pol (a row block <=
+    2^16), the normalization staging 16 B a valid entry, the pixel arrays
+    36 P, the write buffers 24 P_b, two pinned sample blocks 2 (32 + 16 NC)
+    S_B, and the plane's sums 16 NC_tot P."""
+    r0, r1 = max(run.bands, key=lambda b: b[1] - b[0])
+    p, p_b = run.n_l * run.n_m, (r1 - r0) * run.n_m
+    rows = min(n_rows, 1 << 16)
+    s_b = run._block(r0, r1)
+    return (
+        (32 + 8 * c * nc) * n_s
+        + 50 * rows * n_vis_chan * n_pol
+        + 16 * rows * n_vis_chan * n_pol
+        + 36 * p
+        + 24 * p_b
+        + 2 * (32 + 16 * nc) * s_b
+        + 16 * nc * p
+    )
+
+
+#: The launch plans of the memory test: the default (one band), 16 bands of
+#: 16 rows (a band's buffers are released before the next band's), and a
+#: block longer than any plane's samples (the launch buffers stay within them).
+MEMORY_PLANS = {
+    "default": {},
+    "bands_16": {"_band_rows": 16, "_block": 512},
+    "block_4096": {"_block": 4096},
+}
+
+
+@pytest.mark.parametrize("plan", list(MEMORY_PLANS))
+def test_the_memory_of_a_call_is_within_the_design(
+    device, fast, monkeypatch, request, plan
+):
+    """The pool's high-water mark <= ``_Run.need()`` <= GD §6's device
+    bytes, and the host's tracemalloc peak <= GD §6's host bytes (as
+    amended) + 512 B, for one 2 x 256 x 256 call of 3,000 samples (no
+    oracle at this size)."""
+    runs = []
+    prepare = gpu._Run.prepare
+
+    def keep(self):
+        runs.append(self)
+        return prepare(self)
+
+    monkeypatch.setattr(gpu._Run, "prepare", keep)
+    reports = _traced(monkeypatch)
+    function = gpu.bind("dft_image", gpu_min_size=0, **MEMORY_PLANS[plan])
+    _memory_case().run(function)  # compiles the kernels, outside the measurement
+    runs.clear()
+    reports.clear()
+    call = _memory_case()
+    hook = _high_water()
+    tracemalloc.start()
+    try:
+        with hook:
+            call.run(function)
+        host_peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    (run,) = runs
+    ((path, fields),) = reports
+    assert path == "gpu" and fields["samples"] == 3000 and fields["planes"] == 2
+    assert fields["chains"] == [1, 1]
+    assert fields["bands"] == (16 if plan == "bands_16" else 1)
+    need = run.need()
+    device_bound = _gd_device_bytes(run, c=2, nc=1, n_plane=1500)
+    host_bound = _gd_host_bytes(
+        run, c=2, nc=1, n_s=3000, n_rows=3000, n_vis_chan=1, n_pol=1
+    )
+    measured = dict(
+        device_high_water=hook.high,
+        device_need=need,
+        device_gd6=device_bound,
+        host_peak=host_peak,
+        host_gd6=host_bound,
+    )
+    for key, value in measured.items():
+        request.node.user_properties.append((key, value))  # in a junit XML
+    assert fields["device_bytes"] == need
+    assert 0 < hook.high <= need <= device_bound, measured
+    assert host_peak <= host_bound + 512, measured
+
+
+# ---------------------------------------------------------------------------------------------- concurrency (GD 12)
+def test_two_threads_at_once_give_the_serial_bytes(device, fast, monkeypatch):
+    names = ("planes_2x3", "pol6_repeated")
+    expected = {name: _ir(cases.case(name)) for name in names}
+    serial = {}
+    for name in names:
+        call = cases.case(name)
+        call.run(gpu.bind(call.entry, gpu_min_size=0))
+        serial[name] = _outputs(call)
+        assert _same(call, expected[name])
+    reports = _traced(monkeypatch)
+    barrier = threading.Barrier(len(names))
+    calls = {name: cases.case(name) for name in names}
+    errors = []
+
+    def work(call):
+        try:
+            barrier.wait(60)
+            call.run(gpu.bind(call.entry, gpu_min_size=0))
+        except BaseException as e:  # reported below
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(calls[n],)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    for name in names:
+        assert _same(calls[name], serial[name])
+    paths = sorted(p if p == "gpu" else f["reason"] for p, f in reports)
+    assert len(paths) == 2 and "gpu" in paths and set(paths) <= {"gpu", "device_busy"}
+
+
+def test_the_gil_is_released_while_the_host_waits(device, fast, monkeypatch):
+    """With a switch interval far longer than the call, the main thread runs
+    Python code while the calling thread waits for the device (its polls)."""
+    call = cases.synth(
+        n_l=128,
+        n_m=128,
+        cell=1.0e-4,
+        n_time=30,
+        n_baseline=100,
+        w="true",
+        turns=40.0,
+        seed=20261123,
+    )
+    function = gpu.bind(call.entry, gpu_min_size=0)
+    call.run(function)  # compiles the kernels
+    inside, done = threading.Event(), threading.Event()
+    sleep = time.sleep
+
+    def polled(seconds):
+        inside.set()
+        try:
+            sleep(seconds)
+        finally:
+            inside.clear()
+
+    monkeypatch.setattr(
+        gpu, "time", types.SimpleNamespace(perf_counter=time.perf_counter, sleep=polled)
+    )
+    errors = []
+
+    def work():
+        try:
+            call.run(function)
+        except BaseException as e:  # reported below
+            errors.append(e)
+        finally:
+            done.set()
+
+    seen = 0
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(30.0)
+    try:
+        worker = threading.Thread(target=work)
+        worker.start()
+        while not done.is_set():
+            seen += inside.is_set()
+            sleep(0.0005)
+        worker.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert errors == [] and seen > 0
+
+
+# ---------------------------------------------------------------------------------------------- trace (GD 13)
+#: GD §7.6's fields of a "gpu" line as amended (``mode`` for ``w1``, step 1's list).
+GPU_FIELDS = {
+    "mode",
+    "variant",
+    "samples",
+    "pixels",
+    "planes",
+    "chains",
+    "bands",
+    "launches",
+    "init_s",
+    "device_s",
+    "host_s",
+    "cpu_rows",
+    "cpu_s",
+    "cpu_path",
+    "device_bytes",
+}
+
+#: path or reason -> (case, options, with a device)
+TRACE = {
+    "gpu": ("planes_2x3", {"gpu_min_size": 0}, True),
+    "gpu_shared": ("planes_2x3", {"gpu_min_size": 0, "_share": 0.5}, True),
+    "floor": ("planes_2x3", {"gpu_min_size": 10**12}, False),
+    "fill": ("planes_2x3", {"gpu_min_size": 1}, False),
+    "fit": ("planes_2x3", {"gpu_min_size": 0, "gpu_memory_limit": 1}, True),
+    "device_busy": ("planes_2x3", {"gpu_min_size": 0}, True),
+    "resources": ("planes_2x3", {"gpu_min_size": 0}, True),
+    "args": ("l_list", {"gpu_min_size": 0}, False),
+    "overlap": ("image_aliases_weight", {"gpu_min_size": 0}, False),
+    "empty": ("n_l_zero", {"gpu_min_size": 0}, False),
+    "range": ("range_at", {"gpu_min_size": 0}, False),
+    "values": ("weight_inf", {"gpu_min_size": 0}, False),
+}
+
+
+@pytest.mark.parametrize("kind", list(TRACE))
+def test_the_trace_line_of_each_path(request, fast, monkeypatch, tmp_path, kind):
+    name, options, needs_device = TRACE[kind]
+    device = request.getfixturevalue("device") if needs_device else None
+    call = cases.case(name) if name in cases.CORPUS else cases.decline(name)[0]
+    if kind == "resources":
+        monkeypatch.setattr(fast, "_pack", lambda *a, **k: None)
+    target = gpu.bind(call.entry, **options)
+    with contextlib.ExitStack() as stack:
+        if kind == "device_busy":
+            stack.enter_context(_Held(device))
+        with np.errstate(all="ignore"):
+            _switch._call_traced(
+                str(tmp_path),
+                "dft_image",
+                call.entry,
+                "gpu",
+                target,
+                call.args,
+                call.kwargs,
+            )
+    ((line,),) = [p.read_text().splitlines() for p in tmp_path.glob("kernels-*.jsonl")]
+    record = json.loads(line)
+    assert record["kernel"] == "dft_image" and record["entry"] == call.entry
+    assert record["impl"] == "gpu" and record["error"] is None
+    assert "w1" not in record and "cpu_engine" not in json.dumps(record)
+    if kind.startswith("gpu"):
+        assert record["path"] == "gpu" and GPU_FIELDS <= set(record)
+        assert "reason" not in record and record["mode"] == gpu.BUILT_MODE
+        planes = int(np.count_nonzero(np.diff(_plane_start(call))))
+        assert record["samples"] == _kept(call) and record["planes"] == planes == 4
+        assert record["pixels"] == 120 and record["device_bytes"] > 0
+        assert record["launches"] > 0 and record["device_s"] > 0
+        shared = kind == "gpu_shared"
+        assert record["cpu_rows"] == (4 if shared else 0)
+        assert record["cpu_path"] == ("I" if shared else None)
+        assert (record["cpu_s"] > 0) == shared
+    elif kind in cases.REASONS:
+        assert record["path"] == "declined" and record["reason"] == kind
+        assert not GPU_FIELDS & set(record)
+    else:
+        assert record["path"] == "routed" and record["reason"] == kind
+        assert record["cpu_path"] == "I"
+        assert not (GPU_FIELDS - {"cpu_path"}) & set(record)
