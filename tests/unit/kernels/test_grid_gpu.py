@@ -58,17 +58,39 @@ the corpus's views included).
   its slice; complex64 visibilities are taken as they are, with ref1's bits
   (U3); a 512 x 512 x 2 call of 50,000 samples is the GPU's in its trace
   line; a busy device routes a call to ref1; the memory pool holds nothing
-  after a call; and the PTX of every grid and uv signature is exact.
+  after a call; and the PTX of every grid and uv signature (every support up
+  to ``S_MAX``, at each architecture) is exact.
+* The gridder's limits (sections 10.4, 10.5, 10.7-10.10; the same skips):
+  weights of every kind and complex64 narrowing to infinities and
+  subnormals run on the GPU with ref1's bits; the NaN rule (inf - inf in a
+  cell, a NaN in the kernel table, a NaN in the initial grid inside a
+  touched tile) reruns the whole call on ref1, which finds the caller's
+  arrays as they were (no copy back of the GPU's work), while NaNs outside
+  the touched tiles stay on the GPU with their bits; the transfer rule
+  (two samples at opposite corners of a 1024 x 1024 grid); the chunk plan
+  against the device memory (one ``Device.reclaim``, chunks shrunk to the
+  largest power of two that fits, else ``"does not fit"``), an allocation
+  that fails in chunk 2, a failing launch (nothing written) and a failing
+  copy back (its note); in subprocesses, ``CUPY_GPU_MEMORY_LIMIT`` of 64 MiB
+  (chunks) and 8 MiB (``"does not fit"``, logged once), a call that fits
+  only once a registered cache is evicted, the pool empty after each call,
+  the host's resident set after a first call, and a forked child; and the
+  host scratch (``tracemalloc``) and the pages of a fresh grid
+  (``/proc/self/pagemap``) within their bounds.
 """
 
 import itertools
 import json
 import logging
+import mmap
+import os
 import re
 import socket
 import sys
 import threading
+import tracemalloc
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -112,7 +134,7 @@ def default_floor(monkeypatch):
 def no_device_run(monkeypatch):
     """The device run fails the call if it is reached."""
 
-    def reached(call):
+    def reached(call, floor):
         raise AssertionError(f"the GPU ran {call.entry}")
 
     monkeypatch.setattr(gpu_grid, "_run", reached)
@@ -939,17 +961,19 @@ def test_a_call_the_gpu_takes_reaches_the_device_run_as_given(
 ):
     """The bound call holds the caller's own arrays (no conversion, no copy:
     complex64 visibilities stay complex64, U3), ``delta_lm``'s values as the
-    binding casts them, and the scalars; at the default floor nothing reaches
-    the device run."""
+    binding casts them, and the scalars, with the floor (0, which turns the
+    transfer rule off); at the default floor nothing reaches the device
+    run."""
     runs = []
-    monkeypatch.setattr(gpu_grid, "_run", runs.append)
+    monkeypatch.setattr(gpu_grid, "_run", lambda *run: runs.append(run))
     call = gc.base_call(
         entry, C64, C64 if entry != "anti_alias_grid_uv_sampling" else C128, 6
     )
     call.values["delta_lm"] = call.values["delta_lm"].astype(np.float32)
     call.values["interpolation"] = 2
     assert call.run(GPU[entry]) is None
-    (bound,) = runs
+    ((bound, floor),) = runs
+    assert floor == 0
     v = call.values
     assert bound.entry == entry
     for field, name in [
@@ -2107,15 +2131,26 @@ def test_the_grid_kernels_ptx_constants_mirror_the_host():
     assert gpu_grid.CHUNK_SAMPLES <= 2**gpu_grid._SAMPLE_BITS
 
 
-@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
-def test_the_grid_ptx_is_exact(arch):
+#: Every support that the GPU runs, in four parts of eight, at each
+#: architecture: every grid and uv sampling signature (grid-gpu 10.11).
+GRID_PTX = [
+    (arch, tuple(range(first, first + 8)))
+    for arch in ptx_audit.ARCHS
+    for first in range(1, gpu_grid.S_MAX + 1, 8)
+]
+
+
+@pytest.mark.parametrize(
+    "arch, supports", GRID_PTX, ids=[f"{a}-S{s[0]}-{s[-1]}" for a, s in GRID_PTX]
+)
+def test_the_grid_ptx_is_exact(arch, supports):
     """As the degrid's (``test_the_degrid_ptx_is_exact``), for every grid
-    and uv sampling signature of the supports ``PTX_SUPPORTS``: float adds
-    only ``add.rn.f32``, no ``.ftz``, ``fma``, ``mad`` or float ``abs``,
-    ``neg``, ``min`` or ``max``."""
+    and uv sampling signature of ``supports``: float adds only
+    ``add.rn.f32``, no ``.ftz``, ``fma``, ``mad`` or float ``abs``, ``neg``,
+    ``min`` or ``max``."""
     ptx = ptx_audit.module_ptx(
         "grid_exact",
-        _grid_signatures(PTX_SUPPORTS[arch]),
+        _grid_signatures(supports),
         arch,
         prelude="exact_fp.cuh",
     )
@@ -2123,3 +2158,819 @@ def test_the_grid_ptx_is_exact(arch):
     ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
     assert {"add.rn.f64", "mul.rn.f64", "add.rn.f32", "cvt.rn.f32.f64"} <= ops
     assert "cvt.f64.f32" in ops  # complex64 visibilities, widened exactly
+
+
+# ---------------------------------------------------------------- the gridder's limits
+#: The subprocesses import the corpus from the repository root, whatever the
+#: directory the session runs in.
+ROOT = str(Path(__file__).resolve().parents[3])
+PYTHONPATH = os.pathsep.join(filter(None, [ROOT, os.environ.get("PYTHONPATH")]))
+
+
+def _positive_table(support, oversampling):
+    """A kernel table of no zero (from 1 down to 0.25): every kernel value is
+    positive, so an infinite datum makes infinite words, never NaN ones."""
+    return np.linspace(1.0, 0.25, gc.table_length(support, oversampling, 1))
+
+
+#: Samples whose stencils (S = 7) share no cell, along a 64-cell grid.
+APART = [(8.0 * i - 28.0, (-1.0) ** i * 6.0 + 0.25 * i) for i in range(8)]
+
+
+def _weights_case():
+    """Weights 0, -0.0, NaN, +-inf, negative and subnormal, the two
+    polarizations differing, each sample alone in its cells, with a table of
+    no zero: +inf is polarization 0's only infinity and -inf polarization
+    1's, so the GPU makes no NaN (anti_alias_grid skips the NaN and zero
+    weights; uv sampling skips them too)."""
+    weight = np.array(
+        [
+            (0.0, -0.0),
+            (-0.0, 0.0),
+            (np.nan, 1.0),
+            (np.inf, 2.0),
+            (1.5, -np.inf),
+            (-1.5, -2.5),
+            (5e-324, 1.0),
+            (2.0, np.nan),
+        ]
+    ).reshape(1, 8, 1, 2)
+    return gc._edge(
+        "weights_on_gpu", APART, weight=weight, cgk_1D=_positive_table(7, 10)
+    )
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_weights_of_every_kind_run_on_the_gpu(on_gpu, entry, grid_dtype, vis_dtype):
+    """Zero, -0.0 and NaN weights add nothing; infinite ones make infinite
+    words and an infinite normalization of each sign; negative and
+    subnormal ones add their products: ref1's bits, on the GPU."""
+    case = _weights_case()
+    _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    assert _final(on_gpu)[0] == "gpu"
+    assert not _made_nan(case, entry, grid_dtype, vis_dtype, expected)
+    normalization = expected.values["normalization"][0, 0]
+    assert normalization[0] == np.inf and normalization[1] == -np.inf
+    assert np.isinf(_parts(expected.values["grid"])).any()
+
+
+def _narrowing_case():
+    """Products that a complex64 grid narrows to +-inf and to subnormals, on
+    a grid of -0.0, each sample alone in its cells: anti_alias_grid's data
+    of +-3e38 (complex64 visibilities hold them) and 1e-41 times weights of
+    1.5, uv sampling's weights of +-4.5e38 and 1.5e-41."""
+    scale = np.array([3e38, -3e38, 1e-41, -1e-41, 1.0, 2e-45, 3e38, 1e-41])
+    vis = np.repeat(scale * (1 - 0.5j), 2).reshape(1, 8, 1, 2)
+    weight = np.full((1, 8, 1, 2), 1.5)
+    case = gc._edge("narrowing", APART, vis=vis, weight=weight)
+    case.grid[...] = complex(-0.0, -0.0)
+    return case
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_complex64_narrowing_to_infinities_and_subnormals_runs_on_the_gpu(
+    on_gpu, entry, grid_dtype, vis_dtype
+):
+    """A complex64 grid's words become +-inf and subnormal (no NaN, so the
+    GPU runs the call) with ref1's bits; a complex128 grid's stay finite."""
+    case = _narrowing_case()
+    if entry == "anti_alias_grid_uv_sampling":
+        case.weight = (1.5 * case.vis.real).copy()
+    _, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    assert _final(on_gpu)[0] == "gpu"
+    words = _parts(expected.values["grid"])
+    tiny = np.finfo(np.float32).tiny
+    if grid_dtype == C64:
+        assert np.isposinf(words).any() and np.isneginf(words).any()
+        assert ((np.abs(words) < tiny) & (words != 0)).any()
+    else:
+        assert np.isfinite(words).all()
+
+
+@pytest.fixture
+def copies(device, monkeypatch):
+    """The 2-D copies of the calls (``memcpy2DAsync``: the box up, the
+    write-back down), as ``(kind, dst, dpitch, src, spitch, width,
+    height)``."""
+    runtime, seen = device.cp.cuda.runtime, []
+    copy = runtime.memcpy2DAsync
+
+    def spy(dst, dpitch, src, spitch, width, height, kind, stream):
+        seen.append((kind, dst, dpitch, src, spitch, width, height))
+        return copy(dst, dpitch, src, spitch, width, height, kind, stream)
+
+    monkeypatch.setattr(runtime, "memcpy2DAsync", spy)
+    return seen
+
+
+def _down(copies, device):
+    """The device-to-host copies among ``copies``."""
+    return [c for c in copies if c[0] == device.cp.cuda.runtime.memcpyDeviceToHost]
+
+
+@pytest.fixture
+def cpu_saw(monkeypatch):
+    """What the CPU path found: per call that it ran, ``(name, grid,
+    normalization)``, copies of the caller's two written arrays as they were
+    when it started."""
+    seen = []
+
+    def spy(kernel, entry, name):
+        function = impl(kernel, entry, name)
+
+        def run(*args, **kwargs):
+            seen.append((name, args[0].copy(), args[1].copy()))
+            return function(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(gpu_grid, "impl", spy)
+    return seen
+
+
+def _nan_rule_case(kind, entry="anti_alias_grid"):
+    """Two samples at one position (cell 32, 32 of a 64 x 64 grid, S = 7) and
+    two further out (centres 42, 39 and 38, 45), with a table of no zero;
+    ``kind`` makes ref1 write a NaN: ``"inf - inf"`` (data of +inf and -inf,
+    or uv sampling's weights, in the same cells), ``"table"`` (NaN table
+    values that every stencil reads), ``"grid"`` (a NaN in the initial grid
+    at the first stencil's centre) or ``"grid, untouched cell"`` (one at
+    cell 28, 28, in a tile that the first stencil touches but in no
+    stencil; the real part, the uv sampling's word); any other ``kind`` none.
+    The box spans rows 24 to 47 and columns 28 to 51."""
+    case = gc._edge(
+        f"nan_rule {kind}",
+        [(0.3, -0.2), (0.3, -0.2), (10.25, 6.5), (5.5, 12.75)],
+        cgk_1D=_positive_table(7, 10),
+    )
+    if kind == "inf - inf" and entry == "anti_alias_grid":
+        case.vis[0, :2, 0, 0] = (complex(np.inf, 1.0), complex(-np.inf, 1.0))
+    elif kind == "inf - inf":
+        case.weight[0, :2, 0, 0] = (np.inf, -np.inf)
+    elif kind == "table":
+        case.cgk_1D[10:20] = np.nan
+    elif kind == "grid":
+        case.grid[0, 0, 0, 32, 32] = complex(np.nan, 1.0)
+    elif kind == "grid, untouched cell":
+        case.grid[0, 0, 1, 28, 28] = complex(np.nan, 2.0)
+    return case
+
+
+NAN_RULE = ["inf - inf", "table", "grid", "grid, untouched cell"]
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+@pytest.mark.parametrize("kind", NAN_RULE)
+def test_a_nan_reruns_the_whole_call_on_ref1_with_nothing_written_first(
+    on_gpu, copies, cpu_saw, device, kind, entry, grid_dtype, vis_dtype
+):
+    """The NaN rule: ``"routed"``/``"nan"``, ref1's bits, and ref1 found the
+    caller's grid and normalization as they were: the GPU copied nothing
+    back."""
+    case = _nan_rule_case(kind, entry)
+    call, expected = _check_grid(case, entry, grid_dtype, vis_dtype, 6)
+    assert _final(on_gpu) == ("routed", {"reason": "nan", "cpu_path": "ref1"})
+    written = [expected.values[name] for name in gc.WRITTEN[entry]]
+    assert any(np.isnan(_parts(array)).any() for array in written)
+    assert _down(copies, device) == []
+    before = case.call(entry, grid_dtype, vis_dtype).values
+    ((name, grid, normalization),) = cpu_saw
+    assert name == "ref1" and gc.same_bits(grid, before["grid"])
+    assert gc.same_bits(normalization, before["normalization"])
+
+
+#: NaNs of a NaN rule case's grid outside every touched tile: (polarization,
+#: u, v) outside the box, in the box beside the runs, and in a run (in a
+#: tile of its band that no stencil touches), with their bits (a signalling
+#: NaN and a negative one with payloads) as complex128 and complex64 parts.
+OUTSIDE = [(0, 5, 5), (1, 26, 50), (0, 25, 30)]
+NAN_BITS = {
+    C128: (0x7FF0000000000123, 0xFFF8000000000042),
+    C64: (0x7F800123, 0xFFC00042),
+}
+
+
+@pytest.mark.parametrize("entry, grid_dtype, vis_dtype", GRID_PAIRS, ids=GRID_IDS)
+def test_nans_outside_the_touched_tiles_stay_on_the_gpu(
+    on_gpu, copies, device, entry, grid_dtype, vis_dtype
+):
+    """They are neither read by a work item nor copied back except as the
+    box holds them: path ``"gpu"``, every word ref1's, the NaNs' bits too."""
+    case = _nan_rule_case("none")
+    calls = [case.call(entry, grid_dtype, vis_dtype, t) for t in (6, 1)]
+    for call in calls:
+        parts = call.values["grid"].view(gc.bits(call.values["grid"]).dtype)
+        for (p, u, v), bits in zip(OUTSIDE, itertools.cycle(NAN_BITS[grid_dtype])):
+            parts[0, 0, p, u, 2 * v : 2 * v + 2] = bits
+    got, expected = calls
+    assert got.run(impl("grid", entry, "gpu")) is None
+    expected.run(REF1[entry])
+    assert _final(on_gpu)[0] == "gpu"
+    _assert_written(entry, got, expected)
+    grid = expected.values["grid"]
+    assert all(np.isnan(grid[0, 0, p, u, v].real) for p, u, v in OUTSIDE)
+    assert _down(copies, device)  # the runs
+
+
+def _corners(m=1024):
+    """Two samples at opposite corners of an m x m grid (S = 7, one
+    polarization): the box is nearly the whole grid, for 98 stencil
+    updates."""
+    half = m // 2
+    return gc._edge(
+        "corners",
+        [(8.0 - half, 8.0 - half), (half - 9.0, half - 9.0)],
+        plane=(m, m),
+        n_pol=1,
+    )
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_box_that_costs_more_to_copy_than_the_gpu_saves_is_routed(
+    device, no_fast, reports, monkeypatch, entry
+):
+    """The transfer rule: at a floor of 1 the two corner samples run on the
+    CPU path (``"transfer"``), a compact call of 2,000 samples on the same
+    grid on the GPU; at a floor of 0 the corners run on the GPU too. The
+    CPU path's bits (ref1, or the reference for the degrid) every time."""
+    oracle = REF1[entry] if entry in GRID_ENTRIES else REFERENCE[entry]
+    rng = np.random.default_rng(1024)
+    compact = gc._edge(
+        "compact", rng.uniform(-3.0, 3.0, (2000, 2)), plane=(1024, 1024), n_pol=1
+    )
+    for floor, case, path in (
+        ("1", _corners(), ("routed", "transfer")),
+        ("1", compact, ("gpu", None)),
+        ("0", _corners(), ("gpu", None)),
+    ):
+        monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, floor)
+        call, expected = case.call(entry, threads=6), case.call(entry)
+        assert call.run(impl("grid", entry, "gpu")) is None
+        expected.run(oracle)
+        _assert_written(entry, call, expected)
+        got, fields = _final(reports)
+        assert (got, fields.get("reason")) == path
+        if path[0] == "routed":
+            assert fields["cpu_path"] == ("ref1" if entry in GRID_ENTRIES else "ref")
+        elif case is not compact:
+            assert fields["box_bytes"] >= (1024 - 16) ** 2 * 16
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_an_allocation_that_fails_before_the_write_back_reruns_the_call(
+    on_gpu, copies, cpu_saw, small_chunks, monkeypatch, device, entry
+):
+    """An ``OutOfMemoryError`` in chunk 2 of 5: ``"does not fit"``, and ref1
+    runs the whole call on the caller's arrays as they were."""
+    chunk, calls = gpu_grid._Gridder._chunk, []
+
+    def failing(self, *args):
+        calls.append(args[1])
+        if len(calls) == 3:
+            raise device.cp.cuda.memory.OutOfMemoryError(2**40, 0)
+        return chunk(self, *args)
+
+    monkeypatch.setattr(gpu_grid._Gridder, "_chunk", failing)
+    case = _five_chunks(nan=False)
+    _check_grid(case, entry, C128, C64 if entry == "anti_alias_grid" else C128, 1)
+    assert _final(on_gpu) == ("routed", {"reason": "does not fit", "cpu_path": "ref1"})
+    assert calls == [0, 1024, 2048] and _down(copies, device) == []
+    before = case.call(entry).values
+    ((name, grid, normalization),) = cpu_saw
+    assert name == "ref1" and gc.same_bits(grid, before["grid"])
+    assert gc.same_bits(normalization, before["normalization"])
+
+
+#: Budgets of the gridder's chunk plan, and the chunks of 5,120 rows they give.
+GRID_BUDGETS = {
+    "one chunk": 1,
+    "after reclaim": 1,
+    "2048 rows": 3,
+    "1024 rows": 5,
+    "none": None,
+}
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+@pytest.mark.parametrize("budget", list(GRID_BUDGETS))
+def test_the_gridders_chunk_plan_fits_the_device_memory(
+    on_gpu, resolved, monkeypatch, device, budget, entry
+):
+    """``Device.available`` made to report a budget (from the plan's own
+    counts of the call's bytes and of a chunk's): the whole call in one chunk
+    (its uvw kept from the extents pass) when it fits; one
+    ``Device.reclaim`` when it does not, then the largest power-of-two chunk
+    of samples down to ``MIN_CHUNK_SAMPLES`` that fits (2,048 rows when that
+    is the most; 1,024, the least); else routed. ref1's bits every time."""
+    monkeypatch.setattr(gpu_grid, "MIN_CHUNK_SAMPLES", 2**10)
+    case = _five_chunks(nan=False)  # 5,120 rows of one channel
+    plan, counts = gpu_grid._Device.plan, {}
+
+    def counting(self, call_bytes):
+        counts.setdefault("call", call_bytes)
+        counts.setdefault("resident", self._chunk_bytes(self.rows))
+        for rows in (1024, 2048):
+            counts.setdefault(rows, self._chunk_bytes(rows))
+        return plan(self, call_bytes)
+
+    monkeypatch.setattr(gpu_grid._Device, "plan", counting)
+    _check_grid(case, entry, C128, C128, 1)
+    whole = counts["resident"] + gpu_grid._aligned(5120 * 24)  # and its uvw
+    before, after = {
+        "one chunk": (counts["call"] + counts["resident"], None),
+        "after reclaim": (0, counts["call"] + whole),
+        "2048 rows": (counts["call"] + counts[2048], None),
+        "1024 rows": (counts["call"] + counts[1024], None),
+        "none": (0, None),
+    }[budget]
+    reclaims = []
+
+    def reclaim():
+        reclaims.append(1)
+        return after is not None
+
+    def available():
+        return (after if reclaims and after is not None else before), 0
+
+    monkeypatch.setattr(device, "available", available)
+    monkeypatch.setattr(device, "reclaim", reclaim)
+    on_gpu.clear()
+    resolved.clear()
+    _check_grid(case, entry, C128, C128, 1)
+    path, fields = _final(on_gpu)
+    if budget == "none":
+        assert (path, fields) == (
+            "routed",
+            {"reason": "does not fit", "cpu_path": "ref1"},
+        )
+    else:
+        assert path == "gpu" and "reason" not in fields
+        assert fields["chunks"] == GRID_BUDGETS[budget]
+    assert len(reclaims) == (0 if budget == "one chunk" else 1)
+    assert [name for _, name, _, _ in resolved] == (
+        ["ref1"] if budget == "none" else []
+    )
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+@pytest.mark.parametrize("launch", ["extents", "tiles of chunk 1"])
+def test_a_failing_launch_raises_having_written_nothing(
+    on_gpu, copies, small_chunks, monkeypatch, device, entry, launch
+):
+    """A CUDA error at the extents pass's first launch, or at chunk 1's
+    first tile launch (of 5 chunks): ``RuntimeError`` with its note, grid
+    and normalization unchanged, no device memory kept while the exception
+    is, and the next call is right."""
+    real, tiles = gpu_grid._launch, []
+
+    def failing(kernel, blocks, args, threads=gpu_grid._THREADS):
+        if threads == gpu_grid._WARP:
+            tiles.append(blocks)
+        if launch == "extents" or len(tiles) == 2:
+            raise device.errors[1](700)
+        real(kernel, blocks, args, threads)
+
+    monkeypatch.setattr(gpu_grid, "_launch", failing)
+    case = _five_chunks(nan=False)
+    call, used = case.call(entry), device.pool.used_bytes()
+    with pytest.raises(RuntimeError, match="grid=gpu: CUDA error") as raised:
+        call.run(impl("grid", entry, "gpu"))
+    assert f"grid=gpu: {entry} wrote nothing" in "".join(raised.value.__notes__)
+    assert len(tiles) == (0 if launch == "extents" else 2)
+    _assert_written(entry, call, case.call(entry))
+    assert device.pool.used_bytes() == used and device.pool.free_bytes() == 0
+    assert _down(copies, device) == []
+    monkeypatch.setattr(gpu_grid, "_launch", real)
+    _check_grid(case, entry, C128, C128, 1)
+    assert _final(on_gpu)[0] == "gpu"
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_a_copy_back_that_fails_part_way_says_so(on_gpu, monkeypatch, device, entry):
+    """The third of the write-back's copies fails: ``RuntimeError`` whose note
+    says that part of grid may be written; the normalization is unchanged
+    (committed last), every grid word is its initial one or ref1's, and the
+    next call is right."""
+    runtime = device.cp.cuda.runtime
+    copy, downs = runtime.memcpy2DAsync, []
+
+    def failing(dst, dpitch, src, spitch, width, height, kind, stream):
+        if kind == runtime.memcpyDeviceToHost:
+            downs.append(height)
+            if len(downs) == 3:
+                raise device.errors[0](1)
+        return copy(dst, dpitch, src, spitch, width, height, kind, stream)
+
+    monkeypatch.setattr(runtime, "memcpy2DAsync", failing)
+    case = _big_case()
+    call, used = case.call(entry), device.pool.used_bytes()
+    expected = case.call(entry)
+    expected.run(REF1[entry])
+    with pytest.raises(RuntimeError, match="grid=gpu: CUDA error") as raised:
+        call.run(impl("grid", entry, "gpu"))
+    assert any(
+        "part of grid may be written, normalization is unchanged" in n
+        for n in raised.value.__notes__
+    )
+    before = case.call(entry).values
+    assert gc.same_bits(call.values["normalization"], before["normalization"])
+    got, initial, final = (
+        gc.bits(a)
+        for a in (call.values["grid"], before["grid"], expected.values["grid"])
+    )
+    assert ((got == initial) | (got == final)).all() and (got != initial).any()
+    assert device.pool.used_bytes() == used and device.pool.free_bytes() == 0
+    monkeypatch.setattr(runtime, "memcpy2DAsync", copy)
+    _check_grid(case, entry, C128, C128, 1)
+    assert _final(on_gpu)[0] == "gpu"
+
+
+#: The subprocesses' call: 512 x 512 x 2 of one time and one channel plane,
+#: 12,500 rows of 4 channels (50,000 samples) spread over the grid,
+#: support ``S``.
+PLANE_CASE = """
+import json, logging, os, sys
+import numpy as np
+from astroviper._kernels import impl
+from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import grid as gg
+from tests.unit.kernels import grid_cases as gc
+
+sys.modules[gg.FAST_EXTENSION] = None  # the CPU path without grid=fast
+reports, logged = [], []
+gg.report_path = lambda kernel, path, **fields: reports.append((path, fields))
+logging.getLogger("astroviper.kernels").addHandler(
+    type("H", (logging.Handler,), {"emit": lambda self, r: logged.append(r.getMessage())})()
+)
+
+
+def plane_case(support, rows=(10, 1250, 4, 2)):
+    case = gc.random_case(64, "base", support=support, oversampling=100, interpolation=1,
+                          plane=(512, 512), rows=rows, arange_pols=True)
+    case.grid = np.ascontiguousarray(case.grid[:1, :1])
+    case.normalization = np.ascontiguousarray(case.normalization[:1, :1])
+    case.time_map[:] = 0
+    case.frequency_map[:] = 0
+    return case
+
+
+def run(case, entry, *dtypes):
+    want = case.call(entry, *dtypes)
+    want.run(impl("grid", entry, "ref" if entry == "anti_alias_degrid" else "ref1"))
+    got = case.call(entry, *dtypes, threads=6)
+    got.run(getattr(gg, entry))
+    path, fields = reports[-1]
+    device = _runtime.require_device()
+    return {
+        "path": path, "reason": fields.get("reason"), "cpu_path": fields.get("cpu_path"),
+        "chunks": fields.get("chunks"),
+        "same": all(gc.same_bits(got.values[n], want.values[n]) for n in gc.WRITTEN[entry]),
+        "used": device.pool.used_bytes(), "free": device.pool.free_bytes(),
+    }
+"""
+
+LIMITED = (
+    PLANE_CASE
+    + """
+gg.MIN_CHUNK_SAMPLES = 2**12  # the test's calls have 50,000 samples
+case = plane_case(32)
+out = {entry: run(case, entry) for entry in gc.ENTRIES}
+out["logged"] = [m for m in logged if "does not fit" in m]
+print("RESULT", json.dumps(out))
+"""
+)
+
+
+@pytest.mark.parametrize("limit", [64 * 2**20, 8 * 2**20])
+def test_the_device_memory_limit_shrinks_the_chunks_or_routes(
+    device, run_python, limit
+):
+    """Under ``CUPY_GPU_MEMORY_LIMIT`` (a subprocess; ``MIN_CHUNK_SAMPLES``
+    lowered to 2**12 for its 50,000 samples): at 64 MiB the grid and uv calls
+    (support 32, about 1.9 kB of device memory a sample beside an 8 MiB box)
+    run on the GPU in chunks, the degrid in one; at 8 MiB the box does not
+    fit, and the three calls run on the CPU path (``"does not fit"``, logged
+    once). The CPU path's bits, and the pool empty after every call."""
+    out = run_python(
+        "-c",
+        LIMITED,
+        CUPY_GPU_MEMORY_LIMIT=str(limit),
+        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
+        PYTHONPATH=PYTHONPATH,
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    logged = result.pop("logged")
+    for entry, got in result.items():
+        assert got["same"] is True and got["used"] == got["free"] == 0, (entry, got)
+        if limit == 8 * 2**20:
+            assert (got["path"], got["reason"]) == ("routed", "does not fit"), got
+        elif entry in GRID_ENTRIES:
+            assert got["path"] == "gpu" and got["chunks"] > 1, (entry, got)
+        else:
+            assert got["path"] == "gpu" and got["chunks"] == 1, got
+    assert len(logged) == (1 if limit == 8 * 2**20 else 0), logged
+
+
+EVICTS = (
+    PLANE_CASE
+    + """
+device = _runtime.require_device()
+case = plane_case(13, rows=(4, 1250, 4, 2))  # 20,000 samples
+needs = []
+plan = gg._Device.plan
+def counting(self, call_bytes):
+    rows = plan(self, call_bytes)
+    if rows is not None:
+        needs.append(device.pool.used_bytes() + call_bytes + self._chunk_bytes(rows))
+    return rows
+gg._Device.plan = counting
+out = {"alone": run(case, "anti_alias_grid")}  # what the call needs on its own
+need, cache = max(needs), 32 * 2**20
+kept = {"array": device.cp.zeros(cache, np.uint8)}  # a kernel's cache of 32 MiB
+device.pool.set_limit(size=need + cache // 2)  # the call fits without it, not beside it
+_runtime.register_cache("test", lambda: False)  # a cache that keeps its memory
+out["kept"] = run(case, "anti_alias_grid")
+out["kept"]["used"] -= cache
+_runtime.register_cache("test", lambda: kept.pop("array", None) is not None)
+out["evicted"] = run(case, "anti_alias_grid")
+out["held"] = sorted(kept)
+print("RESULT", json.dumps(out))
+"""
+)
+
+
+def test_a_call_that_fits_once_a_registered_cache_is_evicted_runs(device, run_python):
+    """A cache of 32 MiB (registered with ``_runtime.register_cache``) under
+    a limit that holds the call only without it: a cache that keeps its
+    memory leaves the call to the CPU path (``"does not fit"``); one that
+    gives it up lets the call run on the GPU, ref1's bits, and the pool
+    holds nothing afterwards."""
+    out = run_python(
+        "-c",
+        EVICTS,
+        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
+        PYTHONPATH=PYTHONPATH,
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result["alone"]["path"] == "gpu" and result["alone"]["chunks"] == 1
+    kept, evicted = result["kept"], result["evicted"]
+    assert (kept["path"], kept["reason"], kept["same"]) == (
+        "routed",
+        "does not fit",
+        True,
+    )
+    assert (evicted["path"], evicted["chunks"], evicted["same"]) == ("gpu", 1, True)
+    assert result["held"] == [] and evicted["used"] == evicted["free"] == 0
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_the_host_scratch_stays_within_its_bound(
+    on_gpu, monkeypatch, entry, record_testsuite_property
+):
+    """``tracemalloc``'s peak of a call (after a first call of its signature)
+    is within grid-gpu 6.2's bound plus 1 MiB: 8 * FOLD_PIECE + 8 *
+    |normalization| + 16 C + 4 (n_time + n_chan) + 8 Q P + 56 bytes a
+    non-empty tile of a chunk (recorded as a property of the junit file)."""
+    case = _big_case()
+    _check_grid(case, entry, C128, C128, 1)
+    tiles, items = [], gpu_grid._Gridder._items
+
+    def counting(self, starts, chunk_tiles):
+        tiles.append(chunk_tiles.size)
+        return items(self, starts, chunk_tiles)
+
+    monkeypatch.setattr(gpu_grid._Gridder, "_items", counting)
+    call = case.call(entry)
+    tracemalloc.start()
+    try:
+        assert call.run(impl("grid", entry, "gpu")) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert _final(on_gpu)[0] == "gpu"
+    n_time, _, n_chan, n_pol = case.vis.shape
+    groups = np.unique(case.time_map).size * np.unique(case.frequency_map).size
+    bound = 8 * gpu_grid.FOLD_PIECE + 8 * case.normalization.size + 16 * n_chan
+    bound += 4 * (n_time + n_chan) + 8 * groups * n_pol + 56 * max(tiles)
+    scratch = {"peak": peak, "bound": bound, "tiles": max(tiles)}
+    record_testsuite_property(f"{entry} host_scratch", json.dumps(scratch))
+    assert peak <= bound + 2**20, scratch
+
+
+def _fresh(shape, dtype):
+    """An array of fresh pages: an anonymous private mapping, never touched
+    (``np.zeros`` may reuse pages that the process has used)."""
+    nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+    pages = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    return np.frombuffer(pages, dtype).reshape(shape)
+
+
+def _pagemap(array):
+    """Per page of ``array``'s (page-aligned) buffer, from
+    ``/proc/self/pagemap``: ``(present, exclusive)``. Reading a fresh page
+    maps the shared zero page, which is present but not exclusive (and not
+    resident); a page written is committed: present and exclusive."""
+    page, address = mmap.PAGESIZE, array.ctypes.data
+    assert address % page == 0 and array.nbytes % page == 0
+    with open("/proc/self/pagemap", "rb") as f:
+        f.seek(8 * (address // page))
+        words = np.frombuffer(f.read(8 * (array.nbytes // page)), np.uint64)
+    return (words >> 63 & 1).astype(bool), (words >> 56 & 1).astype(bool)
+
+
+def _touched_pages(array, copies, at):
+    """The pages of ``array``'s buffer that the 2-D copies reach, at their
+    destination (``at`` 1) or their source (3)."""
+    page, base = mmap.PAGESIZE, array.ctypes.data
+    mask = np.zeros(array.nbytes // page, bool)
+    for copy in copies:
+        start, pitch, width, height = copy[at], copy[at + 1], copy[5], copy[6]
+        if not base <= start < base + array.nbytes:
+            continue
+        for r in range(height):
+            first = start + r * pitch - base
+            mask[first // page : (first + width - 1) // page + 1] = True
+    return mask
+
+
+def _resident():
+    with open("/proc/self/status") as f:
+        return next(
+            int(line.split()[1]) * 1024 for line in f if line.startswith("VmRSS:")
+        )
+
+
+def _plane_case(support=13, rows=(10, 1250, 4, 2), seed=64):
+    """The subprocesses' call (``PLANE_CASE``): 512 x 512 x 2 of one time and
+    one channel plane, ``rows`` spread over the grid."""
+    case = gc.random_case(
+        seed,
+        "base",
+        support=support,
+        oversampling=100,
+        interpolation=1,
+        plane=(512, 512),
+        rows=rows,
+        arange_pols=True,
+    )
+    case.grid = np.ascontiguousarray(case.grid[:1, :1])
+    case.normalization = np.ascontiguousarray(case.normalization[:1, :1])
+    case.time_map[:] = 0
+    case.frequency_map[:] = 0
+    return case
+
+
+@pytest.mark.parametrize("entry", GRID_ENTRIES)
+def test_a_fresh_grid_commits_only_the_pages_of_the_runs(
+    on_gpu, copies, device, entry, record_testsuite_property
+):
+    """On a fresh 512 x 512 x 2 grid: the box's copy up commits no page
+    (those of the box are at most the shared zero page), the write-back's
+    runs commit theirs, the pages outside the box stay non-present, and the
+    pages committed are at most 1.15 times ref1's on a fresh grid of its own,
+    for 50,000 samples and for 300 spread over the grid; for two clusters of
+    1,000 (whose box holds untouched cells between them) at most 2.1 times
+    (grid-gpu 6.3, isolated stencils). Recorded as properties of the junit
+    file: ``host_page_ratio``, both counts and the resident-set growths."""
+    rng = np.random.default_rng(300)
+    centres = np.repeat([[-150.0], [150.0]], 1000, axis=0)
+    uv = centres + rng.uniform(-20.0, 20.0, (2000, 2))
+    clusters = gc._edge("clusters", uv, support=13, oversampling=100, plane=(512, 512))
+    for label, case, most in (
+        ("", _plane_case(), 1.15),
+        ("sparse_", _plane_case(rows=(1, 300, 1, 2)), 1.15),
+        ("clusters_", clusters, 2.1),
+    ):
+        counts = {}
+        for name in ("gpu", "ref1"):
+            call = case.call(entry, threads=6 if name == "gpu" else 1)
+            call.values["grid"] = _fresh(call.values["grid"].shape, C128)
+            copies.clear()
+            resident = _resident()
+            assert call.run(impl("grid", entry, name)) is None
+            counts[f"{name}_rss"] = _resident() - resident
+            present, exclusive = _pagemap(call.values["grid"])
+            counts[name] = int(exclusive.sum())
+            if name == "gpu":
+                assert _final(on_gpu)[0] == "gpu"
+                runs = _touched_pages(call.values["grid"], _down(copies, device), 1)
+                box = _touched_pages(call.values["grid"], copies, 3)
+                assert np.array_equal(exclusive, runs) and not (runs & ~box).any()
+                assert not present[~box].any()
+                counts["box"], counts["read"] = int(box.sum()), int((box & ~runs).sum())
+                # the clusters' box: pages read only, and pages outside it
+                if label == "clusters_":
+                    assert counts["read"] > 0 and (~box).any()
+                got = call
+        expected = case.call(entry)
+        expected.values["grid"] = np.zeros_like(case.grid)
+        expected.run(REF1[entry])
+        _assert_written(entry, got, expected)
+        ratio = counts["gpu"] / counts["ref1"]
+        record_testsuite_property(f"{entry} {label}host_page_ratio", f"{ratio:.4f}")
+        record_testsuite_property(f"{entry} {label}host_pages", json.dumps(counts))
+        assert ratio <= most, (label, counts)
+
+
+MEMORY = (
+    PLANE_CASE
+    + """
+def status(field):
+    with open("/proc/self/status") as f:
+        return next(int(line.split()[1]) * 1024 for line in f if line.startswith(field))
+
+
+case = plane_case(13)
+out = {}
+for entry in gc.ENTRIES:
+    case.call(entry).run(getattr(gg, entry))  # the first call of the signature
+    call = case.call(entry)
+    inputs = sum(a.nbytes for a in call.arrays().values())
+    with open("/proc/self/clear_refs", "w") as f:
+        f.write("5")  # the peak resident set is now the current one
+    base = status("VmRSS:")
+    call.run(getattr(gg, entry))
+    out[entry] = {"inputs": inputs, "growth": status("VmHWM:") - base, "path": reports[-1][0]}
+print("RESULT", json.dumps(out))
+"""
+)
+
+
+def test_the_resident_set_stays_within_the_inputs(
+    device, run_python, record_testsuite_property
+):
+    """After a first call of the signature (what the prewarm does), a call
+    of the 512 x 512 x 2 case grows the peak resident set by at most 10 % of
+    its inputs (their pages, the grid's runs included, are resident: the
+    grid holds random values), on the GPU (a subprocess; recorded as a
+    property of the junit file)."""
+    out = run_python(
+        "-c", MEMORY, ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0", PYTHONPATH=PYTHONPATH
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    record_testsuite_property("resident_set_growth", json.dumps(result))
+    for entry, got in result.items():
+        assert got["path"] == "gpu", (entry, got)
+        assert got["growth"] <= 0.1 * got["inputs"], (entry, got)
+
+
+FORKED = """
+import json, os, signal, sys
+from astroviper._kernels import impl
+from astroviper._kernels.gpu import grid as gg
+from tests.unit.kernels import grid_cases as gc
+
+sys.modules[gg.FAST_EXTENSION] = None
+os.environ[gg.MIN_UPDATES_ENV] = "0"
+case = gc.edge_case("edges")
+
+
+def right():
+    same = []
+    for entry in gc.ENTRIES:
+        want = case.call(entry)
+        want.run(impl("grid", entry, "ref" if entry == "anti_alias_degrid" else "ref1"))
+        got = case.call(entry, threads=6)
+        got.run(getattr(gg, entry))
+        same.append(all(gc.same_bits(got.values[n], want.values[n]) for n in gc.WRITTEN[entry]))
+    return same
+
+
+first = right()  # the parent opens the device
+read, write = os.pipe()
+pid = os.fork()
+if pid == 0:
+    signal.alarm(60)
+    child = []
+    for entry in gc.ENTRIES:
+        call = case.call(entry)
+        before = {n: call.values[n].copy() for n in gc.WRITTEN[entry]}
+        try:
+            call.run(getattr(gg, entry))
+            child.append("ran")
+        except RuntimeError as e:
+            same = all(gc.same_bits(call.values[n], before[n]) for n in before)
+            child.append(str(e) + ("" if same else " (written)"))
+    os.write(write, json.dumps(child).encode())
+    os._exit(0)
+os.close(write)
+status = os.waitpid(pid, 0)[1]
+child = json.loads(os.read(read, 1 << 16).decode())
+print("RESULT", json.dumps({"first": first, "status": status, "child": child, "after": right()}))
+"""
+
+
+def test_a_forked_child_raises_at_its_first_gpu_call(device, run_python):
+    """A process forked after its parent opened the device raises
+    ``RuntimeError`` at each entry's first call that would run on the GPU,
+    having written nothing; the parent's calls stay right."""
+    out = run_python(
+        "-W", "ignore::DeprecationWarning", "-c", FORKED, PYTHONPATH=PYTHONPATH
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result["first"] == result["after"] == [True] * 3 and result["status"] == 0
+    assert all(
+        m.startswith("the CUDA device was opened before this process was forked")
+        and not m.endswith("(written)")
+        for m in result["child"]
+    ), result["child"]

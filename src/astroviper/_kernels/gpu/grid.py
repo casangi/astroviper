@@ -111,10 +111,11 @@ as given grids reproducibly from end to end.
 ``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``
     The floor (default ``DEFAULT_MIN_UPDATES``, provisional until it is
     calibrated against ``grid=fast``): calls of fewer stencil updates run on
-    the CPU path; 0 sends every call that the GPU can take to the GPU. Any
-    other value than a count >= 0 raises ``ValueError`` at every call. The
-    kernels plugin (``tests/kernels_plugin.py``) sets it to 0 for a
-    ``grid=gpu`` session, so that the tests' small calls run on the GPU.
+    the CPU path; 0 sends every call that the GPU can take to the GPU (the
+    transfer rule too is then off). Any other value than a count >= 0
+    raises ``ValueError`` at every call. The kernels plugin
+    (``tests/kernels_plugin.py``) sets it to 0 for a ``grid=gpu`` session,
+    so that the tests' small calls run on the GPU.
 
 ``processing_function_threads`` does not change the GPU's work or bits; it
 keeps its meaning on the CPU path. Errors are not retried on the CPU: without
@@ -262,7 +263,7 @@ def _call(entry, args, kwargs):
     reason = _routing(call, floor)
     if reason is not None:
         return _on_cpu(entry, args, kwargs, ROUTED, reason)
-    return _run(call)
+    return _run(call, floor)
 
 
 # ---------------------------------------------------------------------------------------------- binding
@@ -623,6 +624,15 @@ BATCH, U = 128, 4
 #: The normalization terms are copied to the host and added there in pieces
 #: of at most ``FOLD_PIECE`` terms (one reused buffer of 8 * FOLD_PIECE bytes).
 FOLD_PIECE = 2**16
+#: The transfer rule: a call runs on the CPU path when copying its box up
+#: costs more than the GPU saves, ``box_bytes * _NS_PER_BOX_BYTE > updates *
+#: (_NS_PER_UPDATE_CPU - _NS_PER_UPDATE_GPU)`` nanoseconds (not at a floor of
+#: 0). Provisional, from the design's measurements at Cygnus (a fresh box of
+#: 28.5 MB up in 7.6 ms; 213 M updates in 12.7 ms on the GPU and in 50 ms in
+#: grid=fast), until they are calibrated against grid=fast.
+_NS_PER_BOX_BYTE = 0.27
+_NS_PER_UPDATE_GPU = 0.06
+_NS_PER_UPDATE_CPU = 0.23
 
 _THREADS = 128  # per block of the kernels (their __launch_bounds__)
 _WARP = 32  # threads per block of the tile kernel (TILE_U x 4 x 2 or x 8 x 1)
@@ -639,6 +649,14 @@ _logged = set()
 
 def _aligned(nbytes):
     return -(-nbytes // _POOL_ALIGNMENT) * _POOL_ALIGNMENT
+
+
+def _sort_bytes(n, itemsize):
+    """The device memory that ``ndarray.sort`` of ``n`` keys of ``itemsize``
+    bytes takes from the pool beside them: thrust's second buffer of the keys
+    and its scratch (M, CuPy 14: 8.27 bytes a key for 2**22 uint64 keys and
+    4.27 for int32 ones; 51,712 bytes for 4,096 uint64 keys)."""
+    return _aligned(n * itemsize) + n * 5 // 16 + 2**17
 
 
 def _log_once(key, message, *args):
@@ -673,15 +691,17 @@ def _fields(stats):
     return fields
 
 
-def _run(call):
-    """Run on the GPU a call that ``_bind`` took and ``_routing`` kept there.
+def _run(call, floor):
+    """Run on the GPU a call that ``_bind`` took and ``_routing`` kept there
+    at the floor ``floor`` (whose 0 also turns the transfer rule off).
 
     The call holds the device lock while it runs; when another call holds it,
     it runs on the CPU path instead (``"routed"``, reason ``"device_busy"``:
     the CPU path gives the GPU's bits). The device's part may end early (see
     the module docstring): then, with the lock released, the CPU path runs
-    the whole call (``"does not fit"``, ``"nan"``, ``"table"``), or the rows
-    that the GPU has not written (``cpu_from_row``, the degrid only).
+    the whole call (``"transfer"``, ``"does not fit"``, ``"nan"``,
+    ``"table"``), or the rows that the GPU has not written (``cpu_from_row``,
+    the degrid only).
     """
     worker = _Degridder if call.entry == "anti_alias_degrid" else _Gridder
     stats = {}
@@ -695,7 +715,7 @@ def _run(call):
             report_path("grid", GPU, **_fields(stats))
             try:
                 with device.cp.cuda.Device(device.id), device.stream:
-                    rest = worker(device, call, stats).run()
+                    rest = worker(device, call, stats, floor).run()
             finally:
                 report_path("grid", GPU, **_fields(stats))
     if not held:
@@ -722,10 +742,16 @@ class _Device:
     Host and device memory are copied by the CUDA runtime on the device's
     stream, the device's into CuPy arrays, the host's from and into the
     caller's arrays (as their bytes: misaligned arrays need no copy).
+
+    Once the boxes are known, the call runs on the CPU path when they cost
+    more to copy up than the GPU saves (``transfers``), or when they and the
+    smallest chunk do not fit in the device memory that a call may still
+    take (``plan``); otherwise its chunks are the largest that fit.
     """
 
-    def __init__(self, device, call, stats):
+    def __init__(self, device, call, stats, floor):
         self.device, self.cp, self.call, self.stats = device, device.cp, call, stats
+        self.floor = floor
         self.runtime = device.cp.cuda.runtime
         self.stream = device.stream
         stats.update(versions=device.versions, chunks=0, box_bytes=0, device_bytes=0)
@@ -881,6 +907,42 @@ class _Device:
                     stream.ptr,
                 )
 
+    def transfers(self, box_bytes):
+        """Whether copying ``box_bytes`` up costs more than the GPU saves on
+        the call's stencil updates (the transfer rule; off at a floor of
+        0, which sends every call that the GPU takes to it)."""
+        if self.floor == 0:
+            return False
+        saved = self.call.updates * (_NS_PER_UPDATE_CPU - _NS_PER_UPDATE_GPU)
+        return box_bytes * _NS_PER_BOX_BYTE > saved
+
+    def plan(self, call_bytes):
+        """The rows of a chunk (grid-gpu 6.1): the most of ``CHUNK_SAMPLES``
+        samples, halved down to ``MIN_CHUNK_SAMPLES`` (or ``CHUNK_SAMPLES``,
+        when smaller; the whole call, when it has fewer samples), whose
+        buffers (``_chunk_bytes``) fit beside the ``call_bytes`` that the call
+        still allocates, in ``Device.available()``, once the call's resident
+        uvw (when one chunk does not fit) and then the GPU kernels' caches
+        (``Device.reclaim``, once) are given up; None if none fits."""
+        device = self.device
+        largest = self.chunk_rows(CHUNK_SAMPLES)
+
+        def fits(rows):
+            return call_bytes + self._chunk_bytes(rows) <= available
+
+        available, _ = device.available()
+        if not fits(largest) and "uvw" in self.buffers:
+            del self.buffers["uvw"]
+            available, _ = device.available()
+        if not fits(largest) and device.reclaim():
+            available, _ = device.available()
+        samples, least = CHUNK_SAMPLES, min(MIN_CHUNK_SAMPLES, CHUNK_SAMPLES)
+        while not fits(self.chunk_rows(samples)):
+            if samples <= least:
+                return None
+            samples = max(samples // 2, least)
+        return self.chunk_rows(samples)
+
     def does_not_fit(self, row):
         """The end of a call whose next chunk does not fit: ``"routed"`` before
         any row is written (``row`` None), else the rows from ``row`` on to
@@ -904,8 +966,8 @@ class _Degridder(_Device):
     runs the rows from it on; so does an allocation that fails in a later
     chunk, while one before the first chunk routes the call."""
 
-    def __init__(self, device, call, stats):
-        super().__init__(device, call, stats)
+    def __init__(self, device, call, stats, floor):
+        super().__init__(device, call, stats, floor)
         self.vis_part = _PART[call.vis.dtype]
         self.vis_rows = call.vis.reshape(
             self.rows, self.n_chan * self.n_pol, copy=False
@@ -969,7 +1031,12 @@ class _Degridder(_Device):
             self.stats["box_bytes"] = box_bytes
             if box_bytes == 0:
                 return None  # no sample is placed: nothing is written
-            rows = self._plan(box_bytes)
+            if self.transfers(box_bytes):
+                return ROUTED, "transfer", None
+            # the box, the group table and the flags, then a chunk's buffers
+            rows = self.plan(
+                _aligned(box_bytes) + _aligned(40 * self.n_groups) + _aligned(8)
+            )
             if rows is None:
                 return self.does_not_fit(None)
             self.upload("groups", groups)
@@ -988,33 +1055,6 @@ class _Degridder(_Device):
         uvw = 0 if "uvw" in self.buffers else _aligned(24 * rows)
         vis = rows * self.n_chan * self.n_pol * 2 * self.vis_part.itemsize
         return uvw + _aligned(vis)
-
-    def _plan(self, box_bytes):
-        """The rows of a chunk: the most of ``CHUNK_SAMPLES``, halved down to
-        ``MIN_CHUNK_SAMPLES`` (or ``CHUNK_SAMPLES``, when smaller), whose
-        buffers fit beside the box, once the call's resident uvw (when one
-        chunk does not fit) and then the GPU kernels' caches
-        (``Device.reclaim``, once) are given up; None if none fits."""
-        device = self.device
-        largest = self.chunk_rows(CHUNK_SAMPLES)
-        # the box, the group table and the flags, then a chunk's buffers
-        call_bytes = _aligned(box_bytes) + _aligned(40 * self.n_groups) + _aligned(8)
-
-        def fits(rows):
-            return call_bytes + self._chunk_bytes(rows) <= available
-
-        available, _ = device.available()
-        if not fits(largest) and "uvw" in self.buffers:
-            del self.buffers["uvw"]
-            available, _ = device.available()
-        if not fits(largest) and device.reclaim():
-            available, _ = device.available()
-        samples, least = CHUNK_SAMPLES, min(MIN_CHUNK_SAMPLES, CHUNK_SAMPLES)
-        while not fits(self.chunk_rows(samples)):
-            if samples <= least:
-                return None
-            samples = max(samples // 2, least)
-        return self.chunk_rows(samples)
 
     def _chunk_buffers(self, first, end):
         """The device uvw and visibilities of the rows ``[first, end)``: the
@@ -1144,8 +1184,8 @@ class _Gridder(_Device):
     non-empty tile in the band) are copied into the caller's grid, and the
     normalization last."""
 
-    def __init__(self, device, call, stats):
-        super().__init__(device, call, stats)
+    def __init__(self, device, call, stats, floor):
+        super().__init__(device, call, stats, floor)
         self.psf = call.entry == "anti_alias_grid_uv_sampling"
         self.planes_per_block = min(self.n_pol, 2)
         self.tile = (TILE_U, _WARP // (TILE_U * self.planes_per_block))
@@ -1197,15 +1237,14 @@ class _Gridder(_Device):
             return self._run([functions[name] for name in names])
         except BaseException as e:
             _runtime.clear_frames(e)  # a kept exception must not keep the buffers
-            try:
-                self.side.synchronize()  # its copies end before the buffers are freed
-            except self.device.errors:
-                pass
             error = e
             if isinstance(e, self.device.errors):
                 error = RuntimeError(f"grid=gpu: CUDA error: {e}")
             if self.writing:
-                note = "failed while it copied its results back: part of grid may be written"
+                note = (
+                    "failed while it copied its results back: part of grid may be "
+                    "written, normalization is unchanged"
+                )
             else:
                 note = "wrote nothing: grid and normalization are unchanged"
             error.add_note(f"grid=gpu: {self.call.entry} {note}")
@@ -1213,6 +1252,10 @@ class _Gridder(_Device):
                 raise
             raise error from e
         finally:
+            try:
+                self.side.synchronize()  # its copies end before the buffers are freed
+            except self.device.errors:
+                pass
             self.buffers.clear()
             self.device.pool.free_all_blocks()
             self.stats["call_s"] = time.perf_counter() - t0
@@ -1228,7 +1271,15 @@ class _Gridder(_Device):
             self.stats["box_bytes"] = box_bytes
             if box_bytes == 0:
                 return None  # no sample is placed: the reference writes nothing
+            if self.transfers(box_bytes):
+                return ROUTED, "transfer", None
             self.gt = self._tile_table(groups)
+            # the box, the group table and the flags, then a chunk's buffers
+            rows = self.plan(
+                _aligned(box_bytes) + _aligned(self.gt.nbytes) + _aligned(8)
+            )
+            if rows is None:
+                return self.does_not_fit(None)
             self.upload("gt", self.gt)
             part = _PART[call.grid.dtype]
             box = self.empty("box", box_bytes // part.itemsize, part)  # (re, im)
@@ -1238,7 +1289,6 @@ class _Gridder(_Device):
             allocated.record(self.stream)
             normalization = call.normalization.copy()  # its sums, committed last
             touched = np.zeros(self.n_tiles, bool)  # the call's non-empty tiles
-            rows = self.chunk_rows(CHUNK_SAMPLES)
             self.fold_buffer = np.empty(
                 min(FOLD_PIECE, rows * self.n_chan * self.n_pol)
             )
@@ -1282,6 +1332,39 @@ class _Gridder(_Device):
         self.n_tiles = int(tiles.sum())
         table = [base, plane, u0, v0, cols, rows, self.tile_first, tile_cols]
         return np.ascontiguousarray(np.stack(table, axis=1), dtype=np.int64)
+
+    def _chunk_bytes(self, rows):
+        """The device bytes of a chunk of ``rows`` rows (grid-gpu 6.1, once
+        the boxes' tiles are known): its inputs, the geometry's outputs (the
+        widened data of complex64 visibilities, the terms, the stencils and
+        their kernel values), the tile keys and their sort, the tiles'
+        starts, their sort and ``tile_of``, and the work items."""
+        call, samples, n_pol = self.call, rows * self.n_chan, self.n_pol
+        support, (tu, tv) = call.support, self.tile
+        n_keys = samples * (-(-(support - 1) // tu) + 1) * (-(-(support - 1) // tv) + 1)
+        bound = min(n_keys, self.n_tiles) + 1
+        n_time, n_baseline = call.uvw.shape[:2]
+        sizes = [
+            8 * samples * n_pol,  # the weights (uv sampling: the data, in place)
+            8 * min(rows // n_baseline + 2, n_time),  # row_base
+            8 * self.n_groups * n_pol,  # the words' first terms
+            8 * samples * n_pol,  # the normalization terms
+            8 * samples,  # the stencils' origins
+            16 * support * samples,  # their kernel values
+            8 * n_keys,  # the tile keys
+            4 * bound,  # the tiles' starts
+            4,  # their count
+            4 * bound,  # tile_of
+            16 * (2 * bound + 2 * n_keys // WINDOW_ENTRIES + 1),  # the work items
+        ]
+        if "uvw" not in self.buffers or rows < self.rows:
+            sizes.append(24 * rows)
+        if not self.psf:
+            sizes.append(2 * samples * n_pol * self.vis_part.itemsize)
+            if self.vis_part is not _F64:
+                sizes.append(16 * samples * n_pol)  # the data, widened
+        sorts = _sort_bytes(n_keys, 8) + _sort_bytes(bound, 4)
+        return sum(_aligned(size) for size in sizes) + sorts
 
     def _runs(self, first, end):
         """``(row_base, runs)`` of the chunk of rows ``[first, end)``:
@@ -1446,34 +1529,64 @@ class _Gridder(_Device):
         """The chunk's work items, ``(items, launches)``: ``items`` an
         ``(n, 4)`` int32 array of (first key, end key, tile, group << 2 |
         words), words 1 the real parts, 2 the imaginary, 3 both, in launch
-        order; ``launches`` the number of items of each launch."""
-        first, end = starts[:-1].astype(np.int64), starts[1:].astype(np.int64)
-        entries = end - first
-        group = np.searchsorted(self.tile_first, tiles, side="right") - 1
+        order; ``launches`` the number of items of each launch. Built in
+        int32 with few temporaries (about 45 bytes a tile at the peak: the
+        host scratch of grid-gpu 6.2)."""
+        entries = np.diff(starts)  # int32, as the starts
+        tag = np.searchsorted(self.tile_first, tiles, side="right").astype(np.int32)
+        tag -= 1
+        tag *= 4  # group << 2
         if self.psf:
-            which, words = np.arange(tiles.size), np.ones(tiles.size, np.int64)
+            which, words = np.arange(tiles.size, dtype=np.int32), None
+            cost = entries.copy()
         else:
-            split = entries >= SPLIT_ENTRIES
-            whole, hot = np.flatnonzero(~split), np.flatnonzero(split)
+            whole = np.flatnonzero(entries < SPLIT_ENTRIES).astype(np.int32)
+            hot = np.flatnonzero(entries >= SPLIT_ENTRIES).astype(np.int32)
             which = np.concatenate([whole, hot, hot])
-            words = np.repeat([3, 1, 2], [whole.size, hot.size, hot.size])
-        order = _item_order(entries[which] * np.where(words == 3, 2, 1))
-        which, words = which[order], words[order]
-        windows = -(-entries[which] // WINDOW_ENTRIES)
-        item = np.repeat(np.arange(which.size), windows)
-        window = np.arange(item.size) - np.repeat(np.cumsum(windows) - windows, windows)
-        launch_order = np.lexsort((item, window))
-        item, window = item[launch_order], window[launch_order]
-        tile = which[item]
-        lo = first[tile] + window * WINDOW_ENTRIES
-        hi = np.minimum(end[tile], lo + WINDOW_ENTRIES)
-        rows = np.stack([lo, hi, tiles[tile], group[tile] * 4 + words[item]], axis=1)
-        launches = np.bincount(window)
+            sizes = [whole.size, hot.size, hot.size]
+            words = np.repeat(np.array([3, 1, 2], np.int8), sizes)
+            del whole, hot
+            cost = entries[which]
+            cost[: sizes[0]] *= 2  # the items of both words
+        order = _item_order(cost)
+        del cost
+        which = which[order]
+        if words is not None:
+            words = words[order]
+        del order
+        busiest = int(entries.max())
+        n, n_windows = which.size, -(-busiest // WINDOW_ENTRIES)
+        if n_windows > 1:  # window k of every item of more than k windows
+            windows = -(-entries[which].astype(np.int64) // WINDOW_ENTRIES)
+            rows = np.empty((int(windows.sum()), 4), np.int32)
+        else:
+            rows = np.empty((n, 4), np.int32)
+        counts, offset = [], 0
+        for k in range(n_windows):
+            if k == 0:
+                sel, w = slice(None), which
+            else:
+                sel = np.flatnonzero(windows > k)
+                w = which[sel]
+            block = rows[offset : offset + w.size]
+            block[:, 0] = starts[w]
+            if n_windows > 1:
+                block[:, 0] += np.int32(k * WINDOW_ENTRIES)
+                block[:, 1] = np.minimum(
+                    starts[w + 1], block[:, 0] + np.int32(WINDOW_ENTRIES)
+                )
+            else:
+                block[:, 1] = starts[w + 1]
+            block[:, 2] = tiles[w]
+            block[:, 3] = tag[w]
+            block[:, 3] += 1 if words is None else words[sel]
+            counts.append(w.size)
+            offset += w.size
         stats = self.stats
-        stats["items"] += int(which.size)
-        stats["launches"] += int(launches.size)
-        stats["busiest_entries"] = max(stats["busiest_entries"], int(entries.max()))
-        return np.ascontiguousarray(rows, dtype=np.int32), launches
+        stats["items"] += int(n)
+        stats["launches"] += n_windows
+        stats["busiest_entries"] = max(stats["busiest_entries"], busiest)
+        return rows, np.array(counts, np.int64)
 
     def _fold(self, term, runs, ready, sums):
         """Add the chunk's normalization terms (``term``, on the device) into
