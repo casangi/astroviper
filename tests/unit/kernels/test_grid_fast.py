@@ -32,6 +32,9 @@ rules are tested in ``test_grid_fast_decline.py``.
   the gridders with R in {64, 100, 1000}, the thread count not capped by the
   work so that the small calls run on T threads: the bits of the reference
   at one thread, and the threads, bands and scratch of the design;
+* ``test_wide_stencils``: live stencils of support 64, 127 and 128 (the
+  fast path's limit, which sizes its stack buffers), each interpolation,
+  every entry and dtype pair, on 1 and 5 threads: the reference's bits;
 * ``test_threads_and_cap``: the thread count with its cap by work (a call
   of 24 x 2^21 cell updates on up to 24 threads, a 300-sample call on one),
   the same bits, and no thread left after a call;
@@ -40,10 +43,10 @@ rules are tested in ``test_grid_fast_decline.py``.
 * ``test_scratch_formula``: the scratch bytes are DESIGN section 8's formula
   at T in {1, 3, 6} and k in {1, 2, 4}, histogram bins of several rows
   included;
-* ``test_scratch_leaves_nothing_in_the_heap``: a scratch of about 1 MB is
-  mapped from the system and unmapped at the end of the call, so that the
-  process's resident anonymous memory is as it was after it, where a block
-  of malloc's (glibc) would stay resident in its heap;
+* ``test_scratch_is_not_kept_between_calls``: a scratch of about 1 MB is
+  freed at the end of each call, so that four calls leave the process's
+  resident anonymous memory where the first left it (glibc's malloc may keep
+  one freed scratch in its heap);
 * ``test_misaligned_inputs``: every array the fast path reads at any
   alignment (all but a gridder's grid and normalization; the degrid's
   vis_data, which it writes, and grid too) at byte offsets 1 to 7 of a
@@ -317,6 +320,59 @@ def test_threads_bitwise(spec, variant):
         assert_stats(case, entry, block, stats, threads)
 
 
+#: Supports above the suites' largest (32), up to the fast path's limit of
+#: 128 (``kMaxSupport``, which sizes the kernels' stack buffers: full at 128),
+#: with each interpolation: (support, oversampling, interpolation).
+WIDE_STENCILS = [(64, 10, 1), (127, 2, 0), (128, 10, 1), (128, 3, 2)]
+WIDE_VARIANTS = (
+    [(GRID, g, v) for g in DTYPES for v in DTYPES]
+    + [(UV, g, "c128") for g in DTYPES]
+    + [(DEGRID, g, v) for g in DTYPES for v in DTYPES]
+)
+
+
+@pytest.mark.parametrize("requested", [1, 5])
+@pytest.mark.parametrize(
+    "entry, grid, vis",
+    WIDE_VARIANTS,
+    ids=[f"{e}-{g}-vis_{v}" for e, g, v in WIDE_VARIANTS],
+)
+@pytest.mark.parametrize(
+    "stencil", WIDE_STENCILS, ids=[f"S{s}-os{o}-i{i}" for s, o, i in WIDE_STENCILS]
+)
+def test_wide_stencils(stencil, entry, grid, vis, requested):
+    """Live stencils of support 64, 127 and 128 (the edge suite reaches 32):
+    a 300 x 300 plane, 160 samples of 3 polarizations (zero, NaN and infinite
+    data among them), most stencils inside the plane, R = 64, on 1 and on 5
+    threads (not capped by the work): the bits of the reference at one
+    thread, and the call adds to (or writes) its output."""
+    support, oversampling, interpolation = stencil
+    case = gc.random_case(
+        9000 + support,
+        "mixed",
+        support=support,
+        oversampling=oversampling,
+        interpolation=interpolation,
+        plane=(300, 300),
+        rows=(2, 40, 2, 3),
+    )
+    case.uvw = case.uvw * np.array([0.25, 0.25, 1.0])  # most stencils inside the plane
+    dtypes = DTYPES[grid], DTYPES[vis]
+    ref_call = case.call(entry, *dtypes)
+    fast_call = case.call(entry, *dtypes, threads=requested)
+    with np.errstate(all="ignore"):
+        ref_call.run(getattr(reference, entry))
+    path, stats = ext._grid_blocked(
+        entry, *fast_call.args, block=64, work_cap=False, **fast_call.kwargs
+    )
+    assert (path, stats["threads"]) == ("fast", expected_threads(requested))
+    assert_same(ref_call, fast_call)
+    written = gc.WRITTEN[entry][0]
+    initial = case.call(entry, *dtypes).values[written]
+    changed = gc.bits(fast_call.values[written]) != gc.bits(initial)
+    assert changed.sum() > 100, changed.sum()  # the stencils were live
+
+
 def _process_threads():
     """The threads of this process (Linux: /proc/self/status)."""
     for line in Path("/proc/self/status").read_text().splitlines():
@@ -584,10 +640,6 @@ def rss_anon_kb():
 
 
 libc = ctypes.CDLL(None)
-libc.malloc.argtypes, libc.malloc.restype = (ctypes.c_size_t,), ctypes.c_void_p
-libc.free.argtypes = (ctypes.c_void_p,)
-libc.memset.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t)
-libc.memset.restype = ctypes.c_void_p
 libc.malloc_trim.argtypes = (ctypes.c_size_t,)
 case = gc.random_case(
     20261130, "base", support=13, oversampling=100, interpolation=1,
@@ -596,7 +648,7 @@ case = gc.random_case(
 calls = {entry: case.call(entry) for entry in gc.ENTRIES[:2]}
 # 4 MB that malloc maps and unmaps: its mmap threshold rises to 4 MB, as in a
 # process that has freed a large NumPy array, so that it serves a 1 MB block
-# from its heap and keeps it there, resident, once it is freed
+# from its heap and may keep it there, resident, once it is freed
 big = np.ones(1 << 19)
 del big
 out = {}
@@ -609,13 +661,6 @@ for entry, call in calls.items():
         scratch.append(stats["scratch_bytes"])
         rss.append(rss_anon_kb())
     out[entry] = {"rss_kb": rss, "scratch": scratch}
-# the control: a 1 MB block of malloc's, written and freed, stays resident
-libc.malloc_trim(0)
-before = rss_anon_kb()
-block = libc.malloc(1 << 20)
-libc.memset(block, 1, 1 << 20)
-libc.free(block)
-out["control_kb"] = rss_anon_kb() - before
 print("RESULT", json.dumps(out))
 """
 
@@ -624,26 +669,27 @@ print("RESULT", json.dumps(out))
     not sys.platform.startswith("linux") or platform.libc_ver()[0] != "glibc",
     reason="glibc's malloc and /proc/self/status",
 )
-def test_scratch_leaves_nothing_in_the_heap(run_python):
+def test_scratch_is_not_kept_between_calls(run_python):
     """The gridders' scratch of about 1 MB (20,000 samples, S = 13, 2
-    polarizations, at one thread) comes from the system and goes back to it
-    at the end of each call: in a fresh process whose malloc has raised its
-    mmap threshold above that size, and whose heaps' free pages were given
-    back (``malloc_trim``), four calls of each gridder entry leave the
-    resident anonymous memory (``RssAnon``) within 256 kB of where it was.
-    Served by malloc, the scratch would stay in its heap, resident, after the
-    call (about 1 MB per process, which the switched memory test's warmed run
-    saw): the control, a 1 MB block of malloc's written and freed, does."""
+    polarizations, at one thread) is allocated per call and freed at its end:
+    in a fresh process whose malloc has raised its mmap threshold above that
+    size (so that it serves the scratch from its heap and may keep it there,
+    resident, as free memory once it is freed), and whose heaps' free pages
+    were given back (``malloc_trim``), the first of four calls of each gridder
+    entry leaves the resident anonymous memory (``RssAnon``) at most the
+    scratch's size (plus 256 kB) above where it was, and the next three leave
+    it within 256 kB of where the first left it: nothing accumulates from one
+    call to the next."""
     isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
     root = str(Path(__file__).parents[3])
     result = json.loads(
         run_python("-c", HEAP_RUN, root, **isa).rpartition("RESULT ")[2]
     )
-    control = result.pop("control_kb")
-    assert control > 768, control  # the measurement sees a kept 1 MB block
     for entry, run in result.items():
+        rss, scratch = run["rss_kb"], max(run["scratch"])
         assert min(run["scratch"]) > 2**20, entry
-        assert max(run["rss_kb"]) - run["rss_kb"][0] < 256, (entry, run)
+        assert rss[1] - rss[0] < scratch // 1024 + 256, (entry, run)
+        assert max(rss[1:]) - rss[1] < 256, (entry, run)
 
 
 # ------------------------------------------------------------------- U3 vis

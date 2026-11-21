@@ -29,13 +29,17 @@ never allocated). Rule 6 (resources) is tested by fault injection on
 ``_grid_blocked``: a failing scratch allocation, or a thread of the call's
 team that fails to start, declines before anything is written, and no
 thread is left behind; so is rule 5's failing aligned copy of a misaligned
-``cgk_1D``. Every array here is tiny: the corpus row with an 8 MB
-kernel table (``oversampling_2pow20_plus_1``) is replaced by a lane row with
-two table values that the reference reads only inside of.
+``cgk_1D``. Rule 4's nearest-table bound is pinned at its edge (the
+shortest table runs, reading its last value; one value less declines), and
+rule 4's floating-point traps are tested in a subprocess that unmasks an
+exception on the calling thread. Every array here is tiny: the corpus row
+with an 8 MB kernel table (``oversampling_2pow20_plus_1``) is replaced by a
+lane row with two table values that the reference reads only inside of.
 """
 
 import json
 import os
+import platform
 import sys
 import time
 from pathlib import Path
@@ -75,6 +79,7 @@ SHAPES = "rule 4: shapes"
 MAP_VALUES = "rule 4: map values"
 LIMITS = "rule 4: support or oversampling"
 TABLE = "rule 4: kernel table"
+TRAPS = "rule 4: floating-point traps"
 MISALIGNED_OUTPUT = "rule 5: misaligned output"
 OVERLAP = "rule 5: overlap"
 CGK_COPY = "rule 5: cgk_1D copy"
@@ -687,6 +692,205 @@ def test_rule_5_cgk_copy_fault(entry):
         entry, *aligned.args, fail_cgk_copy=True, **aligned.kwargs
     )
     assert (path, stats["reason"]) == ("fast", None)
+
+
+# ------------------------------------------------- rule 4: nearest table
+#: (support, oversampling) where the nearest lookup's largest index, os * sc
+#: + (os + 1) // 2 (sc = support // 2), is read: odd supports at an odd and
+#: an even os, and even supports at even ones (an even support at an odd os
+#: reads one value less, so the rule is one value conservative there).
+NEAREST_EDGES = [(7, 2), (7, 3), (7, 10), (7, 101), (8, 2), (8, 10), (1, 3)]
+
+
+def _shortest_nearest(support, oversampling):
+    """Rule 4's shortest nearest table (``bindings.cpp`` ``table_length``):
+    ``os * sc + (os + 1) // 2 + 1``, shorter than production's ``os * (sc +
+    1)`` from os = 4 on."""
+    return oversampling * (support // 2) + (oversampling + 1) // 2 + 1
+
+
+@pytest.mark.parametrize(
+    "support, oversampling",
+    NEAREST_EDGES,
+    ids=[f"S{s}-os{o}" for s, o in NEAREST_EDGES],
+)
+@pytest.mark.parametrize("entry", gc.ENTRIES)
+def test_nearest_table_bound(entry, support, oversampling):
+    """Rule 4's nearest-table bound at its edge, on uv positions at offsets of
+    +0.5 cells and an ulp either side: the shortest table that rule 4 accepts,
+    followed in memory by NaNs, runs fast with the reference's bits and no NaN
+    in its outputs (nothing past it is read); with its last value NaN instead
+    the outputs change in both (the last value is read); and a table one
+    value shorter declines (rule 4: kernel table) with nothing written. A
+    bound loosened by one would take that call and read past the table."""
+    length = _shortest_nearest(support, oversampling)
+    case = gc._half_offsets(support, oversampling, 0)  # its table replaced below
+
+    def with_table(call, last=None, size=length):
+        # positive values (a production table of support 1 is all zeros), then NaNs
+        buffer = np.full(size + 16, np.nan)
+        buffer[:size] = np.linspace(1.0, 0.5, size)
+        if last is not None:
+            buffer[size - 1] = last
+        call.values["cgk_1D"] = buffer[:size]
+        return call
+
+    outputs = {}
+    for last in (None, np.nan):
+        ref_call = with_table(case.call(entry), last)
+        fast_call = with_table(case.call(entry), last)
+        with np.errstate(all="ignore"):
+            ref_call.run(REFERENCE[entry])
+            path, stats = ext._grid_blocked(entry, *fast_call.args, **fast_call.kwargs)
+        assert (path, stats["reason"]) == ("fast", None), last
+        for name in gc.WRITTEN[entry]:
+            assert gc.same_bits(
+                ref_call.values[name], fast_call.values[name], nan_payload=False
+            ), (last, name)
+        outputs[last is None] = [fast_call.values[n] for n in gc.WRITTEN[entry]]
+    for value in outputs[True]:
+        assert not np.isnan(value).any()
+    changed = [
+        not gc.same_bits(a, b)
+        for a, b in zip(outputs[True], outputs[False], strict=True)
+    ]
+    assert any(changed), "the last value is read"
+    short = with_table(case.call(entry), size=length - 1)
+    before = {k: v.copy() for k, v in short.arrays().items()}
+    with np.errstate(all="ignore"):
+        path, stats = ext._grid_blocked(entry, *short.args, **short.kwargs)
+        assert getattr(ext, entry)(*short.args, **short.kwargs) == "declined"
+    assert (path, stats["reason"]) == ("declined", TABLE)
+    assert _untouched(short, before) == []
+
+
+# ------------------------------------------- rule 4: floating-point traps
+FP_TRAPS_RUN = """
+import ctypes, json, sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+from tests.unit.kernels import grid_cases as gc
+from astroviper._kernels.fast import grid as fast
+from astroviper._kernels.fast.grid import _grid_fast_ext as ext
+from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+    _anti_alias_grid_ext as reference,
+)
+
+libm = ctypes.CDLL("libm.so.6")
+mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
+
+
+def mxcsr(value=None):
+    libm.fegetmode(mode)
+    if value is not None:
+        mode[4:8] = value.to_bytes(4, "little")
+        libm.fesetmode(mode)
+    return int.from_bytes(mode.raw[4:8], "little")
+
+
+def unmasked(bit, function, *args, **kwargs):
+    mxcsr(default & ~bit)
+    try:
+        return function(*args, **kwargs)
+    finally:
+        mxcsr(default)
+
+
+def snapshot(call):
+    return {k: v.tobytes() for k, v in call.arrays().items()}
+
+
+GRID, UV, DEGRID = gc.ENTRIES
+INVALID, OVERFLOW = 0x80, 0x400
+SNAN = 0x7FF0000000000001
+case = gc.random_case(4242, "base", support=7, oversampling=100, interpolation=1,
+                      plane=(64, 64), rows=(2, 60, 2, 2), arange_pols=True)
+case.uvw = case.uvw * np.array([0.3, 0.3, 1.0])
+
+
+def uv_snan_imag():
+    # signalling-NaN imaginary parts, which the reference never reads
+    call = case.call(UV)
+    call.values["grid"].view(np.uint64)[..., 1::2] = SNAN
+    return call
+
+
+def degrid_dead_pol():
+    # polarization 1 skipped (its current visibilities NaN) over a plane of signalling NaNs
+    call = case.call(DEGRID)
+    call.values["vis_data"][..., 0] = 1.0 + 1.0j
+    call.values["vis_data"][..., 1] = complex(np.nan, 0.0)
+    call.values["grid"][:, :, 1].view(np.uint64)[...] = SNAN
+    return call
+
+
+def grid_dead_term():
+    # polarization 1 adds nothing (vis 0) at a weight whose term weight * norm overflows
+    call = case.call(GRID)
+    call.values["vis_data"][..., 1] = 0.0
+    call.values["weight"][..., 1] = 1.7e308
+    return call
+
+
+default = mxcsr()
+out = {"default_masked": default & 0x1F80 == 0x1F80, "masks": {}, "scenarios": {}}
+for entry in gc.ENTRIES:
+    for bit in (0x80, 0x100, 0x200, 0x400, 0x800, 0x1000):
+        call = gc.base_call(entry)
+        args, kwargs, before = call.args, call.kwargs, snapshot(call)
+        path, stats = unmasked(bit, ext._grid_blocked, entry, *args, **kwargs)
+        out["masks"][f"{entry} {bit:#x}"] = [path, stats["reason"], snapshot(call) == before]
+for build, bit in ((uv_snan_imag, INVALID), (degrid_dead_pol, INVALID), (grid_dead_term, OVERFLOW)):
+    call = build()
+    entry = call.entry
+    before = snapshot(call)
+    raw = unmasked(bit, getattr(ext, entry), *call.args, **call.kwargs)
+    untouched = snapshot(call) == before
+    unmasked(bit, getattr(fast, entry), *call.args, **call.kwargs)  # declined: the reference runs
+    oracle = build()
+    unmasked(bit, getattr(reference, entry), *oracle.args, **oracle.kwargs)
+    masked = build()
+    with np.errstate(all="ignore"):
+        path, _ = ext._grid_blocked(entry, *masked.args, **masked.kwargs)
+        declined_same = all(
+            gc.same_bits(call.values[w], oracle.values[w]) for w in gc.WRITTEN[entry]
+        )
+        fast_same = all(
+            gc.same_bits(masked.values[w], oracle.values[w], nan_payload=False)
+            for w in gc.WRITTEN[entry]
+        )
+    out["scenarios"][build.__name__] = [raw, untouched, declined_same, path, fast_same]
+print("RESULT", json.dumps(out))
+"""
+
+
+@pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64")
+    or not sys.platform.startswith("linux"),
+    reason="sets MXCSR through glibc's femode_t",
+)
+def test_floating_point_traps_decline(run_python):
+    """Rule 4's floating-point traps, in a fresh interpreter: with any one of
+    the six exceptions unmasked in MXCSR on the calling thread, every entry
+    declines (rule 4: floating-point traps) with nothing written. Three calls
+    in which the fast path would run an operation that the reference never
+    runs, and that traps once its exception is unmasked (uv sampling over
+    signalling-NaN imaginary parts, invalid; a degrid polarization skipped
+    over a plane of signalling NaNs, invalid; a gridder polarization of zero
+    visibilities whose normalization term would overflow, overflow): with the
+    exception unmasked each declines, and the selected wrapper then runs the
+    reference, which completes with its own bits; with every exception masked
+    each runs fast with the reference's bits."""
+    root = str(Path(__file__).parents[3])
+    result = json.loads(run_python("-c", FP_TRAPS_RUN, root).rpartition("RESULT ")[2])
+    assert result["default_masked"]
+    assert len(result["masks"]) == 3 * 6
+    for key, row in result["masks"].items():
+        assert row == ["declined", TRAPS, True], key
+    assert result["scenarios"] == {
+        name: ["declined", True, True, "fast", True]
+        for name in ("uv_snan_imag", "degrid_dead_pol", "grid_dead_term")
+    }
 
 
 # ---------------------------------------------------------- binding edge

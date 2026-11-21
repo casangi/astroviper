@@ -21,12 +21,14 @@ either instruction set and at every block length:
 Bit for bit holds for every value that is not a NaN; a NaN result is a NaN
 in both, with its sign and payload unspecified (x86 keeps the payload of an
 operation's first operand, and either compiler may commute an addition).
-Two different NaNs meet only through infinite data or a NaN in the kernel
-table. Not promised: equality with the gridders of the reference on more
-than one thread, which add to the grid atomically in the order their threads
-arrive and are not equal to themselves from run to run. Exactly the
-reference's cells are written, with no zeroing and no private grid, so a
-fresh ``np.zeros`` grid commits the pages that the reference's call commits.
+Two different NaNs meet only through infinite data, a NaN in the kernel
+table, or two NaN cells in one stencil of the degrid's grid (a model image
+with NaN pixels gives them). Not promised: equality with the gridders of the
+reference on more than one thread, which add to the grid atomically in the
+order their threads arrive and are not equal to themselves from run to run.
+Exactly the reference's cells are written, with no zeroing and no private
+grid, so a fresh ``np.zeros`` grid commits the pages that the reference's
+call commits.
 That holds for grids aligned to their cell size (16 bytes for complex128, 8
 for complex64), as ``np.zeros`` grids are: uv sampling stores each cell it
 adds to whole, its imaginary half with the bits it had, where the reference
@@ -86,7 +88,13 @@ Each call takes one of two paths:
        and ``frequency_coord`` 1-D of their lengths, ``delta_lm`` of at
        least 2 values); map values inside the grid; ``support`` 1 to 128,
        ``oversampling`` 1 to 2^20, and a kernel table that every offset
-       reads inside of;
+       reads inside of; and every floating-point exception masked on the
+       calling thread, as NumPy leaves them (on x86 the six mask bits of
+       MXCSR), since the fast path also runs operations whose results it
+       discards (uv sampling's sums on the imaginary parts, the chains of a
+       polarization that the degrid skips, the normalization terms of
+       polarizations that add nothing), which an unmasked exception could
+       trap on where the reference completes;
     5. memory: the gridders' grid and normalization aligned (the reference
        adds to them by atomic compare-exchange); no written array sharing
        memory with another array argument; for a misaligned ``cgk_1D``, its
@@ -152,16 +160,18 @@ blocks of ``R = min(n_samples, max(256, min(65,536, 2^20 // b)))`` samples
 calls of the Cygnus benchmark's shapes (support 13, 2 polarizations, 4,800
 rows) that is about 1.11 MB on one thread and 1.20 MB on six. A degrid call
 allocates ``16 C + 4 T (16 S + n_pol + 64)`` bytes (about 1 kB per thread).
-A scratch buffer of 128 KiB or more is mapped from the system and unmapped
-when the call returns; a smaller one comes from ``operator new``. So a call
-leaves nothing in malloc's heaps: glibc's malloc, which maps such a buffer
-at first, raises its mmap threshold when it frees it and then keeps the next
-ones in its heap as free memory after the call (about 1 MB per process,
-which made the warmed run of the memory test under ``grid=fast`` exceed its
-budget). A misaligned ``cgk_1D`` adds its aligned copy (8 bytes per value,
-NumPy's). There are no copies of the visibilities, weights or uvw, at any
-alignment, no per-thread grids, and nothing is kept from one call to the
-next. The started threads' stacks and handles are not in these figures.
+A misaligned ``cgk_1D`` adds its aligned copy (8 bytes per value, NumPy's).
+Both come from malloc (the scratch by ``operator new``) and are freed when
+the call returns. Like any freed block, malloc may keep them in its heap as
+free memory for the next allocations (glibc does for blocks below its mmap
+threshold, which rises past 1 MB once the process has freed a larger mapped
+block, as of a NumPy array), so a call can leave up to its scratch and copy
+there, and later calls reuse that memory rather than add to it. (Mapping the
+scratch from the system on every call instead would fault in each of its
+pages again on every call.) There are no copies of the visibilities, weights
+or uvw, at any alignment, no per-thread grids, and nothing is kept from one
+call to the next. The started threads' stacks and handles are not in these
+figures.
 
 Speed, measured on one machine (12 cores, 24 threads, AVX2), in one process,
 at the Cygnus benchmark's call shapes (631,260 samples of 2 polarizations, a
@@ -195,9 +205,9 @@ It gains little in these cases:
 * The degrid is 1.8 times faster on one thread and 1.5 times on 6.
 * More than 12 threads are no faster than 12.
 * Calls of few cell updates run on one thread (the cap above): 20,000
-  samples of support 9 on a few cells take 7.1 to 7.2 ms whatever
+  samples of support 9 on a few cells take 7 to 8 ms (two runs) whatever
   ``processing_function_threads`` is, against 13.9 ms for the reference on
-  one thread (66 ms on 6).
+  one thread (66 to 69 ms on 6).
 * A declined call takes the reference's time, plus the checks: among them
   cube imaging's strided ``vis_data`` and float32 weights (see
   Reproducibility).

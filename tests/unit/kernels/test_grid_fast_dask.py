@@ -195,6 +195,14 @@ print("RESULT", json.dumps(result))
 """
 
 
+def _cpus():
+    """The CPUs of this process's affinity mask, as the fast path counts them
+    (where Python cannot read the mask, the CPU count)."""
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return os.cpu_count() or 1
+
+
 def test_dask_workers_run_the_fast_gridder(run_python, tmp_path):
     trace = tmp_path / "trace"
     isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
@@ -216,7 +224,7 @@ def test_dask_workers_run_the_fast_gridder(run_python, tmp_path):
     assert len({w["pid"] for w in workers}) == len(workers) == 2
     assert {w["isa"] for w in workers} == {ISA}  # this session's instruction set
     degrid = [i for i, e in enumerate(entries) if e == "anti_alias_degrid"]
-    team_threads = min(2, len(os.sched_getaffinity(0)))
+    team_threads = min(2, _cpus())
     for worker in workers:
         assert all(worker["bitwise"]), worker
         # the 43,200-sample calls (as shipped, then moved) on a team of 2

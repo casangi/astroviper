@@ -32,13 +32,14 @@
 //    the maps, the maps and frequency_coord 1-D of their lengths, delta_lm of
 //    at least 2 values); map values outside the grid; and the fast path's
 //    limits: support 1 to 128, oversampling 1 to 2^20, a kernel table that
-//    every offset reads inside of;
+//    every offset reads inside of, and every floating-point exception masked
+//    on the calling thread (fp_exceptions_masked);
 // 5. memory: the grid entries' grid and normalization aligned (the reference
 //    adds to them with atomic compare-exchange); no written array sharing
 //    memory with another array argument;
-// 6. resources: the drivers allocate their scratch (mapped from the system
-//    from 128 KiB on, else by a non-throwing new) and start the threads of
-//    the call before they write anything, and decline when they cannot.
+// 6. resources: the drivers allocate their scratch (std::nothrow) and start
+//    the threads of the call before they write anything, and decline when
+//    they cannot.
 //
 // Every other array is read (and the degrid's vis_data written) by memcpy at
 // any alignment, so that the arrays Dask hands its workers at arbitrary
@@ -105,6 +106,7 @@ constexpr const char* kShape = "rule 4: shapes";
 constexpr const char* kMapValue = "rule 4: map values";
 constexpr const char* kLimits = "rule 4: support or oversampling";
 constexpr const char* kTable = "rule 4: kernel table";
+constexpr const char* kTraps = "rule 4: floating-point traps";
 constexpr const char* kAlignment = "rule 5: misaligned output";
 constexpr const char* kOverlap = "rule 5: overlap";
 constexpr const char* kCopy = "rule 5: cgk_1D copy";
@@ -264,6 +266,32 @@ i64 table_length(int support, int oversampling, int interpolation) {
     return os * sc + (os + 1) / 2 + 1;
 }
 
+// Whether every floating-point exception is masked on the calling thread, as
+// NumPy and Python leave it, so that no operation traps (DESIGN section 5,
+// rule 4). The fast path runs some operations whose results it discards and
+// the reference never runs: uv sampling's sums on the imaginary lanes (whose
+// old bits it stores back), the degrid's chains of a polarization it skips in
+// a pair and of the padded slots of a group, the normalization terms of the
+// polarizations that add nothing. With every exception masked they change
+// only the sticky status flags; with one unmasked (feenableexcept, or MXCSR
+// set directly; the call's threads inherit it) they could raise SIGFPE on a
+// call that the reference completes. x86: the six mask bits of MXCSR (the
+// arithmetic is SSE2; x87 is not used). AArch64: the six trap-enable bits of
+// FPCR. Any other target declines every call.
+bool fp_exceptions_masked() {
+#if defined(__x86_64__) || defined(_M_X64) || (defined(__i386__) && defined(__SSE2__))
+    constexpr unsigned kMasks = 0x1F80u;  // IM, DM, ZM, OM, UM, PM
+    return (__builtin_ia32_stmxcsr() & kMasks) == kMasks;
+#elif defined(__aarch64__)
+    std::uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    constexpr std::uint64_t kTrapEnables = 0x9F00u;  // IOE, DZE, OFE, UFE, IXE, IDE
+    return (fpcr & kTrapEnables) == 0;
+#else
+    return false;
+#endif
+}
+
 bool overlaps(const py::array& a, const py::array& b) {
     const auto* a_begin = static_cast<const char*>(a.data());
     const auto* b_begin = static_cast<const char*>(b.data());
@@ -388,6 +416,7 @@ const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Ac
         return kLimits;
     if (cgk->ndim() != 1 || cgk->shape(0) < table_length(support, oversampling, interpolation))
         return kTable;
+    if (!fp_exceptions_masked()) return kTraps;
 
     // 5. memory: the outputs the reference adds to atomically are aligned, and
     // no written array shares memory with another array argument
