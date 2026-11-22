@@ -596,20 +596,35 @@ i64 band_rows(const Knobs& knobs, i64 n_l) {
 
 // The vectors of a column range (FD 3.2.2): knobs.column_vectors, or 0
 // (column_ranges' ranges of whole reference column tiles) when those give
-// the planes with samples at least 2 units per worker, workers being the
-// threads that the call asks for; else half the widest reference column
+// the planes with samples at least 2 units per worker (call_workers);
+// else half the widest reference column
 // tile's vectors (rounded up), so that every tile is cut into two ranges.
-i64 column_vectors(const Knobs& knobs, int threads, i64 planes, i64 n_l, i64 band,
+i64 column_vectors(const Knobs& knobs, i64 workers, i64 planes, i64 n_l, i64 band,
                    const Grid& g, i64 column_tiles) {
     if (knobs.column_vectors > 0) return knobs.column_vectors;
-    const i64 workers =
-        dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
     const i64 bands = (n_l + band - 1) / band;
     const i64 whole_tiles = static_cast<i64>(column_ranges(g, column_tiles, band, 0).size());
     if (planes * bands * whole_tiles >= 2 * workers) return 0;
     i64 widest = 1;
     for (i64 ct = 0; ct < column_tiles; ++ct) widest = std::max(widest, g.first[ct + 1] - g.first[ct]);
     return (widest + 1) / 2;
+}
+
+// The terms (kept samples x pixels of the part) that justify one more worker:
+// starting a thread costs about as much as 2^14 terms of engine IR (B4's
+// 1-row calls, l9/r2/), so a small call runs on fewer threads than it asks
+// for. No bit depends on the workers (C-I6).
+constexpr double kTermsPerWorker = 131072.0;  // 2^17
+
+// The workers of a call (FD 4.1): the threads it asks for (<= 0: the
+// hardware concurrency), at most one per kTermsPerWorker terms (at least
+// one); column_vectors and resolve_threads(., units) take them.
+i64 call_workers(int threads, i64 n_samples, i64 part_pixels) {
+    const i64 asked = dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
+    const double by_work = std::ceil(static_cast<double>(n_samples) *
+                                     static_cast<double>(part_pixels) / kTermsPerWorker);
+    return by_work >= static_cast<double>(asked) ? asked
+                                                 : std::max<i64>(1, static_cast<i64>(by_work));
 }
 
 // One unit of engine IR (FD 3.2.2): a plane with samples, a band of rows
@@ -752,11 +767,13 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         chains.count.resize(static_cast<std::size_t>(planes));
         chains.chain_pol.resize(static_cast<std::size_t>(planes * call.n_pol));
         chains.pol_chain.resize(chains.chain_pol.size());
+        const i64 workers =
+            call_workers(call.threads, d.n_samples, (part.row_end - part.row_begin) * call.n_m);
         if (d.planes_with_samples > 0 && part.row_end > part.row_begin) {
             band = band_rows(knobs, call.n_l);
             g = grid(tiles, call.n_m);
             ranges = column_ranges(g, tiles.column_tiles, band,
-                                   column_vectors(knobs, call.threads, d.planes_with_samples,
+                                   column_vectors(knobs, workers, d.planes_with_samples,
                                                   call.n_l, band, g, tiles.column_tiles));
             for (i64 plane = 0; plane < planes; ++plane) {
                 if (plane_start[plane + 1] == plane_start[plane]) continue;
@@ -805,9 +822,9 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                 }
             }
         }
-        const int workers =
-            dft_fast::resolve_threads(call.threads, static_cast<i64>(units.size()));
-        scratch.resize(static_cast<std::size_t>(workers));
+        const int team_workers =
+            dft_fast::resolve_threads(static_cast<int>(workers), static_cast<i64>(units.size()));
+        scratch.resize(static_cast<std::size_t>(team_workers));
         const i64 sum_count = call.n_pol * band * 4 * max_vectors;  // per worker
         for (Scratch& s : scratch) {
             if (units.empty()) break;
@@ -825,7 +842,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
             s.acc_re.get(sum_count);
             if (complex_image) s.acc_im.get(sum_count);
         }
-        team = std::make_unique<dft_fast::Team>(workers);
+        team = std::make_unique<dft_fast::Team>(team_workers);
     } catch (const std::bad_alloc&) {
         return Path::declined;
     } catch (const std::system_error&) {
