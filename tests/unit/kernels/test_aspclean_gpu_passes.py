@@ -246,7 +246,9 @@ def test_the_pass_kernels_are_exact(arch):
     assert not [m for m in _entries(step) if "asp_pad_psf" in m or "asp_scale_" in m]
     for expression in names:
         name = expression.partition("<")[0]
-        (text,) = [t for mangled, t in entries.items() if name in mangled]
+        texts = [t for mangled, t in entries.items() if name in mangled]
+        assert len(texts) == 1, name
+        text = texts[0]
         allow = ("div.rn.f64",) if name == "asp_scale_threshold" else ()
         assert ptx_audit.violations(text, allow=allow, cvt=()) == [], name
         ops = {".".join(op) for op in ptx_audit.float_ops(text)}
