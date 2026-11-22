@@ -4,12 +4,28 @@
 // samples and model planes of a call, and the write of their visibilities.
 
 #include <cmath>
+#include <complex>
 #include <cstring>
 #include <vector>
 
 #include "dft_fast.hpp"
 
 namespace dft_fast {
+
+template <typename T>
+constexpr bool kComplex = false;
+template <typename T>
+constexpr bool kComplex<std::complex<T>> = true;
+
+// Part 0 (real) or 1 (imaginary) of a model value, as the reference reads it (read_model).
+template <typename ModelT>
+double part_of(const ModelT& value, int part) {
+    if constexpr (kComplex<ModelT>) {
+        return static_cast<double>(part == 0 ? value.real() : value.imag());
+    } else {
+        return static_cast<double>(value);
+    }
+}
 
 inline constexpr double kSpeedOfLight = 299792458.0;
 

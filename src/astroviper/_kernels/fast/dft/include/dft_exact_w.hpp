@@ -3,7 +3,10 @@
 // Path B of the fast dft_predict (src/dft_exact_w.cpp): the calls with w != 0, and the
 // w = 0 calls whose path S would cost too much (D-B2), by engine R, the reference's own
 // arithmetic vectorised across samples, so that every value it writes is the reference's.
+// Stage 2's engine O (src/dft_orbits.cpp): the layout of a plane's orbits, its counting pass
+// and the choice between the engines (not yet routed: predict runs engine R on every plane).
 
+#include <cstdint>
 #include <vector>
 
 #include "dft_call.hpp"
@@ -25,6 +28,18 @@ struct Chains {
     std::vector<PlaneLayout::Correlation> correlations;
 };
 
+// The chains of a plane (Chains), in the order of their first visibility polarization.
+Chains chains_of(const PlaneLayout& layout, const i64* pol_map, i64 n_pol);
+
+// Whether a pixel of a plane is one of its layout's: non-zero in a referenced component.
+template <typename ModelT>
+bool kept(const ModelT* plane, i64 n_pixels, i64 pixel, const PlaneLayout& layout) {
+    for (const PlaneLayout::Component& c : layout.components) {
+        if (part_of(plane[c.pol * n_pixels + pixel], c.part) != 0.0) return true;
+    }
+    return false;
+}
+
 // The per-worker buffers of engine R (the worker's index in Team::run).
 struct BScratch {
     Buffer u, v, w;               // an item's samples, in turns: kLanes each
@@ -40,5 +55,122 @@ struct BScratch {
 template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
                      const double* scale);
+
+// ---------------------------------------------------------------- engine O's layout
+//
+// Engine O sums a plane over the orbits of its pixels under the mirror symmetries of its axes
+// (src/dft_orbits.cpp has the definitions in full):
+//
+// * an axis's classes (axis_classes): index i pairs with i' when x[i'] is bitwise -x[i], x[i]
+//   is not +-0 and each of the two bit patterns occurs exactly once on the axis; every other
+//   index is a class of its own (+-0 always). The representative is the member with x > 0,
+//   else the only member. A class is kept when a member is a kept row (or column) of the
+//   plane's layout, and the kept classes are ranked by their representative's index;
+// * a quad (A, B), A a kept row class and B a kept column class, is non-empty when one of its
+//   up to 4 pixels is non-zero (kept). It is one O4 record of folded weights P1 .. P4 per
+//   component, or merged with its octant partner (B*, A*) into one O8 record (P1 .. P4 and
+//   P'1 .. P'4) held by the one of the two with the smaller (row rank, column rank);
+// * records are packed by tiles of kOTileCells^2 cells of (row rank, column rank) (OTile).
+
+// The kept classes of one image axis, in rank order (the ascending index of their
+// representative).
+struct AxisClasses {
+    std::vector<i64> representative;  // per class: its representative's index on the axis
+    std::vector<i64> partner;         // per class: its other member's index, or -1
+};
+
+// The kept classes of the axis x[0 .. n - 1], kept[i] != 0 for its kept indices.
+AxisClasses axis_classes(const double* x, i64 n, const std::vector<unsigned char>& kept);
+
+// The engine of path B that computes a plane (engine_of).
+enum class BEngine { R, O };
+
+// The counting pass of one plane (count_orbits): its classes and octant partners, its records
+// per tile, where each is packed, the cost and memory measures of both engines and the choice.
+struct OCounts {
+    AxisClasses rows, columns;
+    // The octant partners, by rank: per row class A, the column class A* whose
+    // representative's |m| is bitwise |l| of A's representative, and per column class B, the
+    // row class B* whose representative's |l| is bitwise |m| of B's; -1 unless exactly one
+    // kept row class and exactly one kept column class have that magnitude (so that the
+    // partner of (B*, A*) is (A, B)).
+    std::vector<i64> row_star, column_star;
+    i64 n_components = 0;  // N_c: the layout's components
+    i64 n_tile_rows = 0, n_tile_columns = 0;
+
+    // A non-empty tile (one with a record).
+    struct Tile {
+        i64 tile_row, tile_column;  // its cells: ranks from kOTileCells * tile_row and _column
+        i64 n4, n8;                 // its O4 and O8 records
+        i64 rows, columns;          // rows_t, cols_t: its row and column classes with a record
+        bool has_o8;
+        i64 record_begin, weight_begin, rows_begin;  // where its records, weights, rows start
+    };
+    std::vector<Tile> tiles;          // the non-empty tiles, in row-major tile order
+    std::vector<i64> tile_row_begin;  // per tile row: its first tile (n_tile_rows + 1 values)
+
+    i64 n4 = 0, n8 = 0, n_tiles = 0;
+    i64 n_row_entries = 0;  // the sum of rows_t: the packed rows' records tables
+    i64 n_weights = 0;      // 4 N_c n4 + 8 N_c n8
+
+    // The measures of the engine choice (engine_of), i64: flops per sample of each engine and
+    // the bytes of its packed plane (src/dft_orbits.cpp).
+    i64 f_o = 0, f_r = 0, m_o = 0, m_r = 0;
+    BEngine engine = BEngine::R;
+};
+
+// O if 2 F_O <= F_R and M_O <= M_R, else R (the call's D-B2 is the caller's).
+BEngine engine_of(const OCounts& counts);
+
+// The counting pass of a plane (m_pol x n_l x n_m values, as for analyse_plane) whose layout
+// analyse_plane gave for pol_map (n_pol values) and m: its classes, records, tiles and the
+// engine choice. Parallel over the row classes on team, with integer reductions only, so its
+// result does not depend on the workers. Allocates (std::bad_alloc) only its own result and
+// scratch: it runs before the packing's allocation.
+template <typename ModelT>
+OCounts count_orbits(const ModelT* plane, i64 n_l, i64 n_m, const PlaneLayout& layout,
+                     const double* l, const double* m, const i64* pol_map, i64 n_pol, Team& team);
+
+// A plane's packed records (pack_orbits), in buffers that reserve sizes from the counting pass
+// and keeps for later planes up to that size.
+struct OLayout {
+    // Per tile: its cells, its rows' records tables, its records and weights (OTile).
+    struct Tile {
+        std::int32_t tile_row, tile_column, n_rows, n_records, n8;
+        i64 rows_begin, record_begin, weight_begin;
+        std::uint64_t column_mask;
+        double max_abs_nu;
+    };
+
+    i64 n_row_classes = 0, n_column_classes = 0, n_tiles = 0, n_components = 0;
+    // The class tables, by rank: the representative's l (rows) and m (columns), and the
+    // octant partners' representatives: m of A* (rows) and l of B* (columns), 0 where none.
+    std::vector<double> row_l, row_star_m, column_m, column_star_l;
+    std::vector<Tile> tiles;
+    std::vector<ORowRecords> rows;
+    std::vector<std::int32_t> column;  // per record (OTile)
+    std::vector<double> nu;            // per record
+    std::vector<double> weights;       // 4 N_c per O4 record, 8 N_c per O8 record
+
+    // Room for a plane of these counts (std::bad_alloc), before anything is packed.
+    void reserve(const OCounts& counts);
+
+    // The view of packed tile t.
+    OTile tile(i64 t) const;
+};
+
+// Packs a plane's records (the plane, layout, l and m of count_orbits, and its counts) into
+// packed, reserved for counts: parallel over the tile rows on team, each record at the offset
+// that the counting pass gave it, so the layout is a pure function of the plane, l, m and
+// pol_map. Allocates nothing. Throws std::logic_error (a bug) if a tile's records, weights or
+// rows differ from the counting pass's, or if packed has less room.
+template <typename ModelT>
+void pack_orbits(const ModelT* plane, i64 n_l, i64 n_m, const PlaneLayout& layout,
+                 const double* l, const double* m, const OCounts& counts, Team& team,
+                 OLayout& packed);
+
+// The test entry's check of a packed layout against its counting pass, through the tiles'
+// views: the tiles, their rows' records tables, records and offsets (std::logic_error).
+void check_layout(const OCounts& counts, const OLayout& packed);
 
 }  // namespace dft_fast

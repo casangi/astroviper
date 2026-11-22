@@ -42,22 +42,8 @@ namespace {
 constexpr i64 kItemSamples = kLanes;
 constexpr i64 kPixelBlock = 64;
 
-template <typename T>
-constexpr bool kComplex = false;
-template <typename T>
-constexpr bool kComplex<std::complex<T>> = true;
+}  // namespace
 
-// Part 0 (real) or 1 (imaginary) of a model value, as the reference reads it (read_model).
-template <typename ModelT>
-double part_of(const ModelT& value, int part) {
-    if constexpr (kComplex<ModelT>) {
-        return static_cast<double>(part == 0 ? value.real() : value.imag());
-    } else {
-        return static_cast<double>(value);
-    }
-}
-
-// The chains of a plane (Chains), in the order of their first visibility polarization.
 Chains chains_of(const PlaneLayout& layout, const i64* pol_map, i64 n_pol) {
     Chains chains;
     chains.correlations.assign(static_cast<std::size_t>(n_pol), {});
@@ -80,17 +66,6 @@ Chains chains_of(const PlaneLayout& layout, const i64* pol_map, i64 n_pol) {
     }
     return chains;
 }
-
-// Whether a pixel of a plane is one of its layout's: non-zero in a referenced component.
-template <typename ModelT>
-bool kept(const ModelT* plane, i64 n_pixels, i64 pixel, const PlaneLayout& layout) {
-    for (const PlaneLayout::Component& c : layout.components) {
-        if (part_of(plane[c.pol * n_pixels + pixel], c.part) != 0.0) return true;
-    }
-    return false;
-}
-
-}  // namespace
 
 template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,

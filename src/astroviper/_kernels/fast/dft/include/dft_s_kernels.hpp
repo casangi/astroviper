@@ -29,6 +29,46 @@ constexpr int kTileSamples = 8;
 // Path B's lane group: up to kLanes samples, one per lane, as 1 to kLanes / 4 vectors of 4.
 constexpr int kLanes = 16;
 
+// Path B's engine O (src/dft_orbits.cpp, dft_exact_w.hpp). Its tiles are kOTileCells x
+// kOTileCells cells of (row-class rank, column-class rank): the tile shape orders the records
+// and cuts the sums, so it is part of the arithmetic (it selects bits), a frozen constant and
+// not a tuning knob. An item is kOBlockSamples samples of a plane, computed in lane groups of
+// kOGroupLanes (2 vectors of 4); kOChunkComponents components are summed at a time (more are
+// processed in chunks of it).
+constexpr int kOTileCells = 64;
+constexpr int kOGroupLanes = 8;
+constexpr int kOBlockSamples = 256;
+constexpr int kOChunkComponents = 4;
+
+// The records of one row class of a packed tile of engine O (OTile): its O8 records
+// [o8_begin, o4_begin), then its O4 records [o4_begin, end), indices among the tile's records
+// (a tile holds at most kOTileCells^2 records); row is its rank less the tile's row_begin.
+struct ORowRecords {
+    std::uint16_t row, o8_begin, o4_begin, end;
+};
+
+// A view of one packed tile of engine O: the row classes [row_begin, row_end) by the column
+// classes [column_begin, column_end) (ranks). Its records, as structure-of-arrays, are per row
+// class with a record (rows, ascending row) its O8 records and then its O4 records, each in
+// ascending column. Record k is the quad of row class row_begin + (its row) and column class
+// column_begin + column[k], with nu[k] = n - 1 = -r2 / (1 + n) at the quad's representatives,
+// and its folded weights follow those of record k - 1 in weights: per component c, an O4
+// record has 4 (P1, P2, P3, P4 at 4 c ..) and an O8 record 8 (P1 .. P4, then its partner
+// quad's P'1 .. P'4, at 8 c ..).
+struct OTile {
+    i64 row_begin, row_end;
+    i64 column_begin, column_end;
+    i64 n_rows;  // its row classes with a record (rows_t)
+    const ORowRecords* rows;
+    std::uint64_t column_mask;  // bit c: column class column_begin + c has a record (cols_t bits)
+    double max_abs_nu;          // the largest |nu| of its records
+    bool has_o8;
+    i64 n_records;
+    const std::int32_t* column;
+    const double* nu;
+    const double* weights;
+};
+
 struct Kernels {
     const char* isa;  // "generic" or "avx2"
 

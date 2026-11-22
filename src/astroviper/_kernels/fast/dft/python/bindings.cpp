@@ -41,6 +41,16 @@
 // ValueError naming it. isa is the fast entries' uniform option; the analysis
 // and the packing are generic code, so both of its values run the same
 // routines and return the same values.
+//
+// plane_engines(model, l, m, pol_map, *, _threads=1, _miscount=None) is a test
+// entry of path B's engine O (stage 2, not yet routed): per model plane,
+// a_time * m_chan + a_chan, None where analyse_plane rejects it, else (engine,
+// n4, n8, F_O, F_R, M_O, M_R) of its counting pass (count_orbits, engine_of).
+// It also packs every plane (pack_orbits) and checks the packed layout against
+// the counting pass (check_layout), raising RuntimeError where they differ;
+// _miscount perturbs the counts before the packing (the check's negative
+// controls). _threads: the workers of the analysis, the counting pass and the
+// packing, none of which depends on them.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -57,6 +67,7 @@
 #include <vector>
 
 #include "dft_call.hpp"
+#include "dft_exact_w.hpp"
 #include "dft_fast.hpp"
 #include "strict_fp.hpp"
 
@@ -399,6 +410,18 @@ py::array vector_argument(const py::object& object, const std::string& name, con
     return copy;
 }
 
+// ValueError unless every value of pol_map (1-D int64) is in [0, m_pol).
+void check_pol_map(const py::array& pol_map, i64 m_pol) {
+    const auto* pol_values = static_cast<const i64*>(pol_map.data());
+    for (i64 p = 0; p < pol_map.shape(0); ++p) {
+        if (pol_values[p] < 0 || pol_values[p] >= m_pol) {
+            throw py::value_error("pol_map: value " + std::to_string(pol_values[p]) +
+                                  " at index " + std::to_string(p) + " is outside [0, m_pol = " +
+                                  std::to_string(m_pol) + ")");
+        }
+    }
+}
+
 template <typename T>
 py::array_t<T> to_array(const std::vector<T>& values) {
     py::array_t<T> array(static_cast<py::ssize_t>(values.size()));
@@ -430,13 +453,7 @@ py::object analyse_entry(const py::object& plane_object, const py::object& pol_m
     const py::array m = vector_argument<double>(m_object, "m", "float64", plane.n_m, "n_m");
     const auto* pol_values = static_cast<const i64*>(pol_map.data());
     const i64 n_pol = pol_map.shape(0);
-    for (i64 p = 0; p < n_pol; ++p) {
-        if (pol_values[p] < 0 || pol_values[p] >= plane.m_pol) {
-            throw py::value_error("pol_map: value " + std::to_string(pol_values[p]) +
-                                  " at index " + std::to_string(p) + " is outside [0, m_pol = " +
-                                  std::to_string(plane.m_pol) + ")");
-        }
-    }
+    check_pol_map(pol_map, plane.m_pol);
     const void* values = plane.array.data();
     const auto* m_values = static_cast<const double*>(m.data());
     dft_fast::PlaneLayout layout;
@@ -617,6 +634,132 @@ py::tuple pack_entry(const py::object& plane_object, const py::object& layout_ob
     return py::make_tuple(p, q);
 }
 
+// ---------------------------------------------------------------- plane_engines
+
+// plane_engines' _miscount values: what it perturbs in the counts of each plane with a tile,
+// before the packing, so that the packing or check_layout must fail.
+constexpr std::array<const char*, 5> kMiscounts = {"o4", "o8", "rows", "columns", "tiles"};
+
+// The counts with one perturbation: the first tile with one O4 record fewer ("o4"), one O4
+// record counted as O8 or the other way round ("o8"), one row class more ("rows") or one
+// column class fewer ("columns"), or without the last tile ("tiles").
+void miscount(dft_fast::OCounts& counts, const std::string& what) {
+    if (what.empty() || counts.tiles.empty()) return;
+    dft_fast::OCounts::Tile& first = counts.tiles.front();
+    if (what == "o4") {
+        --first.n4;
+    } else if (what == "o8") {
+        const i64 step = first.n8 > 0 ? -1 : 1;
+        first.n8 += step;
+        first.n4 -= step;
+    } else if (what == "rows") {
+        ++first.rows;
+    } else if (what == "columns") {
+        --first.columns;
+    } else {  // "tiles"
+        counts.tiles.pop_back();
+        counts.n_tiles = static_cast<i64>(counts.tiles.size());
+        for (i64& begin : counts.tile_row_begin) begin = std::min(begin, counts.n_tiles);
+    }
+}
+
+py::tuple plane_engines_entry(const py::object& model_object, const py::object& l_object,
+                              const py::object& m_object, const py::object& pol_map_object,
+                              int threads, const py::object& miscount_object) {
+    std::string what;
+    if (!miscount_object.is_none()) {
+        if (py::isinstance<py::str>(miscount_object)) what = py::cast<std::string>(miscount_object);
+        if (std::find(kMiscounts.begin(), kMiscounts.end(), what) == kMiscounts.end()) {
+            throw py::value_error("_miscount: " + std::string(py::repr(miscount_object)) +
+                                  ", expected None, 'o4', 'o8', 'rows', 'columns' or 'tiles'");
+        }
+    }
+    if (!py::isinstance<py::array>(model_object))
+        throw py::type_error("model: expected a numpy.ndarray, not " + type_name(model_object));
+    auto model = py::reinterpret_borrow<py::array>(model_object);
+    const std::optional<Element> element = element_of(model);
+    if (!element) {
+        throw py::type_error("model: dtype " + dtype_name(model) +
+                             ", expected float32, float64, complex64 or complex128");
+    }
+    if (model.ndim() != 5) {
+        throw py::value_error(
+            "model: expected 5 dimensions (m_time, m_chan, m_pol, n_l, n_m), not " +
+            std::to_string(model.ndim()));
+    }
+    if (!has_flag(model, kNpyArrayAligned) || !c_contiguous(model)) {
+        model = py::array::ensure(model, kNpyArrayAligned | py::array::c_style);
+        if (!model) throw std::bad_alloc();
+    }
+    const i64 m_time = model.shape(0), m_chan = model.shape(1), m_pol = model.shape(2),
+              n_l = model.shape(3), n_m = model.shape(4);
+    const py::array l = vector_argument<double>(l_object, "l", "float64", n_l, "n_l");
+    const py::array m = vector_argument<double>(m_object, "m", "float64", n_m, "n_m");
+    const py::array pol_map = vector_argument<i64>(pol_map_object, "pol_map", "int64");
+    check_pol_map(pol_map, m_pol);
+    if (!valid_direction_cosines(l, m, n_l, n_m)) {
+        throw py::value_error(
+            "l, m: expected finite values with max(l^2) + max(m^2) < 1 (in front of the "
+            "horizon)");
+    }
+
+    struct Result {
+        bool analysed = false;
+        dft_fast::BEngine engine = dft_fast::BEngine::R;
+        i64 n4 = 0, n8 = 0, f_o = 0, f_r = 0, m_o = 0, m_r = 0;
+    };
+    std::vector<Result> results(static_cast<std::size_t>(m_time * m_chan));
+    const void* values = model.data();
+    const auto* l_values = static_cast<const double*>(l.data());
+    const auto* m_values = static_cast<const double*>(m.data());
+    const auto* pol_values = static_cast<const i64*>(pol_map.data());
+    const i64 n_pol = pol_map.shape(0);
+    {
+        py::gil_scoped_release release;
+        with_model_type(*element, [&](auto zero) {
+            using ModelT = decltype(zero);
+            const i64 plane_size = m_pol * n_l * n_m;
+            dft_fast::Team team(dft_fast::resolve_threads(threads, std::max<i64>(n_l, 1)));
+            dft_fast::OLayout packed;
+            for (std::size_t index = 0; index < results.size(); ++index) {
+                const ModelT* plane =
+                    static_cast<const ModelT*>(values) + static_cast<i64>(index) * plane_size;
+                dft_fast::PlaneLayout layout;
+                if (!dft_fast::analyse_plane(plane, n_l, n_m, pol_values, n_pol, m_values,
+                                             threads, layout))
+                    continue;
+                dft_fast::OCounts counts = dft_fast::count_orbits(
+                    plane, n_l, n_m, layout, l_values, m_values, pol_values, n_pol, team);
+                Result& result = results[index];
+                result.analysed = true;
+                result.engine = counts.engine;
+                result.n4 = counts.n4;
+                result.n8 = counts.n8;
+                result.f_o = counts.f_o;
+                result.f_r = counts.f_r;
+                result.m_o = counts.m_o;
+                result.m_r = counts.m_r;
+                miscount(counts, what);
+                packed.reserve(counts);
+                dft_fast::pack_orbits(plane, n_l, n_m, layout, l_values, m_values, counts, team,
+                                      packed);
+                dft_fast::check_layout(counts, packed);
+            }
+        });
+    }
+    py::tuple engines(results.size());
+    for (std::size_t index = 0; index < results.size(); ++index) {
+        const Result& r = results[index];
+        if (!r.analysed) {
+            engines[index] = py::none();
+            continue;
+        }
+        engines[index] = py::make_tuple(py::str(r.engine == dft_fast::BEngine::O ? "O" : "R"),
+                                        r.n4, r.n8, r.f_o, r.f_r, r.m_o, r.m_r);
+    }
+    return engines;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_dft_fast_ext, module) {
@@ -682,4 +825,22 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "isa as for _analyse (the packing is generic code: the same arrays).",
                py::arg("plane"), py::arg("layout"), py::arg("l"), py::arg("m"),
                py::arg("threads") = 1, py::kw_only(), py::arg("isa") = "best");
+    module.def("plane_engines", &plane_engines_entry,
+               "plane_engines(model, l, m, pol_map, *, _threads=1, _miscount=None): a test entry "
+               "of path B's engine O (not yet routed). model: an ndarray (m_time, m_chan, m_pol, "
+               "n_l, n_m) of float32, float64, complex64 or complex128; l, m: float64 of n_l and "
+               "n_m finite values with max(l^2) + max(m^2) < 1; pol_map: 1-D int64, values in "
+               "[0, m_pol). Per model plane, a_time * m_chan + a_chan: None where its analysis "
+               "rejects it (a referenced value not finite or too large), else (engine, n4, n8, "
+               "F_O, F_R, M_O, M_R) of its counting pass: engine 'O' if 2 F_O <= F_R and M_O <= "
+               "M_R, else 'R' (before the call's D-B2); n4 and n8 its O4 and O8 records; F_O "
+               "and F_R the flops per sample of each engine, M_O and M_R the bytes of its packed "
+               "plane. Every plane is also packed and its layout checked against the counting "
+               "pass (RuntimeError where they differ). _threads: the workers (none of the "
+               "values depends on them); _miscount ('o4', 'o8', 'rows', 'columns' or 'tiles'): "
+               "a perturbation of the counts before the packing, which must then raise "
+               "RuntimeError (the check's negative controls). A bad argument raises TypeError "
+               "or ValueError naming it.",
+               py::arg("model"), py::arg("l"), py::arg("m"), py::arg("pol_map"), py::kw_only(),
+               py::arg("_threads") = 1, py::arg("_miscount") = py::none());
 }

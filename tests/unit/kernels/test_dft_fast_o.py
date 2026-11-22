@@ -24,8 +24,22 @@ planes of at most 64 x 64 pixels, and one of 7 x 131.
   rows; a plane this small is analysed by one worker).
 * Both refuse bad arguments with ``TypeError`` or ``ValueError`` naming them,
   tampered layouts included, and an unknown ``isa`` with the rework's text.
+
+Engine choice (FW test 8, the test entry ``plane_engines``; engine O is not
+routed yet): every field of its tuple per plane, ``(engine, n4, n8, F_O, F_R,
+M_O, M_R)``, equals an independent NumPy classifier of the plane's orbits
+(``_orbits``: axis classes, quads, octant merges, tiles) and of the engine
+rule (``_engine_rule``), on the named grids of the design (centred dense with
+O8 records, centred with different cells and O4 only, a zero annulus, 5 %
+sparse, off-centre axes) and on random masks of mirrored and unmirrored axes
+with real, complex and 4-polarization models. The entry also packs every plane
+and checks the packing against the counting pass; its negative controls
+(``_miscount``) must raise. The tuples do not depend on the threads, on scaling
+the values or on their float32 or float64 storage; the planes come in the
+order ``a_time * m_chan + a_chan``.
 """
 
+import collections
 import re
 
 import numpy as np
@@ -590,3 +604,459 @@ def test_isa_is_a_keyword_of_best_or_generic(entry):
         function(*args, 1, "best")
     with pytest.raises(TypeError):
         function(*args, 1.5)
+
+
+# ---------------------------------------------------------------- engine choice (FW test 8)
+SIGN_BIT = 1 << 63
+TILE = 64  # kOTileCells
+ENGINES_ERROR = r"engine O's packed .* differ from its counting pass"
+
+
+def _axis_classes(x, kept):
+    """The kept classes of an axis in rank order, (representative, partner or
+    -1): i pairs with i' where x[i'] is bitwise -x[i], x[i] is not +-0 and
+    both bit patterns occur once; the representative is the member > 0, else
+    the only one; a class is kept when a member is."""
+    bits = x.view(np.uint64).tolist()
+    count = collections.Counter(bits)
+    index = {b: i for i, b in enumerate(bits)}
+    classes = []
+    for i, b in enumerate(bits):
+        mirror = b ^ SIGN_BIT
+        paired = x[i] != 0.0 and count[b] == 1 and count[mirror] == 1
+        partner = index[mirror] if paired else -1
+        if (partner < 0 or x[i] > 0.0) and (
+            kept[i] or (partner >= 0 and kept[partner])
+        ):
+            classes.append((i, partner))
+    return classes
+
+
+def _orbits(nonzero, l, m):
+    """Engine O's records by the definitions: (n4, n8, tiles), tiles mapping
+    each non-empty (tile row, tile column) to (rows_t, cols_t, has_O8)."""
+    rows = _axis_classes(l, nonzero.any(axis=1))
+    columns = _axis_classes(m, nonzero.any(axis=0))
+
+    def members(cls):
+        return [cls[0]] if cls[1] < 0 else list(cls)
+
+    full = np.zeros((len(rows), len(columns)), bool)  # the non-empty quads
+    for r, a in enumerate(rows):
+        for c, b in enumerate(columns):
+            full[r, c] = nonzero[np.ix_(members(a), members(b))].any()
+    l_size = [int(np.abs(l[[a]]).view(np.uint64)[0]) for a, _ in rows]
+    m_size = [int(np.abs(m[[b]]).view(np.uint64)[0]) for b, _ in columns]
+    row_count, column_count = collections.Counter(l_size), collections.Counter(m_size)
+
+    def eligible(size):
+        return row_count[size] == 1 and column_count[size] == 1
+
+    row_star = [m_size.index(x) if eligible(x) else -1 for x in l_size]
+    column_star = [l_size.index(x) if eligible(x) else -1 for x in m_size]
+    records = {}
+    for r, c in np.argwhere(full).tolist():
+        r_star, c_star = column_star[c], row_star[r]
+        if r_star >= 0 and c_star >= 0 and r_star != r and full[r_star, c_star]:
+            if (r, c) < (r_star, c_star):
+                records[r, c] = 8  # the canonical quad of the pair
+        else:
+            records[r, c] = 4
+    cells = collections.defaultdict(list)
+    for (r, c), kind in records.items():
+        cells[r // TILE, c // TILE].append((r, c, kind))
+    tiles = {
+        tile: (
+            len({r for r, _, _ in v}),
+            len({c for _, c, _ in v}),
+            8 in {k for *_, k in v},
+        )
+        for tile, v in cells.items()
+    }
+    kinds = list(records.values())
+    return kinds.count(4), kinds.count(8), tiles
+
+
+def _engine_rule(
+    n4, n8, tiles, pixels, kept_rows, n_components, chains, parts, n_l, n_m
+):
+    """(E, F_O, F_R, M_O, M_R) of FW section 3.4."""
+    f_o = n4 * (34 + 16 * n_components) + n8 * (36 + 28 * n_components)
+    f_o += sum(65 * (1 + has_o8) * (r + c) for r, c, has_o8 in tiles.values())
+    f_r = pixels * (53 + 4 * chains * parts)
+    m_r = 8 * pixels * (2 + chains * parts) + 8 * (kept_rows + 1)
+    m_o = n4 * (12 + 32 * n_components) + n8 * (12 + 64 * n_components)
+    m_o += 32 * len(tiles) + 4 * sum(r for r, _, _ in tiles.values()) + 24 * (n_l + n_m)
+    return ("O" if 2 * f_o <= f_r and m_o <= m_r else "R"), f_o, f_r, m_o, m_r
+
+
+def _chains(correlations):
+    """Engine R's chains: the distinct (re, im, re_sign, im_sign) keys of the
+    non-zero polarizations, a sign compared only where its part exists."""
+    keys = {
+        (re_, im_, re_sign if re_ >= 0 else None, im_sign if im_ >= 0 else None)
+        for re_, im_, re_sign, im_sign in correlations
+        if re_ >= 0 or im_ >= 0
+    }
+    return len(keys)
+
+
+def _nonzero(plane, pol_map):
+    nonzero = np.zeros(plane.shape[1:], bool)
+    for pol in set(pol_map.tolist()):
+        for part in _parts(plane, pol):
+            nonzero |= part != 0.0
+    return nonzero
+
+
+def _expected_engines(plane, pol_map, l, m):
+    """The tuple of plane_engines by the NumPy classifier (N_c and C from the
+    analysis's components and correlations, checked by the tests above)."""
+    nonzero = _nonzero(plane, pol_map)
+    layout = ext._analyse(plane, pol_map, m)
+    n4, n8, tiles = _orbits(nonzero, l, m)
+    engine, f_o, f_r, m_o, m_r = _engine_rule(
+        n4,
+        n8,
+        tiles,
+        int(nonzero.sum()),
+        int(nonzero.any(axis=1).sum()),
+        len(layout["components"]),
+        _chains(layout["correlations"]),
+        2 if np.iscomplexobj(plane) else 1,
+        *plane.shape[1:],
+    )
+    return (engine, n4, n8, f_o, f_r, m_o, m_r)
+
+
+def _engines(plane, pol_map, l, m, **options):
+    """plane_engines of one plane (m_pol, n_l, n_m): its tuple."""
+    (result,) = ext.plane_engines(plane[None, None], l, m, pol_map, **options)
+    return result
+
+
+def _lm(n_l, n_m, cell=3e-5, m_cell=None, l_offset=0.0, m_offset=0.0):
+    """l and m as _axes makes them, each optionally shifted (in cells)."""
+    m_cell = cell if m_cell is None else m_cell
+    l = np.array([((n_l // 2 - i) + l_offset) * cell for i in range(n_l)])
+    m = np.array([(j - n_m // 2 + m_offset) * m_cell for j in range(n_m)])
+    return l, m
+
+
+def _annulus(seed):
+    plane = _sky(seed, (1, 64, 64))
+    i, j = np.indices((64, 64)) - 32
+    plane[:, (i * i + j * j >= 100) & (i * i + j * j < 400)] = 0.0
+    return plane
+
+
+def _sparse_plane(seed, shape, fill):
+    rng = np.random.default_rng(seed)
+    return _sky(seed, shape) * (rng.random(shape) < fill)
+
+
+#: name -> (plane, l, m, expected engine, n8 > 0 or None for either).
+GRIDS = {
+    "centred_64x64_dense": lambda: (_sky(40, (1, 64, 64)), *_lm(64, 64), "O", True),
+    "centred_48x64_other_cells": lambda: (
+        _sky(41, (1, 48, 64)),
+        *_lm(48, 64, 3e-5, 3e-5 * np.sqrt(2.0)),
+        "O",
+        False,
+    ),
+    "centred_zero_annulus": lambda: (_annulus(42), *_lm(64, 64), "O", True),
+    "sparse_5_percent": lambda: (
+        _sparse_plane(43, (1, 64, 64), 0.05),
+        *_lm(64, 64),
+        "R",
+        None,
+    ),
+    "both_axes_off_centre": lambda: (
+        _sky(44, (1, 64, 64)),
+        *_lm(64, 64, l_offset=0.2, m_offset=0.2),
+        "R",
+        True,  # no mirror pair, but |l| and |m| coincide (by hand below)
+    ),
+    "l_off_centre_stokes_i": lambda: (
+        _stokes_i(45, 64, 64)[0, 0],
+        *_lm(64, 64, l_offset=0.2),
+        "O",
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", GRIDS)
+def test_engine_choice_on_the_design_s_grids(name):
+    """The design's grids get the expected engine (O8 records where the cells
+    are equal), and every field is the NumPy classifier's."""
+    plane, l, m, engine, has_o8 = GRIDS[name]()
+    pol_map = np.arange(plane.shape[0])
+    result = _engines(plane, pol_map, l, m)
+    assert result == _expected_engines(plane, pol_map, l, m)
+    assert all(type(x) is int for x in result[1:])
+    assert result[0] == engine
+    if has_o8 is not None:
+        assert (result[2] > 0) == has_o8
+    if engine == "O":
+        assert result[5] <= result[6] and 2 * result[3] <= result[4]
+
+
+def test_the_rule_s_values_by_hand():
+    """Centred dense 64 x 64 of equal cells: 33 x 33 classes, the 33 diagonal
+    quads O4 and the other 1056 merged into 528 O8 records. Only l off-centre
+    by 0.2 px (dense Stokes I, N_c = C = 1): 64 x 33 O4 records in one tile,
+    F_O = 2112 x 50 + 65 x 97 = 111,905 against F_R = 4096 x 57 = 233,472
+    (0.479) and M_O = 2112 x 44 + 32 + 4 x 64 + 24 x 128 = 96,288 against M_R
+    = 8 x 4096 x 3 + 8 x 65 = 98,824: 'O' by the rule (FW section 3.4), where
+    FW's test list (section 7, item 8) says 'R' (an erratum of the list). Both
+    axes off-centre by 0.2 px: 64 x 64 singleton classes, but 63 magnitudes
+    (0.2 .. 31.2 and 0.8 .. 30.8 cells) are on both axes, bitwise: the 63
+    diagonal quads and the 127 of the row of 32.2 or the column of 31.8 cells
+    are O4, the other 63 x 63 - 63 merge into 1953 O8 records; F_O = 190 x 50
+    + 1953 x 64 + 65 x 2 x 128 = 151,132 > F_R / 2: 'R'."""
+    plane, l, m, _, _ = GRIDS["centred_64x64_dense"]()
+    result = _engines(plane, np.array([0]), l, m)
+    assert result[:3] == ("O", 33, 528)
+    plane, l, m, _, _ = GRIDS["l_off_centre_stokes_i"]()
+    result = _engines(plane, np.array([0, 1]), l, m)
+    assert result == ("O", 2112, 0, 111905, 233472, 96288, 98824)
+    plane, l, m, _, _ = GRIDS["both_axes_off_centre"]()
+    result = _engines(plane, np.array([0]), l, m)
+    assert result[:5] == ("R", 190, 1953, 151132, 233472)
+
+
+def _mixed(x):
+    """An axis with some mirror pairs broken: a value moved by one ulp, a
+    duplicated value, and a -0.0 beside the +0.0."""
+    x = x.copy()
+    x[3] = np.nextafter(x[3], np.inf)
+    x[10] = x[11]
+    x[5] = -0.0
+    return x
+
+
+def _random_case(seed, shape, fill, complex_values=False, cell=3e-5, **axes):
+    """A plane of independent random masks per polarization (fill of each),
+    on axes optionally shifted (l_offset, m_offset) or mixed (mix_l, mix_m)."""
+    rng = np.random.default_rng(seed)
+    plane = _sky(seed, shape, complex_values) * (rng.random(shape) < fill)
+    l, m = _lm(
+        *shape[1:],
+        cell,
+        l_offset=axes.get("l_offset", 0.0),
+        m_offset=axes.get("m_offset", 0.0),
+    )
+    l = _mixed(l) if axes.get("mix_l") else l
+    m = _mixed(m) if axes.get("mix_m") else m
+    return plane, np.arange(shape[0]), l, m
+
+
+def _yy_minus_xx_random():
+    plane, pol_map, l, m = _random_case(56, (1, 64, 64), 0.4)
+    return np.concatenate([plane, -plane]), np.array([0, 1]), l, m
+
+
+RANDOM = {
+    "fill_10_real_centred": lambda: _random_case(50, (1, 64, 64), 0.1),
+    "fill_50_complex_2pol_m_shifted": lambda: _random_case(
+        51, (2, 40, 56), 0.5, True, m_offset=0.25
+    ),
+    "fill_70_complex_4pol_7x131": lambda: _random_case(
+        52, (4, 7, 131), 0.7, True, 1e-5
+    ),
+    "fill_90_real_4pol_mixed_l": lambda: _random_case(53, (4, 64, 48), 0.9, mix_l=True),
+    "fill_60_real_2pol_mixed_m": lambda: _random_case(54, (2, 64, 64), 0.6, mix_m=True),
+    "fill_30_complex_mixed_both": lambda: _random_case(
+        55, (1, 48, 64), 0.3, True, mix_l=True, mix_m=True
+    ),
+    "fill_40_yy_minus_xx": _yy_minus_xx_random,
+    # 66 row classes: two tile rows (the transpose of the 7 x 131, as small)
+    "fill_50_real_2pol_131x7": lambda: _random_case(57, (2, 131, 7), 0.5, cell=1e-5),
+}
+
+
+@pytest.mark.parametrize("name", RANDOM)
+def test_engine_choice_on_random_masks_is_numpy_s(name):
+    """Random masks (10-90 % fill) on mirrored, shifted and mixed axes, real,
+    complex and 4-polarization models (N_c 1 to 8, C 1 to 4): every field is
+    the NumPy classifier's, and an 'O' plane has M_O <= M_R."""
+    plane, pol_map, l, m = RANDOM[name]()
+    result = _engines(plane, pol_map, l, m)
+    assert result == _expected_engines(plane, pol_map, l, m)
+    if result[0] == "O":
+        assert result[5] <= result[6]
+
+
+def _case(name):
+    """(plane, pol_map, l, m) of a grid or a random case."""
+    if name in GRIDS:
+        plane, l, m, _, _ = GRIDS[name]()
+        return plane, np.arange(plane.shape[0]), l, m
+    return RANDOM[name]()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "centred_64x64_dense",
+        "sparse_5_percent",
+        "fill_70_complex_4pol_7x131",
+        "fill_50_real_2pol_131x7",
+    ],
+)
+@pytest.mark.parametrize("threads", [3, 0, -1])
+def test_engine_choice_does_not_depend_on_the_threads(name, threads):
+    """The counting pass and the packing on several workers (one or two tile
+    rows and columns) give one worker's tuple, and the packing's check passes."""
+    plane, pol_map, l, m = _case(name)
+    assert _engines(plane, pol_map, l, m, _threads=threads) == _engines(
+        plane, pol_map, l, m
+    )
+
+
+def test_engine_choice_does_not_depend_on_scale_or_storage():
+    """Scaling the values (the same non-zero map) and float32 against float64
+    (complex64 against complex128) storage of the same values give the same
+    tuple."""
+    plane, pol_map, l, m = RANDOM["fill_60_real_2pol_mixed_m"]()
+    base = _engines(plane, pol_map, l, m)
+    for factor in (0.25, 3.0, 1e6):
+        assert _engines(plane * factor, pol_map, l, m) == base
+    single = plane.astype(np.float32)
+    assert _engines(single, pol_map, l, m) == _engines(
+        single.astype(np.float64), pol_map, l, m
+    )
+    plane, pol_map, l, m = RANDOM["fill_50_complex_2pol_m_shifted"]()
+    single = plane.astype(np.complex64)
+    assert _engines(single, pol_map, l, m) == _engines(
+        single.astype(np.complex128), pol_map, l, m
+    )
+
+
+def test_an_all_zero_plane_gives_r_and_a_nan_gives_none():
+    """An all-zero plane has no record: 'R' (M_O = 24 (n_l + n_m) > M_R = 8).
+    NaN in a referenced polarization: None; in an unreferenced one, the tuple
+    of the referenced ones."""
+    l, m = _lm(16, 20)
+    assert _engines(np.zeros((2, 16, 20)), np.array([0, 1]), l, m) == (
+        "R",
+        0,
+        0,
+        0,
+        0,
+        24 * 36,
+        8,
+    )
+    plane = _sky(60, (3, 16, 20))
+    plane[2, 4, 5] = np.nan
+    assert _engines(plane, np.array([0, 2]), l, m) is None
+    referenced = np.array([1, 0])
+    assert _engines(plane, referenced, l, m) == _expected_engines(
+        plane, referenced, l, m
+    )
+
+
+def test_the_planes_come_in_a_time_and_channel_order():
+    """m_time 2 x m_chan 3: item a_time * 3 + a_chan is that plane's tuple
+    (None for the plane with a NaN)."""
+    l, m = _lm(24, 32)
+    model = np.stack(
+        [
+            np.stack(
+                [
+                    _sparse_plane(
+                        70 + 3 * t + c, (2, 24, 32), 0.15 + 0.3 * (3 * t + c) / 5
+                    )
+                    for c in range(3)
+                ]
+            )
+            for t in range(2)
+        ]
+    )
+    model[1, 0, 1, 3, 3] = np.nan
+    pol_map = np.array([0, 1])
+    results = ext.plane_engines(model, l, m, pol_map)
+    assert isinstance(results, tuple) and len(results) == 6
+    for t in range(2):
+        for c in range(3):
+            plane = np.ascontiguousarray(model[t, c])
+            if (t, c) == (1, 0):
+                assert results[3 * t + c] is None
+            else:
+                assert results[3 * t + c] == _expected_engines(plane, pol_map, l, m)
+                assert results[3 * t + c] == _engines(plane, pol_map, l, m)
+    assert len({r for r in results if r is not None}) == 5
+
+
+@pytest.mark.parametrize("what", ["o4", "o8", "rows", "columns", "tiles"])
+@pytest.mark.parametrize(
+    "name",
+    ["centred_64x64_dense", "centred_48x64_other_cells", "fill_50_real_2pol_131x7"],
+)
+def test_the_packing_s_check_fails_on_miscounted_tiles(what, name):
+    """Negative controls: each perturbation of the counts before the packing
+    (a tile's O4 records, its O8/O4 split, its rows or columns, or a tile
+    dropped) raises RuntimeError, with and without O8 records, on one tile and
+    on two tile rows."""
+    plane, pol_map, l, m = _case(name)
+    with pytest.raises(RuntimeError, match=ENGINES_ERROR):
+        _engines(plane, pol_map, l, m, _miscount=what)
+    assert _engines(plane, pol_map, l, m, _miscount=None) == _engines(
+        plane, pol_map, l, m
+    )
+
+
+def test_plane_engines_refuses_bad_arguments():
+    plane, l, m, _, _ = GRIDS["centred_48x64_other_cells"]()
+    model, pol_map = plane[None, None], np.array([0])
+    with pytest.raises(TypeError, match="model: expected a numpy.ndarray, not list"):
+        ext.plane_engines(model.tolist(), l, m, pol_map)
+    with pytest.raises(TypeError, match="model: dtype int64, expected float32"):
+        ext.plane_engines(model.astype(np.int64), l, m, pol_map)
+    with pytest.raises(
+        ValueError,
+        match=r"model: expected 5 dimensions \(m_time, m_chan, m_pol, n_l, n_m\), not 3",
+    ):
+        ext.plane_engines(plane, l, m, pol_map)
+    with pytest.raises(ValueError, match=r"l: expected 48 values \(n_l\), not 47"):
+        ext.plane_engines(model, l[1:], m, pol_map)
+    with pytest.raises(ValueError, match=r"m: expected 64 values \(n_m\), not 63"):
+        ext.plane_engines(model, l, m[1:], pol_map)
+    with pytest.raises(TypeError, match="l: dtype float32, expected float64"):
+        ext.plane_engines(model, l.astype(np.float32), m, pol_map)
+    with pytest.raises(TypeError, match="pol_map: dtype int32, expected int64"):
+        ext.plane_engines(model, l, m, pol_map.astype(np.int32))
+    with pytest.raises(
+        ValueError, match=r"pol_map: value 1 at index 0 is outside \[0, m_pol = 1\)"
+    ):
+        ext.plane_engines(model, l, m, np.array([1]))
+    with pytest.raises(ValueError, match="pol_map: expected 1 dimension, not 2"):
+        ext.plane_engines(model, l, m, pol_map[None])
+    for bad_l, bad_m in ((np.where(l == l[0], np.nan, l), m), (l, m + 1.0)):
+        with pytest.raises(
+            ValueError, match=r"l, m: expected finite values with max\(l\^2\)"
+        ):
+            ext.plane_engines(model, bad_l, bad_m, pol_map)
+    with pytest.raises(ValueError, match="_miscount: 'n4', expected None, 'o4'"):
+        ext.plane_engines(model, l, m, pol_map, _miscount="n4")
+    with pytest.raises(TypeError):
+        ext.plane_engines(model, l, m, pol_map, 1)
+    with pytest.raises(TypeError):
+        ext.plane_engines(model, l, m, pol_map, _threads=1.5)
+
+
+def test_a_non_contiguous_model_is_read_through_a_copy():
+    """A strided or misaligned model gives the contiguous one's tuples."""
+    plane, pol_map, l, m = RANDOM["fill_50_complex_2pol_m_shifted"]()
+    model = plane[None, None]
+    twice = np.repeat(model, 2, axis=4)[..., ::2]
+    assert not twice.flags.c_contiguous
+    misaligned = (
+        np.zeros(model.nbytes + 1, np.uint8)[1:].view(model.dtype).reshape(model.shape)
+    )
+    misaligned[...] = model
+    assert not misaligned.flags.aligned
+    base = ext.plane_engines(model, l, m, pol_map)
+    assert ext.plane_engines(twice, l, m, pol_map) == base
+    assert ext.plane_engines(misaligned, l, m, pol_map) == base
