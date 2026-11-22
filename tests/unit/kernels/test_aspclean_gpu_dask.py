@@ -21,8 +21,10 @@ run on asp=fast (``reason="device_busy"``). Every task's residual, model and
 thread count, bit for bit; every Asp record of the worker's trace has impl
 ``gpu``, the lone task's path ``"gpu"`` and each concurrent one's ``"gpu"`` or
 ``"routed"`` with ``device_busy``, at least one ``"gpu"``; the driver's records
-are the reference's. Each call's wall and ``device_s`` are reported (the GIL
-wait of a busy worker, DESIGN §17).
+are the reference's. Each device call's ``device_s`` is above 0 and below
+its wall (the wall includes the GIL wait of a busy worker, DESIGN §17); the
+alignment each array arrived with is recorded per task, for a failure's
+message. Without CuPy or a CUDA device the test skips.
 
 The driver runs with one BLAS thread, as Dask's nanny starts its workers
 (``distributed.nanny.pre-spawn-environ``): ``deconvolve``'s residual
@@ -40,6 +42,19 @@ pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
     reason="asp=gpu's host module not built",
 )
+
+
+@pytest.fixture(scope="module")
+def device():
+    """The GPU of this process (the worker needs one): skips without CuPy or
+    a CUDA device."""
+    from astroviper._kernels.gpu import aspclean
+
+    try:
+        return aspclean.require_device()
+    except RuntimeError as e:
+        pytest.skip(f"no GPU: {e}")
+
 
 DRIVER = """
 import json, os, sys
@@ -168,7 +183,7 @@ ONE_BLAS_THREAD = {
 
 @pytest.mark.parametrize("threads", [2, 6], ids=lambda t: f"1x{t}")
 def test_a_node_task_in_a_spawned_worker_is_the_reference(
-    run_python, tmp_path, threads
+    device, run_python, tmp_path, threads
 ):
     """T10 at one worker of ``threads`` threads: bitwise asp=ref, path "gpu"
     for the lone task and "gpu" or "device_busy" for the concurrent ones."""

@@ -38,7 +38,7 @@
 // Part 3, a plane's device mode inside the fast cleaner (DESIGN §5, P6):
 //  * PlaneDevice<T>: made by clean_plane for every plane it cleans, it holds
 //    the plane's snapshot (its residual and model at the first write), its
-//    slot (taken at the plane's first entry, returned at its end) and its
+//    slot (taken at the plane's first write, returned at its end) and its
 //    DeviceLink, applies the test knobs, and restores the snapshot for the
 //    replay;
 //  * call_table() and ThreadTable: the calling thread's table, gated on its
@@ -661,7 +661,6 @@ public:
         check(d.memcpy_dtoh_async(slot_.pinned, slot_.result, kResultBytes, slot_.stream),
               "cuMemcpyDtoHAsync (the step result)");
         sync("the device step");
-        ++steps_;
         StepWords w;
         std::memcpy(&w, slot_.pinned, sizeof w);
         if (w.flag != 0) throw NonFinite("asp device: a device step made a value that is not finite");
@@ -688,7 +687,6 @@ public:
 
     bool on_device() const { return onDevice_; }
     bool whole_image() const { return whole_; }  // the box is the whole plane
-    std::int64_t steps() const { return steps_; }
 
 private:
     static constexpr std::uint64_t kOneBits = 0x3ff0000000000000ULL;  // 1.0
@@ -713,7 +711,6 @@ private:
     double nb_ = 0.0;
     bool whole_ = false;
     bool eligible_ = true, planeReady_ = false, onDevice_ = false;
-    std::int64_t steps_ = 0;
 };
 
 // ===========================================================================
@@ -765,13 +762,14 @@ private:
 //    (`takes`: clean_plane's rules) and no DeviceFailure ended the device for
 //    the call.
 //  * before_write(): at the plane's first write to its residual or model (the
-//    residual phase's write-back, a point update, a scale update) it keeps a
-//    copy of both (2 b N bytes); a plane with no snapshot never enters.
-//  * enter(): HOST -> DEVICE, at a Hogbom run's second point update. The
-//    plane takes a free slot at its first entry and keeps it to its end (no
-//    free slot: it stays on the host, and tries again at the next entry); a
-//    plane that the slot or its box mask cannot take stays on the host for
-//    good (DeviceLink::enter).
+//    residual phase's write-back, a point update, a scale update) it takes a
+//    free slot, which it keeps to its end, and keeps a copy of both arrays
+//    (2 b N bytes): the snapshots are bounded by the slots (DESIGN §10, P6).
+//    A plane that finds every slot taken there, or has no room for the copy,
+//    stays on the host for good; a plane with no snapshot never enters.
+//  * enter(): HOST -> DEVICE, at a Hogbom run's second point update, on the
+//    plane's slot; a plane that the slot or its box mask cannot take stays on
+//    the host for good and returns its slot (DeviceLink::enter).
 //  * step(), leave(): the device step and DEVICE -> HOST (the cleaner's
 //    ensureHost), with the test knobs applied (TestKnobs, per plane: the
 //    k-th device step of the plane).
@@ -803,6 +801,11 @@ public:
 
     void before_write() {
         if (snapped_ || !active()) return;
+        slot_ = table_->take_slot();
+        if (slot_ < 0) {  // every slot is taken: the plane stays on the host, with no snapshot
+            eligible_ = false;
+            return;
+        }
         try {
             snapResidual_.assign(residual_, residual_ + n_);
             snapModel_.assign(model_, model_ + n_);
@@ -810,21 +813,19 @@ public:
             snapResidual_ = std::vector<T>();
             snapModel_ = std::vector<T>();
             eligible_ = false;
+            release();
             return;
         }
         snapped_ = true;
         ++mine_.snapshots;
     }
 
-    // HOST -> DEVICE (DeviceLink::enter, psfKey its shared-PSF key); false when
-    // the plane stays on the host, having changed nothing.
+    // HOST -> DEVICE (DeviceLink::enter, psfKey its shared-PSF key) on the
+    // plane's slot (taken by before_write); false when the plane stays on the
+    // host, having changed nothing.
     bool enter(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey) {
         if (!snapped_ || !active()) return false;
-        if (!link_) {
-            slot_ = table_->take_slot();
-            if (slot_ < 0) return false;
-            link_.emplace(*table_, slot_, nx_, ny_);
-        }
+        if (!link_) link_.emplace(*table_, slot_, nx_, ny_);
         const auto t0 = Clock::now();
         const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
         mine_.upload_s += seconds(t0);

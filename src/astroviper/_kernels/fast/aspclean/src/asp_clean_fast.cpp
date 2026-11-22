@@ -2112,8 +2112,8 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
     std::atomic<int> next(0);
 #if ASP_DEVICE
-    // The calling thread's table (asp=gpu), for the workers' planes: each takes a free slot at its first device
-    // entry and returns it at its end (aspdev::PlaneDevice).
+    // The calling thread's table (asp=gpu), for the workers' planes: each takes a free slot at its first write
+    // and returns it at its end (aspdev::PlaneDevice).
     const std::shared_ptr<aspdev::DeviceTable> table = aspdev::call_table();
 #endif
     auto worker = [&]() {

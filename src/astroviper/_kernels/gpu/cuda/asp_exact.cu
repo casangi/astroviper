@@ -21,9 +21,10 @@
 // columns in order, then fixed trees), not the reference's serial order: only the certified divergence test reads
 // it, with the radius of include/asp_device.hpp (Sum).
 //
-// asp_point_step<T>: one block of STEP_THREADS threads per row in [r0, r0 + gridDim.x), the rows that the overlap
-// or the box covers. Thread t takes the row's columns t, t + STEP_THREADS, ... in order: each pixel's update and its
-// box terms are in one thread. A fixed tree reduces the block to the row's partials (48 bytes, box rows only).
+// asp_point_step<T>: one block of STEP_THREADS threads per row in [r0, r0 + gridDim.x), the rows from the first
+// that the overlap or the box covers to the last (a row between them, in neither, does nothing). Thread t takes the
+// row's columns t, t + STEP_THREADS, ... in order: each pixel's update and its box terms are in one thread. A fixed
+// tree reduces the block to the row's partials (48 bytes, box rows only).
 // asp_point_finish: one block of FINISH_THREADS threads; each takes its rows in increasing order, then a fixed tree;
 // it writes the result and resets the flag word for the next step.
 
@@ -69,6 +70,7 @@ asp_point_step(T* __restrict__ r, const double* __restrict__ psf, const unsigned
     const int j = r0 + (int)blockIdx.x;
     const bool overlapRow = j >= j0 && j < j1 && i1 > i0;
     const bool boxRow = j >= bj0 && j <= bj1;
+    if (!overlapRow && !boxRow) return;  // a row between the overlap's and the box's: the whole block leaves
     int c0 = 0x7fffffff, c1 = 0;
     if (overlapRow) { c0 = i0; c1 = i1; }
     if (boxRow) { c0 = min(c0, bi0); c1 = max(c1, bi1 + 1); }

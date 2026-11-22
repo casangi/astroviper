@@ -37,8 +37,9 @@ more than the planes that have at least the floor of pixels, a budget and a
 search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
 (:func:`slot_sizes`; one PSF buffer for all when the planes share one PSF
 plane), cut to what fits, a stream each. A plane takes a free slot at its
-first entry and returns it at its end; a plane that finds none stays on the
-host. The call frees its buffers and the pool's cached blocks at its end.
+first write (with its replay snapshot, 2 b N bytes of host memory) and
+returns it at its end; a plane that finds none stays on the host, with no
+snapshot. The call frees its buffers and the pool's cached blocks at its end.
 
 Each call takes one path, reported to the kernel switch for its trace line:
 
@@ -90,6 +91,7 @@ of CUDA, the kernels' compile or load and their self-test; about 0 later),
 ``device_s`` (the table's buffers, the uploads, device steps and downloads,
 the steps summed over the planes), ``versions``, ``slots`` (W),
 ``device_planes``, ``device_runs`` (entries), ``device_iterations``,
+``snapshots`` (the planes that took a slot and their replay snapshot),
 ``replays`` and ``replay_reasons`` (``uncertain``, ``nonfinite``,
 ``device_failure``), and ``upload_s``, ``step_s``, ``download_s``.
 
@@ -789,6 +791,15 @@ def _fail(message):
         )
 
 
+def _free_blocks(device):
+    """CuPy's pool frees its cached blocks; a CUDA error there is a device
+    failure (:func:`_fail`; the call's results stand)."""
+    try:
+        device.pool.free_all_blocks()
+    except device.errors as e:
+        _fail(f"{type(e).__name__}: {e}")
+
+
 def _routed(entry, args, kwargs, reason):
     """The call run by ``asp=fast`` (which declines what it declines)."""
     _report(ROUTED, reason=reason)
@@ -839,11 +850,14 @@ def _call(entry, args, kwargs, floor=None):
                         floor,
                         layout.shared_psf,
                     )
-                except device.cp.cuda.memory.OutOfMemoryError:
-                    device.pool.free_all_blocks()
+                except device.cp.cuda.memory.OutOfMemoryError as e:
+                    _runtime.clear_frames(e)  # Table's frame holds the buffers it made
+                    _free_blocks(device)
                     reason = _no_slot(device, call, boxes)
                 except device.errors as e:  # the device cannot hold a table
+                    _runtime.clear_frames(e)
                     _fail(f"{type(e).__name__}: {e}")
+                    _free_blocks(device)
                     reason = DEVICE_FAILED
                 else:
                     setup_s = time.perf_counter() - t1
@@ -903,10 +917,7 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
         if stats is not None and stats["failed"]:
             _fail(stats["failure"] or "a CUDA call failed")
         table.close()
-        try:
-            device.pool.free_all_blocks()
-        except device.errors as e:  # after a failure: the call's results stand
-            _fail(f"{type(e).__name__}: {e}")
+        _free_blocks(device)
         free_s = time.perf_counter() - t0
         if stats is not None and not stats["declined"]:
             moved = stats["upload_s"] + stats["step_s"] + stats["download_s"]
@@ -918,6 +929,7 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
                 "device_planes": stats["planes"],
                 "device_runs": stats["runs"],
                 "device_iterations": stats["iterations"],
+                "snapshots": stats["snapshots"],
                 "replays": stats["replays"],
                 "replay_reasons": stats["replay_reasons"],
                 "upload_s": stats["upload_s"],

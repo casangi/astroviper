@@ -87,10 +87,11 @@ Hogbom runs on the device), with the floor at 0:
   16 MiB CUPY_GPU_MEMORY_LIMIT holds the slot of a 512^2 plane but not that of
   a 1024^2 plane, which is routed with one warning; a lock held by another
   thread routes the call (``"device_busy"``);
-* T12, in a subprocess: on 1024^2 planes (a plane, and a cube of two planes
-  in two slots sharing one PSF buffer) the host memory asp=gpu adds at its
-  peak is at most asp=fast's + 2 b N per plane with a slot + 5 %, and the
-  pool's high-water is W D1 (DESIGN §10), in under 10 s per call;
+* T12, in a subprocess: on 1024^2 planes (a plane, a cube of two planes in
+  two slots sharing one PSF buffer, and that cube in one slot) the host
+  memory asp=gpu adds at its peak is at most asp=fast's + 2 b N per plane
+  with a slot + 5 %, and the pool's high-water is W D1 (DESIGN §10), in under
+  10 s per call;
 * T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
   cause, the prewarm's default set (P8) and its cube on the device (the
   unset identity and the absence of a CuPy import are in
@@ -269,6 +270,42 @@ def test_a_change_outside_the_blocks_fails_the_check():
     lines = text.count("\n")
     with pytest.raises(tool.MalformedBlock, match=f":{lines + 1}: .* is not closed"):
         tool.strip(text + "#if ASP_DEVICE\nint x;\n", path)
+
+
+def test_a_base_with_device_blocks_compares_stripped(monkeypatch):
+    """The base moves with each merge, so it may have device blocks itself:
+    both sides are stripped. This checkout's ``fast/aspclean``, served as the
+    base, matches itself file for file; with one character changed outside a
+    block of the base's cleaner, that file differs."""
+    tool = _tool()
+    root = REPO / tool.DIRECTORY
+    files = sorted(
+        p.relative_to(REPO).as_posix()
+        for p in root.rglob("*")
+        if p.is_file() and "__pycache__" not in p.parts
+    )
+    cleaner = f"{tool.DIRECTORY}/src/asp_clean_fast.cpp"
+    edits = {}
+
+    def git(_, *args):  # the base: this checkout's files, with ``edits``
+        if args[0] == "ls-tree":
+            return "".join(f"{f}\n" for f in files).encode()
+        path = args[1].partition(":")[2]
+        return edits.get(path, (REPO / path).read_bytes())
+
+    monkeypatch.setattr(tool, "_git", git)
+    report = io.StringIO()
+    assert tool.compare(REPO, "base", out=report) == 0, report.getvalue()
+    lines = report.getvalue().splitlines()
+    for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
+        assert "#if ASP_DEVICE" in (root / path).read_text()
+        assert f"ok {tool.DIRECTORY}/{path}" in lines
+    text = (REPO / cleaner).read_bytes()
+    edits[cleaner] = text.replace(b"kElemGrain = 32768.0", b"kElemGrain = 32769.0", 1)
+    assert edits[cleaner] != text
+    report = io.StringIO()
+    assert tool.compare(REPO, "base", out=report) == 1, report.getvalue()
+    assert f"DIFFERS {cleaner}" in report.getvalue().splitlines()
 
 
 # ---------------------------------------------------------------- T2
@@ -1422,9 +1459,16 @@ def test_long_hogbom_runs(gpu, n, mask, base, long_runs, dtype):
             assert r["device_iterations"] >= iterations // 2, (r, iterations)
 
 
+#: stop -> (threshold share of the peak, options, budget, stop code, seed of
+#: the sky, spike): the spike, a pixel of that share of the peak added to the
+#: dirty image unconvolved, raises the masked sum of squares when a Hogbom step
+#: subtracts the PSF at it (g |psf|^2 = 0.3 x 4 pi > 2), so that the divergence
+#: test with f = 1.0001 stops the plane at the next iteration; the significance
+#: exit with an explicit limit of 10 (the default limit, threshold / noise,
+#: finds no significant scale in these scenes).
 STOPS = {
-    "threshold": (0.25, {}, 400, 2),
-    "budget": (0.0, {}, 120, 1),
+    "threshold": (0.25, {}, 400, 2, 1, 0.0),
+    "budget": (0.0, {}, 120, 1, 1, 0.0),
     "divergence": (
         0.0,
         {
@@ -1433,14 +1477,22 @@ STOPS = {
             "divergence_peak_factor": np.inf,
         },
         300,
-        None,
+        4,
+        0,
+        0.5,
     ),
-    "stop_point_mode": (0.0, {"asp_stop_point_mode": 40}, 300, 5),
+    "stop_point_mode": (0.0, {"asp_stop_point_mode": 40}, 300, 5, 1, 0.0),
     "significance": (
         0.3,
-        {"asp_scale_significance": True, "asp_significance_gain": 0.3},
+        {
+            "asp_scale_significance": True,
+            "asp_significance": 10.0,
+            "asp_significance_gain": 0.3,
+        },
         300,
-        None,
+        2,
+        0,
+        0.0,
     ),
 }
 
@@ -1449,16 +1501,37 @@ STOPS = {
 def test_stops_inside_runs(gpu, stop):
     """T6: the threshold, the budget, the divergence test (f = 1.0001, the
     certified test on device sums), the stop point mode and the significance
-    exit end the model update inside a Hogbom run (stop codes 2, 1, -, 5, -)."""
-    share, options, max_iter, code = STOPS[stop]
-    inputs, fused = _scene(192, "disk", max_iter, seed=1)
+    exit end the model update inside a Hogbom run (stop codes 2, 1, 4, 5, 2).
+    The divergence and the significance exit are each decided right after a
+    device step: every point update ran on the device, the last component
+    before the divergence stop and the one before the first significance
+    component (a scale) among them."""
+    share, options, max_iter, code, seed, spike = STOPS[stop]
+    inputs, fused = _scene(192, "disk", max_iter, seed=seed)
+    if spike:
+        dirty = inputs["residual"].copy()
+        dirty[116, 66] += spike * fused / 2.0
+        dirty.flags.writeable = False
+        mask = MASKS["disk"](192)
+        inputs, fused = inputs | {"residual": dirty}, 2.0 * _peak(dirty, mask)
     if share:  # a threshold at this share of the peak, reached in the first runs
         inputs = inputs | {"threshold_per_cycle": share * fused / 2.0}
     expected, runs = _check_gpu(
         gpu, inputs, **(KERNEL | {"asp_fused_threshold": fused} | options)
     )
-    if code is not None:
-        assert expected[2]["stop_code"] == code
+    result = expected[2]
+    assert result["stop_code"] == code
+    scales = result["components"][:, 2]
+    points = result["timing"]["n_point_components"]
+    if stop == "divergence":
+        assert scales[-1] == 0.0 and result["timing"]["n_hogbom_runs"] == 1
+    if stop == "significance":
+        assert result["timing"]["n_significance_components"] > 0
+        # the first scale component after the start, and the update before it
+        first = int(np.flatnonzero(scales[1:] > 0)[0]) + 1
+        assert scales[first - 1] == 0.0
+    if stop in ("divergence", "significance"):
+        assert all(r["device_iterations"] == points for r in runs), (runs, points)
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
@@ -1534,11 +1607,12 @@ def test_two_planes_with_slots_at_once(gpu):
 
 
 def test_planes_with_and_without_slots(gpu, monkeypatch):
-    """T6: one slot for three planes cleaned at once (the planes that find it
-    taken stay on the host, and one may take it when it is free again), and
-    planes the device never takes in the same cube: one without a budget, one
-    whose mask is below the search threshold, one declined (a PSF that is not
-    finite, which the reference cleans)."""
+    """T6: one slot for three planes cleaned at once (a plane that finds it
+    taken at its first write stays on the host, with no snapshot; a plane
+    that starts after the slot is free again may take it), and planes the
+    device never takes in the same cube: one without a budget, one whose mask
+    is below the search threshold, one declined (a PSF that is not finite,
+    which the reference cleans)."""
     real = gpu_asp._layout
     monkeypatch.setattr(
         gpu_asp, "_layout", lambda *a: real(*a)._replace(slots=1, shared_psf=False)
@@ -1547,6 +1621,7 @@ def test_planes_with_and_without_slots(gpu, monkeypatch):
     options = KERNEL_CUBE | {"asp_fused_threshold": fused}
     _, runs = _check_gpu(gpu, inputs, threads=(3, 6), entry="clean_cube", **options)
     assert all(r["slots"] == 1 and r["device_planes"] >= 1 for r in runs)
+    assert all(r["device_planes"] <= r["snapshots"] <= 3 for r in runs), runs
     monkeypatch.setattr(gpu_asp, "_layout", real)
     inputs, fused = _point_cube(planes=6, max_iter=(150, 0, 120, 100, 90, 80))
     edited = dict(inputs)
@@ -1698,6 +1773,7 @@ GPU_FIELDS = {
     "device_planes": int,
     "device_runs": int,
     "device_iterations": int,
+    "snapshots": int,
     "replays": int,
     "replay_reasons": dict,
     "upload_s": float,
@@ -1728,6 +1804,8 @@ def test_the_trace_of_a_device_call(device, monkeypatch, tmp_path):
     assert "reason" not in line
     assert set(line["versions"]) == {"driver", "runtime", "nvrtc"}
     assert line["slots"] == 2 and line["device_planes"] == 2
+    # a slot each, taken with the snapshot at the plane's first write
+    assert line["snapshots"] == 2
     assert line["device_runs"] >= 2 and line["device_iterations"] > 0
     assert line["replays"] == 0
     assert line["replay_reasons"] == {
@@ -2161,6 +2239,49 @@ def test_no_slot_and_a_table_the_device_refuses(gpu, device, monkeypatch, caplog
     assert len(failed) == 1 and "CUDARuntimeError" in failed[0], failed
 
 
+def test_a_table_that_fails_halfway_leaves_no_block_in_the_pool(
+    gpu, device, monkeypatch
+):
+    """The pool refuses the second slot's first buffer (``"no_slot"``) or its
+    stream raises a CUDA error (``"device_failed"``): the buffers the table
+    had made are freed, not kept in CuPy's pool, and the call has the
+    reference's bits."""
+    inputs, fused = _point_cube(planes=2)  # a PSF per plane: 5 buffers per slot
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    expected = fast_suite._call(fast_suite.REFERENCE["clean_cube"], inputs, 2, options)
+    cp, pool = device.cp, device.pool
+    # the self-test (its own table) first
+    assert gpu_asp.prepare(device, np.float64) is not None
+    cases = {
+        "no_slot": (cp, "empty", 6, lambda: cp.cuda.memory.OutOfMemoryError(1, 0, 0)),
+        "device_failed": (
+            cp.cuda,
+            "Stream",
+            2,
+            lambda: cp.cuda.runtime.CUDARuntimeError(700),
+        ),
+    }
+    for reason, (owner, name, at, error) in cases.items():
+        real, made = getattr(owner, name), []
+
+        def failing(*args, real=real, made=made, at=at, error=error, **kwargs):
+            made.append(None)
+            if len(made) == at:
+                raise error()
+            return real(*args, **kwargs)
+
+        pool.free_all_blocks()
+        held = pool.total_bytes()  # in use: the module's table fixture
+        gpu.clear()
+        gpu_asp._failure = None  # the gpu fixture restores it
+        with monkeypatch.context() as patched:
+            patched.setattr(owner, name, failing)
+            got = fast_suite._call(GPU["clean_cube"], inputs, 2, options)
+        fast_suite._assert_same(got, expected, reason)
+        assert gpu == [{"path": "routed", "reason": reason}], gpu
+        assert len(made) == at and pool.total_bytes() == held, (reason, held)
+
+
 #: The floating-point state of the calling thread through glibc's femode_t
 #: (x86-64: the x87 control word, then MXCSR at byte 4), as test_aspclean_fast
 #: sets it, and asp=gpu's reports.
@@ -2408,6 +2529,7 @@ def test_a_call_while_another_thread_holds_the_device_is_routed(device, run_pyth
 #: 5 > /proc/self/clear_refs and VmHWM - VmRSS; the residual and model copies
 #: are made before), the high-water of CuPy's pool (a MemoryHook at every pool
 #: malloc and free), the wall, the digest of its outcome and asp=gpu's report.
+#: Last, asp=gpu's cube twice more with its layout cut to one slot.
 MEMORY = """
 import ctypes, hashlib, json, time
 import numpy as np
@@ -2500,7 +2622,8 @@ def call(entry, kernel, measure=True):
     outcome = [arguments["residual"], arguments["model"], *(result[k] for k in sorted(result))]
     digest = hashlib.sha256(b"".join(np.asarray(a).tobytes() for a in outcome)).hexdigest()
     path, fields = aspclean._reports.value or (kernel, {})
-    report = {k: fields.get(k) for k in ("reason", "slots", "device_planes", "device_iterations", "replays")}
+    keys = ("reason", "slots", "device_planes", "device_iterations", "snapshots", "replays")
+    report = {k: fields.get(k) for k in keys}
     return {"added": added, "pool_peak": hook.peak, "wall": wall, "digest": digest, "path": path, **report}
 
 
@@ -2513,6 +2636,11 @@ for entry in CALLS:
     for _ in range(2):
         for kernel in ("fast", "gpu"):
             out[entry][kernel].append(call(entry, kernel))
+# The cube with one slot for its two planes (W cut below the planes cleaned at once).
+layout = aspclean._layout
+aspclean._layout = lambda *a: layout(*a)._replace(slots=1, shared_psf=False)
+out["one_slot"] = {"gpu": [call("clean_cube", "gpu") for _ in range(2)]}
+aspclean._layout = layout
 print("RESULT", json.dumps(out))
 """
 
@@ -2522,7 +2650,9 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
     asp=fast's host memory + 2 b N per plane with a slot (its replay snapshot)
     + 5 %, and the pool's high-water is W D1 (+ 5 % at most; the 8 N PSF counted
     once in the cube of one PSF plane); every call ran device steps without a
-    replay, with the reference's bits, in under 10 s.
+    replay, with the reference's bits, in under 10 s. The cube also runs with
+    one slot for its two planes (W cut below the planes cleaned at once): one
+    snapshot, so one 2 b N, and one D1.
 
     asp=fast's host memory is per plane, that of ``clean`` at one thread (the
     same within 0.1 MB in every call); the cube's two planes, one thread each,
@@ -2539,26 +2669,38 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
     d1 = b * n + 8 * n + height * width
     d1 += layout["row_bytes"] * height + layout["result_bytes"]
     plane = max(c["added"] for c in result["clean"]["fast"])
-    for entry, slots in {"clean": 1, "clean_cube": 2}.items():  # a slot per plane
+    result["one_slot"]["reference"] = result["clean_cube"]["reference"]
+    # entry: (planes, slots); a slot per plane but in "one_slot"
+    for entry, (planes, slots) in {
+        "clean": (1, 1),
+        "clean_cube": (2, 2),
+        "one_slot": (2, 1),
+    }.items():
         calls = result[entry]
-        fast_added = slots * plane
+        fast_added = planes * plane
         pool = slots * d1 - (slots - 1) * 8 * n  # one PSF buffer for every slot
         for c in calls["gpu"]:
             assert (c["path"], c["reason"], c["replays"]) == ("gpu", None, 0), c
             assert (c["slots"], c["device_planes"]) == (slots, slots), c
+            assert c["snapshots"] == slots, c
             assert c["device_iterations"] > 0, c
             assert c["digest"] == calls["reference"], entry
             assert c["wall"] < 10.0, c
             bound = 1.05 * (fast_added + slots * 2 * b * n)
             assert c["added"] <= bound, (entry, c["added"], fast_added, bound)
             assert pool <= c["pool_peak"] <= 1.05 * pool, (entry, c["pool_peak"], pool)
-        for c in calls["fast"]:
+        for c in calls.get("fast", []):
             assert c["digest"] == calls["reference"], entry
             assert c["pool_peak"] == 0, c
             assert c["added"] <= 1.05 * fast_added, (entry, c["added"], fast_added)
 
 
 # ---------------------------------------------------------------- T13: --check and the prewarm
+#: CuPy is installed (where it is not, the checks stop at it: those cases skip).
+CUPY = pytest.mark.skipif(importlib.util.find_spec("cupy") is None, reason="no CuPy")
+
+
+@CUPY
 def test_the_check_of_asp_gpu(run_python):
     """T13: ``--check`` with asp=gpu imports its module and checks CuPy, NVRTC
     and the host module, touching no device."""
@@ -2574,7 +2716,11 @@ def test_the_check_of_asp_gpu(run_python):
         ("floor", "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS='-3': expected a pixel count"),
         ("limit", "CUPY_GPU_MEMORY_LIMIT='4GiB': expected a byte count"),
         ("no_cupy", "CuPy is not available"),
-        ("no_host_module", "asp=gpu needs astroviper._kernels.fast.aspclean._no_such"),
+        pytest.param(
+            "no_host_module",
+            "asp=gpu needs astroviper._kernels.fast.aspclean._no_such",
+            marks=CUPY,
+        ),
     ],
 )
 def test_the_check_and_the_prewarm_name_what_asp_gpu_lacks(
