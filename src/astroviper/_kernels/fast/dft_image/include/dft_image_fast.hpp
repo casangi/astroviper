@@ -163,7 +163,10 @@ Path run(const Call& call, Engine engine, Isa isa, const Part& part, const Knobs
 // (n_samples x n_pol x 2, (re w, im w), or x 1, the weight, for the uv
 // sampling; +0 for a polarization that is not valid), plane by plane from the
 // starts decide() gave; the normalization is added to (in the reference's
-// order) if write_normalization. Called without the GIL; allocates nothing.
+// order) if write_normalization. Called without the GIL. Allocates its two
+// scratch vectors (n_vis_chan scales, a cursor per plane) before it writes
+// anything; std::bad_alloc from them propagates (the binding's MemoryError,
+// raised once the GIL is held again, both outputs untouched).
 void pack(const Call& call, const i64* plane_start, double* u, double* v, double* w,
           double* values, bool write_normalization);
 
