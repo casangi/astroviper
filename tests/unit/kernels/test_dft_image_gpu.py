@@ -26,14 +26,19 @@ exceptions for every call that the shared predicate
   instance that ``prewarm_call()`` asks of the device.
 * **C1** (GD 8, required: these tests fail, not skip, without the built fast
   imager). The oracle of every bitwise comparison below (tests 3, 4, 6 and
-  7) is the fast imager's own call ``fast.bind(entry, isa=...)`` at
-  ``"best"`` and, where that is AVX2, ``"generic"``, both checked equal to
+  7) is the fast imager's engine IR, ``_image(entry, engine="I",
+  isa=...)`` (the call as ``bind(entry, isa=...)`` runs it, with engine IR
+  whatever the grid's fold: ``bind`` takes engine XA on folding grids, and
+  the GPU writes IR's bytes on every call, U-I2 (b)) at ``"best"`` and,
+  where that is AVX2, ``"generic"``, both checked equal to
   ``ir_twin(small_angle="P")``; on the shared corpus and every decline
   (test 5; n_m = 0 in a fresh interpreter) ``decide(engine="I")``'s path is
-  the path of fast's own call, the GPU's call has fast's outcome (bytes, or
-  the reference's exception), and the subset rule holds (gpu takes => fast
-  takes => the reference runs the call as given). The interface as L9 S1
-  built it: ``info["samples"]``, ``_pack``'s arrays (the twin's
+  the path of fast's engine IR (of its own call, for a decline), the public
+  call ``bind(entry)`` takes the routing rule's path (``"I"`` or ``"X"``,
+  ``cases.expected_path``), the GPU's call has engine IR's outcome (bytes,
+  or the reference's exception), and the subset rule holds (gpu takes =>
+  fast takes => the reference runs the call as given). The interface as L9
+  S1 built it: ``info["samples"]``, ``_pack``'s arrays (the twin's
   ``collect_samples``, bit for bit) and None for a declined call, IR's
   ``RATES`` taken over by the route.
 * **Bitwise grid** (on a device): every case of the shared corpus
@@ -265,23 +270,37 @@ def _c1_isas(fast):
     return ("best", "generic") if fast.ISA == "avx2" else ("best",)
 
 
+def _engine_i(fast, entry, isa, paths):
+    """The fast imager's engine IR for ``entry`` at ``isa``,
+    ``_image(entry, engine="I", isa=isa)``: the call as ``bind(entry,
+    isa=isa)`` runs it, with engine IR whatever the grid's fold (``bind``
+    takes engine XA on folding grids; the GPU writes IR's bytes, U-I2 (b)).
+    A function of the call's arguments that appends the path it returns to
+    ``paths`` (``_image`` reports none)."""
+
+    def run(*args, **kwargs):
+        paths.append(fast._image(entry, *args, engine="I", isa=isa, **kwargs))
+
+    return run
+
+
 def _fast_run(call, isa):
-    """The image and normalization of ``call`` by the fast imager's own entry
-    ``bind(entry, isa=isa)`` (on copies), and the paths it reported."""
+    """The image and normalization of ``call`` by the fast imager's engine
+    IR at ``isa`` (:func:`_engine_i`, on copies), and the paths it
+    returned."""
     fast = _built_fast()
     copies = _copies(call)
     paths = []
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(fast, "report_path", lambda k, path, **f: paths.append(path))
-        copies.run(fast.bind(call.entry, isa=isa))
+    copies.run(_engine_i(fast, call.entry, isa, paths))
     return copies.values["image"], copies.values["normalization"], paths
 
 
 def _expected(call):
     """The oracle of ``call``, on copies: **C1** (GD 8), the image and
-    normalization of the built fast imager's own call ``bind(entry,
-    isa=...)``, the same bytes at each ISA of :func:`_c1_isas` and the same
-    as ``ir_twin(small_angle="P")``'s (C-I3)."""
+    normalization of the built fast imager's engine IR (:func:`_engine_i`,
+    as ``bind(entry, isa=...)`` runs the call with engine IR), the same
+    bytes at each ISA of :func:`_c1_isas` and the same as
+    ``ir_twin(small_angle="P")``'s (C-I3)."""
     copies = _copies(call)
     copies.run(lambda *a, **k: twin.ir_twin(call.entry, *a, small_angle="P", **k))
     want = copies.values["image"], copies.values["normalization"]
@@ -1084,11 +1103,15 @@ def _same_outcome(got, want):
 def test_c1_gpu_and_fast_take_each_call_alike(request, monkeypatch, name):
     """C1 (GD 8) on the shared corpus and every decline run in process (n_m =
     0 above): ``decide(engine="I")``'s path is the path of the fast imager's
-    own call ``bind(entry, isa=...)`` at each ISA, ``info["samples"]`` its
-    kept samples; the GPU's call ``bind(entry, gpu_min_size=0)`` has the same
-    outcome (bytes, or the exception's type and message: the reference's for
-    a decline); and the subset rule holds: gpu takes => fast takes => the
-    reference runs the call as given (``cases.check_subset``)."""
+    engine IR (:func:`_engine_i`) at each ISA for a call it takes, and of its
+    own call ``bind(entry, isa=...)`` for a decline, ``info["samples"]`` its
+    kept samples; the public call ``bind(entry)`` of a call it takes reports
+    the routing rule's path (``cases.expected_path``: engine XA on folding
+    grids, else engine IR); the GPU's call ``bind(entry, gpu_min_size=0)``
+    has the same outcome as engine IR (bytes, or the exception's type and
+    message: the reference's for a decline); and the subset rule holds: gpu
+    takes => fast takes => the reference runs the call as given
+    (``cases.check_subset``)."""
     fast = _built_fast()
     taken = name in cases.CORPUS
     if taken:
@@ -1102,11 +1125,22 @@ def test_c1_gpu_and_fast_take_each_call_alike(request, monkeypatch, name):
     assert info["reason"] == call.reason()
     assert info["samples"] == (_kept(call) if taken else None)
     fast_paths = _reports(monkeypatch, fast)
-    outcomes = [
-        _outcome(_c1_call(name), fast.bind(call.entry, isa=isa))
-        for isa in _c1_isas(fast)
-    ]
-    assert fast_paths == [path] * len(outcomes)
+    if taken:  # engine IR (U-I2 (b)); the public call takes the routing rule's path
+        returned = []
+        outcomes = [
+            _outcome(_c1_call(name), _engine_i(fast, call.entry, isa, returned))
+            for isa in _c1_isas(fast)
+        ]
+        assert returned == [path] * len(outcomes) and fast_paths == []
+        public = _c1_call(name)
+        assert _outcome(public, fast.bind(call.entry))[0] == "runs"
+        assert fast_paths == [cases.expected_path(public)]
+    else:
+        outcomes = [
+            _outcome(_c1_call(name), fast.bind(call.entry, isa=isa))
+            for isa in _c1_isas(fast)
+        ]
+        assert fast_paths == [path] * len(outcomes)
     assert all(_same_outcome(o, outcomes[0]) for o in outcomes)
     gpu_paths = _reports(monkeypatch, gpu)
     got = _outcome(_c1_call(name), gpu.bind(call.entry, gpu_min_size=0))

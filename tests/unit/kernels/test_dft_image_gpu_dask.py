@@ -9,7 +9,10 @@ drivers: the wide-field point source of
 6 times, the w term on) and the two-channel point source of
 ``tests/unit/processing_functions/imaging/test_continuum_dft.py`` (w on).
 It runs their products in the driver with the reference shim's two imager
-entries rebound to engine IR (``fast.bind(entry)``: the in-process IR), then
+entries rebound to the fast imager's engine IR (the in-process IR, as the
+GPU's CPU routes run it: ``_image_part(rows=(0, n_l),
+write_normalization=True, engine="I")``, since ``bind(entry)`` takes engine
+XA on folding grids, and ``dft_image=gpu`` writes IR's bytes), then
 starts a ``LocalCluster`` of 2 workers x 2 threads, threads (in the driver's
 process) or processes (spawned). :func:`rebind_shim`, run in every worker by
 ``client.run`` with the trace directory and the options as its arguments,
@@ -78,10 +81,30 @@ def _traced(entry, reference, impl, target, trace_dir):
     return wrapper
 
 
+def _engine_i(fast, entry, reference, isa="best"):
+    """The fast imager's engine IR for ``entry`` whatever the grid's fold, as
+    the GPU's CPU routes run it (U-I2 (b)): ``_image_part(rows=(0, n_l),
+    write_normalization=True, engine="I", isa=isa)``, its path reported to
+    the trace, and ``reference`` for a call it declines."""
+    from astroviper._kernels import _switch
+    from tests.unit.kernels import dft_image_cases as cases
+
+    def run(*args, **kwargs):
+        n_l = cases.named(entry, args, kwargs)["image"].shape[3]
+        route = {"rows": (0, n_l), "write_normalization": True, "engine": "I"}
+        path = fast._image_part(entry, *args, **route, isa=isa, **kwargs)
+        _switch.report_path("dft_image", path)
+        if path == fast.DECLINED:
+            reference(*args, **kwargs)
+
+    return run
+
+
 def rebind_shim(impl, options, trace_dir):
     """Make the shim's ``dft_image`` and ``dft_image_uv_sampling``
     ``dft_image=<impl>`` in this process (``bind(entry, **options)`` of the
-    fast or the GPU imager), each call traced to ``trace_dir``; their callers
+    GPU imager; for ``"fast"``, its engine IR with ``options``' ``isa``,
+    :func:`_engine_i`), each call traced to ``trace_dir``; their callers
     import them from the shim at call time. Returns the process id."""
     # params: kernels="dft_image=gpu" (and its options) at R2
     import importlib
@@ -91,8 +114,11 @@ def rebind_shim(impl, options, trace_dir):
     shim = importlib.import_module(SHIM)
     extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
     for entry in ENTRIES:
-        target = module.bind(entry, **options)
         reference = getattr(extension, entry)
+        if impl == "fast":
+            target = _engine_i(module, entry, reference, **options)
+        else:
+            target = module.bind(entry, **options)
         setattr(shim, entry, _traced(entry, reference, impl, target, trace_dir))
     return os.getpid()
 
@@ -296,7 +322,7 @@ from tests.unit.kernels import test_dft_image_gpu_dask as helpers
 ARGS = json.loads(sys.argv[1])
 stores = helpers.simulate(Path(ARGS["work"]))
 out = {"driver": os.getpid()}
-# in this process: engine IR (the fast imager's own entries)
+# in this process: engine IR (the fast imager's _image_part(engine="I"), U-I2 (b))
 helpers.rebind_shim("fast", {}, ARGS["trace_ir"])
 try:
     out["ir"] = {p: helpers.PRODUCTS[p](stores[p]) for p in helpers.PRODUCTS}
