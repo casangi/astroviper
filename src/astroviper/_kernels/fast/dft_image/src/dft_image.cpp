@@ -623,9 +623,10 @@ i64 column_vectors(const Knobs& knobs, i64 workers, i64 planes, i64 n_l, i64 ban
 }
 
 // The terms (kept samples x pixels of the part) that justify one more worker:
-// starting a thread costs about as much as 2^14 terms of engine IR (B4's
-// 1-row calls, l9/r2/), so a small call runs on fewer threads than it asks
-// for. No bit depends on the workers (C-I6).
+// a team of 6 workers and their scratch took 66 us of B4's 1-row call
+// (l9/r2/h_v0p_1.out), about 13 us a thread, some 2^14 terms at RATES'
+// path-0 rate, so a small call runs on fewer threads than it asks for. No
+// bit depends on the workers (C-I6).
 constexpr double kTermsPerWorker = 131072.0;  // 2^17
 
 // The workers of a call (FD 4.1): the threads it asks for (<= 0: the
