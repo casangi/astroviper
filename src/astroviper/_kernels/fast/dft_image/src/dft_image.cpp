@@ -662,7 +662,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     dft_fast::Buffer m_grid, nm1_grid;
     double* m_pad = nullptr;
     double* nm1_pad = nullptr;
-    std::vector<unsigned char> vector_tile;
+    std::vector<unsigned char> vector_tile, vector_last_lane;
     Grid g;
     std::vector<Range> ranges;
     std::vector<Unit> units;
@@ -711,9 +711,11 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
             m_pad = m_grid.get(grid_stride);
             nm1_pad = nm1_grid.get(call.n_l * grid_stride);
             vector_tile.resize(static_cast<std::size_t>(g.vectors));
+            vector_last_lane.resize(static_cast<std::size_t>(g.vectors));
             for (const Range& range : ranges) {
                 for (i64 q = range.begin; q < range.end; ++q) {
                     vector_tile[q] = static_cast<unsigned char>(g.tile[q] - range.first_tile);
+                    vector_last_lane[q] = static_cast<unsigned char>(g.lanes[q] - 1);
                 }
                 max_vectors = std::max(max_vectors, range.end - range.begin);
                 max_tiles = std::max(max_tiles, range.tiles);
@@ -795,6 +797,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                           tiles.column_tiles,
                           range.tiles,
                           vector_tile.data() + range.begin,
+                          vector_last_lane.data() + range.begin,
                           s.row_turns.get(band * kMaxBlock),
                           s.row_cos.get(band * kMaxBlock),
                           s.row_sin.get(band * kMaxBlock),

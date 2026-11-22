@@ -210,6 +210,7 @@ struct IrUnit {
     i64 tile_max_stride;
     i64 column_tiles;          // reference column tiles the range reaches
     const unsigned char* vector_tile;  // per vector, its column tile in the range (0 based)
+    const unsigned char* vector_last_lane;  // per vector, its last column's lane (< 3: padded)
     // scratch, sized for kMaxBlock samples and the unit (64-byte aligned)
     double* row_turns;     // rows x kMaxBlock: fl(u l), then its cos and sin
     double* row_cos;

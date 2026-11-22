@@ -155,16 +155,56 @@ template <int Components, bool ComplexImage>
 // lanes past the block's last sample compute on u = 0 and are never read),
 // and the columns' fl(v m) and its cos_sin_of_turns as panels
 // [vector][sample][4 lanes]. fl(u l) and fl(v m) are stored for every sample
-// (path 2 adds them).
+// (path 2 adds them). A vector of fewer than 4 columns (a tile's last, its
+// padded lanes holding the tile's last column) takes each of its columns 4
+// samples at a time, as the rows do, and gives its padded lanes the last
+// column's values: the operands of the padded m, so the same bits.
+[[gnu::always_inline]] inline void padded_column_phasors(const IrUnit& t, i64 q,
+                                                         const double* v_block,
+                                                         const bool* needed, i64 count,
+                                                         double* turns, double* cos_column,
+                                                         double* sin_column) {
+    const int last = t.vector_last_lane[q];
+    const i64 groups = (count + 3) / 4;
+    for (i64 g = 0; g < groups; ++g) {
+        alignas(32) double turns_of[4][4], cos_of[4][4], sin_of[4][4];
+        for (int column = 0; column <= last; ++column) {
+            const Vec vm = load(v_block + 4 * g) * splat(t.m[4 * q + column]);
+            store(turns_of[column], vm);
+            if (needed[g]) {
+                Vec c, s;
+                cos_sin_lanes(vm, c, s);
+                store(cos_of[column], c);
+                store(sin_of[column], s);
+            }
+        }
+        for (i64 k = 4 * g; k < count && k < 4 * g + 4; ++k) {
+            alignas(32) double turns_k[4], cos_k[4], sin_k[4];
+            for (int lane = 0; lane < 4; ++lane) {
+                const int column = lane < last ? lane : last;
+                turns_k[lane] = turns_of[column][k - 4 * g];
+                cos_k[lane] = cos_of[column][k - 4 * g];
+                sin_k[lane] = sin_of[column][k - 4 * g];
+            }
+            store(turns + 4 * k, load(turns_k));
+            if (needed[g]) {
+                store(cos_column + 4 * k, load(cos_k));
+                store(sin_column + 4 * k, load(sin_k));
+            }
+        }
+    }
+}
+
 [[gnu::always_inline]] inline void block_phasors(const IrUnit& t, const double* u,
                                                  const double* v, i64 count) {
-    alignas(32) double u_block[kMaxBlock];
+    alignas(32) double u_block[kMaxBlock], v_block[kMaxBlock];
     bool needed[kMaxBlock / 4];
     const i64 groups = (count + 3) / 4;
     for (i64 g = 0; g < groups; ++g) {
         bool any = false;
         for (i64 k = 4 * g; k < 4 * g + 4; ++k) {
             u_block[k] = k < count ? u[k] : 0.0;
+            v_block[k] = k < count ? v[k] : 0.0;
             any = any || (k < count && t.phasors[k]);
         }
         needed[g] = any;
@@ -186,10 +226,14 @@ template <int Components, bool ComplexImage>
         }
     }
     for (i64 q = 0; q < t.vectors; ++q) {
-        const Vec m = load(t.m + 4 * q);
         double* turns = t.column_turns + q * kMaxBlock * 4;
         double* cos_column = t.column_cos + q * kMaxBlock * 4;
         double* sin_column = t.column_sin + q * kMaxBlock * 4;
+        if (t.vector_last_lane[q] < 3) {
+            padded_column_phasors(t, q, v_block, needed, count, turns, cos_column, sin_column);
+            continue;
+        }
+        const Vec m = load(t.m + 4 * q);
         for (i64 k = 0; k < count; ++k) {
             const Vec vm = splat(v[k]) * m;
             store(turns + 4 * k, vm);
