@@ -516,6 +516,13 @@ def _edit(name, v, rng):
     elif name == "pols_equal_but_one_flag":  # equal but for one flag on one sample
         weight[:, 1:] = weight[:, :1]
         weight[len(weight) // 2, 2] = 0.0
+    elif name == "pols_re_equal_im_differs":  # 3 = 0 in re on every sample, not in im
+        weight[:, 3] = weight[:, 0]
+        vis.real[:, 3] = vis.real[:, 0]
+        vis.imag[:, 3] = vis.imag[:, 0] + 1.0
+    elif name == "pols_one_part_zero":  # XY's re and YX's im +-0 on every sample
+        vis.real[:, 1], vis.imag[:, 2] = 0.0, 0.0
+        vis.real[1::3, 1], vis.imag[2::3, 2] = -0.0, -0.0
     else:
         raise ValueError(f"unknown edit {name!r}")
 
@@ -762,6 +769,17 @@ CORPUS = {
         edits=("pols_6_shared",),
     ),
     "chains_three": dict(w="zero", edits=("pols_three_chains",)),
+    # chains compare both parts and zero-test both (L9 S1 review, round 1): a
+    # polarization equal to an earlier one in re but not in im, and one whose
+    # re (another whose im) is +-0 on every sample while the other part is not
+    "chains_re_equal_im_differs": dict(w="zero", edits=("pols_re_equal_im_differs",)),
+    "chains_re_equal_im_differs_float64": dict(
+        dtype="float64", w="mixed", edits=("pols_re_equal_im_differs",)
+    ),
+    "chains_one_part_zero": dict(w="zero", edits=("pols_one_part_zero",)),
+    "chains_one_part_zero_complex64": dict(
+        dtype="complex64", w="mixed", edits=("pols_one_part_zero",)
+    ),
 }
 
 
