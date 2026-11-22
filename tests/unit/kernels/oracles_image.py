@@ -25,7 +25,10 @@ as the reference's ``direction_n`` forms them (the phases otherwise exact).
 :func:`expected` adds the sums to a prior image as the entries add them (per
 visibility polarization p into image polarization ``pol_map[p]``);
 :func:`ir_bound` is the accuracy bound C-I4 of ``dft_image=fast``'s engine IR
-(dft-image-fast DESIGN section 2.2), which the reference meets as well.
+(dft-image-fast DESIGN section 2.2), which the reference meets as well;
+:func:`xa_bound` the bounds (1_X) and (1t_X) of its engine XA (section 2.3),
+from the counts of each plane's samples with w = 0 and w != 0
+(:func:`xa_counts`).
 ``oracles.AVAILABLE`` says whether long double is wider than double here.
 """
 
@@ -170,6 +173,74 @@ def ir_bound(oracle, prior, pol_map, dtype, constant=8.0):
             main[a_time, a_chan, q] += (
                 slack * EPS * nA + 8 * oracle.L[plane] * 2.0**-1074
             )
+            scale[a_time, a_chan, q] += nA
+            count[a_time, a_chan, q] += 1
+    return tuple(
+        main + count * (eps_out * (x + 2 * scale) + tiny_out)
+        for x in (prior_re, prior_im)
+    )
+
+
+def xa_counts(entry, *args, **kwargs):
+    """``(K_Z, K_N)`` (int arrays, one entry per image plane): the kept
+    samples of each plane with w == 0 (-0 included) and with w != 0, the
+    split of engine XA's Z and N parts (nothing is written)."""
+    v = cases.named(entry, args, kwargs)
+    shape = v["image"].shape
+    samples = twin.collect_samples(entry, v, np.zeros(shape[:3]))
+    plane = np.repeat(np.arange(shape[0] * shape[1]), np.diff(samples.plane_start))
+    n_planes = shape[0] * shape[1]
+    k_z = np.bincount(plane[samples.w == 0.0], minlength=n_planes)
+    return k_z, np.diff(samples.plane_start) - k_z
+
+
+def xa_bound(
+    oracle, prior, pol_map, dtype, counts, kernel_n_minus_one=False, constant=16.0
+):
+    """``(re, im)`` (float64, the image's shape): per element and part, the
+    bound of engine XA on |I - I_oracle| (:func:`expected`), with ``oracle``
+    from :func:`image` with the same ``kernel_n_minus_one``: (1_X) against
+    the exact oracle,
+
+        sum_{p -> q} [n (L_X + c_X + 2 pi (6 + kappa) T_w + kappa) eps A_p + U]
+        + n_q (eps_out (|I_0| + 2 S_q) + tiny_out),
+
+    and (1t_X) (``kernel_n_minus_one=True``) against the oracle with the
+    kernel's n and n - 1, (L_X + c_X + 2 pi T_w) in place of the bracket's
+    first factor: the only w-dependent slack left is the one rounding of
+    fl(w (n - 1)). L_X = K_B + ceil(K_Z / K_B) + K_BN + ceil(K_N / K_BN) + 6
+    for the plane's ``counts = (K_Z, K_N)`` (:func:`xa_counts`; K_B = 256,
+    K_BN = 128, the block sizes), c_X = ``constant``, T_w = max |w (n - 1)|
+    in turns over the plane's samples at the pixel, U = (16 L + 16) 2^-1074
+    for the plane's L kept samples (at most 16 products in the path of each
+    sample's term to a part, and the write's), the rest as in
+    :func:`ir_bound`."""
+    part = np.dtype(dtype).type(0).real.dtype
+    eps_out, tiny_out = np.finfo(part).eps / 2, float(np.finfo(part).smallest_subnormal)
+    prior_re, prior_im = (np.abs(x).astype(np.float64) for x in _parts(prior))
+    main = np.zeros(prior_re.shape)
+    scale = np.zeros(prior_re.shape)
+    count = np.zeros(prior_re.shape)
+    m_chan = prior.shape[1]
+    k_z, k_n = (np.asarray(c, np.int64) for c in counts)
+    for plane in np.flatnonzero(oracle.L):
+        a_time, a_chan = divmod(int(plane), m_chan)
+        l_x = (
+            twin.K_B
+            + -(-k_z[plane] // twin.K_B)
+            + twin.K_BN
+            + -(-k_n[plane] // twin.K_BN)
+            + 6
+        )
+        t_w = oracle.T_w[plane]
+        if kernel_n_minus_one:
+            slack = l_x + constant + 2 * np.pi * t_w
+        else:
+            slack = l_x + constant + 2 * np.pi * (6 + oracle.kappa) * t_w + oracle.kappa
+        subnormal = (16 * oracle.L[plane] + 16) * 2.0**-1074
+        for p, q in enumerate(pol_map):
+            nA = oracle.n * oracle.A[plane, p]
+            main[a_time, a_chan, q] += slack * EPS * nA + subnormal
             scale[a_time, a_chan, q] += nA
             count[a_time, a_chan, q] += 1
     return tuple(
