@@ -1,0 +1,233 @@
+// The routines of engine XA shared by every ISA build (dft_image_fast.hpp,
+// XaUnit; dft-image-fast DESIGN 3.3). Included inside an anonymous namespace
+// by dft_image_generic.cpp and dft_image_avx2.cpp, after the path S code of
+// the fast dft module (fast/dft/src/dft_s_kernels.inc: kSplitter, the
+// constants of cos_sin_of_turns) and dft_image_ir.inc (the vectors of 4
+// doubles, splat, load, store, round_lanes and cos_sin_lanes, the reference's
+// cos_sin_of_turns node by node). Plain functions and internal templates on
+// raw pointers only, as dft_image_ir.inc (no code from a header is
+// instantiated, so the AVX2 unit defines no weak symbol); no FMA: every lane
+// of a vector operation is the correctly rounded scalar result.
+//
+// The Z part of a unit (FD 3.3.3), per block of at most kXaBlock (K_B = 256)
+// of the plane's w == 0 samples:
+//   1. the block's u and v, split as path S splits them (Veltkamp);
+//   2. the row table: per row class a of the band and sample k, (cos_a,
+//      sin_a) = cos_sin_of_turns(reduced_turns(u_k, l_a)), 4 samples at a
+//      time;
+//   3. the B panels: per column class b of the tile and sample k, (cos_b,
+//      sin_b) = cos_sin_of_turns(reduced_turns(v_k, m_b)), 3 classes (6
+//      GEMM columns) per panel, [k][6];
+//   4. per 8 GEMM rows, the A panel [k][8] (x cos_a, y sin_a, y cos_a,
+//      x sin_a per (class, chain), or w cos_a, w sin_a for the uv
+//      sampling: one rounded product each), then the 8 x 6 micro-kernel
+//      against every B panel: 12 vectors of sums, each from +0 over the
+//      block's samples in stored order, one rounded product A B and one
+//      rounded add per sample, then added once to the C tile.
+// Every element of the C tile is therefore the sequential sum from +0 of
+// each block's terms, the block sums added in block order: the frozen order
+// of FD 3.3.6, whatever the unit's classes, panels or ISA.
+
+using dft_image_fast::kXaBlock;
+using dft_image_fast::XaUnit;
+
+typedef double Pair __attribute__((vector_size(16)));
+
+// Veltkamp's x = hi + lo of each lane (path S's split, dft_s_kernels.inc).
+[[gnu::always_inline]] inline void split_lanes(Vec x, Vec& hi, Vec& lo) {
+    const Vec t = splat(kSplitter) * x;
+    hi = t - (t - x);
+    lo = x - hi;
+}
+
+// Path S's reduced_turns(a, b) of each lane (dft_s_kernels.inc): a b = p + e
+// exactly (Dekker's two-product from the splits), then (p - round(p)) + e,
+// the turns a b reduced by a whole number, rounded once; a the sample's
+// coordinate, b the direction cosine, in this order (the two cross products
+// are added in the order the scalar function adds them).
+[[gnu::always_inline]] inline Vec reduced_turns_lanes(Vec a, Vec a_hi, Vec a_lo, Vec b, Vec b_hi,
+                                                      Vec b_lo) {
+    const Vec p = a * b;
+    const Vec e = (((a_hi * b_hi - p) + a_hi * b_lo) + a_lo * b_hi) + a_lo * b_lo;
+    return (p - round_lanes(p)) + e;
+}
+
+// A block's coordinate of each sample (u or v, by the samples' indices) and
+// its split, from out: x at out[k], hi at out[kXaBlock + k], lo at out[2
+// kXaBlock + k], for k up to count rounded up to 4 (0 past count).
+[[gnu::always_inline]] inline void xa_split_block(const double* coordinate, const i64* index,
+                                                  i64 count, double* out) {
+    const i64 padded = (count + 3) / 4 * 4;
+    for (i64 k = 0; k < padded; ++k) out[k] = k < count ? coordinate[index[k]] : 0.0;
+    for (i64 k = 0; k < padded; k += 4) {
+        Vec hi, lo;
+        split_lanes(load(out + k), hi, lo);
+        store(out + kXaBlock + k, hi);
+        store(out + 2 * kXaBlock + k, lo);
+    }
+}
+
+// The turns of 4 samples (from k) at one direction cosine, and their phasor.
+[[gnu::always_inline]] inline void xa_phasor(const double* split, i64 k, Vec b, Vec b_hi,
+                                             Vec b_lo, Vec& cos_value, Vec& sin_value) {
+    const Vec turns = reduced_turns_lanes(load(split + k), load(split + kXaBlock + k),
+                                          load(split + 2 * kXaBlock + k), b, b_hi, b_lo);
+    cos_sin_lanes(turns, cos_value, sin_value);
+}
+
+// Step 2: the row table, (cos_a, sin_a) of sample k of row class i at
+// row_table[2 (i kXaBlock + k)] (lanes past count are computed on u = 0 and
+// never read).
+[[gnu::always_inline]] inline void xa_row_table(const XaUnit& t, i64 count) {
+    const i64 padded = (count + 3) / 4 * 4;
+    for (i64 i = 0; i < t.rows; ++i) {
+        const Vec b = splat(t.l[i]);
+        Vec b_hi, b_lo;
+        split_lanes(b, b_hi, b_lo);
+        double* row = t.row_table + 2 * i * kXaBlock;
+        for (i64 k = 0; k < padded; k += 4) {
+            Vec c, s;
+            xa_phasor(t.u_split, k, b, b_hi, b_lo, c, s);
+            store(row + 2 * k, __builtin_shufflevector(c, s, 0, 4, 1, 5));
+            store(row + 2 * k + 4, __builtin_shufflevector(c, s, 2, 6, 3, 7));
+        }
+    }
+}
+
+// Step 3: the B panels, panel j / 3 holding column class j's cos_b and sin_b
+// of sample k at [6 k + 2 (j % 3)] and [6 k + 2 (j % 3) + 1]; a panel's
+// columns past the tile's last class are 0 (their sums are never read).
+[[gnu::always_inline]] inline void xa_b_panels(const XaUnit& t, i64 count) {
+    const i64 panels = (t.columns + 2) / 3;
+    for (i64 j = 0; j < 3 * panels; ++j) {
+        double* column = t.b_panels + (j / 3) * kXaBlock * 6 + 2 * (j % 3);
+        if (j >= t.columns) {
+            for (i64 k = 0; k < count; ++k) {
+                column[6 * k] = 0.0;
+                column[6 * k + 1] = 0.0;
+            }
+            continue;
+        }
+        const Vec b = splat(t.m[j]);
+        Vec b_hi, b_lo;
+        split_lanes(b, b_hi, b_lo);
+        for (i64 k = 0; k < count; k += 4) {
+            Vec c, s;
+            xa_phasor(t.v_split, k, b, b_hi, b_lo, c, s);
+            for (int lane = 0; lane < 4 && k + lane < count; ++lane) {
+                column[6 * (k + lane)] = c[lane];
+                column[6 * (k + lane) + 1] = s[lane];
+            }
+        }
+    }
+}
+
+// The 8 x 6 micro-kernel: c[j ldc + r] += sum over k < count, from +0 in k
+// order, of a[8 k + r] b[6 k + j], for 8 GEMM rows r (two vectors) and 6
+// GEMM columns j (broadcast): 12 vectors of sums, one rounded product and one
+// rounded add per sample each, then one add into the C tile.
+[[gnu::always_inline]] inline void xa_micro(i64 count, const double* a, const double* b,
+                                            double* c, i64 ldc) {
+    Vec low[6], high[6];
+#pragma GCC unroll 6
+    for (int j = 0; j < 6; ++j) {
+        low[j] = splat(0.0);
+        high[j] = splat(0.0);
+    }
+    for (i64 k = 0; k < count; ++k) {
+        const Vec a0 = load(a + 8 * k), a1 = load(a + 8 * k + 4);
+#pragma GCC unroll 6
+        for (int j = 0; j < 6; ++j) {
+            const Vec bj = splat(b[6 * k + j]);
+            low[j] = low[j] + a0 * bj;
+            high[j] = high[j] + a1 * bj;
+        }
+    }
+#pragma GCC unroll 6
+    for (int j = 0; j < 6; ++j) {
+        store(c + j * ldc, load(c + j * ldc) + low[j]);
+        store(c + j * ldc + 4, load(c + j * ldc + 4) + high[j]);
+    }
+}
+
+// Step 4 for dft_image (4 parts): A panel q holds GEMM rows 8 q .. 8 q + 7,
+// the 2 (class, chain) groups 2 q and 2 q + 1, each x cos_a, y sin_a, y
+// cos_a, x sin_a: {x, y, y, x} times {cos_a, sin_a, cos_a, sin_a}, lane by
+// lane (a group past the last is 0).
+[[gnu::always_inline]] inline void xa_a_panel_image(const XaUnit& t, i64 first, i64 count,
+                                                    i64 q) {
+    const i64 groups = t.rows * t.chains;
+    const i64 stride = t.n_pol * 2;
+    for (i64 g = 0; g < 2; ++g) {
+        const i64 group = 2 * q + g;
+        double* lanes = t.a_panel + 4 * g;
+        if (group >= groups) {
+            for (i64 k = 0; k < count; ++k) store(lanes + 8 * k, splat(0.0));
+            continue;
+        }
+        const double* trig = t.row_table + 2 * (group / t.chains) * kXaBlock;
+        const double* value = t.values + 2 * t.chain_pol[group % t.chains];
+        const i64* index = t.z_index + first;
+        for (i64 k = 0; k < count; ++k) {
+            Pair xy, cs;
+            __builtin_memcpy(&xy, value + index[k] * stride, sizeof xy);
+            __builtin_memcpy(&cs, trig + 2 * k, sizeof cs);
+            const Vec x = __builtin_shufflevector(xy, xy, 0, 1, 1, 0);
+            const Vec trig4 = __builtin_shufflevector(cs, cs, 0, 1, 0, 1);
+            store(lanes + 8 * k, x * trig4);
+        }
+    }
+}
+
+// Step 4 for the uv sampling (2 parts): A panel q holds the 4 (class, chain)
+// groups 4 q .. 4 q + 3, each w cos_a, w sin_a (a group past the last is 0).
+[[gnu::always_inline]] inline void xa_a_panel_uv(const XaUnit& t, i64 first, i64 count, i64 q) {
+    const i64 groups = t.rows * t.chains;
+    const i64* index = t.z_index + first;
+    for (i64 g = 0; g < 4; ++g) {
+        const i64 group = 4 * q + g;
+        double* lanes = t.a_panel + 2 * g;
+        if (group >= groups) {
+            for (i64 k = 0; k < count; ++k) {
+                lanes[8 * k] = 0.0;
+                lanes[8 * k + 1] = 0.0;
+            }
+            continue;
+        }
+        const double* trig = t.row_table + 2 * (group / t.chains) * kXaBlock;
+        const double* value = t.values + t.chain_pol[group % t.chains];
+        for (i64 k = 0; k < count; ++k) {
+            const double weight = value[index[k] * t.n_pol];
+            lanes[8 * k] = weight * trig[2 * k];
+            lanes[8 * k + 1] = weight * trig[2 * k + 1];
+        }
+    }
+}
+
+template <bool Image>
+void xa_gemm(const XaUnit& t, i64 first, i64 count) {
+    const i64 b_panels = (t.columns + 2) / 3;
+    for (i64 q = 0; q < t.ldc / 8; ++q) {
+        if constexpr (Image) {
+            xa_a_panel_image(t, first, count, q);
+        } else {
+            xa_a_panel_uv(t, first, count, q);
+        }
+        for (i64 p = 0; p < b_panels; ++p) {
+            xa_micro(count, t.a_panel, t.b_panels + p * kXaBlock * 6, t.c + 6 * p * t.ldc + 8 * q,
+                     t.ldc);
+        }
+    }
+}
+
+void xa_z_block(const XaUnit& t, i64 first, i64 count) {
+    xa_split_block(t.u, t.z_index + first, count, t.u_split);
+    xa_split_block(t.v, t.z_index + first, count, t.v_split);
+    xa_row_table(t, count);
+    xa_b_panels(t, count);
+    if (t.components == 2) {
+        xa_gemm<true>(t, first, count);
+    } else {
+        xa_gemm<false>(t, first, count);
+    }
+}
