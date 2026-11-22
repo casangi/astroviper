@@ -99,6 +99,13 @@ CORES = ("auto", "full")
 #: on the path: g9_b1_s1_5_1.json), path 2 from B2 (memo A3 at 100x its
 #: cell, true w, 92.8 % of the terms on the full phase; complex64 image and
 #: float64 uv sampling: g9_b2_s1_5_1.json). Routing only: no bit depends on it.
+#: These are one thread's rates: per thread, the rate falls as the threads
+#: grow (M, memo A2, the rate per thread at T threads over the rate at T = 1,
+#: the L9 S1 review's B1, eval/phase4/impl/l9/r1/g9_b1_r1_1.json; 12 cores, 24
+#: hardware threads): complex64 w zeroed 0.88, 0.65, 0.33 at T = 6, 12, 24;
+#: true w 0.89, 0.67, 0.33; the float32 PSF 0.71, 0.52, 0.26. So T times these
+#: rates overstates T threads by up to x1.9 (the PSF at T = 12) within the
+#: cores, and T = 24 runs no faster than T = 12.
 RATES = {
     "I": {
         "dft_image": (1.21e9, 4.93e8, 3.93e8),
