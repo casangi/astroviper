@@ -8,6 +8,14 @@ rebind). The cases are the shared corpus and decline corpus
 test is the twin (``dft_image_twin.py``), itself the reference bit for bit in
 its mode ``"R"`` (``test_dft_image_twin.py``). Small inputs only.
 
+Engine IR's rows run with ``engine="I"`` (``_image``, and the GPU imager's
+whole-call route ``image_part(rows=(0, n_l), write_normalization=True,
+engine="I")``), so that they hold whatever the routing rule gives a call;
+the rows of the public entries expect the routing rule's path (engine XA
+where the grid folds, F >= 3, and no kept sample has w != 0, until engine
+XA has its N part; ``test_dft_image_fast_xa.py`` tests engine XA) and its
+engine's twin.
+
 * Engine IR is ``ir_twin(small_angle="P")`` bit for bit (uint views of the
   image and the normalization) on every corpus case, at both instruction
   sets and at every thread count, and the reference's bytes on every element
@@ -123,10 +131,54 @@ def _run(call, function):
 
 
 def _fast_path(call, isa="best"):
-    """The path of the extension's entry, which writes the call's outputs."""
+    """The path of engine IR on the whole call, which writes the call's
+    outputs: the extension's ``image_part(rows=(0, n_l),
+    write_normalization=True, engine="I")``, the GPU imager's CPU route,
+    which is the entry's call with engine IR whatever the grid's fold."""
+    n_l = call.values["image"].shape[3]
+    with np.errstate(all="ignore"):
+        return ext.image_part(
+            call.entry, call.args, call.kwargs, 0, n_l, True, "I", isa
+        )
+
+
+def _entry_path(call, isa="best"):
+    """The path of the extension's entry (the routing rule), which writes the
+    call's outputs."""
     entry = getattr(ext, call.entry)
     with np.errstate(all="ignore"):
         return entry(*call.args, isa=isa, **call.kwargs)
+
+
+def _stage_path(call):
+    """The path that the routing rule gives ``call`` in this step:
+    ``dft_image_cases.expected_path``, except that a call with a kept sample
+    with w != 0 stays engine IR (``"I"``) until engine XA has its N part."""
+    path = cases.expected_path(call)
+    if path == "X":  # S2.3: N part
+        v = cases.named(call.entry, call.args, call.kwargs)
+        samples = twin.collect_samples(call.entry, v, v["normalization"].copy())
+        if np.any(samples.w != 0.0):
+            return "I"
+    return path
+
+
+@cache
+def _twin_x(name):
+    """``(image, normalization)`` of ``xa_twin`` on the corpus case ``name``."""
+    call = cases.case(name)
+    with np.errstate(all="ignore"):
+        twin.xa_twin(call.entry, *call.args, **call.kwargs)
+    return _outputs(call)
+
+
+def _routed(name):
+    """``(path, image, normalization)``: the corpus case ``name``'s path by
+    the routing rule and the twin outputs of that path's engine
+    (``ir_twin("P")`` or ``xa_twin``)."""
+    path = _stage_path(cases.case(name))
+    outputs = _twin_x(name) if path == "X" else _twin_p(name)[:2]
+    return (path, *outputs)
 
 
 @cache
@@ -223,7 +275,7 @@ def test_the_extension_refuses_another_isa_and_engine():
 @pytest.mark.parametrize("name", sorted(cases.CORPUS))
 def test_engine_ir_is_the_twin_in_mode_p_and_the_reference_where_exact(name, isa):
     call = cases.case(name)
-    path, info = fast.decide(call.entry, *call.args, **call.kwargs)
+    path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
     assert _fast_path(call, isa) == path == "I"
     image, normalization = _outputs(call)
     twin_image, twin_normalization, mask = _twin_p(name)
@@ -271,8 +323,20 @@ def _check_engine_ir(name, call, label):
 
 
 def _image(call, **options):
+    """``_image`` on the call, with engine IR unless ``options`` name the
+    engine."""
+    options.setdefault("engine", "I")
     with np.errstate(all="ignore"):
         return fast._image(call.entry, *call.args, **options, **call.kwargs)
+
+
+def _check_routed(name, call, path, label):
+    """The call's outputs are those of the engine its path names, on the
+    corpus case ``name`` (``_routed``)."""
+    expected_path, image, normalization = _routed(name)
+    assert path == expected_path, label
+    assert _same_bits(call.values["image"], image), label
+    assert _same_bits(call.values["normalization"], normalization), label
 
 
 #: Each work-cutting option of ``_image`` alone (the others at their production
@@ -318,10 +382,16 @@ def _combinations():
 
 @pytest.mark.parametrize("threads, options, isa", list(_combinations()))
 def test_combinations_of_knobs_and_threads_keep_engine_irs_bits(threads, options, isa):
+    """With ``engine="auto"`` the routing rule's engine, its twin's bits."""
     for name in sorted(cases.CORPUS):
         call = cases.case(name).replace(processing_function_threads=threads)
-        assert _image(call, isa=isa, **options) == "I", name
-        _check_engine_ir(name, call, (name, threads, options, isa))
+        path = _image(call, isa=isa, **options)
+        label = (name, threads, options, isa)
+        if options["engine"] == "auto":
+            _check_routed(name, call, path, label)
+            continue
+        assert path == "I", name
+        _check_engine_ir(name, call, label)
 
 
 def test_the_64x64_grid_in_3_column_ranges_is_the_whole_call():
@@ -632,12 +702,12 @@ def test_the_extension_checks_the_options_too(position, value):
     assert not call.values["image"].any()
 
 
-def test_the_public_entries_write_engine_irs_bits():
-    for name in ("complex64_mixed", "uv_float64_mixed"):
+def test_the_public_entries_write_the_routed_engines_bits():
+    for name in ("complex64_mixed", "uv_float64_mixed", "shape_64x64"):
         for isa in ISAS:
             call = cases.case(name)
             result, image, normalization = _run(call, fast.bind(call.entry, isa=isa))
-            twin_image, twin_normalization, _ = _twin_p(name)
+            _, twin_image, twin_normalization = _routed(name)
             assert result is None
             assert _same_bits(image, twin_image)
             assert _same_bits(normalization, twin_normalization)
@@ -659,7 +729,8 @@ def test_decide_takes_the_corpus_and_reports_what_it_found(name):
     call = cases.case(name)
     before = _outputs(call)
     path, info = fast.decide(call.entry, *call.args, **call.kwargs)
-    assert (path, info["engine"], info["reason"]) == ("I", "I", None)
+    routed = _stage_path(call)
+    assert (path, info["engine"], info["reason"]) == (routed, routed, None)
     for array, initial in zip(_outputs(call), before, strict=True):
         assert _same_bits(array, initial)  # nothing written
     samples = twin.collect_samples(
@@ -673,8 +744,8 @@ def test_decide_takes_the_corpus_and_reports_what_it_found(name):
     l, m = call.values["l"], call.values["m"]
     assert info["F"] == len(l) * len(m) / (_classes(l) * _classes(m))
     assert fast.decide(call.entry, *call.args, engine="I", **call.kwargs) == (
-        path,
-        info,
+        "I",
+        info | {"engine": "I"},
     )
 
 
@@ -881,7 +952,10 @@ PART_CASES = ["shape_33x17", "shape_7x131", "planes_2x3", "uv_shape_7x131", "sha
 @pytest.mark.parametrize("engine", ["auto", "I"])
 @pytest.mark.parametrize("name", PART_CASES)
 def test_image_parts_are_the_whole_call(name, engine):
-    twin_image, twin_normalization, _ = _twin_p(name)
+    if engine == "auto":  # the routing rule's engine
+        expected_path, twin_image, twin_normalization = _routed(name)
+    else:
+        expected_path, (twin_image, twin_normalization, _) = "I", _twin_p(name)
     n_l = twin_image.shape[3]
     rng = np.random.default_rng(len(name))
     for partition in _partitions(n_l, rng):
@@ -898,7 +972,7 @@ def test_image_parts_are_the_whole_call(name, engine):
                     isa=isa,
                     **call.kwargs,
                 )
-            assert path == "I"
+            assert path == expected_path
         image, normalization = _outputs(call)
         assert _same_bits(normalization, twin_normalization), partition
         assert _same_bits(image, twin_image), partition
@@ -911,9 +985,8 @@ def test_an_image_part_writes_only_its_rows():
     call = cases.case(name)
     initial_normalization = call.values["normalization"].copy()
     with np.errstate(all="ignore"):
-        assert (
-            fast._image_part(call.entry, *call.args, rows=(8, 18), **call.kwargs) == "I"
-        )
+        rows = dict(rows=(8, 18), engine="I")
+        assert fast._image_part(call.entry, *call.args, **rows, **call.kwargs) == "I"
     image, normalization = _outputs(call)
     assert _same_bits(normalization, initial_normalization)
     assert _same_bits(image[..., 8:18, :], twin_image[..., 8:18, :])
@@ -940,7 +1013,7 @@ def test_image_part_refuses_rows_outside_the_rule(rows, message):
 # ------------------------------------------------- layouts and the GIL
 @pytest.mark.parametrize("name", ["complex64_mixed", "uv_float32_true", "planes_2x3"])
 def test_misaligned_inputs_and_outputs_are_read_and_written_in_place(name):
-    twin_image, twin_normalization, _ = _twin_p(name)
+    routed, twin_image, twin_normalization = _routed(name)
     call = cases.case(name)
     misaligned = {
         k: _misaligned(v) if isinstance(v, np.ndarray) else v
@@ -951,8 +1024,8 @@ def test_misaligned_inputs_and_outputs_are_read_and_written_in_place(name):
         fresh = call.replace(**{k: _misaligned(call.values[k]) for k in cases.WRITTEN})
         fresh.values["image"][...] = cases.case(name).values["image"]
         fresh.values["normalization"][...] = cases.case(name).values["normalization"]
-        assert fast.decide(fresh.entry, *fresh.args, **fresh.kwargs)[0] == "I"
-        assert _fast_path(fresh, isa) == "I"
+        assert fast.decide(fresh.entry, *fresh.args, **fresh.kwargs)[0] == routed
+        assert _entry_path(fresh, isa) == routed
         image, normalization = _outputs(fresh)
         assert _same_bits(image, twin_image) and _same_bits(
             normalization, twin_normalization
@@ -967,7 +1040,7 @@ def test_the_gil_is_released_during_a_call():
 
     def image():
         started.set()
-        _fast_path(call)  # tens of milliseconds
+        _entry_path(call)  # tens of milliseconds
         done.set()
 
     interval = sys.getswitchinterval()
@@ -991,6 +1064,11 @@ def _check_twin(name, call, label):
     assert _same_bits(normalization, twin_normalization), label
 
 
+def _check_entry(name, call, path, label):
+    """A call of the entry: the routing rule's path and its engine's bits."""
+    _check_routed(name, call, path, label)
+
+
 def test_two_concurrent_calls_on_two_images():
     """Two Python threads call the entry at once (the GIL released), each on
     its own image with 2 threads of its own: each gets its own bits."""
@@ -998,7 +1076,7 @@ def test_two_concurrent_calls_on_two_images():
 
     def image(barrier, paths, i, call, isa):
         barrier.wait()
-        paths[i] = _fast_path(call, isa)
+        paths[i] = _entry_path(call, isa)
 
     for round_ in range(3):
         calls = [cases.case(n).replace(processing_function_threads=2) for n in names]
@@ -1015,9 +1093,8 @@ def test_two_concurrent_calls_on_two_images():
             thread.start()
         for thread in threads:
             thread.join()
-        assert paths == ["I", "I"]
-        for name, call in zip(names, calls, strict=True):
-            _check_twin(name, call, (name, round_))
+        for name, call, path in zip(names, calls, paths, strict=True):
+            _check_entry(name, call, path, (name, round_))
 
 
 def _repickled(array):
@@ -1048,10 +1125,10 @@ def test_pickled_arrays_are_written_in_place(name):
                 assert v.tobytes() == call.values[k].tobytes(), k
         call = call.replace(**values)
         image, normalization = values["image"], values["normalization"]
-        assert _fast_path(call, isa) == "I"
+        path = _entry_path(call, isa)
         assert call.values["image"] is image
         assert call.values["normalization"] is normalization
-        _check_twin(name, call, (name, isa))
+        _check_entry(name, call, path, (name, isa))
 
 
 @pytest.mark.parametrize("name", ["complex64_mixed", "uv_float64_mixed", "planes_2x3"])
@@ -1064,11 +1141,10 @@ def test_keyword_and_positional_calls_give_the_same_bits(name):
             call = dataclasses.replace(cases.case(name), positional=positional)
             if positional is not None:
                 assert len(call.args) == positional
-            assert _fast_path(call, isa) == "I"
-            _check_twin(name, call, (name, positional, isa))
+            _check_entry(name, call, _entry_path(call, isa), (name, positional, isa))
         call = dataclasses.replace(cases.case(name), positional=positional)
         _run(call, fast.bind(call.entry))
-        _check_twin(name, call, (name, positional, "public"))
+        _check_entry(name, call, _stage_path(call), (name, positional, "public"))
 
 
 def test_the_default_thread_count_is_the_references():
@@ -1097,17 +1173,17 @@ def test_the_default_thread_count_is_the_references():
     decided = fast.decide(call.entry, *call.args, **call.kwargs)
     assert decided == fast.decide(explicit.entry, *explicit.args, **explicit.kwargs)
     for run in (call, explicit):
-        assert _fast_path(run) == "I"
-        _check_twin(name, run, run.kwargs)
+        _check_entry(name, run, _entry_path(run), run.kwargs)
     call = cases.case(name)
     _run(call, fast.bind(call.entry))
-    _check_twin(name, call, "public")
+    _check_entry(name, call, _stage_path(call), "public")
 
 
 @pytest.mark.parametrize("entry", cases.ENTRIES)
 def test_a_call_without_a_valid_sample_takes_engine_ir_and_writes_nothing(entry):
-    """Every weight NaN or zero: the call is taken (``"I"``) and, as in the
-    reference, nothing is written, image or normalization."""
+    """Every weight NaN or zero: the call is taken (``"I"``, its 12 x 10 grid
+    does not fold) and, as in the reference, nothing is written, image or
+    normalization."""
     options = dict(entry=entry, dtype="float64", w="mixed", prior="random")
     options |= dict(edits=("no_valid_sample",), seed=31)
     ref_call = cases.synth(**options)
@@ -1120,7 +1196,8 @@ def test_a_call_without_a_valid_sample_takes_engine_ir_and_writes_nothing(entry)
         call = cases.synth(**options)
         path, info = fast.decide(entry, *call.args, **call.kwargs)
         assert (path, info["samples"], info["planes_with_samples"]) == ("I", 0, 0)
-        assert _fast_path(call, isa) == "I"
+        assert _stage_path(call) == "I"
+        assert _entry_path(call, isa) == "I"
         assert all(
             _same_bits(a, b) for a, b in zip(_outputs(call), before, strict=True)
         )
@@ -1343,7 +1420,7 @@ def test_the_bound_catches_n_minus_one_off_by_one_ulp_of_n(dtype, monkeypatch):
     excess = _bound_check(call)
     terms, mixed = twin.w_paths(call.entry, *call.args, **call.kwargs)
     assert terms[0] == terms[1] == mixed == 0 and terms[2] > 0
-    path, info = fast.decide(call.entry, *call.args, **call.kwargs)
+    path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
     assert (path, info["small_angle_tiles"]) == ("I", 0)
     ref_call = _large_w_case(dtype)
     _run(ref_call, getattr(reference, ref_call.entry))
@@ -1580,6 +1657,7 @@ ENVIRONMENT = re.compile(r"\ben" + r"vironb?\b|\b\w*(?:get|set|put)en" + r"v\b")
 #: The test files and helpers that the lane added, next to this file.
 LANE_TESTS = (
     "test_dft_image_fast.py",
+    "test_dft_image_fast_xa.py",
     "test_dft_image_fast_dask.py",
     "test_dft_image_twin.py",
     "dft_image_cases.py",

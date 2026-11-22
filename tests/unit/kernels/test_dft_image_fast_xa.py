@@ -41,8 +41,18 @@ part lands, a call with a kept sample with w != 0 takes engine IR):
   0, -1, 1, 2, 3, 7 and 24, C tiles of 1, 6 and 64 classes and the
   production rule, both instruction sets (in process), and with chains
   shared or not; and on every centred grid from 1 x 1 to 7 x 9.
+* Routing (DESIGN 9.2 item 4): ``decide()`` and the entry give engine XA
+  where the grid folds (F >= 3) and no kept sample has w != 0, else engine
+  IR (a grid shifted by 0.3 pixels, one folding axis, none, the corpus's
+  12 x 10), with that engine's twin's bits; ``engine="I"`` gives engine IR's
+  bits (the reference's at w = 0) on every folding call, and ``engine="X"``
+  engine IR's on a call with a w != 0 kept sample; the trace names ``"X"``.
+* ``_image_part`` (item 5): any partition of the rows into parts starting on
+  a multiple of 4 rows, which cuts row classes (a pair's rows lie in two
+  parts), is the whole call; a part writes only its rows.
 """
 
+import json
 import zlib
 from functools import cache
 
@@ -661,3 +671,163 @@ def test_engine_xa_on_small_grids_is_the_twin(fast, config):
                         )
                     assert path == "X"
                     _assert_bits(call, _outputs(expected), (n_l, n_m, isa, c_tile))
+
+
+# ----------------------------------------------------------- the routing
+@pytest.mark.parametrize("name", FOLD + [n for n in XA_ZERO if n.endswith("~w0")])
+def test_the_routing_rule_takes_engine_xa_where_the_grid_folds(fast, name):
+    """DESIGN 9.2 item 4 (with this step's rule for w != 0): ``decide()``,
+    its ``engine="I"`` form (engine IR, the GPU imager's) and the entry,
+    with the routed engine's twin's bits; F is the module's own."""
+    call = _zero_call(name) if "~" in name else cases.fold_case(name)
+    expected = _stage_path(call)
+    path, info = fast.decide(call.entry, *call.args, **call.kwargs)
+    assert (path, info["engine"], info["reason"]) == (expected, expected, None)
+    assert info["F"] == cases.fold_factor(call.values["l"], call.values["m"])
+    assert (info["F"] >= cases.FOLD_MIN) == (name.partition("~")[0] not in ENGINE_I)
+    ir_path, ir_info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
+    assert (ir_path, ir_info) == ("I", info | {"engine": "I"})
+    with np.errstate(all="ignore"):
+        got = call.run(lambda *a, **k: getattr(fast._ext, call.entry)(*a, **k))
+    assert got == path
+    if path == "X":
+        _assert_bits(call, _xa_zero(name), name)
+    else:
+        _assert_bits(call, _ir(name), name)
+
+
+@pytest.mark.parametrize("isa", ISAS)
+@pytest.mark.parametrize("name", XA_ZERO)
+def test_engine_ir_gives_its_bits_on_folding_calls(fast, name, isa):
+    """U-I2 (b), A P18 and P21: on every call engine XA takes, ``engine="I"``
+    (``_image`` and the GPU imager's whole-call route ``_image_part(rows=(0,
+    n_l), write_normalization=True, engine="I")``) writes engine IR's bits,
+    which at w = 0 are the reference's."""
+    _skip_generic(fast, isa)
+    expected = _ir(name)
+    call = _zero_call(name)
+    with np.errstate(all="ignore"):
+        assert (
+            fast._image(call.entry, *call.args, engine="I", isa=isa, **call.kwargs)
+            == "I"
+        )
+    _assert_bits(call, expected, "_image")
+    call = _zero_call(name)
+    n_l = call.values["image"].shape[3]
+    route = dict(rows=(0, n_l), write_normalization=True, engine="I", isa=isa)
+    with np.errstate(all="ignore"):
+        assert fast._image_part(call.entry, *call.args, **route, **call.kwargs) == "I"
+    _assert_bits(call, expected, "_image_part")
+    reference_call = _zero_call(name)
+    with np.errstate(all="ignore"):
+        reference_call.run(getattr(reference, reference_call.entry))
+    _assert_bits(call, _outputs(reference_call), "the reference")
+
+
+@pytest.mark.parametrize("name", ["even_16x16_mixed", "uv_f32_mixed", "odd_33x33_true"])
+def test_engine_xa_leaves_a_call_with_w_terms_to_engine_ir(fast, name):
+    """Until engine XA has its N part, ``engine="X"`` on a call with a kept
+    sample with w != 0 takes engine IR, with its bits."""
+    call = cases.fold_case(name)
+    with np.errstate(all="ignore"):
+        assert fast._image(call.entry, *call.args, engine="X", **call.kwargs) == "I"
+    _assert_bits(call, _ir(name), name)
+
+
+@pytest.mark.parametrize("isa", ISAS)
+def test_the_public_entries_write_engine_xas_bits(fast, isa):
+    _skip_generic(fast, isa)
+    for name in ("even_64x64_zero", "uv_zero_equal", "c64_zero", "pols_1~w0"):
+        call = _zero_call(name)
+        with np.errstate(all="ignore"):
+            assert call.run(fast.bind(call.entry, isa=isa)) is None
+        _assert_bits(call, _xa_zero(name), name)
+
+
+def test_the_trace_names_engine_xa(fast, tmp_path):
+    from astroviper._kernels import _switch
+
+    call = cases.fold_case("c64_zero")
+    with np.errstate(all="ignore"):
+        _switch._call_traced(
+            str(tmp_path),
+            "dft_image",
+            call.entry,
+            "fast",
+            fast.bind(call.entry),
+            call.args,
+            call.kwargs,
+        )
+    (trace,) = tmp_path.glob("kernels-*.jsonl")
+    record = json.loads(trace.read_text().splitlines()[-1])
+    assert (record["path"], record["small_angle"], record["error"]) == ("X", "P", None)
+
+
+# ------------------------------------------------------------- _image_part
+def _partitions(n_l, rng):
+    """Partitions of [0, n_l) into parts that start on a multiple of 4 rows:
+    the whole, every 4 rows alone, empty parts beside the whole, and random
+    cuts (each cutting row classes: a pair's two rows lie apart)."""
+    starts = list(range(0, n_l, 4)) + [n_l]
+    yield [(0, n_l)]
+    yield list(zip(starts[:-1], starts[1:], strict=True))
+    yield [(0, 0), (0, n_l), (starts[-2], starts[-2])]
+    for _ in range(3):
+        inner = starts[1:-1]
+        cuts = sorted(rng.choice(inner, min(2, len(inner)), replace=False))
+        bounds = [0, *cuts, n_l]
+        yield list(zip(bounds[:-1], bounds[1:], strict=True))
+
+
+PART_CASES = [
+    "even_64x64_zero",
+    "c64_zero",
+    "uv_zero_equal",
+    "count_257_zero",
+    "odd_15x15_mixed~w0",
+    "shape_7x131_c64_mixed~w0",
+    "planes_six~w0",
+    "pols_collapse_prior~w0",
+]
+
+
+@pytest.mark.parametrize("name", PART_CASES)
+def test_image_parts_cutting_row_classes_are_the_whole_call(fast, name):
+    """DESIGN 9.2 item 5: ``_image_part`` by rows (the routing rule's engine
+    XA, its classes those of the whole grid), the part at row 0 writing the
+    normalization and the instruction set alternating, is the whole call."""
+    expected = _xa_zero(name)
+    n_l = expected[0].shape[3]
+    rng = np.random.default_rng(zlib.crc32(name.encode()))
+    for partition in _partitions(n_l, rng):
+        call = _zero_call(name)
+        for i, (r0, r1) in enumerate(partition):
+            isa = ISAS[i % 2] if fast.ISA == "avx2" else "best"
+            part = call.replace(processing_function_threads=1 + i % 3)
+            with np.errstate(all="ignore"):
+                path = fast._image_part(
+                    part.entry,
+                    *part.args,
+                    rows=(r0, r1),
+                    write_normalization=i == 0,
+                    isa=isa,
+                    **part.kwargs,
+                )
+            assert path == "X", (partition, i)
+        _assert_bits(call, expected, partition)
+
+
+def test_an_engine_xa_part_writes_only_its_rows(fast):
+    name = "even_64x64_zero"
+    image, _ = _xa_zero(name)
+    call = _zero_call(name)
+    prior = call.values["image"].copy()
+    normalization = call.values["normalization"].copy()
+    with np.errstate(all="ignore"):
+        path = fast._image_part(call.entry, *call.args, rows=(8, 18), **call.kwargs)
+    assert path == "X"
+    got = call.values["image"]
+    assert same_bits(call.values["normalization"], normalization)
+    assert same_bits(got[..., 8:18, :], image[..., 8:18, :])
+    assert same_bits(got[..., :8, :], prior[..., :8, :])
+    assert same_bits(got[..., 18:, :], prior[..., 18:, :])

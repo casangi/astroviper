@@ -36,6 +36,35 @@ field ``small_angle``:
     An element's bits do not depend on the threads, the instruction set or
     the rows a call writes (``_image_part``); as in the reference, splitting
     the samples (rows, channels, Dask chunks) changes the sums.
+``"X"``
+    Engine XA, where the image grid folds: the entries of l (and of m) pair
+    into classes of bitwise opposite values (xradio's grids, and every
+    centred grid), and a call takes engine XA when the fold factor
+    F = n_l n_m / (row classes x column classes) is at least 3 (a centred
+    square grid: F ~ 3.9), else engine IR; there is no option. Per plane,
+    its w = 0 samples are one real GEMM over the classes' representatives:
+    the phases u l and v m exact before one rounding (the fast DFT's
+    ``reduced_turns``), the reference's ``cos_sin_of_turns`` of them, every
+    sum in blocks of 256 samples (each a sequential sum from +0, the block
+    sums added in order), the slots combined into the four mirror pixels of a
+    class pair, and engine IR's write. So:
+
+    * the normalization is the reference's, bit for bit;
+    * every element is that of ``tests/unit/kernels/dft_image_twin.py``'s
+      ``xa_twin`` (this frozen order), bit for bit, not the reference's
+      (complex128 images differ from it at the level of rounding; an exact
+      zero sum can be written as -0.0 where the reference writes +0.0);
+    * every element is within n (L_X + 16 + kappa) eps A_p of the exact sum,
+      plus the output's rounding (``tests/unit/kernels/oracles_image.py``'s
+      ``xa_bound``, (1_X) at w = 0: L_X = 256 + ceil(K / 256) + 134 for a
+      plane of K kept samples, kappa = r^2 / (1 - r^2) at the pixel, A_p the
+      sum of |re| + |im| of the plane's values of polarization p,
+      eps = 2**-53), within the reference's own error.
+
+    An element's bits do not depend on the threads, the instruction set, the
+    units of classes or the rows a call writes (``_image_part``). Until the
+    stage's next step (its N part), a call with a kept sample with w != 0
+    takes engine IR.
 ``"declined"``
     Nothing is written, and the reference binding runs with the same
     arguments: its result, bit for bit, and its exceptions. A call is
@@ -120,9 +149,9 @@ RATES = {
 def dft_image(*args, **kwargs):
     """``dft_image`` of the reference, with the same arguments and contract.
 
-    Adds to ``image`` and ``normalization`` in place by engine IR or, when
-    the call declines it, by the reference binding (which also raises the
-    reference's exceptions).
+    Adds to ``image`` and ``normalization`` in place by engine XA or engine
+    IR (the routing rule) or, when the call declines it, by the reference
+    binding (which also raises the reference's exceptions).
     """
     _run("dft_image", "best", args, kwargs)
 
@@ -186,8 +215,9 @@ def decide(entry, *args, engine="auto", **kwargs):
     declined (``None``, ``"args"``, ``"overlap"``, ``"empty"``, ``"range"``,
     ``"values"`` or ``"resources"``; those of
     ``tests/unit/kernels/dft_image_cases.py``'s ``decline_reason`` but the
-    last). ``engine="I"`` (engine IR) is the GPU imager's choice for its CPU
-    routes; in this stage both values give engine IR.
+    last). The path is ``"X"`` (engine XA) where F is at least 3 and no kept
+    sample has w != 0, else ``"I"``; ``engine="I"`` (engine IR whatever the
+    grid) is the GPU imager's choice for its CPU routes.
     """
     _check_entry(entry)
     return _ext.decide(entry, args, kwargs, _check_engine(engine))
@@ -258,7 +288,9 @@ def _image_part(
     """The path of the call, writing only image rows ``rows = (r0, r1)``
     (``r0`` a multiple of 4, ``r1 <= n_l``) and the normalization if
     ``write_normalization``: each element with the bits it has in the whole
-    call, which is ``rows=(0, n_l), write_normalization=True``. Not reported
+    call, which is ``rows=(0, n_l), write_normalization=True`` (engine IR
+    with the whole call's reference tiles, engine XA with the whole grid's
+    classes, computing those with a member among the rows). Not reported
     to the switch. For the GPU imager: its CPU routes run
     ``rows=(0, n_l), write_normalization=True, engine="I"``, its share of a
     call ``rows=(r_s, n_l), write_normalization=False, engine="I"``."""
@@ -334,10 +366,8 @@ def _image(
         bit for bit), or ``"full"``, the full function.
     engine : str
         ``"auto"`` (the routing rule), ``"I"`` (engine IR) or ``"X"`` (engine
-        XA whatever the grid's fold, its bits those of
-        ``tests/unit/kernels/dft_image_twin.py``'s ``xa_twin``; a call with a
-        kept sample with w != 0 still takes engine IR until engine XA has its
-        N part). In this build the routing rule gives engine IR.
+        XA whatever the grid's fold; until the stage's next step, a call with
+        a kept sample with w != 0 still takes engine IR).
     isa
         As ``_image_part``'s.
 

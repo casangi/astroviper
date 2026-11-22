@@ -22,12 +22,21 @@ helper at R1). Each worker then runs, as tasks:
   of the shared corpus, whose arrays reach the task pickled (Dask's frames)
   and are pickled again there into buffers at odd addresses.
 
-Every trace line of the workers says ``"I"`` (no decline, no error); each
-worker's DFT products are those of the same calls in the driver process with
-the shim rebound, bit for bit, and with w zeroed the reference's (the shim's
-own entries); the misaligned image and normalization of a shipped call are
-written in place with the bits of the call in process. Cap: 4 GiB (guarded,
-as the other kernel tests).
+Each task's calls are traced to a directory of their own, so that every
+trace line names the path its task's calls take by the routing rule (no
+decline, no error): engine XA (``"X"``) for the products with w zeroed, whose
+64 x 64 grid folds, engine IR (``"I"``) for those on the true w (until
+engine XA has its N part) and for the shipped corpus calls (12 x 10 grids,
+which do not fold). Each worker's DFT products are those of the same calls
+in the driver process with the shim rebound, bit for bit. In the driver,
+with w zeroed: engine IR (the shim rebound to the GPU imager's whole-call
+route, ``_image_part(rows=(0, n_l), write_normalization=True,
+engine="I")``, :func:`rebind_shim_engine_i`) gives the reference's products
+(the shim's own entries), and every call that engine XA ran is recorded and
+checked there: ``xa_twin``'s bits and within the bound (1_X)
+(``oracles_image.xa_bound``). The misaligned image and normalization of a
+shipped call are written in place with the bits of the call in process.
+Cap: 4 GiB (guarded, as the other kernel tests).
 """
 
 import json
@@ -56,27 +65,41 @@ SHIPPED = ("complex64_mixed", "uv_float32_true")
 
 
 # ----------------------------------------- helpers (driver and workers)
-def _traced(entry, reference, target, trace_dir):
+def _traced(entry, reference, target, trace_dir, recorded=None):
     import functools
 
+    import numpy as np
+
     from astroviper._kernels import _switch
+    from tests.unit.kernels import dft_image_cases as cases
 
     @functools.wraps(reference)
     def wrapper(*args, **kwargs):
-        return _switch._call_traced(
+        if recorded is not None:  # the call's arguments before it writes
+            before = {
+                k: np.array(v, copy=True) if isinstance(v, np.ndarray) else v
+                for k, v in cases.named(entry, args, kwargs).items()
+            }
+        result = _switch._call_traced(
             trace_dir, "dft_image", entry, "fast", target, args, kwargs
         )
+        if recorded is not None:
+            after = cases.named(entry, args, kwargs)
+            outputs = {k: np.array(after[k], copy=True) for k in cases.WRITTEN}
+            recorded.append((entry, before, outputs))
+        return result
 
     wrapper.__module__ = SHIM
     wrapper.__qualname__ = entry
     return wrapper
 
 
-def rebind_shim(trace_dir):
+def rebind_shim(trace_dir, recorded=None):
     """Make the shim's ``dft_image`` and ``dft_image_uv_sampling``
     ``dft_image=fast`` in this process (``bind(entry)``), each call traced to
-    ``trace_dir``; their callers import them from the shim at call time.
-    Returns the process id."""
+    ``trace_dir`` (and, given a list ``recorded``, appended to it as
+    ``(entry, arguments before, outputs after)``); their callers import them
+    from the shim at call time. Returns the process id."""
     # params: kernels="dft_image=fast" at R1
     import importlib
     import os
@@ -87,8 +110,107 @@ def rebind_shim(trace_dir):
     extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
     for entry in ENTRIES:
         reference = getattr(extension, entry)
-        setattr(shim, entry, _traced(entry, reference, fast.bind(entry), trace_dir))
+        target = fast.bind(entry)
+        setattr(shim, entry, _traced(entry, reference, target, trace_dir, recorded))
     return os.getpid()
+
+
+def rebind_shim_engine_i():
+    """Make the shim's two imager entries engine IR of ``dft_image=fast`` in
+    this process, whatever the grid's fold: the GPU imager's whole-call route
+    ``_image_part(rows=(0, n_l), write_normalization=True, engine="I")``,
+    and the reference binding for a call it declines (not traced)."""
+    # params: a test helper; no kernels value selects engine IR
+    import functools
+    import importlib
+
+    from astroviper._kernels.fast import dft_image as fast
+    from tests.unit.kernels import dft_image_cases as cases
+
+    shim = importlib.import_module(SHIM)
+    extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
+
+    def engine_i(entry):
+        reference = getattr(extension, entry)
+
+        @functools.wraps(reference)
+        def wrapper(*args, **kwargs):
+            n_l = cases.named(entry, args, kwargs)["image"].shape[3]
+            route = dict(rows=(0, n_l), write_normalization=True, engine="I")
+            if fast._image_part(entry, *args, **route, **kwargs) == fast.DECLINED:
+                reference(*args, **kwargs)
+
+        wrapper.__module__ = SHIM
+        wrapper.__qualname__ = entry
+        return wrapper
+
+    for entry in ENTRIES:
+        setattr(shim, entry, engine_i(entry))
+
+
+def check_recorded(recorded):
+    """For each recorded call (:func:`rebind_shim`): its path by ``decide``
+    on its arguments, whether its outputs are ``xa_twin``'s bit for bit, and
+    the largest error over (1_X)'s bound (``oracles_image.xa_bound``; > 1
+    fails), its shape and kept samples."""
+    import numpy as np
+
+    from astroviper._kernels.fast import dft_image as fast
+    from tests.unit.kernels import dft_image_cases as cases
+    from tests.unit.kernels import dft_image_twin as twin
+    from tests.unit.kernels import oracles, oracles_image
+
+    def words(a):
+        a = np.ascontiguousarray(a)
+        parts = (a.real, a.imag) if a.dtype.kind == "c" else (a,)
+        return [np.ascontiguousarray(p).view(f"u{p.dtype.itemsize}") for p in parts]
+
+    def same(a, b):
+        return a.shape == b.shape and all(
+            np.array_equal(x, y) for x, y in zip(words(a), words(b), strict=True)
+        )
+
+    checked = []
+    for entry, before, outputs in recorded:
+        call = cases.Call(
+            entry,
+            {
+                k: np.array(v, copy=True) if isinstance(v, np.ndarray) else v
+                for k, v in before.items()
+            },
+        )
+        path, info = fast.decide(entry, *call.args, **call.kwargs)
+        with np.errstate(all="ignore"):
+            twin.xa_twin(entry, *call.args, **call.kwargs)
+        twin_equal = all(same(call.values[k], outputs[k]) for k in cases.WRITTEN)
+        prior, pol_map = before["image"], before["pol_map"]
+        fresh = cases.Call(entry, before)
+        oracle = oracles_image.image(entry, *fresh.args, **fresh.kwargs)
+        want = oracles_image.expected(oracle, prior, pol_map)
+        counts = oracles_image.xa_counts(entry, *fresh.args, **fresh.kwargs)
+        bound = oracles_image.xa_bound(oracle, prior, pol_map, prior.dtype, counts)
+        image = outputs["image"]
+        parts = (image.real, image.imag) if image.dtype.kind == "c" else (image,)
+        worst, untouched = 0.0, True
+        for got, exact, limit in zip(parts, want, bound, strict=False):
+            error = np.abs(got.astype(oracles.LONG) - exact).astype(np.float64)
+            untouched = untouched and bool(np.all(error[limit == 0] == 0))
+            written = limit > 0
+            if written.any():
+                worst = max(worst, float(np.max(error[written] / limit[written])))
+        checked.append(
+            {
+                "entry": entry,
+                "path": path,
+                "samples": info["samples"],
+                "shape": list(image.shape),
+                "dtype": image.dtype.name,
+                "twin_equal": twin_equal,
+                "excess_1x": worst,
+                "untouched_kept": untouched,
+            }
+        )
+    return checked
 
 
 def restore_shim():
@@ -353,11 +475,21 @@ def products(run):
 
 
 out = {"driver": os.getpid()}
-# in this process: the reference (the shim's own entries), then dft_image=fast
-out["reference"] = {run: products(run) for run in runs if run.endswith("w_zeroed")}
-helpers.rebind_shim(ARGS["trace"])
-out["fast"] = {run: products(run) for run in runs}
+zeroed = [run for run in runs if run.endswith("w_zeroed")]
+# in this process: the reference (the shim's own entries), engine IR, then
+# dft_image=fast (each run traced to a directory of its own; the calls of the
+# runs with w zeroed recorded)
+out["reference"] = {run: products(run) for run in zeroed}
+helpers.rebind_shim_engine_i()
+out["engine_i"] = {run: products(run) for run in zeroed}
 helpers.restore_shim()
+recorded, out["fast"] = [], {}
+for run in runs:
+    keep = recorded if run in zeroed else None
+    helpers.rebind_shim(os.path.join(ARGS["trace"], f"driver-{run}"), keep)
+    out["fast"][run] = products(run)
+helpers.restore_shim()
+out["xa_calls"] = helpers.check_recorded(recorded)
 out["in_process_calls"] = {name: helpers.in_process_call(name) for name in helpers.SHIPPED}
 dask.config.set({"distributed.worker.multiprocessing-method": "spawn"})
 out["method"] = dask.config.get("distributed.worker.multiprocessing-method")
@@ -370,13 +502,16 @@ try:
     out["nthreads"] = [info[w]["nthreads"] for w in workers]
     before = client.run(helpers.shim_entries)
     out["before"] = [before[w] for w in workers]
-    pids = client.run(helpers.rebind_shim, ARGS["trace"])
+    pids = client.run(helpers.rebind_shim, os.path.join(ARGS["trace"], "rebound"))
     out["pids"] = [pids[w] for w in workers]
     after = client.run(helpers.shim_entries)
     out["after"] = [after[w] for w in workers]
     out["workers"] = []
-    for worker in workers:
-        def task(function, *args):
+    for index, worker in enumerate(workers):
+        def task(label, function, *args):
+            # this worker's calls of the task traced to a directory of its own
+            trace = os.path.join(ARGS["trace"], f"worker{index}-{label}")
+            client.run(helpers.rebind_shim, trace, workers=[worker])
             return client.submit(
                 function, *args, workers=[worker], allow_other_workers=False, pure=False
             ).result()
@@ -384,11 +519,11 @@ try:
         shipped = {}
         for name in helpers.SHIPPED:
             call = cases.case(name)
-            shipped[name] = task(helpers.shipped_call, call.entry, call.values)
+            shipped[name] = task(name, helpers.shipped_call, call.entry, call.values)
         done = {}
         for run in runs:
             product, w = run.split("-")
-            done[run] = task(helpers.image_products, product, store, w == "w_zeroed")
+            done[run] = task(run, helpers.image_products, product, store, w == "w_zeroed")
         out["workers"].append({"products": done, "shipped": shipped})
 finally:
     cluster = client.cluster
@@ -409,12 +544,28 @@ def outcome(run_python, tmp_path_factory):
         args = {"work": str(base), "dask": str(base / "dask"), "trace": str(trace)}
         out = run_python("-c", SCRIPT, json.dumps(args), timeout=900)
         _OUTCOME.update(json.loads(out.rpartition("RESULT ")[2]))
-        _OUTCOME["records"] = [
-            json.loads(line)
-            for path in sorted(Path(trace).glob("kernels-*.jsonl"))
-            for line in path.read_text().splitlines()
-        ]
+        _OUTCOME["records"] = {
+            directory.name: [
+                json.loads(line)
+                for path in sorted(directory.glob("kernels-*.jsonl"))
+                for line in path.read_text().splitlines()
+            ]
+            for directory in sorted(Path(trace).iterdir())
+            if directory.is_dir()
+        }
     return _OUTCOME
+
+
+#: The path of every call of a task or run by the routing rule: the products
+#: with w zeroed take engine XA (the 64 x 64 grid folds); on the true w
+#: engine IR (S2.3: N part); the shipped corpus calls engine IR (12 x 10
+#: grids, F = 2.86).
+def _routed_path(label):
+    if label.endswith("w_zeroed"):
+        return "X"
+    if label.endswith("true_w"):
+        return "I"  # S2.3: N part
+    return "I"
 
 
 def test_two_spawned_workers_of_one_thread_start_with_the_references_entries(
@@ -427,16 +578,30 @@ def test_two_spawned_workers_of_one_thread_start_with_the_references_entries(
     assert outcome["after"] == [[False, False], [False, False]]
 
 
-def test_every_worker_call_executes_engine_ir(outcome):
-    for pid in outcome["pids"]:
-        records = [r for r in outcome["records"] if r["pid"] == pid]
-        lines = {(r["kernel"], r["impl"], r["path"], r["error"]) for r in records}
-        assert lines == {("dft_image", "fast", "I", None)}, pid
-        assert {r["entry"] for r in records} == set(ENTRIES), pid
-        # 2 shipped calls, and at least one call of each entry per run
-        assert len(records) >= len(SHIPPED) + 2 * 2 * len(PRODUCTS), pid
-    driver = [r for r in outcome["records"] if r["pid"] == outcome["driver"]]
-    assert {(r["path"], r["error"]) for r in driver} == {("I", None)}
+def test_every_call_executes_the_routed_engine(outcome):
+    """Per task (each worker's) and per run (the driver's), every trace line
+    names the routing rule's path, without a decline or an error."""
+    labels = [*SHIPPED, *(f"{p}-{w}" for p in PRODUCTS for w in ("true_w", "w_zeroed"))]
+    records = outcome["records"]
+    assert set(records) == {
+        *(f"worker{i}-{label}" for i in range(2) for label in labels),
+        *(f"driver-{label}" for label in labels if label not in SHIPPED),
+    }
+    for directory, lines in records.items():
+        where, _, label = directory.partition("-")
+        pid = (
+            outcome["driver"] if where == "driver" else outcome["pids"][int(where[6:])]
+        )
+        assert lines and {r["pid"] for r in lines} == {pid}, directory
+        expected = {("dft_image", "fast", _routed_path(label), None)}
+        paths = {(r["kernel"], r["impl"], r["path"], r["error"]) for r in lines}
+        assert paths == expected, directory
+        if label in SHIPPED:
+            assert len(lines) == 1, directory
+        else:  # at least one call of each entry per run
+            assert {r["entry"] for r in lines} == set(ENTRIES), directory
+    paths = {r["path"] for lines in records.values() for r in lines}
+    assert paths == {"I", "X"}
 
 
 def test_each_workers_products_are_the_drivers_bit_for_bit(outcome):
@@ -451,10 +616,24 @@ def test_each_workers_products_are_the_drivers_bit_for_bit(outcome):
             assert (done["w_max"] == 0.0) is run.endswith("w_zeroed"), run
 
 
-def test_with_w_zeroed_the_products_are_the_references(outcome):
+def test_with_w_zeroed_engine_ir_gives_the_references_products(outcome):
     assert sorted(outcome["reference"]) == ["continuum-w_zeroed", "cube-w_zeroed"]
+    assert outcome["engine_i"].keys() == outcome["reference"].keys()
     for run, reference in outcome["reference"].items():
-        assert outcome["fast"][run]["products"] == reference["products"], run
+        assert outcome["engine_i"][run]["products"] == reference["products"], run
+
+
+def test_with_w_zeroed_engine_xa_is_its_twin_and_within_its_bound(outcome):
+    """Every call of the driver's runs with w zeroed (recorded): engine XA,
+    its outputs ``xa_twin``'s bit for bit and within (1_X), the elements it
+    does not write kept; both entries, double and single precision."""
+    calls = outcome["xa_calls"]
+    assert {c["entry"] for c in calls} == set(ENTRIES)
+    assert {c["dtype"] for c in calls} >= {"complex128", "complex64"}
+    for call in calls:
+        assert call["path"] == "X" and call["samples"] > 0, call
+        assert call["twin_equal"] and call["untouched_kept"], call
+        assert call["excess_1x"] <= 1.0, call
 
 
 def test_shipped_misaligned_arrays_are_written_in_place(outcome):
