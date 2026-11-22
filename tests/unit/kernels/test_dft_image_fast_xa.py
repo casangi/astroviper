@@ -307,9 +307,9 @@ def test_each_folding_case_has_what_its_name_says(name):
     oracle = _oracle(name, True)
     if name == "wide_field_30_turns":
         assert 20.0 < oracle.T_w.max() <= 31.0
-    if name == "horizon_33x33":
+    if name.startswith("horizon_33x33"):
         r2 = l[:, None] ** 2 + m[None, :] ** 2
-        assert abs(r2.max() - 0.999) < 1e-12
+        assert abs(r2.max() - (0.99999 if name.endswith("deep") else 0.999)) < 1e-12
 
 
 def test_axis_classes_pair_opposite_values_in_index_order():
