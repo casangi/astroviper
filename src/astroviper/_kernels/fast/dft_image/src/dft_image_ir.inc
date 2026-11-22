@@ -546,3 +546,51 @@ void ir_block(const IrUnit& t, i64 first, i64 count) {
         ir_block_core<false>(t, first, count);
     }
 }
+
+// ------------------------------------------------------------ the geometry
+// The square root of each lane, correctly rounded (sqrt of the ISA: one
+// vsqrtpd, or two sqrtpd on the x86-64 baseline; std::sqrt per lane
+// elsewhere). Its argument here is 1 - r2 > 0 (the binding admits only
+// direction cosines with max l^2 + max m^2 < 1), where std::sqrt has the
+// same value and sets no errno.
+[[gnu::always_inline]] inline Vec sqrt_lanes(Vec x) {
+#if defined(__AVX__)
+    return __builtin_ia32_sqrtpd256(x);
+#elif defined(__SSE2__)
+    typedef double Half __attribute__((vector_size(16)));
+    const Half low = __builtin_ia32_sqrtpd(Half{x[0], x[1]});
+    const Half high = __builtin_ia32_sqrtpd(Half{x[2], x[3]});
+    return Vec{low[0], low[1], high[0], high[1]};
+#else
+    return Vec{std::sqrt(x[0]), std::sqrt(x[1]), std::sqrt(x[2]), std::sqrt(x[3])};
+#endif
+}
+
+// direction_n of the reference (cpp:165-171) for rows x n_m pixels, 4
+// columns at a time: r2 = l l + m m, n = sqrt(1 - r2), n - 1 = -r2 / (1 +
+// n), the same operations in the same order in every lane (no FMA).
+void direction_n_rows(const double* l, i64 rows, const double* m, i64 n_m, double* n,
+                      double* n_minus_one) {
+    for (i64 i = 0; i < rows; ++i) {
+        const double l2 = l[i] * l[i];
+        double* n_row = n + i * n_m;
+        double* n_minus_one_row = n_minus_one == nullptr ? nullptr : n_minus_one + i * n_m;
+        i64 j = 0;
+        for (; j + 4 <= n_m; j += 4) {
+            Vec mj;
+            __builtin_memcpy(&mj, m + j, sizeof mj);
+            const Vec r2 = splat(l2) + mj * mj;
+            const Vec nj = sqrt_lanes(splat(1.0) - r2);
+            __builtin_memcpy(n_row + j, &nj, sizeof nj);
+            if (n_minus_one_row != nullptr) {
+                const Vec nm1 = -r2 / (splat(1.0) + nj);
+                __builtin_memcpy(n_minus_one_row + j, &nm1, sizeof nm1);
+            }
+        }
+        for (; j < n_m; ++j) {
+            const double r2 = l2 + m[j] * m[j];
+            n_row[j] = std::sqrt(1.0 - r2);
+            if (n_minus_one_row != nullptr) n_minus_one_row[j] = -r2 / (1.0 + n_row[j]);
+        }
+    }
+}

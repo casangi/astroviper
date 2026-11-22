@@ -5,12 +5,13 @@
 //
 //   decide     pass 1 over the samples as the reference's collect_samples
 //              walks them (cpp:266-279): the kept samples per plane, and the
-//              checks of the domain (range, values); then the reference's
-//              tiles and their max |n - 1|, and the path. Nothing is written.
-//   allocate   the samples, the units, the geometry (n per pixel; m and
-//              n - 1 on the padded column grid), the scratch of every
-//              worker, and the team of workers (std::bad_alloc,
-//              std::system_error: declined).
+//              checks of the domain (range, values); then the geometry (every
+//              pixel's n; where a kept sample has w != 0, n - 1 and the
+//              reference's tiles' max |n - 1|), and the path. Nothing is
+//              written.
+//   allocate   the samples, the units, the padded column grid (m, and n - 1
+//              where a term reads it), the scratch of every worker, and the
+//              team of workers (std::bad_alloc, std::system_error: declined).
 //   pass 2     the reference's collect_samples (cpp:282-318), serial: the
 //              stored samples and the normalization (the first write).
 //   chains     per plane, which polarizations share a chain of sums and
@@ -63,13 +64,6 @@ Tiling tiling(i64 n_l, i64 n_m) {
     const i64 column_tiles = (n_m + kTileColumns - 1) / kTileColumns;
     return {(n_l + kTileRows - 1) / kTileRows, column_tiles,
             (n_m + column_tiles - 1) / column_tiles};
-}
-
-// direction_n of the reference (cpp:165-171).
-inline void direction_n(double l, double m, double& n, double& n_minus_one) {
-    const double r2 = l * l + m * m;
-    n = std::sqrt(1.0 - r2);
-    n_minus_one = -r2 / (1.0 + n);
 }
 
 i64 n_planes(const Call& call) {
@@ -183,40 +177,55 @@ Reason scan(const Call& call, i64* counts, double* min_two_pi_w) {
                                       : scan_entry<false>(call, counts, min_two_pi_w);
 }
 
-// max |n - 1| over each reference tile (exact and order-free: std::max), the
-// tile's columns walked without a division per pixel; with n and n_minus_one
-// (n_l n_m each, row-major), also every pixel's n and n - 1 as direction_n
-// forms them, so that a call forms them once (setup, bit-neutral).
-std::vector<double> tile_max(const Call& call, const Tiling& tiles, double* n = nullptr,
-                             double* n_minus_one = nullptr) {
-    std::vector<double> maxima(static_cast<std::size_t>(tiles.row_tiles * tiles.column_tiles),
-                               0.0);
+// The geometry of a call (setup, bit-neutral): max |n - 1| over each reference
+// tile (exact and order-free: std::max) and, into n and n_minus_one when they
+// are given (n_l n_m each, row-major), every pixel's n and n - 1, formed once
+// as direction_n forms them (cpp:165-171; routines.direction_n, row by row).
+// Without a kept sample with w != 0 (w_terms false) no term reads n - 1 or a
+// tile maximum: only n is formed (when given), and the maxima are empty.
+std::vector<double> tile_max(const Call& call, const Tiling& tiles, const Kernels& routines,
+                             bool w_terms, double* n, double* n_minus_one) {
+    std::vector<double> maxima;
+    if (!w_terms) {
+        if (n != nullptr) routines.direction_n(call.l, call.n_l, call.m, call.n_m, n, nullptr);
+        return maxima;
+    }
+    maxima.assign(static_cast<std::size_t>(tiles.row_tiles * tiles.column_tiles), 0.0);
+    std::vector<double> own_n, own_n_minus_one;  // one row, when the caller keeps none
+    if (n == nullptr) {
+        own_n.resize(static_cast<std::size_t>(call.n_m));
+        own_n_minus_one.resize(static_cast<std::size_t>(call.n_m));
+    }
     for (i64 i = 0; i < call.n_l; ++i) {
+        double* n_row = n == nullptr ? own_n.data() : n + i * call.n_m;
+        double* n_minus_one_row =
+            n == nullptr ? own_n_minus_one.data() : n_minus_one + i * call.n_m;
+        routines.direction_n(call.l + i, 1, call.m, call.n_m, n_row, n_minus_one_row);
         double* row_maxima = maxima.data() + (i / kTileRows) * tiles.column_tiles;
         for (i64 tile = 0; tile < tiles.column_tiles; ++tile) {
             const i64 j0 = tile * tiles.tile_columns;
             const i64 j1 = std::min(j0 + tiles.tile_columns, call.n_m);
             double maximum = row_maxima[tile];
-            for (i64 j = j0; j < j1; ++j) {
-                double n_ij, n_minus_one_ij;
-                direction_n(call.l[i], call.m[j], n_ij, n_minus_one_ij);
-                if (n != nullptr) {
-                    n[i * call.n_m + j] = n_ij;
-                    n_minus_one[i * call.n_m + j] = n_minus_one_ij;
-                }
-                maximum = std::max(maximum, std::abs(n_minus_one_ij));
-            }
+            for (i64 j = j0; j < j1; ++j) maximum = std::max(maximum, std::abs(n_minus_one_row[j]));
             row_maxima[tile] = maximum;
         }
     }
     return maxima;
 }
 
-// The decision, and for the caller the plane starts, the tile maxima and (when
-// n and n_minus_one are given) every pixel's n and n - 1.
-Decision decide_call(const Call& call, Engine engine, i64* plane_start,
-                     std::vector<double>* maxima_out, double* n = nullptr,
-                     double* n_minus_one = nullptr) {
+// What decide_call forms for run_call beside the decision: every pixel's n,
+// and n - 1 with the tile maxima where a term reads them (w_terms).
+struct Formed {
+    dft_fast::Buffer n, n_minus_one;
+    std::vector<double> maxima;
+    bool w_terms = false;
+};
+
+// The decision, and for the caller the plane starts and (formed given) the
+// geometry. fold: whether to count the axis classes for Decision::fold, which
+// only decide() reports (engine IR does not use it).
+Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Kernels& routines,
+                     Formed* formed, bool fold) {
     static_cast<void>(engine);  // stage 1 has one engine, IR
     Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
     if (call.n_l * call.n_m == 0) return d;  // n_m = 0: the reference's SIGFPE, kept
@@ -226,7 +235,21 @@ Decision decide_call(const Call& call, Engine engine, i64* plane_start,
     d.reason = scan(call, counts.data(), min_two_pi_w.data());
     if (d.reason != Reason::none) return d;
     const Tiling tiles = tiling(call.n_l, call.n_m);
-    std::vector<double> maxima = tile_max(call, tiles, n, n_minus_one);
+    // A kept sample with w != 0 (min |2 pi w| < +inf, as |w| < 2^50): else every
+    // term is on the reference's path 0 and no tile is a small-angle one (+inf
+    // times a maximum is never <= the bound).
+    bool w_terms = false;
+    for (i64 plane = 0; plane < planes; ++plane) {
+        w_terms = w_terms || (counts[plane + 1] > 0 &&
+                              min_two_pi_w[plane] < std::numeric_limits<double>::infinity());
+    }
+    double* n = nullptr;
+    double* n_minus_one = nullptr;
+    if (formed != nullptr) {
+        n = formed->n.get(call.n_l * call.n_m);
+        if (w_terms) n_minus_one = formed->n_minus_one.get(call.n_l * call.n_m);
+    }
+    std::vector<double> maxima = tile_max(call, tiles, routines, w_terms, n, n_minus_one);
     for (i64 plane = 0; plane < planes; ++plane) {
         if (counts[plane + 1] == 0) continue;
         ++d.planes_with_samples;
@@ -236,11 +259,17 @@ Decision decide_call(const Call& call, Engine engine, i64* plane_start,
     }
     for (i64 plane = 0; plane < planes; ++plane) counts[plane + 1] += counts[plane];
     d.n_samples = counts[planes];
-    d.fold = static_cast<double>(call.n_l * call.n_m) /
-             static_cast<double>(axis_classes(call.l, call.n_l) * axis_classes(call.m, call.n_m));
+    if (fold) {
+        d.fold = static_cast<double>(call.n_l * call.n_m) /
+                 static_cast<double>(axis_classes(call.l, call.n_l) *
+                                     axis_classes(call.m, call.n_m));
+    }
     d.path = Path::ir;
     if (plane_start != nullptr) std::copy(counts.begin(), counts.end(), plane_start);
-    if (maxima_out != nullptr) *maxima_out = std::move(maxima);
+    if (formed != nullptr) {
+        formed->maxima = std::move(maxima);
+        formed->w_terms = w_terms;
+    }
     return d;
 }
 
@@ -653,12 +682,12 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     const i64 block = knobs.block > 0 ? knobs.block : kMaxBlock;
     // Everything that can fail, before the first write.
     std::vector<i64> plane_start, cursor;
-    std::vector<double> maxima, scale;
-    // the samples (fill zeroes the values it does not set) and every pixel's
-    // n and n - 1 (formed once, by decide_call), not value-initialized
-    dft_fast::Buffer u_buffer, v_buffer, w_buffer, values_buffer, n_buffer, nm1_buffer;
+    std::vector<double> scale;
+    // the samples (fill zeroes the values it does not set) and the geometry
+    // (formed once, by decide_call), not value-initialized
+    dft_fast::Buffer u_buffer, v_buffer, w_buffer, values_buffer;
+    Formed formed;
     double *u = nullptr, *v = nullptr, *w = nullptr, *values = nullptr;
-    double *n = nullptr, *nm1 = nullptr;
     dft_fast::Buffer m_grid, nm1_grid;
     double* m_pad = nullptr;
     double* nm1_pad = nullptr;
@@ -673,9 +702,8 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     i64 band = 4, max_vectors = 0, max_tiles = 0;
     try {
         plane_start.resize(static_cast<std::size_t>(planes + 1));
-        n = n_buffer.get(call.n_l * call.n_m);
-        nm1 = nm1_buffer.get(call.n_l * call.n_m);
-        const Decision d = decide_call(call, engine, plane_start.data(), &maxima, n, nm1);
+        const Decision d =
+            decide_call(call, engine, plane_start.data(), routines, &formed, false);
         if (d.path == Path::declined) return Path::declined;  // n_l n_m = 0 among them
         tiles = tiling(call.n_l, call.n_m);
         u = u_buffer.get(d.n_samples);
@@ -705,11 +733,11 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
             }
         }
         if (!units.empty()) {
-            // The geometry of the part's rows on the padded grid: m, and n - 1
-            // copied from decide_call's (n per pixel is decide_call's too).
+            // The geometry of the part's rows on the padded grid: m, and (where
+            // a term reads it) n - 1 copied from decide_call's (n per pixel is
+            // decide_call's too).
             const i64 grid_stride = 4 * g.vectors;
             m_pad = m_grid.get(grid_stride);
-            nm1_pad = nm1_grid.get(call.n_l * grid_stride);
             vector_tile.resize(static_cast<std::size_t>(g.vectors));
             vector_last_lane.resize(static_cast<std::size_t>(g.vectors));
             for (const Range& range : ranges) {
@@ -725,13 +753,17 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                     m_pad[4 * q + lane] = call.m[g.column[q] + std::min(lane, g.lanes[q] - 1)];
                 }
             }
-            for (i64 i = part.row_begin; i < part.row_end; ++i) {
-                const double* nm1_pixels = nm1 + i * call.n_m;
-                double* nm1_row = nm1_pad + i * grid_stride;
-                for (i64 q = 0; q < g.vectors; ++q) {
-                    for (i64 lane = 0; lane < 4; ++lane) {
-                        nm1_row[4 * q + lane] =
-                            nm1_pixels[g.column[q] + std::min(lane, g.lanes[q] - 1)];
+            if (formed.w_terms) {
+                const double* nm1 = formed.n_minus_one.get(0);
+                nm1_pad = nm1_grid.get(call.n_l * grid_stride);
+                for (i64 i = part.row_begin; i < part.row_end; ++i) {
+                    const double* nm1_pixels = nm1 + i * call.n_m;
+                    double* nm1_row = nm1_pad + i * grid_stride;
+                    for (i64 q = 0; q < g.vectors; ++q) {
+                        for (i64 lane = 0; lane < 4; ++lane) {
+                            nm1_row[4 * q + lane] =
+                                nm1_pixels[g.column[q] + std::min(lane, g.lanes[q] - 1)];
+                        }
                     }
                 }
             }
@@ -739,7 +771,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         const int workers =
             dft_fast::resolve_threads(call.threads, static_cast<i64>(units.size()));
         scratch.resize(static_cast<std::size_t>(workers));
-        const i64 sums = call.n_pol * band * 4 * max_vectors;
+        const i64 sum_count = call.n_pol * band * 4 * max_vectors;  // per worker
         for (Scratch& s : scratch) {
             if (units.empty()) break;
             s.row_turns.get(band * kMaxBlock);
@@ -748,11 +780,13 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
             s.column_turns.get(max_vectors * kMaxBlock * 4);
             s.column_cos.get(max_vectors * kMaxBlock * 4);
             s.column_sin.get(max_vectors * kMaxBlock * 4);
-            s.stage.get(kMaxBlock * 8);
-            bytes(s.paths, kMaxBlock * ((band + 3) / 4) * max_tiles);
+            if (formed.w_terms) {  // stage P and stage A, for the blocks with w != 0
+                s.stage.get(kMaxBlock * 8);
+                bytes(s.paths, kMaxBlock * ((band + 3) / 4) * max_tiles);
+            }
             bytes(s.phasors, kMaxBlock);
-            s.acc_re.get(sums);
-            if (complex_image) s.acc_im.get(sums);
+            s.acc_re.get(sum_count);
+            if (complex_image) s.acc_im.get(sum_count);
         }
         team = std::make_unique<dft_fast::Team>(workers);
     } catch (const std::bad_alloc&) {
@@ -767,6 +801,8 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     if (units.empty()) return Path::ir;
     find_chains(call, plane_start.data(), values, components, knobs.share_chains, chains);
     const i64 grid_stride = 4 * g.vectors;
+    const double* n = formed.n.get(0);
+    const double* maxima = formed.w_terms ? formed.maxima.data() : nullptr;
     team->run(static_cast<i64>(units.size()), [&](int worker, i64 item) {
         const Unit& unit = units[static_cast<std::size_t>(item)];
         const Range& range = ranges[unit.range];
@@ -775,6 +811,9 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         const i64 vectors = range.end - range.begin;
         const i64 k0 = plane_start[unit.plane], k1 = plane_start[unit.plane + 1];
         const i64 n_chains = chains.count[unit.plane];
+        // without a w != 0 sample every block takes the fused kernel, which
+        // reads neither n - 1, the tile maxima, the paths nor the stage
+        const bool w_terms = formed.w_terms;
         const IrUnit view{u + k0,
                           v + k0,
                           w + k0,
@@ -789,11 +828,12 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                           rows,
                           vectors,
                           m_pad + 4 * range.begin,
-                          nm1_pad + unit.row_begin * grid_stride +
-                              4 * range.begin,
+                          w_terms ? nm1_pad + unit.row_begin * grid_stride + 4 * range.begin
+                                  : nullptr,
                           grid_stride,
-                          maxima.data() + (unit.row_begin / kTileRows) * tiles.column_tiles +
-                              range.first_tile,
+                          w_terms ? maxima + (unit.row_begin / kTileRows) * tiles.column_tiles +
+                                        range.first_tile
+                                  : nullptr,
                           tiles.column_tiles,
                           range.tiles,
                           vector_tile.data() + range.begin,
@@ -804,8 +844,9 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                           s.column_turns.get(max_vectors * kMaxBlock * 4),
                           s.column_cos.get(max_vectors * kMaxBlock * 4),
                           s.column_sin.get(max_vectors * kMaxBlock * 4),
-                          s.stage.get(kMaxBlock * 8),
-                          bytes(s.paths, kMaxBlock * ((band + 3) / 4) * max_tiles),
+                          w_terms ? s.stage.get(kMaxBlock * 8) : nullptr,
+                          w_terms ? bytes(s.paths, kMaxBlock * ((band + 3) / 4) * max_tiles)
+                                  : nullptr,
                           bytes(s.phasors, kMaxBlock),
                           s.acc_re.get(call.n_pol * band * 4 * max_vectors),
                           complex_image ? s.acc_im.get(call.n_pol * band * 4 * max_vectors)
@@ -825,7 +866,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
 
 Decision decide(const Call& call, Engine engine, i64* plane_start) {
     try {
-        return decide_call(call, engine, plane_start, nullptr);
+        return decide_call(call, engine, plane_start, kernels(Isa::generic), nullptr, true);
     } catch (const std::bad_alloc&) {
         return {Path::declined, Reason::resources, 0, 0, 0, 0.0};
     }

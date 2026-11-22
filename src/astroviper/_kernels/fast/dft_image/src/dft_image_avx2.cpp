@@ -23,7 +23,7 @@ namespace {
 }  // namespace
 
 dft_image_fast::Kernels dft_image_fast::avx2_kernels() {
-    return {"avx2", cos_sin_turns_lanes, core_turns_lanes, ir_block};
+    return {"avx2", cos_sin_turns_lanes, core_turns_lanes, ir_block, direction_n_rows};
 }
 
 #endif  // defined(DFT_IMAGE_FAST_AVX2)

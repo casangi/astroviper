@@ -242,6 +242,13 @@ struct Kernels {
     // operations, in sample order; first == 0 sets the sums to its terms
     // added to +0 (the sums are not read).
     void (*ir_block)(const IrUnit& unit, i64 first, i64 count);
+
+    // Every pixel's n = sqrt(1 - r2) and, unless n_minus_one is null, n - 1 =
+    // -r2 / (1 + n), r2 = l l + m m, of rows x n_m pixels (row-major), as the
+    // reference's direction_n forms them (cpp:165-171): each lane the
+    // correctly rounded scalar operation.
+    void (*direction_n)(const double* l, i64 rows, const double* m, i64 n_m, double* n,
+                        double* n_minus_one);
 };
 
 // The AVX2 routines exist where the build adds the AVX2 unit (AV_HAVE_AVX2)
