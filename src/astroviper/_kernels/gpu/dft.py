@@ -38,19 +38,43 @@ runs the calls it declines). Without the fast extension (not built), every
 call writes the reference's bytes: the calls the GPU takes run on the GPU
 (w = 0 ones too), the others on the reference, and a warning is logged once.
 
+Sharing (INTEGRATION P1). A call on the GPU may give its last rows to the
+CPU, which computes them meanwhile, in a worker thread, by the fast
+extension's own ``dft_predict`` on views of the call's arrays (it releases
+the GIL), at the call's threads. The share is the rows of the flattened
+n_time x n_baseline axis from some row on when every used row maps to one
+model time (the share's ``time_map`` is that time), else whole times from
+some time on. It runs only when ``decide()`` gives it the call's path,
+``"B"``, and, on every plane where it has samples, the call's engine,
+``"R"``: then each of its samples has engine R's bits, which are the GPU's
+(a share made only of w = 0 rows could take S, whose bits are not). So no
+byte depends on the share; it only changes the time. A share that the
+extension declines when it runs (it could not allocate its buffers) is
+computed by the GPU after its own rows.
+
 Paths (the trace line of each call, ``report_path("dft", path, ...)``)
 -------------------------------------------------------------------------
 ``"gpu"``
     The GPU ran the call. Its fields: ``variant`` (the cos/sin variant and
     the products' mask that ran the most samples, ``"g1,emu0"`` or
     ``"g2,emu0"``), ``samples`` (the call's), ``pixels`` (the kept pixels,
-    summed over the planes), ``planes`` (those with samples), ``chains`` (per
-    plane), ``bands`` (of the image, in whole rows), ``launches``, ``init_s``
-    (the device's set-up and the time the call spent compiling or loading
-    kernels), ``device_s`` (from each block's upload to its sums, summed: it
-    includes the host's packing of the bands, which overlaps the device's
-    work), ``host_s`` (the host's scaling, packing and writing) and
-    ``versions`` (CUDA driver, runtime and NVRTC).
+    summed over the planes the GPU computed), ``planes`` (those the GPU
+    computed samples of), ``chains`` (per such plane), ``bands`` (of the
+    image, in whole rows), ``launches``, ``init_s`` (the device's set-up and
+    the time the call spent compiling or loading kernels), ``device_s``
+    (from each block's upload to its sums, summed: it includes the host's
+    packing of the bands, which overlaps the device's work), ``host_s`` (the
+    host's scaling, packing and writing), ``versions`` (CUDA driver, runtime
+    and NVRTC), ``device_bytes`` (the device memory the call needs, which
+    the fit check compared with what it may use), and its share:
+    ``cpu_rows`` (rows of the flattened n_time x n_baseline axis given to
+    the CPU, 0 without a share), ``cpu_share`` (their fraction of the
+    rows), ``cpu_s`` (the share's wall time), ``cpu_path`` (what the share
+    returned: ``"B"``, or ``"declined"``; None without a share or when it
+    raised), ``share_refused`` (the share's path, or its engine on a plane
+    where it has samples, when ``decide()`` gave it another than the call's;
+    else None) and ``cpu_share_declined`` (the share declined and the GPU
+    computed its rows).
 ``"S"``, ``"B"``
     ``dft=fast`` ran it, on its own path, as ``dft=fast`` would.
 ``"routed"``
@@ -77,6 +101,11 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         referenced polarizations, bitwise-equal planes merged);
     ``"device_busy"``
         another call held the device;
+    ``"fit"``
+        the device memory the call needs (its largest band of kept pixels,
+        twice, and its largest block of samples and sums) is more than it
+        may use, even after the device's caches were dropped; nothing was
+        written;
     ``"arguments"``, ``"types"``, ``"shapes"``, ``"overlap"``, ``"maps"``, ``"lm"``
         the call is one that ``dft=fast`` takes but this module's mirror of
         its binding does not (an array subclass, a threads value of another
@@ -99,15 +128,43 @@ Options (:func:`bind`)
     n_l n_m is tested first, so that small calls cost no pass over their
     samples (nor ``decide()``).
 ``gpu_memory_limit``
-    The most device memory a call may use: a byte count > 0 or ``"<p>%"``
-    (0 < p <= 100) of the device's memory. ``None``: no limit beyond CuPy's
-    pool limit.
+    The most device memory a call may use, counting what CuPy's memory pool
+    of the process already holds: a byte count > 0 or ``"<p>%"`` (0 < p <=
+    100) of the device's memory; a call that does not fit runs on the CPU
+    (``"fit"``). ``None``: no limit beyond CuPy's pool limit.
 
 Private options, for tests and benchmarks only (no byte depends on them):
 ``_variant`` (``"auto"``, ``"g1"`` or ``"g2"`` with an optional
 ``",emu<mask>"``; only mask 0 is built yet: the cos/sin variant and the
-products formed on the integer pipe) and ``_cpu_isa`` (``"best"`` or
-``"generic"``: the instruction set of the CPU routes).
+products formed on the integer pipe), ``_share`` (``"auto"``, ``"off"``, or
+the GPU's fraction f of the rows in [0, 1]: the CPU's share is the last
+N - round(f N) units, N the units (rows or times); ``"auto"`` shares when
+the CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
+[0.1, 0.9] and each part takes at least 0.2 s at its rate, R_cpu(T) being
+engine R's estimated rate per thread times the call's threads and R_gpu the
+GPU's estimate at the call's samples per plane, both scaled by the walls of
+the last shared call of the same largest chain count and kind),
+``_cpu_isa`` (``"best"`` or ``"generic"``: the instruction set of the CPU
+routes) and ``_fail_plane`` (k: the GPU's k-th plane with samples, 1 the
+first, fails at its first launch).
+
+Errors are not retried on the CPU. ``RuntimeError`` when CuPy or a usable
+device is missing, the process was forked after its parent opened the
+device, a kernel cannot be compiled, CUDA fails (``"dft=gpu: CUDA error:
+..."``, or ``"dft=gpu: out of device memory: ..."``) or a launch fails, and,
+after the GPU's part, when the CPU's share raised. The exception carries
+``samples_written``, the samples the GPU wrote before the failure (its
+planes with samples in order, each in blocks of rows x channels: those
+written hold the reference's bytes, the later ones are untouched), and a
+note that says so and what the CPU's share wrote.
+
+Memory (GD4 §8). Device: the call's largest band of kept pixels (their l,
+m, n - 1 and values, twice: the band being computed and the next one) and
+its largest block of samples (u, v, w) and sums, checked before anything is
+written; the pool's cached blocks are freed at the end of every call, and
+an exception that a caller keeps holds no device memory. Host: two bands
+with their temporaries and a block's samples, independent of the number of
+planes.
 """
 
 import functools
@@ -118,6 +175,7 @@ import math
 import operator
 import os
 import re
+import threading
 import time
 from typing import NamedTuple
 
@@ -143,13 +201,14 @@ KERNEL = "dft"
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 #: The reasons of a routed call (and ``_runtime.DEVICE_BUSY``, and the
 #: mirror's reasons of a call that dft=fast takes and the mirror does not).
-FLOOR, FILL, EMPTY, RANGE, VALUES, CHAINS = (
+FLOOR, FILL, EMPTY, RANGE, VALUES, CHAINS, FIT = (
     "floor",
     "fill",
     "empty",
     "range",
     "values",
     "chains",
+    "fit",
 )
 #: The reasons of a declined call beside the mirror's: the fast extension
 #: declined the call (at its decision, or at run time for lack of resources).
@@ -215,6 +274,28 @@ _G2_PER_SM = 64
 #: The host's poll of the device's events (a blocking synchronize would spin
 #: a core), in seconds.
 _POLL_S = 0.002
+#: CuPy's memory pool rounds every allocation up to a multiple of this.
+_POOL_ROUNDING = 512
+
+#: The "auto" share (INTEGRATION P1, GD4 §6.5), timing only: engine R's rate
+#: per CPU thread (terms/s, E from L3 G9's M: 0.758-0.764 G at 1 thread,
+#: 4.38-4.53 G at 6), the GPU's rate by samples per plane on 82
+#: multiprocessors (GD4 J §1.3, M on the RTX 3090; interpolated linearly in
+#: log(n), constant beyond the ends), the bounds of the CPU's fraction of the
+#: two rates, and the least seconds of each part at its rate.
+_CPU_RATE_R = 0.75e9
+_GPU_RATE = (
+    (1024, 1.45e9),
+    (2624, 3.72e9),
+    (5248, 5.09e9),
+    (10496, 6.21e9),
+    (20992, 6.47e9),
+    (70140, 6.19e9),
+)
+_SHARE_BOUNDS = (0.1, 0.9)
+_SHARE_MIN_S = 0.2
+#: The clock of the shares' walls (which calibrate the "auto" share's rates).
+_clock = time.perf_counter
 
 _logger = logging.getLogger("astroviper.kernels")
 
@@ -227,7 +308,9 @@ class _Options(NamedTuple):
     limit: tuple | None  # None, ("bytes", n) or ("fraction", f)
     var: int | None  # the cos/sin variant forced (1, 2), or None: auto
     emu: int | None  # the EMU mask forced, or None: auto
+    share: object  # "auto", "off" or the GPU's fraction of the rows
     cpu_isa: str
+    fail_plane: int | None
 
 
 def _limit(value):
@@ -265,7 +348,24 @@ def _count(name, value, minimum, what):
     return int(value)
 
 
-def _options(gpu_min_size, gpu_memory_limit, variant, cpu_isa):
+def _share_option(share):
+    """``share``: ``"auto"``, ``"off"``, or the GPU's fraction of the rows as
+    a float in [0, 1] (an int or a float; bool refused)."""
+    if isinstance(share, str) and share in ("auto", "off"):
+        return share
+    if (
+        type(share) is bool
+        or not isinstance(share, int | float)
+        or not 0.0 <= share <= 1.0  # NaN fails too
+    ):
+        raise ValueError(
+            f"_share={share!r}: expected 'auto', 'off' or the GPU's fraction of "
+            "the rows, in [0, 1]"
+        )
+    return float(share)
+
+
+def _options(gpu_min_size, gpu_memory_limit, variant, share, cpu_isa, fail_plane):
     # params: _runtime.bind_options(...) with unit="term count" (D-D4) and _switch.memory_limit at the merge
     min_size = _count("gpu_min_size", gpu_min_size, 0, "a term count >= 0")
     limit = _limit(gpu_memory_limit)
@@ -286,11 +386,17 @@ def _options(gpu_min_size, gpu_memory_limit, variant, cpu_isa):
             "CPU) or 'generic' (the baseline routines)"
         )
     return _Options(
-        DEFAULT_MIN_SIZE if min_size is None else min_size, limit, var, emu, cpu_isa
+        DEFAULT_MIN_SIZE if min_size is None else min_size,
+        limit,
+        var,
+        emu,
+        _share_option(share),
+        cpu_isa,
+        _count("_fail_plane", fail_plane, 1, "a plane position >= 1"),
     )
 
 
-_DEFAULT = _options(None, None, "auto", "best")
+_DEFAULT = _options(None, None, "auto", "auto", "best", None)
 
 
 def dft_predict(*args, **kwargs):
@@ -310,7 +416,9 @@ def bind(
     gpu_min_size=None,
     gpu_memory_limit=None,
     _variant="auto",
+    _share="auto",
     _cpu_isa="best",
+    _fail_plane=None,
 ):
     """Entry ``entry`` of this module with its options.
 
@@ -324,8 +432,9 @@ def bind(
         ``DEFAULT_MIN_SIZE``.
     gpu_memory_limit : int, str or None
         The most device memory a call may use (a byte count > 0 or ``"<p>%"``
-        of the device's memory). None: no limit but CuPy's.
-    _variant, _cpu_isa
+        of the device's memory); a call that does not fit runs on the CPU.
+        None: no limit but CuPy's.
+    _variant, _share, _cpu_isa, _fail_plane
         Private options for tests and benchmarks (see the module docstring).
 
     Returns
@@ -342,7 +451,9 @@ def bind(
     """
     if entry != "dft_predict":
         raise ValueError(f"{entry!r} is not an entry of {__name__}: dft_predict")
-    options = _options(gpu_min_size, gpu_memory_limit, _variant, _cpu_isa)
+    options = _options(
+        gpu_min_size, gpu_memory_limit, _variant, _share, _cpu_isa, _fail_plane
+    )
     if options.cpu_isa == "generic":
         # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict and decide at the merge (WAVE2 §1.5 #4) and drop this check
         fast = _fast_ext()
@@ -793,8 +904,17 @@ def _fast(fast, args, kwargs):
 # ---------------------------------------------------------------------------------------------- the GPU
 def _on_gpu(fast, call, plan, chains, options, args, kwargs):
     """Run the call on the GPU and return None, or return the reason the CPU
-    runs it (``_runtime.DEVICE_BUSY``: another call holds the device)."""
-    device = _runtime.require_device()
+    runs it (``_runtime.DEVICE_BUSY``: another call holds the device;
+    ``"fit"``: it needs more device memory than it may use). Raises
+    ``RuntimeError`` (with ``samples_written`` 0 and a note) when CuPy or a
+    usable device is missing or the process was forked after its parent
+    opened the device: no CPU retry."""
+    try:
+        device = _runtime.require_device()
+    except RuntimeError as e:
+        e.samples_written = 0
+        e.add_note(_NOTHING_WRITTEN)
+        raise
     with _runtime.claim(device, KERNEL) as held:
         if not held:
             return _runtime.DEVICE_BUSY
@@ -830,6 +950,20 @@ def _scaled(call, rows, chans):
     return np.multiply(uvw[:, None, :], scale[None, :, None]).reshape(-1, 3)
 
 
+def _kept(values, chains, r0, r1):
+    """The kept pixels of the image rows [r0, r1) of a model plane (see
+    :func:`_pack_band`), as a flat mask in row-major order."""
+    kept = np.zeros((r1 - r0) * values.shape[2], bool)
+    for pol in chains.chains:
+        x = values[pol, r0:r1].reshape(-1)
+        if x.dtype.kind == "c":
+            kept |= x.real != 0
+            kept |= x.imag != 0
+        else:
+            kept |= x != 0
+    return kept
+
+
 def _pack_band(call, values, chains, r0, r1):
     """The kept pixels of the image rows [r0, r1) of a model plane
     (``values``: its m_pol x n_l x n_m values) and their values, on the host,
@@ -850,15 +984,7 @@ def _pack_band(call, values, chains, r0, r1):
     chain, model / n = RN(x / n), x the exact double of the value (its real
     part, and its imaginary part for complex chains)."""
     n_m = values.shape[2]
-    kept = np.zeros((r1 - r0) * n_m, bool)
-    for pol in chains.chains:
-        x = values[pol, r0:r1].reshape(-1)
-        if x.dtype.kind == "c":
-            kept |= x.real != 0
-            kept |= x.imag != 0
-        else:
-            kept |= x != 0
-    index = np.flatnonzero(kept)
+    index = np.flatnonzero(_kept(values, chains, r0, r1))
     l = call.l[r0 + index // n_m]
     m = call.m[index % n_m]
     r2 = np.add(np.multiply(l, l), np.multiply(m, m))
@@ -901,10 +1027,11 @@ def _write(vis, rows, chans, chain_of, sums):
             vis[rows[keep], chans[keep], p] = value[keep]
 
 
-def _launch(kernel, grid, threads, args):
-    """One launch of ``kernel`` on the current stream (a module function, so
-    that tests can make a launch fail)."""
-    kernel((grid,), (threads,), args)
+def _launch(kernel, grid, block, args):
+    """One launch of ``kernel``, ``grid`` blocks of ``block`` threads, on the
+    current stream (a module function, so that tests can make a launch
+    fail)."""
+    kernel((grid,), (block,), args)
 
 
 def _wait(event):
@@ -948,17 +1075,303 @@ class _Slot:
         self.event.record(stream)
 
 
+# ---------------------------------------------------------------------------------------------- fit (GD4 §8)
+def _rounded(*sizes):
+    """The bytes that CuPy's pool holds for allocations of ``sizes`` bytes."""
+    unit = _POOL_ROUNDING
+    return sum(-(-int(s) // unit) * unit for s in sizes)
+
+
+def _need(call, plan, chains, bands):
+    """The device bytes of the call's largest band and sample block (GD4 §8),
+    each allocation rounded as CuPy's pool rounds it: the two upload buffers
+    (:class:`_Slot`) of the largest band's kept pixels, 8 (3 + c NC) bytes a
+    pixel (its l, m and n - 1 and the values of its NC chains, c = 2 for
+    complex chains, else 1), and the largest block's samples (u, v and w, 24
+    bytes each) and sums (16 NC bytes each), c, NC and the blocks those of
+    each plane with samples: 2 B f (24 + 8 c NC) + (24 + 16 NC) S, B f the
+    kept pixels of a band and S = min(_S_BLK, a plane's samples)."""
+    m_chan = call.model.shape[1]
+    band = block = 0
+    for p, plane in zip(plan.planes, chains, strict=True):
+        values = call.model[p // m_chan, p % m_chan]
+        nc = len(plane.chains)
+        per_pixel = 8 * (3 + nc * (2 if plane.cplx else 1))
+        kept = max(
+            (int(np.count_nonzero(_kept(values, plane, r0, r1))) for r0, r1 in bands),
+            default=0,
+        )
+        band = max(band, _rounded(per_pixel * kept))
+        samples = min(_S_BLK, plan.samples[p])
+        block = max(block, _rounded(24 * samples, 16 * nc * samples))
+    return 2 * band + block
+
+
+def _available(device, limit):
+    """``(bytes, cap)``: the device memory a call can still allocate (the
+    device's free memory and the pool's free blocks), within ``cap``, the
+    smaller of CuPy's pool limit and ``limit`` (``gpu_memory_limit``'s; 0:
+    no cap), less what the pool already holds."""
+    # params: Device.available(limit) at the merge
+    free, total = device.cp.cuda.runtime.memGetInfo()
+    pool = device.pool
+    available = free + pool.free_bytes()
+    cap = pool.get_limit()
+    if limit is not None:
+        kind, value = limit
+        option = value if kind == "bytes" else max(1, int(value * total))
+        cap = min(cap, option) if cap else option
+    if cap:
+        available = min(available, cap - pool.used_bytes())
+    return max(available, 0), cap
+
+
+def _fits(device, limit, need):
+    """Whether ``need`` bytes fit the device memory a call may use; when they
+    do not at first, after the device's caches are dropped
+    (``Device.reclaim``)."""
+    if need <= _available(device, limit)[0]:
+        return True
+    device.reclaim()
+    return need <= _available(device, limit)[0]
+
+
+# ---------------------------------------------------------------------------------------------- sharing (P1)
+def _interpolate(table, x):
+    """``table``'s rate at ``x``, linear in log(x) between its points and
+    constant beyond them."""
+    xs = [math.log(p) for p, _ in table]
+    ys = [r for _, r in table]
+    t = math.log(max(x, 1))
+    if t <= xs[0]:
+        return ys[0]
+    for k in range(1, len(xs)):
+        if t <= xs[k]:
+            return ys[k - 1] + (ys[k] - ys[k - 1]) * (t - xs[k - 1]) / (
+                xs[k] - xs[k - 1]
+            )
+    return ys[-1]
+
+
+def _gpu_rate(samples):
+    """The GPU's estimated rate (terms/s) at ``samples`` per plane, on 82
+    multiprocessors (:data:`_GPU_RATE`)."""
+    return _interpolate(_GPU_RATE, samples)
+
+
+def _rates(device, plan):
+    """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimate at the call's
+    samples per plane with samples, scaled by the device's multiprocessors,
+    and engine R's at the call's threads T (at most the cores)."""
+    per_plane = plan.total / max(len(plan.planes), 1)
+    threads = min(plan.threads, os.cpu_count() or 1)
+    return _gpu_rate(per_plane) * device.sm_count / 82, _CPU_RATE_R * threads
+
+
+def _gpu_units(share, units, terms, rates, factors=(1.0, 1.0)):
+    """g: the GPU computes the first units [0, g) of a call of ``units``
+    units (rows or times, :func:`_unit`) and ``terms`` terms, and the CPU's
+    share is the units [g, units) (none at g = units).
+
+    ``share`` ``"off"``: no share; the GPU's fraction f in [0, 1]: g =
+    round(f units) (ties to even); ``"auto"``: with the rates ``(R_gpu,
+    R_cpu)`` times their calibration ``factors``, the CPU's fraction f_cpu =
+    R_cpu / (R_cpu + R_gpu) must lie in :data:`_SHARE_BOUNDS`; then g =
+    round((1 - f_cpu) units), with at least one unit on each side, and each
+    part must take at least :data:`_SHARE_MIN_S` seconds at its rate (on its
+    fraction of the units of the terms); else no share. Timing only: no byte
+    depends on g."""
+    if share == "off":
+        return units
+    if share != "auto":
+        return min(units, round(share * units))
+    r_gpu, r_cpu = rates[0] * factors[0], rates[1] * factors[1]
+    if not (r_gpu > 0.0 and r_cpu > 0.0):  # NaN fails too
+        return units
+    f = r_cpu / (r_cpu + r_gpu)
+    low, high = _SHARE_BOUNDS
+    if not low <= f <= high:
+        return units
+    g = round((1.0 - f) * units)
+    if not 0 < g < units:
+        return units
+    gpu_s = terms * g / units / r_gpu
+    cpu_s = terms * (units - g) / units / r_cpu
+    if min(gpu_s, cpu_s) < _SHARE_MIN_S:
+        return units
+    return g
+
+
+def _calibrated(rates, gpu_terms, gpu_s, cpu_terms, cpu_s):
+    """The calibration factors ``(GPU, CPU)`` of a shared call's walls: each
+    part's measured rate (its terms over its wall) over its estimate in
+    ``rates`` (:func:`_rates`); None when a part has no terms or a wall is
+    shorter than :data:`_SHARE_MIN_S` (no measure of a rate)."""
+    if not (gpu_terms > 0 and cpu_terms > 0):
+        return None
+    if not (gpu_s >= _SHARE_MIN_S and cpu_s >= _SHARE_MIN_S):
+        return None
+    return gpu_terms / gpu_s / rates[0], cpu_terms / cpu_s / rates[1]
+
+
+class _Calibration:
+    """The factors of the "auto" share's rates by the call's kind (its
+    largest chain count, and whether a chain is complex), from the walls of
+    the last shared call of that kind: process state under a lock (timing
+    only)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.factors = {}
+
+    def get(self, key):
+        with self.lock:
+            return self.factors.get(key, (1.0, 1.0))
+
+    def set(self, key, factors):
+        with self.lock:
+            self.factors[key] = factors
+
+
+_calibration = _Calibration()
+
+
+def _kind(chains):
+    """The calibration key of a call (its planes' :class:`_Chains`): its
+    largest chain count, and whether a chain is complex."""
+    return max(len(c.chains) for c in chains), any(c.cplx for c in chains)
+
+
+def _unit(call, plan):
+    """The units of a call's share, ``(units, rows, t)``: when every used row
+    maps to one model time t, the rows of the flattened n_time x n_baseline
+    axis (1 row a unit); else whole times (n_baseline rows a unit, t
+    None)."""
+    n_time, n_baseline = plan.used.shape
+    times = call.time_map[plan.used.any(axis=1)]
+    if times.size and bool(np.all(times == times[0])):
+        return n_time * n_baseline, 1, int(times[0])
+    return n_time, n_baseline, None
+
+
+def _share_arguments(call, unit, g):
+    """The keyword arguments of the share of the units [g, units) (``unit``:
+    :func:`_unit`): the call's, but for views of its vis_data and uvw from
+    that unit on and its time_map's (the flattened rows of one model time t
+    as one time, ``time_map=[t]``; or whole times)."""
+    _, rows, t = unit
+    if rows == 1:
+        n_time, n_baseline, n_chan, n_pol = call.vis.shape
+        n = n_time * n_baseline
+        vis = call.vis.reshape(1, n, n_chan, n_pol)[:, g:]
+        uvw = call.uvw.reshape(1, n, 3)[:, g:]
+        time_map = np.array([t], np.int64)
+    else:
+        vis, uvw, time_map = call.vis[g:], call.uvw[g:], call.time_map[g:]
+    return {
+        "model": call.model,
+        "vis_data": vis,
+        "uvw": uvw,
+        "frequency_coord": call.frequency,
+        "frequency_map": call.frequency_map,
+        "time_map": time_map,
+        "pol_map": call.pol_map,
+        "l": call.l,
+        "m": call.m,
+        "processing_function_threads": call.threads,
+    }
+
+
+class _Share:
+    """The CPU's share of a call on the GPU (INTEGRATION P1, GD4 §6.5): the
+    rows [split, end) of the flattened n_time x n_baseline axis, run by the
+    fast extension's own ``dft_predict`` on views of the call's arrays
+    (``kwargs``) in a worker thread, while the GPU computes the rows
+    [0, split); the extension releases the GIL."""
+
+    def __init__(self, fast, split, end, kwargs):
+        self.fast, self.split, self.end, self.kwargs = fast, split, end, kwargs
+        self.thread = None
+        self.path = self.error = None
+        self.seconds = 0.0
+
+    def start(self):
+        thread = threading.Thread(target=self._run, name="dft=gpu CPU share")
+        thread.start()
+        self.thread = thread
+
+    def _run(self):
+        # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
+        t0 = _clock()
+        try:
+            self.path = self.fast.dft_predict(**self.kwargs)
+        except BaseException as e:  # raised after the GPU's part
+            self.error = e
+        self.seconds = _clock() - t0
+
+    def join(self):
+        if self.thread is not None:
+            self.thread.join()
+
+
+def _share(fast, device, call, plan, chains, options, stats):
+    """The CPU's share of a call that the GPU runs (:class:`_Share`, not yet
+    started), or None: the GPU computes every row. Only with the fast
+    extension. A share runs only when ``decide()`` gives it the call's path,
+    ``"B"``, and, on every plane where it has samples, the call's engine,
+    ``"R"`` (INTEGRATION P1, the rule of ``fast/dft/__init__.py``); else
+    ``stats["share_refused"]`` is its path or that engine."""
+    if fast is None or options.share == "off":
+        return None
+    unit = _unit(call, plan)
+    units, rows, _ = unit
+    factors = _calibration.get(_kind(chains))
+    g = _gpu_units(options.share, units, plan.terms, _rates(device, plan), factors)
+    if g >= units:
+        return None
+    kwargs = _share_arguments(call, unit, g)
+    # params: pass isa=_cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
+    path, engines = fast.decide(**kwargs)
+    refused = path
+    if path == "B":
+        refused = next((e for e in engines if e not in ("R", None)), None)
+    if refused is not None:
+        stats["share_refused"] = refused
+        return None
+    n, split = plan.used.size, g * rows
+    stats.update(cpu_rows=n - split, cpu_share=(n - split) / n)
+    return _Share(fast, split, n, kwargs)
+
+
+def _calibrate(device, call, plan, chains, gpu_samples, gpu_s, cpu_s):
+    """After a shared call whose share took path B: the factors of its walls
+    (:func:`_calibrated`) for the next "auto" share of its kind."""
+    pixels = call.model.shape[3] * call.model.shape[4]
+    factors = _calibrated(
+        _rates(device, plan),
+        gpu_samples * pixels,
+        gpu_s,
+        (plan.total - gpu_samples) * pixels,
+        cpu_s,
+    )
+    if factors is not None:
+        _calibration.set(_kind(chains), factors)
+
+
+# ---------------------------------------------------------------------------------------------- the run
 class _Run:
     """One call on the GPU, the device held (GD4 §4.4): its planes with
     samples in order, each in blocks of at most :data:`_S_BLK` samples
     (row-major over the plane's used rows and channels), each block over the
     image's bands of whole rows (at most :data:`_B_PX` pixels, at least one
-    row), each band's kept pixels in launches; then the block's write. The
-    trace's statistics go to ``stats``."""
+    row), each band's kept pixels in launches; then the block's write.
+    ``written`` counts the samples written, in order; the trace's statistics
+    go to ``stats``."""
 
-    def __init__(self, device, call, plan, options, stats):
+    def __init__(self, device, call, plan, chains, options, stats):
         self.device, self.cp, self.stream = device, device.cp, device.stream
-        self.call, self.options, self.stats = call, options, stats
+        self.call, self.plan, self.chains = call, plan, chains
+        self.options, self.stats = options, stats
         n_time, n_baseline, n_chan, n_pol = call.vis.shape
         n_l, n_m = call.model.shape[3:]
         rows = max(1, _B_PX // n_m)
@@ -969,6 +1382,9 @@ class _Run:
         self.slots = (_Slot(self.cp), _Slot(self.cp))
         self.uploads = 0
         self.by_variant = {}  # samples per cos/sin variant
+        self.position = 0  # the planes with samples begun (_fail_plane's count)
+        self.written = 0  # the samples written, in order
+        self.seen = set()  # the planes computed
         stats.update(
             variant=None,
             samples=plan.total,
@@ -981,6 +1397,13 @@ class _Run:
             device_s=0.0,
             host_s=0.0,
             versions=dict(device.versions),
+            device_bytes=0,
+            cpu_rows=0,
+            cpu_share=0.0,
+            cpu_s=0.0,
+            cpu_path=None,
+            share_refused=None,
+            cpu_share_declined=False,
         )
 
     def close(self):
@@ -999,23 +1422,36 @@ class _Run:
         self.stats["init_s"] += time.perf_counter() - t0
         return functions[names[0]]
 
-    def plane(self, p, chains):
-        """Model plane ``p`` (a_time m_chan + a_chan), its :class:`_Chains`
-        ``chains``: every block of its samples."""
+    def rows(self, lo, hi):
+        """The samples of the flat rows [lo, hi) (of the n_time x n_baseline
+        axis) of every plane with samples, in order."""
+        for p, chains in zip(self.plan.planes, self.chains, strict=True):
+            self.plane(p, chains, lo, hi)
+
+    def plane(self, p, chains, lo, hi):
+        """The samples of the flat rows [lo, hi) of model plane ``p`` (a_time
+        m_chan + a_chan), its :class:`_Chains` ``chains``: every block."""
         call, stats = self.call, self.stats
         a_time, a_chan = divmod(p, call.model.shape[1])
-        rows = np.flatnonzero(self.used & (self.time_of_row == a_time))
+        mine = self.used[lo:hi] & (self.time_of_row[lo:hi] == a_time)
+        rows = lo + np.flatnonzero(mine)
         chans = np.flatnonzero(call.frequency_map == a_chan)
-        values = call.model[a_time, a_chan]
         samples = rows.size * chans.size
-        stats["planes"] += 1
-        stats["chains"].append(len(chains.chains))
+        if samples == 0:
+            return
+        self.position += 1
+        first = p not in self.seen
+        values = call.model[a_time, a_chan]
         for k0 in range(0, samples, _S_BLK):
             kept = self._block(
                 rows, chans, k0, min(samples, k0 + _S_BLK), values, chains
             )
-            if k0 == 0:
+            if k0 == 0 and first:
                 stats["pixels"] += kept
+        if first:  # a plane computed, counted once
+            self.seen.add(p)
+            stats["planes"] += 1
+            stats["chains"].append(len(chains.chains))
 
     def _block(self, rows, chans, k0, k1, values, chains):
         """The samples [k0, k1) of a plane over every band, then their write.
@@ -1055,6 +1491,11 @@ class _Run:
                 per_launch = min(count, max(64, round(estimate)))
             for p0 in range(0, count, per_launch):
                 p1 = min(count, p0 + per_launch)
+                if self.position == self.options.fail_plane:
+                    raise RuntimeError(
+                        f"dft=gpu: injected launch failure at plane {self.position} "
+                        "(_fail_plane)"
+                    )
                 args = (d_smp, np.int64(n), d_px, d_val, np.int64(p0), np.int64(p1))
                 _launch(kernel, grid, _THREADS, (*args, d_sums))
                 stats["launches"] += 1
@@ -1068,30 +1509,111 @@ class _Run:
         stats["device_s"] += time.perf_counter() - t1
         t3 = time.perf_counter()
         _write(self.vis, sample_rows, sample_chans, chains.chain_of, sums)
+        self.written += n
         stats["host_s"] += host_s + time.perf_counter() - t3
         return kept
 
 
+#: The note of an error raised before the call wrote anything.
+_NOTHING_WRITTEN = "dft=gpu: the call wrote nothing"
+
+
+def _note(run, share):
+    """The note of an error raised once the call had started: what it
+    wrote."""
+    written = 0 if run is None else run.written
+    started = share is not None and share.thread is not None
+    if not (written or started):
+        return _NOTHING_WRITTEN
+    note = (
+        f"dft=gpu: the GPU wrote {written} of the call's samples (its planes with "
+        "samples in order, each in blocks of rows x channels), the later ones "
+        "unchanged"
+    )
+    if not started:
+        return note
+    if share.error is not None:
+        clause = "which its CPU share, which raised, may have written in part"
+    elif share.path == "B":
+        clause = "which its CPU share wrote"
+    elif share.path == share.fast.DECLINED:
+        clause = (
+            "which its CPU share declined, leaving them to the GPU after its own "
+            "rows (in the count)"
+        )
+    else:
+        clause = f"which its CPU share, which returned {share.path!r}, may have written"
+    return f"{note} (but for the rows {share.split} to {share.end - 1}, {clause})"
+
+
+def _run_shared(device, run, share, call, plan, chains, stats):
+    """The GPU's rows [0, split) while the worker computes the share, then
+    the share's outcome: path B calibrates the "auto" share; a share that
+    declined is computed by the GPU; a share that raised (or returned another
+    path) raises ``RuntimeError`` (the GPU's error, if any, wins)."""
+    share.start()
+    t0 = _clock()
+    try:
+        run.rows(0, share.split)
+    finally:
+        gpu_s = _clock() - t0
+        share.join()
+        stats["cpu_s"], stats["cpu_path"] = share.seconds, share.path
+    rows = f"the CPU share (rows {share.split} to {share.end - 1})"
+    if share.error is not None:
+        e = share.error
+        raise RuntimeError(f"dft=gpu: {rows} raised {type(e).__name__}: {e}") from e
+    if share.path == share.fast.DECLINED:  # it could not allocate: nothing written
+        stats["cpu_share_declined"] = True
+        run.rows(share.split, share.end)
+        return
+    if share.path != "B":
+        raise RuntimeError(f"dft=gpu: {rows} returned {share.path!r}, not 'B'")
+    _calibrate(device, call, plan, chains, run.written, gpu_s, share.seconds)
+
+
 def _gpu(device, fast, call, plan, chains, options, args, kwargs):
-    """Run the call on the GPU, the device held: every plane with samples in
-    order (``chains``: their :class:`_Chains`), each written once computed.
-    Returns None: the GPU ran it, and its trace line is ``"gpu"`` with the
-    run's statistics (see the module docstring)."""
-    # No fit check yet (step 3): CuPy's pool limit bounds the device memory.
+    """Run the call on the GPU, the device held: None, or ``"fit"`` when it
+    needs more device memory than it may use (nothing written). The GPU
+    computes every plane with samples in order (``chains``: their
+    :class:`_Chains`), each block written once computed, but for the rows of
+    a CPU share (:func:`_share`), which a worker thread computes meanwhile.
+    The trace line is ``"gpu"`` with the run's statistics (see the module
+    docstring), also when it raises (GD4 §4.7: ``RuntimeError`` with
+    ``samples_written`` and a note; no CPU retry)."""
     cp = device.cp
-    stats, run = {}, None
+    stats, run, share, started = {}, None, None, False
     try:
         with cp.cuda.Device(device.id), device.stream:
-            run = _Run(device, call, plan, options, stats)
-            for p, plane in zip(plan.planes, chains, strict=True):
-                run.plane(p, plane)
+            run = _Run(device, call, plan, chains, options, stats)
+            need = _need(call, plan, chains, run.bands)
+            if not _fits(device, options.limit, need):
+                return FIT
+            stats["device_bytes"] = need
+            started = True
+            share = _share(fast, device, call, plan, chains, options, stats)
+            if share is None:
+                run.rows(0, plan.used.size)
+            else:
+                _run_shared(device, run, share, call, plan, chains, stats)
+    except BaseException as e:
+        _runtime.clear_frames(e)  # a kept exception must not keep the buffers
+        error = e
+        if isinstance(e, cp.cuda.memory.OutOfMemoryError):
+            error = RuntimeError(f"dft=gpu: out of device memory: {e}")
+        elif isinstance(e, device.errors):
+            error = RuntimeError(f"dft=gpu: CUDA error: {e}")
+        error.samples_written = 0 if run is None else run.written
+        error.add_note(_note(run, share))
+        if error is e:
+            raise
+        raise error from e
     finally:
         if run is not None:
             run.close()
-        run = None
         device.pool.free_all_blocks()
         cp.get_default_pinned_memory_pool().free_all_blocks()
-        if stats:
+        if started:
             report_path(KERNEL, GPU, **stats)
     return None
 
