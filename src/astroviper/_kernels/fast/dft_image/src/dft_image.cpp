@@ -670,12 +670,29 @@ inline void write_columns(unsigned char* out, const double* n, const double* sum
                           const double* sum_im, i64 columns) {
     constexpr i64 kSize = Parts * sizeof(Scalar);
     typedef double Doubles __attribute__((vector_size(4 * sizeof(double))));
+    typedef double Pair __attribute__((vector_size(2 * sizeof(double))));
     typedef Scalar Parts4 __attribute__((vector_size(4 * sizeof(Scalar))));
-    typedef Scalar Parts8 __attribute__((vector_size(8 * sizeof(Scalar))));
     i64 c = 0;
     // 4 columns at a time: the same products, narrowings and additions per
-    // part, the parts of a complex pixel interleaved as stored
+    // part, a complex pixel's parts interleaved as stored by unpacks (whole
+    // registers: no element goes through memory)
     for (; sum_re != nullptr && c + 4 <= columns; c += 4) {
+        if constexpr (Parts == 2 && sizeof(Scalar) == sizeof(double)) {
+            for (i64 h = c; h < c + 4; h += 2) {
+                Pair n2, re2, im2, first, second;
+                std::memcpy(&n2, n + h, sizeof n2);
+                std::memcpy(&re2, sum_re + h, sizeof re2);
+                std::memcpy(&im2, sum_im + h, sizeof im2);
+                const Pair re = n2 * re2, im = n2 * im2;
+                std::memcpy(&first, out + h * kSize, sizeof first);
+                std::memcpy(&second, out + (h + 1) * kSize, sizeof second);
+                first += __builtin_shufflevector(re, im, 0, 2);
+                second += __builtin_shufflevector(re, im, 1, 3);
+                std::memcpy(out + h * kSize, &first, sizeof first);
+                std::memcpy(out + (h + 1) * kSize, &second, sizeof second);
+            }
+            continue;
+        }
         Doubles n4, re4;
         std::memcpy(&n4, n + c, sizeof n4);
         std::memcpy(&re4, sum_re + c, sizeof re4);
@@ -689,10 +706,13 @@ inline void write_columns(unsigned char* out, const double* n, const double* sum
             Doubles im4;
             std::memcpy(&im4, sum_im + c, sizeof im4);
             const Parts4 im = __builtin_convertvector(n4 * im4, Parts4);
-            Parts8 x;
-            std::memcpy(&x, out + c * kSize, sizeof x);
-            x += __builtin_shufflevector(re, im, 0, 4, 1, 5, 2, 6, 3, 7);
-            std::memcpy(out + c * kSize, &x, sizeof x);
+            Parts4 low, high;  // pixels c, c + 1 and c + 2, c + 3
+            std::memcpy(&low, out + c * kSize, sizeof low);
+            std::memcpy(&high, out + c * kSize + sizeof low, sizeof high);
+            low += __builtin_shufflevector(re, im, 0, 4, 1, 5);
+            high += __builtin_shufflevector(re, im, 2, 6, 3, 7);
+            std::memcpy(out + c * kSize, &low, sizeof low);
+            std::memcpy(out + c * kSize + sizeof low, &high, sizeof high);
         }
     }
     for (; c < columns; ++c) {
