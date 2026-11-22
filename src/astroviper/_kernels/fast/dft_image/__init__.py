@@ -125,6 +125,8 @@ ENGINES = ("auto", "I")
 IMAGE_ENGINES = ("auto", "I", "X")
 #: The values of ``_image``'s ``core`` option.
 CORES = ("auto", "full")
+#: The values of ``_image``'s ``tables`` option (engine XA's Z part tables).
+TABLES = ("auto", "unit", "shared")
 #: Engine IR's measured rates, terms (kept samples x pixels) per second and
 #: thread, by the reference's w evaluation of the terms: (path 0: w = 0,
 #: path 1: the small-angle tiles, path 2: the full phase), for each entry
@@ -323,6 +325,7 @@ def _image(
     c_tile=0,
     core="auto",
     isa="best",
+    tables="auto",
     **kwargs,
 ):
     """The path of the whole call, as ``bind(entry, isa=isa)`` runs it (not
@@ -376,6 +379,16 @@ def _image(
         XA whatever the grid's fold).
     isa
         As ``_image_part``'s.
+    tables : str
+        How engine XA's units get the phasor tables of their w = 0 samples:
+        ``"unit"``, each its own, per block of 256 samples; ``"shared"``,
+        once per (plane, block) for every class, in a first parallel loop
+        whose tables the units' GEMMs read in a second, one block a round
+        (the units' C tiles kept between the rounds; the planes in turn, each
+        with units of its own, bands narrowed first); ``"auto"``, shared
+        where the units were narrowed for the workers and the C tiles of a
+        plane's units and a block's tables fit 1 MiB per worker, in rounds of
+        as many blocks as 1 MiB per worker holds, else each its own.
 
     Raises ValueError naming the option for a value outside its range.
     """
@@ -391,6 +404,7 @@ def _image(
         _check_count("c_tile", c_tile, _C_TILE),
         _check_core(core),
         _check_isa(isa),
+        tables=_check_tables(tables),
     )
 
 
@@ -429,6 +443,15 @@ def _check_core(core):
             "small-angle tiles) or 'full' (the full cos_sin_of_turns)"
         )
     return core
+
+
+def _check_tables(tables):
+    if type(tables) is not str or tables not in TABLES:
+        raise ValueError(
+            f"tables={tables!r}: expected 'auto' (the production rule), 'unit' "
+            "(each unit its own tables) or 'shared' (once per plane and block)"
+        )
+    return tables
 
 
 def _cos_sin_turns(turns, isa="best"):

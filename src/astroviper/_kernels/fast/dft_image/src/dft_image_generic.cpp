@@ -27,5 +27,5 @@ namespace {
 
 dft_image_fast::Kernels dft_image_fast::generic_kernels() {
     return {"generic", cos_sin_turns_lanes, core_turns_lanes, ir_block, direction_n_rows,
-            xa_z_block, xa_n_block};
+            xa_z_block, xa_n_block, xa_z_gemm, xa_z_table};
 }

@@ -60,6 +60,7 @@ using dft_image_fast::Isa;
 using dft_image_fast::Knobs;
 using dft_image_fast::Path;
 using dft_image_fast::Reason;
+using dft_image_fast::XaTables;
 
 namespace {
 
@@ -138,6 +139,16 @@ Knobs parse_knobs(i64 band_rows, i64 block, bool share_chains, i64 c_tile,
     // c_tile: engine IR's column ranges (vectors) and engine XA's C tile
     // (classes), whichever engine the call takes
     return {band_rows, block, share_chains, c_tile, evaluation, c_tile};
+}
+
+// Engine XA's tables option of the private image entry (Knobs::xa_tables).
+XaTables parse_tables(const std::string& tables) {
+    if (tables == "auto") return XaTables::automatic;
+    if (tables == "unit") return XaTables::unit;
+    if (tables == "shared") return XaTables::shared;
+    throw std::invalid_argument("tables='" + tables +
+                                "': expected 'auto' (the production rule), 'unit' (each unit "
+                                "its own tables) or 'shared' (once per plane and block)");
 }
 
 const char* path_name(Path path) {
@@ -405,10 +416,12 @@ py::str image_part_entry(const std::string& entry, const py::tuple& args, const 
 
 py::str image_knobs_entry(const std::string& entry, const py::tuple& args, const py::dict& kwargs,
                           const std::string& engine, i64 band_rows, i64 block, bool share_chains,
-                          i64 c_tile, const std::string& core, const std::string& isa) {
+                          i64 c_tile, const std::string& core, const std::string& isa,
+                          const std::string& tables) {
     const Entry which = parse_entry(entry);
     const Engine selected = parse_engine(engine, true);
-    const Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
+    Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
+    knobs.xa_tables = parse_tables(tables);
     const Isa routines = parse_isa(isa);
     const auto [accepted, reason] = accept(which, args, kwargs);
     if (!accepted) return kDeclined;
@@ -480,11 +493,12 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
                py::arg("isa"));
     module.def("image", &image_knobs_entry,
                "image(entry, args, kwargs, engine, band_rows, block, share_chains, c_tile, core, "
-               "isa) -> path: the whole call as the entry runs it, its work cut by the knobs "
-               "(0 and 'auto': the production rule), with the same bits. Tests only.",
+               "isa, tables='auto') -> path: the whole call as the entry runs it, its work cut "
+               "by the knobs (0 and 'auto': the production rule), with the same bits. Tests "
+               "only.",
                py::arg("entry"), py::arg("args"), py::arg("kwargs"), py::arg("engine"),
                py::arg("band_rows"), py::arg("block"), py::arg("share_chains"),
-               py::arg("c_tile"), py::arg("core"), py::arg("isa"));
+               py::arg("c_tile"), py::arg("core"), py::arg("isa"), py::arg("tables") = "auto");
     module.def(
         "cos_sin_turns",
         [](py::array_t<double, py::array::c_style | py::array::forcecast> turns,

@@ -645,6 +645,8 @@ def test_image_is_not_reported_and_takes_the_reference_arguments():
         ("share_chains", None),
         ("core", "fast"),
         ("core", None),
+        ("tables", "both"),
+        ("tables", None),
         ("engine", "XA"),
         ("engine", "x"),
         ("isa", "avx512"),

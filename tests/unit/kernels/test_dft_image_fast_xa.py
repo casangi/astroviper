@@ -42,8 +42,9 @@ samples, and its N part, w != 0 samples):
   thread counts 0, -1, 1, 2, 3, 7 and 24, C tiles of 1, 6 and 64 classes
   and the production rule, the w term by the core where it may and by the
   full function (``core`` "auto" and "full"), both instruction sets (in
-  process), and with chains shared or not; and on every centred grid from
-  1 x 1 to 7 x 9, w zero and mixed.
+  process), with chains shared or not, and with the Z part's tables shared
+  by the units (``tables="shared"``, one block a round) or each unit's own;
+  and on every centred grid from 1 x 1 to 7 x 9, w zero and mixed.
 * Engine XA meets (1_X) and (1t_X) on every folding case (item 2 on the
   engine: both bounds per pixel, near-horizon pixels, subnormal values, the
   four image dtypes, prior images).
@@ -665,6 +666,45 @@ def test_engine_xa_keeps_its_bits_without_shared_chains_and_with_ir_knobs(
             )
         assert path == "X"
         _assert_bits(call, expected, options)
+
+
+#: Engine XA's tables (``_image``'s ``tables``) at thread counts and C tiles:
+#: shared, one block a round (every round's boundary, the C tiles kept
+#: between the rounds, bands narrowed first), and each unit its own, forced.
+TABLE_RUNS = (
+    (1, 0, "shared"),
+    (3, 6, "shared"),
+    (7, 1, "shared"),
+    (24, 0, "shared"),
+    (2, 64, "shared"),
+    (24, 0, "unit"),
+    (6, 0, "unit"),
+)
+
+
+@pytest.mark.parametrize("isa", ISAS)
+@pytest.mark.parametrize("name", XA_CALLS)
+def test_engine_xa_keeps_its_bits_with_shared_tables(fast, name, isa):
+    """FD 3.3.7's tuning: the Z part's tables once per (plane, block) for
+    every class in a first parallel loop, read by the units' GEMMs in a
+    second (``tables="shared"``), or each unit's own (``"unit"``), change no
+    bit of engine XA's."""
+    _skip_generic(fast, isa)
+    expected = _xa_bits(name)
+    for threads, c_tile, tables in TABLE_RUNS:
+        call = _xa_call(name).replace(processing_function_threads=threads)
+        with np.errstate(all="ignore"):
+            path = fast._image(
+                call.entry,
+                *call.args,
+                engine="X",
+                c_tile=c_tile,
+                tables=tables,
+                isa=isa,
+                **call.kwargs,
+            )
+        assert path == "X"
+        _assert_bits(call, expected, (threads, c_tile, tables))
 
 
 @needs_oracle

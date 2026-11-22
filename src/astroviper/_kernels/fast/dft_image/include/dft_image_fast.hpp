@@ -129,6 +129,10 @@ struct Part {
 // Neither choice changes a bit.
 enum class Core { automatic, full };
 
+// How engine XA's units get their Z part's tables (Knobs::xa_tables): by the
+// production rule, each its own, or shared. Neither changes a bit.
+enum class XaTables { automatic, unit, shared };
+
 // How engine IR cuts a call into work, none of which changes a bit (each
 // element's sums keep their start, terms and order; the tiling that selects
 // the w evaluation is always the whole call's reference tiling). The
@@ -164,6 +168,12 @@ struct Knobs {
     // until the planes with samples have at least 2 units per worker (bands
     // of at least 2 classes, tiles of at least 3).
     i64 xa_tile = 0;
+    // Engine XA's Z part tables (FD 3.3.7): the production rule (automatic:
+    // shared where the units were narrowed for the workers and the plane's C
+    // tiles fit, in rounds of blocks that fit the same), each unit its own,
+    // or shared (once per (plane, block) for every class, the planes in
+    // turn, each with its own units; one block a round, for the tests).
+    XaTables xa_tables = XaTables::automatic;
 };
 
 // The largest block (samples) and column range (vectors of 4 columns).
@@ -323,12 +333,20 @@ struct XaUnit {
     i64 quads;
     const double* nu;
     double* c_n;
+    // The Z part's tables of a block: (cos_a, sin_a) of row class i and
+    // sample k at row_table[i row_stride + 2 k], (cos_b, sin_b) of column
+    // class j at column_table[j column_stride + 2 k] (the unit's own, which
+    // xa_z_block writes, or the shared ones of the block, which xa_z_gemm
+    // reads; 64-byte aligned, strides of at least 2 kXaBlock)
+    double* row_table;
+    i64 row_stride;
+    double* column_table;
+    i64 column_stride;
     // scratch, sized for kXaBlock samples and the unit (64-byte aligned)
     double* u_split;       // 3 x kXaBlock: a block's u, its high and low parts
     double* v_split;       // 3 x kXaBlock: the same of v
-    double* row_table;     // rows x kXaBlock x 2: (cos_a, sin_a) per sample
-    double* b_panels;      // ceil(columns / 3) x kXaBlock x 6: B, 6 columns per panel
     double* a_panel;       // kXaBlock x 8: 8 rows of A
+    double* n_rows;        // rows x kXaBlockN x 2: the N part's (cos_a, sin_a) per sample
     double* n_columns;     // quads x kXaBlockN x 8: per quad and sample, cos_b of its lanes, then sin_b
     double* n_stage;       // kXaBlockN x 24: per sample, cos_e, sin_e, P1, P2, P3, P4 of a quad's lanes
 };
@@ -360,13 +378,27 @@ struct Kernels {
 
     // Engine XA's Z part (src/dft_image_xa.inc): adds the unit's w == 0
     // samples z_index[first] .. z_index[first + count - 1] (count <=
-    // kXaBlock, one block) to its C tile, as XaUnit says.
+    // kXaBlock, one block) to its C tile, as XaUnit says, from the tables it
+    // writes into its row_table and column_table first.
     void (*xa_z_block)(const XaUnit& unit, i64 first, i64 count);
 
     // Engine XA's N part: adds the unit's w != 0 samples n_index[first] ..
     // n_index[first + count - 1] (count <= kXaBlockN, one block) to its C_N
     // tile, as XaUnit says.
     void (*xa_n_block)(const XaUnit& unit, i64 first, i64 count);
+
+    // The Z part's GEMM of one block, as xa_z_block without its tables: from
+    // the unit's row_table and column_table as they are (FD 3.3.7's shared
+    // tables).
+    void (*xa_z_gemm)(const XaUnit& unit, i64 first, i64 count);
+
+    // One shared table of a block: the coordinate (u or v) of the samples
+    // index[0 .. count - 1] (count <= kXaBlock), split into split (3 x
+    // kXaBlock), and at table[i stride + 2 k] the (cos, sin) of
+    // reduced_turns(coordinate of sample k, x[i]) for the n classes i (the
+    // values xa_z_block computes for its own tables).
+    void (*xa_z_table)(const double* coordinate, const i64* index, i64 count, const double* x,
+                       i64 n, double* table, i64 stride, double* split);
 };
 
 // The AVX2 routines exist where the build adds the AVX2 unit (AV_HAVE_AVX2)
