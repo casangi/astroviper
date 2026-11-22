@@ -16,16 +16,18 @@
 // sample, and every full-phase term, is therefore the reference's, bit for
 // bit. Engine XA ("X") folds the image grid into classes of mirror pixels
 // (entries of l, or of m, with bitwise opposite values) and evaluates a
-// plane's w == 0 samples as one real GEMM per unit of classes, with phases
-// exact before one rounding (path S's reduced_turns) and its own frozen order
-// of sums (FD 3.3.6); its bits are tests/unit/kernels/dft_image_twin.py's
-// xa_twin, not the reference's. A call takes one path, decided from its
-// inputs alone before anything is written (src/dft_image.cpp): engine XA where
-// the grid folds (F = n_l n_m / (row classes x column classes) >= 3, the
-// routing rule), else engine IR, or declined (nothing written; the caller
-// runs the reference binding with the same arguments).
-// S2.3: N part. Until engine XA has its N part (w != 0 samples), a call with
-// a kept sample with w != 0 stays engine IR.
+// plane's w == 0 samples as one real GEMM per unit of classes (its Z part)
+// and its w != 0 samples by slots that share the w term fl(w (n - 1)) of the
+// four mirror pixels of a class pair (its N part), with phases exact before
+// one rounding (path S's reduced_turns) and its own frozen order of sums (FD
+// 3.3.6); its bits are tests/unit/kernels/dft_image_twin.py's xa_twin, not
+// the reference's. A call takes one path, decided from its inputs alone
+// before anything is written (src/dft_image.cpp): engine XA where the grid
+// folds (F = n_l n_m / (row classes x column classes) >= 3, the routing
+// rule), else engine IR, or declined (nothing written; the caller runs the
+// reference binding with the same arguments).
+// S2.3: N part. Until the driver routes them, a call with a kept sample with
+// w != 0 stays engine IR.
 //
 // This header is included by the AVX2 unit and therefore declares only plain
 // types and functions: an AVX2 unit must define no weak symbol (no inline or
@@ -52,7 +54,7 @@ enum class Path { ir, xa, declined };
 // (engine IR whatever the rule says, for the GPU imager's CPU routes) or,
 // for the tests' private image entry only, "X" (engine XA whatever the grid's
 // fold; a call with a kept sample with w != 0 still takes engine IR until
-// S2.3).
+// S2.3's routing).
 enum class Engine { automatic, ir, xa };
 // The routing rule's least fold factor for engine XA (FD 2.4 (3)).
 constexpr double kFoldMin = 3.0;
@@ -122,9 +124,12 @@ struct Part {
     bool write_normalization;
 };
 
-// How engine IR evaluates the w term on the reference's small-angle tiles:
-// the reduction-free core of cos_sin_of_turns (there |w (n - 1)| < 1/8 turn,
-// where the core is the full function bit for bit), or the full function.
+// How the engines evaluate the w term where they may take the reduction-free
+// core of cos_sin_of_turns, which is the full function bit for bit wherever
+// |t| <= 1/8 turn: engine IR on the reference's small-angle tiles (there
+// |fl(w (n - 1))| < 1/8), engine XA for a sample whose 4 lanes of a quad of
+// column classes all have |t| <= 1/8 (FD 3.3.4); or always the full function.
+// Neither choice changes a bit.
 enum class Core { automatic, full };
 
 // How engine IR cuts a call into work, none of which changes a bit (each
@@ -172,6 +177,10 @@ constexpr i64 kMaxBandRows = 64;
 // selects bits): each element of a unit's C tile is the sum of the blocks'
 // sums in order, each block's a sequential sum from +0 in stored order.
 constexpr i64 kXaBlock = 256;
+// Engine XA's block of w != 0 samples (FD 2.3, 3.3.6: K_BN, a constant that
+// selects bits): each slot of a unit's C_N tile is the sum of the blocks'
+// sums in order, each block's a sequential sum from +0 in stored order.
+constexpr i64 kXaBlockN = 128;
 // The most classes of a unit's row band or column tile (FD 3.3.7), and the
 // most GEMM rows of a production unit ((row class, chain, part) rows).
 constexpr i64 kXaMaxTile = 64;
@@ -259,28 +268,45 @@ struct IrUnit {
     double* acc_im;        // (only for a complex image)
 };
 
-// One unit of engine XA's Z part (FD 3.3.3, 3.3.7), as the routines see it:
-// one plane's w == 0 samples in stored order (by their index among the
-// plane's samples), a band of row classes and a tile of column classes. The
-// unit's GEMM has a row (a, h, part) = (a chains + h) parts + part per row
-// class a of the band, chain h and part: for dft_image (parts 4) x cos_a,
-// y sin_a, y cos_a, x sin_a (x + i y the chain's stored value), for the uv
-// sampling (parts 2) w cos_a, w sin_a; a column (b, cos | sin) = 2 b + 0 | 1
-// per column class b of the tile: cos_b, sin_b; the phasors those of
+// One unit of engine XA (FD 3.3.3-3.3.4, 3.3.7), as the routines see it: one
+// plane's samples, a band of row classes and a tile of column classes; the
+// phasors (cos_a, sin_a) and (cos_b, sin_b) of a sample are those of
 // reduced_turns(u, l_a) and reduced_turns(v, m_b) at the classes'
-// representatives (path S's turns, exact before one rounding). xa_z_block
-// adds one block of the samples to the unit's C tile: each element gets the
-// block's sum from +0 of one rounded product A B per sample, in stored
-// order, added once (C = C + sum).
+// representatives (path S's turns, exact before one rounding).
+//
+// The Z part, the plane's w == 0 samples in stored order (by their index
+// among the plane's samples), is a GEMM with a row (a, h, part) = (a chains
+// + h) parts + part per row class a of the band, chain h and part: for
+// dft_image (parts 4) x cos_a, y sin_a, y cos_a, x sin_a (x + i y the chain's
+// stored value), for the uv sampling (parts 2) w cos_a, w sin_a; a column
+// (b, cos | sin) = 2 b + 0 | 1 per column class b of the tile: cos_b, sin_b.
+// xa_z_block adds one block of the samples to the unit's C tile: each element
+// gets the block's sum from +0 of one rounded product A B per sample, in
+// stored order, added once (C = C + sum).
+//
+// The N part, the plane's w != 0 samples in stored order, has slots per row
+// class a, chain h and column class b: per sample, t = fl(w (n - 1)) at the
+// representatives (a, b), (cos_e, sin_e) = cos_sin_of_turns(t), P1 = cos_a
+// cos_b, P2 = sin_a sin_b, P3 = sin_a cos_b, P4 = cos_a sin_b, zx = (x cos_e)
+// + (y sin_e), zy = (y cos_e) - (x sin_e), and the 8 slots S1c += zx P1,
+// S2c += zy P3, S3s += zy P4, S4s += zx P2, S3c += zy P1, S4c += zx P3,
+// S1s += zx P4, S2s += zy P2 in this order (the uv sampling: zx = w cos_e,
+// zy = -(w sin_e), 4 slots U1 += zx P1, U2 += zx P2, U3 += zy P3,
+// U4 += zy P4). xa_n_block adds one block of the samples to the unit's C_N
+// tile: each slot gets the block's sum from +0 of its terms in stored order,
+// added once (C_N = C_N + sum).
 struct XaUnit {
-    const double* u;       // the plane's samples (its n_samples each), then v
+    const double* u;       // the plane's samples (its n_samples each), then v and w
     const double* v;
+    const double* w;
     const double* values;  // n_samples x n_pol x components
     const i64* z_index;    // the plane's w == 0 samples, in stored order
+    const i64* n_index;    // the plane's w != 0 samples, in stored order
     i64 n_pol;
     i64 chains;               // the plane's chains, 1 .. n_pol
     const i64* chain_pol;     // per chain, the polarization whose values it sums
     int components;        // 2 (dft_image) or 1 (the uv sampling)
+    Core core;             // the N part's w term: the core where it may (automatic), or full
     const double* l;       // the band's row classes' representatives' l
     i64 rows;              // 1 .. kXaMaxTile row classes
     const double* m;       // the tile's column classes' representatives' m
@@ -290,12 +316,24 @@ struct XaUnit {
     // 3) columns (64-byte aligned; the padding is computed, never read)
     double* c;
     i64 ldc;
+    // The N part's quads of column classes (classes 4 q .. 4 q + 3 of the
+    // tile in the lanes of a vector), ceil(columns / 4) of them; n - 1 at the
+    // representatives of row class i and quad q's 4 classes at nu[4 (i quads
+    // + q)] (+0 past the tile's last class); and the C_N tile: slot s of row
+    // class i and chain h at c_n[((i chains + h) slots + s) 4 quads + 4 q +
+    // lane], slots 8 (dft_image) or 4 (the uv sampling), in the order above
+    // (lanes past the last class are computed, never read).
+    i64 quads;
+    const double* nu;
+    double* c_n;
     // scratch, sized for kXaBlock samples and the unit (64-byte aligned)
     double* u_split;       // 3 x kXaBlock: a block's u, its high and low parts
     double* v_split;       // 3 x kXaBlock: the same of v
     double* row_table;     // rows x kXaBlock x 2: (cos_a, sin_a) per sample
     double* b_panels;      // ceil(columns / 3) x kXaBlock x 6: B, 6 columns per panel
     double* a_panel;       // kXaBlock x 8: 8 rows of A
+    double* n_columns;     // quads x kXaBlockN x 8: per quad and sample, cos_b of its lanes, then sin_b
+    double* n_stage;       // kXaBlockN x 24: per sample, cos_e, sin_e, P1, P2, P3, P4 of a quad's lanes
 };
 
 struct Kernels {
@@ -327,6 +365,11 @@ struct Kernels {
     // samples z_index[first] .. z_index[first + count - 1] (count <=
     // kXaBlock, one block) to its C tile, as XaUnit says.
     void (*xa_z_block)(const XaUnit& unit, i64 first, i64 count);
+
+    // Engine XA's N part: adds the unit's w != 0 samples n_index[first] ..
+    // n_index[first + count - 1] (count <= kXaBlockN, one block) to its C_N
+    // tile, as XaUnit says.
+    void (*xa_n_block)(const XaUnit& unit, i64 first, i64 count);
 };
 
 // The AVX2 routines exist where the build adds the AVX2 unit (AV_HAVE_AVX2)

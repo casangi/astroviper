@@ -27,8 +27,27 @@
 // Every element of the C tile is therefore the sequential sum from +0 of
 // each block's terms, the block sums added in block order: the frozen order
 // of FD 3.3.6, whatever the unit's classes, panels or ISA.
+//
+// The N part of a unit (FD 3.3.4), per block of at most kXaBlockN (K_BN =
+// 128) of the plane's w != 0 samples:
+//   1. the block's u and v, split as above;
+//   2. the row table as above;
+//   3. the column table: per quad of the tile's column classes (4 lanes) and
+//      sample k, (cos_b, sin_b) of the 4 classes, one vector each;
+//   4. per row class a and quad: the stage, per sample t = fl(w_k (n - 1))
+//      in the 4 lanes (n - 1 at the representatives (a, b)), its
+//      cos_sin_of_turns (the reduction-free core, bit for bit the same, when
+//      every lane has |t| <= 1/8 and the unit's core is automatic), P1 =
+//      cos_a cos_b, P2 = sin_a sin_b, P3 = sin_a cos_b, P4 = cos_a sin_b;
+//      then per chain the slots of XaUnit in their order, each a vector of
+//      sums from +0 over the block's samples in stored order, one rounded
+//      product and one rounded add per sample, then added once to C_N.
+// Every slot of C_N is therefore the sequential sum from +0 of each block's
+// terms, the block sums added in block order, whatever the unit, the core
+// choice or the ISA.
 
 using dft_image_fast::kXaBlock;
+using dft_image_fast::kXaBlockN;
 using dft_image_fast::XaUnit;
 
 typedef double Pair __attribute__((vector_size(16)));
@@ -229,5 +248,139 @@ void xa_z_block(const XaUnit& t, i64 first, i64 count) {
         xa_gemm<true>(t, first, count);
     } else {
         xa_gemm<false>(t, first, count);
+    }
+}
+
+// N part, step 3: the column table, quad q's cos_b of sample k at
+// n_columns[8 (q kXaBlockN + k)] and its sin_b at + 4, lane by lane path S's
+// reduced_turns(v_k, m_b) (the sample's coordinate first, as in step 2) and
+// cos_sin_of_turns (a lane past the tile's last class on m = +0, never
+// read).
+[[gnu::always_inline]] inline void xa_n_columns(const XaUnit& t, i64 count) {
+    for (i64 q = 0; q < t.quads; ++q) {
+        alignas(32) double lanes[4];
+        for (int lane = 0; lane < 4; ++lane) {
+            const i64 j = 4 * q + lane;
+            lanes[lane] = j < t.columns ? t.m[j] : 0.0;
+        }
+        const Vec b = load(lanes);
+        Vec b_hi, b_lo;
+        split_lanes(b, b_hi, b_lo);
+        double* column = t.n_columns + 8 * q * kXaBlockN;
+        for (i64 k = 0; k < count; ++k) {
+            const Vec turns =
+                reduced_turns_lanes(splat(t.v_split[k]), splat(t.v_split[kXaBlock + k]),
+                                    splat(t.v_split[2 * kXaBlock + k]), b, b_hi, b_lo);
+            Vec c, s;
+            cos_sin_lanes(turns, c, s);
+            store(column + 8 * k, c);
+            store(column + 8 * k + 4, s);
+        }
+    }
+}
+
+// The core's domain: |t| <= 1/8 turn, where cos_sin_of_turns reduces nothing
+// (t - round(t) = t and round(4 t) = +0, the tie 4 |t| = 1/2 rounding to the
+// even +0), so that core_lanes is its value bit for bit (dft_image_ir.inc).
+constexpr double kCoreTurns = 0.125;
+
+[[gnu::always_inline]] inline bool within_core(Vec turns) {
+    const auto within = abs_lanes(turns) <= splat(kCoreTurns);
+    return (within[0] & within[1] & within[2] & within[3]) != 0;
+}
+
+// N part, step 4: the stage and the slots of every (row class, quad, chain)
+// of the unit for one block. Full: the full cos_sin_of_turns for every
+// sample (core "full"), else the core where every lane is within its domain.
+template <bool Image, bool Full>
+void xa_n_sums(const XaUnit& t, i64 first, i64 count) {
+    constexpr i64 kSlots = Image ? 8 : 4;
+    const i64* index = t.n_index + first;
+    const i64 stride = t.n_pol * t.components;
+    const i64 ldn = 4 * t.quads;
+    for (i64 i = 0; i < t.rows; ++i) {
+        const double* trig = t.row_table + 2 * i * kXaBlock;
+        for (i64 q = 0; q < t.quads; ++q) {
+            const Vec nu = load(t.nu + 4 * (i * t.quads + q));
+            const double* column = t.n_columns + 8 * q * kXaBlockN;
+            for (i64 k = 0; k < count; ++k) {
+                const Vec turns = splat(t.w[index[k]]) * nu;
+                Vec cos_e, sin_e;
+                if (!Full && within_core(turns)) {
+                    core_lanes(turns, cos_e, sin_e);
+                } else {
+                    cos_sin_lanes(turns, cos_e, sin_e);
+                }
+                const Vec cos_a = splat(trig[2 * k]), sin_a = splat(trig[2 * k + 1]);
+                const Vec cos_b = load(column + 8 * k), sin_b = load(column + 8 * k + 4);
+                double* stage = t.n_stage + 24 * k;
+                store(stage, cos_e);
+                store(stage + 4, sin_e);
+                store(stage + 8, cos_a * cos_b);
+                store(stage + 12, sin_a * sin_b);
+                store(stage + 16, sin_a * cos_b);
+                store(stage + 20, cos_a * sin_b);
+            }
+            for (i64 h = 0; h < t.chains; ++h) {
+                const double* value = t.values + t.components * t.chain_pol[h];
+                Vec sum[kSlots];
+#pragma GCC unroll 8
+                for (i64 s = 0; s < kSlots; ++s) sum[s] = splat(0.0);
+                for (i64 k = 0; k < count; ++k) {
+                    const double* stage = t.n_stage + 24 * k;
+                    const Vec cos_e = load(stage), sin_e = load(stage + 4);
+                    const Vec p1 = load(stage + 8), p2 = load(stage + 12);
+                    const Vec p3 = load(stage + 16), p4 = load(stage + 20);
+                    if constexpr (Image) {
+                        const Vec x = splat(value[index[k] * stride]);
+                        const Vec y = splat(value[index[k] * stride + 1]);
+                        const Vec zx = x * cos_e + y * sin_e;
+                        const Vec zy = y * cos_e - x * sin_e;
+                        sum[0] = sum[0] + zx * p1;  // S1c
+                        sum[1] = sum[1] + zy * p3;  // S2c
+                        sum[2] = sum[2] + zy * p4;  // S3s
+                        sum[3] = sum[3] + zx * p2;  // S4s
+                        sum[4] = sum[4] + zy * p1;  // S3c
+                        sum[5] = sum[5] + zx * p3;  // S4c
+                        sum[6] = sum[6] + zx * p4;  // S1s
+                        sum[7] = sum[7] + zy * p2;  // S2s
+                    } else {
+                        const Vec weight = splat(value[index[k] * stride]);
+                        const Vec zx = weight * cos_e;
+                        const Vec zy = -(weight * sin_e);
+                        sum[0] = sum[0] + zx * p1;  // U1
+                        sum[1] = sum[1] + zx * p2;  // U2
+                        sum[2] = sum[2] + zy * p3;  // U3
+                        sum[3] = sum[3] + zy * p4;  // U4
+                    }
+                }
+                double* out = t.c_n + (i * t.chains + h) * kSlots * ldn + 4 * q;
+#pragma GCC unroll 8
+                for (i64 s = 0; s < kSlots; ++s) {
+                    store(out + s * ldn, load(out + s * ldn) + sum[s]);
+                }
+            }
+        }
+    }
+}
+
+template <bool Full>
+void xa_n_block_core(const XaUnit& t, i64 first, i64 count) {
+    if (t.components == 2) {
+        xa_n_sums<true, Full>(t, first, count);
+    } else {
+        xa_n_sums<false, Full>(t, first, count);
+    }
+}
+
+void xa_n_block(const XaUnit& t, i64 first, i64 count) {
+    xa_split_block(t.u, t.n_index + first, count, t.u_split);
+    xa_split_block(t.v, t.n_index + first, count, t.v_split);
+    xa_row_table(t, count);
+    xa_n_columns(t, count);
+    if (t.core == Core::full) {
+        xa_n_block_core<true>(t, first, count);
+    } else {
+        xa_n_block_core<false>(t, first, count);
     }
 }
