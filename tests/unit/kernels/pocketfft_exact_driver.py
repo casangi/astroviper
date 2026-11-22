@@ -70,6 +70,11 @@ LINE = 0
 GRID_IMAGE, GRID_SPECTRUM, GRID_WORK = 0, 1, 2
 #: Dynamic shared memory a kernel takes without opting in.
 DEFAULT_SHARED_BYTES = 48 * 1024
+#: The words of :meth:`Engine.r2c_rows`' and :meth:`Engine.c2r_rows`' output
+#: before the launch: a signalling NaN, which no transform of finite values
+#: gives, so that a word the launch leaves unwritten differs from the header's
+#: even when the pool hands back a block that holds an earlier call's output.
+UNWRITTEN = 0x7FF0_DEAD_BEEF_0001
 
 
 def dev_module():
@@ -327,6 +332,8 @@ class Engine:
                 out = cp.empty((lines, n // 2 + 1), np.complex128)
             else:
                 out = cp.empty((lines, n), np.float64)
+            if out.size:
+                out.view(np.uint64).fill(UNWRITTEN)
             work = self.row_work(s, lines, threads)
             skip = self._skip(zero_rows, data) if forward else None
             zero = None if skip is None else self.zero_spectrum(n, float(fct))
@@ -346,7 +353,9 @@ class Engine:
         whatever ``n``. ``keep``: a list that gets the device input after the
         call (it must be ``x``). ``threads``: the block size. ``zero_rows``:
         None, ``"detect"`` or ``L`` flags, as :meth:`rfft2_half`: the lines
-        of +0 get :meth:`zero_spectrum` of ``fct`` instead of a transform."""
+        of +0 get :meth:`zero_spectrum` of ``fct`` instead of a transform.
+        The output's words are :data:`UNWRITTEN` until the launch writes
+        them."""
         if x.dtype != np.float64 or x.ndim != 2 or not x.flags.c_contiguous:
             raise ValueError("x must be a C-ordered 2-D float64 array")
         n = x.shape[1]

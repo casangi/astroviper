@@ -2035,7 +2035,8 @@ def test_the_row_kernels_loop_over_their_lines(engine, monkeypatch, blocks, reco
     # lines b, b + blocks, ...; 13 lines, both layouts, r2c without pruning, with
     # the device's zero-row test and with the caller's flags (pruned rows inside a
     # block's loop, next to transformed ones), c2r, fct 1 and 0.375, against the
-    # header; the work array is 2 n doubles per block
+    # header (the driver's outputs start as driver.UNWRITTEN, so a line that no
+    # block writes differs); the work array is 2 n doubles per block
     hold_row_blocks(monkeypatch, blocks)
     lines = 13
     total = differing = 0
@@ -2174,8 +2175,10 @@ def test_t15_the_global_rows_work_is_per_block(engine, monkeypatch, record):
     # row work of a grid is 16 n min(ny, B) bytes, not 16 n ny. The pool requests
     # of a 2-D forward and inverse (a memory hook) are that work array and nothing
     # else, none in the shared layout; outputs bitwise. (1) B of the global row
-    # kernels of 6534 (256 threads): any number of lines takes at most B blocks, B
-    # within the threads a multiprocessor runs (no allocation). (2) The device's
+    # kernels of 6534 (256 threads; forced, since 16 n bytes fit the opt-in shared
+    # memory of a GPU with more than the RTX 3090's 99 KiB): any number of lines
+    # takes min(lines, B) blocks, B within the threads a multiprocessor runs (no
+    # allocation). (2) The device's
     # own B: rows of 64 forced to the global layout, on more rows than B (1320 x
     # 64 on an RTX 3090). (3) B held to 8, so that small grids of long rows have
     # more rows than blocks.
@@ -2185,11 +2188,12 @@ def test_t15_the_global_rows_work_is_per_block(engine, monkeypatch, record):
     resident = {}
     with device.lock, cp.cuda.Device(device.id), device.stream:
         for forward in (True, False):
-            s = engine.row_schedule(6534, forward)
+            s = engine.row_schedule(6534, forward, True)
             assert s["layout"] == "global" and s["threads"] == 256
             blocks = engine.row_blocks(s, 10**6)
             assert 1 <= blocks <= device.sm_count * (per_sm // 256)
-            assert blocks == device.max_blocks(engine.functions[s["kernel"]], 256)
+            assert engine.row_blocks(s, blocks + 1) == blocks
+            assert engine.row_blocks(s, blocks - 1) == blocks - 1
             resident[s["kernel"]] = blocks
         # (2): the device's B of the forced global rows of 64, both ways
         nx = 64
