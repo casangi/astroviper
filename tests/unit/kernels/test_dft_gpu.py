@@ -49,13 +49,15 @@ gpu_memory_limit=6442450944)``.
    neither CuPy nor the fast extension. With CuPy refused, a call below the
    default floor, an S call and a declined call attempt no import of CuPy from
    AstroVIPER's code and open no device.
-8. A fresh interpreter without CuPy: ``available()`` is False and
-   ``check_environment()`` raises ``RuntimeError`` naming CuPy.
+8. A fresh interpreter without CuPy: ``available()`` is False,
+   ``check_environment()`` raises ``RuntimeError`` naming CuPy, and so does a
+   call bound for the GPU (``samples_written`` 0, the note), which writes
+   nothing (GD4 §4.7).
 9. The trace line of each path (S, the B of a stub's engine O, declined, and
    routed by floor, fill, empty, range, chains and types) through
    ``_switch._call_traced``.
-10. No environment read in the new files (``cuda/dft_direct.cu`` among
-    them).
+10. No environment read in the new files (``cuda/dft_direct.cu`` and
+    ``test_dft_gpu_dask.py`` among them).
 11. The kernel's cos/sin: ``_cos_sin_turns(t, "g1")`` and ``(t, "g2")``
     (``dft_cos_sin_turns<VAR>``) are the reference's ``cos_sin_turns`` bit for
     bit on ``test_dft_phasor``'s 2^18 turns; infinite and NaN turns give NaN
@@ -97,6 +99,59 @@ gpu_memory_limit=6442450944)``.
 22. The trace line of a GPU call has the GPU's fields.
 23. ``prewarm_call()`` compiles its four instances, all of them audited, and
     writes only its own arrays.
+
+Tests 24-35 check the CPU+GPU sharing of engine-R calls (INTEGRATION P1),
+the errors (GD4 §4.7), the fit route and the memory bounds (GD4 §8) and the
+concurrency (GD4 test 9). Each test gets a fresh calibration of the "auto"
+share.
+
+24. A forced share (``_share`` 0, 0.3, 1 and ``"off"``) at threads {1, 6, 0}
+    and each CPU ISA, on a call of one model time (the rows of the flattened
+    n_time x n_baseline axis as the unit), one of two model times and one of
+    a non-injective time_map (whole times as the unit), and one with NaN
+    initial values and skipped rows: the unshared call's bytes, which are
+    ``dft=fast``'s and the reference's; ``cpu_rows`` and ``cpu_share``
+    follow the unit's rounding.
+25. A share that ``decide()`` routes otherwise never runs on the CPU: one
+    made only of w = 0 rows (path S), one that a stub gives engine O on a
+    plane with samples, and one that a stub declines: ``cpu_rows`` 0 and
+    ``share_refused``, the reference's bytes, and the fast extension's entry
+    never called.
+26. The "auto" rule with the rates given: the CPU's fractions 0.1 and 0.9
+    are shared, one ulp outside them not (at 39, 40 and 41 rows); a part one
+    ulp of the terms short of 0.2 s is not; the calibration factors of the
+    walls.
+27. The calibration on the device, the rates patched: a shared call's walls
+    (a clock that gives each side its wall) set the factors of its kind,
+    which the next "auto" call's split uses.
+28. A share that the fast extension declines (a stub) is computed by the
+    GPU: the reference's bytes and ``cpu_share_declined``. A share that
+    raises gives ``RuntimeError`` after the GPU's part, with
+    ``samples_written``, the note, and the share's rows unchanged.
+29. An injected launch failure (``_fail_plane=2`` of 3 planes; GD4 test 10),
+    with and without a share: ``RuntimeError`` with ``samples_written`` the
+    GPU's samples of plane 1, which are the reference's, the later planes'
+    GPU rows unchanged (the share's rows the reference's), and the note; the
+    pool holds no more than before while the caller keeps the exception. A
+    CUDA error or an out-of-memory error in a launch is a ``RuntimeError``
+    naming it, as is a kernel that does not compile; nothing is written.
+30. A child forked after its parent opened the device: its call bound for
+    the GPU raises ``RuntimeError`` naming the fork and writes nothing; the
+    parent's calls run on the GPU before and after.
+31. The fit route: ``gpu_memory_limit`` 4096 and ``"0.00001%"`` give
+    ``"routed"``/``"fit"`` with ``dft=fast``'s bytes and no GPU write; a need
+    above the memory available is checked again after ``reclaim()``: it then
+    runs on the GPU if it fits, else it is routed.
+32. The memory of a call (GD4 test 10: 2 polarizations, 512 x 512 pixels,
+    3,000 samples, w != 0, no share): the pool's high-water mark <= the
+    trace's ``device_bytes`` (``_need``) <= GD4 §8's device bound D + 512 B
+    per allocation (CuPy's rounding), and the host's tracemalloc peak <= GD4
+    §8's host bound H + 512 B.
+33. Two threads at once give the serial calls' bytes: one on the GPU, the
+    other ``"routed"``/``"device_busy"`` (GD4 test 9).
+34. Another thread runs Python code while a GPU call waits for the device
+    (GD4 test 9).
+35. The trace line of a shared call has the share's fields.
 """
 
 import functools
@@ -104,10 +159,13 @@ import importlib
 import importlib.resources
 import inspect
 import json
+import math
 import os
 import re
+import sys
 import threading
 import time
+import tracemalloc
 import types
 import zlib
 from pathlib import Path
@@ -227,6 +285,15 @@ def reports(monkeypatch):
         gpu, "report_path", lambda kernel, path, **f: seen.append((kernel, path, f))
     )
     return seen
+
+
+@pytest.fixture(autouse=True)
+def calibration(monkeypatch):
+    """A fresh calibration of the "auto" share for each test (process state
+    that only the timing reads)."""
+    fresh = gpu._Calibration()
+    monkeypatch.setattr(gpu, "_calibration", fresh)
+    return fresh
 
 
 @pytest.fixture
@@ -393,6 +460,32 @@ EXTRA = {  # name: (factory of (args, kwargs), the route at gpu_min_size=0)
             "CPU) or 'generic' (the baseline routines)",
         )
         for value in ("avx2", None)
+    ]
+    + [
+        (
+            {"_share": value},
+            ValueError,
+            f"_share={value!r}: expected 'auto', 'off' or the GPU's fraction of the "
+            "rows, in [0, 1]",
+        )
+        for value in (1.5, -0.1, math.nan, math.inf, True, False, "on", "Auto", None)
+    ]
+    + [
+        (
+            {"_fail_plane": 0},
+            ValueError,
+            "_fail_plane=0: expected a plane position >= 1",
+        ),
+        (
+            {"_fail_plane": True},
+            TypeError,
+            "_fail_plane=True: expected a plane position >= 1, not bool",
+        ),
+        (
+            {"_fail_plane": 2.0},
+            TypeError,
+            "_fail_plane=2.0: expected a plane position >= 1, not float",
+        ),
     ],
 )
 def test_bind_validates_its_options(options, error, text):
@@ -410,6 +503,7 @@ def test_bind_names_its_entry_and_wraps_it():
     )
     assert gpu.bind("dft_predict") is gpu.dft_predict
     assert gpu.bind("dft_predict", gpu_min_size=gpu.DEFAULT_MIN_SIZE) is gpu.dft_predict
+    assert gpu.bind("dft_predict", _share="auto", _fail_plane=None) is gpu.dft_predict
     for options in (
         {"gpu_min_size": 0},
         {"gpu_memory_limit": 6442450944},
@@ -417,10 +511,25 @@ def test_bind_names_its_entry_and_wraps_it():
         {"gpu_memory_limit": "100%"},
         {"_variant": "g1"},
         {"_variant": "g2,emu0"},
+        {"_share": "off"},
+        {"_share": 0},
+        {"_share": 0.3},
+        {"_share": 1},
+        {"_share": np.float64(0.5)},
+        {"_fail_plane": 1},
     ):
         bound = gpu.bind("dft_predict", **options)
         assert bound is not gpu.dft_predict and bound.__wrapped__ is gpu.dft_predict
         assert bound.__name__ == "dft_predict"
+    assert list(inspect.signature(gpu.bind).parameters) == [
+        "entry",
+        "gpu_min_size",
+        "gpu_memory_limit",
+        "_variant",
+        "_share",
+        "_cpu_isa",
+        "_fail_plane",
+    ]
 
 
 # ---------------------------------------------------------------------------------------------- 2. _cpu_isa
@@ -830,27 +939,55 @@ def test_importing_and_cpu_routes_import_no_cupy(run_python):
     assert result["device"] is False and result["cupy"] is False
 
 
+#: ``available()``, ``check_environment()`` and a call bound for the GPU (w !=
+#: 0, ``gpu_min_size=0``, the limit ``argv[2]``) with ``argv[1]`` refused.
 WITHOUT_CUPY = r"""
 import json
 import os
 import sys
 
+import numpy as np
+
 sys.modules[sys.argv[1]] = None  # an import of it raises ModuleNotFoundError
+from astroviper._kernels.gpu import _runtime
 from astroviper._kernels.gpu import dft as gpu
 
-result = {"available": gpu.available(), "check": None}
+result = {"available": gpu.available(), "check": None, "call": None}
 try:
     gpu.check_environment()
 except RuntimeError as e:
     result["check"] = str(e)
+reports = []
+gpu.report_path = lambda kernel, path, **fields: reports.append(path)
+rng = np.random.default_rng(20261122)
+n = 16
+l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
+model = rng.uniform(-1e-3, 1e-3, (1, 1, 2, n, n))
+uvw = rng.uniform(-1e3, 1e3, (2, 9, 3))
+vis = np.full((2, 9, 1, 2), 0.25 - 0.5j)
+before = vis.tobytes()
+rest = (np.array([1e11]), np.zeros(1, np.int64), np.zeros(2, np.int64), np.arange(2))
+function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=int(sys.argv[2]))
+try:
+    function(model, vis, uvw, *rest, l, -l)
+except RuntimeError as e:
+    result["call"] = [str(e), e.samples_written, e.__notes__]
+result["unchanged"] = vis.tobytes() == before
+result["reports"] = reports
+result["device"] = _runtime._device is not None
 print("RESULT", json.dumps(result))
 """
 
 
-def test_available_and_check_environment_without_cupy(run_python):
-    result = _result(run_python("-c", WITHOUT_CUPY, "cupy"))
+def test_without_cupy(run_python):
+    result = _result(run_python("-c", WITHOUT_CUPY, "cupy", str(LIMIT)))
     assert result["available"] is False
     assert result["check"] is not None and "CuPy is not available" in result["check"]
+    message, written, notes = result["call"]
+    assert message.startswith("CuPy is not available")
+    assert written == 0 and notes == ["dft=gpu: the call wrote nothing"]
+    assert result["unchanged"] is True
+    assert result["reports"] == [] and result["device"] is False
 
 
 # ---------------------------------------------------------------------------------------------- 9. trace
@@ -942,6 +1079,7 @@ def test_no_environment_read_in_the_new_files():
         Path(gpu.__file__),
         Path(str(CUDA.joinpath("dft_direct.cu"))),
         Path(__file__),
+        Path(__file__).with_name("test_dft_gpu_dask.py"),
     )
     for path in files:
         text = path.read_text(encoding="utf-8")
@@ -1606,6 +1744,13 @@ GPU_FIELDS = {
     "device_s",
     "host_s",
     "versions",
+    "device_bytes",
+    "cpu_rows",
+    "cpu_share",
+    "cpu_s",
+    "cpu_path",
+    "share_refused",
+    "cpu_share_declined",
 }
 
 
@@ -1622,7 +1767,10 @@ def test_trace_of_a_gpu_call(device, tmp_path):
     record = json.loads(line)
     assert (record["kernel"], record["impl"], record["path"]) == ("dft", "gpu", "gpu")
     assert record["error"] is None and GPU_FIELDS <= set(record)
-    assert "reason" not in record and "cpu_path" not in record
+    assert "reason" not in record and record["device_bytes"] > 0
+    assert (record["cpu_rows"], record["cpu_share"], record["cpu_s"]) == (0, 0.0, 0.0)
+    assert record["cpu_path"] is None and record["share_refused"] is None
+    assert record["cpu_share_declined"] is False
     assert record["variant"] in ("g1,emu0", "g2,emu0")
     assert record["samples"] == plan.total and record["planes"] == len(plan.planes)
     assert len(record["chains"]) == len(plan.planes)
@@ -1670,3 +1818,738 @@ def test_prewarm_call(device, monkeypatch, reports):
     for target in targets:
         assert target.shape == (2, 64, 1, 2) and target.dtype == np.complex128
         assert np.all(target != 0) and np.isfinite(target).all()
+
+
+# ---------------------------------------------------------------------------------------------- 24. forced shares
+def _two_model_times():
+    """``planes_and_maps`` with its two times on two model times."""
+    call = fc.B_CASES["planes_and_maps"]()
+    if np.unique(call["time_map"]).size < 2:
+        call["time_map"] = np.array([0, 1], np.int64)
+    return call
+
+
+def _non_injective_map():
+    """Five times on two model times, ``time_map`` [1, 0, 1, 1, 0]."""
+    call = fc._b_call(
+        zlib.crc32(b"non_injective_map"),
+        m_time=2,
+        n_time=5,
+        n_baseline=12,
+        n_chan=2,
+        relation="none",
+    )
+    call["time_map"] = np.array([1, 0, 1, 1, 0], np.int64)
+    return call
+
+
+def _nan_outputs_and_skipped_rows():
+    return fc._b_call(
+        zlib.crc32(b"nan_outputs_and_skipped_rows"),
+        nan_out=True,
+        nan_rows=True,
+        n_chan=2,
+    )
+
+
+#: name: (builder, the share's unit)
+SHARE_CASES = {
+    "many_rows_96x2ch": (fc.B_CASES["many_rows_96x2ch"], "rows"),
+    "planes_and_maps": (_two_model_times, "times"),
+    "non_injective_map": (_non_injective_map, "times"),
+    "nan_outputs_and_skipped_rows": (_nan_outputs_and_skipped_rows, "rows"),
+}
+FORCED_SHARES = (0, 0.3, 1, "off")
+
+
+def _share_plan(make):
+    """``(call, plan, chains, unit)`` of a call that the GPU takes."""
+    args, kwargs = make()
+    call, reason = gpu._bind(args, kwargs)
+    assert reason is None
+    plan = gpu._plan(call)
+    reason, chains = gpu._domain(call, plan)
+    assert reason is None
+    return call, plan, chains, gpu._unit(call, plan)
+
+
+@pytest.mark.parametrize("cpu_isa", CPU_ISAS)
+@pytest.mark.parametrize("threads", (1, 6, 0))
+@pytest.mark.parametrize("share", FORCED_SHARES, ids=str)
+@pytest.mark.parametrize("name", SHARE_CASES)
+def test_a_forced_share_is_the_unshared_call(
+    device, reports, name, share, threads, cpu_isa
+):
+    build, kind = SHARE_CASES[name]
+    make = fc._given(build, threads=threads)
+    call, plan, _, (units, rows, _) = _share_plan(make)
+    assert (rows == 1) == (kind == "rows")
+    want = fc._outcome(reference, make)
+    _check_same(fc._outcome(fastdft.dft_predict, make), want)
+    path, _, unshared = _ran(_on_device(_share="off", _cpu_isa=cpu_isa), make, reports)
+    assert path == "gpu"
+    _check_same(unshared, want)
+    path, fields, got = _ran(_on_device(_share=share, _cpu_isa=cpu_isa), make, reports)
+    assert path == "gpu"
+    _check_same(got, unshared)
+    n = plan.used.size
+    g = units if share == "off" else round(share * units)
+    cpu_rows = n - g * rows
+    assert (fields["cpu_rows"], fields["cpu_share"]) == (cpu_rows, cpu_rows / n)
+    assert fields["share_refused"] is None and fields["cpu_share_declined"] is False
+    if cpu_rows:
+        assert fields["cpu_path"] == "B" and fields["cpu_s"] > 0.0
+    else:
+        assert fields["cpu_path"] is None and fields["cpu_s"] == 0.0
+    if share == 0:  # the CPU computed every row
+        assert fields["planes"] == 0 and fields["launches"] == 0
+
+
+# ---------------------------------------------------------------------------------------------- 25. refused shares
+def _second_half_w0():
+    """A call of one model time whose second time (the second half of its
+    rows) has w = 0 in every row."""
+    call = fc._b_call(zlib.crc32(b"second_half_w0"), n_time=2, n_baseline=24)
+    call["uvw"][1, :, 2] = 0.0
+    return call
+
+
+def _fast_spied(decide):
+    """The fast extension with ``decide``, and the vis_data of each call of
+    its ``dft_predict`` (which it then runs)."""
+    calls = []
+
+    def predict(*args, **kwargs):
+        calls.append(kwargs.get("vis_data", args[1] if len(args) > 1 else None))
+        return ext.dft_predict(*args, **kwargs)
+
+    fast = types.SimpleNamespace(
+        DECLINED=ext.DECLINED, ISA=ext.ISA, dft_predict=predict, decide=decide
+    )
+    return fast, calls
+
+
+def _share_decide(change):
+    """``decide``, with ``change(path, engines)`` applied for the share's calls
+    (by keyword only; the call's own is by position)."""
+
+    def decide(*args, **kwargs):
+        decision = ext.decide(*args, **kwargs)
+        return decision if args else change(*decision)
+
+    return decide
+
+
+REFUSED = {  # name: (decide, the share's refusal)
+    "w0_rows_take_s": (ext.decide, "S"),
+    "engine_o": (
+        _share_decide(lambda path, engines: (path, tuple(e and "O" for e in engines))),
+        "O",
+    ),
+    "declined": (_share_decide(lambda path, engines: (ext.DECLINED, ())), "declined"),
+}
+
+
+@pytest.mark.parametrize("name", REFUSED)
+def test_a_share_that_decide_routes_otherwise_never_runs_on_the_cpu(
+    device, reports, monkeypatch, name
+):
+    decide, refused = REFUSED[name]
+    build = (
+        _second_half_w0 if name == "w0_rows_take_s" else fc.B_CASES["many_rows_96x2ch"]
+    )
+    make = fc._given(build)
+    call, plan, _, unit = _share_plan(make)
+    assert unit[1] == 1 and ext.decide(*make()[0])[0] == "B"
+    if name == "w0_rows_take_s":
+        assert ext.decide(**gpu._share_arguments(call, unit, unit[0] // 2))[0] == "S"
+    fast, calls = _fast_spied(decide)
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: fast)
+    path, fields, got = _ran(_on_device(_share=0.5), make, reports)
+    assert path == "gpu" and calls == []
+    assert (fields["cpu_rows"], fields["share_refused"]) == (0, refused)
+    assert fields["cpu_path"] is None and fields["cpu_s"] == 0.0
+    _check_same(got, fc._outcome(reference, make))
+
+
+# ---------------------------------------------------------------------------------------------- 26. the "auto" rule
+def _cpu_fraction(rates):
+    """The CPU's fraction R_cpu / (R_cpu + R_gpu) of ``(R_gpu, R_cpu)``."""
+    return rates[1] / (rates[1] + rates[0])
+
+
+def _nudged(rates, side, predicate):
+    """``rates`` with the rate of ``side`` (0 the GPU's, 1 the CPU's) moved up
+    by ulps until ``predicate`` holds for the CPU's fraction."""
+    rates = list(rates)
+    for _ in range(64):
+        rates[side] = float(np.nextafter(rates[side], np.inf))
+        if predicate(_cpu_fraction(rates)):
+            return tuple(rates)
+    raise AssertionError("no such rates")
+
+
+@pytest.mark.parametrize("units", (39, 40, 41))
+def test_auto_share_rule(units):
+    """Parts of about 100 s; the CPU's units are f units rounded."""
+    low, high = (9.0, 1.0), (1.0, 9.0)
+    assert _cpu_fraction(low) == 0.1 and _cpu_fraction(high) == 0.9
+    for rates in (low, high, (1.0, 1.0), (3.0, 1.0), (1.0, 4.0)):
+        f = _cpu_fraction(rates)
+        g = gpu._gpu_units("auto", units, 1e4, rates)
+        assert g == round((1.0 - f) * units) and 0 < g < units
+        assert abs((units - g) - f * units) <= 0.5
+    below = _nudged(low, 0, lambda f: f < 0.1)
+    above = _nudged(high, 1, lambda f: f > 0.9)
+    assert gpu._gpu_units("auto", units, 1e4, below) == units
+    assert gpu._gpu_units("auto", units, 1e4, above) == units
+
+
+def test_auto_share_rule_needs_parts_of_a_fifth_of_a_second():
+    # 16 units at equal rates: 8 and 8, each part terms / 2 seconds
+    assert gpu._gpu_units("auto", 16, 0.4, (1.0, 1.0)) == 8
+    assert gpu._gpu_units("auto", 16, float(np.nextafter(0.4, 0.0)), (1.0, 1.0)) == 16
+    # 5 units: 2.5 to 2 on the GPU (ties to even), its part 2 terms / 5 the shorter
+    assert gpu._gpu_units("auto", 5, 0.5, (1.0, 1.0)) == 2
+    assert gpu._gpu_units("auto", 5, float(np.nextafter(0.5, 0.0)), (1.0, 1.0)) == 5
+    # at least one unit on each side: 0.9 of 2 units is 2, 0.1 of them 0
+    assert gpu._gpu_units("auto", 2, 1e9, (9.0, 1.0)) == 2
+    assert gpu._gpu_units("auto", 2, 1e9, (1.0, 9.0)) == 2
+    assert gpu._gpu_units("auto", 1, 1e9, (1.0, 1.0)) == 1  # one unit: never shared
+
+
+@pytest.mark.parametrize(
+    "share, units, g",
+    [
+        ("off", 13, 13),
+        (0.0, 13, 0),
+        (0.3, 13, 4),
+        (0.5, 13, 6),  # 6.5: ties to even
+        (0.5, 5, 2),
+        (0.25, 2, 0),
+        (1.0, 13, 13),
+        (0.3, 96, 29),
+        (0.3, 2, 1),
+        (0.3, 5, 2),  # 1.5: ties to even
+    ],
+)
+def test_a_forced_share_is_its_rounded_units(share, units, g):
+    """The GPU's fraction (or ``"off"``) whatever the rates and the terms."""
+    for terms, rates in ((1e-9, (1.0, 1.0)), (1e9, (1.0, 0.0))):
+        assert gpu._gpu_units(share, units, terms, rates) == g
+
+
+def test_auto_share_rule_takes_the_calibrated_rates():
+    assert gpu._gpu_units("auto", 16, 1e6, (1.0, 1.0)) == 8
+    assert gpu._gpu_units("auto", 16, 1e6, (1.0, 1.0), (1.0, 3.0)) == 4  # f = 3/4
+    assert gpu._gpu_units("auto", 16, 1e6, (1.0, 1.0), (3.0, 1.0)) == 12  # f = 1/4
+    assert gpu._gpu_units("auto", 16, 1e6, (1.0, 1.0), (1.0, 0.0)) == 16
+    assert gpu._gpu_units("auto", 16, 1e6, (math.nan, 1.0)) == 16
+    assert gpu._gpu_units("auto", 16, 1e6, (1.0, math.inf)) == 16
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 3.0, 0.25) == (10.0, 3.0)
+    short = float(np.nextafter(0.2, 0.0))
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.2, 3.0, 0.2) == (25.0, 3.75)
+    assert gpu._calibrated((2.0, 4.0), 10.0, short, 3.0, 0.5) is None
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 3.0, short) is None
+    assert gpu._calibrated((2.0, 4.0), 0, 0.5, 3.0, 0.5) is None
+    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 0, 0.5) is None
+
+
+def test_the_rates_are_the_estimates():
+    for n, rate in gpu._GPU_RATE:
+        assert gpu._gpu_rate(n) == pytest.approx(rate, rel=1e-12)
+    assert gpu._gpu_rate(1) == 1.45e9 and gpu._gpu_rate(10**6) == 6.19e9
+    middle = gpu._gpu_rate(math.sqrt(1024 * 2624))
+    assert middle == pytest.approx((1.45e9 + 3.72e9) / 2, rel=1e-12)
+    plan = types.SimpleNamespace(total=6000, planes=(0, 1), threads=3)
+    device = types.SimpleNamespace(sm_count=41)
+    r_gpu, r_cpu = gpu._rates(device, plan)
+    assert r_gpu == gpu._gpu_rate(3000) * 41 / 82
+    assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count())
+
+
+# ---------------------------------------------------------------------------------------------- 27. calibration
+class _Walls:
+    """A clock for the shares' walls: the calls of the test's thread (the
+    GPU's part) alternate between 0 and ``gpu_s``, those of another thread
+    (the CPU's share) between 0 and ``cpu_s``."""
+
+    def __init__(self, gpu_s, cpu_s):
+        self.host = threading.current_thread()
+        self.walls = {True: gpu_s, False: cpu_s}
+        self.calls = {True: 0, False: 0}
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        host = threading.current_thread() is self.host
+        with self.lock:
+            k = self.calls[host]
+            self.calls[host] += 1
+        return self.walls[host] * (k % 2)
+
+
+def test_auto_share_rule_calibrates_from_a_shared_calls_walls(
+    device, reports, monkeypatch, calibration
+):
+    """The rates (1e5, 1e5) terms/s: "auto" shares 48 of 96 rows (parts of
+    0.46 s); the walls 2 s (GPU) and 1 s (CPU) give the factors, under which
+    the next call's split is another one."""
+    make = fc._given(fc.B_CASES["many_rows_96x2ch"])
+    call, plan, chains, (units, _, _) = _share_plan(make)
+    pixels = call.l.size * call.m.size
+    rates = (1.0e5, 1.0e5)
+    monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
+    walls = _Walls(gpu_s=2.0, cpu_s=1.0)
+    monkeypatch.setattr(gpu, "_clock", walls)
+    want = fc._outcome(reference, make)
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == 48 and fields["cpu_s"] == 1.0
+    _check_same(got, want)
+    half = plan.total // 2 * pixels
+    factors = (half / 2.0 / rates[0], half / 1.0 / rates[1])
+    assert calibration.factors == {gpu._kind(chains): factors}
+    g = gpu._gpu_units("auto", units, plan.terms, rates, factors)
+    assert 0 < g < units and g != 48
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == units - g
+    _check_same(got, want)
+    assert walls.calls == {True: 4, False: 4}
+
+
+# ---------------------------------------------------------------------------------------------- 28. a share that fails
+def _vis_rows(vis):
+    """vis_data's words by flat row (n_time n_baseline, n_chan, n_pol)."""
+    return fc._words(vis).reshape(vis.shape[0] * vis.shape[1], -1)
+
+
+@pytest.mark.parametrize("outcome", ("declined", "raises"))
+def test_a_cpu_share_that_declines_is_computed_by_the_gpu(
+    device, reports, monkeypatch, outcome
+):
+    make = fc._given(fc.B_CASES["many_rows_96x2ch"])
+    shares = []
+
+    def predict(*args, **kwargs):  # the share's: nothing written
+        shares.append(kwargs["vis_data"].shape)
+        if outcome == "raises":
+            raise ValueError("a stub share")
+        return ext.DECLINED
+
+    fast = types.SimpleNamespace(
+        DECLINED=ext.DECLINED, ISA=ext.ISA, dft_predict=predict, decide=ext.decide
+    )
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: fast)
+    want = make()[0]
+    reference(*want)
+    if outcome == "declined":
+        path, fields, got = _ran(_on_device(_share=0.5), make, reports)
+        assert path == "gpu" and shares == [(1, 48, 2, 2)]
+        assert fields["cpu_share_declined"] is True and fields["cpu_path"] == "declined"
+        assert fields["cpu_rows"] == 48 and fields["planes"] == 1
+        _check_same(got, fc._outcome(reference, make))
+        return
+    args, kwargs = make()
+    initial = args[1].copy()
+    reports.clear()
+    with pytest.raises(RuntimeError) as e:
+        _on_device(_share=0.5)(*args, **kwargs)
+    assert str(e.value) == (
+        "dft=gpu: the CPU share (rows 48 to 95) raised ValueError: a stub share"
+    )
+    assert isinstance(e.value.__cause__, ValueError) and shares == [(1, 48, 2, 2)]
+    assert e.value.samples_written == 96
+    assert e.value.__notes__ == [
+        "dft=gpu: the GPU wrote 96 of the call's samples (its planes with samples in "
+        "order, each in blocks of rows x channels), the later ones unchanged (but for "
+        "the rows 48 to 95, which its CPU share, which raised, may have written in part)"
+    ]
+    got, ref, prior = _vis_rows(args[1]), _vis_rows(want[1]), _vis_rows(initial)
+    np.testing.assert_array_equal(got[:48], ref[:48])
+    np.testing.assert_array_equal(got[48:], prior[48:])
+    ((_, path, fields),) = reports
+    assert path == "gpu" and fields["cpu_path"] is None and fields["cpu_rows"] == 48
+
+
+# ---------------------------------------------------------------------------------------------- 29. errors
+def _three_planes():
+    """Three planes with samples (one model time, three model channels, each
+    of its own channel), 48 rows, initial values 0.25 - 0.5j."""
+    call = fc._b_call(
+        zlib.crc32(b"three_planes"),
+        m_chan=3,
+        n_chan=3,
+        relation="none",
+        vis_fill=0.25 - 0.5j,
+    )
+    call["frequency_map"] = np.arange(3, dtype=np.int64)
+    return call
+
+
+#: The note of a GPU failure after ``n`` samples, without a share.
+WROTE = (
+    "dft=gpu: the GPU wrote {} of the call's samples (its planes with samples in "
+    "order, each in blocks of rows x channels), the later ones unchanged"
+)
+
+
+@pytest.mark.parametrize("share", ("off", 0.5), ids=str)
+def test_an_injected_launch_failure(device, reports, share):
+    args, kwargs = fc._given(_three_planes)()
+    initial = args[1].copy()
+    want = fc._given(_three_planes)()[0]
+    reference(*want)
+    used = device.pool.used_bytes()
+    reports.clear()
+    with pytest.raises(RuntimeError) as e:
+        _on_device(_share=share, _fail_plane=2)(*args, **kwargs)
+    assert type(e.value) is RuntimeError
+    assert str(e.value) == "dft=gpu: injected launch failure at plane 2 (_fail_plane)"
+    split = 48 if share == "off" else 24  # the GPU's rows [0, split)
+    assert e.value.samples_written == split  # plane 1's, one channel a row
+    note = WROTE.format(split)
+    if share != "off":
+        note += " (but for the rows 24 to 47, which its CPU share wrote)"
+    assert e.value.__notes__ == [note]
+    # the caller keeps the exception: no device memory with it
+    assert device.pool.used_bytes() == used
+    got, ref, prior = (
+        x.reshape(48, 3, -1) for x in map(_vis_rows, (args[1], want[1], initial))
+    )
+    np.testing.assert_array_equal(got[:split, 0], ref[:split, 0])
+    np.testing.assert_array_equal(got[:split, 1:], prior[:split, 1:])
+    np.testing.assert_array_equal(got[split:], ref[split:])
+    ((_, path, fields),) = reports
+    assert path == "gpu" and fields["planes"] == 1 and fields["cpu_rows"] == 48 - split
+
+
+@pytest.mark.parametrize("kind", ("cuda", "memory", "compile"))
+def test_a_failure_on_the_device_is_a_runtime_error(device, reports, monkeypatch, kind):
+    """A launch that raises CUDA's error or CuPy's out-of-memory error (a
+    patched ``_launch``), or a kernel that does not compile (a patched
+    ``Device.module``, which raises ``RuntimeError`` as the real one does)."""
+    cp = device.cp
+    causes = {
+        "cuda": cp.cuda.runtime.CUDARuntimeError,
+        "memory": cp.cuda.memory.OutOfMemoryError,
+    }
+
+    def fail(kernel, grid, block, args):
+        if kind == "cuda":
+            raise cp.cuda.runtime.CUDARuntimeError(719)  # cudaErrorLaunchFailure
+        raise cp.cuda.memory.OutOfMemoryError(1 << 40, 1 << 30)
+
+    def no_module(name, *args, **kwargs):
+        raise RuntimeError(f"cannot compile or load cuda/{name}.cu: a stub")
+
+    if kind == "compile":
+        monkeypatch.setattr(device, "module", no_module)
+    else:
+        monkeypatch.setattr(gpu, "_launch", fail)
+    args, kwargs = fc._given(_three_planes)()
+    initial = args[1].copy()
+    used = device.pool.used_bytes()
+    with pytest.raises(RuntimeError) as e:
+        _on_device(_share="off")(*args, **kwargs)
+    assert type(e.value) is RuntimeError
+    if kind == "compile":
+        assert str(e.value) == "cannot compile or load cuda/dft_direct.cu: a stub"
+    else:
+        prefix = {"cuda": "CUDA error", "memory": "out of device memory"}[kind]
+        assert str(e.value) == f"dft=gpu: {prefix}: {e.value.__cause__}"
+        assert type(e.value.__cause__) is causes[kind]
+    assert e.value.samples_written == 0
+    assert e.value.__notes__ == ["dft=gpu: the call wrote nothing"]
+    assert args[1].tobytes() == initial.tobytes()
+    assert device.pool.used_bytes() == used
+
+
+# ---------------------------------------------------------------------------------------------- 30. fork
+#: A GPU call, a fork, the child's GPU call (its message, samples_written,
+#: notes and whether it wrote nothing), the parent's next GPU call; the limit
+#: is ``argv[1]``.
+FORKED = r"""
+import json
+import os
+import signal
+import sys
+
+import numpy as np
+
+from astroviper._kernels.gpu import dft as gpu
+
+function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=int(sys.argv[1]))
+paths = []
+gpu.report_path = lambda kernel, path, **fields: paths.append(path)
+
+
+def call(seed):
+    rng = np.random.default_rng(seed)
+    n = 16
+    l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
+    model = rng.uniform(-1e-3, 1e-3, (1, 1, 2, n, n))
+    uvw = rng.uniform(-1e3, 1e3, (2, 9, 3))
+    vis = np.full((2, 9, 1, 2), 0.25 - 0.5j)
+    rest = (np.array([1e11]), np.zeros(1, np.int64), np.zeros(2, np.int64), np.arange(2))
+    return (model, vis, uvw, *rest, l, -l)
+
+
+function(*call(1))  # opens the device
+read, write = os.pipe()
+pid = os.fork()
+if pid == 0:
+    signal.alarm(60)
+    args = call(2)
+    before = args[1].tobytes()
+    try:
+        function(*args)
+        child = ["ran", None, None]
+    except RuntimeError as e:
+        child = [str(e), e.samples_written, e.__notes__]
+    child.append(args[1].tobytes() == before)
+    os.write(write, json.dumps(child).encode())
+    os._exit(0)
+os.close(write)
+status = os.waitpid(pid, 0)[1]
+with os.fdopen(read) as pipe:
+    child = json.loads(pipe.read())
+function(*call(3))
+print("RESULT", json.dumps({"paths": paths, "status": status, "child": child}))
+"""
+
+
+def test_a_forked_child_raises(device, run_python):
+    result = _result(run_python("-c", FORKED, str(LIMIT)))
+    assert result["status"] == 0 and result["paths"] == ["gpu", "gpu"]
+    message, written, notes, unchanged = result["child"]
+    assert message.startswith(
+        "the CUDA device was opened before this process was forked from its parent"
+    )
+    assert written == 0 and notes == ["dft=gpu: the call wrote nothing"]
+    assert unchanged is True
+
+
+# ---------------------------------------------------------------------------------------------- 31. fit
+@pytest.mark.parametrize("limit", (4096, "0.00001%"), ids=str)
+def test_fit(device, reports, monkeypatch, limit):
+    writes = []
+    monkeypatch.setattr(gpu, "_write", lambda *args: writes.append(args))
+    make = fc._given(fc.B_CASES["planes_and_maps"])
+    function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=limit)
+    path, fields, got = _ran(function, make, reports)
+    assert (path, fields) == ("routed", {"reason": "fit", "cpu_path": "B"})
+    assert writes == []
+    _check_same(got, fc._outcome(fastdft.dft_predict, make))
+
+
+@pytest.mark.parametrize("after", ("fits", "does_not_fit"))
+def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
+    device, reports, monkeypatch, after
+):
+    reclaimed = []
+    reclaim = device.reclaim
+
+    def spy():
+        reclaimed.append(True)
+        return reclaim()
+
+    monkeypatch.setattr(device, "reclaim", spy)
+    if after == "fits":  # nothing available at first, then a terabyte
+        available = iter([(0, 0), (1 << 40, 0)])
+        monkeypatch.setattr(gpu, "_available", lambda device, limit: next(available))
+    else:
+        monkeypatch.setattr(gpu, "_need", lambda *args: 1 << 62)
+    make = fc._given(fc.B_CASES["planes_and_maps"])
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert reclaimed == [True]
+    if after == "fits":
+        assert path == "gpu" and fields["device_bytes"] > 0
+    else:
+        assert (path, fields) == ("routed", {"reason": "fit", "cpu_path": "B"})
+    _check_same(got, fc._outcome(fastdft.dft_predict, make))
+
+
+# ---------------------------------------------------------------------------------------------- 32. memory
+def _high_water():
+    """A CuPy memory hook: the high-water mark of the pool memory that the
+    hooked thread's allocations hold (bytes, rounded as the pool rounds)."""
+    from cupy.cuda import memory_hook
+
+    class HighWater(memory_hook.MemoryHook):
+        name = "dft_gpu_high_water"
+
+        def __init__(self):
+            self.live, self.used, self.high = {}, 0, 0
+
+        def malloc_postprocess(self, **kwargs):
+            self.live[kwargs["mem_ptr"]] = kwargs["mem_size"]
+            self.used += kwargs["mem_size"]
+            self.high = max(self.high, self.used)
+
+        def free_postprocess(self, **kwargs):
+            self.used -= self.live.pop(kwargs["mem_ptr"], 0)
+
+    return HighWater()
+
+
+def _memory_case():
+    """GD4 test 10's size: 2 polarizations (two real chains) of 512 x 512
+    pixels, 3,000 samples (one plane), w != 0."""
+    return fc._b_call(
+        zlib.crc32(b"memory_case"),
+        n_l=512,
+        n_m=512,
+        relation="none",
+        n_time=2,
+        n_baseline=1500,
+    )
+
+
+def test_memory_within_the_bounds(device, reports, request):
+    make = fc._given(_memory_case, threads=6)
+    function = _on_device(_share="off")
+    fc._outcome(function, make)  # compiles the kernel, outside the measurement
+    args, kwargs = make()
+    call, plan, chains, _ = _share_plan(lambda: (args, kwargs))
+    hook = _high_water()
+    reports.clear()
+    tracemalloc.start()
+    try:
+        with hook:
+            function(*args, **kwargs)
+        host_peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    ((_, path, fields),) = reports
+    assert path == "gpu" and fields["samples"] == 3000 and fields["bands"] == 1
+    assert fields["chains"] == [2] and fields["cpu_rows"] == 0
+    # GD4 §8: B = min(2^19, n_l n_m), f the band's kept fraction, c = 1, NC = 2
+    b, s, c, nc = 512 * 512, 3000, 1, 2
+    kept = fields["pixels"]
+    f = kept / b
+    device_bound = 2 * kept * (24 + 8 * c * nc) + (24 + 16 * nc) * s
+    host_bound = 2 * b * (1 + f * (104 + 16 * c * nc)) + 100 * s + 8 * min(2**21, 2 * b)
+    need = gpu._need(call, plan, chains, ((0, 512),))
+    measured = {
+        "device_high_water": hook.high,
+        "device_need": need,
+        "device_gd4": device_bound,
+        "host_peak": host_peak,
+        "host_gd4": host_bound,
+    }
+    for key, value in measured.items():
+        request.node.user_properties.append((key, value))  # in a junit XML
+    assert fields["device_bytes"] == need and kept == b
+    # four allocations, each rounded up to 512 bytes by the pool
+    assert 0 < hook.high <= need <= device_bound + 4 * 512, measured
+    assert host_peak <= host_bound + 512, measured
+
+
+# ---------------------------------------------------------------------------------------------- 33-34. concurrency
+def test_two_threads_give_the_serial_bytes(device, reports, monkeypatch):
+    """The first call holds the device (in its first wait) until the second
+    one, started meanwhile, has run on the CPU."""
+    makes = {
+        "first": fc._given(fc.B_CASES["planes_and_maps"]),
+        "second": fc._given(fc.B_CASES["pol4_duplicated"]),
+    }
+    serial = {name: fc._outcome(_on_device(), make) for name, make in makes.items()}
+    for name, make in makes.items():
+        _check_same(serial[name], fc._outcome(reference, make))
+    entered, second_done = threading.Event(), threading.Event()
+    wait = gpu._wait
+
+    def held(event):
+        if threading.current_thread().name == "first" and not entered.is_set():
+            entered.set()
+            second_done.wait(60)
+        wait(event)
+
+    monkeypatch.setattr(gpu, "_wait", held)
+    outcomes = {}
+
+    def work(name):
+        try:
+            outcomes[name] = fc._outcome(_on_device(), makes[name])
+        finally:
+            if name == "second":
+                second_done.set()
+
+    reports.clear()
+    first = threading.Thread(target=work, args=("first",), name="first")
+    second = threading.Thread(target=work, args=("second",), name="second")
+    first.start()
+    assert entered.wait(60)
+    second.start()
+    second.join()
+    first.join()
+    for name in makes:
+        _check_same(outcomes[name], serial[name])
+    paths = sorted((path, fields.get("reason")) for _, path, fields in reports)
+    assert paths == [("gpu", None), ("routed", "device_busy")]
+
+
+def test_the_gil_is_released_during_a_gpu_call(device, reports, monkeypatch):
+    """With a switch interval far longer than the call, this thread runs
+    Python code while the calling thread waits for the device."""
+    make = fc._given(
+        functools.partial(fc._b_call, 44, n_l=128, n_m=128, n_time=2, n_baseline=1500),
+        threads=1,
+    )
+    function = _on_device(_share="off")
+    fc._outcome(function, make)  # compiles the kernel
+    inside, done = threading.Event(), threading.Event()
+    wait = gpu._wait
+
+    def polled(event):
+        inside.set()
+        try:
+            wait(event)
+        finally:
+            inside.clear()
+
+    monkeypatch.setattr(gpu, "_wait", polled)
+    outcome = []
+
+    def work():
+        try:
+            outcome.append(fc._outcome(function, make))
+        finally:
+            done.set()
+
+    seen = 0
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(30.0)
+    try:
+        worker = threading.Thread(target=work)
+        worker.start()
+        while not done.is_set():
+            seen += inside.is_set()
+            time.sleep(0.0005)
+        worker.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert seen > 0 and outcome[0][1] is None
+    assert reports[-1][1] == "gpu"
+
+
+# ---------------------------------------------------------------------------------------------- 35. trace of a share
+def test_trace_of_a_shared_call(device, tmp_path):
+    make = fc._given(fc.B_CASES["many_rows_96x2ch"])
+    args, kwargs = make()
+    function = _on_device(_share=0.5)
+    _switch._call_traced(
+        str(tmp_path), "dft", "dft_predict", "gpu", function, args, kwargs
+    )
+    (trace,) = tmp_path.glob("kernels-*.jsonl")
+    (line,) = trace.read_text().splitlines()
+    record = json.loads(line)
+    assert record["path"] == "gpu" and record["error"] is None
+    assert GPU_FIELDS <= set(record) and "reason" not in record
+    assert (record["cpu_rows"], record["cpu_share"], record["cpu_path"]) == (
+        48,
+        0.5,
+        "B",
+    )
+    assert record["cpu_s"] > 0.0 and record["share_refused"] is None
+    assert record["cpu_share_declined"] is False
+    assert record["samples"] == 192 and record["planes"] == 1
