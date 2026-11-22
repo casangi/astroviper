@@ -998,7 +998,7 @@ def test_the_default_thread_count_is_the_references():
     same bits and the same decision."""
     for entry in cases.ENTRIES:
         signature = getattr(reference, entry).__doc__.splitlines()[0]
-        assert re.search(r"processing_function_threads: [\w.]+ = 1\)", signature)
+        assert re.search(r"processing_function_threads: [^=,()]+ = 1\)", signature)
     binding = _code(MODULE / "python/bindings.cpp")
     defaults = re.findall(r"\bint threads = (\w+);\s*if \(bound\[10 \+ o\]\)", binding)
     assert defaults == ["1"]
