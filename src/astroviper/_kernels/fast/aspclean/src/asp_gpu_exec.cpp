@@ -1,0 +1,677 @@
+// asp=gpu stage 2: the executor of the exact pocketfft port and the setup passes (include/asp_gpu_exec.hpp),
+// compiled only into _aspclean_dev_ext. The plans and schedules are pocketfft_plans.hpp's (the ones the test driver,
+// tests/unit/kernels/pocketfft_exact_driver.py, runs through CuPy); here they run through the CUDA driver on a slot's
+// stream with the table's CUfunction handles, on buffers of the slot: the per-call tables, zero-row spectra and work
+// areas in its arena (a bump layout, made again for each pass), the results in its named buffers. No device memory is
+// allocated here and nothing is kept across calls.
+
+#include "asp_device.hpp"  // the replay reasons, then asp_gpu_exec.hpp
+
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "pocketfft_plans.hpp"
+
+namespace aspdev {
+
+namespace {
+
+namespace pp = pocketfft_plans;
+using cudadrv::CUdeviceptr;
+using cudadrv::CUfunction;
+
+// ---------------------------------------------------------------------------
+// The arena layout: the offsets of the buffers a pass takes, each rounded up to kAlign bytes.
+// ---------------------------------------------------------------------------
+constexpr std::size_t kAlign = 256;
+
+struct Layout {
+    std::size_t bytes = 0;
+    std::size_t take(std::size_t n) {
+        const std::size_t at = bytes;
+        bytes += (std::max<std::size_t>(n, 1) + kAlign - 1) / kAlign * kAlign;
+        return at;
+    }
+};
+
+const std::string kR2cGlobal = pp::row_kernel(true, pp::kRowGlobal);
+const std::string kC2rGlobal = pp::row_kernel(false, pp::kRowGlobal);
+
+// The pass kernels of cuda/asp_exact.cu, by name expression (templates instantiated at their values' type).
+constexpr const char* kPadPsf = "asp_pad_psf<double>";
+constexpr const char* kScaleProduct = "asp_scale_product<double>";
+constexpr const char* kScaleThreshold = "asp_scale_threshold<double>";
+constexpr const char* kScaleBoxes = "asp_scale_boxes<unsigned char>";
+
+// The schedule's code `scale` of a launch with the factor fct: whether it multiplies (the header's fct != 1.).
+int scale_flag(int scale, double fct) {
+    if (scale == pp::kScaleAlways) return 1;
+    return (scale == pp::kScaleUnlessOne && fct != 1.0) ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// A 2-D transform (aspfft::rfft2_half, irfft2_half) of a [ny][nx] grid: the plans, the schedules of the directions
+// asked for (the launches path only), the device tables and their offsets in the layout. Both directions share the
+// plans, and so the twiddle tables.
+// ---------------------------------------------------------------------------
+struct Grid {
+    std::size_t nx = 0, ny = 0, hx = 0;
+    bool supported = false;
+    std::string reason;
+    pp::Plan rowPlan, columnPlan;
+    pp::GridSchedule forward, backward;
+    bool hasForward = false, hasBackward = false;
+    std::vector<std::int32_t> r2cSteps, c2rSteps;
+    std::size_t rowTw = 0, columnTw = 0, r2cStepsAt = 0, c2rStepsAt = 0;
+    std::size_t zeroIn = 0, zeroOut = 0;  // forward: a zero row and its spectrum, the row engine's (fct 1)
+    std::size_t rowWork = 0, rowWorkBytes = 0;
+    std::int64_t residentR2c = 0, residentC2r = 0;
+};
+
+// The blocks of a row launch of `lines` lines: one per line in the shared layout, min(lines, resident) in the global
+// one (each block loops over its lines; the bits do not depend on the grid).
+std::int64_t row_launch_blocks(const pp::RowSchedule& s, std::size_t lines, std::int64_t resident) {
+    if (s.layout == pp::kRowShared) return static_cast<std::int64_t>(lines);
+    return std::min<std::int64_t>(static_cast<std::int64_t>(lines), resident);
+}
+
+// r2cLines and c2rLines: the most lines of a row launch in each direction (the work of the global layout).
+Grid plan_grid(std::size_t nx, std::size_t ny, bool forward, bool backward, std::size_t r2cLines,
+               std::size_t c2rLines, const RowLimits& limits, Layout& layout) {
+    Grid g;
+    g.nx = nx;
+    g.ny = ny;
+    g.hx = nx / 2 + 1;
+    g.hasForward = forward;
+    g.hasBackward = backward;
+    if (nx < 1 || ny < 1 || nx > static_cast<std::size_t>(INT_MAX / 2) || ny > static_cast<std::size_t>(INT_MAX)) {
+        g.reason = "a grid of " + std::to_string(ny) + " x " + std::to_string(nx) + " is off the engine";
+        return g;
+    }
+    try {
+        g.rowPlan = pp::make_plan(nx, true);
+        g.columnPlan = pp::make_plan(ny, false);
+        if (forward) g.forward = pp::grid_schedule(g.rowPlan, g.columnPlan, true, limits.sharedBytes, false, false);
+        if (backward)
+            g.backward = pp::grid_schedule(g.rowPlan, g.columnPlan, false, limits.sharedBytes, false, false);
+    } catch (const std::invalid_argument& e) {
+        g.reason = e.what();
+        return g;
+    }
+    const pp::GridSchedule& any = forward ? g.forward : g.backward;
+    if (any.path != pp::kGridLaunches) {
+        g.reason = any.path == pp::kGridHost ? any.host_reason : "not the launches path";
+        return g;
+    }
+    g.residentR2c = limits.residentR2c;
+    g.residentC2r = limits.residentC2r;
+    std::size_t workBlocks = 0;
+    if (forward) {
+        g.r2cSteps = pp::row_step_table(g.forward.rows);
+        if (g.forward.rows.layout == pp::kRowGlobal) {
+            if (g.residentR2c < 1) {
+                g.reason = "the global r2c rows' resident blocks are unknown";
+                return g;
+            }
+            workBlocks = std::max<std::size_t>(
+                workBlocks, static_cast<std::size_t>(row_launch_blocks(g.forward.rows, std::max<std::size_t>(r2cLines, 1),
+                                                                       g.residentR2c)));
+        }
+    }
+    if (backward) {
+        g.c2rSteps = pp::row_step_table(g.backward.rows);
+        if (g.backward.rows.layout == pp::kRowGlobal) {
+            if (g.residentC2r < 1) {
+                g.reason = "the global c2r rows' resident blocks are unknown";
+                return g;
+            }
+            workBlocks = std::max<std::size_t>(
+                workBlocks, static_cast<std::size_t>(row_launch_blocks(g.backward.rows, std::max<std::size_t>(c2rLines, 1),
+                                                                       g.residentC2r)));
+        }
+    }
+    g.rowTw = layout.take(sizeof(double) * g.rowPlan.table.size());
+    g.columnTw = layout.take(sizeof(double) * g.columnPlan.table.size());
+    if (forward) {
+        g.r2cStepsAt = layout.take(sizeof(std::int32_t) * g.r2cSteps.size());
+        g.zeroIn = layout.take(sizeof(double) * nx);
+        g.zeroOut = layout.take(16 * g.hx);
+    }
+    if (backward) g.c2rStepsAt = layout.take(sizeof(std::int32_t) * g.c2rSteps.size());
+    if (workBlocks > 0) {
+        g.rowWorkBytes = 16 * nx * workBlocks;  // 2 n doubles per block (pocketfft_plans: kRowGlobal)
+        g.rowWork = layout.take(g.rowWorkBytes);
+    }
+    g.supported = true;
+    return g;
+}
+
+bool uses_work(const Grid& g) {
+    return (g.hasForward && g.forward.uses_work) || (g.hasBackward && g.backward.uses_work);
+}
+
+// Whether the table has every kernel the grid's launches name, and `more`.
+bool kernels_present(const Grid& g, const PassKernels& k, std::initializer_list<const char*> more = {}) {
+    for (const char* name : more)
+        if (k.get(name) == nullptr) return false;
+    auto schedule = [&](const pp::GridSchedule& s) {
+        if (k.get(s.rows.kernel) == nullptr) return false;
+        for (const pp::ColumnLaunch& l : s.columns.launches)
+            if (k.get(l.kernel) == nullptr) return false;
+        return true;
+    };
+    if (g.hasForward && !schedule(g.forward)) return false;
+    if (g.hasBackward && !schedule(g.backward)) return false;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// aspdev::FftEngine: the 2-D transforms and the line primitives on one slot (its stream, the table's kernels, its arena).
+// ---------------------------------------------------------------------------
+class FftEngine {
+public:
+    explicit FftEngine(const ExecSlot& slot) : s_(slot), d_(*slot.driver) {}
+
+    CUdeviceptr at(std::size_t offset) const { return s_.buffers.arena + offset; }
+
+    void check(cudadrv::CUresult result, const std::string& what) const {
+        if (result != cudadrv::kSuccess)
+            throw DeviceFailure("asp device: " + what + " failed: " + d_.error_name(result));
+    }
+    void up(CUdeviceptr dst, const void* src, std::size_t bytes, const char* what) const {
+        if (bytes == 0) return;
+        check(d_.memcpy_htod_async(dst, src, bytes, s_.stream), std::string("cuMemcpyHtoDAsync (") + what + ")");
+        if (s_.transfers != nullptr) s_.transfers->upload += static_cast<std::int64_t>(bytes);
+    }
+    void down(void* dst, CUdeviceptr src, std::size_t bytes, const char* what) const {
+        if (bytes == 0) return;
+        check(d_.memcpy_dtoh_async(dst, src, bytes, s_.stream), std::string("cuMemcpyDtoHAsync (") + what + ")");
+        if (s_.transfers != nullptr) s_.transfers->download += static_cast<std::int64_t>(bytes);
+    }
+    void sync(const char* what) const {
+        check(d_.stream_synchronize(s_.stream), std::string("cuStreamSynchronize (") + what + ")");
+    }
+    void launch(const std::string& name, std::size_t gridX, std::size_t gridY, unsigned int block, std::size_t shared,
+                void** params) const {
+        if (gridX == 0 || gridY == 0) return;
+        const CUfunction f = s_.kernels->get(name);
+        if (f == nullptr) throw DeviceFailure("asp device: the table has no kernel " + name);
+        if (gridX > 0x7fffffffu || gridY > 65535u) throw DeviceFailure("asp device: a launch of " + name + " is too large");
+        check(d_.launch_kernel(f, static_cast<unsigned int>(gridX), static_cast<unsigned int>(gridY), 1, block, 1, 1,
+                               static_cast<unsigned int>(shared), s_.stream, params, nullptr),
+              "cuLaunchKernel (" + name + ")");
+    }
+
+    // The grid's tables into the arena; forward: the zero-row spectrum, the row engine's r2c of one zero row with the
+    // rows' fct 1 (D-L6 step 5 (e)).
+    void upload(const Grid& g) const {
+        up(at(g.rowTw), g.rowPlan.table.data(), sizeof(double) * g.rowPlan.table.size(), "the row twiddles");
+        up(at(g.columnTw), g.columnPlan.table.data(), sizeof(double) * g.columnPlan.table.size(),
+           "the column twiddles");
+        if (g.hasBackward)
+            up(at(g.c2rStepsAt), g.c2rSteps.data(), sizeof(std::int32_t) * g.c2rSteps.size(), "the c2r steps");
+        if (g.hasForward) {
+            up(at(g.r2cStepsAt), g.r2cSteps.data(), sizeof(std::int32_t) * g.r2cSteps.size(), "the r2c steps");
+            const std::vector<double> zeros(g.nx, 0.0);
+            up(at(g.zeroIn), zeros.data(), sizeof(double) * g.nx, "a zero row");
+            r2c_rows(g, at(g.zeroIn), at(g.zeroOut), 1, 1.0, 0, 0);
+            sync("the zero-row spectrum");  // `zeros` is read before it goes
+        }
+    }
+
+    // pocketfft::r2c of `lines` rows of g.nx (in: [lines][nx] float64, out: [lines][hx] complex128) with fct; skip
+    // (lines flags, 0: none) marks the rows of +0, which get the zero-row spectrum `zero` instead of a transform.
+    std::int64_t r2c_rows(const Grid& g, CUdeviceptr in, CUdeviceptr out, std::size_t lines, double fct,
+                          CUdeviceptr skip, CUdeviceptr zero) const {
+        const pp::RowSchedule& s = g.forward.rows;
+        const std::int64_t blocks = row_launch_blocks(s, lines, g.residentR2c);
+        if (lines == 0) return 0;
+        CUdeviceptr work = 0;
+        if (s.layout == pp::kRowGlobal) {
+            if (16 * g.nx * static_cast<std::size_t>(blocks) > g.rowWorkBytes)
+                throw DeviceFailure("asp device: the rows' work area is too small");
+            work = at(g.rowWork);
+        }
+        CUdeviceptr tw = at(g.rowTw), steps = at(g.r2cStepsAt);
+        int nsteps = static_cast<int>(s.steps.size()), n = static_cast<int>(g.nx), L = static_cast<int>(lines);
+        int result = s.result, flag = scale_flag(s.scale, fct);
+        double f = fct;
+        void* params[] = {&in, &out, &tw, &steps, &nsteps, &n, &L, &result, &f, &flag, &work, &skip, &zero};
+        launch(s.kernel, static_cast<std::size_t>(blocks), 1, static_cast<unsigned int>(s.threads), s.shared_bytes,
+               params);
+        return blocks;
+    }
+
+    // pocketfft::c2r of `lines` half spectra (in: [lines][hx] complex128) to rows of g.nx (out: [lines][nx]).
+    std::int64_t c2r_rows(const Grid& g, CUdeviceptr in, CUdeviceptr out, std::size_t lines, double fct) const {
+        const pp::RowSchedule& s = g.backward.rows;
+        const std::int64_t blocks = row_launch_blocks(s, lines, g.residentC2r);
+        if (lines == 0) return 0;
+        CUdeviceptr work = 0;
+        if (s.layout == pp::kRowGlobal) {
+            if (16 * g.nx * static_cast<std::size_t>(blocks) > g.rowWorkBytes)
+                throw DeviceFailure("asp device: the rows' work area is too small");
+            work = at(g.rowWork);
+        }
+        CUdeviceptr tw = at(g.rowTw), steps = at(g.c2rStepsAt);
+        int nsteps = static_cast<int>(s.steps.size()), n = static_cast<int>(g.nx), L = static_cast<int>(lines);
+        int result = s.result, flag = scale_flag(s.scale, fct);
+        double f = fct;
+        void* params[] = {&in, &out, &tw, &steps, &nsteps, &n, &L, &result, &f, &flag, &work};
+        launch(s.kernel, static_cast<std::size_t>(blocks), 1, static_cast<unsigned int>(s.threads), s.shared_bytes,
+               params);
+        return blocks;
+    }
+
+    // cfftp::pass_all along the m columns of [n][m] complex128 arrays (a column schedule: in place or out of place,
+    // forward or backward), each launch on the buffers buffers[src[j]] -> buffers[dst[j]].
+    void columns(const Grid& g, const pp::ColumnSchedule& c, const CUdeviceptr* buffers, const std::vector<int>& src,
+                 const std::vector<int>& dst, std::size_t m, double fct) const {
+        if (m == 0) return;
+        for (std::size_t j = 0; j < c.launches.size(); ++j) {
+            const pp::ColumnLaunch& l = c.launches[j];
+            CUdeviceptr a = buffers[src[j]], b = buffers[dst[j]];
+            int flag = scale_flag(l.scale, fct);
+            double f = fct;
+            const std::size_t total = m * l.items;
+            const std::size_t grid = (total + kExecThreads - 1) / kExecThreads;
+            if (l.factor >= g.columnPlan.factors.size()) {  // the final step
+                long long count = static_cast<long long>(total);
+                void* params[] = {&a, &b, &count, &f, &flag};
+                launch(l.kernel, grid, 1, kExecThreads, 0, params);
+            } else {
+                CUdeviceptr wa = at(g.columnTw) + 16 * l.tw;
+                int ido = static_cast<int>(l.ido), l1 = static_cast<int>(l.l1), mm = static_cast<int>(m);
+                void* params[] = {&a, &b, &wa, &ido, &l1, &mm, &f, &flag};
+                launch(l.kernel, grid, 1, kExecThreads, 0, params);
+            }
+        }
+    }
+
+    // aspfft::rfft2_half of image ([ny][nx] float64, read only) into spectrum ([ny][hx]); work: a second half
+    // spectrum (g.forward.uses_work); skip: ny flags of rows of +0 (0: none). Returns the row launch's blocks.
+    std::int64_t rfft2_half(const Grid& g, CUdeviceptr image, CUdeviceptr spectrum, CUdeviceptr work,
+                            CUdeviceptr skip) const {
+        const pp::GridSchedule& f = g.forward;
+        const CUdeviceptr buffers[3] = {image, spectrum, work};
+        const std::int64_t blocks =
+            r2c_rows(g, image, buffers[f.rows_dst], g.ny, 1.0, skip, skip != 0 ? at(g.zeroOut) : 0);
+        columns(g, f.columns, buffers, f.column_src, f.column_dst, g.hx, 1.0);
+        return blocks;
+    }
+
+    // aspfft::irfft2_half of spectrum ([ny][hx], clobbered: the caller does not read it after) into out, the rows
+    // [r0, r1) ([r1 - r0][nx] float64); work as rfft2_half's. Returns the row launch's blocks.
+    std::int64_t irfft2_half(const Grid& g, CUdeviceptr spectrum, CUdeviceptr out, CUdeviceptr work, std::size_t r0,
+                             std::size_t r1) const {
+        const pp::GridSchedule& b = g.backward;
+        const CUdeviceptr buffers[3] = {out, spectrum, work};
+        columns(g, b.columns, buffers, b.column_src, b.column_dst, g.hx, 1.0);
+        return c2r_rows(g, buffers[b.rows_src] + 16 * g.hx * r0, out, r1 - r0, b.row_fct);
+    }
+
+private:
+    const ExecSlot& s_;
+    const cudadrv::Driver& d_;
+};
+
+// ---------------------------------------------------------------------------
+// The passes' layouts.
+// ---------------------------------------------------------------------------
+struct PsfLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t psfd = 0, image = 0, work = 0, skip = 0;
+    std::size_t xfrBytes = 0;  // the psf_xfr buffer: 16 hp py
+};
+
+PsfLayout plan_psf(int nx, int ny, int padNx, int padNy, const RowLimits& limits) {
+    PsfLayout p;
+    p.grid = plan_grid(static_cast<std::size_t>(padNx), static_cast<std::size_t>(padNy), true, false,
+                       static_cast<std::size_t>(padNy), 0, limits, p.layout);
+    if (!p.grid.supported) return p;
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    const std::size_t padded = static_cast<std::size_t>(padNx) * static_cast<std::size_t>(padNy);
+    p.xfrBytes = 16 * p.grid.hx * p.grid.ny;
+    p.psfd = p.layout.take(sizeof(double) * n);
+    p.image = p.layout.take(sizeof(double) * padded);
+    if (uses_work(p.grid)) p.work = p.layout.take(p.xfrBytes);
+    p.skip = p.layout.take(static_cast<std::size_t>(padNy));
+    return p;
+}
+
+struct MasksLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t real = 0, F = 0, P = 0, work = 0, mask0 = 0, skip = 0, X = 0, Y = 0, rects = 0, boxes = 0;
+    std::size_t masksBytes = 0;  // the scale_masks buffer: (scales - 1) N
+};
+
+constexpr int kRects = 4;  // zeroBox's boxes per scale
+
+MasksLayout plan_masks(int nx, int ny, int scales, int rows, const RowLimits& limits) {
+    MasksLayout m;
+    m.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true,
+                       static_cast<std::size_t>(ny), static_cast<std::size_t>(std::max(rows, 1)), limits, m.layout);
+    if (!m.grid.supported) return m;
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    const std::size_t spectrum = 16 * m.grid.hx * m.grid.ny;
+    const std::size_t s1 = static_cast<std::size_t>(std::max(scales - 1, 0));
+    m.masksBytes = s1 * n;
+    m.real = m.layout.take(sizeof(double) * n);  // the mask's rows in, then the inverse's rows out
+    m.F = m.layout.take(spectrum);
+    m.P = m.layout.take(spectrum);
+    if (uses_work(m.grid)) m.work = m.layout.take(spectrum);
+    m.mask0 = m.layout.take(n);
+    m.skip = m.layout.take(static_cast<std::size_t>(ny));
+    m.X = m.layout.take(16 * m.grid.hx * s1);
+    m.Y = m.layout.take(16 * m.grid.ny * s1);
+    m.rects = m.layout.take(sizeof(std::int32_t) * 4 * kRects * s1);
+    m.boxes = m.layout.take(sizeof(std::int32_t) * 4 * s1);
+    return m;
+}
+
+// verify_box of asp_clean_fast.cpp on (b0, b1, t0, t1): the box clamped to the plane.
+std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx, int ny) {
+    b0 = std::max(0, std::min(b0, nx - 1));
+    b1 = std::max(0, std::min(b1, ny - 1));
+    t0 = std::max(b0, std::min(t0, nx - 1));
+    t1 = std::max(b1, std::min(t1, ny - 1));
+    return {b0, b1, t0, t1};
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Public helpers.
+// ---------------------------------------------------------------------------
+std::vector<std::string> pass_kernel_names() {
+    return {kPadPsf, kScaleProduct, kScaleThreshold, kScaleBoxes};
+}
+
+RowLimits row_limits(const PassKernels& kernels) {
+    return RowLimits{kernels.rowSharedBytes, kernels.resident(kR2cGlobal), kernels.resident(kC2rGlobal)};
+}
+
+int good_fft_size(int n) {
+    return static_cast<int>(pocketfft::detail::util::good_size_cmplx(static_cast<std::size_t>(std::max(n, 1))));
+}
+
+int padded_size(int n) { return good_fft_size((3 * n + 1) / 2); }
+
+bool pass_grid_supported(Pass pass, int nx, int ny, std::string* reason) {
+    const RowLimits any{pp::kRowSharedBytes, 1, 1};
+    Layout layout;
+    const Grid g = pass == Pass::kPsf
+                       ? plan_grid(static_cast<std::size_t>(padded_size(nx)), static_cast<std::size_t>(padded_size(ny)),
+                                   true, false, 1, 0, any, layout)
+                       : plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true, 1, 1, any,
+                                   layout);
+    if (reason != nullptr) *reason = g.reason;
+    return g.supported;
+}
+
+Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits) {
+    Stage2Sizes z;
+    for (const Pass p : passes) {
+        if (p == Pass::kPsf) {
+            const PsfLayout l = plan_psf(nx, ny, padded_size(nx), padded_size(ny), limits);
+            if (!l.grid.supported) continue;
+            z.psfXfr = l.xfrBytes;
+            z.arena = std::max(z.arena, l.layout.bytes);
+        } else if (p == Pass::kMasks) {
+            const MasksLayout l = plan_masks(nx, ny, kMaxScales, ny, limits);
+            if (!l.grid.supported) continue;
+            z.scaleMasks = l.masksBytes;
+            z.arena = std::max(z.arena, l.layout.bytes);
+        }
+    }
+    return z;
+}
+
+// ---------------------------------------------------------------------------
+// "psf"
+// ---------------------------------------------------------------------------
+bool psf_pass(const ExecSlot& slot, const double* psfd, int nx, int ny, int padNx, int padNy) {
+    const PsfLayout p = plan_psf(nx, ny, padNx, padNy, row_limits(*slot.kernels));
+    if (!p.grid.supported || !kernels_present(p.grid, *slot.kernels, {kPadPsf})) return false;
+    const Stage2Buffers& b = slot.buffers;
+    if (b.psfXfr == 0 || b.psfXfrBytes < p.xfrBytes || b.arena == 0 || b.arenaBytes < p.layout.bytes) return false;
+    const FftEngine e(slot);
+    e.upload(p.grid);
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    e.up(e.at(p.psfd), psfd, sizeof(double) * n, "the PSF");
+    // setup()'s srcRow: grid row pj = (j - ny/2) mod padNy holds PSF row j; the others are +0 (skipped)
+    std::vector<unsigned char> skip(static_cast<std::size_t>(padNy), 1);
+    for (int j = 0; j < ny; ++j) skip[static_cast<std::size_t>(((j - ny / 2) % padNy + padNy) % padNy)] = 0;
+    e.up(e.at(p.skip), skip.data(), skip.size(), "the PSF's zero rows");
+    CUdeviceptr src = e.at(p.psfd), image = e.at(p.image);
+    int inx = nx, iny = ny, ipx = padNx, ipy = padNy;
+    void* params[] = {&src, &inx, &iny, &image, &ipx, &ipy};
+    const std::size_t rows = static_cast<std::size_t>(padNx) * static_cast<std::size_t>(ny);
+    e.launch(kPadPsf, (rows + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    e.rfft2_half(p.grid, image, b.psfXfr, uses_work(p.grid) ? e.at(p.work) : 0, e.at(p.skip));
+    e.sync("the psf pass");
+    return true;
+}
+
+void psf_download(const ExecSlot& slot, int padNx, int padNy, void* out) {
+    const FftEngine e(slot);
+    const std::size_t bytes = 16 * (static_cast<std::size_t>(padNx) / 2 + 1) * static_cast<std::size_t>(padNy);
+    if (slot.buffers.psfXfr == 0 || slot.buffers.psfXfrBytes < bytes)
+        throw DeviceFailure("asp device: the slot holds no padded PSF spectrum");
+    e.down(out, slot.buffers.psfXfr, bytes, "the padded PSF spectrum");
+    e.sync("the padded PSF spectrum's download");
+}
+
+// ---------------------------------------------------------------------------
+// "masks"
+// ---------------------------------------------------------------------------
+namespace {
+
+// The masks pass's layout on the slot, or null when it does not run there.
+bool masks_layout(const ExecSlot& slot, int nx, int ny, int scales, int rows, MasksLayout& m) {
+    if (scales < 2 || scales > kMaxScales || nx < 1 || ny < 1 || rows < 1 || rows > ny) return false;
+    m = plan_masks(nx, ny, scales, rows, row_limits(*slot.kernels));
+    if (!m.grid.supported ||
+        !kernels_present(m.grid, *slot.kernels, {kScaleProduct, kScaleThreshold, kScaleBoxes}))
+        return false;
+    const Stage2Buffers& b = slot.buffers;
+    return b.scaleMasks != 0 && b.scaleMasksBytes >= m.masksBytes && b.arena != 0 && b.arenaBytes >= m.layout.bytes;
+}
+
+}  // namespace
+
+bool masks_fit(const ExecSlot& slot, int nx, int ny, int scales, int rows) {
+    MasksLayout m;
+    return masks_layout(slot, nx, ny, scales, rows, m);
+}
+
+bool masks_pass(const ExecSlot& slot, const MaskInputs& in, std::vector<std::array<int, 4>>& boxes) {
+    const int rows = in.trc1 - in.blc1 + 1;
+    if (in.blc1 < 0 || in.trc1 >= in.ny || in.blc0 < 0 || in.trc0 >= in.nx || in.trc0 < in.blc0) return false;
+    MasksLayout m;
+    if (!masks_layout(slot, in.nx, in.ny, in.scales, rows, m)) return false;
+    const Stage2Buffers& b = slot.buffers;
+    const std::size_t nx = static_cast<std::size_t>(in.nx), ny = static_cast<std::size_t>(in.ny), n = nx * ny;
+    const std::size_t hx = m.grid.hx;
+    const int S = in.scales;
+    for (int s = 1; s < S; ++s)
+        if (in.X[s].size() != hx || in.Y[s].size() != ny) return false;  // not the 1-D spectra of this grid
+    const FftEngine e(slot);
+    e.upload(m.grid);
+    e.up(e.at(m.real), in.mask, sizeof(double) * n, "the mask");
+    // the rows of the mask that are all +0 (aspfft2::all_positive_zero: their bits)
+    std::vector<unsigned char> skip(ny, 1);
+    for (std::size_t j = 0; j < ny; ++j)
+        for (std::size_t i = 0; i < nx; ++i) {
+            std::uint64_t bits;
+            std::memcpy(&bits, in.mask + j * nx + i, sizeof bits);
+            if (bits != 0) {
+                skip[j] = 0;
+                break;
+            }
+        }
+    e.up(e.at(m.skip), skip.data(), ny, "the mask's zero rows");
+    std::vector<unsigned char> mask0(n);
+    for (std::size_t k = 0; k < n; ++k) mask0[k] = in.mask0[k] != 0.0 ? 1 : 0;
+    e.up(e.at(m.mask0), mask0.data(), n, "the scale-0 mask");
+    std::vector<std::complex<double>> X(hx * static_cast<std::size_t>(S - 1)), Y(ny * static_cast<std::size_t>(S - 1));
+    std::vector<std::int32_t> rects(4 * kRects * static_cast<std::size_t>(S - 1), 0), init(4 * static_cast<std::size_t>(S - 1));
+    std::vector<int> nrects(static_cast<std::size_t>(S), 0);
+    for (int s = 1; s < S; ++s) {
+        const std::size_t q = static_cast<std::size_t>(s - 1);
+        std::copy(in.X[s].begin(), in.X[s].end(), X.begin() + static_cast<std::ptrdiff_t>(q * hx));
+        std::copy(in.Y[s].begin(), in.Y[s].end(), Y.begin() + static_cast<std::ptrdiff_t>(q * ny));
+        const int border = in.border[s];
+        if (border > 0) {  // setInitScaleMasks' zeroBox calls, in its order
+            const std::array<std::int32_t, 4> r[kRects] = {
+                verified_box(0, 0, in.nx - 1, border, in.nx, in.ny),
+                verified_box(0, in.ny - border - 1, in.nx - 1, in.ny - 1, in.nx, in.ny),
+                verified_box(0, border, border, in.ny - border - 1, in.nx, in.ny),
+                verified_box(in.nx - border - 1, border, in.nx - 1, in.ny - border - 1, in.nx, in.ny)};
+            for (int k = 0; k < kRects; ++k)
+                std::copy(r[k].begin(), r[k].end(), rects.begin() + static_cast<std::ptrdiff_t>((q * kRects + k) * 4));
+            nrects[static_cast<std::size_t>(s)] = kRects;
+        }
+        init[4 * q] = in.nx;  // the fast's Box{nx, ny, -1, -1}
+        init[4 * q + 1] = in.ny;
+        init[4 * q + 2] = -1;
+        init[4 * q + 3] = -1;
+    }
+    e.up(e.at(m.X), X.data(), sizeof(std::complex<double>) * X.size(), "the scales' x spectra");
+    e.up(e.at(m.Y), Y.data(), sizeof(std::complex<double>) * Y.size(), "the scales' y spectra");
+    e.up(e.at(m.rects), rects.data(), sizeof(std::int32_t) * rects.size(), "the borders");
+    e.up(e.at(m.boxes), init.data(), sizeof(std::int32_t) * init.size(), "the boxes");
+    const CUdeviceptr F = e.at(m.F), P = e.at(m.P), real = e.at(m.real);
+    const CUdeviceptr work = uses_work(m.grid) ? e.at(m.work) : 0;
+    e.rfft2_half(m.grid, real, F, work, e.at(m.skip));
+    for (int s = 1; s < S; ++s) {
+        const std::size_t q = static_cast<std::size_t>(s - 1);
+        {  // P = mul(F[ky][kx], mul(X_s[kx], Y_s[ky]))
+            CUdeviceptr f = F, x = e.at(m.X) + 16 * hx * q, y = e.at(m.Y) + 16 * ny * q, p = P;
+            int ihx = static_cast<int>(hx), iny = in.ny;
+            void* params[] = {&f, &x, &y, &p, &ihx, &iny};
+            e.launch(kScaleProduct, (hx * ny + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        }
+        e.irfft2_half(m.grid, P, real, work, static_cast<std::size_t>(in.blc1), static_cast<std::size_t>(in.trc1) + 1);
+        {  // the threshold, the borders
+            CUdeviceptr r = real, m0 = e.at(m.mask0), rc = e.at(m.rects) + sizeof(std::int32_t) * 4 * kRects * q;
+            CUdeviceptr out = b.scaleMasks + n * q;
+            int inx = in.nx, iny = in.ny, r0 = in.blc1, r1 = in.trc1 + 1, nr = nrects[static_cast<std::size_t>(s)];
+            double sum = in.scaleSum[s], least = in.least[s];
+            void* params[] = {&r, &inx, &iny, &r0, &r1, &sum, &least, &m0, &rc, &nr, &out};
+            e.launch(kScaleThreshold, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        }
+        {  // the box
+            CUdeviceptr masks = b.scaleMasks + n * q, box = e.at(m.boxes) + sizeof(std::int32_t) * 4 * q;
+            int inx = in.nx, i0 = in.blc0, j0 = in.blc1, i1 = in.trc0, j1 = in.trc1;
+            void* params[] = {&masks, &inx, &i0, &j0, &i1, &j1, &box};
+            e.launch(kScaleBoxes, static_cast<std::size_t>(rows), 1, kExecThreads, 0, params);
+        }
+    }
+    e.down(init.data(), e.at(m.boxes), sizeof(std::int32_t) * init.size(), "the boxes");
+    e.sync("the masks pass");
+    boxes.assign(static_cast<std::size_t>(S - 1), std::array<int, 4>{});
+    for (std::size_t q = 0; q + 1 < static_cast<std::size_t>(S); ++q)
+        boxes[q] = {init[4 * q], init[4 * q + 1], init[4 * q + 2], init[4 * q + 3]};
+    return true;
+}
+
+void masks_download(const ExecSlot& slot, std::size_t n, int scales, unsigned char* out) {
+    const FftEngine e(slot);
+    const std::size_t bytes = n * static_cast<std::size_t>(std::max(scales - 1, 0));
+    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < bytes)
+        throw DeviceFailure("asp device: the slot holds no scale masks");
+    e.down(out, slot.buffers.scaleMasks, bytes, "the scale masks");
+    e.sync("the scale masks' download");
+}
+
+// ---------------------------------------------------------------------------
+// _exec_check
+// ---------------------------------------------------------------------------
+namespace {
+
+struct CheckLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t image = 0, spectrum = 0, work = 0, skip = 0;
+};
+
+CheckLayout plan_check(int nx, int ny, bool forward, std::size_t lines, const RowLimits& limits) {
+    CheckLayout c;
+    c.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), forward, !forward, lines, lines,
+                       limits, c.layout);
+    if (!c.grid.supported) return c;
+    const std::size_t spectrum = 16 * c.grid.hx * c.grid.ny;
+    c.image = c.layout.take(sizeof(double) * c.grid.nx * c.grid.ny);
+    c.spectrum = c.layout.take(spectrum);
+    if (uses_work(c.grid)) c.work = c.layout.take(spectrum);
+    c.skip = c.layout.take(c.grid.ny);
+    return c;
+}
+
+ExecInfo check_info(const CheckLayout& c, const ExecSlot& slot, bool forward) {
+    ExecInfo info;
+    info.reason = c.grid.reason;
+    if (!c.grid.supported) return info;
+    if (!kernels_present(c.grid, *slot.kernels)) {
+        info.reason = "the table lacks a kernel of the grid";
+        return info;
+    }
+    if (slot.buffers.arena == 0 || slot.buffers.arenaBytes < c.layout.bytes) {
+        info.reason = "the slot's arena holds " + std::to_string(slot.buffers.arenaBytes) + " bytes, the check needs " +
+                      std::to_string(c.layout.bytes);
+        return info;
+    }
+    const pp::RowSchedule& rows = forward ? c.grid.forward.rows : c.grid.backward.rows;
+    info.device = true;
+    info.rowLayout = rows.layout == pp::kRowShared ? "shared" : "global";
+    info.resident = rows.layout == pp::kRowShared ? 0 : (forward ? c.grid.residentR2c : c.grid.residentC2r);
+    info.rowWorkBytes = c.grid.rowWorkBytes;
+    info.arenaBytes = c.layout.bytes;
+    info.usesWork = uses_work(c.grid);
+    return info;
+}
+
+}  // namespace
+
+ExecInfo exec_rfft2_half(const ExecSlot& slot, const double* x, int nx, int ny, const unsigned char* skip,
+                         std::complex<double>* out) {
+    const CheckLayout c = plan_check(nx, ny, true, static_cast<std::size_t>(ny), row_limits(*slot.kernels));
+    ExecInfo info = check_info(c, slot, true);
+    if (!info.device) return info;
+    const FftEngine e(slot);
+    e.upload(c.grid);
+    const std::size_t n = c.grid.nx * c.grid.ny;
+    e.up(e.at(c.image), x, sizeof(double) * n, "the image");
+    if (skip != nullptr) e.up(e.at(c.skip), skip, c.grid.ny, "the zero rows");
+    info.rowBlocks = e.rfft2_half(c.grid, e.at(c.image), e.at(c.spectrum), info.usesWork ? e.at(c.work) : 0,
+                                  skip != nullptr ? e.at(c.skip) : 0);
+    e.down(out, e.at(c.spectrum), 16 * c.grid.hx * c.grid.ny, "the spectrum");
+    e.sync("the rfft2_half check");
+    return info;
+}
+
+ExecInfo exec_irfft2_half(const ExecSlot& slot, const std::complex<double>* spec, int nx, int ny, int r0, int r1,
+                          double* out) {
+    const CheckLayout c =
+        plan_check(nx, ny, false, static_cast<std::size_t>(std::max(r1 - r0, 1)), row_limits(*slot.kernels));
+    ExecInfo info = check_info(c, slot, false);
+    if (!info.device) return info;
+    const FftEngine e(slot);
+    e.upload(c.grid);
+    e.up(e.at(c.spectrum), spec, 16 * c.grid.hx * c.grid.ny, "the spectrum");
+    info.rowBlocks = e.irfft2_half(c.grid, e.at(c.spectrum), e.at(c.image), info.usesWork ? e.at(c.work) : 0,
+                                   static_cast<std::size_t>(r0), static_cast<std::size_t>(r1));
+    e.down(out, e.at(c.image), sizeof(double) * c.grid.nx * static_cast<std::size_t>(r1 - r0), "the rows");
+    e.sync("the irfft2_half check");
+    return info;
+}
+
+}  // namespace aspdev

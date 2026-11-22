@@ -154,3 +154,98 @@ asp_point_finish(const RowPartial* __restrict__ rows, int nrows, StepOut* __rest
         out->acc = 0u;
     }
 }
+
+// ======================================================================================= stage 2: the setup passes
+// The elementwise kernels of asp=gpu's setup passes (include/asp_gpu_exec.hpp, DESIGN §6.2), launched from C++
+// (src/asp_gpu_exec.cpp) with 256 threads per block and one thread per element of a 64-bit linear index; the
+// transforms around them are cuda/pocketfft_exact.cu's (the exact pocketfft port). Each value is the fast's
+// (asp_clean_fast.cpp) bit for bit: copies move bits (integer loads and stores), arithmetic is the fast's expression
+// with correctly rounded operations (__dmul_rn, __dadd_rn, __dsub_rn, __ddiv_rn: never fused, never flushed), and
+// decisions are integer or IEEE comparisons. They are templates on their element type, instantiated at double (the
+// boxes at the mask bytes, unsigned char), so that only a module that names them compiles them: the step's module
+// above and its PTX audit stay as they were.
+//  * asp_pad_psf: setup()'s padded PSF grid ([padNy][padNx] doubles): the row pj = (j - ny/2) mod padNy holds PSF row
+//    j with psfd(i, j) at the column (i - nx/2) mod padNx and +0 elsewhere (std::fill_n(dst, padNx, 0.0)); the rows
+//    without a PSF row are not written (the transform skips them: they get the zero-row spectrum).
+//  * asp_scale_product: convolveScalesRows' product on the [ny][hx] half spectrum of (re, im) pairs, P = mul(F[ky][kx],
+//    mul(X[kx], Y[ky])) with aspfft2::vmul's formula (a.r b.r - a.i b.i, a.r b.i + a.i b.r) in its operand order.
+//  * asp_scale_threshold: setInitScaleMasks' scale mask s >= 1 as bytes over the whole [ny][nx] plane: on the rows
+//    [r0, r1), whose convolution is rows ([r1 - r0][nx]), v / scaleSum > least && maskMat_ > 0.99 (the scale-0 byte:
+//    initScaleMasks_[0] is maskMat_ > 0.99, which no border touches); 0 on the other rows (the fast's Mat starts at +0
+//    and is written on [blc1, trc1] only); then 0 inside each of the nrect borders (zeroBox, inclusive (b0, b1, t0, t1)
+//    boxes already clamped by verify_box; zeroing is idempotent, so their order does not matter).
+//  * asp_scale_boxes: the box of a scale mask (setInitScaleMasks' last loop): over [i0, i1] x [j0, j1] (inclusive),
+//    the least and the largest i and j of a byte that is not 0, by integer atomics into box = (i0, j0, i1, j1), which
+//    the host sets to (nx, ny, -1, -1) first: min and max of integers, so any order of the blocks gives the same box.
+//    One block per row j0 + blockIdx.x.
+
+// aspfft2::vmul of one lane on (re, im): (a.r b.r - a.i b.i, a.r b.i + a.i b.r), each product rounded, then the sum.
+__device__ __forceinline__ void asp_cmul(double ar, double ai, double br, double bi, double& cr, double& ci) {
+    cr = __dsub_rn(__dmul_rn(ar, br), __dmul_rn(ai, bi));
+    ci = __dadd_rn(__dmul_rn(ar, bi), __dmul_rn(ai, br));
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_pad_psf(const R* __restrict__ psfd, int nx, int ny, R* __restrict__ image, int padNx, int padNy) {
+    static_assert(sizeof(R) == sizeof(u64), "the padded grid holds doubles");
+    const u64* src = reinterpret_cast<const u64*>(psfd);
+    u64* dst = reinterpret_cast<u64*>(image);
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)padNx * ny) return;
+    const int j = (int)(t / padNx), q = (int)(t % padNx);
+    const int pj = ((j - ny / 2) % padNy + padNy) % padNy;
+    const int i = (q + nx / 2) % padNx;  // the PSF column that lands at q, when i < nx (padNx >= nx)
+    dst[(i64)pj * padNx + q] = i < nx ? src[(i64)j * nx + i] : 0ull;
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_scale_product(const R* __restrict__ F, const R* __restrict__ X, const R* __restrict__ Y, R* __restrict__ P,
+                  int hx, int ny) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)hx * ny) return;
+    const int ky = (int)(t / hx), kx = (int)(t % hx);
+    R gr, gi, pr, pi;
+    asp_cmul(X[2 * kx], X[2 * kx + 1], Y[2 * ky], Y[2 * ky + 1], gr, gi);
+    asp_cmul(F[2 * t], F[2 * t + 1], gr, gi, pr, pi);
+    P[2 * t] = pr;
+    P[2 * t + 1] = pi;
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_scale_threshold(const R* __restrict__ rows, int nx, int ny, int r0, int r1, R scaleSum, R least,
+                    const unsigned char* __restrict__ mask0, const int* __restrict__ rects, int nrect,
+                    unsigned char* __restrict__ out) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)nx * ny) return;
+    const int j = (int)(t / nx), i = (int)(t % nx);
+    unsigned char b = 0;
+    if (j >= r0 && j < r1 && mask0[t] != 0)
+        b = __ddiv_rn(rows[(i64)(j - r0) * nx + i], scaleSum) > least ? 1 : 0;
+    for (int k = 0; k < nrect; ++k) {
+        const int* r = rects + 4 * k;
+        if (i >= r[0] && i <= r[2] && j >= r[1] && j <= r[3]) b = 0;
+    }
+    out[t] = b;
+}
+
+template <typename M>
+__global__ void __launch_bounds__(256)
+asp_scale_boxes(const M* __restrict__ masks, int nx, int i0, int j0, int i1, int j1, int* __restrict__ box) {
+    const int j = j0 + (int)blockIdx.x;
+    if (j > j1) return;
+    int lo = 0x7fffffff, hi = -1;
+    for (int i = i0 + (int)threadIdx.x; i <= i1; i += (int)blockDim.x)
+        if (masks[(i64)j * nx + i] != 0) {
+            lo = min(lo, i);
+            hi = max(hi, i);
+        }
+    if (hi >= 0) {
+        atomicMin(box, lo);
+        atomicMin(box + 1, j);
+        atomicMax(box + 2, hi);
+        atomicMax(box + 3, j);
+    }
+}

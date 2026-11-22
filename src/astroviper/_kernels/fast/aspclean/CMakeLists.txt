@@ -10,7 +10,8 @@ astroviper_add_fast_kernel_module(
 )
 
 # The host side of asp=gpu (astroviper._kernels.gpu.aspclean): the same sources
-# compiled again with their ASP_DEVICE blocks (include/asp_device.hpp); CUDA is
+# compiled again with their ASP_DEVICE blocks (include/asp_device.hpp), and the
+# executor of stage 2's device passes (src/asp_gpu_exec.cpp); CUDA is
 # reached at run time through the driver that CuPy has loaded, so no CUDA
 # toolkit is needed to build it. Linux x86-64 only. The two modules define
 # the same names (template instantiations, the std::thread state types of the
@@ -23,6 +24,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
         PROBE probe_dev.cpp
         SOURCES src/asp_clean_fast.cpp
                 python/bindings.cpp
+                src/asp_gpu_exec.cpp
         INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/imaging/deconvolvers/aspclean/include
     )
     if(TARGET _aspclean_dev_ext)
