@@ -28,6 +28,39 @@ and model taken at its first write (see ``include/asp_device.hpp``). Any
 other access to the residual (a search of more scales, a scale update, the
 end of the model update) brings it back to the host first.
 
+Stage 2 (DESIGN §6), its first passes: the setup passes of the fast cleaner
+can run on the GPU too, through the exact pocketfft port (``cuda/pocketfft_exact.cu``,
+pocketfft's own plans: the bits of the header the reference transforms with)
+driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
+
+``"psf"``
+    The padded PSF spectrum of the setup (``psfXfrPad_``: rfft2_half of the
+    padded grid, good_fft_size((3 n + 1) / 2) a side, that holds the PSF at its
+    origin), kept in the slot; the host's copy is made only when a host pass
+    reads it (a scale update, the residual phase's write-back, the objective's
+    padded branch).
+``"masks"``
+    The scale masks s >= 1 of the setup (the convolution of the mask with each
+    initial scale on the mask's rows, its threshold, the borders and each
+    scale's box), kept in the slot as bytes; the host makes the scale-0 mask
+    (their mask test) and makes its Mats of the others (0.0 and 1.0) only when
+    its search of the scales reads them.
+
+Each pass is placed per call (:data:`PLACEMENT`, the placement table: per pass
+the least grid pixel count from which it runs on the device, None for the host
+at any size; every pass is None until the stage-2 benchmarks set the table),
+and a pass whose grid the engine does not support (Bluestein or a factor above
+11), whose slot buffers are missing or too small, or whose plane has no slot,
+runs on the host: never an error, the same bits. A plane takes its slot at its
+first device pass or its first write, whichever comes first. The residual (and
+the model, from the later stage-2 passes on) has a host and a device copy,
+each valid or stale; a copy moves only to a side whose copy is stale.
+
+:func:`bind` gives the entries with test options (``_place``, the placement of
+a call: ``"auto"`` the table, ``"host"`` every pass on the host, ``"all"``
+every pass on the device, or one pass on the device); the module's own entries
+are ``bind``'s defaults.
+
 A call holds the device for its whole run (``_runtime.claim``: a call made
 while another holds it runs on the CPU, ``reason="device_busy"``). It gives
 the host module a device table (:class:`Table`): W slots, W = the planes a
@@ -36,15 +69,21 @@ call cleans at once that may use the device (one for ``clean``; for
 more than the planes that have at least the floor of pixels, a budget and a
 search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
 (:func:`slot_sizes`; one PSF buffer for all when the planes share one PSF
-plane), cut to what fits, a stream each. A plane takes a free slot at its
-first write (with its replay snapshot, 2 b N bytes of host memory) and
-returns it at its end; a plane that finds none stays on the host, with no
-snapshot. The call frees its buffers and the pool's cached blocks at its end.
+plane), cut to what fits, a stream each; with passes placed, each slot has
+D2 = D1 + the placed passes' buffers too (:func:`slot_sizes`: the padded PSF
+spectrum 16 hp py, the scale masks' bytes, and an arena for the passes' image
+and spectrum buffers, tables and the global rows' work 16 n B), cut first by
+D2 and, when no D2 slot fits, by D1 with every pass on the host. A plane takes
+a free slot at its first device pass or its first write (with its replay
+snapshot, 2 b N bytes of host memory, at its first write) and returns it at
+its end; a plane that finds none stays on the host, with no snapshot. The call
+frees its buffers and the pool's cached blocks at its end.
 
 Each call takes one path, reported to the kernel switch for its trace line:
 
 ``"gpu"``
-    A plane of the call ran device steps (``device_iterations > 0``).
+    A plane of the call ran device steps (``device_iterations > 0``) or a
+    device pass (``device_passes``).
 ``"routed"``
     ``asp=fast`` ran the call (bit for bit the same), with ``reason``, in the
     order they are tested:
@@ -93,7 +132,10 @@ the steps summed over the planes), ``versions``, ``slots`` (W),
 ``device_planes``, ``device_runs`` (entries), ``device_iterations``,
 ``snapshots`` (the planes that took a slot and their replay snapshot),
 ``replays`` and ``replay_reasons`` (``uncertain``, ``nonfinite``,
-``device_failure``), and ``upload_s``, ``step_s``, ``download_s``.
+``device_failure``), and ``upload_s``, ``step_s``, ``download_s``; and stage
+2's ``device_passes`` (the passes run on the device, by pass, counted over the
+planes; ``{}`` for none), ``pass_s`` (their seconds) and ``upload_bytes``,
+``download_bytes`` (every copy to and from the device).
 
 Errors. A call that would run on the GPU (one that none of the routes above
 takes before the device is needed) raises, before it writes anything:
@@ -128,6 +170,7 @@ importing it).
     0 lets every plane use the GPU).
 """
 
+import functools
 import importlib
 import importlib.machinery
 import importlib.util
@@ -150,10 +193,14 @@ __all__ = [
     "DEV_MODULE",
     "GPU",
     "MIN_PIXELS_ENV",
+    "PASSES",
+    "PLACEMENT",
     "ROUTED",
     "Kernels",
+    "Stage2",
     "Table",
     "available",
+    "bind",
     "check_environment",
     "clean",
     "clean_cube",
@@ -163,6 +210,7 @@ __all__ = [
     "require_device",
     "self_test",
     "slot_sizes",
+    "stage2_kernels",
 ]
 
 #: The paths of a call (see the module docstring).
@@ -192,6 +240,27 @@ MIN_PIXELS_ENV = _knobs.GPU_FLOORS["asp"]
 DEFAULT_MIN_PIXELS = 128 * 128
 #: The kernel source (``cuda/asp_exact.cu``) and its prelude.
 SOURCE, PRELUDE = "asp_exact", "exact_fp.cuh"
+#: Stage 2's device passes, in the order a plane meets them (DESIGN §6.2; this
+#: step: the setup passes).
+PASSES = ("psf", "masks")
+#: The placement table: per pass, the least grid pixel count from which a call
+#: places it on the device (the padded grid of "psf", the image of "masks"), or
+#: None for the host at any size. Every pass stays on the host until the
+#: stage-2 benchmarks (B4) set it (D-L6b-1).
+PLACEMENT = dict.fromkeys(PASSES)
+#: The exact pocketfft port (stage 2's engine), its zero-row test, and the
+#: global row layout's block size (pocketfft_exact_driver's launches).
+FFT_SOURCE, ZERO_ROWS_KERNEL, ROW_THREADS = (
+    "pocketfft_exact",
+    "pocketfft_zero_rows",
+    256,
+)
+#: The row engine's shared-layout limit without a device (pocketfft_plans'
+#: kRowSharedBytes, the RTX 3090's 99 KiB).
+ROW_SHARED_BYTES = 101376
+#: The places of a call (``bind``'s ``_place``): the table, none, every pass
+#: on the device, or one pass.
+_PLACES = ("auto", "host", "all", *PASSES)
 _FLOATS = {np.dtype(np.float32): "float", np.dtype(np.float64): "double"}
 _logger = logging.getLogger("astroviper.kernels")
 _lock = threading.Lock()
@@ -292,23 +361,100 @@ def kernels(device, dtype):
     return Kernels(dtype, functions[step], functions[finish])
 
 
-def slot_sizes(dtype, ny, nx, box_pixels=None, box_rows=None):
+class Stage2(NamedTuple):
+    """Stage 2's kernels (:func:`stage2_kernels`): CuPy's ``RawKernel`` objects
+    by name expression, the global row kernels' resident blocks at
+    :data:`ROW_THREADS` threads, and the device's opt-in shared memory per
+    block (the shared row layout's limit)."""
+
+    functions: dict
+    row_blocks: dict
+    shared_bytes: int
+
+
+def stage2_names():
+    """The kernels of stage 2: the exact pocketfft port's column and row
+    engines and its zero-row test (never the one-block grid kernels), and the
+    pass kernels of ``cuda/asp_exact.cu``."""
+    ext = dev()
+    zero = [n for n in ext._pocketfft_grid_kernels() if n == ZERO_ROWS_KERNEL]
+    fft = (*ext._pocketfft_column_kernels(), *ext._pocketfft_row_kernels(), *zero)
+    return fft, tuple(ext._pass_kernels())
+
+
+def stage2_kernels(device):
+    """Stage 2's :class:`Stage2`, compiled by NVRTC after the prelude (or loaded
+    from CuPy's cache) at their first use in the process (``RuntimeError`` when
+    a source cannot be compiled or loaded). The shared row kernels get the
+    opt-in shared memory as their ``max_dynamic_shared_size_bytes``, as the
+    test driver sets it. Only a call that places a pass compiles them."""
+    fft_names, pass_names = stage2_names()
+    functions = dict(device.module(FFT_SOURCE, fft_names, prelude=PRELUDE))
+    functions.update(device.module(SOURCE, pass_names, prelude=PRELUDE))
+    cp = device.cp
+    with cp.cuda.Device(device.id):
+        properties = cp.cuda.runtime.getDeviceProperties(device.id)
+        shared = int(properties["sharedMemPerBlockOptin"])
+        rows = dev()._pocketfft_row_kernels()
+        for name in rows:
+            if name.endswith("<true>"):
+                functions[name].max_dynamic_shared_size_bytes = shared
+        blocks = {
+            name: device.max_blocks(functions[name], ROW_THREADS)
+            for name in rows
+            if name.endswith("<false>")
+        }
+    return Stage2(functions, blocks, shared)
+
+
+def slot_sizes(
+    dtype,
+    ny,
+    nx,
+    box_pixels=None,
+    box_rows=None,
+    passes=(),
+    *,
+    row_blocks=0,
+    shared_bytes=ROW_SHARED_BYTES,
+):
     """The device buffers of one slot (DESIGN §10, D1), in bytes, for planes of
     ``ny`` x ``nx`` pixels of ``dtype`` whose scale-0 box has at most
     ``box_pixels`` pixels (default: the plane's) in at most ``box_rows`` rows
     (default ``ny``): the residual b N, the PSF as doubles 8 N, the box mask
-    as bytes, the row partials and the step result."""
+    as bytes, the row partials and the step result; with ``passes`` placed on
+    the device, D2: those passes' buffers too (``_stage2_sizes``: the padded PSF
+    spectrum ``psf_xfr``, the scale masks' bytes ``scale_masks`` and the
+    ``arena`` of the passes' scratch, with the global rows' work 16 n B for
+    ``row_blocks`` resident blocks B; ``shared_bytes`` the shared row layout's
+    limit)."""
     layout = dev()._DEVICE_LAYOUT
     n = int(ny) * int(nx)
     box_pixels = n if box_pixels is None else int(box_pixels)
     box_rows = int(ny) if box_rows is None else int(box_rows)
-    return {
+    sizes = {
         "residual": np.dtype(dtype).itemsize * n,
         "psf": 8 * n,
         "mask": box_pixels,
         "rows": layout["row_bytes"] * box_rows,
         "result": layout["result_bytes"],
     }
+    if passes:
+        stage2 = dev()._stage2_sizes(
+            np.dtype(dtype),
+            int(ny),
+            int(nx),
+            list(passes),
+            int(row_blocks),
+            int(shared_bytes),
+        )
+        sizes.update(stage2["buffers"])
+    return sizes
+
+
+#: The stage-2 buffers of a slot (``aspdev::Stage2Buffers``), allocated only
+#: when a size asks for them.
+STAGE2_BUFFERS = ("model", "psf_xfr", "scale_masks", "arena")
 
 
 class Table:
@@ -322,11 +468,24 @@ class Table:
     drops the buffers (CuPy's pool keeps the blocks until
     ``pool.free_all_blocks()``).
 
-    ``kernels`` holds the :class:`Kernels` of the dtypes the call needs.
+    ``kernels`` holds the :class:`Kernels` of the dtypes the call needs; with
+    ``stage2`` (a :class:`Stage2`) the table holds stage 2's kernels, the row
+    kernels' resident blocks and the shared memory limit, and ``placement``
+    ({pass: the least grid pixel count}, the passes the call places), and a
+    slot holds each stage-2 buffer (:data:`STAGE2_BUFFERS`) its size asks for.
     Raises CuPy's ``OutOfMemoryError`` when a buffer does not fit.
     """
 
-    def __init__(self, device, kernels, sizes, floor=0, shared_psf=False):
+    def __init__(
+        self,
+        device,
+        kernels,
+        sizes,
+        floor=0,
+        shared_psf=False,
+        stage2=None,
+        placement=None,
+    ):
         cp = device.cp
         self.device = device
         self._arrays, self._pinned, self._streams = [], [], []
@@ -350,6 +509,12 @@ class Table:
                         if name == "psf" and shared_psf:
                             shared = slot[name]
                     slot[f"{name}_bytes"] = int(size[name])
+                for name in STAGE2_BUFFERS:
+                    if int(size.get(name, 0)) > 0:
+                        buffer = cp.empty(int(size[name]), dtype=cp.uint8)
+                        self._arrays.append(buffer)
+                        slot[name] = int(buffer.data.ptr)
+                        slot[f"{name}_bytes"] = int(size[name])
                 pinned = cp.cuda.alloc_pinned_memory(int(size["result"]))
                 stream = cp.cuda.Stream(non_blocking=True)
                 self._pinned.append(pinned)
@@ -369,6 +534,13 @@ class Table:
             "shared_psf": bool(shared_psf),
             "slots": slots,
         }
+        if stage2 is not None:
+            self.table["pass_kernels"] = {
+                name: int(f.kernel.ptr) for name, f in stage2.functions.items()
+            }
+            self.table["row_blocks"] = dict(stage2.row_blocks)
+            self.table["row_shared_bytes"] = int(stage2.shared_bytes)
+            self.table["placement"] = dict(placement or {})
 
     def __enter__(self):
         dev()._set_device(self.table)
@@ -481,6 +653,58 @@ def clean_cube(*args, **kwargs):
     """``clean_cube`` of the reference, with the same arguments and results;
     see :func:`clean`."""
     return _call("clean_cube", args, kwargs)
+
+
+_ENTRIES = {"clean": clean, "clean_cube": clean_cube}
+
+
+# params: gpu_min_size, gpu_memory_limit and _force join this bind at the conversion (WAVE2 §1.5 #1, §2.4 step 5)
+def bind(entry, *, _place="auto"):
+    """The entry ``entry`` (``"clean"`` or ``"clean_cube"``) with its options:
+    at the defaults the module's own entry, else a wrapper of it.
+
+    ``_place`` (a test option, T16-T17): where the call's stage-2 passes run:
+    ``"auto"`` by the placement table (:data:`PLACEMENT`), ``"host"`` every pass
+    on the host, ``"all"`` every pass on the device from any size, or the name
+    of one pass (:data:`PASSES`) on the device, the others on the host. The
+    bits are the same at every place. ``ValueError`` for another entry or an
+    unknown place, ``TypeError`` for a place that is not a str; validating
+    imports neither CuPy nor the host module."""
+    if entry not in tuple(_ENTRIES):
+        raise ValueError(
+            f"asp=gpu has no entry {entry!r}: its entries are 'clean' and 'clean_cube'"
+        )
+    if not isinstance(_place, str):
+        raise TypeError(f"_place must be a str, not {type(_place).__name__}")
+    if _place not in _PLACES:
+        raise ValueError(
+            f"_place={_place!r}: expected 'auto' (the placement table), 'host', 'all' "
+            f"or a pass: {', '.join(PASSES)}"
+        )
+    function = _ENTRIES[entry]
+    if _place == "auto":
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _call(entry, args, kwargs, place=_place)
+
+    return bound
+
+
+def _placement(place):
+    """The placement of a call at ``place`` (``bind``'s ``_place``): {pass: the
+    least grid pixel count from which it runs on the device}, the passes on
+    the host left out."""
+    if place == "auto":
+        table = PLACEMENT
+    elif place == "host":
+        table = {}
+    elif place == "all":
+        table = dict.fromkeys(PASSES, 0)
+    else:
+        table = {place: 0}
+    return {p: int(v) for p, v in table.items() if v is not None}
 
 
 _INT_MAX = 2**31 - 1
@@ -710,52 +934,82 @@ def _boxes(call):
     return boxes
 
 
-def _sizes(call, boxes):
+def _sizes(call, boxes, passes=(), stage2=None):
     """The buffers of one slot of the call (:func:`slot_sizes`, for its largest
-    box)."""
+    box), with those of the placed ``passes`` (D2)."""
     _, ny, nx = call.shape
+    rows = (
+        {}
+        if stage2 is None
+        else {
+            "row_blocks": max(stage2.row_blocks.values(), default=0),
+            "shared_bytes": stage2.shared_bytes,
+        }
+    )
     return slot_sizes(
         call.dtype,
         ny,
         nx,
         box_pixels=max(b[1] for b in boxes),
         box_rows=max(b[0] for b in boxes),
+        passes=passes,
+        **rows,
+    )
+
+
+def _placed(call, placement):
+    """The passes of ``placement`` whose grid, for the call's planes, the engine
+    supports and the placement puts on the device (at least its least pixel
+    count)."""
+    if not placement:
+        return ()
+    _, ny, nx = call.shape
+    grids = dev()._stage2_sizes(call.dtype, ny, nx)
+    return tuple(
+        p
+        for p in PASSES
+        if p in placement
+        and grids["supported"][p]
+        and int(np.prod(grids["grids"][p])) >= placement[p]
     )
 
 
 class _Layout(NamedTuple):
-    """The slots of a call: their number (W), the sizes of each one's buffers
-    and whether they share one PSF buffer."""
+    """The slots of a call: their number (W), the sizes of each one's buffers,
+    whether they share one PSF buffer and the passes their buffers hold."""
 
     slots: int
     sizes: dict
     shared_psf: bool
+    passes: tuple = ()
 
 
-def _layout(device, call, boxes):
+def _layout(device, call, boxes, passes=(), stage2=None):
     """The call's :class:`_Layout`: W = min(the planes cleaned at once, the
-    planes that may use the device) slots of D1 bytes (:func:`slot_sizes`, for
-    the largest box), cut to what the device memory holds (after
-    :meth:`_runtime.Device.reclaim` when it does not hold them all); None when
-    not one fits."""
+    planes that may use the device) slots of D2 bytes (:func:`slot_sizes`, for
+    the largest box, with the placed ``passes``), cut to what the device memory
+    holds (after :meth:`_runtime.Device.reclaim` when it does not hold them
+    all); when not one D2 slot fits, D1 slots with every pass on the host,
+    likewise; None when not one fits."""
     wanted = min(call.workers, len(boxes))
-    sizes = _sizes(call, boxes)
-    total = sum(sizes.values())
+    for placed in (tuple(passes), ()) if passes else ((),):
+        sizes = _sizes(call, boxes, placed, stage2 if placed else None)
+        total = sum(sizes.values())
 
-    def needed(w):
-        shared = call.one_psf and w > 1
-        return w * total - (w - 1) * sizes["psf"] if shared else w * total
+        def needed(w, sizes=sizes, total=total):
+            shared = call.one_psf and w > 1
+            return w * total - (w - 1) * sizes["psf"] if shared else w * total
 
-    available, _ = device.available()
-    if needed(wanted) > available:
-        device.reclaim()
         available, _ = device.available()
-    w = wanted
-    while w > 0 and needed(w) > available:
-        w -= 1
-    if w == 0:
-        return None
-    return _Layout(w, sizes, call.one_psf and w > 1)
+        if needed(wanted) > available:
+            device.reclaim()
+            available, _ = device.available()
+        w = wanted
+        while w > 0 and needed(w) > available:
+            w -= 1
+        if w > 0:
+            return _Layout(w, sizes, call.one_psf and w > 1, placed)
+    return None
 
 
 def _report(path, **fields):
@@ -806,10 +1060,13 @@ def _routed(entry, args, kwargs, reason):
     return impl("asp", entry, "fast")(*args, **kwargs)
 
 
-def _call(entry, args, kwargs, floor=None):
+def _call(entry, args, kwargs, floor=None, place="auto"):
     """The call by the routes of the module docstring, in their order; the
-    floor ``floor`` (None: :func:`min_pixels`)."""
+    floor ``floor`` (None: :func:`min_pixels`), the stage-2 passes placed by
+    ``place`` (:func:`bind`'s ``_place``). Stage 2's kernels are compiled only
+    when the placement puts a pass of the call's grids on the device."""
     floor = min_pixels() if floor is None else floor
+    placement = _placement(place)
     call = _bind(entry, args, kwargs)
     if call is None:
         return _routed(entry, args, kwargs, ARGUMENTS)
@@ -834,8 +1091,10 @@ def _call(entry, args, kwargs, floor=None):
             k = prepare(
                 device, call.dtype
             )  # before the call's table: the self-test sets its own
+            placed = () if k is None else _placed(call, placement)
+            stage2 = stage2_kernels(device) if placed else None
             init_s = time.perf_counter() - t0
-            layout = None if k is None else _layout(device, call, boxes)
+            layout = None if k is None else _layout(device, call, boxes, placed, stage2)
             if k is None:
                 reason = SELF_TEST
             elif layout is None:
@@ -849,6 +1108,8 @@ def _call(entry, args, kwargs, floor=None):
                         [layout.sizes] * layout.slots,
                         floor,
                         layout.shared_psf,
+                        stage2 if layout.passes else None,
+                        {p: placement[p] for p in layout.passes},
                     )
                 except device.cp.cuda.memory.OutOfMemoryError as e:
                     _runtime.clear_frames(e)  # Table's frame holds the buffers it made
@@ -902,9 +1163,9 @@ def _prewarm(kwargs):
 def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
     """The call on the host module with ``table`` set, then the table's
     buffers and the pool's cached blocks freed, and the trace reported (the
-    path by INTEGRATION P5: ``"gpu"`` when a plane ran device steps). A
-    device failure during the call (the host module completed it) routes
-    the process's later calls."""
+    path by INTEGRATION P5, extended to stage 2 (D-L6b-2): ``"gpu"`` when a
+    plane ran device steps or a device pass). A device failure during the call
+    (the host module completed it) routes the process's later calls."""
     stats = None
     try:
         with table:
@@ -921,6 +1182,7 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
         free_s = time.perf_counter() - t0
         if stats is not None and not stats["declined"]:
             moved = stats["upload_s"] + stats["step_s"] + stats["download_s"]
+            moved += stats["pass_s"]
             fields = {
                 "init_s": init_s,
                 "device_s": setup_s + moved + free_s,
@@ -935,8 +1197,12 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
                 "upload_s": stats["upload_s"],
                 "step_s": stats["step_s"],
                 "download_s": stats["download_s"],
+                "device_passes": stats["passes"],
+                "pass_s": stats["pass_s"],
+                "upload_bytes": stats["upload_bytes"],
+                "download_bytes": stats["download_bytes"],
             }
-            if stats["iterations"] > 0:
+            if stats["iterations"] > 0 or stats["passes"]:
                 _report(GPU, **fields)
             else:  # P5 (C++ checks each plane's thread state too: "fp_state")
                 reason = FP_STATE if stats["fp_state"] else NO_DEVICE_RUN
