@@ -23,9 +23,21 @@ exceptions for every call that the shared predicate
   bits only through the prelude; no environment read anywhere in the new
   files; ``--fmad=false``. The PTX of every kernel the module compiles
   passes the audit at compute_75, 86, 100 and 120.
+* **C1** (GD 8, required: these tests fail, not skip, without the built fast
+  imager). The oracle of every bitwise comparison below (tests 3, 4, 6 and
+  7) is the fast imager's own call ``fast.bind(entry, isa=...)`` at
+  ``"best"`` and, where that is AVX2, ``"generic"``, both checked equal to
+  ``ir_twin(small_angle="P")``; on the shared corpus and every decline
+  (test 5; n_m = 0 in a fresh interpreter) ``decide(engine="I")``'s path is
+  the path of fast's own call, the GPU's call has fast's outcome (bytes, or
+  the reference's exception), and the subset rule holds (gpu takes => fast
+  takes => the reference runs the call as given). The interface as L9 S1
+  built it: ``info["samples"]``, ``_pack``'s arrays (the twin's
+  ``collect_samples``, bit for bit) and None for a declined call, IR's
+  ``RATES`` taken over by the route.
 * **Bitwise grid** (on a device): every case of the shared corpus
   (``dft_image_cases.CORPUS``) through ``bind(entry, gpu_min_size=0)`` equals
-  ``ir_twin(small_angle="P")`` in the bytes of both outputs at G1 and G2 with
+  IR (C1's oracle) in the bytes of both outputs at G1 and G2 with
   the products on the FP64 pipe (EMU 0), on the integer pipe (EMU 15) and as
   "auto" chooses; a case of every kernel kind (complex, real and uv images,
   one to four chains, every path) at every EMU mask; launches of one, five
@@ -79,13 +91,13 @@ exceptions for every call that the shared predicate
 * **Trace** (GD 13): one call per path through ``_switch._call_traced``, each
   line with GD §7.6's fields as amended.
 
-Until the fast imager is built (lane L9 S1), :class:`TwinFast` stands in for
-it: its ``decide`` is the shared predicate, its ``_pack`` the twin's
-``collect_samples`` and its ``_image_part`` the twin in mode P, so that the
-GPU's own arithmetic is checked against IR's oracle. Once
-``astroviper._kernels.fast.dft_image`` is importable, the fixture uses it,
-and the fresh interpreters use it too (else they register the stand-in
-under its name).
+The ``fast`` fixture is the built ``astroviper._kernels.fast.dft_image``
+(lane L9 S1), and the fresh interpreters use it too. Where it is missing,
+:class:`TwinFast` stands in for it (its ``decide`` the shared predicate, its
+``_pack`` the twin's ``collect_samples``, its ``_image_part`` the twin in
+mode P; the fresh interpreters register it under the module's name), and
+every C1 comparison fails; two tests of the stand-in's own call records run
+only then.
 """
 
 import contextlib
@@ -231,21 +243,61 @@ def _differing(actual, expected):
     return int((a != b).any(axis=1).sum())
 
 
-def _expected(call):
-    """``ir_twin(small_angle="P")``'s image and normalization of ``call``,
-    on copies."""
-    copies = call.replace(
+def _copies(call):
+    """``call`` writing into copies of its image and normalization."""
+    return call.replace(
         image=call.values["image"].copy(),
         normalization=call.values["normalization"].copy(),
     )
+
+
+def _built_fast():
+    """The built fast imager, which C1 needs: its ``ImportError`` fails the
+    test (no skip) when the module is missing."""
+    return importlib.import_module(gpu._FAST)
+
+
+def _c1_isas(fast):
+    """The ISAs of C1: ``"best"``, and ``"generic"`` where ``"best"`` is AVX2
+    (elsewhere they are the same routines)."""
+    return ("best", "generic") if fast.ISA == "avx2" else ("best",)
+
+
+def _fast_run(call, isa):
+    """The image and normalization of ``call`` by the fast imager's own entry
+    ``bind(entry, isa=isa)`` (on copies), and the paths it reported."""
+    fast = _built_fast()
+    copies = _copies(call)
+    paths = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fast, "report_path", lambda k, path, **f: paths.append(path))
+        copies.run(fast.bind(call.entry, isa=isa))
+    return copies.values["image"], copies.values["normalization"], paths
+
+
+def _expected(call):
+    """The oracle of ``call``, on copies: **C1** (GD 8), the image and
+    normalization of the built fast imager's own call ``bind(entry,
+    isa=...)``, the same bytes at each ISA of :func:`_c1_isas` and the same
+    as ``ir_twin(small_angle="P")``'s (C-I3)."""
+    copies = _copies(call)
     copies.run(lambda *a, **k: twin.ir_twin(call.entry, *a, small_angle="P", **k))
-    return copies.values["image"], copies.values["normalization"]
+    want = copies.values["image"], copies.values["normalization"]
+    isas = _c1_isas(_built_fast())
+    runs = [_fast_run(call, isa) for isa in isas]
+    for isa, (image, normalization, paths) in zip(isas, runs, strict=True):
+        differ = (_differing(image, want[0]), _differing(normalization, want[1]))
+        assert differ == (0, 0), (
+            f"fast at isa={isa!r} against ir_twin, differing (image, "
+            f"normalization) elements: {differ} (paths {paths})"
+        )
+    return runs[0][:2]
 
 
 def _check(call, **options):
     """Run ``call`` by ``bind(entry, gpu_min_size=0, **options)`` (an option
     ``gpu_min_size`` replaces the 0) and compare both outputs' bytes with the
-    twin's (mode P)."""
+    fast imager's own call at each ISA (C1), which are the twin's (mode P)."""
     image, normalization = _expected(call)
     call.run(gpu.bind(call.entry, **({"gpu_min_size": 0} | options)))
     differ = (
@@ -477,6 +529,7 @@ def test_no_environment_read_in_the_new_files():
         Path(gpu.__file__),
         Path(str(CUDA.joinpath("dft_image.cu"))),
         Path(__file__),
+        Path(__file__).with_name("test_dft_image_gpu_dask.py"),
     ]
     for path in files:
         text = path.read_text(encoding="utf-8")
@@ -776,7 +829,8 @@ def _outputs(call):
 
 
 def _ir(call):
-    """IR's outputs of ``call`` (the twin in mode P), on copies."""
+    """IR's outputs of ``call`` (the fast imager's own call, which are the
+    twin's in mode P), on copies."""
     return _expected(call)
 
 
@@ -907,6 +961,21 @@ for label, options in (("gpu_min_size=0", {"gpu_min_size": 0}), ("default", {}))
     called.clear()
     gpu.bind(call.entry, **options)(*call.args, **call.kwargs)
     out[label] = [list(reports), list(called), call.values["image"].shape[4]]
+if FAST == "built":  # C1: decide and the fast imager's own call, its reference recorded
+    fast = importlib.import_module(gpu._FAST)
+    fast._reference = Recorder()
+    paths = []
+    fast.report_path = lambda kernel, path, **fields: paths.append(path)
+    call, _ = cases.decline(sys.argv[3])
+    path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
+    out["decide"] = [path, info["reason"], info["samples"]]
+    out["fast_calls"] = {}
+    for isa in ("best", "generic") if fast.ISA == "avx2" else ("best",):
+        call, _ = cases.decline(sys.argv[3])
+        paths.clear()
+        called.clear()
+        fast.bind(call.entry, isa=isa)(*call.args, **call.kwargs)
+        out["fast_calls"][isa] = [list(paths), list(called)]
 print("RESULT", json.dumps(out))
 """
 )
@@ -942,6 +1011,100 @@ def test_n_m_zero_is_declined_and_the_reference_never_runs(run_python):
         ["dft_image"],
         0,
     ]
+    # C1: the fast imager declines it too, by decide and by its own call
+    assert result["fast"] == "built", "C1 needs the built fast imager"
+    assert result["decide"] == ["declined", "empty", None]
+    assert result["fast_calls"] and all(
+        calls == [["declined"], ["dft_image"]]
+        for calls in result["fast_calls"].values()
+    )
+    cases.check_subset(cases.decline("n_m_zero")[0], fast="declined", gpu="declined")
+
+
+# ---------------------------------------------------------------------------------------------- C1 (GD 8)
+def _c1_call(name):
+    """A fresh call of the shared corpus or of the decline corpus."""
+    return cases.case(name) if name in cases.CORPUS else cases.decline(name)[0]
+
+
+def _reports(monkeypatch, module):
+    """The paths that ``module`` reports (its ``report_path``), in order."""
+    paths = []
+    monkeypatch.setattr(module, "report_path", lambda k, path, **f: paths.append(path))
+    return paths
+
+
+def _same_outcome(got, want):
+    """Whether two :func:`_outcome`\\ s are the same: the exception's type
+    and message, or both outputs' bytes."""
+    if got[0] != want[0]:
+        return False
+    if got[0] == "raises":
+        return got[1:] == want[1:]
+    return _differing(got[1], want[1]) == 0 and _differing(got[2], want[2]) == 0
+
+
+@pytest.mark.parametrize("name", [*cases.CORPUS, *RUN_DECLINES])
+def test_c1_gpu_and_fast_take_each_call_alike(request, monkeypatch, name):
+    """C1 (GD 8) on the shared corpus and every decline run in process (n_m =
+    0 above): ``decide(engine="I")``'s path is the path of the fast imager's
+    own call ``bind(entry, isa=...)`` at each ISA, ``info["samples"]`` its
+    kept samples; the GPU's call ``bind(entry, gpu_min_size=0)`` has the same
+    outcome (bytes, or the exception's type and message: the reference's for
+    a decline); and the subset rule holds: gpu takes => fast takes => the
+    reference runs the call as given (``cases.check_subset``)."""
+    fast = _built_fast()
+    taken = name in cases.CORPUS
+    if taken:
+        request.getfixturevalue("device")
+    call = _c1_call(name)
+    if "engine" in call.kwargs:  # decide's own keyword: the extension entry it wraps
+        path, info = fast._ext.decide(call.entry, call.args, call.kwargs, "I")
+    else:
+        path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
+    assert path == ("I" if taken else fast.DECLINED)
+    assert info["reason"] == call.reason()
+    assert info["samples"] == (_kept(call) if taken else None)
+    fast_paths = _reports(monkeypatch, fast)
+    outcomes = [
+        _outcome(_c1_call(name), fast.bind(call.entry, isa=isa))
+        for isa in _c1_isas(fast)
+    ]
+    assert fast_paths == [path] * len(outcomes)
+    assert all(_same_outcome(o, outcomes[0]) for o in outcomes)
+    gpu_paths = _reports(monkeypatch, gpu)
+    got = _outcome(_c1_call(name), gpu.bind(call.entry, gpu_min_size=0))
+    assert gpu_paths == [gpu.GPU if taken else gpu.DECLINED]
+    assert _same_outcome(got, outcomes[0])
+    cases.check_subset(call, fast=path, gpu=gpu_paths[0])
+
+
+@pytest.mark.parametrize("name", ("weights_nan_zero", "planes_2x3", "uv_planes"))
+def test_the_fast_imagers_interface_as_built(name):
+    """The interface ``dft_image=gpu`` uses (NOTES_l10's gaps 1-3, as L9 S1
+    built them): ``info["samples"]``, the kept samples (the terms floor);
+    ``_pack``'s arrays, the reference's ``collect_samples`` bit for bit (the
+    twin's), and None for a call it declines, which it leaves unwritten; IR's
+    ``RATES`` of one thread, ``{"I": {entry: (path 0, path 1, path 2)}}``,
+    which ``_cpu_rates`` takes over value by value."""
+    fast = _built_fast()
+    for entry in gpu._PARAMETERS:
+        rates = fast.RATES["I"][entry]
+        assert len(rates) == 3 and gpu._cpu_rates(fast, entry) == tuple(rates)
+    call = cases.case(name)
+    path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
+    assert path == "I" and info["samples"] == _kept(call)
+    v = cases.named(call.entry, call.args, call.kwargs)
+    want = twin.collect_samples(call.entry, v, v["normalization"].copy())
+    got = fast._pack(call.entry, *call.args, write_normalization=False, **call.kwargs)
+    assert len(got) == len(want) == 5
+    for g, w in zip(got, want, strict=True):
+        assert g.dtype == w.dtype and g.shape == w.shape
+        assert np.array_equal(_bits(g), _bits(w))
+    call, _ = cases.decline("uv_weight_inf" if "uv" in name else "weight_inf")
+    before = _outputs(call)
+    assert fast._pack(call.entry, *call.args, **call.kwargs) is None
+    assert _same(call, before)
 
 
 # ---------------------------------------------------------------------------------------------- routes (GD 6)
