@@ -210,7 +210,7 @@ def test_constants():
     assert fast.DECLINED == "declined"
     assert fast.ISA in ("avx2", "generic")
     assert fast.ENTRIES == cases.ENTRIES
-    assert set(fast.RATES) == {"I"}
+    assert set(fast.RATES) == {"I", "X"}
     assert ext.ISA == fast.ISA and ext.SMALL_ANGLE == fast.SMALL_ANGLE
 
 
@@ -1747,7 +1747,7 @@ def test_the_package_re_exports_what_the_gpu_imager_uses():
         ext.SMALL_ANGLE,
         ext.ISA,
     )
-    assert set(fast.RATES) == {"I"}
+    assert set(fast.RATES) == {"I", "X"}
     assert fast._ext is ext
     assert sys.modules[f"{fast.__name__}._dft_image_fast_ext"] is ext
 
@@ -1758,7 +1758,7 @@ def test_rates_are_the_measured_terms_per_second_of_each_entry_and_path():
     and thread by the reference's w evaluation (w = 0, small-angle tiles,
     full phase), for both entries; each a finite float > 0, path 0 (the
     separable product without a w term) the fastest."""
-    assert set(fast.RATES) == {"I"}
+    assert set(fast.RATES) == {"I", "X"}
     rates = fast.RATES["I"]
     assert type(rates) is dict and set(rates) == set(fast.ENTRIES)
     for entry, by_path in rates.items():
@@ -1766,6 +1766,22 @@ def test_rates_are_the_measured_terms_per_second_of_each_entry_and_path():
         for rate in by_path:
             assert type(rate) is float and np.isfinite(rate) and rate > 0, entry
         assert by_path[0] == max(by_path), entry
+
+
+def test_engine_xas_rates_are_per_part_and_above_engine_irs():
+    """Engine XA's row (L9 S2.3): ``RATES["X"] = {entry: (Z part, N part)}``,
+    terms per second and thread of its w = 0 samples and of its w != 0
+    samples, for both entries; each a finite float > 0, the Z part (the real
+    GEMM) the faster, and each above engine IR's on the same terms (path 0;
+    and the slowest of paths 1 and 2, as a true-w call mixes them)."""
+    rates = fast.RATES["X"]
+    assert type(rates) is dict and set(rates) == set(fast.ENTRIES)
+    for entry, (z_part, n_part) in rates.items():
+        for rate in (z_part, n_part):
+            assert type(rate) is float and np.isfinite(rate) and rate > 0, entry
+        assert z_part > n_part, entry
+        ir = fast.RATES["I"][entry]
+        assert z_part > ir[0] and n_part > min(ir[1:]), entry
 
 
 @pytest.mark.parametrize("name", ["planes_2x3", "uv_planes"])

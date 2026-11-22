@@ -145,11 +145,24 @@ TABLES = ("auto", "unit", "shared")
 #: true w 0.89, 0.67, 0.33; the float32 PSF 0.71, 0.52, 0.26. So T times these
 #: rates overstates T threads by up to x1.9 (the PSF at T = 12) within the
 #: cores, and T = 24 runs no faster than T = 12.
+#: Engine XA's (``{"X": {entry: (Z part, N part)}}``): terms per second and
+#: thread of its w = 0 samples (the real GEMM) and of its w != 0 samples (the
+#: slots), measured (M) at one thread, isa "best" (AVX2), on the same machine:
+#: L9 S2.3's probe on memo A2 (451,500 rows, 160^2, F = 3.90; complex64
+#: image and float32 PSF, w zeroed and true w, every term of a call in one
+#: part), eval/phase4/impl/l9b/probe_s2_3_3.json; S2.4's G9 measures them
+#: again. Per thread at T = 6 the complex64 w-zeroed rate is 0.82 of T = 1's
+#: (M, the same probe). Routing only (the GPU imager reads ``RATES["I"]``):
+#: no bit depends on them.
 RATES = {
     "I": {
         "dft_image": (1.21e9, 4.93e8, 3.93e8),
         "dft_image_uv_sampling": (5.96e9, 6.76e8, 5.00e8),
-    }
+    },
+    "X": {
+        "dft_image": (3.29e9, 1.18e9),
+        "dft_image_uv_sampling": (1.43e10, 2.54e9),
+    },
 }
 
 
