@@ -84,8 +84,11 @@ __all__ = [
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
 #: The values of the ``isa`` option.
 ISAS = ("best", "generic")
-#: The values of the private ``engine`` option: the routing rule, or engine IR.
+#: The values of the private ``engine`` option of ``decide`` and
+#: ``_image_part``: the routing rule, or engine IR.
 ENGINES = ("auto", "I")
+#: The values of ``_image``'s ``engine`` (tests only): also engine XA.
+IMAGE_ENGINES = ("auto", "I", "X")
 #: The values of ``_image``'s ``core`` option.
 CORES = ("auto", "full")
 #: Engine IR's measured rates, terms (kept samples x pixels) per second and
@@ -207,11 +210,13 @@ def _check_isa(isa):
     return isa
 
 
-def _check_engine(engine):
-    if type(engine) is not str or engine not in ENGINES:
-        raise ValueError(
-            f"engine={engine!r}: expected 'auto' (the routing rule) or 'I' (engine IR)"
-        )
+def _check_engine(engine, engines=ENGINES):
+    if type(engine) is not str or engine not in engines:
+        if engines == IMAGE_ENGINES:
+            expected = "'auto' (the routing rule), 'I' (engine IR) or 'X' (engine XA)"
+        else:
+            expected = "'auto' (the routing rule) or 'I' (engine IR)"
+        raise ValueError(f"engine={engine!r}: expected {expected}")
     return engine
 
 
@@ -284,7 +289,7 @@ def _image(
     **kwargs,
 ):
     """The path of the whole call, as ``bind(entry, isa=isa)`` runs it (not
-    reported to the switch), with engine IR's work cut by the options, none
+    reported to the switch), with the engine's work cut by the options, none
     of which changes a bit (tests only). 0 and ``"auto"`` are the production
     rule.
 
@@ -308,22 +313,33 @@ def _image(
         its sums being +0), one for polarizations whose stored values are
         bitwise equal on every sample; ``False``: a chain per polarization.
     c_tile : int
-        In this stage, the width of engine IR's column ranges in vectors of 4
-        columns, 1 .. 64, the ranges also cut at every reference column
-        tile's boundary (so ``c_tile=6`` cuts a 64-column grid, one reference
-        tile of 16 vectors, into ranges of 6, 6 and 4 vectors); 0: ranges of
-        whole reference column tiles of at most min(256, 4096 / band rows)
-        padded columns (at least one tile) when they give the planes with
-        samples at least 2 units per worker, else every reference column
-        tile in two ranges. Stage 2 gives the name to engine XA's C tile.
+        1 .. 64. For engine IR, the width of its column ranges in vectors of
+        4 columns, the ranges also cut at every reference column tile's
+        boundary (so ``c_tile=6`` cuts a 64-column grid, one reference tile
+        of 16 vectors, into ranges of 6, 6 and 4 vectors); 0: ranges of whole
+        reference column tiles of at most min(256, 4096 / band rows) padded
+        columns (at least one tile) when they give the planes with samples
+        at least 2 units per worker, else every reference column tile in two
+        ranges. For engine XA, its C tile: a unit's band of row classes and
+        tile of column classes have ``c_tile`` classes each (the last the
+        rest); 0: bands of at most 64 row classes (at most 1024 GEMM rows of
+        (class, polarization, part)) and tiles of at most 64 column classes,
+        narrowed, the larger first, until the planes with samples have at
+        least 2 units per worker (bands of at least 2 classes, tiles of at
+        least 3).
     core : str
-        How the w term is evaluated on the reference's small-angle tiles:
-        ``"auto"``, the reduction-free core of ``cos_sin_of_turns`` (there
-        |w (n - 1)| < 1/8 turn, where the core is the full function bit for
-        bit), or ``"full"``, the full function.
-    engine, isa
-        As ``_image_part``'s (``engine="X"`` is refused: engine XA is not in
-        this build).
+        How engine IR evaluates the w term on the reference's small-angle
+        tiles: ``"auto"``, the reduction-free core of ``cos_sin_of_turns``
+        (there |w (n - 1)| < 1/8 turn, where the core is the full function
+        bit for bit), or ``"full"``, the full function.
+    engine : str
+        ``"auto"`` (the routing rule), ``"I"`` (engine IR) or ``"X"`` (engine
+        XA whatever the grid's fold, its bits those of
+        ``tests/unit/kernels/dft_image_twin.py``'s ``xa_twin``; a call with a
+        kept sample with w != 0 still takes engine IR until engine XA has its
+        N part). In this build the routing rule gives engine IR.
+    isa
+        As ``_image_part``'s.
 
     Raises ValueError naming the option for a value outside its range.
     """
@@ -332,7 +348,7 @@ def _image(
         entry,
         args,
         kwargs,
-        _check_engine(engine),
+        _check_engine(engine, IMAGE_ENGINES),
         _check_count("band_rows", band_rows, _BAND_ROWS),
         _check_count("block", block, _BLOCK),
         _check_flag("share_chains", share_chains),

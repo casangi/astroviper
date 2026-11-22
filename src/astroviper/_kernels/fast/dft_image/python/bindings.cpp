@@ -2,9 +2,10 @@
 //
 // dft_image(*args, isa="best", **kwargs) and dft_image_uv_sampling(*args,
 // isa="best", **kwargs) take the reference's arguments and return the path
-// they took: "I" (engine IR wrote the image and the normalization) or
-// "declined" (nothing was written, and the caller runs the reference binding
-// with the same arguments). isa names the routines (dft_image_fast.hpp):
+// they took: "I" or "X" (engine IR or engine XA wrote the image and the
+// normalization) or "declined" (nothing was written, and the caller runs the
+// reference binding with the same arguments). isa names the routines
+// (dft_image_fast.hpp):
 // "best" or "generic", which give the same bits; any other value raises
 // ValueError. For their other arguments they never raise: they decline every
 // call that the reference binding would not run exactly as given, so that
@@ -63,6 +64,7 @@ using dft_image_fast::Reason;
 namespace {
 
 constexpr const char* kIr = "I";
+constexpr const char* kXa = "X";
 constexpr const char* kDeclined = "declined";
 
 // The reference's parameters, in order; the last one has a default (1).
@@ -89,9 +91,17 @@ Isa parse_isa(const std::string& isa) {
                                 "'generic' (the baseline routines)");
 }
 
-Engine parse_engine(const std::string& engine) {
+// The engine option: "auto" or "I" for decide and image_part (the GPU
+// imager's), and also "X" for the tests' image entry (xa).
+Engine parse_engine(const std::string& engine, bool xa = false) {
     if (engine == "auto") return Engine::automatic;
     if (engine == "I") return Engine::ir;
+    if (xa && engine == "X") return Engine::xa;
+    if (xa) {
+        throw std::invalid_argument("engine='" + engine +
+                                    "': expected 'auto' (the routing rule), 'I' (engine IR) or "
+                                    "'X' (engine XA)");
+    }
     throw std::invalid_argument("engine='" + engine +
                                 "': expected 'auto' (the routing rule) or 'I' (engine IR)");
 }
@@ -125,11 +135,21 @@ Knobs parse_knobs(i64 band_rows, i64 block, bool share_chains, i64 c_tile,
                                     "': expected 'auto' (the reduction-free core on the "
                                     "small-angle tiles) or 'full' (the full cos_sin_of_turns)");
     }
-    return {band_rows, block, share_chains, c_tile, evaluation};
+    // c_tile: engine IR's column ranges (vectors) and engine XA's C tile
+    // (classes), whichever engine the call takes
+    return {band_rows, block, share_chains, c_tile, evaluation, c_tile};
 }
 
 const char* path_name(Path path) {
-    return path == Path::ir ? kIr : kDeclined;
+    switch (path) {
+        case Path::ir:
+            return kIr;
+        case Path::xa:
+            return kXa;
+        case Path::declined:
+            return kDeclined;
+    }
+    return kDeclined;
 }
 
 const char* reason_name(Reason reason) {
@@ -387,7 +407,7 @@ py::str image_knobs_entry(const std::string& entry, const py::tuple& args, const
                           const std::string& engine, i64 band_rows, i64 block, bool share_chains,
                           i64 c_tile, const std::string& core, const std::string& isa) {
     const Entry which = parse_entry(entry);
-    const Engine selected = parse_engine(engine);
+    const Engine selected = parse_engine(engine, true);
     const Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
     const Isa routines = parse_isa(isa);
     const auto [accepted, reason] = accept(which, args, kwargs);
@@ -419,8 +439,9 @@ py::tuple turns_entry(py::array_t<double, py::array::c_style | py::array::forcec
 PYBIND11_MODULE(_dft_image_fast_ext, module) {
     module.doc() =
         "Fast DFT imager: the reference's arithmetic vectorised across pixels (engine IR), "
-        "with its small-angle series replaced by the function it truncates (mode P), "
-        "declining every call outside its domain to the reference";
+        "with its small-angle series replaced by the function it truncates (mode P), or "
+        "the exact algebra of a grid folded into mirror classes (engine XA), declining every "
+        "call outside its domain to the reference";
     // The routines that isa="best" selects in this process.
     module.attr("ISA") = dft_image_fast::kernels(dft_image_fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
@@ -431,7 +452,7 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
             return image_entry(Entry::image, args, isa, kwargs);
         },
         "dft_image(*args, isa='best', **kwargs) with the reference's arguments: writes the "
-        "image and the normalization and returns 'I', or writes nothing and returns "
+        "image and the normalization and returns 'I' or 'X', or writes nothing and returns "
         "'declined' (the caller then runs the reference). isa: the routines, 'best' (those "
         "of ISA) or 'generic' (the baseline ones, the same bits).",
         py::arg("isa") = "best");

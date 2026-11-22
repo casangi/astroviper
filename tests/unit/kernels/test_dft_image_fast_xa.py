@@ -30,6 +30,17 @@ The twin and its corpus (test-only):
   (1e-13 sum |W V| for double images, 1e-6 for single,
   ``test_direct_fourier_transform_cpp.py``), with the reference's
   normalization, bit for bit, and untouched elements kept.
+
+The engine (``astroviper._kernels.fast.dft_image``, its Z part: until its N
+part lands, a call with a kept sample with w != 0 takes engine IR):
+
+* Engine XA is ``xa_twin`` bit for bit (uint views of the image and the
+  normalization) on every folding case without a w != 0 kept sample and on
+  every other folding case with its w zeroed (w times 0, so a negative w is
+  -0, a Z-part sample), through ``_image(engine="X")``, at the thread counts
+  0, -1, 1, 2, 3, 7 and 24, C tiles of 1, 6 and 64 classes and the
+  production rule, both instruction sets (in process), and with chains
+  shared or not; and on every centred grid from 1 x 1 to 7 x 9.
 """
 
 import zlib
@@ -459,3 +470,194 @@ def test_the_twin_is_within_the_reference_suites_tolerance(name):
     rtol = 1e-13 if double else 1e-6
     error = np.abs(image.astype(np.complex128) - expected_image.astype(np.complex128))
     assert float(error.max()) < rtol * scale
+
+
+# ------------------------------------------------- engine XA (the module)
+@pytest.fixture(scope="module")
+def fast():
+    pytest.importorskip(
+        "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
+        reason="fast DFT imager module not built",
+    )
+    from astroviper._kernels.fast import dft_image
+
+    return dft_image
+
+
+#: The instruction sets of the bitwise rows, in process: "generic" is run
+#: only where "best" selects other routines.
+ISAS = ["best", "generic"]
+THREADS = (0, -1, 1, 2, 3, 7, 24)
+
+
+def _skip_generic(fast, isa):
+    if isa == "generic" and fast.ISA != "avx2":
+        pytest.skip("the best routines are the generic ones here")
+
+
+def _samples(call):
+    v = cases.named(call.entry, call.args, call.kwargs)
+    return twin.collect_samples(call.entry, v, v["normalization"].copy())
+
+
+def _stage_path(call):
+    """The path that the routing rule gives ``call`` in this step:
+    ``dft_image_cases.expected_path``, except that a call with a kept sample
+    with w != 0 stays engine IR (``"I"``) until engine XA has its N part."""
+    path = cases.expected_path(call)
+    if path == "X" and np.any(_samples(call).w != 0.0):  # S2.3: N part
+        return "I"
+    return path
+
+
+def _without_w(name):
+    """Whether the folding case ``name`` has no kept sample with w != 0."""
+    return not np.any(_samples(cases.fold_case(name)).w != 0.0)
+
+
+#: Engine XA's calls in this step (its Z part): the folding cases without a
+#: kept sample with w != 0 under their names, every other one with its w
+#: zeroed (w times 0, so that a negative w is -0, a w = 0 sample) as
+#: "<name>~w0".
+XA_ZERO = sorted(n if _without_w(n) else f"{n}~w0" for n in FOLD)
+
+
+def _zero_call(name):
+    """The call of an :data:`XA_ZERO` name, on fresh arrays."""
+    base, _, zeroed = name.partition("~")
+    call = cases.fold_case(base)
+    if zeroed:
+        call.values["uvw"][..., 2] *= 0.0
+    return call
+
+
+@cache
+def _xa_zero(name):
+    """``(image, normalization)`` of ``xa_twin`` on :data:`XA_ZERO`'s ``name``."""
+    call = _zero_call(name)
+    with np.errstate(all="ignore"):
+        twin.xa_twin(call.entry, *call.args, **call.kwargs)
+    return _outputs(call)
+
+
+@cache
+def _ir(name):
+    """``(image, normalization)`` of ``ir_twin("P")`` (engine IR's bits) on
+    :data:`XA_ZERO`'s or the folding corpus's ``name``."""
+    call = _zero_call(name) if "~" in name else cases.fold_case(name)
+    with np.errstate(all="ignore"):
+        twin.ir_twin(call.entry, *call.args, small_angle="P", **call.kwargs)
+    return _outputs(call)
+
+
+def _assert_bits(call, expected, label):
+    image, normalization = expected
+    differ = _differs(call.values["image"], image)
+    assert not differ.any(), (label, f"{differ.sum()} of {differ.size} elements differ")
+    assert same_bits(call.values["normalization"], normalization), label
+
+
+def test_the_engine_xa_calls_have_no_w_term():
+    assert len(XA_ZERO) == len(FOLD)
+    for name in XA_ZERO:
+        call = _zero_call(name)
+        assert call.reason() is None, name
+        w = _samples(call).w
+        assert w.size > 0 and not np.any(w != 0.0), name
+    zeroed = [n for n in XA_ZERO if n.endswith("~w0")]
+    assert any(np.signbit(_samples(_zero_call(n)).w).any() for n in zeroed)  # -0
+
+
+@pytest.mark.parametrize("isa", ISAS)
+@pytest.mark.parametrize("c_tile", [0, 1, 6, 64])
+@pytest.mark.parametrize("name", XA_ZERO)
+def test_engine_xa_is_the_twin_bit_for_bit(fast, name, c_tile, isa):
+    """DESIGN 9.2 item 1 (w = 0): engine XA (``_image(engine="X")``, on any
+    grid) is ``xa_twin`` at every thread count, C tile and instruction set."""
+    _skip_generic(fast, isa)
+    expected = _xa_zero(name)
+    for threads in THREADS:
+        call = _zero_call(name).replace(processing_function_threads=threads)
+        with np.errstate(all="ignore"):
+            path = fast._image(
+                call.entry,
+                *call.args,
+                engine="X",
+                c_tile=c_tile,
+                isa=isa,
+                **call.kwargs,
+            )
+        assert path == "X", threads
+        _assert_bits(call, expected, (threads, c_tile, isa))
+
+
+@pytest.mark.parametrize("isa", ISAS)
+@pytest.mark.parametrize("name", XA_ZERO)
+def test_engine_xa_keeps_its_bits_without_shared_chains_and_with_ir_knobs(
+    fast, name, isa
+):
+    """A chain per polarization (``share_chains=False``), and engine IR's
+    own knobs (band rows, sample block, the w core), change no bit of
+    engine XA's."""
+    _skip_generic(fast, isa)
+    expected = _xa_zero(name)
+    for threads, options in (
+        (1, dict(share_chains=False)),
+        (3, dict(share_chains=False, c_tile=6)),
+        (2, dict(band_rows=8, block=7, core="full")),
+    ):
+        call = _zero_call(name).replace(processing_function_threads=threads)
+        with np.errstate(all="ignore"):
+            path = fast._image(
+                call.entry, *call.args, engine="X", isa=isa, **options, **call.kwargs
+            )
+        assert path == "X"
+        _assert_bits(call, expected, options)
+
+
+#: Small centred grids of every shape from 1 x 1 to 7 x 9 (classes of one
+#: entry, pairs, both), w = 0, for configurations of chains and entries.
+SMALL_GRIDS = {
+    "complex_4_chains": dict(dtype="complex128"),
+    "complex_1_chain": dict(dtype="complex64", edits=("pols_all_equal",)),
+    "complex_3_chains": dict(dtype="complex128", edits=("pols_three_chains",)),
+    "real_2_chains": dict(dtype="float32", n_pol=2),
+    "uv_1_chain": dict(entry=cases.UV, dtype="float64", edits=("pols_all_equal",)),
+    "uv_2_chains": dict(entry=cases.UV, dtype="float32", n_pol=2),
+    "complex_6_pols": dict(
+        dtype="complex128", n_pol=6, m_pol=4, pol_map=(0, 1, 1, 3, 0, 2)
+    ),
+}
+
+
+@pytest.mark.parametrize("config", sorted(SMALL_GRIDS))
+def test_engine_xa_on_small_grids_is_the_twin(fast, config):
+    """Every grid of 1-7 rows by 1-9 columns: the micro-kernel's padded rows
+    (groups of a panel past the last) and columns (classes of a B panel past
+    the tile's last), units of one class, the bands and tiles of the
+    production rule."""
+    options = SMALL_GRIDS[config] | dict(
+        n_time=2, n_baseline=5, w="zero", prior="random"
+    )
+    isas = ISAS if fast.ISA == "avx2" else ISAS[:1]
+    for n_l in range(1, 8):
+        for n_m in range(1, 10):
+            shape = dict(n_l=n_l, n_m=n_m, seed=89 * n_l + n_m)
+            expected = cases.synth(**options, **shape)
+            with np.errstate(all="ignore"):
+                twin.xa_twin(expected.entry, *expected.args, **expected.kwargs)
+            for isa in isas:
+                for c_tile, threads in ((0, 1), (1, 3), (64, 2)):
+                    call = cases.synth(**options, **shape)
+                    call = call.replace(processing_function_threads=threads)
+                    with np.errstate(all="ignore"):
+                        path = fast._image(
+                            call.entry,
+                            *call.args,
+                            engine="X",
+                            c_tile=c_tile,
+                            isa=isa,
+                            **call.kwargs,
+                        )
+                    assert path == "X"
+                    _assert_bits(call, _outputs(expected), (n_l, n_m, isa, c_tile))

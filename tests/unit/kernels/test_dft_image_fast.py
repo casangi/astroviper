@@ -589,7 +589,8 @@ def test_image_is_not_reported_and_takes_the_reference_arguments():
         ("share_chains", None),
         ("core", "fast"),
         ("core", None),
-        ("engine", "X"),
+        ("engine", "XA"),
+        ("engine", "x"),
         ("isa", "avx512"),
     ],
 )
@@ -603,7 +604,7 @@ def test_image_refuses_options_outside_their_ranges(option, value):
 
 @pytest.mark.parametrize(
     "position, value",
-    [(4, 6), (4, 68), (5, 65), (5, -1), (7, 65), (7, -1), (8, "fast"), (3, "X")],
+    [(4, 6), (4, 68), (5, 65), (5, -1), (7, 65), (7, -1), (8, "fast"), (3, "XA")],
 )
 def test_the_extension_checks_the_options_too(position, value):
     """``image(entry, args, kwargs, engine, band_rows, block, share_chains,
