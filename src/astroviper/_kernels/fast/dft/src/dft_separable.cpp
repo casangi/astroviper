@@ -42,6 +42,9 @@
 #include <complex>
 #include <new>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 
 #include "dft_call.hpp"
@@ -409,6 +412,21 @@ const Kernels& kernels() {
         return generic_kernels();
     }();
     return selected;
+}
+
+// "best" is the instruction set of kernels(): generic too in a process where
+// select_isa() chose the baseline routines (select_isa() alone reads that
+// choice).
+// params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
+astroviper::fast::Isa parse_isa(std::string_view isa) {
+    if (isa == "best") {
+        return std::string_view(kernels().isa) == "avx2" ? astroviper::fast::Isa::avx2
+                                                          : astroviper::fast::Isa::generic;
+    }
+    if (isa == "generic") return astroviper::fast::Isa::generic;
+    throw std::invalid_argument("isa='" + std::string(isa) +
+                                "': expected 'best' (the best instruction set of the CPU) or "
+                                "'generic' (the baseline routines)");
 }
 
 }  // namespace dft_fast
