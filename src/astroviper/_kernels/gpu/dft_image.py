@@ -199,7 +199,8 @@ _GPU_PATH_FACTOR = {
 }
 #: IR's rate per CPU thread (terms/s) by path, for each value that the fast
 #: imager's measured ``RATES`` lacks (``{"I": {entry: (path 0, path 1, path
-#: 2)}}`` in terms/s per core; ``{"I": None}`` until its benchmarks).
+#: 2)}}``, one thread's terms/s; L9 S1 measured all six, so this table is
+#: the fallback of a fast imager without them).
 _CPU_RATE = {
     "dft_image": (1.03e9, 0.37e9, 0.39e9),
     "dft_image_uv_sampling": (1.82e9, 0.4e9, 0.37e9),
