@@ -319,18 +319,19 @@ bool fill_entry(const Call& call, const i64* plane_start, double* u, double* v, 
                 const i64 base = ((t * call.n_baseline + b) * call.n_vis_chan + c) * call.n_pol;
                 const i64 plane = call.time_map[t] * call.m_chan + call.frequency_map[c];
                 const i64 k = cursor[plane];
-                const bool room = k < plane_start[plane + 1];
+                // the plane's next slot, while it has one (a kept sample always has)
+                double* const slot =
+                    k < plane_start[plane + 1] ? values + k * call.n_pol * components : nullptr;
                 bool any = false;
                 for (i64 p = 0; p < call.n_pol; ++p) {
-                    double* stored = values + (k * call.n_pol + p) * components;
                     if (!sample_value<Image>(call, base + p, value)) {
-                        if (room) {
-                            for (int i = 0; i < components; ++i) stored[i] = 0.0;
+                        if (slot != nullptr) {
+                            for (int i = 0; i < components; ++i) slot[p * components + i] = 0.0;
                         }
                         continue;
                     }
                     any = true;
-                    for (int i = 0; i < components; ++i) stored[i] = value[i];
+                    for (int i = 0; i < components; ++i) slot[p * components + i] = value[i];
                     if (normalization != nullptr) {
                         add_double(normalization +
                                        (plane * call.m_pol + call.pol_map[p]) * sizeof(double),
