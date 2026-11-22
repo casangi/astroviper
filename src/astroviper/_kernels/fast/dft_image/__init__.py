@@ -42,29 +42,34 @@ field ``small_angle``:
     centred grid), and a call takes engine XA when the fold factor
     F = n_l n_m / (row classes x column classes) is at least 3 (a centred
     square grid: F ~ 3.9), else engine IR; there is no option. Per plane,
-    its w = 0 samples are one real GEMM over the classes' representatives:
-    the phases u l and v m exact before one rounding (the fast DFT's
-    ``reduced_turns``), the reference's ``cos_sin_of_turns`` of them, every
-    sum in blocks of 256 samples (each a sequential sum from +0, the block
-    sums added in order), the slots combined into the four mirror pixels of a
-    class pair, and engine IR's write. So:
+    its w = 0 samples are one real GEMM over the classes' representatives
+    (its Z part), and its w != 0 samples share, per sample, the w term
+    cos_sin_of_turns(fl(w (n - 1))) of the four mirror pixels of a class
+    pair (its N part: no expansion of the w term), with the phases u l and
+    v m exact before one rounding (the fast DFT's ``reduced_turns``), the
+    reference's ``cos_sin_of_turns`` of them, every sum in blocks of 256 (Z)
+    or 128 (N) samples (each a sequential sum from +0, the block sums added
+    in order), the slots S = C_Z + C_N combined into the four mirror pixels
+    of a class pair, and engine IR's write. So:
 
     * the normalization is the reference's, bit for bit;
     * every element is that of ``tests/unit/kernels/dft_image_twin.py``'s
       ``xa_twin`` (this frozen order), bit for bit, not the reference's
       (complex128 images differ from it at the level of rounding; an exact
       zero sum can be written as -0.0 where the reference writes +0.0);
-    * every element is within n (L_X + 16 + kappa) eps A_p of the exact sum,
-      plus the output's rounding (``tests/unit/kernels/oracles_image.py``'s
-      ``xa_bound``, (1_X) at w = 0: L_X = 256 + ceil(K / 256) + 134 for a
-      plane of K kept samples, kappa = r^2 / (1 - r^2) at the pixel, A_p the
-      sum of |re| + |im| of the plane's values of polarization p,
-      eps = 2**-53), within the reference's own error.
+    * every element is within n (L_X + c_X + 2 pi (6 + kappa) T_w + kappa)
+      eps A_p of the exact sum, plus the output's rounding
+      (``tests/unit/kernels/oracles_image.py``'s ``xa_bound``, (1_X):
+      L_X = 256 + ceil(K_Z / 256) + 128 + ceil(K_N / 128) + 6 for a plane of
+      K_Z kept samples with w = 0 and K_N with w != 0, c_X its constant,
+      T_w the largest |w (n - 1)| in turns over the plane's samples at the
+      pixel, kappa = r^2 / (1 - r^2) at the pixel, A_p the sum of
+      |re| + |im| of the plane's values of polarization p, eps = 2**-53),
+      within the reference's own error.
 
     An element's bits do not depend on the threads, the instruction set, the
-    units of classes or the rows a call writes (``_image_part``). Until the
-    stage's next step (its N part), a call with a kept sample with w != 0
-    takes engine IR.
+    units of classes, the evaluation of the w term by the core or the full
+    function, or the rows a call writes (``_image_part``).
 ``"declined"``
     Nothing is written, and the reference binding runs with the same
     arguments: its result, bit for bit, and its exceptions. A call is
@@ -360,14 +365,15 @@ def _image(
         least 2 units per worker (bands of at least 2 classes, tiles of at
         least 3).
     core : str
-        How engine IR evaluates the w term on the reference's small-angle
-        tiles: ``"auto"``, the reduction-free core of ``cos_sin_of_turns``
-        (there |w (n - 1)| < 1/8 turn, where the core is the full function
-        bit for bit), or ``"full"``, the full function.
+        How the engines evaluate the w term where the reduction-free core
+        of ``cos_sin_of_turns`` is the full function bit for bit (|t| <= 1/8
+        turn): ``"auto"``, the core, engine IR's on the reference's
+        small-angle tiles (there |w (n - 1)| < 1/8 turn) and engine XA's for
+        a sample whose quad of column classes all have |w (n - 1)| <= 1/8;
+        or ``"full"``, the full function everywhere.
     engine : str
         ``"auto"`` (the routing rule), ``"I"`` (engine IR) or ``"X"`` (engine
-        XA whatever the grid's fold; until the stage's next step, a call with
-        a kept sample with w != 0 still takes engine IR).
+        XA whatever the grid's fold).
     isa
         As ``_image_part``'s.
 

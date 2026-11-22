@@ -26,8 +26,6 @@
 // folds (F = n_l n_m / (row classes x column classes) >= 3, the routing
 // rule), else engine IR, or declined (nothing written; the caller runs the
 // reference binding with the same arguments).
-// S2.3: N part. Until the driver routes them, a call with a kept sample with
-// w != 0 stays engine IR.
 //
 // This header is included by the AVX2 unit and therefore declares only plain
 // types and functions: an AVX2 unit must define no weak symbol (no inline or
@@ -53,8 +51,7 @@ enum class Path { ir, xa, declined };
 // The engine option of the private entries: "auto" (the routing rule), "I"
 // (engine IR whatever the rule says, for the GPU imager's CPU routes) or,
 // for the tests' private image entry only, "X" (engine XA whatever the grid's
-// fold; a call with a kept sample with w != 0 still takes engine IR until
-// S2.3's routing).
+// fold).
 enum class Engine { automatic, ir, xa };
 // The routing rule's least fold factor for engine XA (FD 2.4 (3)).
 constexpr double kFoldMin = 3.0;

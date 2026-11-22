@@ -324,10 +324,7 @@ Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Ke
         d.fold = static_cast<double>(call.n_l * call.n_m) /
                  static_cast<double>(static_cast<i64>(rows.representative.size()) *
                                      static_cast<i64>(columns.representative.size()));
-        // S2.3: N part. Until engine XA has its N part, a call with a kept
-        // sample with w != 0 stays engine IR.
-        if ((engine == Engine::xa || (engine == Engine::automatic && d.fold >= kFoldMin)) &&
-            !w_terms) {
+        if (engine == Engine::xa || (engine == Engine::automatic && d.fold >= kFoldMin)) {
             d.path = Path::xa;
         }
         if (formed != nullptr) {

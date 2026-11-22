@@ -12,9 +12,8 @@ Engine IR's rows run with ``engine="I"`` (``_image``, and the GPU imager's
 whole-call route ``image_part(rows=(0, n_l), write_normalization=True,
 engine="I")``), so that they hold whatever the routing rule gives a call;
 the rows of the public entries expect the routing rule's path (engine XA
-where the grid folds, F >= 3, and no kept sample has w != 0, until engine
-XA has its N part; ``test_dft_image_fast_xa.py`` tests engine XA) and its
-engine's twin.
+where the grid folds, F >= 3; ``test_dft_image_fast_xa.py`` tests engine
+XA) and its engine's twin.
 
 * Engine IR is ``ir_twin(small_angle="P")`` bit for bit (uint views of the
   image and the normalization) on every corpus case, at both instruction
@@ -150,19 +149,6 @@ def _entry_path(call, isa="best"):
         return entry(*call.args, isa=isa, **call.kwargs)
 
 
-def _stage_path(call):
-    """The path that the routing rule gives ``call`` in this step:
-    ``dft_image_cases.expected_path``, except that a call with a kept sample
-    with w != 0 stays engine IR (``"I"``) until engine XA has its N part."""
-    path = cases.expected_path(call)
-    if path == "X":  # S2.3: N part
-        v = cases.named(call.entry, call.args, call.kwargs)
-        samples = twin.collect_samples(call.entry, v, v["normalization"].copy())
-        if np.any(samples.w != 0.0):
-            return "I"
-    return path
-
-
 @cache
 def _twin_x(name):
     """``(image, normalization)`` of ``xa_twin`` on the corpus case ``name``."""
@@ -176,7 +162,7 @@ def _routed(name):
     """``(path, image, normalization)``: the corpus case ``name``'s path by
     the routing rule and the twin outputs of that path's engine
     (``ir_twin("P")`` or ``xa_twin``)."""
-    path = _stage_path(cases.case(name))
+    path = cases.expected_path(cases.case(name))
     outputs = _twin_x(name) if path == "X" else _twin_p(name)[:2]
     return (path, *outputs)
 
@@ -729,7 +715,7 @@ def test_decide_takes_the_corpus_and_reports_what_it_found(name):
     call = cases.case(name)
     before = _outputs(call)
     path, info = fast.decide(call.entry, *call.args, **call.kwargs)
-    routed = _stage_path(call)
+    routed = cases.expected_path(call)
     assert (path, info["engine"], info["reason"]) == (routed, routed, None)
     for array, initial in zip(_outputs(call), before, strict=True):
         assert _same_bits(array, initial)  # nothing written
@@ -1144,7 +1130,9 @@ def test_keyword_and_positional_calls_give_the_same_bits(name):
             _check_entry(name, call, _entry_path(call, isa), (name, positional, isa))
         call = dataclasses.replace(cases.case(name), positional=positional)
         _run(call, fast.bind(call.entry))
-        _check_entry(name, call, _stage_path(call), (name, positional, "public"))
+        _check_entry(
+            name, call, cases.expected_path(call), (name, positional, "public")
+        )
 
 
 def test_the_default_thread_count_is_the_references():
@@ -1176,7 +1164,7 @@ def test_the_default_thread_count_is_the_references():
         _check_entry(name, run, _entry_path(run), run.kwargs)
     call = cases.case(name)
     _run(call, fast.bind(call.entry))
-    _check_entry(name, call, _stage_path(call), "public")
+    _check_entry(name, call, cases.expected_path(call), "public")
 
 
 @pytest.mark.parametrize("entry", cases.ENTRIES)
@@ -1196,7 +1184,7 @@ def test_a_call_without_a_valid_sample_takes_engine_ir_and_writes_nothing(entry)
         call = cases.synth(**options)
         path, info = fast.decide(entry, *call.args, **call.kwargs)
         assert (path, info["samples"], info["planes_with_samples"]) == ("I", 0, 0)
-        assert _stage_path(call) == "I"
+        assert cases.expected_path(call) == "I"
         assert _entry_path(call, isa) == "I"
         assert all(
             _same_bits(a, b) for a, b in zip(_outputs(call), before, strict=True)
@@ -1646,6 +1634,33 @@ def test_the_core_is_the_cephes_trees_without_their_reduction():
     assert set(literals) <= {"0.0078125", "0.0", "0.25", "0.5", "1.0", "2.0", "4.0"}
     uses = re.findall(r"(?<!void )core_lanes\(([^,]*),", tree)
     assert uses == ["load(in)", "splat(w[k]) * nm1"]  # the test entry, path 1
+
+
+def test_engine_xa_takes_its_w_term_from_the_one_tree():
+    """Engine XA (``src/dft_image_xa.inc``) has no tree, series or reduction
+    of its own: it defines none of the trees' functions and names none of
+    their constants; its only floating literals are +0 and the core's domain
+    of 1/8 turn; its phases go through ``cos_sin_lanes`` (the row and column
+    tables, after path S's exact ``reduced_turns``), and its w term is
+    fl(w (n - 1)) of a sample and a quad's n - 1, by the core only behind
+    the domain test and the ``core`` option, else by ``cos_sin_lanes``."""
+    xa = _code(MODULE / "src/dft_image_xa.inc")
+    assert "kSin" not in xa and "kCos" not in xa and "kTwoPi" not in xa
+    defined = re.findall(r"inline (?:void|Vec|bool) (\w+)\(", xa)
+    assert not {"cos_sin_of_x", "cos_sin_lanes", "core_lanes"} & set(defined)
+    literals = set(re.findall(r"(?<![\w.])\d+\.\d*(?:e[+-]?\d+)?", xa))
+    assert literals <= {"0.0", "0.125"}
+    assert "constexpr double kCoreTurns = 0.125;" in xa
+    assert re.findall(r"(?<!void )core_lanes\(([^,]*),", xa) == ["turns"]
+    assert len(re.findall(r"(?<!void )cos_sin_lanes\(", xa)) == 3
+    flat = " ".join(xa.split())
+    assert "const Vec turns = splat(t.w[index[k]]) * nu;" in flat
+    assert (
+        "if (!Full && within_core(turns)) { core_lanes(turns, cos_e, sin_e); }"
+        " else { cos_sin_lanes(turns, cos_e, sin_e); }"
+    ) in flat
+    assert "abs_lanes(turns) <= splat(kCoreTurns)" in flat
+    assert flat.count("reduced_turns_lanes(") == 3  # its definition, rows, columns
 
 
 #: Every form of a read or write of the environment: the mapping of ``os``,

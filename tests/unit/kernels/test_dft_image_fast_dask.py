@@ -24,16 +24,16 @@ helper at R1). Each worker then runs, as tasks:
 
 Each task's calls are traced to a directory of their own, so that every
 trace line names the path its task's calls take by the routing rule (no
-decline, no error): engine XA (``"X"``) for the products with w zeroed, whose
-64 x 64 grid folds, engine IR (``"I"``) for those on the true w (until
-engine XA has its N part) and for the shipped corpus calls (12 x 10 grids,
-which do not fold). Each worker's DFT products are those of the same calls
-in the driver process with the shim rebound, bit for bit. In the driver,
-with w zeroed: engine IR (the shim rebound to the GPU imager's whole-call
-route, ``_image_part(rows=(0, n_l), write_normalization=True,
-engine="I")``, :func:`rebind_shim_engine_i`) gives the reference's products
-(the shim's own entries), and every call that engine XA ran is recorded and
-checked there: ``xa_twin``'s bits and within the bound (1_X)
+decline, no error): engine XA (``"X"``) for the products, on the true w and
+with w zeroed, whose 64 x 64 grid folds, and engine IR (``"I"``) for the
+shipped corpus calls (12 x 10 grids, which do not fold). Each worker's DFT
+products are those of the same calls in the driver process with the shim
+rebound, bit for bit. In the driver, with w zeroed, engine IR (the shim
+rebound to the GPU imager's whole-call route, ``_image_part(rows=(0, n_l),
+write_normalization=True, engine="I")``, :func:`rebind_shim_engine_i`)
+gives the reference's products (the shim's own entries); and every call
+that engine XA ran, on the true w (its N part) and with w zeroed, is
+recorded and checked there: ``xa_twin``'s bits and within the bound (1_X)
 (``oracles_image.xa_bound``). The misaligned image and normalization of a
 shipped call are written in place with the bits of the call in process.
 Cap: 4 GiB (guarded, as the other kernel tests).
@@ -152,7 +152,7 @@ def check_recorded(recorded):
     """For each recorded call (:func:`rebind_shim`): its path by ``decide``
     on its arguments, whether its outputs are ``xa_twin``'s bit for bit, and
     the largest error over (1_X)'s bound (``oracles_image.xa_bound``; > 1
-    fails), its shape and kept samples."""
+    fails), its shape, kept samples and those with w != 0."""
     import numpy as np
 
     from astroviper._kernels.fast import dft_image as fast
@@ -203,6 +203,7 @@ def check_recorded(recorded):
                 "entry": entry,
                 "path": path,
                 "samples": info["samples"],
+                "w_samples": int(np.sum(counts[1])),
                 "shape": list(image.shape),
                 "dtype": image.dtype.name,
                 "twin_equal": twin_equal,
@@ -477,16 +478,15 @@ def products(run):
 out = {"driver": os.getpid()}
 zeroed = [run for run in runs if run.endswith("w_zeroed")]
 # in this process: the reference (the shim's own entries), engine IR, then
-# dft_image=fast (each run traced to a directory of its own; the calls of the
-# runs with w zeroed recorded)
+# dft_image=fast (each run traced to a directory of its own; the calls of
+# every run recorded)
 out["reference"] = {run: products(run) for run in zeroed}
 helpers.rebind_shim_engine_i()
 out["engine_i"] = {run: products(run) for run in zeroed}
 helpers.restore_shim()
 recorded, out["fast"] = [], {}
 for run in runs:
-    keep = recorded if run in zeroed else None
-    helpers.rebind_shim(os.path.join(ARGS["trace"], f"driver-{run}"), keep)
+    helpers.rebind_shim(os.path.join(ARGS["trace"], f"driver-{run}"), recorded)
     out["fast"][run] = products(run)
 helpers.restore_shim()
 out["xa_calls"] = helpers.check_recorded(recorded)
@@ -557,14 +557,11 @@ def outcome(run_python, tmp_path_factory):
 
 
 #: The path of every call of a task or run by the routing rule: the products
-#: with w zeroed take engine XA (the 64 x 64 grid folds); on the true w
-#: engine IR (S2.3: N part); the shipped corpus calls engine IR (12 x 10
-#: grids, F = 2.86).
+#: (true w and w zeroed) take engine XA (the 64 x 64 grid folds); the shipped
+#: corpus calls engine IR (12 x 10 grids, F = 2.86).
 def _routed_path(label):
-    if label.endswith("w_zeroed"):
+    if label.endswith(("true_w", "w_zeroed")):
         return "X"
-    if label.endswith("true_w"):
-        return "I"  # S2.3: N part
     return "I"
 
 
@@ -623,13 +620,17 @@ def test_with_w_zeroed_engine_ir_gives_the_references_products(outcome):
         assert outcome["engine_i"][run]["products"] == reference["products"], run
 
 
-def test_with_w_zeroed_engine_xa_is_its_twin_and_within_its_bound(outcome):
-    """Every call of the driver's runs with w zeroed (recorded): engine XA,
-    its outputs ``xa_twin``'s bit for bit and within (1_X), the elements it
-    does not write kept; both entries, double and single precision."""
+def test_engine_xa_is_its_twin_and_within_its_bound(outcome):
+    """Every call of the driver's runs (recorded), on the true w and with w
+    zeroed: engine XA, its outputs ``xa_twin``'s bit for bit and within
+    (1_X), the elements it does not write kept; both entries, double and
+    single precision."""
     calls = outcome["xa_calls"]
     assert {c["entry"] for c in calls} == set(ENTRIES)
     assert {c["dtype"] for c in calls} >= {"complex128", "complex64"}
+    for with_w in (False, True):  # both entries with and without the N part
+        entries = {c["entry"] for c in calls if (c["w_samples"] > 0) is with_w}
+        assert entries == set(ENTRIES), with_w
     for call in calls:
         assert call["path"] == "X" and call["samples"] > 0, call
         assert call["twin_equal"] and call["untouched_kept"], call
