@@ -235,9 +235,9 @@ def decide(entry, *args, engine="auto", **kwargs):
     declined (``None``, ``"args"``, ``"overlap"``, ``"empty"``, ``"range"``,
     ``"values"`` or ``"resources"``; those of
     ``tests/unit/kernels/dft_image_cases.py``'s ``decline_reason`` but the
-    last). The path is ``"X"`` (engine XA) where F is at least 3 and no kept
-    sample has w != 0, else ``"I"``; ``engine="I"`` (engine IR whatever the
-    grid) is the GPU imager's choice for its CPU routes.
+    last). The path of a call that is taken is ``"X"`` (engine XA) where F is
+    at least 3, else ``"I"``, whatever its w; ``engine="I"`` (engine IR
+    whatever the grid) is the GPU imager's choice for its CPU routes.
     """
     _check_entry(entry)
     return _ext.decide(entry, args, kwargs, _check_engine(engine))
