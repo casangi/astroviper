@@ -828,6 +828,106 @@ def test_the_slot_sizes_are_d1():
     }
 
 
+#: The arena's alignment of each buffer a pass takes (asp_gpu_exec.cpp: Layout).
+ALIGN = 256
+
+
+def _take(n):
+    return -(-max(int(n), 1) // ALIGN) * ALIGN
+
+
+def _grid_arena(nx, ny, forward, backward, lines, blocks, shared):
+    """A grid's tables, zero-row spectrum and global rows' work in the arena:
+    the row and column twiddles, the step tables, a zero row and its spectrum
+    (forward), and 16 n B for B = min(lines, blocks) when a direction's rows are
+    global (L6's S2b requirement); with whether it takes a work spectrum."""
+    f = dev._pocketfft_grid_schedule(nx, ny, True, shared)
+    b = dev._pocketfft_grid_schedule(nx, ny, False, shared)
+    total = _take(8 * f["rows"]["twiddles"].size) + _take(
+        16 * f["columns"]["twiddles"].size
+    )
+    work_blocks = 0
+    for schedule, used in ((f, forward), (b, backward)):
+        if not used:
+            continue
+        total += _take(4 * schedule["rows"]["steps"].size)
+        if schedule["rows"]["layout"] == "global":
+            work_blocks = max(work_blocks, min(lines, blocks))
+    if forward:
+        total += _take(8 * nx) + _take(16 * (nx // 2 + 1))
+    if work_blocks:
+        total += _take(16 * nx * work_blocks)
+    uses_work = (forward and f["uses_work"]) or (backward and b["uses_work"])
+    return total, uses_work
+
+
+def _d2(ny, nx, passes, blocks, shared):
+    """DESIGN §10's D2 terms of the placed passes, as this step lays them out:
+    psf: the padded half spectrum psfXfrPad 16 hp py, and an arena of the PSF
+    (8 N), the padded grid (8 px py), the work spectrum (the FFT ping-pong's
+    second half, 16 hp py, when the column passes are odd), the zero-row
+    flags and the grid's tables and row work; masks: the scale masks as bytes
+    (kMaxScales - 1 = 4 of N: the boxes are not known before the masks), and an
+    arena of the mask's rows (8 N, then the inverse's rows), the search
+    spectrum F and the product P (16 hx ny each), the work spectrum, the
+    scale-0 bytes N, the flags, the 1-D spectra of 4 scales, the borders and
+    the boxes, the tables and row work. The arena is the larger pass's."""
+    n = ny * nx
+    sizes, arena = {}, 0
+    if "psf" in passes:
+        px, py = gpu_asp.dev()._stage2_sizes(np.float64, ny, nx)["grids"]["psf"][::-1]
+        hp = px // 2 + 1
+        grid, uses_work = _grid_arena(px, py, True, False, py, blocks, shared)
+        psf = grid + _take(8 * n) + _take(8 * px * py) + _take(py)
+        psf += _take(16 * hp * py) if uses_work else 0
+        sizes["psf_xfr"] = 16 * hp * py
+        arena = max(arena, psf)
+    if "masks" in passes:
+        hx = nx // 2 + 1
+        grid, uses_work = _grid_arena(nx, ny, True, True, ny, blocks, shared)
+        masks = grid + _take(8 * n) + 2 * _take(16 * hx * ny) + _take(n) + _take(ny)
+        masks += _take(16 * hx * ny) if uses_work else 0
+        masks += (
+            _take(16 * hx * 4)
+            + _take(16 * ny * 4)
+            + _take(4 * 4 * 4 * 4)
+            + _take(4 * 4 * 4)
+        )
+        sizes["scale_masks"] = 4 * n
+        arena = max(arena, masks)
+    if arena:
+        sizes["arena"] = arena
+    return sizes
+
+
+@pytest.mark.parametrize(
+    "shape", [(100, 70), (16, 6534), (77, 121)], ids=["100x70", "16x6534", "77x121"]
+)
+def test_the_slot_sizes_are_d2(shape):
+    """DESIGN §10's D2: D1 (unchanged) plus the placed passes' buffers, with
+    L6's global row work 16 n B (rows of 6534 are longer than the shared
+    memory: B = min(lines, the resident blocks)); none without a pass."""
+    ny, nx = shape
+    blocks, shared = 410, 101376
+    d1 = gpu_asp.slot_sizes(np.float64, ny, nx)
+    assert gpu_asp.slot_sizes(np.float64, ny, nx, passes=()) == d1
+    for passes in (("psf",), ("masks",), ("psf", "masks")):
+        sizes = gpu_asp.slot_sizes(
+            np.float64, ny, nx, passes=passes, row_blocks=blocks, shared_bytes=shared
+        )
+        assert sizes == d1 | _d2(ny, nx, passes, blocks, shared), passes
+    both = gpu_asp.slot_sizes(
+        np.float32, ny, nx, passes=gpu_asp.PASSES, row_blocks=blocks
+    )
+    assert both["psf_xfr"] == _d2(ny, nx, ("psf",), blocks, shared)["psf_xfr"]
+    if nx == 6534:  # the rows' work is in it: 16 n B with B = min(rows, 410)
+        work = 16 * nx * min(ny, blocks)
+        assert (
+            both["arena"] >= work
+            and _d2(ny, nx, ("masks",), 1, shared)["arena"] < both["arena"]
+        )
+
+
 # ---------------------------------------------------------------- the PTX audit (G8 part)
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
 @pytest.mark.parametrize("arch", ptx_audit.ARCHS)
@@ -1122,6 +1222,32 @@ def test_a_plane_that_leaves_and_enters_again(attached, dtype, box):
     _assert_step_bitwise(r, residual, psf, positions, factors, box == "whole")
 
 
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+def test_a_plane_that_enters_again_uploads_its_residual_once(attached, dtype):
+    """Residency (DESIGN §6.2): a plane that leaves the device and enters again
+    with no host write between uploads its residual once (the device's copy
+    stays valid); each leave after a step downloads it (the host's copy was
+    stale), and the bits are the host's."""
+    ny, nx = STEP_SHAPES[1]
+    rng = np.random.default_rng([8, DTYPES.index(dtype)])
+    limits = _boxes(ny, nx)["interior"]
+    residual, psf, mask, positions, factors = _step_case(
+        "random", (ny, nx), dtype, limits, rng
+    )
+    n, b, k = ny * nx, np.dtype(dtype).itemsize, len(factors)
+    nb = (limits[2] - limits[0] + 1) * (limits[3] - limits[1] + 1)
+    for reenter, entries, leaves in ((False, 1, 1), (True, k, k)):
+        r = dev._device_step_check(
+            residual, psf, mask, limits, positions, factors, reenter=reenter
+        )
+        _assert_step_bitwise(r, residual, psf, positions, factors, False)
+        assert r["residual_uploads"] == 1
+        # the PSF as doubles and the box mask once, the residual once, a zero
+        # result per entry; a result per step, the residual per leave
+        assert r["upload_bytes"] == 8 * n + nb + b * n + 64 * entries
+        assert r["download_bytes"] == 64 * k + b * n * leaves
+
+
 def test_the_bounding_box_does_not_change_the_box_values(attached):
     """peakResidualMasked runs over the mask's bounding box; the box lies in
     it, so the host's values on a larger bounding box are the same."""
@@ -1337,14 +1463,22 @@ def gpu(device, monkeypatch):
 
 
 def _check_gpu(
-    reports, inputs, threads=(1, 2, 6), entry="clean", device_run=True, **options
+    reports,
+    inputs,
+    threads=(1, 2, 6),
+    entry="clean",
+    device_run=True,
+    place="auto",
+    **options,
 ):
     """asp=gpu gives the reference's outcome and asp=fast's, byte for byte (the
     residual, the model and every value of the result, the wall times
     excepted: the digests), at each thread count; with ``device_run`` every
-    call ran device steps (path "gpu") and no replay. Each call runs as the
-    first of a process would (a forced device failure of one routes none of
-    the others). Returns the reference's outcome and the calls' reports."""
+    call ran device steps (path "gpu") and no replay. The entry is
+    ``gpu_asp.bind(entry, _place=place)`` (the module's entry at "auto"). Each
+    call runs as the first of a process would (a forced device failure of one
+    routes none of the others). Returns the reference's outcome and the calls'
+    reports."""
     expected = fast_suite._call(
         fast_suite.REFERENCE[entry], inputs, fast_suite.REFERENCE_THREADS, options
     )
@@ -1354,7 +1488,7 @@ def _check_gpu(
         fast = fast_suite._call(fast_suite.FAST[entry], inputs, n, options)
         reports.clear()
         gpu_asp._failure = None  # the gpu fixture restores it
-        got = fast_suite._call(GPU[entry], inputs, n, options)
+        got = fast_suite._call(gpu_asp.bind(entry, _place=place), inputs, n, options)
         fast_suite._assert_same(fast, expected, f"fast {entry} at {n} threads")
         fast_suite._assert_same(got, expected, f"gpu {entry} at {n} threads")
         assert len(reports) == 1, reports
@@ -1658,6 +1792,149 @@ def test_misaligned_arrays_on_the_device(gpu, entry):
         (shifted["residual"], shifted["model"], result), expected, entry
     )
     assert gpu[-1]["path"] == "gpu" and gpu[-1]["device_iterations"] > 0
+
+
+# ---------------------------------------------------------------- stage 2: the passes at each place
+#: The places of stage 2's passes (bind's _place) and the passes each puts on
+#: the device.
+PLACES = {"host": set(), "psf": {"psf"}, "masks": {"masks"}, "all": {"psf", "masks"}}
+
+
+def _fast_scene(name, base, dtype=np.float64):
+    """A scene of the fast suite (its builder, mask and budget) with a base's
+    options."""
+    inputs = fast_suite._scene(name)
+    if dtype is np.float32:
+        inputs = fast_suite._float32(inputs)
+    return inputs, fast_suite.BASES[base] | {"record_components": True}
+
+
+def _t6_scene(n, mask, base, long_runs, dtype, max_iter):
+    inputs, fused = _scene(n, mask, max_iter, seed=n % 3, dtype=dtype)
+    options = (KERNEL if base == "kernel" else PRODUCTION) | (
+        {"asp_fused_threshold": fused}
+        if long_runs == "fused"
+        else {"asp_no_change_tolerance": 0.5}
+    )
+    return inputs, options
+
+
+#: name -> (the call's inputs and options, its thread counts, whether its
+#: planes run device steps): L5's T6 scenes (point skies with long Hogbom runs)
+#: and the fast suite's (two boxes, a taper, holes in a tight mask), 128^2 to
+#: 384^2, the kernel's options and production's, both dtypes.
+PLACE_SCENES = {
+    "t6_128_edge_box_kernel": (
+        lambda: _t6_scene(128, "edge_box", "kernel", "fused", np.float64, 200),
+        (1, 2, 6),
+        True,
+    ),
+    "t6_256_disk_production_f32": (
+        lambda: _t6_scene(256, "disk", "production", "fused", np.float32, 120),
+        (1, 6),
+        True,
+    ),
+    "t6_384_disk_kernel": (
+        lambda: _t6_scene(384, "disk", "kernel", "fused", np.float64, 200),
+        (2,),
+        True,
+    ),
+    "t6_160_none_production_no_change": (
+        lambda: _t6_scene(160, "none", "production", "no_change", np.float64, 120),
+        (1, 6),
+        True,
+    ),
+    "fast_two_boxes_coral": (lambda: _fast_scene("two_boxes", "coral"), (1, 6), False),
+    "fast_taper_coral": (lambda: _fast_scene("taper", "coral"), (2,), False),
+    "fast_holes_kernel_f32": (
+        lambda: _fast_scene("holes", "kernel", np.float32),
+        (1, 6),
+        False,
+    ),
+}
+
+
+def _assert_passes(runs, place):
+    """Each call's trace: the passes the place puts on the device ran there
+    (and only they), and its path is "gpu" when a pass or a step ran."""
+    for r in runs:
+        passes = r["device_passes"]
+        assert set(passes) == PLACES[place], (place, r)
+        assert all(count > 0 for count in passes.values()), r
+        ran = bool(passes) or r["device_iterations"] > 0
+        assert r["path"] == ("gpu" if ran else "routed"), r
+        assert r["upload_bytes"] >= 0 and r["download_bytes"] >= 0
+        assert r["pass_s"] >= 0.0 and (r["pass_s"] > 0.0) == bool(passes)
+
+
+@pytest.mark.parametrize("place", list(PLACES))
+@pytest.mark.parametrize("scene", list(PLACE_SCENES))
+def test_whole_calls_at_each_place(gpu, scene, place):
+    """T16-T17 (step 1's passes): asp=gpu's whole call at each place of the
+    setup passes gives the reference's and asp=fast's bytes (the digests of
+    the residual, the model and every value of the result), at 1 to 6
+    threads; the passes placed ran on the device (device_passes > 0), none at
+    "host" ({})."""
+    build, threads, device_run = PLACE_SCENES[scene]
+    inputs, options = build()
+    _, runs = _check_gpu(
+        gpu, inputs, threads=threads, device_run=device_run, place=place, **options
+    )
+    _assert_passes(runs, place)
+
+
+@pytest.mark.parametrize("place", list(PLACES))
+@pytest.mark.parametrize("broadcast", [False, True], ids=["np_img_psfs", "np_psf_1"])
+def test_cubes_at_each_place(gpu, broadcast, place):
+    """The cubes of T6 (a PSF per plane, one broadcast PSF) at each place:
+    every plane's passes on its slot, the reference's bytes."""
+    inputs, fused = _point_cube(broadcast=broadcast)
+    _, runs = _check_gpu(
+        gpu,
+        inputs,
+        threads=(1, 6),
+        entry="clean_cube",
+        place=place,
+        **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
+    )
+    _assert_passes(runs, place)
+    for r in runs:
+        assert all(count == 3 for count in r["device_passes"].values()), r
+
+
+@pytest.mark.parametrize("place", list(PLACES))
+def test_two_planes_with_slots_at_each_place(gpu, place):
+    """T6's two planes holding slots at once, production's options, at each
+    place: each plane runs its passes on its own slot."""
+    inputs, fused = _point_cube(planes=2, broadcast=True, max_iter=(200,))
+    _, runs = _check_gpu(
+        gpu,
+        inputs,
+        threads=(2,),
+        entry="clean_cube",
+        place=place,
+        **(PRODUCTION_CUBE | {"asp_fused_threshold": fused}),
+    )
+    _assert_passes(runs, place)
+    assert runs[0]["slots"] == 2 and runs[0]["device_planes"] == 2
+    assert all(count == 2 for count in runs[0]["device_passes"].values())
+
+
+def test_a_plane_without_a_budget_runs_no_pass(gpu):
+    """A plane that never writes (no budget) takes no slot, not even for a
+    setup pass: a cube of planes with and without a budget at "all" runs the
+    passes of the budgeted ones only."""
+    inputs, fused = _point_cube(planes=3, max_iter=(150, 0, 90))
+    _, runs = _check_gpu(
+        gpu,
+        inputs,
+        threads=(1, 3),
+        entry="clean_cube",
+        place="all",
+        **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
+    )
+    for r in runs:
+        assert r["device_passes"] == {"psf": 2, "masks": 2}, r
 
 
 # ---------------------------------------------------------------- T7: forced replays
