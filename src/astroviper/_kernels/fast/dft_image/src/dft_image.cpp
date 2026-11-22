@@ -345,6 +345,63 @@ inline bool same_words(const double* a, const double* b, i64 n_samples, i64 samp
     return true;
 }
 
+// The relations of a plane's polarizations (n_pol <= 8) in one pass over its
+// samples, each sample's words read once: bit p of nonzero is set when
+// polarization p has a stored word that is not +-0 (all_zero is false), bit
+// 8 p + q of differ (q < p) when p and q have a pair of unequal words
+// (same_words is false). The pass ends once every bit is set.
+template <int NPol, int Components>
+void relations(const double* values, i64 n_samples, std::uint64_t& nonzero,
+               std::uint64_t& differ) {
+    constexpr std::uint64_t kAllNonzero = (std::uint64_t{1} << NPol) - 1;
+    std::uint64_t all_differ = 0;
+    for (int p = 0; p < NPol; ++p) {
+        for (int q = 0; q < p; ++q) all_differ |= std::uint64_t{1} << (8 * p + q);
+    }
+    nonzero = 0;
+    differ = 0;
+    for (i64 k = 0; k < n_samples; ++k) {
+        std::uint64_t word[NPol * Components];
+        std::memcpy(word, values + k * NPol * Components, sizeof word);
+        for (int p = 0; p < NPol; ++p) {
+            for (int i = 0; i < Components; ++i) {
+                nonzero |= std::uint64_t{(word[p * Components + i] & 0x7fffffffffffffffULL) != 0}
+                           << p;
+            }
+            for (int q = 0; q < p; ++q) {
+                for (int i = 0; i < Components; ++i) {
+                    differ |= std::uint64_t{word[p * Components + i] != word[q * Components + i]}
+                              << (8 * p + q);
+                }
+            }
+        }
+        if (nonzero == kAllNonzero && differ == all_differ) return;
+    }
+}
+
+template <int Components>
+void relations_of(i64 n_pol, const double* values, i64 n_samples, std::uint64_t& nonzero,
+                  std::uint64_t& differ) {
+    switch (n_pol) {
+        case 1:
+            return relations<1, Components>(values, n_samples, nonzero, differ);
+        case 2:
+            return relations<2, Components>(values, n_samples, nonzero, differ);
+        case 3:
+            return relations<3, Components>(values, n_samples, nonzero, differ);
+        case 4:
+            return relations<4, Components>(values, n_samples, nonzero, differ);
+        case 5:
+            return relations<5, Components>(values, n_samples, nonzero, differ);
+        case 6:
+            return relations<6, Components>(values, n_samples, nonzero, differ);
+        case 7:
+            return relations<7, Components>(values, n_samples, nonzero, differ);
+        default:
+            return relations<8, Components>(values, n_samples, nonzero, differ);
+    }
+}
+
 void find_chains(const Call& call, const i64* plane_start, const double* values, int components,
                  bool share, Chains& chains) {
     const i64 n_pol = call.n_pol;
@@ -355,6 +412,32 @@ void find_chains(const Call& call, const i64* plane_start, const double* values,
         i64* chain_pol = chains.chain_pol.data() + plane * n_pol;
         i64* pol_chain = chains.pol_chain.data() + plane * n_pol;
         i64 count = 0;
+        if (share && n_pol <= 8) {
+            // all_zero and same_words of every pair from one pass: the chain of
+            // the first earlier polarization with equal words is the chain of
+            // that class (the equality of words being an equivalence)
+            std::uint64_t nonzero = 0, differ = 0;
+            if (components == 2) {
+                relations_of<2>(n_pol, plane_values, n_samples, nonzero, differ);
+            } else {
+                relations_of<1>(n_pol, plane_values, n_samples, nonzero, differ);
+            }
+            for (i64 p = 0; p < n_pol; ++p) {
+                pol_chain[p] = -1;
+                if ((nonzero >> p & 1) == 0) continue;
+                for (i64 q = 0; q < p && pol_chain[p] < 0; ++q) {
+                    if ((nonzero >> q & 1) != 0 && (differ >> (8 * p + q) & 1) == 0) {
+                        pol_chain[p] = pol_chain[q];
+                    }
+                }
+                if (pol_chain[p] < 0) {
+                    chain_pol[count] = p;
+                    pol_chain[p] = count++;
+                }
+            }
+            chains.count[plane] = count;
+            continue;
+        }
         for (i64 p = 0; p < n_pol; ++p) {
             const double* own = plane_values + p * components;
             i64 chain = -1;
