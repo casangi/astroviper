@@ -1142,12 +1142,14 @@ __global__ void pocketfft_col_final(const pocketfft_exact::cplx* src, pocketfft_
 // from the row schedule, fct the factor. Block b transforms the lines b, b + gridDim.x, b + 2 gridDim.x, ... < L, one
 // after another (any grid of at least one block; each line is one block's whole transform, so the bits do not depend
 // on the grid), with a barrier between two lines (the next line's loads overwrite the buffers the last one's stores
-// read). SHARED: the line and its scratch in 16 n bytes of dynamic shared memory; else in work, 2 n doubles per block
-// of the grid (block b's line, then its scratch, at 2 n b), which the caller allocates: 16 n gridDim.x bytes, so a
-// grid of at most the blocks the device holds at once bounds the work by the device, not by L. r2c prunes zero rows:
-// when skip is not null and skip[line] is not 0 (the row's bits are all +0, the caller's flag or
-// pocketfft_zero_rows'), the block stores the zero-row spectrum zero (n/2 + 1 values: the r2c of one zero row with
-// the same fct, which the caller made with this kernel) instead of transforming the row.
+// read). That barrier is not test-covered: on the RTX 3090 the tests give the same bits with it removed from both
+// kernels, so an edit that moves or drops it needs a compute-sanitizer racecheck run of these kernels (with more
+// lines than blocks) first. SHARED: the line and its scratch in 16 n bytes of dynamic shared memory; else in work,
+// 2 n doubles per block of the grid (block b's line, then its scratch, at 2 n b), which the caller allocates: 16 n
+// gridDim.x bytes, so a grid of at most the blocks the device holds at once bounds the work by the device, not by L.
+// r2c prunes zero rows: when skip is not null and skip[line] is not 0 (the row's bits are all +0, the caller's flag
+// or pocketfft_zero_rows'), the block stores the zero-row spectrum zero (n/2 + 1 values: the r2c of one zero row
+// with the same fct, which the caller made with this kernel) instead of transforming the row.
 extern __shared__ __align__(16) double pocketfft_row_shared[];
 
 template <bool SHARED>

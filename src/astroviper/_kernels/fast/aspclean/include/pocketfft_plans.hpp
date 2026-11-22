@@ -740,9 +740,11 @@ inline std::vector<std::int32_t> column_step_table(const ColumnSchedule& s) {
 //    block is opt-in because it is slower than the launches on every grid
 //    measured above 2 x 2 (RTX 3090, the design's benchmark B4, DESIGN §15:
 //    72^2 0.30 ms against 0.04-0.05 ms), so a placement table must not pick
-//    it by default. Its barriers are not test-covered (on the RTX 3090 the
-//    tests give the same bits with any one of them removed), so a caller
-//    that sets allow_block needs a compute-sanitizer racecheck run of
+//    it by default. Its barriers are not test-covered: on the RTX 3090 the
+//    tests give the same bits with any one of three of them removed (the
+//    inverse's after the spectrum's load and after each row, the forward's
+//    after each row; the others were not tried), so a caller that sets
+//    allow_block needs a compute-sanitizer racecheck run of
 //    pocketfft_grid_r2c and pocketfft_grid_c2r first.
 //  * The buffers of kGridLaunches: kGridImage (the image: the forward's
 //    input, read only; the backward's output), kGridSpectrum (the forward's
