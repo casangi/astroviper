@@ -1,14 +1,20 @@
-"""Tests of the host side of ``dft=gpu`` (``astroviper._kernels.gpu.dft``).
+"""Tests of ``dft=gpu`` (``astroviper._kernels.gpu.dft``).
 
 The module is reached through ``gpu.bind("dft_predict", ...)`` and its entry
 only. The reference is the extension ``_direct_fourier_transform_ext`` (never
 the shim), and ``dft=fast``'s bytes are those of
 ``astroviper._kernels.fast.dft.dft_predict``. The calls are the builders of
-``test_dft_fast`` (``fc``), used read only. No test reaches the device: the
-GPU route, ``_on_gpu``, is replaced by a recorder that writes nothing.
-Results are compared as bytes, of every array argument (``fc._outcome``,
-which also compares the exception) or of ``vis_data`` as unsigned integers
-(``fc._words``).
+``test_dft_fast`` (``fc``), used read only. Results are compared as bytes, of
+every array argument (``fc._outcome``, which also compares the exception; as
+unsigned bytes, counting the differing ones) or of ``vis_data`` as unsigned
+integers (``fc._words``).
+
+Tests 1-10 check the host side without a device: the GPU route,
+``_on_gpu``, is replaced by a recorder that writes nothing. Tests 11-23 run
+the device path (``cuda/dft_direct.cu`` after the preludes ``exact_fp.cuh``
+and ``dft_phasor.cuh``); they skip without CuPy or a device (the PTX audit
+without NVRTC). Their calls go through ``bind("dft_predict", gpu_min_size=0,
+gpu_memory_limit=6442450944)``.
 
 1. Options. Each invalid value of each option raises its exception type and
    message from ``bind``. The default bind is the module's entry; any other is
@@ -48,22 +54,73 @@ which also compares the exception) or of ``vis_data`` as unsigned integers
 9. The trace line of each path (S, the B of a stub's engine O, declined, and
    routed by floor, fill, empty, range, chains and types) through
    ``_switch._call_traced``.
-10. No environment read in the new files.
+10. No environment read in the new files (``cuda/dft_direct.cu`` among
+    them).
+11. The kernel's cos/sin: ``_cos_sin_turns(t, "g1")`` and ``(t, "g2")``
+    (``dft_cos_sin_turns<VAR>``) are the reference's ``cos_sin_turns`` bit for
+    bit on ``test_dft_phasor``'s 2^18 turns; infinite and NaN turns give NaN
+    in both.
+12. The source keeps the rules of the exact kernels (no contraction, no
+    rounding-mode intrinsic, no single precision, no bit casts but the
+    prelude's, no shared memory or atomics, no constants of its own), and its
+    operations are the reference's in its order, pinned against the
+    reference's lines, as are the host's scaling, pixel list and write.
+13. The PTX of every instance (1-4 chains, real or complex, G1 or G2, W0 or
+    not) and of the test kernels passes the audit at compute_75, 86, 100 and
+    120.
+14. Bitwise grid: 8 dtype pairs x 5 polarization maps (1 to 4 chains) x
+    2 x 2 model planes x 3 channels, NaN visibilities kept, at w != 0 and
+    w = 0, at G1 and G2, with bands of one image row, 37 pixels a launch and
+    7 samples a block. w != 0: path ``"gpu"``, the reference's bytes =
+    ``dft=fast``'s. w = 0 without the fast extension: ``"gpu"`` with the W0
+    kernel, the reference's bytes; with it, ``"S"`` and ``dft=fast``'s bytes.
+15. Edge cases: every B case of ``test_dft_fast`` and the cases it lacks
+    (subnormal and 1e30 pixels, all-subnormal single-precision models, the
+    horizon, imaginary parts all -0.0, a w = 0 call that path S's cost rule
+    leaves to B, run by the W0 kernel) at G1, G2 and auto: ``"gpu"``, the
+    reference's bytes = ``dft=fast``'s.
+16. C1 on every case of ``fc.DECIDE_CASES`` at threads {1, 3, 0, -1}: the
+    bytes (and the outcome of a decline) are ``dft=fast``'s, on the expected
+    path.
+17. The host's pack and write do not depend on NumPy's SIMD dispatch: a
+    fresh interpreter with every dispatched feature of this CPU disabled
+    (``NPY_DISABLE_CPU_FEATURES``) writes the same bytes, at w != 0 and with
+    the W0 kernel.
+18. A medium case (256 x 256, 2 polarizations, 5,000 samples, w != 0) with
+    the default bands and launches: the reference's bytes.
+19. Every array misaligned and NaN initial values: the aligned call's bytes,
+    which are the reference's.
+20. A device held by another thread: ``"routed"``/``"device_busy"`` at
+    once, with ``dft=fast``'s bytes.
+21. A fresh interpreter without the fast extension: one warning for two
+    calls, and w = 0 and w != 0 calls on ``"gpu"`` with the reference's bytes.
+22. The trace line of a GPU call has the GPU's fields.
+23. ``prewarm_call()`` compiles its four instances, all of them audited, and
+    writes only its own arrays.
 """
 
 import functools
 import importlib
+import importlib.resources
+import inspect
 import json
 import os
+import re
+import threading
+import time
 import types
+import zlib
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from astroviper._kernels import _switch
+from astroviper._kernels.gpu import _runtime
 from astroviper._kernels.gpu import dft as gpu
+from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_dft_fast as fc
+from tests.unit.kernels import test_dft_phasor as phasor_tests
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
@@ -74,6 +131,15 @@ REFERENCE = (
     "._direct_fourier_transform_ext"
 )
 reference = importlib.import_module(REFERENCE).dft_predict
+cos_sin_turns = importlib.import_module(REFERENCE).cos_sin_turns
+CUDA = importlib.resources.files("astroviper._kernels.gpu").joinpath("cuda")
+REFERENCE_SOURCE = (
+    Path(__file__).parents[3] / "src/astroviper/processing_functions/imaging"
+    "/gridders/direct_fourier_transform_cpp/src/direct_fourier_transform.cpp"
+)
+#: The device memory that every GPU call of these tests may use (and CuPy's
+#: pool limit in the gates' sessions).
+LIMIT = 6442450944
 
 #: The CPU ISAs of the routes this process can run (``_cpu_isa``).
 CPU_ISAS = ("best", "generic") if ext.ISA == "generic" else ("best",)
@@ -872,7 +938,735 @@ def test_no_environment_read_in_the_new_files():
         "set" + "env",
         "put" + "env",
     )
-    for path in (Path(gpu.__file__), Path(__file__)):
+    files = (
+        Path(gpu.__file__),
+        Path(str(CUDA.joinpath("dft_direct.cu"))),
+        Path(__file__),
+    )
+    for path in files:
         text = path.read_text(encoding="utf-8")
         for name in banned:
             assert name not in text, (path.name, name)
+
+
+# ---------------------------------------------------------------------------------------------- the device
+@pytest.fixture(scope="module")
+def device():
+    try:
+        return _runtime.require_device()
+    except RuntimeError as e:
+        pytest.skip(f"no GPU: {e}")
+
+
+def _on_device(**options):
+    """The entry bound as the device tests call it: ``gpu_min_size=0`` and
+    the tests' device memory limit, with ``options``."""
+    return gpu.bind(
+        "dft_predict", **({"gpu_min_size": 0, "gpu_memory_limit": LIMIT} | options)
+    )
+
+
+@pytest.fixture
+def instances(monkeypatch):
+    """The direct kernel's instances that the blocks of the calls ask for, as
+    ``(nc, cplx, var, w0)`` in order."""
+    seen = []
+    names = gpu._names
+
+    def spy(nc, cplx, var, w0):
+        seen.append((nc, bool(cplx), var, bool(w0)))
+        return names(nc, cplx, var, w0)
+
+    monkeypatch.setattr(gpu, "_names", spy)
+    return seen
+
+
+def _ran(function, make, reports):
+    """``(path, fields, outcome)`` of one call: its last report and its
+    outcome (``fc._outcome``)."""
+    reports.clear()
+    outcome = fc._outcome(function, make)
+    assert reports and {k for k, _, _ in reports} == {"dft"}
+    path, fields = reports[-1][1:]
+    return path, fields, outcome
+
+
+def _check_same(got, want):
+    """Two outcomes are equal: the same exception, and the same bytes in each
+    array argument, compared as unsigned bytes (the differing ones counted)."""
+    assert got[1] == want[1]
+    assert [len(a) for a in got[0]] == [len(b) for b in want[0]]
+    differ = [
+        int(np.count_nonzero(np.frombuffer(a, np.uint8) != np.frombuffer(b, np.uint8)))
+        for a, b in zip(got[0], want[0], strict=True)
+    ]
+    assert differ == [0] * len(differ), f"differing bytes per argument: {differ}"
+
+
+def _code(text):
+    """``text`` without its comments."""
+    return re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+
+
+def _source():
+    return CUDA.joinpath("dft_direct.cu").read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------------------------- 11. cos/sin
+@pytest.mark.parametrize("variant", ("g1", "g2"))
+def test_the_kernels_cos_sin_is_the_references(device, variant):
+    classes = phasor_tests._turn_classes()
+    t = np.concatenate(list(classes.values()))
+    assert t.size == 1 << 18
+    c, s = gpu._cos_sin_turns(t, variant)
+    want_c, want_s = cos_sin_turns(t)
+    got = np.stack([c, s], axis=1).view(np.uint64)
+    want = np.stack([want_c, want_s], axis=1).view(np.uint64)
+    differ, start = {}, 0
+    for name, part in classes.items():
+        rows = slice(start, start + part.size)
+        start += part.size
+        differ[name] = int((got[rows] != want[rows]).any(axis=1).sum())
+    assert differ == dict.fromkeys(classes, 0)
+    special = np.array([np.inf, -np.inf, np.nan])
+    c, s = gpu._cos_sin_turns(special, variant)
+    want_c, want_s = cos_sin_turns(special)
+    assert np.isnan(c).all() and np.isnan(s).all()
+    assert np.isnan(want_c).all() and np.isnan(want_s).all()
+
+
+# ---------------------------------------------------------------------------------------------- 12. source
+#: What the source of an exact kernel never holds (comments stripped).
+NOT_IN_THE_SOURCE = (
+    "fma",
+    "__fma",
+    "_ru(",
+    "_rd(",
+    "_rz(",
+    "float",
+    "__double_as_longlong",
+    "__longlong_as_double",
+    "__double2hiint",
+    "__double2loint",
+    "__shared__",
+    "atomic",
+    "fabs",
+    "get" + "env",
+    "constexpr double",
+)
+
+
+def test_the_source_keeps_the_rules():
+    code = _code(_source())
+    for name in NOT_IN_THE_SOURCE:
+        assert name not in code, name
+    assert "--fmad=false" in _runtime.OPTIONS
+    assert gpu._PRELUDE == ptx_audit.DFT_PRELUDES
+    assert not re.search(r"\d\.\d|\d[eE][-+]?\d", code)  # no constant of its own
+    for kernel in ("dft_direct", "dft_cos_sin_turns"):
+        assert "__global__ void" in code and f" {kernel}(" in code
+
+
+#: The reference's lines (``direct_fourier_transform.cpp``) and the lines of
+#: the kernel (comments stripped) and of the host (``gpu.dft``) that do the
+#: same operations in the same order.
+ORDER = {
+    "turns": (
+        "const double turns = u * l_block[j] + v * m_block[j] + w * n_minus_one_block[j];",
+        ("return add(add(mul(u, l), mul(v, m)), mul(w, n_minus_one));",),
+        (),
+    ),
+    "cos_sin": ("cos_sin_of_turns(turns, c, s);", ("dft_phasor::cos_sin<VAR>(",), ()),
+    "chains": (
+        "re[p] += model_re * cos_block[j] - model_im * sin_block[j];\n"
+        "            im[p] += model_re * sin_block[j] + model_im * cos_block[j];",
+        (
+            "re[h] = add(re[h], sub(mul(mr, c), mul(mi, s)));\n"
+            "            im[h] = add(im[h], add(mul(mr, s), mul(mi, c)));",
+            "re[h] = add(re[h], mul(mr, c));\n"
+            "            im[h] = add(im[h], mul(mr, s));",
+        ),
+        (),
+    ),
+    "pixels_in_order": (
+        "for (std::int64_t j = 0; j < count; ++j) {",
+        (
+            "for (; p + 1 < p_end; p += 2) {",
+            "add_pixel<NC, CPLX>(val + p * width, c0, s0, re, im);\n"
+            "        dft_direct_ops::add_pixel<NC, CPLX>(val + (p + 1) * width, c1, s1, re, im);",
+        ),
+        (),
+    ),
+    "chains_from_zero": (
+        "std::fill(sum_re.begin(), sum_re.end(), 0.0);",
+        (),
+        ("d_sums = cp.zeros((n, len(chains.chains), 2))",),
+    ),
+    "direction_n": (
+        "const double r2 = l * l + m * m;\n    n = std::sqrt(1.0 - r2);\n"
+        "    n_minus_one = -r2 / (1.0 + n);",
+        (),
+        (
+            "r2 = np.add(np.multiply(l, l), np.multiply(m, m))",
+            "n = np.sqrt(np.subtract(1.0, r2))",
+            "np.divide(np.negative(r2), np.add(1.0, n), out=px[:, 2])",
+        ),
+    ),
+    "model_over_n": (
+        "model_over_n[(q * m_pol + a_pol) * 2 + 0] = re / n;",
+        (),
+        ("np.divide(x.real.astype(np.float64), n, out=val[:, h, 0])",),
+    ),
+    "scale": (
+        "scale[c] = frequency_coord[c] / kSpeedOfLight;",
+        (),
+        ("scale = np.divide(call.frequency[chans], _SPEED_OF_LIGHT)",),
+    ),
+    "uvw": (
+        "const double u = uvw_b[0] * scale[c];",
+        (),
+        ("np.multiply(uvw[:, None, :], scale[None, :, None])",),
+    ),
+    "write": (
+        "if (std::isnan(static_cast<double>(current.real())) ||\n"
+        "                        std::isnan(static_cast<double>(current.imag())))\n"
+        "                        continue;\n"
+        "                    out[p] = VisT(static_cast<VisElement>(sum_re[p]),",
+        (),
+        (
+            "keep = ~(np.isnan(current.real) | np.isnan(current.imag))",
+            "value.real = sums[:, h, 0].astype(real)",
+            "vis[rows[keep], chans[keep], p] = value[keep]",
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("step", ORDER)
+def test_the_operation_order_is_the_references(step):
+    """The kernel's and the host's operations follow the reference's lines
+    (GD4 §3.1-3.2 and §3.4 prove that their bytes are the reference's)."""
+    if not REFERENCE_SOURCE.is_file():
+        pytest.skip(f"no reference source at {REFERENCE_SOURCE}")
+    reference_line, kernel_lines, host_lines = ORDER[step]
+    assert reference_line in REFERENCE_SOURCE.read_text(encoding="utf-8")
+    code = _code(_source())
+    for line in kernel_lines:
+        assert line in code, line
+    host = inspect.getsource(gpu)
+    for line in host_lines:
+        assert line in host, line
+
+
+# ---------------------------------------------------------------------------------------------- 13. PTX audit
+def _audited():
+    """Every instance of the direct kernel (1-4 chains, real or complex, G1 or
+    G2, W0 or not) and the test kernels."""
+    names = [
+        gpu._names(nc, cplx, var, w0)[0]
+        for nc in (1, 2, 3, 4)
+        for cplx in (False, True)
+        for var in (1, 2)
+        for w0 in (False, True)
+    ]
+    return (*names, "dft_cos_sin_turns<1>", "dft_cos_sin_turns<2>")
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_kernels_pass_the_ptx_audit(arch):
+    assert len(set(_audited())) == 34
+    ptx = ptx_audit.module_ptx("dft_direct", _audited(), arch, ptx_audit.DFT_PRELUDES)
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "sub.rn.f64", "mul.rn.f64"} <= ops
+    assert not any(op.endswith((".f32", ".f16")) for op in ops), ops
+    assert ptx_audit.violations(ptx, cvt=()) == []
+
+
+# ---------------------------------------------------------------------------------------------- 14. bitwise grid
+#: The grid's polarization maps: m_pol, pol_map, the relation of the sky's
+#: second polarization to its first (``fc._b_call``), and the chains.
+GRID_MAPS = {
+    "01_equal": (2, (0, 1), "equal", 1),
+    "10": (2, (1, 0), "none", 2),
+    "300": (4, (3, 0, 0), "none", 2),
+    "213": (4, (2, 1, 3), "none", 3),
+    "0123": (4, (0, 1, 2, 3), "none", 4),
+}
+GRID_DTYPES = [
+    (model, vis)
+    for model in ("float32", "float64", "complex64", "complex128")
+    for vis in ("complex64", "complex128")
+]
+
+
+def _grid_call(model_dtype, vis_dtype, maps, w):
+    """A 40 x 48 call of 2 model times x 2 model channels, 48 rows (two
+    times), 3 channels, NaN initial values, at w != 0 or w = 0."""
+    m_pol, pol_map, relation, _ = GRID_MAPS[maps]
+    call = fc._b_call(
+        zlib.crc32(f"{model_dtype}-{vis_dtype}-{maps}".encode()),
+        model_dtype=np.dtype(model_dtype),
+        vis_dtype=np.dtype(vis_dtype),
+        n_l=40,
+        n_m=48,
+        m_pol=m_pol,
+        pol_map=pol_map,
+        m_time=2,
+        m_chan=2,
+        n_chan=3,
+        relation=relation,
+        nan_out=True,
+    )
+    call["time_map"] = np.array([0, 1], np.int64)
+    call["frequency_map"] = np.array([1, 0, 1], np.int64)
+    if w == "w0":
+        call["uvw"][..., 2] = 0.0
+    return call
+
+
+@pytest.fixture
+def small_runs(monkeypatch):
+    """Bands of one image row of the grid's models, 37 pixels a launch and 7
+    samples a block."""
+    monkeypatch.setattr(gpu, "_B_PX", 48)
+    monkeypatch.setattr(gpu, "_P_LAUNCH", 37)
+    monkeypatch.setattr(gpu, "_S_BLK", 7)
+
+
+@pytest.mark.parametrize("variant", ("g1", "g2"))
+@pytest.mark.parametrize("w", ("w", "w0"))
+@pytest.mark.parametrize("maps", GRID_MAPS)
+@pytest.mark.parametrize("dtypes", GRID_DTYPES, ids="-".join)
+def test_bitwise_grid(
+    device, monkeypatch, small_runs, reports, instances, dtypes, maps, w, variant
+):
+    make = fc._given(functools.partial(_grid_call, *dtypes, maps, w))
+    want = fc._outcome(reference, make)
+    function = _on_device(_variant=variant)
+    var = int(variant[1])
+    chains = GRID_MAPS[maps][3]
+    with monkeypatch.context() as patch:
+        if w == "w0":  # the reference-bytes mode
+            patch.setattr(gpu, "_fast_ext", lambda: None)
+        path, fields, got = _ran(function, make, reports)
+    assert path == "gpu"
+    _check_same(got, want)
+    assert {(v, w0) for _, _, v, w0 in instances} == {(var, w == "w0")}
+    assert fields["planes"] == 4 and fields["chains"] == [chains] * 4
+    assert fields["bands"] == 40 and fields["variant"] == f"{variant},emu0"
+    if w == "w":
+        _check_same(fc._outcome(fastdft.dft_predict, make), want)
+    else:  # with the fast extension: path S, dft=fast's bytes (C1)
+        instances.clear()
+        path, fields, got = _ran(function, make, reports)
+        assert (path, fields, instances) == ("S", {}, [])
+        _check_same(got, fc._outcome(fastdft.dft_predict, make))
+
+
+# ---------------------------------------------------------------------------------------------- 15. edge cases
+def _subnormal_and_large_pixels():
+    call = fc._b_call(31, relation="none")
+    model = call["model"]
+    model[0, 0, :, 2, ::3] = 5e-324
+    model[0, 0, 1, 7, ::4] = -2.2250738585072014e-308 / 3
+    model[0, 0, 0, 5, 7] = 1e30
+    model[0, 0, 1, 11, 2] = -1e30
+    return call
+
+
+def _all_subnormal(model_dtype, vis_dtype):
+    """Every model value a float32 subnormal (or zero)."""
+    call = fc._b_call(32, model_dtype=model_dtype, vis_dtype=vis_dtype)
+    rng = np.random.default_rng(32)
+    shape = call["model"].shape
+    values = (rng.uniform(-1.0, 1.0, shape) * 1e-39).astype(np.float32)
+    if np.dtype(model_dtype).kind == "c":
+        imaginary = (rng.uniform(-1.0, 1.0, shape) * 1e-39).astype(np.float32)
+        values = values + 1j * imaginary.astype(np.complex64)
+    call["model"] = np.ascontiguousarray(values.astype(model_dtype))
+    small = np.abs(call["model"].view(np.float32)) < np.finfo(np.float32).tiny
+    assert small.all()
+    return call
+
+
+def _near_the_horizon():
+    """l^2 + m^2 up to 0.98."""
+    call = fc._b_call(33, relation="none")
+    call["l"] = np.linspace(-0.7, 0.7, call["l"].size)
+    call["m"] = np.linspace(-0.7, 0.7, call["m"].size)
+    return call
+
+
+def _imaginary_parts_minus_zero():
+    """A complex model whose (referenced) imaginary parts are all -0.0."""
+    call = fc._b_call(34, model_dtype=np.complex128, relation="none")
+    call["model"].imag[...] = -0.0
+    return call
+
+
+#: The J cases that B_CASES lacks: name -> (builder, (cplx, w0) of every
+#: block, or None).
+J_CASES = {
+    "subnormal_and_1e30_pixels": (_subnormal_and_large_pixels, None),
+    **{
+        f"all_subnormal_{m}_{v}": (
+            functools.partial(_all_subnormal, np.dtype(m), np.dtype(v)),
+            None,
+        )
+        for m in ("float32", "complex64")
+        for v in ("complex64", "complex128")
+    },
+    "near_the_horizon": (_near_the_horizon, None),
+    "imaginary_parts_minus_zero": (_imaginary_parts_minus_zero, (False, False)),
+    "d_b2_w0": (fc._with_vis(fc._d_b2_call), (False, True)),
+}
+EDGE = {f"B-{name}": (make, None) for name, make in fc.B_CASES.items()}
+EDGE |= {f"J-{name}": case for name, case in J_CASES.items()}
+
+
+@pytest.mark.parametrize("variant", ("g1", "g2", "auto"))
+@pytest.mark.parametrize("name", EDGE)
+def test_edge_cases(device, reports, instances, name, variant):
+    build, kinds = EDGE[name]
+    make = fc._given(build)
+    want = fc._outcome(reference, make)
+    path, fields, got = _ran(_on_device(_variant=variant), make, reports)
+    assert path == "gpu"
+    _check_same(got, want)
+    _check_same(fc._outcome(fastdft.dft_predict, make), want)
+    assert instances
+    if variant != "auto":
+        assert {v for _, _, v, _ in instances} == {int(variant[1])}
+    if kinds is not None:
+        assert {(cplx, w0) for _, cplx, _, w0 in instances} == {kinds}
+
+
+# ---------------------------------------------------------------------------------------------- 16. C1
+@pytest.mark.parametrize("threads", (1, 3, 0, -1))
+@pytest.mark.parametrize("name", fc.DECIDE_CASES)
+def test_c1_on_every_decide_case(device, reports, name, threads):
+    make, path = fc.DECIDE_CASES[name]
+    if name != "declined-threads_not_an_int":  # its threads are the case
+        make = _with_threads(make, threads)
+    route, fields, got = _ran(_on_device(), make, reports)
+    expected = _expected(name, path)
+    assert (route if expected == ON_GPU else (route, fields)) == expected
+    _check_same(got, fc._outcome(fastdft.dft_predict, make))
+
+
+# ---------------------------------------------------------------------------------------------- 17. NumPy's SIMD
+#: The parameters of the reference, the order of the saved arrays.
+SAVED = fc.PARAMETERS
+#: Runs the calls saved in the directories ``argv[4:]`` through ``bind`` (the
+#: limit ``argv[1]``), saves each vis_data in ``argv[2]`` and prints the
+#: paths, the instances and the features of ``argv[3]`` (JSON) still on.
+SAVED_CALLS = r"""
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+from numpy._core._multiarray_umath import __cpu_features__
+
+from astroviper._kernels.gpu import dft as gpu
+
+NAMES = tuple(sys.argv[3].split(","))
+paths, instances = [], []
+gpu.report_path = lambda kernel, path, **fields: paths.append(path)
+names = gpu._names
+
+
+def spy(nc, cplx, var, w0):
+    instances.append([nc, bool(cplx), var, bool(w0)])
+    return names(nc, cplx, var, w0)
+
+
+gpu._names = spy
+function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=int(sys.argv[1]))
+out = Path(sys.argv[2])
+for case in sys.argv[5:]:
+    arrays = [np.load(Path(case) / f"{name}.npy") for name in NAMES]
+    function(*arrays)
+    np.save(out / f"{Path(case).name}.npy", arrays[1])
+features = json.loads(sys.argv[4])
+print("RESULT", json.dumps({
+    "paths": paths,
+    "instances": instances,
+    "still_on": [f for f in features if __cpu_features__.get(f)],
+}))
+"""
+
+
+def _save(make, directory):
+    """The arrays of a fresh call of ``make`` saved in ``directory``."""
+    directory.mkdir()
+    args = make()[0]
+    for name, array in zip(SAVED, args, strict=False):
+        np.save(directory / f"{name}.npy", array)
+    return directory
+
+
+def test_host_pack_is_independent_of_numpys_simd(device, run_python, tmp_path, reports):
+    from numpy._core._multiarray_umath import __cpu_dispatch__, __cpu_features__
+
+    features = [f for f in __cpu_dispatch__ if __cpu_features__.get(f)]
+    assert features  # this CPU has dispatched features to disable
+    cases = {
+        "w": fc._given(fc.B_CASES["dtype_complex64_complex64"]),
+        "w0": fc._given(fc._with_vis(fc._d_b2_call)),
+    }
+    mine = {}
+    for name, make in cases.items():
+        args = make()[0]
+        reports.clear()
+        _on_device()(*args)
+        assert reports[-1][1] == "gpu"
+        expected = make()[0]
+        reference(*expected)
+        np.testing.assert_array_equal(fc._words(args[1]), fc._words(expected[1]))
+        mine[name] = args[1]
+    out = tmp_path / "out"
+    out.mkdir()
+    saved = [str(_save(make, tmp_path / name)) for name, make in cases.items()]
+    output = run_python(
+        "-c",
+        SAVED_CALLS,
+        str(LIMIT),
+        str(out),
+        ",".join(SAVED),
+        json.dumps(features),
+        *saved,
+        NPY_DISABLE_CPU_FEATURES=",".join(features),
+    )
+    result = json.loads(output.rpartition("RESULT ")[2])
+    assert result["paths"] == ["gpu", "gpu"] and result["still_on"] == []
+    assert {w0 for *_, w0 in result["instances"]} == {False, True}
+    for name, vis in mine.items():
+        theirs = np.load(out / f"{name}.npy")
+        np.testing.assert_array_equal(fc._words(theirs), fc._words(vis))
+
+
+# ---------------------------------------------------------------------------------------------- 18. medium case
+def test_medium_case(device, reports, record_property):
+    """GD4 test 12: 256 x 256 pixels, 2 polarizations, 5,000 samples, w != 0,
+    the default bands and launches (one band, about 25 ms a launch)."""
+    make = fc._given(
+        functools.partial(
+            fc._b_call, 41, n_l=256, n_m=256, relation="none", n_baseline=2500
+        ),
+        threads=6,
+    )
+    want = fc._outcome(reference, make)
+    t0 = time.perf_counter()
+    path, fields, got = _ran(_on_device(), make, reports)
+    record_property("gpu_wall_s", round(time.perf_counter() - t0, 4))
+    record_property("gpu_fields", json.dumps(fields))
+    assert path == "gpu" and fields["samples"] == 5000 and fields["bands"] == 1
+    assert fields["pixels"] == 256 * 256 and fields["chains"] == [2]
+    _check_same(got, want)
+
+
+# ---------------------------------------------------------------------------------------------- 19. misaligned
+def test_misaligned_arrays(device, reports):
+    call = fc.B_CASES["planes_and_maps"]()
+    vis = call["vis_data"]
+    vis[...] = 3.0 - 2.0j
+    vis[0, 5, 1, 0] = np.nan
+    vis[1, 7, 2, 1] = complex(0.5, np.nan)
+    vis[1, 9, 3, 0] = complex(np.nan, 1.0)
+    aligned = {k: v.copy() for k, v in call.items()}
+    expected = {k: v.copy() for k, v in call.items()}
+    misaligned = {k: fc._misaligned(v) for k, v in call.items()}
+    assert not any(a.flags.aligned for a in misaligned.values())
+    function = _on_device()
+    for arrays in (aligned, misaligned):
+        reports.clear()
+        function(*[arrays[k] for k in fc.PARAMETERS], processing_function_threads=3)
+        assert reports[-1][1] == "gpu"
+    reference(*[expected[k] for k in fc.PARAMETERS], processing_function_threads=3)
+    for k in fc.PARAMETERS:
+        assert misaligned[k].tobytes() == aligned[k].tobytes() == expected[k].tobytes()
+    assert np.isnan(misaligned["vis_data"][0, 5, 1, 0].real)
+
+
+# ---------------------------------------------------------------------------------------------- 20. device busy
+class _Held:
+    """The device claimed by another thread within the ``with`` block."""
+
+    def __init__(self, device):
+        self.device = device
+        self.held, self.release = threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=self._hold)
+
+    def _hold(self):
+        with _runtime.claim(self.device, gpu.KERNEL) as held:
+            assert held
+            self.held.set()
+            self.release.wait(60)
+
+    def __enter__(self):
+        self.thread.start()
+        assert self.held.wait(60)
+        return self
+
+    def __exit__(self, *exc):
+        self.release.set()
+        self.thread.join()
+
+
+def test_device_busy(device, reports):
+    make = fc.DECIDE_CASES["B-xx_eq_yy"][0]
+    with _Held(device) as held:
+        path, fields, got = _ran(_on_device(), make, reports)
+        assert not held.release.is_set()  # the call did not wait for the device
+    assert (path, fields) == ("routed", {"reason": "device_busy", "cpu_path": "B"})
+    _check_same(got, fc._outcome(fastdft.dft_predict, make))
+
+
+# ---------------------------------------------------------------------------------------------- 21. no fast extension
+#: SAVED_CALLS in an interpreter whose import of the fast extension fails; it
+#: also prints the warnings of ``astroviper.kernels`` about it.
+WITHOUT_FAST = r"""
+import importlib.abc
+import logging
+import sys
+
+
+class Refuse(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == "astroviper._kernels.fast.dft._dft_fast_ext":
+            raise ImportError(f"refused: {name}")
+        return None
+
+
+sys.meta_path.insert(0, Refuse())
+
+
+class Warnings(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+warnings = Warnings()
+logging.getLogger("astroviper.kernels").addHandler(warnings)
+""" + SAVED_CALLS.replace(
+    '"still_on":',
+    '"warnings": [w for w in warnings.messages if w.startswith("dft=gpu")],'
+    ' "fast": sys.modules.get("astroviper._kernels.fast.dft._dft_fast_ext") is not None,'
+    ' "still_on":',
+)
+
+
+def test_reference_bytes_mode_without_fast(device, run_python, tmp_path):
+    w_call = fc.B_CASES["pol4_duplicated"]
+
+    def w0_call():
+        call = fc.B_CASES["planes_and_maps"]()
+        call["uvw"][..., 2] = 0.0
+        return call
+
+    cases = {"w": fc._given(w_call), "w0": fc._given(w0_call)}
+    expected = {}
+    for name, make in cases.items():
+        args = make()[0]
+        reference(*args)
+        expected[name] = args[1]
+    out = tmp_path / "out"
+    out.mkdir()
+    saved = [str(_save(make, tmp_path / name)) for name, make in cases.items()]
+    output = run_python(
+        "-c", WITHOUT_FAST, str(LIMIT), str(out), ",".join(SAVED), "[]", *saved
+    )
+    result = json.loads(output.rpartition("RESULT ")[2])
+    assert result["fast"] is False and result["paths"] == ["gpu", "gpu"]
+    (warning,) = result["warnings"]
+    assert "every call writes the reference's bytes" in warning
+    assert [w0 for *_, w0 in result["instances"]][0] is False
+    assert {w0 for *_, w0 in result["instances"]} == {False, True}
+    for name, vis in expected.items():
+        theirs = np.load(out / f"{name}.npy")
+        np.testing.assert_array_equal(fc._words(theirs), fc._words(vis))
+
+
+# ---------------------------------------------------------------------------------------------- 22. trace
+#: The fields of a GPU call's trace line.
+GPU_FIELDS = {
+    "variant",
+    "samples",
+    "pixels",
+    "planes",
+    "chains",
+    "bands",
+    "launches",
+    "init_s",
+    "device_s",
+    "host_s",
+    "versions",
+}
+
+
+def test_trace_of_a_gpu_call(device, tmp_path):
+    make = fc.DECIDE_CASES["B-planes_and_maps"][0]
+    args, kwargs = make()
+    call = gpu._bind(args, kwargs)[0]
+    plan = gpu._plan(call)
+    _switch._call_traced(
+        str(tmp_path), "dft", "dft_predict", "gpu", _on_device(), args, kwargs
+    )
+    (trace,) = tmp_path.glob("kernels-*.jsonl")
+    (line,) = trace.read_text().splitlines()
+    record = json.loads(line)
+    assert (record["kernel"], record["impl"], record["path"]) == ("dft", "gpu", "gpu")
+    assert record["error"] is None and GPU_FIELDS <= set(record)
+    assert "reason" not in record and "cpu_path" not in record
+    assert record["variant"] in ("g1,emu0", "g2,emu0")
+    assert record["samples"] == plan.total and record["planes"] == len(plan.planes)
+    assert len(record["chains"]) == len(plan.planes)
+    assert record["bands"] == 1 and record["launches"] >= len(plan.planes)
+    assert 0 < record["pixels"] <= len(plan.planes) * call.l.size * call.m.size
+    assert record["init_s"] > 0 and record["device_s"] > 0 and record["host_s"] > 0
+    assert set(record["versions"]) == {"driver", "runtime", "nvrtc"}
+
+
+# ---------------------------------------------------------------------------------------------- 23. prewarm
+def test_prewarm_call(device, monkeypatch, reports):
+    asked = []
+    module = device.module
+
+    def spy(name, name_expressions, *args, **kwargs):
+        if name == "dft_direct":
+            asked.extend(name_expressions)
+        return module(name, name_expressions, *args, **kwargs)
+
+    monkeypatch.setattr(device, "module", spy)
+    writes = []
+    write = gpu._write
+
+    def recorded(vis, *args):
+        writes.append(vis)
+        return write(vis, *args)
+
+    monkeypatch.setattr(gpu, "_write", recorded)
+    gpu.prewarm_call()
+    expected = [
+        gpu._names(nc, cplx, var, False)[0]
+        for var in (1, 2)
+        for nc, cplx in ((1, False), (2, True))
+    ]
+    assert list(dict.fromkeys(asked)) == expected
+    assert [(k, p, f["chains"]) for k, p, f in reports] == [
+        ("dft", "gpu", [1, 1]),
+        ("dft", "gpu", [2, 2]),
+    ] * 2
+    compiled = {e for key in device._modules if key[0] == "dft_direct" for e in key[1]}
+    assert set(expected) <= compiled <= set(_audited())
+    # its writes: two planes into each of its four vis_data, all of them
+    targets = list({id(w.base): w.base for w in writes}.values())
+    assert len(writes) == 8 and len(targets) == 4
+    for target in targets:
+        assert target.shape == (2, 64, 1, 2) and target.dtype == np.complex128
+        assert np.all(target != 0) and np.isfinite(target).all()
