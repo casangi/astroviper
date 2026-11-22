@@ -24,9 +24,14 @@ exceptions for every call that the shared predicate
   files; ``--fmad=false``. The PTX of every kernel the module compiles
   passes the audit at compute_75, 86, 100 and 120, and so does every
   instance that ``prewarm_call()`` asks of the device.
-* **C1** (GD 8, required: these tests fail, not skip, without the built fast
-  imager). The oracle of every bitwise comparison below (tests 3, 4, 6 and
-  7) is the fast imager's own call ``fast.bind(entry, isa=...)`` at
+* **C1** (GD 8, required where the fast imager is built: a build without
+  it, where ``dft_image=gpu`` cannot run at all (P22, the subprocess test
+  below), skips these tests as #461's tests skip a module that is not built
+  (``ModuleNotFoundError``); any other import error fails them, and
+  ``test_binary_isa`` fails a build without the module where fast kernels
+  are expected, as in the lane gate). The oracle of every bitwise
+  comparison below (tests 3, 4, 6 and 7) is the fast imager's own call
+  ``fast.bind(entry, isa=...)`` at
   ``"best"`` and, where that is AVX2, ``"generic"``, both checked equal to
   ``ir_twin(small_angle="P")``; on the shared corpus and every decline
   (test 5; n_m = 0 in a fresh interpreter) ``decide(engine="I")``'s path is
@@ -98,8 +103,8 @@ The ``fast`` fixture is the built ``astroviper._kernels.fast.dft_image``
 :class:`TwinFast` stands in for it (its ``decide`` the shared predicate, its
 ``_pack`` the twin's ``collect_samples``, its ``_image_part`` the twin in
 mode P; the fresh interpreters register it under the module's name), and
-every C1 comparison fails; two tests of the stand-in's own call records run
-only then.
+every C1 comparison skips; two tests of the stand-in's own call records run
+only then, against the twin's bytes (C-I3).
 """
 
 import contextlib
@@ -203,7 +208,7 @@ class TwinFast:
 def _real_fast():
     try:
         return importlib.import_module(gpu._FAST)
-    except ImportError:
+    except ModuleNotFoundError:  # not built (another import error fails)
         return None
 
 
@@ -253,9 +258,17 @@ def _copies(call):
     )
 
 
+#: The skip of C1 in a build without the fast imager.
+NOT_BUILT = f"C1 needs the fast DFT imager, {gpu._FAST_EXT}: not built"
+
+
 def _built_fast():
-    """The built fast imager, which C1 needs: its ``ImportError`` fails the
-    test (no skip) when the module is missing."""
+    """The built fast imager, which C1 needs. A build without it (no fast
+    kernels: ``dft_image=gpu`` cannot run there, P22) skips the test, as
+    #461's tests skip a module that is not built (``ModuleNotFoundError``);
+    any other import error fails it, and ``test_binary_isa`` fails a build
+    that lacks the module where fast kernels are expected (the lane gate)."""
+    pytest.importorskip(gpu._FAST, reason=NOT_BUILT, exc_type=ModuleNotFoundError)
     return importlib.import_module(gpu._FAST)
 
 
@@ -277,14 +290,20 @@ def _fast_run(call, isa):
     return copies.values["image"], copies.values["normalization"], paths
 
 
+def _twin(call):
+    """The image and normalization of ``call`` by ``ir_twin(small_angle="P")``,
+    on copies: IR's bytes (C-I3), the oracle of the stand-in's tests."""
+    copies = _copies(call)
+    copies.run(lambda *a, **k: twin.ir_twin(call.entry, *a, small_angle="P", **k))
+    return copies.values["image"], copies.values["normalization"]
+
+
 def _expected(call):
     """The oracle of ``call``, on copies: **C1** (GD 8), the image and
     normalization of the built fast imager's own call ``bind(entry,
     isa=...)``, the same bytes at each ISA of :func:`_c1_isas` and the same
     as ``ir_twin(small_angle="P")``'s (C-I3)."""
-    copies = _copies(call)
-    copies.run(lambda *a, **k: twin.ir_twin(call.entry, *a, small_angle="P", **k))
-    want = copies.values["image"], copies.values["normalization"]
+    want = _twin(call)
     isas = _c1_isas(_built_fast())
     runs = [_fast_run(call, isa) for isa in isas]
     for isa, (image, normalization, paths) in zip(isas, runs, strict=True):
@@ -565,6 +584,7 @@ def test_the_kernels_pass_the_ptx_audit(arch):
 def prewarm_instances(device):
     """Every ``(source, kernels, prelude)`` that ``prewarm_call()`` asks of
     the device (through the built fast imager, as a process prewarms)."""
+    _built_fast()
     asked = []
     module = type(device).module
 
@@ -779,7 +799,7 @@ def test_a_call_below_the_shape_bound_runs_ir_without_decide(fast, monkeypatch):
         pytest.skip("checks the calls of the stand-in")
     reports = _traced(monkeypatch)
     call = cases.case("complex128_mixed")
-    image, normalization = _expected(call)
+    image, normalization = _twin(call)  # the stand-in runs only without fast
     bound = 5 * 8 * 1 * 12 * 10  # n_time n_baseline n_chan n_l n_m
     call.run(gpu.bind(call.entry, gpu_min_size=bound + 1))
     assert [c[0] for c in fast.calls] == ["_image_part"]
@@ -963,7 +983,7 @@ from tests.unit.kernels import dft_image_twin as twin
 try:
     importlib.import_module(gpu._FAST)
     FAST = "built"
-except ImportError:
+except ModuleNotFoundError:  # not built (another import error fails the test)
     namespace = {"cases": cases, "twin": twin, "np": np}
     exec(sys.argv[2], namespace)
     standin = namespace["TwinFast"]()
@@ -1047,14 +1067,15 @@ def test_n_m_zero_is_declined_and_the_reference_never_runs(run_python):
         ["dft_image"],
         0,
     ]
+    cases.check_subset(cases.decline("n_m_zero")[0], fast="declined", gpu="declined")
     # C1: the fast imager declines it too, by decide and by its own call
-    assert result["fast"] == "built", "C1 needs the built fast imager"
+    if result["fast"] != "built":
+        pytest.skip(NOT_BUILT)
     assert result["decide"] == ["declined", "empty", None]
     assert result["fast_calls"] and all(
         calls == [["declined"], ["dft_image"]]
         for calls in result["fast_calls"].values()
     )
-    cases.check_subset(cases.decline("n_m_zero")[0], fast="declined", gpu="declined")
 
 
 # ---------------------------------------------------------------------------------------------- C1 (GD 8)
