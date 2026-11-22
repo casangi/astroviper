@@ -60,7 +60,13 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     ``planes``, ``samples``, ``mac`` (the multiply-adds of path S), ``n_b``
     (the smallest block size), ``band_rows``, ``var`` (the cos/sin variant
     of the most samples), ``emu``, ``host_s`` (the analysis and the packing),
-    ``device_s``, ``init_s``, ``compile_s`` and ``samples_written``.
+    ``device_s``, ``init_s``, ``compile_s``, ``samples_written`` (with a CPU
+    share's samples once it has written them), ``cpu_share`` (the CPU's
+    fraction of the used rows), ``gpu_rows``, ``cpu_rows`` (the used rows that
+    each side computed), ``cpu_s``, ``share_rule`` (``"off"``, ``"forced"``,
+    ``"auto"``, or why the call was not shared: ``"times"``, ``"memory"``,
+    ``"decide"``), ``cpu_share_declined``, ``zero_tiles`` (the fraction of the
+    GEMM's tile-steps skipped as all +-0) and ``skipped_mac``.
 ``"routed"``
     ``dft=fast``'s extension ran it on the CPU (``cpu_path``: the path that
     the extension took, or ``"ref"`` when it declined the call and the
@@ -79,6 +85,9 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     ``"fit"``
         path S: a plane's device buffers do not fit the device memory that
         the call may use, even in blocks of 8 samples;
+    ``"share"``
+        path S: the ``"auto"`` share found the CPU's threads faster (more
+        than 0.9 of the two rates);
     ``"empty"``
         nothing to compute: no sample, no pixel or no polarization;
     ``"range"``
@@ -121,8 +130,12 @@ Options (:func:`bind`)
 Private options, for tests and benchmarks only (no byte depends on them):
 ``_variant`` (``"auto"``, ``"g1"`` or ``"g2"`` with an optional
 ``",emu<mask>"``; only mask 0 is built yet: the cos/sin variant and the
-products formed on the integer pipe) and ``_cpu_isa`` (``"best"`` or
-``"generic"``: the instruction set of the CPU routes).
+products formed on the integer pipe), ``_share`` (``"auto"``, ``"off"`` or the
+GPU's fraction of the rows in [0, 1]: in a path S call whose used rows map to
+one model time, the last flat rows run on the CPU meanwhile, by ``dft=fast``'s
+extension; ``"auto"`` shares by the two rates, see ``_dft_s``) and
+``_cpu_isa`` (``"best"`` or ``"generic"``: the instruction set of the CPU
+routes).
 """
 
 import functools
@@ -225,6 +238,7 @@ class _Options(NamedTuple):
     limit: tuple | None  # None, ("bytes", n) or ("fraction", f)
     var: int | None  # the cos/sin variant forced (1, 2), or None: auto
     emu: int | None  # the EMU mask forced, or None: auto
+    share: object  # "auto", "off" or the GPU's fraction of the rows
     cpu_isa: str
 
 
@@ -263,7 +277,24 @@ def _count(name, value, minimum, what):
     return int(value)
 
 
-def _options(gpu_min_size, gpu_memory_limit, variant, cpu_isa):
+def _share_option(share):
+    """``share``: ``"auto"``, ``"off"``, or the GPU's fraction of the rows as
+    a float in [0, 1] (an int or a float; bool refused)."""
+    if isinstance(share, str) and share in ("auto", "off"):
+        return share
+    if (
+        type(share) is bool
+        or not isinstance(share, int | float)
+        or not 0.0 <= share <= 1.0  # NaN fails too
+    ):
+        raise ValueError(
+            f"_share={share!r}: expected 'auto', 'off' or the GPU's fraction of "
+            "the rows, in [0, 1]"
+        )
+    return float(share)
+
+
+def _options(gpu_min_size, gpu_memory_limit, variant, share, cpu_isa):
     # params: _runtime.bind_options(...) with unit="term count" (D-D4) and _switch.memory_limit at the merge
     min_size = _count("gpu_min_size", gpu_min_size, 0, "a term count >= 0")
     limit = _limit(gpu_memory_limit)
@@ -284,11 +315,16 @@ def _options(gpu_min_size, gpu_memory_limit, variant, cpu_isa):
             "CPU) or 'generic' (the baseline routines)"
         )
     return _Options(
-        DEFAULT_MIN_SIZE if min_size is None else min_size, limit, var, emu, cpu_isa
+        DEFAULT_MIN_SIZE if min_size is None else min_size,
+        limit,
+        var,
+        emu,
+        _share_option(share),
+        cpu_isa,
     )
 
 
-_DEFAULT = _options(None, None, "auto", "best")
+_DEFAULT = _options(None, None, "auto", "auto", "best")
 
 
 def dft_predict(*args, **kwargs):
@@ -308,6 +344,7 @@ def bind(
     gpu_min_size=None,
     gpu_memory_limit=None,
     _variant="auto",
+    _share="auto",
     _cpu_isa="best",
 ):
     """Entry ``entry`` of this module with its options.
@@ -323,7 +360,7 @@ def bind(
     gpu_memory_limit : int, str or None
         The most device memory a call may use (a byte count > 0 or ``"<p>%"``
         of the device's memory). None: no limit but CuPy's.
-    _variant, _cpu_isa
+    _variant, _share, _cpu_isa
         Private options for tests and benchmarks (see the module docstring).
 
     Returns
@@ -340,7 +377,7 @@ def bind(
     """
     if entry != "dft_predict":
         raise ValueError(f"{entry!r} is not an entry of {__name__}: dft_predict")
-    options = _options(gpu_min_size, gpu_memory_limit, _variant, _cpu_isa)
+    options = _options(gpu_min_size, gpu_memory_limit, _variant, _share, _cpu_isa)
     if options.cpu_isa == "generic":
         # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict and decide at the merge (WAVE2 §1.5 #4) and drop this check
         fast = _fast_ext()
@@ -764,7 +801,8 @@ def _on_gpu_s(fast, call, plan, planes, options, args, kwargs):
     """Run a path S call on the GPU (``gpu_s``: ``_dft_s.run`` on its
     ``planes``) and return None, its trace line ``"gpu_s"`` with the run's
     statistics; or return the reason the CPU runs it, with nothing written
-    (``"fit"``, or ``_runtime.DEVICE_BUSY``: another call holds the device).
+    (``"fit"``, ``"share"``, or ``_runtime.DEVICE_BUSY``: another call holds
+    the device).
     The cos/sin variant is ``_variant``'s, else per block G1 below 64
     samples per multiprocessor and G2 from there (GD4 §4.4's rule)."""
     device = _runtime.require_device()

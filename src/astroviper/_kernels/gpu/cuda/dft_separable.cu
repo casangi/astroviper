@@ -18,7 +18,12 @@
 //   [((r / 6) F + f) 6 + r % 6]. A 64 x 64 tile of T per block of 256 threads, 4 x 4 elements per thread, through
 //   shared memory in k-steps of 16 columns; the sum of each element runs over every column in order (a k-step adds
 //   only its columns < F), so the tiling changes no bit. The thread's column j of its 4 x 4 forms its products with
-//   mulx<bit j of EMU>: bit for bit __dmul_rn either way. zero (a tile skip, later) is null here.
+//   mulx<bit j of EMU>: bit for bit __dmul_rn either way. With zero (s_tile_flags' flags of the band, or null), a
+//   k-step whose 64 x 16 weights of the block's row tile are all +-0 is skipped (GD4 §6.3): each of its products is
+//   +-0 (|cos|, |sin| <= 1, the weights finite), and an element starts at +0.0 and is never -0 (RN(x + y) is -0 only
+//   when x and y are), so RN(t + +-0) = t: no bit changes. The flag is the block's, so no thread diverges.
+// * s_tile_flags: per 64-row tile of the packed rows [r0, r1) (as s_gemm's blocks tile them) and k-step of 16 folded
+//   columns, 1 when every weight there is +-0, else 0: integer operations on the bits (nonzero_t), no float operation.
 // * s_accumulate<VAR>: per sample k, for the packed rows r of [r0, r1) in order (kept row i = r / C, component c =
 //   r % C): the row phasor of u_k l_i (a = u, b = l), computed once per kept row, then x_re += c t_re - s t_im and
 //   x_im += c t_im + s t_re of component c (dft_s_kernels.inc:137-157). X lives in device memory across the bands.
@@ -35,9 +40,13 @@ constexpr double kSplitter = 134217729.0;  // 2^27 + 1
 constexpr int kTileRows = 6;                // the rows of _pack's micro-panels (dft_s_kernels.hpp kTileRows)
 constexpr int kTile = 64;                   // the edge of s_gemm's output tile
 constexpr int kStep = 16;                   // s_gemm's columns per k-step
+static_assert(kStep == 16, "k_steps shifts by 4");
 
 // The one division of this file, of integers.
 __device__ __forceinline__ long long idiv(long long a, long long b) { return a / b; }
+
+// The k-steps of F folded columns: ceil(F / kStep).
+__device__ __forceinline__ long long k_steps(long long F) { return (F + kStep - 1) >> 4; }
 
 // x = hi + lo exactly (Veltkamp's split, dft_s_kernels.inc:90-94).
 __device__ __forceinline__ void split(double x, double& hi, double& lo) {
@@ -84,7 +93,8 @@ __global__ void __launch_bounds__(256) s_column_phasors(const double* __restrict
     }
 }
 
-// Block (x, y): the samples [64 x, 64 x + 64) of the packed rows [r0 + 64 y, r0 + 64 y + 64), within [r0, r1).
+// Block (x, y): the samples [64 x, 64 x + 64) of the packed rows [r0 + 64 y, r0 + 64 y + 64), within [r0, r1); zero
+// (or null): its row tile's flags at [y k_steps(F) + s], s the k-step.
 template <int EMU>
 __global__ void __launch_bounds__(256) s_gemm(const double* __restrict__ A, long long F, long long r0, long long r1,
                                               const double* __restrict__ B, long long n, double* __restrict__ T,
@@ -105,7 +115,10 @@ __global__ void __launch_bounds__(256) s_gemm(const double* __restrict__ A, long
 #pragma unroll
         for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
     }
-    for (long long f0 = 0; f0 < F; f0 += kStep) {
+    const unsigned char* const skip = zero == nullptr ? nullptr : zero + blockIdx.y * dft_s::k_steps(F);
+    long long s = 0;
+    for (long long f0 = 0; f0 < F; f0 += kStep, ++s) {
+        if (skip != nullptr && skip[s] != 0) continue;  // every product +-0: no element changes (the block's flag)
         const long long left = F - f0;
         const int depth = left < kStep ? (int)left : kStep;
         __syncthreads();
@@ -138,6 +151,28 @@ __global__ void __launch_bounds__(256) s_gemm(const double* __restrict__ A, long
             if (r < r1 && k < n) T[(r - r0) * n + k] = acc[i][j];
         }
     }
+}
+
+// Block (s, y): flags[y gridDim.x + s] for the row tile y of [r0, r1) (its rows r0 + 64 y to r0 + 64 y + 63 below r1)
+// and the k-step s (the folded columns 16 s to 16 s + 15 below F); each thread tests the 4 weights that s_gemm's
+// thread loads, the block's verdict by __syncthreads_or.
+__global__ void __launch_bounds__(256) s_tile_flags(const double* __restrict__ A, long long F, long long r0,
+                                                    long long r1, unsigned char* __restrict__ flags) {
+    using dft_s::kStep;
+    using dft_s::kTile;
+    const int t = threadIdx.x;
+    const long long r = r0 + (long long)blockIdx.y * kTile + (t & 63);
+    const long long panel = dft_s::idiv(r, dft_s::kTileRows), lane = r - panel * dft_s::kTileRows;
+    int nonzero = 0;
+    if (r < r1) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const long long f = (long long)blockIdx.x * kStep + (t >> 6) + 4 * q;
+            if (f < F && nonzero_t(A[(panel * F + f) * dft_s::kTileRows + lane])) nonzero = 1;
+        }
+    }
+    nonzero = __syncthreads_or(nonzero);
+    if (t == 0) flags[(long long)blockIdx.y * gridDim.x + blockIdx.x] = nonzero ? 0 : 1;
 }
 
 // One thread per sample k: T_re and T_im hold the packed rows [r0, r1) (row r at (r - r0) n), X_re and X_im the

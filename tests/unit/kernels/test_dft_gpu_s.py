@@ -135,6 +135,8 @@ CONFIGS = {
 }
 STATS = {"planes", "samples", "mac", "n_b", "band_rows", "var", "emu", "host_s"}
 STATS |= {"device_s", "init_s", "compile_s", "samples_written"}
+STATS |= {"cpu_share", "gpu_rows", "cpu_rows", "cpu_s", "share_rule"}
+STATS |= {"cpu_share_declined", "zero_tiles", "skipped_mac"}
 
 
 # ---------------------------------------------------------------------------------------------- the twin
@@ -226,8 +228,8 @@ class Twin:
     def put(self, array):
         return np.array(array, copy=True)
 
-    def zeros(self, shape):
-        return np.zeros(shape)
+    def zeros(self, shape, dtype=np.float64):
+        return np.zeros(shape, dtype)
 
     def get(self, array):
         return np.array(array, copy=True)
@@ -244,16 +246,38 @@ class Twin:
         self.blocks.append(v.copy())
         return cos_sin(reduced_turns(v[None, :], m_a[:, None]))
 
+    def tile_flags(self, A, F, r0, r1, flags):
+        """In place on ``flags`` (tiles, k-steps), uint8: 1 where every
+        A(r, f) of the 64-row tile of [r0, r1) and the k-step of 16 columns
+        has its bits but the sign zero, else 0."""
+        tiles, n_k = flags.shape
+        assert flags.dtype == np.uint8 and (tiles, n_k) == (
+            -(-(r1 - r0) // 64),
+            -(-F // 16),
+        )
+        r = np.arange(r0, r1)
+        bits = np.ascontiguousarray(A[r // 6, :, r % 6]).view(np.uint64)
+        nonzero = np.zeros((tiles * 64, n_k * 16), bool)
+        nonzero[: r1 - r0, :F] = (bits & np.uint64(0x7FFFFFFFFFFFFFFF)) != 0
+        flags[...] = ~nonzero.reshape(tiles, 64, n_k, 16).any(axis=(1, 3))
+
     def gemm(self, A, B, r0, r1, n, F, emu, flags=None):
         """T (r1 - r0, n): the sequential sum from +0.0 over f of RN(A(r, f)
         B[f][k]), A(r, f) at ``[r // 6, f, r % 6]`` (every EMU mask:
-        ``dmul_emu`` is ``__dmul_rn`` bit for bit)."""
-        assert 0 <= emu <= 15 and flags is None and B.shape == (F, n)
+        ``dmul_emu`` is ``__dmul_rn`` bit for bit); with ``flags``
+        (:meth:`tile_flags`'), a flagged k-step adds nothing to its tile's
+        rows, as ``s_gemm`` skips it."""
+        assert 0 <= emu <= 15 and B.shape == (F, n)
         r = np.arange(r0, r1)
         a = A[r // 6, :, r % 6]  # (r1 - r0, F)
         t = np.zeros((r1 - r0, n))
+        keep = np.ones((r1 - r0, F), bool)
+        if flags is not None:
+            assert flags.shape == (-(-(r1 - r0) // 64), -(-F // 16))
+            keep = flags[(r - r0) // 64][:, np.arange(F) // 16] == 0
         for f in range(F):
-            t = np.add(t, np.multiply(a[:, f : f + 1], B[f][None, :]))
+            k = keep[:, f]
+            t[k] = np.add(t[k], np.multiply(a[k, f : f + 1], B[f][None, :]))
         return t
 
     def accumulate(self, u, l_kept, t_re, t_im, r0, r1, C, x_re, x_im, n, var):
@@ -359,7 +383,7 @@ def _plan(args, kwargs, threads=None, options=None):
     if threads is not None:
         call = call._replace(threads=threads)
     plan = gpu._plan(call)
-    options = options or gpu._options(0, None, "auto", "best")
+    options = options or gpu._options(0, None, "auto", "auto", "best")
     reason, planes = _dft_s.plan(ext, call, plan, options)
     assert reason is None
     return call, plan, planes
@@ -1134,15 +1158,16 @@ def test_the_medium_case(device, reports, record_property):
 # ---------------------------------------------------------------------------------------------- 13. failed launch
 @pytest.mark.parametrize(
     "fail_at, where, written",
-    [(3, (0, 0), 0), (36, (1, 2), 56)],
-    ids=("launch_3", "launch_36"),
+    [(3, (0, 0), 0), (28, (1, 0), 40), (40, (1, 2), 56)],
+    ids=("launch_3", "launch_28_tile_flags", "launch_40"),
 )
 def test_a_failed_launch(device, monkeypatch, reports, fail_at, where, written):
-    """Two planes of 40 samples, blocks of 8 with one band: 5 launches a
-    block. A launch that raises CUDA's error: RuntimeError naming the plane
-    and the block, ``samples_written`` = the samples of the blocks before,
-    which have dft=fast's bytes, the rest untouched; the pool keeps no memory
-    of the call."""
+    """Two planes of 40 samples, blocks of 8 with one band: per plane 2
+    launches of the zero-tile flags (P, Q), then 5 launches a block. A launch
+    that raises CUDA's error: RuntimeError naming the plane and the block,
+    ``samples_written`` = the samples of the blocks before, which have
+    dft=fast's bytes, the rest untouched; the pool keeps no memory of the
+    call."""
     _sizes(monkeypatch, 8, 64)
     make = fc._given(functools.partial(_two_planes, False))
     args, kwargs = make()
@@ -1174,10 +1199,11 @@ def test_a_failed_launch(device, monkeypatch, reports, fail_at, where, written):
 
 # ---------------------------------------------------------------------------------------------- 14. PTX audit
 def _audited():
-    """Every name of :func:`_dft_s._names`: the cos/sin variants 1 and 2 x
-    the EMU masks 0 to 15."""
+    """Every name of :func:`_dft_s._names` (the cos/sin variants 1 and 2 x
+    the EMU masks 0 to 15; ``s_gemm<EMU>`` with its zero-tile skip) and
+    ``s_tile_flags``."""
     names = (n for var in (1, 2) for emu in range(16) for n in _dft_s._names(var, emu))
-    return tuple(dict.fromkeys(names))
+    return tuple(dict.fromkeys((*names, *_dft_s._FLAG_NAMES)))
 
 
 @pytest.mark.parametrize("arch", ptx_audit.ARCHS)
@@ -1185,7 +1211,7 @@ def test_the_kernels_pass_the_ptx_audit(arch):
     """Only ``.rn`` double additions, subtractions and multiplications among
     the float instructions (beside loads, stores and moves), nothing flushed,
     fused, approximate or a sign operation, no conversion."""
-    assert _dft_s._PRELUDE == ptx_audit.DFT_PRELUDES and len(_audited()) == 21
+    assert _dft_s._PRELUDE == ptx_audit.DFT_PRELUDES and len(_audited()) == 22
     ptx = ptx_audit.module_ptx(
         "dft_separable", _audited(), arch, ptx_audit.DFT_PRELUDES
     )
@@ -1314,8 +1340,8 @@ PINS = {
         ),
         (
             "cos, sin = executor.column_phasors(d_v, d_m, n, F, var)",
-            "t_re = executor.gemm(d_p, cos, r0, r1, n, F, emu)",
-            "t_im = executor.gemm(d_q, sin, r0, r1, n, F, emu)",
+            "t_re = executor.gemm(d_p, cos, r0, r1, n, F, emu, f_p)",
+            "t_im = executor.gemm(d_q, sin, r0, r1, n, F, emu, f_q)",
             "executor.accumulate(d_u, d_l, t_re, t_im, r0, r1, C, x_re, x_im, n, var)",
             'd_l = executor.put(np.ascontiguousarray(call.l[layout["rows"]], np.float64))',
         ),
