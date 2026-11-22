@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "pocketfft_plans.hpp"
+#include "strict_fp.hpp"  // every unit of the fast modules (test_strict_fp)
 
 namespace aspdev {
 
