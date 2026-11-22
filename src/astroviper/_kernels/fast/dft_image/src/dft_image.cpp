@@ -409,33 +409,45 @@ inline bool same_words(const double* a, const double* b, i64 n_samples, i64 samp
 // samples, each sample's words read once: bit p of nonzero is set when
 // polarization p has a stored word that is not +-0 (all_zero is false), bit
 // 8 p + q of differ (q < p) when p and q have a pair of unequal words
-// (same_words is false). The pass ends once every bit is set.
+// (same_words is false). Per polarization the OR of its words without their
+// sign bits, per pair the OR of the XOR of their words: either is non-zero
+// exactly when such a word exists. The pass ends, at a multiple of 64
+// samples, once every OR is non-zero.
 template <int NPol, int Components>
 void relations(const double* values, i64 n_samples, std::uint64_t& nonzero,
                std::uint64_t& differ) {
-    constexpr std::uint64_t kAllNonzero = (std::uint64_t{1} << NPol) - 1;
-    std::uint64_t all_differ = 0;
-    for (int p = 0; p < NPol; ++p) {
-        for (int q = 0; q < p; ++q) all_differ |= std::uint64_t{1} << (8 * p + q);
-    }
-    nonzero = 0;
-    differ = 0;
-    for (i64 k = 0; k < n_samples; ++k) {
-        std::uint64_t word[NPol * Components];
-        std::memcpy(word, values + k * NPol * Components, sizeof word);
-        for (int p = 0; p < NPol; ++p) {
-            for (int i = 0; i < Components; ++i) {
-                nonzero |= std::uint64_t{(word[p * Components + i] & 0x7fffffffffffffffULL) != 0}
-                           << p;
-            }
-            for (int q = 0; q < p; ++q) {
+    constexpr int kWords = NPol * Components;
+    constexpr int kPairs = NPol * (NPol - 1) / 2;
+    std::uint64_t own[NPol] = {};
+    std::uint64_t pair[kPairs > 0 ? kPairs : 1] = {};
+    for (i64 k0 = 0; k0 < n_samples; k0 += 64) {
+        const i64 k1 = std::min(n_samples, k0 + 64);
+        for (i64 k = k0; k < k1; ++k) {
+            std::uint64_t word[kWords];
+            std::memcpy(word, values + k * kWords, sizeof word);
+            int at = 0;
+            for (int p = 0; p < NPol; ++p) {
                 for (int i = 0; i < Components; ++i) {
-                    differ |= std::uint64_t{word[p * Components + i] != word[q * Components + i]}
-                              << (8 * p + q);
+                    own[p] |= word[p * Components + i] & 0x7fffffffffffffffULL;
+                }
+                for (int q = 0; q < p; ++q, ++at) {
+                    for (int i = 0; i < Components; ++i) {
+                        pair[at] |= word[p * Components + i] ^ word[q * Components + i];
+                    }
                 }
             }
         }
-        if (nonzero == kAllNonzero && differ == all_differ) return;
+        bool known = true;
+        for (int p = 0; p < NPol; ++p) known = known && own[p] != 0;
+        for (int at = 0; at < kPairs; ++at) known = known && pair[at] != 0;
+        if (known) break;
+    }
+    nonzero = 0;
+    differ = 0;
+    int at = 0;
+    for (int p = 0; p < NPol; ++p) {
+        nonzero |= std::uint64_t{own[p] != 0} << p;
+        for (int q = 0; q < p; ++q, ++at) differ |= std::uint64_t{pair[at] != 0} << (8 * p + q);
     }
 }
 
