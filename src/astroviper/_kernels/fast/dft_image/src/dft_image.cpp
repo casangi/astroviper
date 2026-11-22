@@ -378,17 +378,6 @@ void find_chains(const Call& call, const i64* plane_start, const double* values,
     }
 }
 
-// add_to_pixel of the reference (cpp:178-187) at any alignment: the values
-// narrowed to the image's part type, then added part by part.
-template <typename Scalar, int Parts>
-inline void add_pixel(unsigned char* pixel, double re, double im) {
-    Scalar x[Parts];
-    std::memcpy(x, pixel, sizeof x);
-    x[0] += static_cast<Scalar>(re);
-    if constexpr (Parts == 2) x[1] += static_cast<Scalar>(im);
-    std::memcpy(pixel, x, sizeof x);
-}
-
 // The padded column grid of the whole call (FD 3.2.2): each reference column
 // tile's columns as vectors of 4 consecutive columns, its last vector padded
 // with the tile's last column (padded lanes are computed, never written), so
@@ -498,38 +487,53 @@ struct Scratch {
 // for every visibility polarization p in order, every pixel of image
 // polarization pol_map[p] of the unit gets n times the sums of p's chain
 // added, narrowed to the image's parts; a polarization without a chain gets
-// n times its sums +0 added (the reference's write of its +0 sums).
+// n times its sums +0 added (the reference's write of its +0 sums). Within a
+// reference column tile the range's vectors hold consecutive columns, so the
+// sums of column c of a run of them are at 4 (its first vector's place in the
+// range) + c: each run is written as one contiguous loop, each pixel by
+// add_to_pixel of the reference (cpp:178-187) at any alignment: the values
+// narrowed to the image's part type, then added part by part.
+template <typename Scalar, int Parts>
+inline void write_columns(unsigned char* out, const double* n, const double* sum_re,
+                          const double* sum_im, i64 columns) {
+    constexpr std::size_t kSize = Parts * sizeof(Scalar);
+    for (i64 c = 0; c < columns; ++c) {
+        Scalar x[Parts];
+        std::memcpy(x, out + c * static_cast<i64>(kSize), kSize);
+        x[0] += static_cast<Scalar>(n[c] * (sum_re == nullptr ? 0.0 : sum_re[c]));
+        if constexpr (Parts == 2) {
+            x[1] += static_cast<Scalar>(n[c] * (sum_im == nullptr ? 0.0 : sum_im[c]));
+        }
+        std::memcpy(out + c * static_cast<i64>(kSize), x, kSize);
+    }
+}
+
 template <typename Scalar, int Parts>
 void write_unit(const Call& call, const Grid& g, const Unit& unit, const Range& range,
                 const i64* pol_chain, const double* acc_re, const double* acc_im,
                 const double* n) {
-    constexpr std::size_t kSize = Parts * sizeof(Scalar);
+    constexpr i64 kSize = Parts * sizeof(Scalar);
     const i64 n_pixels = call.n_l * call.n_m;
     const i64 rows = unit.row_end - unit.row_begin;
     const i64 stride = 4 * (range.end - range.begin);
     auto* image = static_cast<unsigned char*>(call.image);
     for (i64 p = 0; p < call.n_pol; ++p) {
         const i64 chain = pol_chain[p];
-        unsigned char* out =
-            image + (unit.plane * call.m_pol + call.pol_map[p]) * n_pixels * static_cast<i64>(kSize);
+        unsigned char* out = image + (unit.plane * call.m_pol + call.pol_map[p]) * n_pixels * kSize;
         for (i64 r = 0; r < rows; ++r) {
             const i64 row = (unit.row_begin + r) * call.n_m;
             const double* sum_re = chain < 0 ? nullptr : acc_re + (chain * rows + r) * stride;
             const double* sum_im =
                 Parts == 2 && chain >= 0 ? acc_im + (chain * rows + r) * stride : nullptr;
-            for (i64 q = 0; q < range.end - range.begin; ++q) {
-                const i64 vector = range.begin + q;
-                for (i64 lane = 0; lane < g.lanes[vector]; ++lane) {
-                    const i64 pixel = row + g.column[vector] + lane;
-                    const double acc_re_value = chain < 0 ? 0.0 : sum_re[4 * q + lane];
-                    const double re = n[pixel] * acc_re_value;
-                    double im = 0.0;
-                    if constexpr (Parts == 2) {
-                        const double acc_im_value = chain < 0 ? 0.0 : sum_im[4 * q + lane];
-                        im = n[pixel] * acc_im_value;
-                    }
-                    add_pixel<Scalar, Parts>(out + pixel * static_cast<i64>(kSize), re, im);
-                }
+            for (i64 q = range.begin; q < range.end;) {
+                const i64 q_end = std::min(range.end, g.first[g.tile[q] + 1]);
+                const i64 column = g.column[q];
+                const i64 columns = g.column[q_end - 1] + g.lanes[q_end - 1] - column;
+                const i64 at = 4 * (q - range.begin);
+                write_columns<Scalar, Parts>(out + (row + column) * kSize, n + row + column,
+                                             sum_re == nullptr ? nullptr : sum_re + at,
+                                             sum_im == nullptr ? nullptr : sum_im + at, columns);
+                q = q_end;
             }
         }
     }
