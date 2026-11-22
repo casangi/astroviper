@@ -447,17 +447,37 @@ std::vector<Range> column_ranges(const Grid& g, i64 column_tiles, i64 band_rows,
     return ranges;
 }
 
-// The rows of a band (FD 3.2.2, tuned on the S1.3 probe): knobs.band_rows, or
-// ceil(2 workers / planes) bands per plane of n_l rows, rounded up to a
-// multiple of 4 and clamped to 4 .. kProductionBandRows rows, workers being
-// the threads that the call asks for.
-i64 band_rows(const Knobs& knobs, int threads, i64 planes, i64 n_l) {
+// The rows of a band (FD 3.2.2, tuned on the S1.3 and review probes):
+// knobs.band_rows, or the n_l rows of a plane in ceil(n_l /
+// kProductionBandRows) equal bands, rounded up to a multiple of 4 rows (at
+// most kProductionBandRows), whatever the threads: every unit forms the
+// phasors of its rows and columns again for every sample block, so more
+// work units come from narrower column ranges (column_vectors below), never
+// from shorter bands (l9/r1/band_probe_1.json: 4-row bands took x1.3-x2.2
+// the time of 32-row bands with half-tile ranges at 24 threads).
+i64 band_rows(const Knobs& knobs, i64 n_l) {
     if (knobs.band_rows > 0) return knobs.band_rows;
-    const i64 workers =
-        dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
-    const i64 bands = (2 * workers + planes - 1) / planes;
+    const i64 bands = (n_l + kProductionBandRows - 1) / kProductionBandRows;
     const i64 rows = ((n_l + bands - 1) / bands + 3) / 4 * 4;
     return std::clamp<i64>(rows, 4, kProductionBandRows);
+}
+
+// The vectors of a column range (FD 3.2.2): knobs.column_vectors, or 0
+// (column_ranges' ranges of whole reference column tiles) when those give
+// the planes with samples at least 2 units per worker, workers being the
+// threads that the call asks for; else half the widest reference column
+// tile's vectors (rounded up), so that every tile is cut into two ranges.
+i64 column_vectors(const Knobs& knobs, int threads, i64 planes, i64 n_l, i64 band,
+                   const Grid& g, i64 column_tiles) {
+    if (knobs.column_vectors > 0) return knobs.column_vectors;
+    const i64 workers =
+        dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
+    const i64 bands = (n_l + band - 1) / band;
+    const i64 whole_tiles = static_cast<i64>(column_ranges(g, column_tiles, band, 0).size());
+    if (planes * bands * whole_tiles >= 2 * workers) return 0;
+    i64 widest = 1;
+    for (i64 ct = 0; ct < column_tiles; ++ct) widest = std::max(widest, g.first[ct + 1] - g.first[ct]);
+    return (widest + 1) / 2;
 }
 
 // One unit of engine IR (FD 3.2.2): a plane with samples, a band of rows
@@ -581,9 +601,11 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         chains.chain_pol.resize(static_cast<std::size_t>(planes * call.n_pol));
         chains.pol_chain.resize(chains.chain_pol.size());
         if (d.planes_with_samples > 0 && part.row_end > part.row_begin) {
-            band = band_rows(knobs, call.threads, d.planes_with_samples, call.n_l);
+            band = band_rows(knobs, call.n_l);
             g = grid(tiles, call.n_m);
-            ranges = column_ranges(g, tiles.column_tiles, band, knobs.column_vectors);
+            ranges = column_ranges(g, tiles.column_tiles, band,
+                                   column_vectors(knobs, call.threads, d.planes_with_samples,
+                                                  call.n_l, band, g, tiles.column_tiles));
             for (i64 plane = 0; plane < planes; ++plane) {
                 if (plane_start[plane + 1] == plane_start[plane]) continue;
                 for (i64 b = part.row_begin / band * band; b < part.row_end; b += band) {

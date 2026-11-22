@@ -290,8 +290,9 @@ def _image(
 
     band_rows : int
         Rows per band, a multiple of 4 from 4 to 64 (bands start on a
-        reference tile's first row); 0: ceil(2 workers / planes) bands per
-        plane, rounded up to a multiple of 4 rows within 4 .. 32.
+        reference tile's first row); 0: the rows in ceil(n_l / 32) equal
+        bands, rounded up to a multiple of 4 rows within 4 .. 32, whatever
+        the threads.
     block : int
         Samples per block, 1 .. 64; 0: 64.
     share_chains : bool
@@ -305,8 +306,9 @@ def _image(
         tile's boundary (so ``c_tile=6`` cuts a 64-column grid, one reference
         tile of 16 vectors, into ranges of 6, 6 and 4 vectors); 0: ranges of
         whole reference column tiles of at most min(256, 4096 / band rows)
-        padded columns (at least one tile). Stage 2 gives the name to engine
-        XA's C tile.
+        padded columns (at least one tile) when they give the planes with
+        samples at least 2 units per worker, else every reference column
+        tile in two ranges. Stage 2 gives the name to engine XA's C tile.
     core : str
         How the w term is evaluated on the reference's small-angle tiles:
         ``"auto"``, the reduction-free core of ``cos_sin_of_turns`` (there

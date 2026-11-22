@@ -117,8 +117,9 @@ enum class Core { automatic, full };
 // defaults are the production rule.
 struct Knobs {
     // Rows per band, a multiple of 4 from 4 to 64; 0: the production rule,
-    // ceil(2 workers / planes) bands per plane rounded up to a multiple of 4
-    // rows, clamped to 4 .. kProductionBandRows rows.
+    // the n_l rows in ceil(n_l / kProductionBandRows) equal bands, rounded
+    // up to a multiple of 4 rows (4 .. kProductionBandRows), whatever the
+    // threads.
     i64 band_rows = 0;
     // Samples per block, 1 .. kMaxBlock; 0: kMaxBlock.
     i64 block = 0;
@@ -131,7 +132,10 @@ struct Knobs {
     // Vectors of 4 columns per column range, 1 .. kMaxColumnVectors, the
     // ranges also cut at every reference column tile's boundary; 0: the
     // production rule, ranges of whole reference column tiles holding at
-    // most min(256, 4096 / band rows) padded columns (at least one tile).
+    // most min(256, 4096 / band rows) padded columns (at least one tile)
+    // when they give the planes with samples at least 2 units per worker,
+    // else every reference column tile in two ranges (half the widest
+    // tile's vectors, rounded up).
     i64 column_vectors = 0;
     Core core = Core::automatic;
 };
@@ -141,7 +145,8 @@ constexpr i64 kMaxBlock = 64;
 constexpr i64 kMaxColumnVectors = 64;
 constexpr i64 kMaxBandRows = 64;
 // The most rows of a production band (the S1.3 probe: 32-row bands beat
-// 56 and 64 at one thread, 16-row bands beat 12 at six).
+// 56 and 64 at one thread; the review probe, l9/r1/band_probe_1.json: with
+// half-tile column ranges they beat 4- to 16-row bands at 6, 12 and 24).
 constexpr i64 kProductionBandRows = 32;
 
 // Decides the path of a call and, unless it declines, writes the
