@@ -395,6 +395,11 @@ CHAIN_CASES = {
     "chains_three": [[0, 1, 0, 2]],
     "pols_equal": [[0, 1, 2, 0]],
     "pols_equal_but_last": [[0, 1, 2, 3]],  # L10's: equal on all samples but the last
+    # 3 = 0 in re only; XY's re and YX's im +-0 on every sample, not their other part
+    "chains_re_equal_im_differs": [[0, 1, 2, 3]],
+    "chains_re_equal_im_differs_float64": [[0, 1, 2, 3]],
+    "chains_one_part_zero": [[0, 1, 2, 3]],
+    "chains_one_part_zero_complex64": [[0, 1, 2, 3]],
 }
 
 
