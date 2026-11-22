@@ -197,6 +197,13 @@ _GPU_PATH_FACTOR = {
     "dft_image": (1.0, 0.51, 0.56),
     "dft_image_uv_sampling": (1.0, 0.15, 0.15),
 }
+#: The GPU's estimated time of a call beyond its terms at the rates above:
+#: seconds per call and per row of uvw (the fast imager's passes, the host's
+#: geometry and write, the launches' fixed costs); and the fill rule's
+#: factor: above the floor, IR runs a call whose GPU estimate exceeds this
+#: factor times IR's (performance only, B2 recalibrates them).
+_GPU_HOST_S = (0.01, 0.25e-6)
+_FILL_FACTOR = 0.8
 #: IR's rate per CPU thread (terms/s) by path, for each value that the fast
 #: imager's measured ``RATES`` lacks (``{"I": {entry: (path 0, path 1, path
 #: 2)}}``, one thread's terms/s; L9 S1 measured all six, so this table is
@@ -601,7 +608,8 @@ def _seconds(call, samples, rates):
     call's threads) at ``rates`` (:func:`_rates`): routing only."""
     terms = samples * call.shape[3] * call.shape[4]
     rows = math.prod(call["uvw"].shape[:2])
-    return 0.01 + 0.25e-6 * rows + terms / rates[0], terms / rates[1]
+    host, per_row = _GPU_HOST_S
+    return host + per_row * rows + terms / rates[0], terms / rates[1]
 
 
 def _route(fast, call, info, options):
@@ -617,7 +625,7 @@ def _route(fast, call, info, options):
     if options.min_size:
         code = _dominant_code(call, call.geometry[2])
         gpu, cpu = _seconds(call, samples, _rates(fast, call, code))
-        if gpu > 0.8 * cpu:
+        if gpu > _FILL_FACTOR * cpu:
             return FILL
     return None
 

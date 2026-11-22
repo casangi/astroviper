@@ -74,8 +74,9 @@ exceptions for every call that the shared predicate
   CPU band through ``_image_part(rows=(r_s, n_l), write_normalization=False,
   engine="I")`` and equal the unshared call and IR bit for bit, also at
   ``_cpu_isa="generic"`` and threads {1, 6, 0}; ``"auto"`` shares by the
-  rates (patched) and their calibration; the rule's bounds (f = 0.1, 0.9,
-  parts of 0.2 s, whole tiles with one on each side) and the calibration by
+  rates (patched) and their calibration; the rule's bounds (f at the ends
+  of ``_SHARE_BOUNDS``, parts of 0.2 s, whole tiles with one on each side;
+  the fill rule at ``_FILL_FACTOR``) and the calibration by
   a shared call's walls; a CPU band that declines or raises gives
   ``RuntimeError`` after the GPU part, with ``planes_written`` and the note.
 * **No CUDA below the floor** (GD 10): in a fresh interpreter, floor-routed
@@ -1173,12 +1174,17 @@ def test_the_floor_of_the_terms(request, fast, monkeypatch, delta):
 
 @pytest.mark.parametrize(
     "t_gpu, path",
-    [(np.nextafter(0.8, 0.0), "gpu"), (0.8, "gpu"), (np.nextafter(0.8, 1.0), "fill")],
+    [
+        (np.nextafter(gpu._FILL_FACTOR, 0.0), "gpu"),
+        (gpu._FILL_FACTOR, "gpu"),
+        (np.nextafter(gpu._FILL_FACTOR, np.inf), "fill"),
+    ],
 )
-def test_the_fill_rule_at_four_fifths_of_the_cpu_time(
+def test_the_fill_rule_at_its_factor_of_the_cpu_time(
     request, fast, monkeypatch, t_gpu, path
 ):
-    """t_gpu > 0.8 t_cpu: IR (``fill``), with the floor above 0 (here 1)."""
+    """t_gpu > _FILL_FACTOR t_cpu: IR (``fill``), with the floor above 0 (here
+    1) and t_cpu = 1."""
     if path == "gpu":
         request.getfixturevalue("device")
     estimates = []
@@ -1367,8 +1373,9 @@ def test_the_estimates_take_irs_rates_at_the_calls_threads(threads):
             (4.0e9, 2.0e9, 1.0e9)[code] * used,
         )
     rows = case.values["uvw"].shape[0] * case.values["uvw"].shape[1]
+    host, per_row = gpu._GPU_HOST_S
     assert gpu._seconds(call, 50, (1.0e6, 2.0e6)) == (
-        0.01 + 0.25e-6 * rows + 50 * 120 / 1.0e6,
+        host + per_row * rows + 50 * 120 / 1.0e6,
         50 * 120 / 2.0e6,
     )
 
@@ -1404,15 +1411,23 @@ def _step(rates, side, predicate):
     raise AssertionError("no such rates")
 
 
-def test_auto_shares_between_a_tenth_and_nine_tenths_on_the_cpu():
-    """f in [0.1, 0.9], both bounds included (40 rows: 10 tiles; parts of
-    100 s)."""
-    low, high = (9.0, 1.0), (1.0, 9.0)
-    assert _f(low) == 0.1 and _f(high) == 0.9
-    assert _auto(40, 1e3, low) == 36  # the GPU's 0.9 of 10 tiles
-    assert _auto(40, 1e3, high) == 4  # its 1 - 0.9 = 0.0999...: 1 tile
-    below = _step(low, 0, lambda f: f < 0.1)
-    above = _step(high, 1, lambda f: f > 0.9)
+def _at(f):
+    """``(R_gpu, R_cpu)`` whose CPU fraction is ``f`` exactly."""
+    rates = (1.0 - f, f)
+    assert _f(rates) == f
+    return rates
+
+
+def test_auto_shares_within_its_bounds_on_the_cpu():
+    """f in ``_SHARE_BOUNDS`` (low, high), both bounds included (40 rows: 10
+    tiles; parts of 1,000 s); the GPU takes its 1 - f in whole tiles."""
+    b0, b1 = gpu._SHARE_BOUNDS
+    assert 0.0 < b0 < 0.5 < b1 < 1.0
+    low, high = _at(b0), _at(b1)
+    assert _auto(40, 1e3, low) == gpu._tile_rows(1.0 - b0, 40) > 4
+    assert _auto(40, 1e3, high) == gpu._tile_rows(1.0 - b1, 40) == 4  # 1 tile
+    below = _step(low, 0, lambda f: f < b0)
+    above = _step(high, 1, lambda f: f > b1)
     assert _auto(40, 1e3, below) == 40 and _auto(40, 1e3, above) == 40
     assert _auto(40, 1e3, (1.0, 1.0)) == 20
 
@@ -1445,7 +1460,7 @@ def test_auto_needs_parts_of_at_least_a_fifth_of_a_second(rates, r_s, short):
         (20, (1.0, 1.0), 8),  # 1/2 of 5 tiles: 2.5 -> 2 (ties to even)
         (13, (3.0, 1.0), 12),  # 3/4 of 4 tiles: the CPU has the last row only
         (5, (1.0, 1.0), 4),  # 1/2 of 2 tiles: the CPU has row 4 only
-        (8, (9.0, 1.0), 8),  # 0.9 of 2 tiles: 1.8 -> 2, none left to the CPU
+        (8, (4.0, 1.0), 8),  # 0.8 of 2 tiles: 1.6 -> 2, none left to the CPU
         (8, (1.0, 9.0), 8),  # 0.1 of 2 tiles: 0.2 -> 0, none to the GPU
         (4, (1.0, 1.0), 4),  # one tile: never shared
     ],
