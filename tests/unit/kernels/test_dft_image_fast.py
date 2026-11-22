@@ -640,6 +640,47 @@ def test_a_declined_call_is_the_reference(name, isa):
         assert _same_bits(got[1], expected[1]) and _same_bits(got[2], expected[2])
 
 
+def _range_and_values(entry, values_first):
+    """The decline base of ``entry`` (at frequency c) failing both domain
+    checks on different samples: an infinite weight on the first sample and
+    (|u| + |v|) + |w| = 2^50 on the last row, or the other way round."""
+    first, last = (0, 0), (2, 3)
+    values, row = (first, last) if values_first else (last, first)
+    make = cases._with(
+        uvw=cases._at(row, (2.0**49, 2.0**48, 2.0**48)),
+        frequency_coord=np.full(2, cases.C),
+        weight=cases._at((*values, 0, 0), np.inf),
+    )
+    return make(cases.decline_base(entry))
+
+
+@pytest.mark.parametrize(
+    "entry, values_first",
+    [(cases.IMAGE, True), (cases.IMAGE, False), (cases.UV, True)],
+)
+def test_a_call_failing_the_range_and_the_values_is_a_range_decline(
+    entry, values_first
+):
+    """The predicate's order (args, overlap, empty, range, values): a call
+    whose samples fail both the range and the values check, in either order
+    of the samples, is declined for ``"range"`` (the scan keeps checking the
+    range after a values failure), writes nothing, and the entry gives the
+    reference's result."""
+    call = _range_and_values(entry, values_first)
+    assert call.reason() == cases.RANGE
+    before = _outputs(call)
+    with np.errstate(all="ignore"):
+        for engine in ("auto", "I"):
+            path, info = ext.decide(call.entry, call.args, call.kwargs, engine)
+            assert (path, info["reason"]) == ("declined", cases.RANGE), engine
+    for array, initial in zip(_outputs(call), before, strict=True):
+        assert _same_bits(array, initial)
+    expected = _outcome(call, getattr(reference, entry))
+    got = _outcome(_range_and_values(entry, values_first), fast.bind(entry))
+    assert got[0] == expected[0] == "runs"
+    assert _same_bits(got[1], expected[1]) and _same_bits(got[2], expected[2])
+
+
 N_M_ZERO = """
 import sys
 from astroviper._kernels.fast import dft_image as fast
