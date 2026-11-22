@@ -54,7 +54,7 @@ the integer pipe), ``_share`` (``"auto"``, ``"off"`` or the GPU's fraction of
 the rows in [0, 1]: the last rows, in whole 4-row tiles, run on the CPU
 meanwhile, by IR with the whole call's tiling; ``"auto"`` shares when the
 CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
-[0.1, 0.9] and each part takes at least 0.2 s, the rates being the GPU's
+[0.2, 0.9] and each part takes at least 0.2 s, the rates being the GPU's
 estimate and the fast imager's ``RATES`` per core, both scaled by the walls
 of the last shared call), ``_fail_plane`` (k: the k-th plane with samples, 1 the first,
 fails at its first launch), ``_cpu_isa`` (``"best"`` or ``"generic"``: the
@@ -135,6 +135,10 @@ GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 #: The small-angle mode this build evaluates, as the fast imager names it.
 BUILT_MODE = "P"
 #: The default of ``gpu_min_size``, in terms (kept samples x image pixels).
+#: Kept by B2 (M, RTX 3090, eval/phase4/impl/l10/bench_b2_1.json): at one
+#: thread the GPU wins from about 4e6 terms (64^2 and up, small-angle and
+#: full-phase terms), by 1 to 30 ms a call below 2e7, less than its first use
+#: costs a process (CUDA, the kernels' load); at 32^2 it loses up to 4e8.
 DEFAULT_MIN_SIZE = 20_000_000
 #: The reasons of a routed call (and ``_runtime.DEVICE_BUSY``): below the
 #: floor, not faster on the GPU, beyond the device memory it may use, and the
@@ -185,25 +189,34 @@ _PHASOR_BYTES = 1 << 26
 _THREADS = 64  # per block of the pixel kernel (its __launch_bounds__)
 _THREADS_AUX = 256
 
-#: The GPU's measured rate (terms/s) on the memo A2 calls with w = 0 by band
-#: pixels (RTX 3090; dft_image with 4 chains, the uv sampling with 1), and the
-#: factors of the paths 1 (core) and 2 (full phase): performance only (B2
-#: recalibrates them).
+#: The GPU's rate (terms/s) with w = 0 by band pixels, and the factors of the
+#: paths 1 (core) and 2 (full phase): performance only. Measured by B2 (M,
+#: RTX 3090, eval/phase4/impl/l10/bench_b2_1.json, fits bench_fit_b2_1.json):
+#: the memo A2 store's first times (up to 400,029 rows, at most 3e10 terms)
+#: on 32^2 to 512^2 images, variant "auto"; each rate the largest call's terms
+#: over its device seconds, dft_image with 4 chains (one chain runs x1.3 to
+#: x2.7 faster), the uv sampling with 1; each factor the median over the six
+#: sizes of the path's rate over path 0's.
 _GPU_FILL = {
-    "dft_image": ((1024, 0.90e9), (4096, 3.63e9), (16384, 5.20e9), (25600, 8.11e9), (262144, 10.39e9)),
-    "dft_image_uv_sampling": ((1024, 2.69e9), (4096, 9.97e9), (16384, 31.5e9), (25600, 42.0e9), (262144, 50.1e9)),
+    "dft_image": ((1024, 0.446e9), (4096, 1.77e9), (16384, 6.02e9), (25600, 7.96e9), (65536, 8.04e9), (262144, 10.03e9)),
+    "dft_image_uv_sampling": ((1024, 1.96e9), (4096, 6.88e9), (16384, 24.3e9), (25600, 38.5e9), (65536, 40.3e9), (262144, 50.1e9)),
 }  # fmt: skip
 _GPU_PATH_FACTOR = {
-    "dft_image": (1.0, 0.51, 0.56),
-    "dft_image_uv_sampling": (1.0, 0.15, 0.15),
+    "dft_image": (1.0, 0.52, 0.55),
+    "dft_image_uv_sampling": (1.0, 0.18, 0.19),
 }
 #: The GPU's estimated time of a call beyond its terms at the rates above:
 #: seconds per call and per row of uvw (the fast imager's passes, the host's
 #: geometry and write, the launches' fixed costs); and the fill rule's
 #: factor: above the floor, IR runs a call whose GPU estimate exceeds this
-#: factor times IR's (performance only, B2 recalibrates them).
-_GPU_HOST_S = (0.01, 0.25e-6)
-_FILL_FACTOR = 0.8
+#: factor times IR's. Performance only; B2 (M, as above): wall - terms / rate
+#: = 6.5 ms + 0.161 us a row (least squares, 69 dft_image calls; 5.1 ms +
+#: 0.024 us for the uv sampling); IR's estimate at T = 6 is x0.80 its wall
+#: (the threads scale less than T); on the 156 calls of at least 2e7 terms
+#: at T = 1 and 6 (38.3 s at the faster arm of each) the rule loses 2.66 s
+#: at a factor of 0.8, 1.04 s at 1.25 and 0.67 s at 1.5 (two 32^2 calls).
+_GPU_HOST_S = (0.006, 0.16e-6)
+_FILL_FACTOR = 1.25
 #: IR's rate per CPU thread (terms/s) by path, for each value that the fast
 #: imager's measured ``RATES`` lacks (``{"I": {entry: (path 0, path 1, path
 #: 2)}}``, one thread's terms/s; L9 S1 measured all six, so this table is
@@ -213,12 +226,18 @@ _CPU_RATE = {
     "dft_image_uv_sampling": (1.82e9, 0.4e9, 0.37e9),
 }
 #: The "auto" share (GD §5.3): the CPU's fraction of the call's rates within
-#: these bounds, and each part at least this many seconds at its rate.
-_SHARE_BOUNDS = (0.1, 0.9)
+#: these bounds, and each part at least this many seconds at its rate. B2
+#: (M, as above, memo A2 160^2): at T = 1 (f 0.11-0.13) a band gains 0.3-0.6 %,
+#: so the lower bound is 0.2; at T = 6 "auto" gains 23 % (w zeroed) and 26 %
+#: (true w), within 1 % of the best forced fraction.
+_SHARE_BOUNDS = (0.2, 0.9)
 _SHARE_MIN_S = 0.2
-#: The EMU mask of the "auto" variant by the call's dominant path (GD §7.5, J
-#: B): dft_image, below and from 2^16 band pixels; the uv sampling uses none.
-_AUTO_EMU = {0: (3, 6), 1: (7, 7), 2: (6, 6)}
+#: The EMU mask of the "auto" variant by the call's dominant path (GD §7.5):
+#: dft_image, below and from 2^16 band pixels; the uv sampling uses none. B2
+#: (M, as above): path 0 best 3 at 160^2 and 6 at 512^2; path 1 (core) 7 at
+#: 160^2 (3 at 128^2, 0 at 64^2) and 8 at 256^2 and 512^2 (7 there x1.08,
+#: x1.02); path 2 6 or 7 (within 1 %).
+_AUTO_EMU = {0: (3, 6), 1: (7, 8), 2: (6, 6)}
 #: Compute capabilities with a full-rate FP64 unit (no integer-pipe products).
 _FULL_RATE_FP64 = {"60", "70", "80", "90", "100"}
 _VARIANT = re.compile(r"g([12])(?:,emu([0-9]|1[0-5]))?")
