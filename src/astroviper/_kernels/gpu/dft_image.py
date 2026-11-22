@@ -585,7 +585,7 @@ def _dominant_code(call, tile_max):
     frequency = np.asarray(call["frequency_coord"])
     scale = float(np.max(np.abs(frequency), initial=0.0)) / _SPEED_OF_LIGHT
     largest = float(np.max(tile_max, initial=0.0))
-    with np.errstate(invalid="ignore", over="ignore"):
+    with np.errstate(all="ignore"):  # the caller's error state is not IR's
         small = np.abs(_TWO_PI * w * scale) * largest <= _TILE_TEST
     return 1 if 2 * int(np.count_nonzero(small & (w != 0.0))) >= w.size - zero else 2
 
@@ -794,16 +794,19 @@ def _geometry(l, m):
     """``(n, n - 1, tile_max)`` as the reference forms them: per pixel
     r2 = l l + m m, n = sqrt(1 - r2), n - 1 = -r2 / (1 + n) (``direction_n``),
     and per reference tile (4 rows x ceil(n_m / ceil(n_m / 64)) columns, in
-    row-tile, column-tile order) the max |n - 1| (exact in any order)."""
+    row-tile, column-tile order) the max |n - 1| (exact in any order). Under
+    no NumPy error state but its own (IEEE's results, as IR's C++ forms
+    them, whatever the caller's ``np.errstate``)."""
     l = np.array(l, np.float64)
     m = np.array(m, np.float64)
-    r2 = (l * l)[:, None] + (m * m)[None, :]
-    n = np.subtract(1.0, r2)
-    np.sqrt(n, out=n)
-    one_plus_n = np.add(1.0, n)
-    nm1 = np.negative(r2, out=r2)  # in place: three arrays of 8 bytes a pixel at most
-    np.divide(nm1, one_plus_n, out=nm1)
-    del one_plus_n
+    with np.errstate(all="ignore"):
+        r2 = (l * l)[:, None] + (m * m)[None, :]
+        n = np.subtract(1.0, r2)
+        np.sqrt(n, out=n)
+        one_plus_n = np.add(1.0, n)
+        nm1 = np.negative(r2, out=r2)  # in place: 3 arrays of 8 bytes a pixel at most
+        np.divide(nm1, one_plus_n, out=nm1)
+        del one_plus_n
     n_ct, tc = _column_tiles(m.size)
     n_rt = -(-l.size // 4)
     padded = np.zeros((4 * n_rt, n_ct * tc))
@@ -1178,9 +1181,10 @@ def _write(target, pol_map, chain_of, sums, n, band_rows):
     arithmetic with the pixel first; acc = +0 for a polarization without a
     chain (n +0 = +0). Band by band of ``band_rows`` rows, so that its
     temporaries are 12 bytes a band pixel; each pixel still takes the
-    polarizations in order."""
+    polarizations in order. Under no NumPy error state but its own (IR's C++
+    reads none: the caller's ``np.errstate`` raises nothing here)."""
     rows = n.shape[0]
-    with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(all="ignore"):
         for r0 in range(0, rows, band_rows):
             r1 = min(rows, r0 + band_rows)
             for p, q in enumerate(pol_map):

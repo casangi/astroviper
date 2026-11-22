@@ -682,6 +682,87 @@ def test_a_memo_shaped_call_is_ir_bit_for_bit(device, fast):
     assert (paths[1:] > 0).all()  # small-angle and full-phase terms
 
 
+# ---------------------------------------------------------------------------------------------- host arithmetic (NumPy)
+def _write_inputs(dtype):
+    """A target of 3 polarizations x 6 x 5 pixels of ``dtype`` with special
+    priors, a non-injective map with a polarization without a chain, and
+    sums whose n acc overflows, underflows and is subnormal in float32."""
+    rng = np.random.default_rng(20261122)
+    target = rng.standard_normal((3, 6, 5)).astype(dtype)
+    if target.dtype.kind == "c":
+        target += 1j * rng.standard_normal((3, 6, 5)).astype(dtype)
+    flat = target.reshape(-1)
+    flat[:6] = [np.nan, np.inf, -np.inf, -0.0, 1e-40, 3e38]
+    sums = rng.standard_normal((2, 2, 6, 5))
+    sums[0, 0, 0] = [1e300, -1e300, 1e-300, 5e-324, -0.0]
+    sums[1, 1, 1] = [3.5e38, 1e-46, -1e-45, 1e-39, 1e-310]
+    n = np.sqrt(1.0 - rng.uniform(0.0, 0.5, (6, 5)))
+    return target, [0, 2, 0, 1], [0, 1, -1, 0], sums, n
+
+
+def _host_inputs():
+    """Inputs of the GPU path's host part that raise under
+    ``np.errstate(all="raise")``: ``_geometry``'s subnormal squares,
+    ``_dominant_code``'s subnormal products and, at every image dtype,
+    ``_write``'s overflow, underflow and subnormals of the narrowing."""
+    l = np.array([1e-170, 0.25, -0.5, 5e-324])
+    m = np.array([-1e-170, 0.125, 0.0])
+    uvw = np.zeros((2, 3, 3))
+    uvw[..., 2] = 5e-324
+    call = gpu._Call("dft_image", {"uvw": uvw, "frequency_coord": np.array([1e9])})
+    writes = [
+        _write_inputs(t) for t in (np.complex64, np.complex128, np.float32, np.float64)
+    ]
+    return l, m, call, writes
+
+
+def _host_parts(inputs):
+    """The host part's results on :func:`_host_inputs` (copies of the targets)."""
+    l, m, call, writes = inputs
+    geometry = gpu._geometry(l, m)
+    code = gpu._dominant_code(call, geometry[2])
+    written = []
+    for target, pol_map, chain_of, sums, n in writes:
+        target = target.copy()
+        gpu._write(target, pol_map, chain_of, sums, n, 4)
+        written.append(target)
+    return (*geometry, np.array(code), *written)
+
+
+def test_the_host_part_ignores_the_callers_numpy_error_state():
+    """IR's C++ reads no NumPy error state, so neither does the GPU's host
+    part: under the caller's ``np.errstate(all="raise")`` it raises nothing
+    and gives the bytes it gives under ``all="ignore"``."""
+    inputs = _host_inputs()
+    with np.errstate(all="ignore"):
+        want = _host_parts(inputs)
+    with np.errstate(all="raise"):
+        got = _host_parts(inputs)
+    assert len(got) == len(want) == 8
+    for g, w in zip(got, want, strict=True):
+        assert g.dtype == w.dtype and np.array_equal(_bits(g), _bits(w))
+
+
+@pytest.mark.parametrize("gpu_min_size", (0, 1))
+def test_a_call_under_the_callers_errstate_raise_is_ir(
+    device, fast, monkeypatch, gpu_min_size
+):
+    """The corpus's subnormal values (whose terms underflow) under
+    ``np.errstate(all="raise")``: on the GPU (``gpu_min_size=0``, and 1, the
+    fill rule's estimates first, with no fill route) the call raises nothing
+    and has IR's bytes, IR's run outside the error state."""
+    call = cases.case("values_subnormal")
+    image, normalization = _expected(call)
+    if gpu_min_size:
+        _no_fill(monkeypatch)
+    reports = _traced(monkeypatch)
+    with np.errstate(all="raise"):
+        call.run(gpu.bind(call.entry, gpu_min_size=gpu_min_size))
+    assert [path for path, _ in reports] == ["gpu"]
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+
+
 # ---------------------------------------------------------------------------------------------- without fast
 NO_FAST = r"""
 import importlib.abc
