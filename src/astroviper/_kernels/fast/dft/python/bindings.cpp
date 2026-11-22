@@ -30,18 +30,33 @@
 // writing anything: (path, engines), the path that dft_predict takes and the
 // engine of each model plane, a_time * m_chan + a_chan: "S" (path S), "R"
 // (path B's engine R) or None (a plane without samples); () if it declines.
+//
+// _analyse(plane, pol_map, m, threads=1, *, isa="best") and _pack(plane,
+// layout, l, m, threads=1, *, isa="best") are private entries for dft=gpu's
+// path S (L4b's gpu_s; they replace the second module of dft-gpu's design,
+// §6.4, by INTEGRATION's P2), not impl() entries: path S's layout of one model
+// plane (analyse_plane, the analysis that decide and dft_predict run) and its
+// packed weights (pack_plane, path S's packing), as NumPy values. They run
+// without the GIL and never decline: a bad argument raises TypeError or
+// ValueError naming it. isa is the fast entries' uniform option; the analysis
+// and the packing are generic code, so both of its values run the same
+// routines and return the same values.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
+#include "dft_call.hpp"
 #include "dft_fast.hpp"
 #include "strict_fp.hpp"
 
@@ -322,6 +337,286 @@ py::tuple cos_sin_turns_staged(
     return py::make_tuple(cos_values, sin_values);
 }
 
+// ---------------------------------------------------------------- _analyse and _pack
+
+std::string type_name(const py::handle object) {
+    return Py_TYPE(object.ptr())->tp_name;
+}
+
+std::string dtype_name(const py::array& array) {
+    return py::str(array.dtype());
+}
+
+// The model plane of _analyse and _pack, read in place.
+struct PlaneArgument {
+    py::array array;  // (m_pol, n_l, n_m), aligned and C-contiguous
+    Element element;
+    i64 m_pol, n_l, n_m;
+};
+
+PlaneArgument plane_argument(const py::object& object) {
+    if (!py::isinstance<py::array>(object))
+        throw py::type_error("plane: expected a numpy.ndarray, not " + type_name(object));
+    auto array = py::reinterpret_borrow<py::array>(object);
+    const std::optional<Element> element = element_of(array);
+    if (!element) {
+        throw py::type_error("plane: dtype " + dtype_name(array) +
+                             ", expected float32, float64, complex64 or complex128");
+    }
+    if (array.ndim() != 3) {
+        throw py::value_error("plane: expected 3 dimensions (m_pol, n_l, n_m), not " +
+                              std::to_string(array.ndim()));
+    }
+    if (!c_contiguous(array)) throw py::value_error("plane: expected a C-contiguous array");
+    if (!has_flag(array, kNpyArrayAligned))
+        throw py::value_error("plane: expected an aligned array");
+    return {array, *element, array.shape(0), array.shape(1), array.shape(2)};
+}
+
+// A 1-D ndarray of T named name (of length values unless length < 0, where
+// what names the length), as an aligned C-contiguous array (a copy if it is not).
+template <typename T>
+py::array vector_argument(const py::object& object, const std::string& name, const char* dtype,
+                          py::ssize_t length = -1, const char* what = "") {
+    if (!py::isinstance<py::array>(object)) {
+        throw py::type_error(name + ": expected a numpy.ndarray of " + dtype + ", not " +
+                             type_name(object));
+    }
+    auto array = py::reinterpret_borrow<py::array>(object);
+    if (!array.dtype().equal(py::dtype::of<T>()))
+        throw py::type_error(name + ": dtype " + dtype_name(array) + ", expected " + dtype);
+    if (array.ndim() != 1) {
+        throw py::value_error(name + ": expected 1 dimension, not " +
+                              std::to_string(array.ndim()));
+    }
+    if (length >= 0 && array.shape(0) != length) {
+        throw py::value_error(name + ": expected " + std::to_string(length) + " values (" + what +
+                              "), not " + std::to_string(array.shape(0)));
+    }
+    if (has_flag(array, kNpyArrayAligned) && c_contiguous(array)) return array;
+    py::array copy = py::array::ensure(array, kNpyArrayAligned | py::array::c_style);
+    if (!copy) throw std::bad_alloc();
+    return copy;
+}
+
+template <typename T>
+py::array_t<T> to_array(const std::vector<T>& values) {
+    py::array_t<T> array(static_cast<py::ssize_t>(values.size()));
+    std::copy(values.begin(), values.end(), array.mutable_data());
+    return array;
+}
+
+// function(ModelT{}) for the model type of element.
+template <typename Function>
+auto with_model_type(Element element, Function&& function) {
+    switch (element) {
+        case Element::float32:
+            return function(float{});
+        case Element::float64:
+            return function(double{});
+        case Element::complex64:
+            return function(std::complex<float>{});
+        case Element::complex128:
+            break;
+    }
+    return function(std::complex<double>{});
+}
+
+py::object analyse_entry(const py::object& plane_object, const py::object& pol_map_object,
+                         const py::object& m_object, int threads, const std::string& isa) {
+    static_cast<void>(dft_fast::parse_isa(isa));  // the same generic code for both values
+    const PlaneArgument plane = plane_argument(plane_object);
+    const py::array pol_map = vector_argument<i64>(pol_map_object, "pol_map", "int64");
+    const py::array m = vector_argument<double>(m_object, "m", "float64", plane.n_m, "n_m");
+    const auto* pol_values = static_cast<const i64*>(pol_map.data());
+    const i64 n_pol = pol_map.shape(0);
+    for (i64 p = 0; p < n_pol; ++p) {
+        if (pol_values[p] < 0 || pol_values[p] >= plane.m_pol) {
+            throw py::value_error("pol_map: value " + std::to_string(pol_values[p]) +
+                                  " at index " + std::to_string(p) + " is outside [0, m_pol = " +
+                                  std::to_string(plane.m_pol) + ")");
+        }
+    }
+    const void* values = plane.array.data();
+    const auto* m_values = static_cast<const double*>(m.data());
+    dft_fast::PlaneLayout layout;
+    bool analysed = false;
+    {
+        py::gil_scoped_release release;
+        analysed = with_model_type(plane.element, [&](auto zero) {
+            using ModelT = decltype(zero);
+            return dft_fast::analyse_plane(static_cast<const ModelT*>(values), plane.n_l,
+                                           plane.n_m, pol_values, n_pol, m_values, threads,
+                                           layout);
+        });
+    }
+    if (!analysed) return py::none();
+    py::tuple components(layout.components.size());
+    for (std::size_t c = 0; c < layout.components.size(); ++c)
+        components[c] = py::make_tuple(layout.components[c].pol, layout.components[c].part);
+    py::tuple correlations(layout.correlations.size());
+    for (std::size_t p = 0; p < layout.correlations.size(); ++p) {
+        const dft_fast::PlaneLayout::Correlation& c = layout.correlations[p];
+        correlations[p] = py::make_tuple(c.re, c.im, c.re_sign, c.im_sign);
+    }
+    py::dict result;
+    result["components"] = components;
+    result["correlations"] = correlations;
+    result["rows"] = to_array(layout.rows);
+    result["column_a"] = to_array(layout.column_a);
+    result["column_b"] = to_array(layout.column_b);
+    result["m_a"] = to_array(layout.m_a);
+    result["nonzero_pixels"] = layout.nonzero_pixels;
+    return result;
+}
+
+py::object layout_item(const py::dict& layout, const char* key) {
+    if (!layout.contains(key)) {
+        throw py::value_error(std::string("layout: no key '") + key +
+                              "' (expected the dict that _analyse returns)");
+    }
+    return layout[key];
+}
+
+std::vector<dft_fast::PlaneLayout::Component> layout_components(const py::dict& layout,
+                                                                const PlaneArgument& plane) {
+    const py::object value = layout_item(layout, "components");
+    if (!py::isinstance<py::tuple>(value) && !py::isinstance<py::list>(value)) {
+        throw py::type_error("layout['components']: expected a tuple of (pol, part) pairs, not " +
+                             type_name(value));
+    }
+    const bool complex_model =
+        plane.element == Element::complex64 || plane.element == Element::complex128;
+    const auto entries = py::reinterpret_borrow<py::sequence>(value);
+    std::vector<dft_fast::PlaneLayout::Component> components;
+    for (std::size_t c = 0; c < entries.size(); ++c) {
+        const std::string name = "layout['components'][" + std::to_string(c) + "]";
+        const py::object entry = entries[c];
+        if ((!py::isinstance<py::tuple>(entry) && !py::isinstance<py::list>(entry)) ||
+            py::len(entry) != 2)
+            throw py::type_error(name + ": expected a (pol, part) pair");
+        const auto pair = py::reinterpret_borrow<py::sequence>(entry);
+        i64 pol = 0, part = 0;
+        try {
+            pol = pair[std::size_t{0}].cast<i64>();
+            part = pair[std::size_t{1}].cast<i64>();
+        } catch (const py::cast_error&) {
+            throw py::type_error(name + ": expected a pair of ints");
+        }
+        if (pol < 0 || pol >= plane.m_pol) {
+            throw py::value_error(name + ": pol " + std::to_string(pol) +
+                                  " is outside [0, m_pol = " + std::to_string(plane.m_pol) + ")");
+        }
+        if (part != 0 && !(part == 1 && complex_model)) {
+            throw py::value_error(name + ": part " + std::to_string(part) +
+                                  ", expected 0, or 1 for a complex model");
+        }
+        components.push_back({pol, static_cast<int>(part)});
+    }
+    return components;
+}
+
+std::vector<i64> layout_indices(const py::dict& layout, const char* key) {
+    const py::array array = vector_argument<i64>(layout_item(layout, key),
+                                                 std::string("layout['") + key + "']", "int64");
+    const auto* values = static_cast<const i64*>(array.data());
+    return std::vector<i64>(values, values + array.shape(0));
+}
+
+// The layout of _pack, with every key that pack_plane reads checked, so that
+// none of its indices is out of bounds.
+dft_fast::PlaneLayout layout_argument(const py::object& object, const PlaneArgument& plane,
+                                      const py::array& m) {
+    if (!py::isinstance<py::dict>(object)) {
+        throw py::type_error("layout: expected the dict that _analyse returns, not " +
+                             type_name(object));
+    }
+    const auto dict = py::reinterpret_borrow<py::dict>(object);
+    dft_fast::PlaneLayout layout;
+    layout.components = layout_components(dict, plane);
+    layout.rows = layout_indices(dict, "rows");
+    layout.column_a = layout_indices(dict, "column_a");
+    layout.column_b = layout_indices(dict, "column_b");
+    const py::array m_a = vector_argument<double>(layout_item(dict, "m_a"), "layout['m_a']",
+                                                  "float64");
+    const auto* m_a_values = static_cast<const double*>(m_a.data());
+    layout.m_a.assign(m_a_values, m_a_values + m_a.shape(0));
+
+    for (std::size_t k = 0; k < layout.rows.size(); ++k) {
+        const i64 row = layout.rows[k];
+        if (row < 0 || row >= plane.n_l) {
+            throw py::value_error("layout['rows']: row " + std::to_string(row) + " at index " +
+                                  std::to_string(k) + " is outside [0, n_l = " +
+                                  std::to_string(plane.n_l) + ")");
+        }
+        if (k > 0 && row <= layout.rows[k - 1]) {
+            throw py::value_error("layout['rows']: not strictly increasing at index " +
+                                  std::to_string(k));
+        }
+    }
+    const std::size_t n_columns = layout.column_a.size();
+    if (layout.column_b.size() != n_columns || layout.m_a.size() != n_columns) {
+        throw py::value_error("layout: column_a, column_b and m_a have lengths " +
+                              std::to_string(n_columns) + ", " +
+                              std::to_string(layout.column_b.size()) + " and " +
+                              std::to_string(layout.m_a.size()) + " (expected equal lengths)");
+    }
+    const auto* m_values = static_cast<const double*>(m.data());
+    const auto bits = [](double x) { return std::bit_cast<std::uint64_t>(x); };
+    const std::string bounds = " is outside [0, n_m = " + std::to_string(plane.n_m) + ")";
+    for (std::size_t f = 0; f < n_columns; ++f) {
+        const i64 a = layout.column_a[f], b = layout.column_b[f];
+        const std::string at = " at index " + std::to_string(f);
+        if (a < 0 || a >= plane.n_m)
+            throw py::value_error("layout['column_a']: column " + std::to_string(a) + at + bounds);
+        if (b != -1 && (b < 0 || b >= plane.n_m)) {
+            throw py::value_error("layout['column_b']: column " + std::to_string(b) + at +
+                                  " is neither -1 (unpaired) nor in [0, n_m = " +
+                                  std::to_string(plane.n_m) + ")");
+        }
+        if (bits(layout.m_a[f]) != bits(m_values[a]))
+            throw py::value_error("layout['m_a']: not m[column_a] bit for bit" + at);
+    }
+    return layout;
+}
+
+py::tuple pack_entry(const py::object& plane_object, const py::object& layout_object,
+                     const py::object& l_object, const py::object& m_object, int threads,
+                     const std::string& isa) {
+    static_cast<void>(dft_fast::parse_isa(isa));  // the same generic code for both values
+    const PlaneArgument plane = plane_argument(plane_object);
+    const py::array l = vector_argument<double>(l_object, "l", "float64", plane.n_l, "n_l");
+    const py::array m = vector_argument<double>(m_object, "m", "float64", plane.n_m, "n_m");
+    const dft_fast::PlaneLayout layout = layout_argument(layout_object, plane, m);
+    const auto n_rows = static_cast<i64>(layout.rows.size());
+    const auto n_columns = static_cast<i64>(layout.column_a.size());
+    const auto n_components = static_cast<i64>(layout.components.size());
+    const i64 padded = dft_fast::round_up(n_rows * n_components, dft_fast::kTileRows);
+    const std::vector<py::ssize_t> shape{padded / dft_fast::kTileRows, n_columns,
+                                         dft_fast::kTileRows};
+    py::array_t<double> p(shape), q(shape);
+    double* p_values = p.mutable_data();
+    double* q_values = q.mutable_data();
+    const void* values = plane.array.data();
+    const auto* l_values = static_cast<const double*>(l.data());
+    const auto* m_values = static_cast<const double*>(m.data());
+    {
+        py::gil_scoped_release release;
+        if (padded > 0 && n_columns > 0) {  // as predict: no packing of an empty plane
+            const int workers = dft_fast::resolve_threads(threads, n_rows);
+            std::vector<dft_fast::Scratch> scratch(static_cast<std::size_t>(workers));
+            dft_fast::Team team(workers);
+            with_model_type(plane.element, [&](auto zero) {
+                using ModelT = decltype(zero);
+                dft_fast::pack_plane(static_cast<const ModelT*>(values), plane.n_l, plane.n_m,
+                                     layout, l_values, m_values, team, scratch, p_values,
+                                     q_values);
+            });
+        }
+    }
+    return py::make_tuple(p, q);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_dft_fast_ext, module) {
@@ -355,4 +650,36 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "and pixels, with the selected instruction set, through each chain count that "
                "they stage): bitwise the reference's cos_sin_turns for finite turns.",
                py::arg("turns"));
+    module.def("_analyse", &analyse_entry,
+               "_analyse(plane, pol_map, m, threads=1, *, isa='best'): path S's layout of one "
+               "model plane, for dft=gpu's path S (private, not an impl() entry). plane: an "
+               "aligned, C-contiguous (m_pol, n_l, n_m) ndarray of float32, float64, complex64 "
+               "or complex128 (such as model[a_time, a_chan]), read in place without the GIL; "
+               "pol_map: 1-D int64, values in [0, m_pol); m: 1-D float64 of n_m values; "
+               "threads: processing_function_threads (<= 0: the hardware concurrency). Runs "
+               "analyse_plane, the analysis of decide and dft_predict: None where a referenced "
+               "value is not finite or too large for path S, else a dict: components (a tuple "
+               "of (pol, part)), correlations (per visibility polarization (re, im, re_sign, "
+               "im_sign), component indices, -1 for no part), rows, column_a, column_b (int64 "
+               "arrays: the kept image rows, the folded columns, column_b -1 where unpaired), "
+               "m_a (float64, m[column_a]) and nonzero_pixels (int). isa: 'best' or 'generic', "
+               "the fast entries' uniform option; the analysis is generic code, so both run the "
+               "same routines and return the same layout. A bad argument raises TypeError or "
+               "ValueError naming it.",
+               py::arg("plane"), py::arg("pol_map"), py::arg("m"), py::arg("threads") = 1,
+               py::kw_only(), py::arg("isa") = "best");
+    module.def("_pack", &pack_entry,
+               "_pack(plane, layout, l, m, threads=1, *, isa='best') -> (P, Q): path S's packed "
+               "weights of one model plane, for dft=gpu's path S (private, not an impl() entry). "
+               "plane and m as for _analyse; layout: the dict that _analyse returned for the "
+               "same plane, pol_map and m, every key that the packing reads checked (ValueError "
+               "naming it); l: 1-D float64 of n_l values. Runs pack_plane, path S's packing, "
+               "without the GIL on up to threads workers: P = W_a + W_b and Q = W_a - W_b (W = "
+               "M / n as the reference forms it; P = Q = W_a for an unpaired column) as float64 "
+               "arrays of shape (padded // 6, n_columns, 6), padded = rows x components rounded "
+               "up to a multiple of 6: element (r, f) of path S's micro-panel order at "
+               "[r // 6, f, r % 6], r = kept row x components + component, the padding rows 0. "
+               "isa as for _analyse (the packing is generic code: the same arrays).",
+               py::arg("plane"), py::arg("layout"), py::arg("l"), py::arg("m"),
+               py::arg("threads") = 1, py::kw_only(), py::arg("isa") = "best");
 }

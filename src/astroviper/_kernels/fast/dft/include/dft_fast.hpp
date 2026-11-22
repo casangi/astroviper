@@ -38,12 +38,14 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "dft_s_kernels.hpp"
+#include "isa.hpp"
 
 namespace dft_fast {
 
@@ -105,6 +107,12 @@ Route decide(const Call& call);
 // first call (the module's import). Throws std::invalid_argument for an
 // invalid ASTROVIPER_KERNELS_ISA.
 const Kernels& kernels();
+
+// The instruction set that an entry's isa option names: "best" (that of
+// kernels(), which the module's ISA names) or "generic" (the baseline
+// routines). Throws std::invalid_argument for any other value.
+// params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
+astroviper::fast::Isa parse_isa(std::string_view isa);
 
 // Path S's view of one model plane: one time and channel of the model, with
 // all of its referenced polarizations (so a polarization's bits may depend on

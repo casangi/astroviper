@@ -73,10 +73,25 @@ into calls that take the same path, a share of a call (some of its rows or
 channels) writes the call's bits for its samples when ``decide`` gives it
 the call's path; a share can take another path (one whose used rows all have
 ``w == 0`` can take S).
+
+``_analyse(plane, pol_map, m, threads=1, *, isa="best")`` and ``_pack(plane,
+layout, l, m, threads=1, *, isa="best")`` are private entries for
+``dft=gpu``'s path S, which packs its weights on the host with this code (not
+``impl()`` entries): path S's layout of one model plane ``(m_pol, n_l, n_m)``,
+from the analysis that ``decide`` and ``dft_predict`` run (``None`` where a
+referenced value is not finite or too large), and its packed weights ``P`` and
+``Q`` in path S's micro-panel order, element ``(r, f)`` at
+``[r // 6, f, r % 6]``. Both run without the GIL and raise ``TypeError`` or
+``ValueError`` naming a bad argument (they never decline). ``isa`` is the
+fast entries' uniform option: the analysis and the packing are generic code,
+so ``"best"`` and ``"generic"`` run the same routines and return the same
+values.
 """
 
 from astroviper._kernels._switch import report_path
 from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
+from astroviper._kernels.fast.dft._dft_fast_ext import _analyse as _analyse
+from astroviper._kernels.fast.dft._dft_fast_ext import _pack as _pack
 from astroviper._kernels.fast.dft._dft_fast_ext import dft_predict as _fast_predict
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
     dft_predict as _reference_predict,
