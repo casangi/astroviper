@@ -277,7 +277,8 @@ endfunction()
 #   INCLUDE_DIRS  further include directories (also the probe's); the
 #                 module's include/ and fast/common/, the headers shared by
 #                 the fast modules, are always on the module's include path,
-#                 and fast/common/ on the probe's
+#                 and fast/common/ and processing_functions/include on the
+#                 probe's
 #
 # With Clang every unit of a fast module is compiled with -fno-fast-math after
 # the flags it inherits (see below).
@@ -332,16 +333,19 @@ function(astroviper_add_fast_kernel_module)
 
     # The checks are built with the package's C++ standard (CMAKE_CXX_STANDARD),
     # standard library and threads, with the flags of the sources
-    # (_av_fast_check), and with fast/common/ and then the module's include
-    # directories. Editing strict_fp.hpp or the probe re-runs configure, and
-    # their content is part of the checks' keys.
+    # (_av_fast_check), and with fast/common/, the reference's shared headers
+    # (processing_functions/include, which astroviper_add_pybind_module gives
+    # every module, so a reference header that a probe includes finds them)
+    # and then the module's include directories. Editing strict_fp.hpp or the
+    # probe re-runs configure, and their content is part of the checks' keys.
     set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set(CMAKE_REQUIRED_FLAGS "-stdlib=libc++")
         set(CMAKE_REQUIRED_LINK_OPTIONS "-stdlib=libc++")
     endif()
     set(_common "${PROJECT_SOURCE_DIR}/src/astroviper/_kernels/fast/common")
-    set(CMAKE_REQUIRED_INCLUDES "${_common}")
+    set(CMAKE_REQUIRED_INCLUDES "${_common}"
+        "${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/include")
     set(_strict_file "${_common}/strict_fp.hpp")
     set(_probe_file "${CMAKE_CURRENT_SOURCE_DIR}/${FK_PROBE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strict_file}" "${_probe_file}")
