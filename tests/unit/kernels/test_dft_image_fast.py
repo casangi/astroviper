@@ -985,9 +985,18 @@ def test_keyword_and_positional_calls_give_the_same_bits(name):
 
 
 def test_the_default_thread_count_is_the_references():
-    """A call without ``processing_function_threads`` (pybind11's default, 1,
-    as the reference's binding has it) and one with 1 give the same bits and
-    the same decision."""
+    """The default of ``processing_function_threads`` is the reference's 1:
+    in the reference's signatures, in the corpus's mirror of the arguments,
+    and in the binding, whose default no bit can show (no bit depends on the
+    thread count), so it is read from the source (``int threads = 1;`` before
+    the argument is read); and a call without it and one with 1 give the
+    same bits and the same decision."""
+    for entry in cases.ENTRIES:
+        signature = getattr(reference, entry).__doc__.splitlines()[0]
+        assert re.search(r"processing_function_threads: [\w.]+ = 1\)", signature)
+    binding = _code(MODULE / "python/bindings.cpp")
+    defaults = re.findall(r"\bint threads = (\w+);\s*if \(bound\[10 \+ o\]\)", binding)
+    assert defaults == ["1"]
     name = "threads_default"
     call = cases.case(name)
     assert "processing_function_threads" not in call.values
