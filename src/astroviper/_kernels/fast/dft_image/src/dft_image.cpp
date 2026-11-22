@@ -807,10 +807,8 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
                           s.acc_re.get(call.n_pol * band * 4 * max_vectors),
                           complex_image ? s.acc_im.get(call.n_pol * band * 4 * max_vectors)
                                         : nullptr};
-        // the chains' sums from +0, in memory between blocks (FD 3.2.4)
-        const i64 sums = n_chains * rows * 4 * vectors;
-        std::fill(view.acc_re, view.acc_re + sums, 0.0);
-        if (complex_image) std::fill(view.acc_im, view.acc_im + sums, 0.0);
+        // the chains' sums: from +0 in the first block (FD 3.2.4), in memory
+        // between blocks
         for (i64 k = 0; k < k1 - k0; k += block) {
             routines.ir_block(view, k, std::min(block, k1 - k0 - k));
         }

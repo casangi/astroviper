@@ -126,12 +126,12 @@ void core_turns_lanes(const double* turns, i64 count, double* cos_values, double
 template <int Components, bool ComplexImage>
 [[gnu::always_inline]] inline void stage_a(const IrUnit& t, const double* values, i64 count,
                                            const double* stage, double* sums_re,
-                                           double* sums_im, i64 chain_stride) {
+                                           double* sums_im, i64 chain_stride, bool start) {
     const i64 sample_stride = t.n_pol * Components;
     for (i64 h = 0; h < t.chains; ++h) {
         const double* value = values + Components * t.chain_pol[h];
-        Vec acc_re = load(sums_re + h * chain_stride);
-        Vec acc_im = ComplexImage ? load(sums_im + h * chain_stride) : splat(0.0);
+        Vec acc_re = start ? splat(0.0) : load(sums_re + h * chain_stride);
+        Vec acc_im = ComplexImage && !start ? load(sums_im + h * chain_stride) : splat(0.0);
         for (i64 k = 0; k < count; ++k) {
             const Vec c = load(stage + 8 * k), s = load(stage + 8 * k + 4);
             const Vec re = splat(value[k * sample_stride]);
@@ -228,7 +228,7 @@ constexpr int register_vectors(bool complex_image, int chains) {
 template <int Components, bool ComplexImage, int C, int RB, int VB>
 [[gnu::always_inline]] inline void fused_tile(const IrUnit& t, const double* values, i64 count,
                                               i64 r0, i64 q0, i64 h0, i64 stride,
-                                              i64 chain_stride) {
+                                              i64 chain_stride, bool start) {
     constexpr int CI = ComplexImage ? C : 1;
     const i64 sample_stride = t.n_pol * Components;
     const double* value[C];
@@ -243,8 +243,10 @@ template <int Components, bool ComplexImage, int C, int RB, int VB>
 #pragma GCC unroll 4
             for (int j = 0; j < VB; ++j) {
                 const i64 at = (h0 + h) * chain_stride + (r0 + i) * stride + 4 * (q0 + j);
-                acc_re[h][i][j] = load(t.acc_re + at);
-                if constexpr (ComplexImage) acc_im[h][i][j] = load(t.acc_im + at);
+                acc_re[h][i][j] = start ? splat(0.0) : load(t.acc_re + at);
+                if constexpr (ComplexImage) {
+                    acc_im[h][i][j] = start ? splat(0.0) : load(t.acc_im + at);
+                }
             }
         }
     }
@@ -317,16 +319,16 @@ template <int Components, bool ComplexImage, int C, int RB, int VB>
 template <int Components, bool ComplexImage, int C, int RB, int VB>
 [[gnu::always_inline]] inline void fused_row_block(const IrUnit& t, const double* values,
                                                    i64 count, i64 r0, i64 h0, i64 stride,
-                                                   i64 chain_stride) {
+                                                   i64 chain_stride, bool start) {
     i64 q = 0;
     for (; q + VB <= t.vectors; q += VB) {
         fused_tile<Components, ComplexImage, C, RB, VB>(t, values, count, r0, q, h0, stride,
-                                                        chain_stride);
+                                                        chain_stride, start);
     }
     if constexpr (VB > 1) {
         for (; q < t.vectors; ++q) {
             fused_tile<Components, ComplexImage, C, RB, 1>(t, values, count, r0, q, h0, stride,
-                                                           chain_stride);
+                                                           chain_stride, start);
         }
     }
 }
@@ -335,25 +337,25 @@ template <int Components, bool ComplexImage, int C, int RB, int VB>
 // the row remainder by blocks of 2 rows, then of 1.
 template <int Components, bool ComplexImage, int C>
 void fused_chains(const IrUnit& t, const double* values, i64 count, i64 h0, i64 stride,
-                  i64 chain_stride) {
+                  i64 chain_stride, bool start) {
     constexpr int RB = register_rows(ComplexImage, C);
     constexpr int VB = register_vectors(ComplexImage, C);
     i64 r = 0;
     for (; r + RB <= t.rows; r += RB) {
         fused_row_block<Components, ComplexImage, C, RB, VB>(t, values, count, r, h0, stride,
-                                                             chain_stride);
+                                                             chain_stride, start);
     }
     if constexpr (RB > 2) {
         if (r + 2 <= t.rows) {
             fused_row_block<Components, ComplexImage, C, 2, VB>(t, values, count, r, h0, stride,
-                                                                chain_stride);
+                                                                chain_stride, start);
             r += 2;
         }
     }
     if constexpr (RB > 1) {
         for (; r < t.rows; ++r) {
             fused_row_block<Components, ComplexImage, C, 1, VB>(t, values, count, r, h0, stride,
-                                                                chain_stride);
+                                                                chain_stride, start);
         }
     }
 }
@@ -362,19 +364,19 @@ void fused_chains(const IrUnit& t, const double* values, i64 count, i64 h0, i64 
 // (3 chains = 2 + 1, 6 = 4 + 2; each chain's sums are its own, so the
 // grouping changes no bit).
 template <int Components, bool ComplexImage>
-void fused_block(const IrUnit& t, const double* values, i64 count) {
+void fused_block(const IrUnit& t, const double* values, i64 count, bool start) {
     const i64 stride = 4 * t.vectors;       // doubles per row of a chain's sums
     const i64 chain_stride = t.rows * stride;  // doubles per chain's sums
     i64 h = 0;
     for (; h + 4 <= t.chains; h += 4) {
-        fused_chains<Components, ComplexImage, 4>(t, values, count, h, stride, chain_stride);
+        fused_chains<Components, ComplexImage, 4>(t, values, count, h, stride, chain_stride, start);
     }
     if (h + 2 <= t.chains) {
-        fused_chains<Components, ComplexImage, 2>(t, values, count, h, stride, chain_stride);
+        fused_chains<Components, ComplexImage, 2>(t, values, count, h, stride, chain_stride, start);
         h += 2;
     }
     if (h < t.chains) {
-        fused_chains<Components, ComplexImage, 1>(t, values, count, h, stride, chain_stride);
+        fused_chains<Components, ComplexImage, 1>(t, values, count, h, stride, chain_stride, start);
     }
 }
 
@@ -391,6 +393,7 @@ void fused_block(const IrUnit& t, const double* values, i64 count) {
 template <int Components, bool ComplexImage, bool FullCore>
 void ir_block_typed(const IrUnit& t, i64 first, i64 count) {
     if (t.chains == 0) return;  // every sum stays +0
+    const bool start = first == 0;  // the unit's first block: every sum from +0
     const i64 row_tiles = (t.rows + 3) / 4;
     const i64 sample_paths = row_tiles * t.column_tiles;
     const double* u = t.u + first;
@@ -403,7 +406,7 @@ void ir_block_typed(const IrUnit& t, i64 first, i64 count) {
     if (fused) {
         for (i64 k = 0; k < count; ++k) t.phasors[k] = 1;
         block_phasors(t, u, v, count);
-        fused_block<Components, ComplexImage>(t, values, count);
+        fused_block<Components, ComplexImage>(t, values, count, start);
         return;
     }
 
@@ -476,7 +479,7 @@ void ir_block_typed(const IrUnit& t, i64 first, i64 count) {
             const i64 at = r * stride + 4 * q;
             stage_a<Components, ComplexImage>(t, values, count, t.stage, t.acc_re + at,
                                               ComplexImage ? t.acc_im + at : nullptr,
-                                              chain_stride);
+                                              chain_stride, start);
         }
     }
 }

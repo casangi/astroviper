@@ -183,8 +183,10 @@ void pack(const Call& call, const i64* plane_start, double* u, double* v, double
 // add one block of the plane's samples to the sums of each of the plane's
 // chains (a chain sums the terms of one polarization's values, which other
 // polarizations with the same values share), the sums staying in memory
-// between blocks. A block whose samples all have w == 0 takes the fused
-// kernel of the separable product, the others stage P and stage A.
+// between blocks: the first block (its first sample 0) starts every sum
+// from +0 without reading them, a later one adds to them. A block whose
+// samples all have w == 0 takes the fused kernel of the separable product,
+// the others stage P and stage A (which read nm1, tile_max and paths).
 struct IrUnit {
     const double* u;       // the plane's samples (n_samples each), then v and w
     const double* v;
@@ -236,7 +238,8 @@ struct Kernels {
 
     // Adds samples first .. first + count - 1 (count <= kMaxBlock) of the
     // unit's plane to the sums of its chains, each term with the reference's
-    // operations, in sample order.
+    // operations, in sample order; first == 0 sets the sums to its terms
+    // added to +0 (the sums are not read).
     void (*ir_block)(const IrUnit& unit, i64 first, i64 count);
 };
 
