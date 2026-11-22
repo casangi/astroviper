@@ -194,8 +194,22 @@ def xa_counts(entry, *args, **kwargs):
     return k_z, np.diff(samples.plane_start) - k_z
 
 
+#: c_X of (1_X) and (1t_X), tightened from the measured maxima (16 to start,
+#: DESIGN 2.3): on every folding case engine XA's and ``xa_twin``'s
+#: elements need c_X <= -387 (L_X alone covers them; the largest error is
+#: 0.051 of the bound at c_X = 0, M: eval/phase4/impl/l9b/
+#: xa_calibration_s2_3_1.json), so the constant is 0.
+XA_CONSTANT = 0.0
+
+
 def xa_bound(
-    oracle, prior, pol_map, dtype, counts, kernel_n_minus_one=False, constant=16.0
+    oracle,
+    prior,
+    pol_map,
+    dtype,
+    counts,
+    kernel_n_minus_one=False,
+    constant=XA_CONSTANT,
 ):
     """``(re, im)`` (float64, the image's shape): per element and part, the
     bound of engine XA on |I - I_oracle| (:func:`expected`), with ``oracle``
