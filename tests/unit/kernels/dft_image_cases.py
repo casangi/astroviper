@@ -39,6 +39,16 @@ One module for the tests of every implementation of the ``dft_image`` kernel
 * :func:`direction_n`, :func:`reference_tiles` and :func:`tile_max` are the
   reference's geometry (``direct_fourier_transform.cpp:165-171, 337-372``),
   which the twin (``dft_image_twin.py``) and the builder share.
+* The fold of an image grid, for ``dft_image=fast``'s engine XA
+  (dft-image-fast DESIGN 2.4 (3), 3.3.1): :func:`axis_classes` (mirror pairs
+  of an axis and its singletons), :func:`fold_factor` (F = n_l n_m over the
+  product of the class counts), :func:`expected_path` (the routing rule
+  restated: ``"declined"``, else ``"X"`` when F >= :data:`FOLD_MIN`, else
+  ``"I"``) and :data:`FOLD_CASES`, a corpus of its own (:func:`fold_case`):
+  centred grids, even and odd, square and rectangular, every w kind, both
+  entries, sample counts at engine XA's block boundaries, and grids that
+  fold on one axis or not at all. :data:`CORPUS` is left as it was, so that
+  the tests parametrized over it keep their cases.
 """
 
 import dataclasses
@@ -214,6 +224,68 @@ def tile_max(n_minus_one):
     for rows, columns in reference_tiles(*n_minus_one.shape):
         out[rows, columns] = np.max(np.abs(n_minus_one[rows, columns]), initial=0.0)
     return out
+
+
+# ------------------------------------------------------ the fold (engine XA)
+#: Engine XA takes a call iff its grid's fold factor is at least this.
+FOLD_MIN = 3.0
+
+
+def axis_classes(x):
+    """The classes of an image axis ``x`` (dft-image-fast DESIGN 3.3.1) as
+    ``(representative, mirror)``, two index arrays in the order of the
+    representatives: entries i and i' form a pair when x[i'] is -x[i] bit
+    for bit and x[i] != 0, matched in index order among the entries of equal
+    magnitude (the k-th positive with the k-th negative), the representative
+    being the positive one; every other entry (+0, -0, an unmatched one) is a
+    singleton, its own representative, with mirror -1. Mirror pixels share n
+    and n - 1 bit for bit, since (-x)^2 = x^2."""
+    x = np.asarray(x, np.float64)
+    magnitude = np.abs(x)
+    order = np.argsort(magnitude, kind="stable")  # index order within a magnitude
+    representative, mirror = [], []
+    begin = 0
+    while begin < x.size:
+        end = begin
+        while end < x.size and magnitude[order[end]] == magnitude[order[begin]]:
+            end += 1
+        group = order[begin:end]
+        if magnitude[group[0]] != 0.0:
+            positive, negative = group[x[group] > 0.0], group[x[group] < 0.0]
+            pairs = min(positive.size, negative.size)
+            representative += list(positive[:pairs])
+            mirror += list(negative[:pairs])
+            group = np.concatenate([positive[pairs:], negative[pairs:]])
+        representative += list(group)
+        mirror += [-1] * group.size
+        begin = end
+    representative = np.array(representative, np.int64)
+    mirror = np.array(mirror, np.int64)
+    by_index = np.argsort(representative, kind="stable")
+    return representative[by_index], mirror[by_index]
+
+
+def fold_factor(l, m):
+    """F = n_l n_m / (N_rc N_cc), N_rc and N_cc the classes of l and m
+    (:func:`axis_classes`), as engine XA's routing forms it (a double
+    quotient); ``None`` for a grid without a pixel."""
+    rows, columns = (axis_classes(x)[0].size for x in (l, m))
+    if rows * columns == 0:
+        return None
+    return float(np.float64(len(l) * len(m)) / np.float64(rows * columns))
+
+
+def expected_path(call):
+    """The path that ``dft_image=fast`` gives ``call`` by its routing rule
+    (dft-image-fast DESIGN 2.4): ``"declined"`` when :func:`decline_reason`
+    is not ``None`` (an allocation failure, the one other decline, is never
+    provoked), else ``"X"`` (engine XA) when the grid's :func:`fold_factor`
+    is at least :data:`FOLD_MIN`, else ``"I"`` (engine IR). The engine is a
+    function of l and m alone: the same for a call without a kept sample."""
+    if call.reason() is not None:
+        return "declined"
+    v = named(call.entry, call.args, call.kwargs)
+    return "X" if fold_factor(v["l"], v["m"]) >= FOLD_MIN else "I"
 
 
 # --------------------------------------------------------- the predicate
@@ -542,6 +614,7 @@ def synth(
     n_m=10,
     cell=2.0e-3,
     l_shift=0.0,
+    m_shift=0.0,
     n_time=5,
     n_baseline=8,
     n_chan=1,
@@ -565,10 +638,11 @@ def synth(
     """A :class:`Call` of ``entry`` on fresh arrays (deterministic in
     ``seed``): l, m as xradio forms them (``l = (i - n_l // 2) (-cell)``, so
     that the grid has exact mirror pairs, shifted by ``l_shift`` pixels;
-    ``m = (j - n_m // 2) cell``), uv phases of up to ``turns`` turns, w of the
-    kind ``w`` (:func:`_w_turns`), visibilities and weights (``"random"``,
-    ``"equal"`` across polarizations, ``"ones"``), the prior image ``prior``
-    (:func:`_prior`) and then the ``edits`` (:func:`_edit`). Frequencies are
+    ``m = (j - n_m // 2) cell``, shifted by ``m_shift`` pixels), uv phases of
+    up to ``turns`` turns, w of the kind ``w`` (:func:`_w_turns`),
+    visibilities and weights (``"random"``, ``"equal"`` across
+    polarizations, ``"ones"``), the prior image ``prior`` (:func:`_prior`)
+    and then the ``edits`` (:func:`_edit`). Frequencies are
     ``frequency + k 2^20`` Hz (float32 numbers for the default). With
     ``threads=None`` the thread count is not passed; with ``keywords`` every
     argument is passed by name."""
@@ -583,7 +657,7 @@ def synth(
     }
     maps = {k: np.array(x, np.int64).reshape(-1) for k, x in maps.items()}
     l = (np.arange(n_l) - n_l // 2 + l_shift) * -cell
-    m = (np.arange(n_m) - n_m // 2) * cell
+    m = (np.arange(n_m) - n_m // 2 + m_shift) * cell
     frequency_coord = frequency + 2.0**20 * np.arange(n_chan)
     scale = frequency_coord[0] / C
     reach = max(np.max(np.abs(l), initial=0.0), np.max(np.abs(m), initial=0.0))
@@ -790,6 +864,161 @@ def _seed(name):
 def case(name):
     """The :data:`CORPUS` case ``name`` as a fresh :class:`Call`."""
     return synth(**CORPUS[name], seed=_seed(name))
+
+
+# ------------------------------------------------------------- folding cases
+_FOLDING_COUNTS = [
+    (1, "zero"),
+    (1, "large"),
+    (255, "zero"),
+    (256, "zero"),
+    (257, "zero"),
+    (385, "zero"),
+    (127, "large"),
+    (128, "large"),
+    (129, "large"),
+    (255, "large"),
+    (256, "large"),
+    (257, "large"),
+    (385, "large"),
+    (385, "mixed"),
+    (600, "mixed"),
+]
+#: The folding corpus (``name -> synth() keyword arguments``; names disjoint
+#: from :data:`CORPUS`'s), for engine XA of ``dft_image=fast`` (dft-image-fast
+#: DESIGN 9.2): every call is in the domain and within the corpus's size
+#: rules; every grid but those of the last group is centred (as xradio and
+#: the unit tests form l and m), so that its fold factor is at least
+#: :data:`FOLD_MIN` (``"fold_exactly_3_12x7"``: 3 exactly).
+FOLD_CASES = {
+    # centred grids: even and odd, square and rectangular
+    "even_16x16_mixed": dict(n_l=16, n_m=16, w="mixed"),
+    "odd_15x15_mixed": dict(n_l=15, n_m=15, w="mixed"),
+    "even_odd_20x15_small": dict(n_l=20, n_m=15, w="small"),
+    "odd_even_17x12_large": dict(n_l=17, n_m=12, w="large"),
+    "even_64x64_zero": dict(
+        n_l=64, n_m=64, w="zero", n_time=4, n_baseline=10, cell=1.0e-3
+    ),
+    "odd_33x33_true": dict(n_l=33, n_m=33, w="true", n_time=3, cell=1.0e-3),
+    "shape_7x131_c64_mixed": dict(
+        dtype="complex64", n_l=7, n_m=131, w="mixed", n_time=3
+    ),
+    "fold_exactly_3_12x7": dict(n_l=12, n_m=7, w="mixed"),
+    # the other image dtypes, each w kind
+    "c64_zero": dict(dtype="complex64", n_l=16, n_m=15, w="zero"),
+    "c64_mixed": dict(dtype="complex64", n_l=16, n_m=15, w="mixed"),
+    "f64_small": dict(dtype="float64", n_l=15, n_m=16, w="small"),
+    "f32_large": dict(dtype="float32", n_l=15, n_m=16, w="large"),
+    "f32_true": dict(dtype="float32", n_l=16, n_m=16, w="true"),
+    # polarizations: 1 and 2; one chain (Stokes I), none (XY = YX = 0 over a
+    # -0 prior), a map that collapses them, over a prior image
+    "pols_1": dict(n_l=16, n_m=16, w="mixed", n_pol=1),
+    "pols_2": dict(n_l=16, n_m=16, w="true", n_pol=2),
+    "chains_one": dict(n_l=16, n_m=16, w="mixed", edits=("pols_all_equal",)),
+    "chains_none_cross": dict(n_l=16, n_m=16, w="zero", edits=("pols_cross_zero",)),
+    "pols_collapse_prior": dict(
+        dtype="complex64",
+        n_l=16,
+        n_m=16,
+        w="mixed",
+        m_pol=2,
+        pol_map=(0, 0, 1, 1),
+        prior="random",
+    ),
+    # the uv sampling, w = 0 and w != 0 (the four slots of its N part)
+    "uv_zero_equal": dict(
+        entry=UV, dtype="float64", n_l=16, n_m=16, w="zero", weights="equal"
+    ),
+    "uv_f32_mixed": dict(entry=UV, dtype="float32", n_l=16, n_m=15, w="mixed", n_pol=2),
+    "uv_small": dict(entry=UV, dtype="float64", n_l=15, n_m=15, w="small", n_pol=2),
+    "uv_large_pol1": dict(
+        entry=UV, dtype="float64", n_l=15, n_m=16, w="large", n_pol=1
+    ),
+    "uv_true_psf": dict(
+        entry=UV,
+        dtype="float32",
+        n_l=16,
+        n_m=16,
+        w="true",
+        weights="equal",
+        edits=("pols_all_equal",),
+    ),
+    # samples per plane at engine XA's block boundaries (w = 0: blocks of
+    # 256; w != 0: blocks of 128; mixed: a third with w = 0)
+    **{
+        f"count_{count}_{w}": dict(n_l=14, n_m=13, w=w, n_time=1, n_baseline=count)
+        for count, w in _FOLDING_COUNTS
+    },
+    "uv_count_257_zero": dict(
+        entry=UV,
+        dtype="float64",
+        n_l=14,
+        n_m=13,
+        w="zero",
+        n_pol=1,
+        n_time=1,
+        n_baseline=257,
+    ),
+    "uv_count_129_large": dict(
+        entry=UV,
+        dtype="float64",
+        n_l=14,
+        n_m=13,
+        w="large",
+        n_pol=1,
+        n_time=1,
+        n_baseline=129,
+    ),
+    "uv_count_385_mixed": dict(
+        entry=UV,
+        dtype="float32",
+        n_l=14,
+        n_m=13,
+        w="mixed",
+        n_pol=2,
+        n_time=1,
+        n_baseline=385,
+    ),
+    # planes (one without a sample), skipped samples, w = -0 (a w = 0 sample)
+    # and subnormal w (w != 0), subnormal values, prior images
+    "planes_six": dict(
+        n_l=16,
+        n_m=15,
+        w="mixed",
+        m_time=2,
+        m_chan=3,
+        n_time=4,
+        n_chan=3,
+        time_map=(0, 1, 1, 0),
+        frequency_map=(2, 0, 2),
+    ),
+    "skipped_samples": dict(n_l=16, n_m=16, w="mixed", edits=("weights_nan_zero",)),
+    "w_minus_zero_subnormal": dict(
+        n_l=16, n_m=16, w="zero", edits=("w_signed_zero_subnormal",)
+    ),
+    "subnormal_values": dict(n_l=16, n_m=16, w="mixed", edits=("values_subnormal",)),
+    "prior_c64": dict(dtype="complex64", n_l=16, n_m=16, w="true", prior="random"),
+    "prior_f32": dict(dtype="float32", n_l=15, n_m=15, w="mixed", prior="random"),
+    # w (n - 1) of up to 30 turns (a wide field); pixels near the horizon
+    # (l^2 + m^2 = 0.999 at the corners)
+    "wide_field_30_turns": dict(
+        n_l=33, n_m=33, cell=0.02, w="true", turns=450.0, n_time=3
+    ),
+    "horizon_33x33": dict(
+        n_l=33, n_m=33, cell=float(np.sqrt(0.999 / 512.0)), w="mixed", n_time=3
+    ),
+    # grids that fold on one axis (F ~ 1.8) or on none (F = 1), and the
+    # corpus's 12 x 10 grid (F = 2.86): engine IR's
+    "one_axis_m_shifted": dict(n_l=16, n_m=16, w="mixed", m_shift=0.3),
+    "l_shifted_0_3_px": dict(n_l=16, n_m=16, w="mixed", l_shift=0.3),
+    "no_fold": dict(n_l=16, n_m=15, w="mixed", l_shift=0.3, m_shift=0.3),
+    "grid_12x10": dict(w="mixed"),
+}
+
+
+def fold_case(name):
+    """The :data:`FOLD_CASES` case ``name`` as a fresh :class:`Call`."""
+    return synth(**FOLD_CASES[name], seed=_seed(name))
 
 
 # ----------------------------------------------------------------- declines
