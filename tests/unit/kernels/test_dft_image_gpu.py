@@ -22,7 +22,8 @@ exceptions for every call that the shared predicate
   line for line; the tile test's 2^-7 is the reference's ``kSmallAngle``;
   bits only through the prelude; no environment read anywhere in the new
   files; ``--fmad=false``. The PTX of every kernel the module compiles
-  passes the audit at compute_75, 86, 100 and 120.
+  passes the audit at compute_75, 86, 100 and 120, and so does every
+  instance that ``prewarm_call()`` asks of the device.
 * **C1** (GD 8, required: these tests fail, not skip, without the built fast
   imager). The oracle of every bitwise comparison below (tests 3, 4, 6 and
   7) is the fast imager's own call ``fast.bind(entry, isa=...)`` at
@@ -543,9 +544,10 @@ def _audited():
     chains, G1 and G2, the EMU masks "auto" chooses and all of them at once)
     and its test kernels."""
     names = []
+    auto = {mask for masks in gpu._AUTO_EMU.values() for mask in masks}
     for cplx, ncomp in ((True, 2), (False, 2), (False, 1)):
         for var in (1, 2):
-            for emu in (0, 3, 6, 7, 15):
+            for emu in sorted({0, 15} | auto):
                 names += gpu._image_names(cplx, ncomp, var, emu)
     names += [f"dft_image_axis<{v}>" for v in (1, 2)] + ["dft_image_paths"]
     names += [f"dft_image_cos_sin<{v}>" for v in (1, 2)]
@@ -556,6 +558,39 @@ def _audited():
 @pytest.mark.parametrize("arch", ptx_audit.ARCHS)
 def test_the_kernels_pass_the_ptx_audit(arch):
     ptx = ptx_audit.module_ptx("dft_image", _audited(), arch, ptx_audit.DFT_PRELUDES)
+    assert ptx_audit.violations(ptx, cvt=()) == []
+
+
+@pytest.fixture(scope="module")
+def prewarm_instances(device):
+    """Every ``(source, kernels, prelude)`` that ``prewarm_call()`` asks of
+    the device (through the built fast imager, as a process prewarms)."""
+    asked = []
+    module = type(device).module
+
+    def recorded(self, name, name_expressions, *args, **kwargs):
+        asked.append((name, tuple(name_expressions), kwargs.get("prelude")))
+        return module(self, name, name_expressions, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(device), "module", recorded)
+        gpu.prewarm_call()
+    return asked
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_every_prewarm_call_instance_passes_the_ptx_audit(prewarm_instances, arch):
+    names = {}
+    for name, expressions, prelude in prewarm_instances:
+        assert (name, prelude) == ("dft_image", gpu._PRELUDE)
+        names.update(dict.fromkeys(expressions))
+    pixel = [n for n in names if n.startswith("dft_image_px<")]
+    # complex and real images and the uv sampling, 1 to 4 chains each
+    kinds = {tuple(n[len("dft_image_px<") : -1].split(", ")[1:3]) for n in pixel}
+    assert kinds == {("true", "2"), ("false", "2"), ("false", "1")}
+    assert len(pixel) >= 12
+    assert set(names) <= set(_audited())
+    ptx = ptx_audit.module_ptx("dft_image", tuple(names), arch, ptx_audit.DFT_PRELUDES)
     assert ptx_audit.violations(ptx, cvt=()) == []
 
 
