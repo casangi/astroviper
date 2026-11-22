@@ -17,8 +17,8 @@ without NVRTC). Their calls go through ``bind("dft_predict", gpu_min_size=0,
 gpu_memory_limit=6442450944)``.
 
 1. Options. Each invalid value of each option raises its exception type and
-   message from ``bind``. The default bind is the module's entry; any other is
-   a wrapper of it.
+   message from ``bind`` (``_variant``'s: test 40). The default bind is the
+   module's entry; any other is a wrapper of it.
 2. ``_cpu_isa="generic"``. In an AVX2 process it raises the interim
    ``ValueError``. In a generic process (G5's generic session) the call binds,
    and its CPU routes give ``dft=fast``'s bytes.
@@ -59,17 +59,23 @@ gpu_memory_limit=6442450944)``.
 10. No environment read in the new files (``cuda/dft_direct.cu`` and
     ``test_dft_gpu_dask.py`` among them).
 11. The kernel's cos/sin: ``_cos_sin_turns(t, "g1")`` and ``(t, "g2")``
-    (``dft_cos_sin_turns<VAR>``) are the reference's ``cos_sin_turns`` bit for
-    bit on ``test_dft_phasor``'s 2^18 turns; infinite and NaN turns give NaN
-    in both.
+    (``dft_cos_sin_turns<VAR, 0>``) are the reference's ``cos_sin_turns`` bit
+    for bit on ``test_dft_phasor``'s 2^18 turns; infinite and NaN turns give
+    NaN in both.
 12. The source keeps the rules of the exact kernels (no contraction, no
     rounding-mode intrinsic, no single precision, no bit casts but the
-    prelude's, no shared memory or atomics, no constants of its own), and its
+    prelude's, no shared memory or atomics, no constants of its own but the
+    literals of its copy of the prelude's cos/sin, test 37), and its
     operations are the reference's in its order, pinned against the
     reference's lines, as are the host's scaling, pixel list and write.
-13. The PTX of every instance (1-4 chains, real or complex, G1 or G2, W0 or
-    not) and of the test kernels passes the audit at compute_75, 86, 100 and
-    120.
+13. The PTX of every instance that the "auto" variant can choose (1-4
+    chains, real or complex, G1 or G2, W0 or not, the EMU masks 0, 3 and 15:
+    96) and of the test kernels of tests 11 and 36 passes the audit at
+    compute_75, 86, 100 and 120. A mask puts its classes' products on the
+    integer pipe: a test kernel has four integer products more per product
+    of its mask's classes than at mask 0 (three for a square whose two middle
+    products the back end merges), and a direct kernel with a mask has more
+    than at mask 0.
 14. Bitwise grid: 8 dtype pairs x 5 polarization maps (1 to 4 chains) x
     2 x 2 model planes x 3 channels, NaN visibilities kept, at w != 0 and
     w = 0, at G1 and G2, with bands of one image row, 37 pixels a launch and
@@ -97,8 +103,10 @@ gpu_memory_limit=6442450944)``.
 21. A fresh interpreter without the fast extension: one warning for two
     calls, and w = 0 and w != 0 calls on ``"gpu"`` with the reference's bytes.
 22. The trace line of a GPU call has the GPU's fields.
-23. ``prewarm_call()`` compiles its four instances, all of them audited, and
-    writes only its own arrays.
+23. ``prewarm_call()`` compiles its four instances (eight on a device whose
+    FP64 rate is at most 1/32 of its FP32 rate: G2 with the masks 3 and 15,
+    which the "auto" rule can choose there), all of them audited, and writes
+    only its own arrays.
 
 Tests 24-35 check the CPU+GPU sharing of engine-R calls (INTEGRATION P1),
 the errors (GD4 §4.7), the fit route and the memory bounds (GD4 §8) and the
@@ -152,6 +160,30 @@ share.
 34. Another thread runs Python code while a GPU call waits for the device
     (GD4 test 9).
 35. The trace line of a shared call has the share's fields.
+
+Tests 36-40 check phase 1b (GD4 §5): the cos/sin's products on the integer
+pipe (``dft_phasor::mulx<true>``, which ``test_dft_phasor``'s
+``test_dmul_emu_is_dmul_rn`` checks against ``__dmul_rn`` and NumPy) by the
+EMU masks, and the "auto" variant's choice by the device's FP64 rate.
+
+36. ``_cos_sin_turns(t, v)`` for v in ``"g1,emu15"`` and ``"g2,emu<m>"``, m
+    in {1, 2, 3, 4, 8, 15}: the reference's ``cos_sin_turns`` bit for bit on
+    ``test_dft_phasor``'s 2^18 turns (test 11's check).
+37. A text test: the copy's statements (``cos_sin_g1x``, ``cos_sin_g2x``) are
+    ``dft_phasor.cuh``'s ``cos_sin_g1`` and ``cos_sin_g2``, with ``mul(``
+    changed to ``mulx<E_k>(`` on exactly each class's products (5, 5, 4 and
+    2 of the classes 1, 2, 4 and 8) and nothing else; its names are the
+    prelude's, and bit k of EMU is E_k.
+38. Every B case at ``"g2,emu3"``, ``"g2,emu15"`` and ``"g1,emu15"``, test
+    14's grid at w != 0 and the D-B2 case (the W0 kernel) at ``"g2,emu15"``:
+    the reference's bytes = ``dft=fast``'s.
+39. The "auto" variant at 2, 6 and 16 warps per multiprocessor +- 1 sample,
+    for full-rate FP64 devices (compute capabilities 60, 70, 80, 90, 100) and
+    others (61, 75, 86, 89, 120), at 82, 28 and 132 multiprocessors; on the
+    device, a call's trace variant is the table's at 1, 3, 8 and 17 warps.
+40. ``_variant``: "g3", "g2,emu16", "G2", "g2,emu" and 2 raise L10's
+    ``ValueError``; each part of a valid spelling left out is the "auto"
+    rule's.
 """
 
 import functools
@@ -445,15 +477,6 @@ EXTRA = {  # name: (factory of (args, kwargs), the route at gpu_min_size=0)
     ]
     + [
         (
-            {"_variant": value},
-            ValueError,
-            f"_variant={value!r}: expected 'auto', or 'g1' or 'g2' with an optional "
-            "',emu<mask>' (mask 0 to 15) (only mask 0 is built yet)",
-        )
-        for value in ("g3", "G2", "g2,emu3", 2)
-    ]
-    + [
-        (
             {"_cpu_isa": value},
             ValueError,
             f"_cpu_isa={value!r}: expected 'best' (the best instruction set of the "
@@ -511,6 +534,7 @@ def test_bind_names_its_entry_and_wraps_it():
         {"gpu_memory_limit": "100%"},
         {"_variant": "g1"},
         {"_variant": "g2,emu0"},
+        {"_variant": "g2,emu15"},
         {"_share": "off"},
         {"_share": 0},
         {"_share": 0.3},
@@ -1107,13 +1131,13 @@ def _on_device(**options):
 @pytest.fixture
 def instances(monkeypatch):
     """The direct kernel's instances that the blocks of the calls ask for, as
-    ``(nc, cplx, var, w0)`` in order."""
+    ``(nc, cplx, var, w0, emu)`` in order."""
     seen = []
     names = gpu._names
 
-    def spy(nc, cplx, var, w0):
-        seen.append((nc, bool(cplx), var, bool(w0)))
-        return names(nc, cplx, var, w0)
+    def spy(nc, cplx, var, w0, emu):
+        seen.append((nc, bool(cplx), var, bool(w0), emu))
+        return names(nc, cplx, var, w0, emu)
 
     monkeypatch.setattr(gpu, "_names", spy)
     return seen
@@ -1153,6 +1177,13 @@ def _source():
 # ---------------------------------------------------------------------------------------------- 11. cos/sin
 @pytest.mark.parametrize("variant", ("g1", "g2"))
 def test_the_kernels_cos_sin_is_the_references(device, variant):
+    _check_cos_sin(variant)
+
+
+def _check_cos_sin(variant):
+    """``_cos_sin_turns(t, variant)`` is the reference's ``cos_sin_turns`` bit
+    for bit on ``test_dft_phasor``'s 2^18 turns, class by class; infinite and
+    NaN turns give NaN in both."""
     classes = phasor_tests._turn_classes()
     t = np.concatenate(list(classes.values()))
     assert t.size == 1 << 18
@@ -1200,9 +1231,31 @@ def test_the_source_keeps_the_rules():
         assert name not in code, name
     assert "--fmad=false" in _runtime.OPTIONS
     assert gpu._PRELUDE == ptx_audit.DFT_PRELUDES
-    assert not re.search(r"\d\.\d|\d[eE][-+]?\d", code)  # no constant of its own
+    # no constant of its own: the literals of the copy of the prelude's cos/sin
+    # are the prelude's (test 37)
+    rest = code
+    for name in EMU_COPY.values():
+        rest = rest.replace(_body(code, name), "")
+    assert not re.search(r"\d\.\d|\d[eE][-+]?\d", rest)
     for kernel in ("dft_direct", "dft_cos_sin_turns"):
         assert "__global__ void" in code and f" {kernel}(" in code
+
+
+#: The prelude's cos/sin routines and their copies with the EMU masks.
+EMU_COPY = {"cos_sin_g1": "cos_sin_g1x", "cos_sin_g2": "cos_sin_g2x"}
+
+
+def _body(code, name):
+    """The body of the function ``name`` in ``code`` (comments stripped):
+    the text between the braces after its parameter list."""
+    start = code.index(f" {name}(")
+    open_brace = code.index("{", code.index(")", start))
+    depth = 0
+    for end in range(open_brace, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[end], 0)
+        if depth == 0:
+            return code[open_brace + 1 : end]
+    raise AssertionError(f"no end of {name}")
 
 
 #: The reference's lines (``direct_fourier_transform.cpp``) and the lines of
@@ -1297,27 +1350,90 @@ def test_the_operation_order_is_the_references(step):
 
 
 # ---------------------------------------------------------------------------------------------- 13. PTX audit
+#: The EMU masks that the "auto" variant can choose (and test 38 forces).
+AUTO_MASKS = (0, 3, 15)
+#: The cos/sin variants of tests 11 and 36 (the test kernel's instances).
+COS_SIN_VARIANTS = ("g1", "g2")
+EMU_COS_SIN_VARIANTS = (
+    "g1,emu15",
+    "g2,emu1",
+    "g2,emu2",
+    "g2,emu3",
+    "g2,emu4",
+    "g2,emu8",
+    "g2,emu15",
+)
+
+
+def _cos_sin_name(variant):
+    var, _, emu = variant.partition(",emu")
+    return f"dft_cos_sin_turns<{var[1]}, {emu or 0}>"
+
+
 def _audited():
-    """Every instance of the direct kernel (1-4 chains, real or complex, G1 or
-    G2, W0 or not) and the test kernels."""
+    """Every instance of the direct kernel that the "auto" variant can choose
+    (1-4 chains, real or complex, G1 or G2, W0 or not, the masks 0, 3 and 15)
+    and the test kernels of tests 11 and 36."""
     names = [
-        gpu._names(nc, cplx, var, w0)[0]
+        gpu._names(nc, cplx, var, w0, emu)[0]
         for nc in (1, 2, 3, 4)
         for cplx in (False, True)
         for var in (1, 2)
         for w0 in (False, True)
+        for emu in AUTO_MASKS
     ]
-    return (*names, "dft_cos_sin_turns<1>", "dft_cos_sin_turns<2>")
+    turns = [_cos_sin_name(v) for v in COS_SIN_VARIANTS + EMU_COS_SIN_VARIANTS]
+    return (*names, *turns)
+
+
+#: The products of each EMU class (test 37 counts them in the source), and
+#: its squares (z z, x x), whose two middle products the back end may merge
+#: (compute_100 and 120 do in G1).
+EMU_CLASS_PRODUCTS = {1: 5, 2: 5, 4: 4, 8: 2}
+EMU_CLASS_SQUARES = {1: 0, 2: 0, 4: 1, 8: 1}
+#: An integer product in PTX (dmul_emu forms each product from four).
+INTEGER_PRODUCT = re.compile(r"\b(?:mul|mad)\.(?:lo|hi|wide)\.[su](?:32|64)\b")
+MANGLED = {
+    "turns": re.compile(r"_Z17dft_cos_sin_turnsILi(\d+)ELi(\d+)EE"),
+    "direct": re.compile(r"_Z10dft_directILi(\d)ELb([01])ELi(\d)ELb([01])ELi(\d+)EE"),
+}
+
+
+def _integer_products(ptx):
+    """The integer products of each kernel entry of ``ptx``, by its template
+    arguments: ``{"turns": {(VAR, EMU): n}, "direct": {(NC, CPLX, VAR, W0,
+    EMU): n}}``."""
+    found = {kind: {} for kind in MANGLED}
+    for piece in re.split(r"\.entry\s+", ptx)[1:]:
+        name = piece.split("(", 1)[0].strip()
+        for kind, pattern in MANGLED.items():
+            if match := pattern.match(name):
+                key = tuple(int(g) for g in match.groups())
+                found[kind][key] = len(INTEGER_PRODUCT.findall(piece))
+    return found
 
 
 @pytest.mark.parametrize("arch", ptx_audit.ARCHS)
 def test_the_kernels_pass_the_ptx_audit(arch):
-    assert len(set(_audited())) == 34
+    assert len(set(_audited())) == 96 + 9
     ptx = ptx_audit.module_ptx("dft_direct", _audited(), arch, ptx_audit.DFT_PRELUDES)
     ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
     assert {"add.rn.f64", "sub.rn.f64", "mul.rn.f64"} <= ops
     assert not any(op.endswith((".f32", ".f16")) for op in ops), ops
     assert ptx_audit.violations(ptx, cvt=()) == []
+    # the masks: each product of the mask's classes on the integer pipe (four
+    # integer products each, three for a square whose middle ones merge), and
+    # no other
+    products = _integer_products(ptx)
+    turns, direct = products["turns"], products["direct"]
+    assert len(turns) == 9 and len(direct) == 96
+    for (var, emu), count in turns.items():
+        emulated = sum(n for k, n in EMU_CLASS_PRODUCTS.items() if emu & k)
+        squares = sum(n for k, n in EMU_CLASS_SQUARES.items() if emu & k)
+        more = count - turns[var, 0]
+        assert 4 * emulated - squares <= more <= 4 * emulated, (var, emu, more)
+    for (*kind, emu), count in direct.items():
+        assert (count > direct[(*kind, 0)]) == (emu != 0), (kind, emu)
 
 
 # ---------------------------------------------------------------------------------------------- 14. bitwise grid
@@ -1366,6 +1482,10 @@ def _grid_call(model_dtype, vis_dtype, maps, w):
 def small_runs(monkeypatch):
     """Bands of one image row of the grid's models, 37 pixels a launch and 7
     samples a block."""
+    _small_runs(monkeypatch)
+
+
+def _small_runs(monkeypatch):
     monkeypatch.setattr(gpu, "_B_PX", 48)
     monkeypatch.setattr(gpu, "_P_LAUNCH", 37)
     monkeypatch.setattr(gpu, "_S_BLK", 7)
@@ -1389,7 +1509,8 @@ def test_bitwise_grid(
         path, fields, got = _ran(function, make, reports)
     assert path == "gpu"
     _check_same(got, want)
-    assert {(v, w0) for _, _, v, w0 in instances} == {(var, w == "w0")}
+    # 7 samples a block: the "auto" mask is 0
+    assert {(v, w0, e) for _, _, v, w0, e in instances} == {(var, w == "w0", 0)}
     assert fields["planes"] == 4 and fields["chains"] == [chains] * 4
     assert fields["bands"] == 40 and fields["variant"] == f"{variant},emu0"
     if w == "w":
@@ -1474,9 +1595,9 @@ def test_edge_cases(device, reports, instances, name, variant):
     _check_same(fc._outcome(fastdft.dft_predict, make), want)
     assert instances
     if variant != "auto":
-        assert {v for _, _, v, _ in instances} == {int(variant[1])}
+        assert {v for _, _, v, _, _ in instances} == {int(variant[1])}
     if kinds is not None:
-        assert {(cplx, w0) for _, cplx, _, w0 in instances} == {kinds}
+        assert {(cplx, w0) for _, cplx, _, w0, _ in instances} == {kinds}
 
 
 # ---------------------------------------------------------------------------------------------- 16. C1
@@ -1514,9 +1635,9 @@ gpu.report_path = lambda kernel, path, **fields: paths.append(path)
 names = gpu._names
 
 
-def spy(nc, cplx, var, w0):
-    instances.append([nc, bool(cplx), var, bool(w0)])
-    return names(nc, cplx, var, w0)
+def spy(nc, cplx, var, w0, emu):
+    instances.append([nc, bool(cplx), var, bool(w0), emu])
+    return names(nc, cplx, var, w0, emu)
 
 
 gpu._names = spy
@@ -1578,7 +1699,7 @@ def test_host_pack_is_independent_of_numpys_simd(device, run_python, tmp_path, r
     )
     result = json.loads(output.rpartition("RESULT ")[2])
     assert result["paths"] == ["gpu", "gpu"] and result["still_on"] == []
-    assert {w0 for *_, w0 in result["instances"]} == {False, True}
+    assert {w0 for _, _, _, w0, _ in result["instances"]} == {False, True}
     for name, vis in mine.items():
         theirs = np.load(out / f"{name}.npy")
         np.testing.assert_array_equal(fc._words(theirs), fc._words(vis))
@@ -1723,8 +1844,8 @@ def test_reference_bytes_mode_without_fast(device, run_python, tmp_path):
     assert result["fast"] is False and result["paths"] == ["gpu", "gpu"]
     (warning,) = result["warnings"]
     assert "every call writes the reference's bytes" in warning
-    assert [w0 for *_, w0 in result["instances"]][0] is False
-    assert {w0 for *_, w0 in result["instances"]} == {False, True}
+    assert [w0 for _, _, _, w0, _ in result["instances"]][0] is False
+    assert {w0 for _, _, _, w0, _ in result["instances"]} == {False, True}
     for name, vis in expected.items():
         theirs = np.load(out / f"{name}.npy")
         np.testing.assert_array_equal(fc._words(theirs), fc._words(vis))
@@ -1771,7 +1892,8 @@ def test_trace_of_a_gpu_call(device, tmp_path):
     assert (record["cpu_rows"], record["cpu_share"], record["cpu_s"]) == (0, 0.0, 0.0)
     assert record["cpu_path"] is None and record["share_refused"] is None
     assert record["cpu_share_declined"] is False
-    assert record["variant"] in ("g1,emu0", "g2,emu0")
+    assert gpu._VARIANT.fullmatch(record["variant"])  # "g<v>,emu<m>"
+    assert "," in record["variant"]
     assert record["samples"] == plan.total and record["planes"] == len(plan.planes)
     assert len(record["chains"]) == len(plan.planes)
     assert record["bands"] == 1 and record["launches"] >= len(plan.planes)
@@ -1800,21 +1922,31 @@ def test_prewarm_call(device, monkeypatch, reports):
 
     monkeypatch.setattr(gpu, "_write", recorded)
     gpu.prewarm_call()
+    # G1 and G2, and where the "auto" rule can choose them the masks 3 and 15
+    variants = [(1, 0), (2, 0)]
+    if gpu._capability(device) not in gpu._FULL_RATE_FP64:
+        variants += [(2, 3), (2, 15)]
+    capability, sm_count = gpu._capability(device), device.sm_count
+    chosen = {gpu._auto_variant(capability, sm_count, n << 5) for n in range(1 << 15)}
+    assert chosen == set(variants)
     expected = [
-        gpu._names(nc, cplx, var, False)[0]
-        for var in (1, 2)
+        gpu._names(nc, cplx, var, False, emu)[0]
+        for var, emu in variants
         for nc, cplx in ((1, False), (2, True))
     ]
     assert list(dict.fromkeys(asked)) == expected
     assert [(k, p, f["chains"]) for k, p, f in reports] == [
         ("dft", "gpu", [1, 1]),
         ("dft", "gpu", [2, 2]),
-    ] * 2
+    ] * len(variants)
+    assert [f["variant"] for *_, f in reports] == [
+        f"g{var},emu{emu}" for var, emu in variants for _ in range(2)
+    ]
     compiled = {e for key in device._modules if key[0] == "dft_direct" for e in key[1]}
     assert set(expected) <= compiled <= set(_audited())
-    # its writes: two planes into each of its four vis_data, all of them
+    # its writes: two planes into each of its vis_data (two a variant), all of them
     targets = list({id(w.base): w.base for w in writes}.values())
-    assert len(writes) == 8 and len(targets) == 4
+    assert len(writes) == 4 * len(variants) and len(targets) == 2 * len(variants)
     for target in targets:
         assert target.shape == (2, 64, 1, 2) and target.dtype == np.complex128
         assert np.all(target != 0) and np.isfinite(target).all()
@@ -2055,17 +2187,29 @@ def test_auto_share_rule_takes_the_calibrated_rates():
     assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 0, 0.5) is None
 
 
-def test_the_rates_are_the_estimates():
+def test_the_rates_are_the_estimates(monkeypatch):
     for n, rate in gpu._GPU_RATE:
         assert gpu._gpu_rate(n) == pytest.approx(rate, rel=1e-12)
     assert gpu._gpu_rate(1) == 1.45e9 and gpu._gpu_rate(10**6) == 6.19e9
     middle = gpu._gpu_rate(math.sqrt(1024 * 2624))
     assert middle == pytest.approx((1.45e9 + 3.72e9) / 2, rel=1e-12)
+    # the integer pipe's (GD4 §5, w != 0): from 6 warps per multiprocessor
+    assert gpu._GPU_RATE_EMU == ((20992, 8.18e9), (70140, 7.83e9))
+    assert gpu._gpu_rate(1, True) == 8.18e9 and gpu._gpu_rate(10**6, True) == 7.83e9
     plan = types.SimpleNamespace(total=6000, planes=(0, 1), threads=3)
     device = types.SimpleNamespace(sm_count=41)
-    r_gpu, r_cpu = gpu._rates(device, plan)
-    assert r_gpu == gpu._gpu_rate(3000) * 41 / 82
-    assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count())
+    for capability in ("86", "80"):
+        monkeypatch.setattr(gpu, "_capability", lambda device, c=capability: c)
+        r_gpu, r_cpu = gpu._rates(device, plan)  # 2.3 warps per multiprocessor
+        assert r_gpu == gpu._gpu_rate(3000) * 41 / 82
+        assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count())
+    warp = 32 * 41
+    for per_plane, emu in ((6 * warp - 1, False), (6 * warp, True), (2**20, True)):
+        plan = types.SimpleNamespace(total=2 * per_plane, planes=(0, 1), threads=3)
+        monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+        assert gpu._rates(device, plan)[0] == gpu._gpu_rate(per_plane, emu) * 41 / 82
+        monkeypatch.setattr(gpu, "_capability", lambda device: "80")  # full rate
+        assert gpu._rates(device, plan)[0] == gpu._gpu_rate(per_plane) * 41 / 82
 
 
 # ---------------------------------------------------------------------------------------------- 27. calibration
@@ -2553,3 +2697,243 @@ def test_trace_of_a_shared_call(device, tmp_path):
     assert record["cpu_s"] > 0.0 and record["share_refused"] is None
     assert record["cpu_share_declined"] is False
     assert record["samples"] == 192 and record["planes"] == 1
+
+
+# ---------------------------------------------------------------------------------------------- 36. EMU cos/sin
+@pytest.mark.parametrize("variant", EMU_COS_SIN_VARIANTS)
+def test_emu_cos_sin_is_the_references(device, variant):
+    _check_cos_sin(variant)
+
+
+# ---------------------------------------------------------------------------------------------- 37. the copy
+#: The product classes of the EMU mask (GD4 §5), by the operands of each
+#: product of the prelude's cos/sin as written: 1 the sine's Horner products,
+#: 2 the cosine's, 4 x z, (x z) ps, z z and (z z) pc, 8 2 pi y (G1: 2 pi (r -
+#: 0.25 q)) and x x.
+EMU_CLASSES = {
+    1: (("kSin0", "z"), ("ps", "z")),
+    2: (("kCos0", "z"), ("pc", "z")),
+    4: (("x", "z"), ("mul(x, z)", "ps"), ("z", "z"), ("mul(z, z)", "pc")),
+    8: (("kTwoPi", "sub(reduced, mul(0.25, quarter))"), ("kTwoPi", "y"), ("x", "x")),
+}
+#: The products that stay mul, by routine, in order: the exact products by
+#: powers of two (4 r, 0.25 q, 0.5 z) and G1's quarter rotation.
+EMU_KEPT = {
+    "cos_sin_g1": [
+        ("4.0", "reduced"),
+        ("0.25", "quarter"),
+        ("0.5", "z"),
+        ("quarter", "sub(2.0, abs_quarter)"),
+        ("cos_quarter", "cos_x"),
+        ("sin_quarter", "sin_x"),
+        ("sin_quarter", "cos_x"),
+        ("cos_quarter", "sin_x"),
+    ],
+    "cos_sin_g2": [("0.5", "z")],
+}
+
+
+def _products(body):
+    """Every product ``mul(a, b)`` of ``body`` in order, as ``(position, a,
+    b)`` with the operands as written."""
+    found = []
+    for match in re.finditer(r"\bmul\(", body):
+        depth, start, operands = 0, match.end(), []
+        for k in range(match.end(), len(body)):
+            if body[k] == "(":
+                depth += 1
+            elif body[k] == ")" and depth:
+                depth -= 1
+            elif body[k] in ",)" and depth == 0:
+                operands.append(body[start:k].strip())
+                start = k + 1
+                if body[k] == ")":
+                    break
+        found.append((match.start(), *operands))
+    return found
+
+
+def _emu_class(a, b):
+    """The EMU class of the product a b; 0: it stays mul."""
+    return next((k for k, pairs in EMU_CLASSES.items() if (a, b) in pairs), 0)
+
+
+def _parameters(code, name):
+    start = code.index(f" {name}(") + len(name) + 2
+    return code[start : code.index(")", start)]
+
+
+@pytest.mark.parametrize("routine", EMU_COPY)
+def test_the_emu_cos_sin_is_the_preludes_line_for_line(routine):
+    """The copy's statements are the prelude's routine's, with ``mul(``
+    changed to ``mulx<E_k>(`` on exactly the products of each class k and
+    nothing else; its names are the prelude's, and bit k of EMU is E_k."""
+    prelude = _code(CUDA.joinpath("dft_phasor.cuh").read_text(encoding="utf-8"))
+    code = _code(_source())
+    name = EMU_COPY[routine]
+    original, copy = _body(prelude, routine), _body(code, name)
+    products = _products(original)
+    expected, counts = original, dict.fromkeys((1, 2, 4, 8), 0)
+    for position, a, b in reversed(products):
+        k = _emu_class(a, b)
+        if k:
+            counts[k] += 1
+            expected = f"{expected[:position]}mulx<E{k}>({expected[position + 4 :]}"
+    assert counts == {1: 5, 2: 5, 4: 4, 8: 2}
+    assert [(a, b) for _, a, b in products if not _emu_class(a, b)] == EMU_KEPT[routine]
+    assert " ".join(copy.split()) == " ".join(expected.split())
+    assert _parameters(code, name) == _parameters(prelude, routine)
+    head = (
+        "template <bool E1, bool E2, bool E4, bool E8>\n__device__ __forceinline__ void"
+    )
+    assert f"{head} {name}(" in code
+    names = set(re.findall(r"\bk[A-Z]\w*", copy)) | {"mulx"}
+    names |= {n for n in ("round_to_integer", "cos_sin_g1") if f"{n}(" in copy}
+    for used in names:
+        assert f"using dft_phasor::{used};" in code, used
+    assert (
+        "constexpr bool E1 = (EMU & 1) != 0, E2 = (EMU & 2) != 0, E4 = (EMU & 4) != 0, "
+        "E8 = (EMU & 8) != 0;\n"
+        "    if (EMU == 0) dft_phasor::cos_sin<VAR>(t, c, s);\n"
+        "    else if (VAR == 1) cos_sin_g1x<E1, E2, E4, E8>(t, c, s);\n"
+        "    else cos_sin_g2x<E1, E2, E4, E8>(t, c, s);"
+    ) in code
+
+
+# ---------------------------------------------------------------------------------------------- 38. bitwise with EMU
+#: name: (factory of (args, kwargs), the forced variant, the kind of case).
+EMU_CASES = {
+    **{
+        f"B-{name}-{variant}": (fc._given(build), variant, "B")
+        for name, build in fc.B_CASES.items()
+        for variant in ("g2,emu3", "g2,emu15", "g1,emu15")
+    },
+    **{
+        f"grid-{'-'.join(dtypes)}-{maps}-w-g2,emu15": (
+            fc._given(functools.partial(_grid_call, *dtypes, maps, "w")),
+            "g2,emu15",
+            "grid",
+        )
+        for dtypes in GRID_DTYPES
+        for maps in GRID_MAPS
+    },
+    "J-d_b2_w0-g2,emu15": (fc._given(fc._with_vis(fc._d_b2_call)), "g2,emu15", "w0"),
+}
+
+
+@pytest.mark.parametrize("case", EMU_CASES)
+def test_bitwise_with_emu(device, monkeypatch, reports, instances, case):
+    """Every B case at the masks 3 and 15 of G2 and 15 of G1, test 14's grid
+    at w != 0 and the D-B2 case (the W0 kernel) at G2's mask 15: the
+    reference's bytes = dft=fast's."""
+    make, variant, kind = EMU_CASES[case]
+    if kind == "grid":
+        _small_runs(monkeypatch)
+    want = fc._outcome(reference, make)
+    path, fields, got = _ran(_on_device(_variant=variant), make, reports)
+    assert path == "gpu" and fields["variant"] == variant
+    _check_same(got, want)
+    _check_same(fc._outcome(fastdft.dft_predict, make), want)
+    var, emu = int(variant[1]), int(variant.partition(",emu")[2])
+    assert {(v, e) for _, _, v, _, e in instances} == {(var, emu)}
+    if kind == "grid":
+        assert fields["bands"] == 40 and fields["planes"] == 4
+        assert {w0 for _, _, _, w0, _ in instances} == {False}
+    if kind == "w0":
+        assert {(cplx, w0) for _, cplx, _, w0, _ in instances} == {(False, True)}
+
+
+# ---------------------------------------------------------------------------------------------- 39. the auto variant
+#: Compute capabilities with a full-rate FP64 unit, and some whose FP64 rate
+#: is at most 1/32 of their FP32 rate.
+FULL_RATE = ("60", "70", "80", "90", "100")
+SLOW_FP64 = ("61", "75", "86", "89", "120")
+#: The "auto" variant at 2, 6 and 16 warps per multiprocessor and one sample
+#: less or more: (on a full-rate device, on the others).
+AUTO_TABLE = {
+    (2, -1): ((1, 0), (1, 0)),
+    (2, 0): ((2, 0), (2, 0)),
+    (2, 1): ((2, 0), (2, 0)),
+    (6, -1): ((2, 0), (2, 0)),
+    (6, 0): ((2, 0), (2, 3)),
+    (6, 1): ((2, 0), (2, 3)),
+    (16, -1): ((2, 0), (2, 3)),
+    (16, 0): ((2, 0), (2, 15)),
+    (16, 1): ((2, 0), (2, 15)),
+}
+
+
+@pytest.mark.parametrize("sm_count", (82, 28, 132))
+def test_auto_variant_table(sm_count):
+    assert gpu._FULL_RATE_FP64 == set(FULL_RATE)
+    warp = 32 * sm_count
+    for capability in FULL_RATE + SLOW_FP64:
+        slow = capability in SLOW_FP64
+        for (warps, offset), want in AUTO_TABLE.items():
+            got = gpu._auto_variant(capability, sm_count, warps * warp + offset)
+            assert got == want[slow], (capability, warps, offset)
+        assert gpu._auto_variant(capability, sm_count, 0) == (1, 0)
+        assert gpu._auto_variant(capability, sm_count, 1 << 18) == (
+            2,
+            15 if slow else 0,
+        )
+
+
+def test_auto_variant_table_on_the_device(device, reports):
+    """A call of one plane of n samples (one block) at 1, 3, 8 and 17 warps
+    per multiprocessor: its trace's variant is the table's for this device's
+    compute capability and multiprocessors, and its bytes the reference's."""
+    capability, sm_count = gpu._capability(device), device.sm_count
+    assert capability == str(device.cp.cuda.Device(device.id).compute_capability)
+    seen = set()
+    for warps in (1, 3, 8, 17):
+        n = warps * 32 * sm_count
+        build = functools.partial(
+            fc._b_call, 70 + warps, n_l=4, n_m=4, m_pol=1, pol_map=(0,), n_time=1
+        )
+        make = fc._given(functools.partial(build, n_baseline=n))
+        want = fc._outcome(reference, make)
+        path, fields, got = _ran(_on_device(), make, reports)
+        var, emu = gpu._auto_variant(capability, sm_count, n)
+        assert path == "gpu" and fields["samples"] == n
+        assert fields["variant"] == f"g{var},emu{emu}"
+        _check_same(got, want)
+        seen.add((var, emu))
+    slow = {(2, 3), (2, 15)} if capability not in gpu._FULL_RATE_FP64 else set()
+    assert seen == {(1, 0), (2, 0)} | slow
+
+
+# ---------------------------------------------------------------------------------------------- 40. variant options
+@pytest.mark.parametrize("value", ("g3", "g2,emu16", "G2", "g2,emu", 2), ids=str)
+def test_variant_options(value):
+    with pytest.raises(ValueError) as e:
+        gpu.bind("dft_predict", _variant=value)
+    assert type(e.value) is ValueError
+    assert str(e.value) == (
+        f"_variant={value!r}: expected 'auto', or 'g1' or 'g2' with an optional "
+        "',emu<mask>' (mask 0 to 15)"
+    )
+
+
+def test_variant_spellings(monkeypatch):
+    """L10's grammar; each part left out is the "auto" rule's."""
+    device = types.SimpleNamespace(sm_count=82)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    n = 16 * 32 * 82  # "auto": (2, 15)
+    for value, var, emu, chosen in (
+        ("auto", None, None, (2, 15)),
+        ("g1", 1, None, (1, 15)),
+        ("g2", 2, None, (2, 15)),
+        ("g1,emu0", 1, 0, (1, 0)),
+        ("g2,emu3", 2, 3, (2, 3)),
+        ("g1,emu9", 1, 9, (1, 9)),
+        ("g2,emu15", 2, 15, (2, 15)),
+    ):
+        options = gpu._options(None, None, value, "auto", "best", None)
+        assert (options.var, options.emu) == (var, emu), value
+        assert gpu._variant(device, options, n) == chosen, value
+        bound = gpu.bind("dft_predict", _variant=value)
+        assert (bound is gpu.dft_predict) == (value == "auto")
+    options = gpu._options(None, None, "g2", "auto", "best", None)
+    assert gpu._variant(device, options, 6 * 32 * 82 - 1) == (2, 0)
+    assert gpu._variant(device, options, 1) == (2, 0)
