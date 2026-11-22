@@ -27,7 +27,10 @@ an AVX2 unit's copy of an inline or template function for every caller,
 generic code included. Their object files are read from the build directory,
 ``ASTROVIPER_BUILD_DIR`` or else ``build/*`` of the repository (the package's
 default), only where the module linked there is the installed one, byte for
-byte; the test is skipped when there is none. Where a C++ compiler is on the
+byte; the test is skipped when there is none. From the same objects, the
+installed module's instructions on registers wider than xmm must be its AVX2
+units' (by mnemonic and count), so that no generic object, whose LTO bytecode
+objdump cannot read, emits AVX code. Where a C++ compiler is on the
 path, each AVX2 unit is also compiled at every optimisation level a build
 type gives it (Debug: -Og, see cmake/AstroviperKernels.cmake) and checked the
 same way.
@@ -47,6 +50,7 @@ import platform
 import re
 import shutil
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -265,6 +269,38 @@ def _check_avx2_object(path):
     assert [s for s in symbols if s[0] in ("W", "V", "u")] == [], path.name
     assert any(kind == "T" for kind, _ in symbols), f"{path.name} exports nothing"
     assert WIDE_REGISTER.search(_instructions(path)), f"{path.name} has no AVX code"
+
+
+def _wide_mnemonics(text):
+    """``{mnemonic: count}`` of the disassembled instructions in ``text`` that
+    name a register wider than xmm."""
+    found = Counter()
+    for line in text.splitlines():
+        if INSTRUCTION.match(line):
+            instruction = line.split("\t", 1)[1]
+            if WIDE_REGISTER.search(instruction):
+                found[instruction.split()[0]] += 1
+    return found
+
+
+@pytest.mark.parametrize("relative", FAST_MODULES, ids=lambda r: r.split("/")[-1])
+def test_fast_module_has_wide_registers_only_in_its_avx2_units(relative):
+    """The generic objects of a fast module hold LTO bytecode, which objdump
+    cannot read, so the linked module is read instead: its instructions on a
+    register wider than xmm are those of its ``*_avx2.cpp`` objects (built
+    without LTO and linked as compiled), mnemonic for mnemonic, so that its
+    generic code (the generic routines, the driver, the binding) has none."""
+    objects = _avx2_objects(relative)
+    if not objects:
+        pytest.skip(
+            "no build directory with the installed module's objects "
+            "(ASTROVIPER_BUILD_DIR)"
+        )
+    units = Counter()
+    for path in objects:
+        units += _wide_mnemonics(_instructions(path))
+    assert units, "the AVX2 units have no AVX code"
+    assert _wide_mnemonics(_instructions(_module_file(relative))) == units
 
 
 @pytest.mark.skipif(NM is None, reason="nm (binutils) is not installed")
