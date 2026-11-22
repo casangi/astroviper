@@ -41,7 +41,16 @@ call writes the reference's bytes: the calls the GPU takes run on the GPU
 Paths (the trace line of each call, ``report_path("dft", path, ...)``)
 -------------------------------------------------------------------------
 ``"gpu"``
-    The GPU ran the call.
+    The GPU ran the call. Its fields: ``variant`` (the cos/sin variant and
+    the products' mask that ran the most samples, ``"g1,emu0"`` or
+    ``"g2,emu0"``), ``samples`` (the call's), ``pixels`` (the kept pixels,
+    summed over the planes), ``planes`` (those with samples), ``chains`` (per
+    plane), ``bands`` (of the image, in whole rows), ``launches``, ``init_s``
+    (the device's set-up and the time the call spent compiling or loading
+    kernels), ``device_s`` (from each block's upload to its sums, summed: it
+    includes the host's packing of the bands, which overlaps the device's
+    work), ``host_s`` (the host's scaling, packing and writing) and
+    ``versions`` (CUDA driver, runtime and NVRTC).
 ``"S"``, ``"B"``
     ``dft=fast`` ran it, on its own path, as ``dft=fast`` would.
 ``"routed"``
@@ -109,6 +118,7 @@ import math
 import operator
 import os
 import re
+import time
 from typing import NamedTuple
 
 import numpy as np
@@ -125,6 +135,7 @@ __all__ = [
     "bind",
     "check_environment",
     "dft_predict",
+    "prewarm_call",
 ]
 
 KERNEL = "dft"
@@ -186,6 +197,24 @@ _VIS_DTYPES = (np.dtype("c8"), np.dtype("c16"))
 _F8, _I8 = np.dtype(np.float64), np.dtype(np.int64)
 # In steps 1-3; step 4 widens it to L10's grammar (masks 0 to 15).
 _VARIANT = re.compile(r"g([12])(?:,emu([0-9]|1[0-5]))?")
+
+#: The GPU run's sizes (GD4 §4.4), none of which changes a byte: the image
+#: pixels of a band (whole image rows, at least one), the samples of a block,
+#: the pixels of a launch (None: about TARGET_MS of work at the estimated rate
+#: _R_EST, in terms/s on 82 multiprocessors, scaled by the device's; tests set
+#: it), and the threads of a block (the kernel's __launch_bounds__).
+_B_PX = 1 << 19
+_S_BLK = 1 << 18
+_P_LAUNCH = None
+TARGET_MS = 25.0
+_R_EST = 5e9
+_THREADS = 32
+#: The samples per multiprocessor (two warps) from which G2 is faster than G1
+#: (GD4 J §1.3); speed only.
+_G2_PER_SM = 64
+#: The host's poll of the device's events (a blocking synchronize would spin
+#: a core), in seconds.
+_POLL_S = 0.002
 
 _logger = logging.getLogger("astroviper.kernels")
 
@@ -772,5 +801,343 @@ def _on_gpu(fast, call, plan, chains, options, args, kwargs):
         return _gpu(device, fast, call, plan, chains, options, args, kwargs)
 
 
+def _names(nc, cplx, var, w0):
+    """The name expressions of the direct kernel's instance for ``nc`` chains,
+    complex values (``cplx``) or not, the cos/sin variant ``var`` (1: G1, 2:
+    G2) and ``w0`` (every sample's w is +-0): the 1-tuple
+    ``("dft_direct<NC, true|false, VAR, true|false>",)``."""
+    flag = ("false", "true")
+    return (f"dft_direct<{nc}, {flag[bool(cplx)]}, {var}, {flag[bool(w0)]}>",)
+
+
+def _variant(device, options, n):
+    """The cos/sin variant of a block of ``n`` samples: the one ``_variant``
+    forces, else G1 below two warps per multiprocessor, where it is the
+    faster, else G2 (speed only: both give the reference's bits)."""
+    if options.var is not None:
+        return options.var
+    return 1 if n < _G2_PER_SM * device.sm_count else 2
+
+
+def _scaled(call, rows, chans):
+    """The scaled u, v, w (turns per unit direction cosine) of the samples
+    ``rows`` x ``chans`` (flat row indices and channels), row-major, as the
+    reference forms them (``cpp:563-585``): per channel scale = RN(f /
+    299792458.0), then u = RN(uvw0 scale), v and w alike. A (samples, 3)
+    array."""
+    scale = np.divide(call.frequency[chans], _SPEED_OF_LIGHT)
+    uvw = call.uvw.reshape(-1, 3)[rows]
+    return np.multiply(uvw[:, None, :], scale[None, :, None]).reshape(-1, 3)
+
+
+def _pack_band(call, values, chains, r0, r1):
+    """The kept pixels of the image rows [r0, r1) of a model plane
+    (``values``: its m_pol x n_l x n_m values) and their values, on the host,
+    one NumPy ufunc per IEEE operation (GD4 §3.1): ``(px, val)``, px (P, 3)
+    the l, m and n - 1 of each kept pixel in row-major order, val (P, NC,
+    1 + cplx) model / n of each chain.
+
+    A pixel is kept where a referenced polarization of the plane has a
+    component x != 0 on its native dtype (-0.0 dropped, a float32 subnormal
+    kept: NumPy does not flush). The chains are tested: each referenced
+    polarization equals one of them bit for bit. The reference keeps the
+    pixels where any polarization is non-zero (``cpp:519-561``); the pixels it
+    keeps beyond these add only +-0 to sums that start at +0.0, which are never
+    -0 in RN, so they change nothing.
+
+    Per kept pixel, as ``direction_n`` (``cpp:167-171``): r2 = RN(RN(l l) +
+    RN(m m)), n = RN(sqrt(RN(1 - r2))), n - 1 = RN(RN(-r2) / RN(1 + n)); per
+    chain, model / n = RN(x / n), x the exact double of the value (its real
+    part, and its imaginary part for complex chains)."""
+    n_m = values.shape[2]
+    kept = np.zeros((r1 - r0) * n_m, bool)
+    for pol in chains.chains:
+        x = values[pol, r0:r1].reshape(-1)
+        if x.dtype.kind == "c":
+            kept |= x.real != 0
+            kept |= x.imag != 0
+        else:
+            kept |= x != 0
+    index = np.flatnonzero(kept)
+    l = call.l[r0 + index // n_m]
+    m = call.m[index % n_m]
+    r2 = np.add(np.multiply(l, l), np.multiply(m, m))
+    n = np.sqrt(np.subtract(1.0, r2))
+    px = np.empty((index.size, 3))
+    px[:, 0], px[:, 1] = l, m
+    np.divide(np.negative(r2), np.add(1.0, n), out=px[:, 2])
+    parts = 2 if chains.cplx else 1
+    val = np.empty((index.size, len(chains.chains), parts))
+    for h, pol in enumerate(chains.chains):
+        x = values[pol, r0:r1].reshape(-1)[index]
+        if x.dtype.kind == "c":
+            np.divide(x.real.astype(np.float64), n, out=val[:, h, 0])
+            if chains.cplx:
+                np.divide(x.imag.astype(np.float64), n, out=val[:, h, 1])
+        else:
+            np.divide(x.astype(np.float64), n, out=val[:, h, 0])
+    return px, val
+
+
+def _write(vis, rows, chans, chain_of, sums):
+    """The write of a block of samples (the last loop of the reference's
+    ``dft_predict``, ``cpp:613-622``): for each sample k (flat row
+    ``rows[k]``, channel ``chans[k]``) and each polarization p, ``vis[row,
+    channel, p]`` = (sums[k, chain_of[p], 0], sums[k, chain_of[p], 1]),
+    narrowed to vis_data's real dtype by ``astype`` (IEEE round to nearest,
+    overflow to inf, gradual underflow: ``static_cast``'s), overflow warnings
+    suppressed, unless the current value has a NaN part, which is kept.
+
+    ``vis`` is vis_data as (rows, channels, polarizations), written in place
+    (a misaligned one too); nothing else is written (C4)."""
+    real = vis.real.dtype
+    with np.errstate(over="ignore"):
+        for p, h in enumerate(chain_of):
+            current = vis[rows, chans, p]
+            keep = ~(np.isnan(current.real) | np.isnan(current.imag))
+            value = np.empty(rows.size, vis.dtype)
+            value.real = sums[:, h, 0].astype(real)
+            value.imag = sums[:, h, 1].astype(real)
+            vis[rows[keep], chans[keep], p] = value[keep]
+
+
+def _launch(kernel, grid, threads, args):
+    """One launch of ``kernel`` on the current stream (a module function, so
+    that tests can make a launch fail)."""
+    kernel((grid,), (threads,), args)
+
+
+def _wait(event):
+    """Wait for ``event`` by polling it, the GIL released between the polls
+    (GD4 §4.4: a blocking synchronize would spin a core)."""
+    while not event.done:
+        time.sleep(_POLL_S)
+
+
+class _Slot:
+    """One of the two upload buffers of the bands (GD4 §4.4): pinned host
+    memory, device memory, and the event recorded after the launches of the
+    band that used them last."""
+
+    def __init__(self, cp):
+        self.cp = cp
+        self.host = self.device = self.event = None
+
+    def upload(self, px, val, stream):
+        """Copy a band's pixels and values into the pinned buffer, once the
+        band that used it last (two uploads earlier) has finished, and start
+        its upload on ``stream``: ``(d_px, d_val)``, views of the device
+        buffer."""
+        if self.event is not None:
+            _wait(self.event)
+            self.event = None
+        size = px.size + val.size
+        if self.host is None or self.host.size < size:
+            self.host = self.device = None  # the old buffers back to the pools
+            memory = self.cp.cuda.alloc_pinned_memory(8 * size)
+            self.host = np.ndarray((size,), np.float64, buffer=memory)
+            self.device = self.cp.empty(size)
+        self.host[: px.size] = px.reshape(-1)
+        self.host[px.size : size] = val.reshape(-1)
+        self.device[:size].set(self.host[:size], stream=stream)
+        return self.device[: px.size], self.device[px.size : size]
+
+    def record(self, stream):
+        """Record the event of the band just launched from this buffer."""
+        self.event = self.cp.cuda.Event(disable_timing=True)
+        self.event.record(stream)
+
+
+class _Run:
+    """One call on the GPU, the device held (GD4 §4.4): its planes with
+    samples in order, each in blocks of at most :data:`_S_BLK` samples
+    (row-major over the plane's used rows and channels), each block over the
+    image's bands of whole rows (at most :data:`_B_PX` pixels, at least one
+    row), each band's kept pixels in launches; then the block's write. The
+    trace's statistics go to ``stats``."""
+
+    def __init__(self, device, call, plan, options, stats):
+        self.device, self.cp, self.stream = device, device.cp, device.stream
+        self.call, self.options, self.stats = call, options, stats
+        n_time, n_baseline, n_chan, n_pol = call.vis.shape
+        n_l, n_m = call.model.shape[3:]
+        rows = max(1, _B_PX // n_m)
+        self.bands = tuple((r, min(r + rows, n_l)) for r in range(0, n_l, rows))
+        self.vis = call.vis.reshape(n_time * n_baseline, n_chan, n_pol)
+        self.used = plan.used.reshape(-1)
+        self.time_of_row = np.repeat(call.time_map, n_baseline)
+        self.slots = (_Slot(self.cp), _Slot(self.cp))
+        self.uploads = 0
+        self.by_variant = {}  # samples per cos/sin variant
+        stats.update(
+            variant=None,
+            samples=plan.total,
+            pixels=0,
+            planes=0,
+            chains=[],
+            bands=len(self.bands),
+            launches=0,
+            init_s=device.init_s,
+            device_s=0.0,
+            host_s=0.0,
+            versions=dict(device.versions),
+        )
+
+    def close(self):
+        """The stats' variant (the one that ran the most samples), and every
+        buffer back to its pool."""
+        if self.by_variant:
+            var = max(self.by_variant, key=self.by_variant.get)
+            self.stats["variant"] = f"g{var},emu0"
+        self.slots = ()
+
+    def _kernel(self, names):
+        """The instance ``names`` (compiled at its first use in the process:
+        the time counts in ``init_s``)."""
+        t0 = time.perf_counter()
+        functions = self.device.module("dft_direct", names, prelude=_PRELUDE)
+        self.stats["init_s"] += time.perf_counter() - t0
+        return functions[names[0]]
+
+    def plane(self, p, chains):
+        """Model plane ``p`` (a_time m_chan + a_chan), its :class:`_Chains`
+        ``chains``: every block of its samples."""
+        call, stats = self.call, self.stats
+        a_time, a_chan = divmod(p, call.model.shape[1])
+        rows = np.flatnonzero(self.used & (self.time_of_row == a_time))
+        chans = np.flatnonzero(call.frequency_map == a_chan)
+        values = call.model[a_time, a_chan]
+        samples = rows.size * chans.size
+        stats["planes"] += 1
+        stats["chains"].append(len(chains.chains))
+        for k0 in range(0, samples, _S_BLK):
+            kept = self._block(
+                rows, chans, k0, min(samples, k0 + _S_BLK), values, chains
+            )
+            if k0 == 0:
+                stats["pixels"] += kept
+
+    def _block(self, rows, chans, k0, k1, values, chains):
+        """The samples [k0, k1) of a plane over every band, then their write.
+        Returns the plane's kept pixels."""
+        cp, stats = self.cp, self.stats
+        t0 = time.perf_counter()
+        n, n_chans = k1 - k0, chans.size
+        i0 = k0 // n_chans
+        smp = _scaled(self.call, rows[i0 : -(-k1 // n_chans)], chans)
+        smp = np.ascontiguousarray(smp[k0 - i0 * n_chans : k1 - i0 * n_chans])
+        w0 = not np.any(smp[:, 2])  # every scaled w +-0
+        var = _variant(self.device, self.options, n)
+        self.by_variant[var] = self.by_variant.get(var, 0) + n
+        kernel = self._kernel(_names(len(chains.chains), chains.cplx, var, w0))
+        k = np.arange(k0, k1)
+        sample_rows, sample_chans = rows[k // n_chans], chans[k % n_chans]
+        host_s = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        d_smp = cp.asarray(smp)
+        d_sums = cp.zeros((n, len(chains.chains), 2))
+        grid = -(-n // _THREADS)
+        estimate = TARGET_MS * 1e-3 * _R_EST * (self.device.sm_count / 82) / n
+        kept = 0
+        for r0, r1 in self.bands:
+            t2 = time.perf_counter()
+            px, val = _pack_band(self.call, values, chains, r0, r1)
+            host_s += time.perf_counter() - t2
+            count = px.shape[0]
+            if count == 0:
+                continue
+            kept += count
+            slot = self.slots[self.uploads % 2]
+            self.uploads += 1
+            d_px, d_val = slot.upload(px, val, self.stream)
+            per_launch = _P_LAUNCH
+            if per_launch is None:
+                per_launch = min(count, max(64, round(estimate)))
+            for p0 in range(0, count, per_launch):
+                p1 = min(count, p0 + per_launch)
+                args = (d_smp, np.int64(n), d_px, d_val, np.int64(p0), np.int64(p1))
+                _launch(kernel, grid, _THREADS, (*args, d_sums))
+                stats["launches"] += 1
+            slot.record(self.stream)
+        done = cp.cuda.Event(disable_timing=True)
+        done.record(self.stream)
+        _wait(done)
+        for slot in self.slots:
+            slot.event = None
+        sums = d_sums.get()
+        stats["device_s"] += time.perf_counter() - t1
+        t3 = time.perf_counter()
+        _write(self.vis, sample_rows, sample_chans, chains.chain_of, sums)
+        stats["host_s"] += host_s + time.perf_counter() - t3
+        return kept
+
+
 def _gpu(device, fast, call, plan, chains, options, args, kwargs):
-    raise NotImplementedError("dft=gpu: the device path is written in step 2")
+    """Run the call on the GPU, the device held: every plane with samples in
+    order (``chains``: their :class:`_Chains`), each written once computed.
+    Returns None: the GPU ran it, and its trace line is ``"gpu"`` with the
+    run's statistics (see the module docstring)."""
+    # No fit check yet (step 3): CuPy's pool limit bounds the device memory.
+    cp = device.cp
+    stats, run = {}, None
+    try:
+        with cp.cuda.Device(device.id), device.stream:
+            run = _Run(device, call, plan, options, stats)
+            for p, plane in zip(plan.planes, chains, strict=True):
+                run.plane(p, plane)
+    finally:
+        if run is not None:
+            run.close()
+        run = None
+        device.pool.free_all_blocks()
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+        if stats:
+            report_path(KERNEL, GPU, **stats)
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- tests and prewarm
+def _cos_sin_turns(turns, variant="g2"):
+    """Test entry: the device's (cos, sin) of 2 pi ``turns`` by the direct
+    kernel's cos/sin variant ``"g1"`` or ``"g2"`` (``dft_cos_sin_turns<VAR>``),
+    under the device lock."""
+    var = {"g1": 1, "g2": 2}[variant]
+    name = f"dft_cos_sin_turns<{var}>"
+    device = _runtime.require_device()
+    cp = device.cp
+    t = np.ascontiguousarray(turns, np.float64).reshape(-1)
+    size = max(t.size, 1)
+    with device.lock, cp.cuda.Device(device.id):
+        kernel = device.module("dft_direct", (name,), prelude=_PRELUDE)[name]
+        d_t = cp.asarray(t if t.size else np.zeros(1))
+        out = cp.empty((size, 2))
+        kernel((-(-size // _THREADS),), (_THREADS,), (d_t, np.int64(t.size), out))
+        host = out.get()[: t.size]
+    return host[:, 0].reshape(np.shape(turns)), host[:, 1].reshape(np.shape(turns))
+
+
+def prewarm_call():
+    """Compile and run the GPU path once (GPU-module prewarm): a 64 x 64 call
+    of two model times and two polarizations with w != 0 through
+    ``bind("dft_predict", gpu_min_size=0)``, at the variants G1 and G2, for a
+    float64 model whose polarizations are equal (one real chain) and a
+    complex128 one (two complex chains). It compiles
+    ``dft_direct<1, false, VAR, false>`` and ``dft_direct<2, true, VAR,
+    false>`` for VAR 1 and 2, and writes only its own arrays."""
+    rng = np.random.default_rng(0)
+    n, rows = 64, 64
+    l = (np.arange(n) - n // 2) * -1.0e-3
+    m = (np.arange(n) - n // 2) * 1.0e-3
+    uvw = rng.uniform(-2000.0, 2000.0, (2, rows, 3))
+    plane = rng.uniform(-1e-3, 1e-3, (2, 1, 1, n, n))
+    shape = (2, 1, 2, n, n)
+    models = (
+        np.concatenate([plane, plane], axis=2),
+        rng.uniform(-1e-3, 1e-3, shape) + 1j * rng.uniform(-1e-4, 1e-4, shape),
+    )
+    maps = (np.zeros(1, np.int64), np.arange(2, dtype=np.int64))
+    for variant in ("g1", "g2"):
+        function = bind("dft_predict", gpu_min_size=0, _variant=variant)
+        for model in models:
+            vis = np.zeros((2, rows, 1, 2), np.complex128)
+            function(model, vis, uvw, np.array([1.0e9]), *maps, maps[1], l, m)
