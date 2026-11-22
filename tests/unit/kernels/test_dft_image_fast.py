@@ -1484,14 +1484,49 @@ def test_the_core_is_the_cephes_trees_without_their_reduction():
     assert uses == ["load(in)", "splat(w[k]) * nm1"]  # the test entry, path 1
 
 
+#: Every form of a read or write of the environment: the mapping of ``os``,
+#: with or without its module name (as after a from-import) and its bytes
+#: form, and the get, secure get, set, unset and put functions of C and of
+#: ``os`` (the canned lines of the test below; the names are split, so that
+#: this file holds none of them).
+ENVIRONMENT = re.compile(r"\ben" + r"vironb?\b|\b\w*(?:get|set|put)en" + r"v\b")
+#: The test files and helpers that the lane added, next to this file.
+LANE_TESTS = (
+    "test_dft_image_fast.py",
+    "test_dft_image_fast_dask.py",
+    "test_dft_image_twin.py",
+    "dft_image_cases.py",
+    "dft_image_twin.py",
+    "oracles_image.py",
+)
+
+
 def test_the_new_files_read_no_environment():
-    words = ["os." + "environ", "get" + "env", "set" + "env", "environ" + ".get"]
-    pattern = re.compile("|".join(re.escape(w) for w in words))
+    """No file that the lane added (the module, ``pyaccept.hpp``, the tests
+    and their corpus, twin and oracle) names the environment in any form of
+    :data:`ENVIRONMENT`, which matches each form and not the word
+    environment."""
+    env, get = "en" + "viron", "get" + "env"
+    for line in (
+        f"os.{env}['X']",
+        f"from os import {env}",
+        f"{env}.get('X')",
+        f"{env}b[b'X']",
+        f"os.{get}('X')",
+        f'std::{get}("X")',
+        f'secure_{get}("X")',
+        "set" + 'env("X", "1", 1);',
+        "unset" + 'env("X");',
+        "os.put" + "env('X', '1')",
+    ):
+        assert ENVIRONMENT.search(line), line
+    assert not ENVIRONMENT.search("no environment read, the environment's variables")
     files = [*_sources(), MODULE / "__init__.py"]
-    files += [REPO / "src/astroviper/_kernels/fast/common/pyaccept.hpp", Path(__file__)]
-    files += [Path(__file__).with_name("test_dft_image_fast_dask.py")]
+    files += [REPO / "src/astroviper/_kernels/fast/common/pyaccept.hpp"]
+    files += [Path(__file__).with_name(name) for name in LANE_TESTS]
+    assert Path(__file__) in files
     for path in files:
-        assert not pattern.search(path.read_text()), path.name
+        assert not ENVIRONMENT.search(path.read_text()), path.name
 
 
 def test_the_module_keeps_to_its_namespace_and_the_fast_dfts_read_only_files():
