@@ -56,8 +56,8 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
 -------------------------------------------------------------------------
 ``"gpu"``
     The GPU ran the call. Its fields: ``variant`` (the cos/sin variant and
-    the products' mask that ran the most samples, ``"g1,emu0"`` or
-    ``"g2,emu0"``), ``samples`` (the call's), ``pixels`` (the kept pixels,
+    the mask of its products on the integer pipe that ran the most samples,
+    ``"g<v>,emu<m>"``), ``samples`` (the call's), ``pixels`` (the kept pixels,
     summed over the planes the GPU computed), ``planes`` (those the GPU
     computed samples of), ``chains`` (per such plane), ``bands`` (of the
     image, in whole rows), ``launches``, ``init_s`` (the device's set-up and
@@ -134,9 +134,13 @@ Options (:func:`bind`)
     (``"fit"``). ``None``: no limit beyond CuPy's pool limit.
 
 Private options, for tests and benchmarks only (no byte depends on them):
-``_variant`` (``"auto"``, ``"g1"`` or ``"g2"`` with an optional
-``",emu<mask>"``; only mask 0 is built yet: the cos/sin variant and the
-products formed on the integer pipe), ``_share`` (``"auto"``, ``"off"``, or
+``_variant`` (``"auto"``, or ``"g1"`` or ``"g2"`` with an optional
+``",emu<mask>"``, mask 0 to 15: the cos/sin variant, G1 or G2, and the mask
+of its products formed on the integer pipe, ``cuda/dft_direct.cu``; each
+part left out is the "auto" rule's for each block of samples, by the
+device's warps per multiprocessor: G1 below 2, else G2; on a device whose
+FP64 rate is at most 1/32 of its FP32 rate the masks 3 from 6 warps and 15
+from 16 warps, else 0), ``_share`` (``"auto"``, ``"off"``, or
 the GPU's fraction f of the rows in [0, 1]: the CPU's share is the last
 N - round(f N) units, N the units (rows or times); ``"auto"`` shares when
 the CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
@@ -254,8 +258,13 @@ _CHUNK = 1 << 20
 _MODEL_DTYPES = tuple(np.dtype(t) for t in ("f4", "f8", "c8", "c16"))
 _VIS_DTYPES = (np.dtype("c8"), np.dtype("c16"))
 _F8, _I8 = np.dtype(np.float64), np.dtype(np.int64)
-# In steps 1-3; step 4 widens it to L10's grammar (masks 0 to 15).
+#: ``_variant``'s grammar, L10's (``gpu/dft_image.py``, D-D2): the cos/sin
+#: variant and an optional mask of its products on the integer pipe, 0 to 15.
 _VARIANT = re.compile(r"g([12])(?:,emu([0-9]|1[0-5]))?")
+#: Compute capabilities with a full-rate FP64 unit (no integer-pipe products;
+#: L10's set): every other device's FP64 rate is at most 1/32 of its FP32
+#: rate (6.1, 7.5, 8.6, 8.9, 12.x, ...).
+_FULL_RATE_FP64 = {"60", "70", "80", "90", "100"}
 
 #: The GPU run's sizes (GD4 §4.4), none of which changes a byte: the image
 #: pixels of a band (whole image rows, at least one), the samples of a block,
@@ -268,9 +277,12 @@ _P_LAUNCH = None
 TARGET_MS = 25.0
 _R_EST = 5e9
 _THREADS = 32
-#: The samples per multiprocessor (two warps) from which G2 is faster than G1
-#: (GD4 J §1.3); speed only.
-_G2_PER_SM = 64
+#: The "auto" variant's bounds in warps (32 samples) per multiprocessor, speed
+#: only: G2 from 2 warps, where it is faster than G1 (GD4 J §1.3); on a device
+#: whose FP64 rate is at most 1/32 of its FP32 rate, the EMU masks 3 from 6
+#: warps and 15 from 16 (GD4 §5, M on the RTX 3090).
+_G2_WARPS = 2
+_EMU_WARPS = ((16, 15), (6, 3))
 #: The host's poll of the device's events (a blocking synchronize would spin
 #: a core), in seconds.
 _POLL_S = 0.002
@@ -281,8 +293,12 @@ _POOL_ROUNDING = 512
 #: per CPU thread (terms/s, E from L3 G9's M: 0.758-0.764 G at 1 thread,
 #: 4.38-4.53 G at 6), the GPU's rate by samples per plane on 82
 #: multiprocessors (GD4 J §1.3, M on the RTX 3090; interpolated linearly in
-#: log(n), constant beyond the ends), the bounds of the CPU's fraction of the
-#: two rates, and the least seconds of each part at its rate.
+#: log(n), constant beyond the ends) and, on a device whose "auto" variant
+#: forms products on the integer pipe (from 6 warps per multiprocessor), the
+#: rates of the masks 3 and 15 instead (GD4 §5, M on the RTX 3090 with w != 0:
+#: 8.18 G terms/s at 8 warps, 7.83 G at 26.7; with w = 0, 8.79 G and 8.67 G),
+#: the bounds of the CPU's fraction of the two rates, and the least seconds of
+#: each part at its rate.
 _CPU_RATE_R = 0.75e9
 _GPU_RATE = (
     (1024, 1.45e9),
@@ -292,6 +308,7 @@ _GPU_RATE = (
     (20992, 6.47e9),
     (70140, 6.19e9),
 )
+_GPU_RATE_EMU = ((20992, 8.18e9), (70140, 7.83e9))
 _SHARE_BOUNDS = (0.1, 0.9)
 _SHARE_MIN_S = 0.2
 #: The clock of the shares' walls (which calibrate the "auto" share's rates).
@@ -371,10 +388,10 @@ def _options(gpu_min_size, gpu_memory_limit, variant, share, cpu_isa, fail_plane
     limit = _limit(gpu_memory_limit)
     match = _VARIANT.fullmatch(variant) if isinstance(variant, str) else None
     auto = isinstance(variant, str) and variant == "auto"
-    if not auto and (match is None or match.group(2) not in (None, "0")):
+    if not auto and match is None:
         raise ValueError(
             f"_variant={variant!r}: expected 'auto', or 'g1' or 'g2' with an optional "
-            "',emu<mask>' (mask 0 to 15) (only mask 0 is built yet)"
+            "',emu<mask>' (mask 0 to 15)"
         )
     var = emu = None
     if match:
@@ -921,22 +938,51 @@ def _on_gpu(fast, call, plan, chains, options, args, kwargs):
         return _gpu(device, fast, call, plan, chains, options, args, kwargs)
 
 
-def _names(nc, cplx, var, w0):
+def _names(nc, cplx, var, w0, emu):
     """The name expressions of the direct kernel's instance for ``nc`` chains,
     complex values (``cplx``) or not, the cos/sin variant ``var`` (1: G1, 2:
-    G2) and ``w0`` (every sample's w is +-0): the 1-tuple
-    ``("dft_direct<NC, true|false, VAR, true|false>",)``."""
+    G2), ``w0`` (every sample's w is +-0) and the mask ``emu`` (0-15) of the
+    cos/sin's products on the integer pipe: the 1-tuple
+    ``("dft_direct<NC, true|false, VAR, true|false, EMU>",)``."""
     flag = ("false", "true")
-    return (f"dft_direct<{nc}, {flag[bool(cplx)]}, {var}, {flag[bool(w0)]}>",)
+    return (f"dft_direct<{nc}, {flag[bool(cplx)]}, {var}, {flag[bool(w0)]}, {emu}>",)
+
+
+def _capability(device):
+    """The device's compute capability, CuPy's string (such as ``"86"``)."""
+    return str(device.cp.cuda.Device(device.id).compute_capability)
+
+
+def _auto_variant(capability, sm_count, n):
+    """``(VAR, EMU)`` of the "auto" variant for a block of ``n`` samples on a
+    device of compute capability ``capability`` (CuPy's string) with
+    ``sm_count`` multiprocessors, by its warps per multiprocessor, n / (32
+    sm_count): G1 below 2 (where it is the faster), else G2; with products on
+    the integer pipe only on a device whose FP64 rate is at most 1/32 of its
+    FP32 rate (not in :data:`_FULL_RATE_FP64`): the mask 3 from 6 warps and 15
+    from 16 warps (:data:`_EMU_WARPS`; GD4 §5, M on the RTX 3090: 8.79 G
+    terms/s at 8 warps and 8.67 G at 26.7 with w = 0, 8.18 G and 7.83 G with
+    w != 0). Speed only: every one gives the reference's bits."""
+    warp = 32 * sm_count
+    if n < _G2_WARPS * warp:
+        return 1, 0
+    if str(capability) not in _FULL_RATE_FP64:
+        for warps, emu in _EMU_WARPS:
+            if n >= warps * warp:
+                return 2, emu
+    return 2, 0
 
 
 def _variant(device, options, n):
-    """The cos/sin variant of a block of ``n`` samples: the one ``_variant``
-    forces, else G1 below two warps per multiprocessor, where it is the
-    faster, else G2 (speed only: both give the reference's bits)."""
+    """``(VAR, EMU)`` of a block of ``n`` samples: the cos/sin variant and
+    the mask that ``_variant`` forces, each part left out being
+    :func:`_auto_variant`'s on this device (speed only)."""
+    var, emu = _auto_variant(_capability(device), device.sm_count, n)
     if options.var is not None:
-        return options.var
-    return 1 if n < _G2_PER_SM * device.sm_count else 2
+        var = options.var
+    if options.emu is not None:
+        emu = options.emu
+    return var, emu
 
 
 def _scaled(call, rows, chans):
@@ -1153,19 +1199,24 @@ def _interpolate(table, x):
     return ys[-1]
 
 
-def _gpu_rate(samples):
+def _gpu_rate(samples, emu=False):
     """The GPU's estimated rate (terms/s) at ``samples`` per plane, on 82
-    multiprocessors (:data:`_GPU_RATE`)."""
-    return _interpolate(_GPU_RATE, samples)
+    multiprocessors (:data:`_GPU_RATE`); ``emu``: where the "auto" variant
+    forms products on the integer pipe (:data:`_GPU_RATE_EMU`)."""
+    return _interpolate(_GPU_RATE_EMU if emu else _GPU_RATE, samples)
 
 
 def _rates(device, plan):
     """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimate at the call's
-    samples per plane with samples, scaled by the device's multiprocessors,
-    and engine R's at the call's threads T (at most the cores)."""
+    samples per plane with samples (the integer pipe's rates where the "auto"
+    variant of such a plane's block has a mask), scaled by the device's
+    multiprocessors, and engine R's at the call's threads T (at most the
+    cores)."""
     per_plane = plan.total / max(len(plan.planes), 1)
     threads = min(plan.threads, os.cpu_count() or 1)
-    return _gpu_rate(per_plane) * device.sm_count / 82, _CPU_RATE_R * threads
+    block = min(per_plane, _S_BLK)
+    emu = _auto_variant(_capability(device), device.sm_count, block)[1] != 0
+    return _gpu_rate(per_plane, emu) * device.sm_count / 82, _CPU_RATE_R * threads
 
 
 def _gpu_units(share, units, terms, rates, factors=(1.0, 1.0)):
@@ -1381,7 +1432,7 @@ class _Run:
         self.time_of_row = np.repeat(call.time_map, n_baseline)
         self.slots = (_Slot(self.cp), _Slot(self.cp))
         self.uploads = 0
-        self.by_variant = {}  # samples per cos/sin variant
+        self.by_variant = {}  # samples per (cos/sin variant, EMU mask)
         self.position = 0  # the planes with samples begun (_fail_plane's count)
         self.written = 0  # the samples written, in order
         self.seen = set()  # the planes computed
@@ -1407,11 +1458,11 @@ class _Run:
         )
 
     def close(self):
-        """The stats' variant (the one that ran the most samples), and every
-        buffer back to its pool."""
+        """The stats' variant (the one that ran the most samples, with its
+        mask), and every buffer back to its pool."""
         if self.by_variant:
-            var = max(self.by_variant, key=self.by_variant.get)
-            self.stats["variant"] = f"g{var},emu0"
+            var, emu = max(self.by_variant, key=self.by_variant.get)
+            self.stats["variant"] = f"g{var},emu{emu}"
         self.slots = ()
 
     def _kernel(self, names):
@@ -1463,9 +1514,9 @@ class _Run:
         smp = _scaled(self.call, rows[i0 : -(-k1 // n_chans)], chans)
         smp = np.ascontiguousarray(smp[k0 - i0 * n_chans : k1 - i0 * n_chans])
         w0 = not np.any(smp[:, 2])  # every scaled w +-0
-        var = _variant(self.device, self.options, n)
-        self.by_variant[var] = self.by_variant.get(var, 0) + n
-        kernel = self._kernel(_names(len(chains.chains), chains.cplx, var, w0))
+        var, emu = _variant(self.device, self.options, n)
+        self.by_variant[var, emu] = self.by_variant.get((var, emu), 0) + n
+        kernel = self._kernel(_names(len(chains.chains), chains.cplx, var, w0, emu))
         k = np.arange(k0, k1)
         sample_rows, sample_chans = rows[k // n_chans], chans[k % n_chans]
         host_s = time.perf_counter() - t0
@@ -1621,10 +1672,14 @@ def _gpu(device, fast, call, plan, chains, options, args, kwargs):
 # ---------------------------------------------------------------------------------------------- tests and prewarm
 def _cos_sin_turns(turns, variant="g2"):
     """Test entry: the device's (cos, sin) of 2 pi ``turns`` by the direct
-    kernel's cos/sin variant ``"g1"`` or ``"g2"`` (``dft_cos_sin_turns<VAR>``),
-    under the device lock."""
-    var = {"g1": 1, "g2": 2}[variant]
-    name = f"dft_cos_sin_turns<{var}>"
+    kernel's cos/sin variant ``variant``, ``_variant``'s grammar without
+    ``"auto"`` (``"g1"``, ``"g2,emu15"``, ...; no mask is mask 0:
+    ``dft_cos_sin_turns<VAR, EMU>``), under the device lock."""
+    match = _VARIANT.fullmatch(variant)
+    if match is None:
+        raise ValueError(f"variant={variant!r}: expected 'g1' or 'g2' [',emu<mask>']")
+    var, emu = int(match.group(1)), int(match.group(2) or 0)
+    name = f"dft_cos_sin_turns<{var}, {emu}>"
     device = _runtime.require_device()
     cp = device.cp
     t = np.ascontiguousarray(turns, np.float64).reshape(-1)
@@ -1641,11 +1696,16 @@ def _cos_sin_turns(turns, variant="g2"):
 def prewarm_call():
     """Compile and run the GPU path once (GPU-module prewarm): a 64 x 64 call
     of two model times and two polarizations with w != 0 through
-    ``bind("dft_predict", gpu_min_size=0)``, at the variants G1 and G2, for a
-    float64 model whose polarizations are equal (one real chain) and a
-    complex128 one (two complex chains). It compiles
-    ``dft_direct<1, false, VAR, false>`` and ``dft_direct<2, true, VAR,
-    false>`` for VAR 1 and 2, and writes only its own arrays."""
+    ``bind("dft_predict", gpu_min_size=0)``, at the variants G1 and G2 and,
+    on a device where the "auto" rule can choose them (whose FP64 rate is at
+    most 1/32 of its FP32 rate), G2 with the masks 3 and 15, for a float64
+    model whose polarizations are equal (one real chain) and a complex128 one
+    (two complex chains). It compiles ``dft_direct<1, false, VAR, false,
+    EMU>`` and ``dft_direct<2, true, VAR, false, EMU>`` for (VAR, EMU) (1, 0),
+    (2, 0) and there (2, 3), (2, 15), and writes only its own arrays."""
+    variants = ["g1,emu0", "g2,emu0"]
+    if _capability(_runtime.require_device()) not in _FULL_RATE_FP64:
+        variants += ["g2,emu3", "g2,emu15"]
     rng = np.random.default_rng(0)
     n, rows = 64, 64
     l = (np.arange(n) - n // 2) * -1.0e-3
@@ -1658,7 +1718,7 @@ def prewarm_call():
         rng.uniform(-1e-3, 1e-3, shape) + 1j * rng.uniform(-1e-4, 1e-4, shape),
     )
     maps = (np.zeros(1, np.int64), np.arange(2, dtype=np.int64))
-    for variant in ("g1", "g2"):
+    for variant in variants:
         function = bind("dft_predict", gpu_min_size=0, _variant=variant)
         for model in models:
             vis = np.zeros((2, rows, 1, 2), np.complex128)
