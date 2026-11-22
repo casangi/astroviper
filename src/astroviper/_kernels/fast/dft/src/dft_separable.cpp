@@ -294,7 +294,7 @@ Path predict_typed(const Call& call) {
     // vis_data. Every buffer is allocated and every thread started first, so
     // that what can fail (std::bad_alloc, std::system_error) fails before the
     // first write, and nothing after it allocates.
-    const Kernels& routines = kernels();
+    const Kernels& routines = kernels(call.isa);
     auto n_blocks = [](const Plane& plane) {
         return round_up(plane.n_samples, kBlockSamples) / kBlockSamples;
     };
@@ -337,14 +337,17 @@ Path predict_model(const Call& call) {
 }
 
 // The decision of predict_typed, with the engine of each plane with samples:
-// all of path S's planes are S's, and all of path B's are engine R's.
+// all of path S's planes are S's, and path B's are those that predict_exact_w
+// computes them with (path_b_engine).
 template <typename ModelT>
 Route decide_model(const Call& call) {
     const Decision decision = decide_call<ModelT>(call);
     Route route{decision.path, {}};
     if (decision.path == Path::declined) return route;
     route.engines.assign(static_cast<std::size_t>(call.m_time * call.m_chan), Engine::none);
-    const Engine engine = decision.path == Path::exact_w ? Engine::R : Engine::S;
+    Engine engine = Engine::S;
+    if (decision.path == Path::exact_w)
+        engine = path_b_engine(call) == BEngine::O ? Engine::O : Engine::R;
     for (const Plane& plane : decision.planes)
         route.engines[static_cast<std::size_t>(plane.a_time * call.m_chan + plane.a_chan)] = engine;
     return route;
@@ -414,6 +417,18 @@ const Kernels& kernels() {
     return selected;
 }
 
+const Kernels& kernels(astroviper::fast::Isa isa) {
+#if defined(AV_HAVE_AVX2)
+    if (isa == astroviper::fast::Isa::avx2) {
+        static const Kernels avx2 = avx2_kernels();  // made by the first AVX2 call only
+        return avx2;
+    }
+#endif
+    static_cast<void>(isa);  // read in a build with the AVX2 routines only
+    static const Kernels generic = generic_kernels();
+    return generic;
+}
+
 // "best" is the instruction set of kernels(): generic too in a process where
 // select_isa() chose the baseline routines (select_isa() alone reads that
 // choice).
@@ -427,6 +442,23 @@ astroviper::fast::Isa parse_isa(std::string_view isa) {
     throw std::invalid_argument("isa='" + std::string(isa) +
                                 "': expected 'best' (the best instruction set of the CPU) or "
                                 "'generic' (the baseline routines)");
+}
+
+Core parse_core(std::string_view core) {
+    if (core == "auto") return Core::automatic;
+    if (core == "full") return Core::full;
+    throw std::invalid_argument("_core='" + std::string(core) +
+                                "': expected 'auto' (the core where |w (n - 1)| <= 1/8 in a "
+                                "tile) or 'full' (the full function everywhere)");
+}
+
+EngineChoice parse_engine(std::string_view engine) {
+    if (engine == "auto") return EngineChoice::automatic;
+    if (engine == "R") return EngineChoice::R;
+    if (engine == "O") return EngineChoice::O;
+    throw std::invalid_argument("_engine='" + std::string(engine) +
+                                "': expected 'auto' (the engine rule), 'R' (engine R on every "
+                                "plane of path B) or 'O' (engine O on every plane of path B)");
 }
 
 }  // namespace dft_fast

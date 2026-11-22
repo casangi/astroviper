@@ -1,11 +1,18 @@
 // Python entry of the fast dft_predict.
 //
-// dft_predict(*args, **kwargs) takes the reference's arguments and returns the
-// path it took: "S" or "B" (the visibilities are written) or "declined"
-// (nothing was written, and the caller runs the reference binding with the
-// same arguments). It never raises: it declines every call that the reference
-// binding would not run exactly as given, so that pybind11's conversions, the
-// defaults and every error message stay the reference's:
+// dft_predict(*args, isa="best", _core="auto", _engine="auto", **kwargs) takes
+// the reference's arguments and returns the path it took: "S" or "B" (the
+// visibilities are written) or "declined" (nothing was written, and the caller
+// runs the reference binding with the same arguments). isa names the routines
+// of paths S and B (fast/common/isa.hpp): "best" or "generic", which give the
+// same bits. _core and _engine are test and benchmark options of path B's
+// engine O: _core "auto" (its core where |w (n - 1)| <= 1/8 in a tile) or
+// "full" (the full function everywhere), which give the same bits; _engine
+// "auto" (the engine rule: engine R in this stage), "R" or "O" (that engine on
+// every plane of path B). Any other value of the three raises ValueError. For
+// its other arguments it never raises: it declines every call that the
+// reference binding would not run exactly as given, so that pybind11's
+// conversions, the defaults and every error message stay the reference's:
 //
 // * argument names, as pybind11 binds them to the reference's parameters
 //   (too many positional ones, an unknown, repeated or missing name);
@@ -25,11 +32,16 @@
 // decided in C++ from the inputs (dft_separable.cpp), without the GIL, before
 // anything is written.
 //
-// decide(*args, **kwargs) takes the same arguments, runs the same acceptance
-// and then the same decision (dft_fast::decide), and returns it without
-// writing anything: (path, engines), the path that dft_predict takes and the
-// engine of each model plane, a_time * m_chan + a_chan: "S" (path S), "R"
-// (path B's engine R) or None (a plane without samples); () if it declines.
+// decide(*args, isa="best", _core="auto", _engine="auto", **kwargs) takes the
+// same arguments, runs the same acceptance and then the same decision
+// (dft_fast::decide), and returns it without writing anything: (path,
+// engines), the path that dft_predict takes and the engine of each model
+// plane, a_time * m_chan + a_chan: "S" (path S), "R" or "O" (path B's engine R
+// or O) or None (a plane without samples); () if it declines.
+//
+// cos_sin_turns_core(turns, *, isa="best") is a test entry of engine O's core
+// of cos_sin_of_turns, for |turns| <= 1/8 (ValueError for any other or
+// non-finite value), where it is bitwise the reference's cos_sin_turns.
 //
 // _analyse(plane, pol_map, m, threads=1, *, isa="best") and _pack(plane,
 // layout, l, m, threads=1, *, isa="best") are private entries for dft=gpu's
@@ -43,7 +55,7 @@
 // routines and return the same values.
 //
 // plane_engines(model, l, m, pol_map, *, _threads=1, _miscount=None) is a test
-// entry of path B's engine O (stage 2, not yet routed): per model plane,
+// entry of path B's engine O (stage 2, not yet the rule's): per model plane,
 // a_time * m_chan + a_chan, None where analyse_plane rejects it, else (engine,
 // n4, n8, F_O, F_R, M_O, M_R) of its counting pass (count_orbits, engine_of).
 // It also packs every plane (pack_orbits) and checks the packed layout against
@@ -102,6 +114,8 @@ py::object name_of(dft_fast::Engine engine) {
             return py::str("S");
         case dft_fast::Engine::R:
             return py::str("R");
+        case dft_fast::Engine::O:
+            return py::str("O");
         case dft_fast::Engine::none:
             break;
     }
@@ -228,7 +242,8 @@ struct Accepted {
 
 // The call as the fast path runs it, or nothing if it declines it before the
 // decision on the inputs' values.
-std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs) {
+std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs,
+                               astroviper::fast::Isa isa) {
     std::array<py::handle, kParameters.size()> bound{};
     if (!match(args, kwargs, bound)) return std::nullopt;
 
@@ -301,12 +316,29 @@ std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs) {
         static_cast<const double*>(l_in.data()),
         static_cast<const double*>(m_in.data()),
         m_time, m_chan, m_pol, n_l, n_m, n_time, n_baseline, n_vis_chan, n_pol,
-        *model_type, *vis_type, threads};
+        *model_type, *vis_type, threads, isa};
     return Accepted{call, std::move(inputs)};
 }
 
-py::str dft_predict(const py::args& args, const py::kwargs& kwargs) {
-    const std::optional<Accepted> accepted = accept(args, kwargs);
+// The call of dft_predict and decide with its options: they are parsed first, so that a bad
+// value raises ValueError (std::invalid_argument) whether or not the call declines.
+std::optional<Accepted> accept_with(const py::args& args, const py::kwargs& kwargs,
+                                    const std::string& isa, const std::string& core,
+                                    const std::string& engine) {
+    const astroviper::fast::Isa routines = dft_fast::parse_isa(isa);
+    const dft_fast::Core core_option = dft_fast::parse_core(core);
+    const dft_fast::EngineChoice engine_option = dft_fast::parse_engine(engine);
+    std::optional<Accepted> accepted = accept(args, kwargs, routines);
+    if (accepted) {
+        accepted->call.core = core_option;
+        accepted->call.engine = engine_option;
+    }
+    return accepted;
+}
+
+py::str dft_predict(const py::args& args, const std::string& isa, const std::string& core,
+                    const std::string& engine, const py::kwargs& kwargs) {
+    const std::optional<Accepted> accepted = accept_with(args, kwargs, isa, core, engine);
     if (!accepted) return kDeclined;
     dft_fast::Path path;
     {
@@ -316,8 +348,9 @@ py::str dft_predict(const py::args& args, const py::kwargs& kwargs) {
     return name_of(path);
 }  // the inputs (and their aligned copies) are released here, with the GIL
 
-py::tuple decide(const py::args& args, const py::kwargs& kwargs) {
-    const std::optional<Accepted> accepted = accept(args, kwargs);
+py::tuple decide(const py::args& args, const std::string& isa, const std::string& core,
+                 const std::string& engine, const py::kwargs& kwargs) {
+    const std::optional<Accepted> accepted = accept_with(args, kwargs, isa, core, engine);
     if (!accepted) return py::make_tuple(kDeclined, py::tuple());
     dft_fast::Route route;
     {
@@ -345,6 +378,25 @@ py::tuple cos_sin_turns_staged(
     dft_fast::kernels().cos_sin_turns_staged(turns.data(), static_cast<i64>(turns.size()),
                                              cos_values.mutable_data(),
                                              sin_values.mutable_data());
+    return py::make_tuple(cos_values, sin_values);
+}
+
+py::tuple cos_sin_turns_core(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
+                             const std::string& isa) {
+    const dft_fast::Kernels& routines = dft_fast::kernels(dft_fast::parse_isa(isa));
+    const double* values = turns.data();
+    const auto count = static_cast<i64>(turns.size());
+    for (i64 k = 0; k < count; ++k) {
+        if (!(std::abs(values[k]) <= 0.125)) {
+            throw py::value_error("turns: " + std::string(py::repr(py::float_(values[k]))) +
+                                  " at index " + std::to_string(k) +
+                                  " is outside the core's domain, finite turns with |t| <= 1/8");
+        }
+    }
+    py::array_t<double> cos_values(turns.size());
+    py::array_t<double> sin_values(turns.size());
+    routines.cos_sin_turns_core(values, count, cos_values.mutable_data(),
+                                sin_values.mutable_data());
     return py::make_tuple(cos_values, sin_values);
 }
 
@@ -764,22 +816,33 @@ py::tuple plane_engines_entry(const py::object& model_object, const py::object& 
 
 PYBIND11_MODULE(_dft_fast_ext, module) {
     module.doc() =
-        "Fast dft_predict: the exact separable sum at w = 0 (path S) and the reference's own "
-        "arithmetic, vectorised (path B: w != 0, and the w = 0 calls that path S would cost "
-        "too much for), declining every other call to the reference";
+        "Fast dft_predict: the exact separable sum at w = 0 (path S) and path B (w != 0, and "
+        "the w = 0 calls that path S would cost too much for): engine R, the reference's own "
+        "arithmetic, vectorised, or engine O, the exact sum over the orbits of the axes' "
+        "mirror symmetries (where _engine='O' forces it); declining every other call to the "
+        "reference";
     module.attr("ISA") = dft_fast::kernels().isa;  // chosen once, at this import
     module.attr("DECLINED") = kDeclined;
     module.def("dft_predict", &dft_predict,
-               "dft_predict(*args, **kwargs) with the reference's arguments: writes the "
-               "visibilities and returns 'S' or 'B' (the reference's bits), or writes nothing "
-               "and returns 'declined' (the caller then runs the reference).");
+               "dft_predict(*args, isa='best', _core='auto', _engine='auto', **kwargs) with the "
+               "reference's arguments: writes the visibilities and returns 'S' or 'B' (engine "
+               "R: the reference's bits), or writes nothing and returns 'declined' (the caller "
+               "then runs the reference). isa: the routines of paths S and B, 'best' (those of "
+               "ISA) or 'generic' (the baseline ones, the same bits). _core and _engine, test "
+               "and benchmark options of path B's engine O: _core 'auto' (its core where "
+               "|w (n - 1)| <= 1/8 in a tile) or 'full' (the full function everywhere), the same "
+               "bits; _engine 'auto' (the engine rule: engine R), 'R' or 'O' (that engine on "
+               "every plane of path B). Another value of an option raises ValueError.",
+               py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto");
     module.def("decide", &decide,
-               "decide(*args, **kwargs) with dft_predict's arguments: its decision, made by the "
-               "same function without writing anything, as (path, engines): the path that "
-               "dft_predict takes ('S', 'B' or 'declined'; it declines where decide does not "
-               "when it cannot allocate its buffers or start its threads), and per model plane, "
-               "a_time * m_chan + a_chan, 'S' (path S), 'R' (path B's engine R) or None (a "
-               "plane without samples); () if it declines.");
+               "decide(*args, isa='best', _core='auto', _engine='auto', **kwargs) with "
+               "dft_predict's arguments and options: its decision, made by the same function "
+               "without writing anything, as (path, engines): the path that dft_predict takes "
+               "('S', 'B' or 'declined'; it declines where decide does not when it cannot "
+               "allocate its buffers or start its threads), and per model plane, a_time * "
+               "m_chan + a_chan, 'S' (path S), 'R' or 'O' (path B's engine R or O) or None (a "
+               "plane without samples); () if it declines.",
+               py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
                "phasors (the reference's cos_sin_of_turns, with the selected instruction set, "
@@ -793,6 +856,13 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "and pixels, with the selected instruction set, through each chain count that "
                "they stage): bitwise the reference's cos_sin_turns for finite turns.",
                py::arg("turns"));
+    module.def("cos_sin_turns_core", &cos_sin_turns_core,
+               "cos_sin_turns_core(turns, *, isa='best'): cos(2 pi t) and sin(2 pi t) of angles "
+               "t in turns with |t| <= 1/8, by engine O's core of the reference's "
+               "cos_sin_of_turns (no reduction, staged as engine O stages it, with the routines "
+               "of isa): bitwise the reference's cos_sin_turns there. ValueError for any other "
+               "or non-finite value (a test entry).",
+               py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
     module.def("_analyse", &analyse_entry,
                "_analyse(plane, pol_map, m, threads=1, *, isa='best'): path S's layout of one "
                "model plane, for dft=gpu's path S (private, not an impl() entry). plane: an "
@@ -827,9 +897,10 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                py::arg("threads") = 1, py::kw_only(), py::arg("isa") = "best");
     module.def("plane_engines", &plane_engines_entry,
                "plane_engines(model, l, m, pol_map, *, _threads=1, _miscount=None): a test entry "
-               "of path B's engine O (not yet routed). model: an ndarray (m_time, m_chan, m_pol, "
-               "n_l, n_m) of float32, float64, complex64 or complex128; l, m: float64 of n_l and "
-               "n_m finite values with max(l^2) + max(m^2) < 1; pol_map: 1-D int64, values in "
+               "of path B's engine O (its rule is not yet routed). model: an ndarray (m_time, "
+               "m_chan, m_pol, n_l, n_m) of float32, float64, complex64 or complex128; l, m: "
+               "float64 of n_l and n_m finite values with max(l^2) + max(m^2) < 1; pol_map: 1-D "
+               "int64, values in "
                "[0, m_pol). Per model plane, a_time * m_chan + a_chan: None where its analysis "
                "rejects it (a referenced value not finite or too large), else (engine, n4, n8, "
                "F_O, F_R, M_O, M_R) of its counting pass: engine 'O' if 2 F_O <= F_R and M_O <= "

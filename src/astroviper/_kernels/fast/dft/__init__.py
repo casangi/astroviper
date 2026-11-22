@@ -39,7 +39,13 @@ the reference). Each call takes one path, chosen in C++ from its inputs alone
     other, and a sample's bits do not depend on how the rows and channels are
     split into calls that take B (a part whose used rows all have ``w == 0``
     can take S). Its scaled ``|u|``, ``|v|`` and ``|w|`` must be below 2^51
-    turns, as for S.
+    turns, as for S. Stage 2's engine O, the exact sum over the orbits of the
+    mirror symmetries of the image axes (up to 8 pixels per record, the
+    phases ``u l`` and ``v m`` exact before one rounding, as in S), runs only
+    where the test and benchmark option ``_engine="O"`` forces it (below): it
+    is within rounding of the exact value, not bitwise the reference, and a
+    sample's bits do not depend on the threads, the instruction set or the
+    splits of the call either.
 ``"declined"``
     Anything else, including every call the reference binding would convert
     or reject and a call that cannot allocate its buffers or start its
@@ -49,13 +55,35 @@ the reference). Each call takes one path, chosen in C++ from its inputs alone
 Misaligned inputs (such as Dask's deserialised arrays) are read through
 aligned copies, and a misaligned ``vis_data`` is written in place. The path
 is reported to the kernel switch, so that each trace line
-names it. ``ISA`` is the instruction set of paths S and B in this process:
-``"avx2"`` when the CPU has it, or ``"generic"`` (set
-``ASTROVIPER_KERNELS_ISA=generic`` before the import to force it, for tests).
+names it. ``ISA`` is the instruction set of paths S and B that
+``dft_predict`` runs (``isa="best"``): ``"avx2"`` when the CPU has it, or
+``"generic"`` (set ``ASTROVIPER_KERNELS_ISA=generic`` before the import to
+force it, for tests).
 
-``decide(*args, **kwargs)`` takes ``dft_predict``'s arguments and returns its
+``bind("dft_predict", *, isa="best", _core="auto", _engine="auto")`` returns
+the entry with these options (``dft_predict`` itself for the defaults):
+
+* ``isa``: the routines of paths S and B, ``"best"`` (those that ``ISA``
+  names) or ``"generic"`` (the baseline routines); both give the same bits.
+* ``_core`` and ``_engine`` are test and benchmark options only (D-D1).
+  ``_core`` is engine O's ``e(w (n - 1))``: ``"auto"`` (the core of the
+  reference's ``cos_sin_of_turns``, without its reductions, in a tile where
+  ``|w (n - 1)| <= 1/8``) or ``"full"`` (the full function everywhere), which
+  give the same bits. ``_engine``: ``"auto"`` (the engine rule, which gives
+  engine R in this stage), ``"R"``, or ``"O"``, which forces engine O on every
+  plane of path B (D-B2's calls included; calls of path S stay S), without the
+  engine rule's guarantee that its packed plane takes no more memory than
+  engine R's (M_O <= M_R).
+
+A call of ``dft_predict`` with a keyword ``isa``, ``_core`` or ``_engine`` is
+declined, and the reference raises its ``TypeError`` (it has no such
+parameter): the options are ``bind``'s.
+
+``decide(*args, isa="best", _core="auto", _engine="auto", **kwargs)`` takes
+``dft_predict``'s arguments and the extension's options and returns its
 decision, ``(path, engines)``, without writing anything (and without the
-GIL); it reports nothing to the switch and never raises:
+GIL); it reports nothing to the switch, and raises only ``ValueError`` for a
+bad value of an option:
 
 * ``path`` is the path that the extension's ``dft_predict`` takes for the
   same arguments (``"S"``, ``"B"`` or ``"declined"``): its acceptance and
@@ -64,9 +92,9 @@ GIL); it reports nothing to the switch and never raises:
   which ``decide`` cannot foresee.
 * ``engines`` names, per model plane ``(a_time, a_chan)`` at index
   ``a_time * m_chan + a_chan``, what computes its samples: ``"S"`` (path S),
-  ``"R"`` (path B's engine R, the reference's bits), or ``None`` for a plane
-  without samples (no used row of its time or no channel of its channel);
-  ``()`` when the call declines.
+  ``"R"`` (path B's engine R, the reference's bits), ``"O"`` (path B's engine
+  O), or ``None`` for a plane without samples (no used row of its time or no
+  channel of its channel); ``()`` when the call declines.
 
 Since a sample's bits do not depend on how the rows and channels are split
 into calls that take the same path, a share of a call (some of its rows or
@@ -88,6 +116,8 @@ so ``"best"`` and ``"generic"`` run the same routines and return the same
 values.
 """
 
+import functools
+
 from astroviper._kernels._switch import report_path
 from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import _analyse as _analyse
@@ -97,7 +127,14 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
     dft_predict as _reference_predict,
 )
 
-__all__ = ["ISA", "decide", "dft_predict"]
+__all__ = ["ISA", "bind", "decide", "dft_predict"]
+
+#: The values of bind's options, the default first.
+_ISAS = ("best", "generic")
+_CORES = ("auto", "full")
+_ENGINES = ("auto", "R", "O")
+#: The extension's option keywords, which the reference does not have.
+_OPTIONS = frozenset({"isa", "_core", "_engine"})
 
 
 def dft_predict(*args, **kwargs):
@@ -107,7 +144,93 @@ def dft_predict(*args, **kwargs):
     B, or, when the call declines it, by the reference binding (which also
     raises the reference's exceptions).
     """
-    path = _fast_predict(*args, **kwargs)
+    _predict(_ISAS[0], _CORES[0], _ENGINES[0], args, kwargs)
+
+
+def bind(entry, *, isa="best", _core="auto", _engine="auto"):
+    """Entry ``entry`` of this module (``"dft_predict"``) with the routines
+    of paths S and B that ``isa`` names, and engine O's test and benchmark
+    options ``_core`` and ``_engine`` (D-D1).
+
+    Parameters
+    ----------
+    entry : str
+        ``"dft_predict"``.
+    isa : str
+        ``"best"`` (the default: the routines that ``ISA`` names) or
+        ``"generic"`` (the baseline routines). Both give the same bits.
+    _core : str
+        ``"auto"`` (the default: engine O's ``e(w (n - 1))`` by the core of
+        ``cos_sin_of_turns`` in a tile where ``|w (n - 1)| <= 1/8``) or
+        ``"full"`` (the full function everywhere). Both give the same bits.
+    _engine : str
+        ``"auto"`` (the default: the engine rule, engine R in this stage),
+        ``"R"`` or ``"O"`` (that engine on every plane of path B; ``"O"``
+        without the rule's guarantee M_O <= M_R). Calls of path S stay S.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and contract:
+        ``dft_predict`` itself for the defaults, else a function that wraps
+        it with these options.
+
+    Raises
+    ------
+    ValueError
+        For another entry or another value of an option, naming it.
+    """
+    if entry != "dft_predict":
+        raise ValueError(f"{entry!r} is not an entry of {__name__}: dft_predict")
+    options = (_check_isa(isa), _check_core(_core), _check_engine(_engine))
+    if options == (_ISAS[0], _CORES[0], _ENGINES[0]):
+        return dft_predict
+
+    @functools.wraps(dft_predict)
+    def bound(*args, **kwargs):
+        _predict(*options, args, kwargs)
+
+    return bound
+
+
+# params: astroviper._kernels.fast.check_isa at the merge
+def _check_isa(isa):
+    """``isa`` if it is a value of the ``isa`` option, else ``ValueError``."""
+    if type(isa) is not str or isa not in _ISAS:
+        raise ValueError(
+            f"isa={isa!r}: expected 'best' (the best instruction set of the CPU) "
+            "or 'generic' (the baseline routines)"
+        )
+    return isa
+
+
+def _check_core(core):
+    """``core`` if it is a value of the ``_core`` option, else ``ValueError``."""
+    if type(core) is not str or core not in _CORES:
+        raise ValueError(
+            f"_core={core!r}: expected 'auto' (the core where |w (n - 1)| <= 1/8 "
+            "in a tile) or 'full' (the full function everywhere)"
+        )
+    return core
+
+
+def _check_engine(engine):
+    """``engine`` if it is a value of the ``_engine`` option, else ``ValueError``."""
+    if type(engine) is not str or engine not in _ENGINES:
+        raise ValueError(
+            f"_engine={engine!r}: expected 'auto' (the engine rule), 'R' (engine R "
+            "on every plane of path B) or 'O' (engine O on every plane of path B)"
+        )
+    return engine
+
+
+def _predict(isa, core, engine, args, kwargs):
+    # A keyword named isa, _core or _engine is not one of the reference's: the
+    # call is declined, and the reference refuses it (PP section 2.4, rule 3).
+    if _OPTIONS.intersection(kwargs):
+        path = DECLINED
+    else:
+        path = _fast_predict(*args, isa=isa, _core=core, _engine=engine, **kwargs)
     report_path("dft", path)
     if path == DECLINED:
         _reference_predict(*args, **kwargs)

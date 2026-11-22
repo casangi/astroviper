@@ -23,7 +23,12 @@
 //                       (D-B2): engine R, the reference's own operations in its
 //                       order, vectorised across samples (dft_exact_w.cpp), so
 //                       that every value written is the reference's, bit for
-//                       bit, at any thread count and with either ISA;
+//                       bit, at any thread count and with either ISA; or,
+//                       where the call's engine option forces it (stage 2,
+//                       not yet the default), engine O, the sum over the
+//                       orbits of the axes' mirror symmetries (dft_orbits.cpp),
+//                       exact algebra whose bits depend only on a sample's u,
+//                       v, w and model plane;
 //   declined            anything else, including a call that cannot allocate
 //                       its buffers or start its threads; nothing is written
 //                       and the caller runs the reference binding (its bits,
@@ -55,6 +60,16 @@ class Team;  // the workers of a call's parallel loops, below
 
 enum class Element { float32, float64, complex64, complex128 };
 
+// Engine O's e(w (n - 1)) (the _core option, for tests and benchmarks): the core
+// of cos_sin_of_turns where |w (n - 1)| <= 1/8 in a tile, or the full function
+// everywhere; both give the same bits.
+enum class Core { automatic, full };
+
+// The engine of path B's planes (the _engine option, for tests and
+// benchmarks): the engine rule (automatic; engine R in this stage), or engine R
+// or engine O on every plane of path B.
+enum class EngineChoice { automatic, R, O };
+
 // One call, as the reference binding sees it after its checks: C-contiguous
 // arrays with the reference's shapes, maps within their image axes and
 // direction cosines in front of the horizon (python/bindings.cpp). The inputs
@@ -74,6 +89,9 @@ struct Call {
     i64 n_time, n_baseline, n_vis_chan, n_pol;
     Element model_type, vis_type;
     int threads;  // processing_function_threads
+    astroviper::fast::Isa isa;  // the routines of paths S and B (the entry's isa option)
+    Core core = Core::automatic;                    // the entry's _core option
+    EngineChoice engine = EngineChoice::automatic;  // the entry's _engine option
 };
 
 // Decides the path of a call and, for paths S and B, writes its visibilities:
@@ -84,8 +102,9 @@ struct Call {
 Path predict(const Call& call);
 
 // What computes the samples of a model plane: path S's separable sum (S),
-// path B's engine R (R), or nothing (none: a plane without samples).
-enum class Engine { none, S, R };
+// path B's engine R (R) or engine O (O), or nothing (none: a plane without
+// samples).
+enum class Engine { none, S, R, O };
 
 // The decision of a call: its path and, unless it declines, the engine of
 // every model plane, plane (a_time, a_chan) at a_time * m_chan + a_chan.
@@ -108,11 +127,21 @@ Route decide(const Call& call);
 // invalid ASTROVIPER_KERNELS_ISA.
 const Kernels& kernels();
 
+// The routines of instruction set isa (fast/common/isa.hpp), which a call
+// chooses (parse_isa of its isa option). isa is avx2 only where best_isa()
+// returns it.
+const Kernels& kernels(astroviper::fast::Isa isa);
+
 // The instruction set that an entry's isa option names: "best" (that of
 // kernels(), which the module's ISA names) or "generic" (the baseline
 // routines). Throws std::invalid_argument for any other value.
 // params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
 astroviper::fast::Isa parse_isa(std::string_view isa);
+
+// The values of the _core and _engine options: "auto" or "full", and "auto",
+// "R" or "O". Throw std::invalid_argument for any other value.
+Core parse_core(std::string_view core);
+EngineChoice parse_engine(std::string_view engine);
 
 // Path S's view of one model plane: one time and channel of the model, with
 // all of its referenced polarizations (so a polarization's bits may depend on

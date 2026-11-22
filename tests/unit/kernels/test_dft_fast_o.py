@@ -25,7 +25,7 @@ planes of at most 64 x 64 pixels, and one of 7 x 131.
 * Both refuse bad arguments with ``TypeError`` or ``ValueError`` naming them,
   tampered layouts included, and an unknown ``isa`` with the rework's text.
 
-Engine choice (FW test 8, the test entry ``plane_engines``; engine O is not
+Engine choice (FW test 8, the test entry ``plane_engines``; the rule is not
 routed yet): every field of its tuple per plane, ``(engine, n4, n8, F_O, F_R,
 M_O, M_R)``, equals an independent NumPy classifier of the plane's orbits
 (``_orbits``: axis classes, quads, octant merges, tiles) and of the engine
@@ -37,15 +37,60 @@ and checks the packing against the counting pass; its negative controls
 (``_miscount``) must raise. The tuples do not depend on the threads, on scaling
 the values or on their float32 or float64 storage; the planes come in the
 order ``a_time * m_chan + a_chan``.
+
+Engine O, forced with ``_engine="O"`` (the default stays engine R until the
+bounds tests of step 4):
+
+* Its core (FW test 7): ``cos_sin_turns_core`` is bitwise the reference's
+  ``cos_sin_turns`` on 1e6 uniform turns in [-1/8, 1/8], log-uniform ones
+  down to 2^-60, the edges and every count from 1 to 17, with both values of
+  ``isa``, and refuses anything beyond 1/8 or not finite; its staged nodes are
+  the reference's expression trees of x, z, sin_x and cos_x (a text test with
+  negative controls).
+* Invariance (FW test 11) on test 8's O grids and one asymmetric R grid (and
+  two of two tile rows or columns): bitwise across thread counts, ``isa``,
+  ``_core`` (where every tile takes the core and where some do not), splits
+  of the rows and channels, sample counts around the lane groups and items,
+  concurrent calls on disjoint rows, misaligned arrays and the two vis
+  dtypes; the GIL is released.
+* Smoke accuracy until step 4: within 1e-12 sum|M/n| of the reference per
+  sample on 4 O grids and the 8 dtype pairs.
+* Routing and options: ``decide`` names ``"O"`` or ``"R"`` as forced on every
+  plane of path B (D-B2 included), ``"R"`` by default, ``"S"`` for path S;
+  ``bind``'s identity and closures; bad values raise ``ValueError`` naming the
+  option; a public keyword ``isa``, ``_core`` or ``_engine`` is declined to the
+  reference's ``TypeError``, through the module and through the hooked shim.
 """
 
+import ast
 import collections
+import json
 import re
+import sys
+import threading
+import time
 
 import numpy as np
 import pytest
 
-from tests.unit.kernels.test_dft_fast import _axes, _call, _sky, _stokes_i
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+    _direct_fourier_transform_ext as reference_ext,
+)
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+    cos_sin_turns as reference_cos_sin_turns,
+)
+from tests.unit.kernels.test_dft_fast import (
+    PARAMETERS,
+    REPO,
+    _axes,
+    _b_call,
+    _call,
+    _d_b2_call,
+    _misaligned,
+    _sky,
+    _stokes_i,
+    _words,
+)
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
@@ -635,6 +680,25 @@ def _axis_classes(x, kept):
 def _orbits(nonzero, l, m):
     """Engine O's records by the definitions: (n4, n8, tiles), tiles mapping
     each non-empty (tile row, tile column) to (rows_t, cols_t, has_O8)."""
+    _, _, records = _records(nonzero, l, m)
+    cells = collections.defaultdict(list)
+    for (r, c), kind in records.items():
+        cells[r // TILE, c // TILE].append((r, c, kind))
+    tiles = {
+        tile: (
+            len({r for r, _, _ in v}),
+            len({c for _, c, _ in v}),
+            8 in {k for *_, k in v},
+        )
+        for tile, v in cells.items()
+    }
+    kinds = list(records.values())
+    return kinds.count(4), kinds.count(8), tiles
+
+
+def _records(nonzero, l, m):
+    """(rows, columns, records): the kept axis classes and engine O's records
+    by the definitions, {(row rank, column rank): 4 or 8}."""
     rows = _axis_classes(l, nonzero.any(axis=1))
     columns = _axis_classes(m, nonzero.any(axis=0))
 
@@ -662,19 +726,7 @@ def _orbits(nonzero, l, m):
                 records[r, c] = 8  # the canonical quad of the pair
         else:
             records[r, c] = 4
-    cells = collections.defaultdict(list)
-    for (r, c), kind in records.items():
-        cells[r // TILE, c // TILE].append((r, c, kind))
-    tiles = {
-        tile: (
-            len({r for r, _, _ in v}),
-            len({c for _, c, _ in v}),
-            8 in {k for *_, k in v},
-        )
-        for tile, v in cells.items()
-    }
-    kinds = list(records.values())
-    return kinds.count(4), kinds.count(8), tiles
+    return rows, columns, records
 
 
 def _engine_rule(
@@ -1060,3 +1112,718 @@ def test_a_non_contiguous_model_is_read_through_a_copy():
     base = ext.plane_engines(model, l, m, pol_map)
     assert ext.plane_engines(twice, l, m, pol_map) == base
     assert ext.plane_engines(misaligned, l, m, pol_map) == base
+
+
+# ---------------------------------------------------------------- engine O's core (FW test 7)
+C_LIGHT = 299792458.0
+CORE_ERROR = (
+    r"^turns: .* at index \d+ is outside the core's domain, finite turns with "
+    r"\|t\| <= 1/8$"
+)
+GRIDDERS = REPO / "src/astroviper/processing_functions/imaging/gridders"
+REFERENCE_SOURCE = (
+    GRIDDERS / "direct_fourier_transform_cpp/src/direct_fourier_transform.cpp"
+)
+CORE_SOURCE = REPO / "src/astroviper/_kernels/fast/dft/src/dft_o_kernels.inc"
+
+
+def _core_turns():
+    """The edges (+-0, +-1/8, the largest below 1/8, +-5e-324, the smallest
+    normal), then log-uniform turns from 2^-60 to 1/8 of both signs, then 1e6
+    uniform turns in [-1/8, 1/8]."""
+    rng = np.random.default_rng(7)
+    below = np.nextafter(0.125, 0.0)
+    tiny = np.finfo(np.float64).smallest_normal
+    edges = np.array([0.0, -0.0, 0.125, -0.125, below, -below, 5e-324, -5e-324])
+    edges = np.concatenate([edges, [tiny, -tiny]])
+    magnitudes = 2.0 ** rng.uniform(-60.0, -3.0, 20_000)
+    signs = rng.choice([-1.0, 1.0], magnitudes.size)
+    return np.concatenate(
+        [edges, signs * magnitudes, rng.uniform(-0.125, 0.125, 10**6)]
+    )
+
+
+@pytest.mark.parametrize("isa", ["best", "generic"])
+def test_the_core_is_bitwise_the_reference(isa):
+    """FW test 7: the core (o_core_staged, no reduction) is bitwise the
+    reference's cos_sin_turns for |t| <= 1/8, through both chain counts that
+    o_tile stages, and on every count from 1 to 17 (the edges first: 1 to 8
+    lanes of one record, 16 of two, and a tail of 1 lane)."""
+    turns = _core_turns()
+    assert np.abs(turns).max() == 0.125
+    assert np.abs(turns[turns != 0]).min() == 5e-324
+    for part in [turns] + [turns[:count] for count in range(1, 18)]:
+        got = ext.cos_sin_turns_core(part, isa=isa)
+        for values, expected in zip(got, reference_cos_sin_turns(part), strict=True):
+            np.testing.assert_array_equal(
+                values.view(np.uint64), expected.view(np.uint64)
+            )
+
+
+@pytest.mark.parametrize("bad", [np.nextafter(0.125, 1.0), 0.2, -0.2, np.nan, np.inf])
+def test_the_core_refuses_turns_outside_its_domain(bad):
+    with pytest.raises(ValueError, match=CORE_ERROR):
+        ext.cos_sin_turns_core(np.array([0.0, 0.1, bad]))
+    with pytest.raises(ValueError, match=f"^{re.escape(ISA_ERROR)}$"):
+        ext.cos_sin_turns_core(np.array([0.0]), isa="avx512")
+    with pytest.raises(TypeError):
+        ext.cos_sin_turns_core(np.array([0.0]), "best")
+
+
+def _tree(node, env):
+    """An expression of Python's ast as nested tuples (operator name, operand,
+    ...), its names replaced by their trees in env (else kept as leaves) and
+    its numbers as ("const", value); operands stay in their order."""
+    if isinstance(node, ast.BinOp):
+        return (type(node.op).__name__, _tree(node.left, env), _tree(node.right, env))
+    if isinstance(node, ast.Name):
+        return env.get(node.id, node.id)
+    if isinstance(node, ast.Constant) and type(node.value) is float:
+        return ("const", node.value)
+    raise AssertionError(f"not an arithmetic node: {ast.dump(node)}")
+
+
+def _expression(text, env):
+    return _tree(ast.parse(" ".join(text.split()), mode="eval").body, env)
+
+
+def _substitute(tree, old, new):
+    if tree == old:
+        return new
+    if isinstance(tree, tuple) and tree[0] != "const":
+        return (tree[0], *(_substitute(t, old, new) for t in tree[1:]))
+    return tree
+
+
+def _reference_core():
+    """The trees of the reference's x, z, sin_x and cos_x (cos_sin_of_turns),
+    with its reduced angle, ``reduced - 0.25 * quarter``, as the leaf t."""
+    text = REFERENCE_SOURCE.read_text()
+    (function,) = re.findall(
+        r"^inline void cos_sin_of_turns\(.*?^\}", text, re.M | re.S
+    )
+    lines = dict(re.findall(r"const double (\w+) =\s*([^;]+);", function))
+    reduced = _expression("reduced - 0.25 * quarter", {})
+    x = _expression(lines["x"], {})
+    assert x == ("Mult", "kTwoPi", reduced)  # x = kTwoPi * (the reduced angle)
+    env = {"x": _substitute(x, reduced, "t")}
+    for name in ("z", "sin_x", "cos_x"):
+        env[name] = _expression(lines[name], env)
+    return env
+
+
+def _core_nodes(text):
+    """The trees of o_core_staged's variables after its statements, each
+    ``v[i] = expression;`` evaluated in order with the trees of the earlier
+    ones (the lane index [i] dropped)."""
+    (body,) = re.findall(r"inline void o_core_staged\(.*?#undef DFT_O_EACH", text, re.S)
+    env = {}
+    for name, expression in re.findall(r"(\w+)\[i\] = ([^;{}]+);", body):
+        env[name] = _expression(expression.replace("[i]", ""), env)
+    return env
+
+
+def _core_matches(text, reference):
+    nodes = _core_nodes(text)
+    return (nodes["x"], nodes["z"], nodes["s"], nodes["c"]) == (
+        reference["x"],
+        reference["z"],
+        reference["sin_x"],
+        reference["cos_x"],
+    )
+
+
+def test_the_core_is_the_reference_s_expression_node_for_node():
+    """FW test 7's text test. Method: the right-hand sides of the reference's
+    x, z, sin_x and cos_x lines (direct_fourier_transform.cpp, its
+    cos_sin_of_turns) and the statements of the core (o_core_staged in
+    dft_o_kernels.inc) are parsed into expression trees by Python's ast (whose
+    precedence and left associativity of +, - and * are C's), the reference's
+    reduced angle replaced by the core's unreduced t and the core's statements
+    evaluated in order, each variable bound to the tree of its last
+    assignment. Trees keep every operand in its place (no commutation, no
+    regrouping), so they are equal only if each node, operand and grouping is
+    the reference's; cos is cos_x and sin is sin_x. Six copies of the core
+    with one change each (a product's operands swapped, a coefficient, an
+    operator, a sum's operands swapped, an extra node, a dropped step) must
+    not match."""
+    reference = _reference_core()
+    text = CORE_SOURCE.read_text()
+    assert _core_matches(text, reference)
+    (body,) = re.findall(r"inline void o_core_staged\(.*?#undef DFT_O_EACH", text, re.S)
+    # 2 for x and z, 2 x 10 for the two polynomials, 8 for sin_x and cos_x
+    assert len(re.findall(r"(\w+)\[i\] = ([^;{}]+);", body)) == 30
+    mutations = [
+        ("a[i] = x[i] * z[i];", "a[i] = z[i] * x[i];"),
+        ("sp[i] = sp[i] + kSin3;", "sp[i] = sp[i] + kSin2;"),
+        ("b[i] = 1.0 - b[i];", "b[i] = 1.0 + b[i];"),
+        ("c[i] = b[i] + a[i];", "c[i] = a[i] + b[i];"),
+        ("x[i] = kTwoPi * t[i];", "x[i] = kTwoPi * t[i] * 1.0;"),
+    ]
+    for old, new in mutations:
+        assert text.count(old) == 1, old
+        assert not _core_matches(text.replace(old, new), reference), new
+    assert not _core_matches(text.replace("cp[i] = cp[i] * z[i];", "", 1), reference)
+
+
+# ---------------------------------------------------------------- engine O's calls
+#: Test 8's O grids, its asymmetric R grid (no mirror pair: O4 records with
+#: zero slots, and O8 records of magnitudes on both axes), and two random
+#: cases of two tile rows (131 x 7) or two tile columns and 8 components
+#: (7 x 131, complex 4-polarization).
+O_GRIDS = (
+    "centred_64x64_dense",
+    "centred_48x64_other_cells",
+    "centred_zero_annulus",
+    "l_off_centre_stokes_i",
+    "both_axes_off_centre",
+    "fill_50_real_2pol_131x7",
+    "fill_70_complex_4pol_7x131",
+)
+
+
+def _o_call(
+    case,
+    seed=0,
+    n_time=3,
+    n_baseline=100,
+    n_chan=3,
+    uv=1.5e3,
+    w_scale=1.0,
+    model_dtype=None,
+    vis_dtype=np.complex128,
+):
+    """The arguments of a call with w != 0 (vis_data zero) of one model plane:
+    a grid or random case (its name) or (plane, pol_map, l, m); uvw uniform in
+    +-uv metres, w times w_scale; model_dtype adds imaginary parts where the
+    plane is real and non-zero."""
+    plane, pol_map, l, m = _case(case) if isinstance(case, str) else case
+    rng = np.random.default_rng(seed)
+    model = plane[None, None]
+    if model_dtype is not None:
+        if np.dtype(model_dtype).kind == "c" and not np.iscomplexobj(model):
+            model = model + 1j * rng.uniform(-1e-4, 1e-4, model.shape) * (model != 0)
+        model = model.astype(model_dtype)
+    uvw = rng.uniform(-uv, uv, (n_time, n_baseline, 3))
+    uvw[..., 2] *= w_scale
+    return {
+        "model": np.ascontiguousarray(model),
+        "vis_data": np.zeros((n_time, n_baseline, n_chan, pol_map.size), vis_dtype),
+        "uvw": uvw,
+        "frequency_coord": 1e11 * (1 + 0.1 * np.arange(n_chan)),
+        "frequency_map": np.zeros(n_chan, np.int64),
+        "time_map": np.zeros(n_time, np.int64),
+        "pol_map": pol_map,
+        "l": l,
+        "m": m,
+    }
+
+
+def _o_args(call, vis):
+    return [vis if k == "vis_data" else call[k] for k in PARAMETERS]
+
+
+def _o_run(call, threads=3, vis=None, **options):
+    """(path, vis) of the extension's call, engine O forced unless options
+    give another _engine (options: isa, _core, _engine)."""
+    vis = call["vis_data"].copy() if vis is None else vis
+    options = {"_engine": "O"} | options
+    args = _o_args(call, vis)
+    return ext.dft_predict(*args, processing_function_threads=threads, **options), vis
+
+
+def _ref_run(call, threads=3):
+    vis = call["vis_data"].copy()
+    reference_ext.dft_predict(*_o_args(call, vis), processing_function_threads=threads)
+    return vis
+
+
+# ---------------------------------------------------------------- invariance (FW test 11)
+@pytest.mark.parametrize("name", O_GRIDS)
+def test_engine_o_is_bitwise_across_thread_counts(name):
+    """900 samples (4 items of 256, the last partial) at threads 0, -1, 2, 3,
+    7 and 24 give one thread's bits; decide names engine O."""
+    call = _o_call(name)
+    assert ext.decide(*_o_args(call, call["vis_data"]), _engine="O") == ("B", ("O",))
+    path, expected = _o_run(call, threads=1)
+    assert path == "B"
+    for threads in (0, -1, 2, 3, 7, 24):
+        assert _o_run(call, threads=threads)[1].tobytes() == expected.tobytes(), threads
+
+
+@pytest.mark.skipif(ext.ISA != "avx2", reason="ISA is not 'avx2' in this session")
+@pytest.mark.parametrize("name", O_GRIDS)
+def test_engine_o_gives_the_same_bits_with_either_instruction_set(name):
+    """In process: isa='generic' (with the core and with the full function)
+    gives the bits of isa='best', the AVX2 routines."""
+    call = _o_call(name)
+    expected = _o_run(call, isa="best")[1]
+    for core in ("auto", "full"):
+        got = _o_run(call, isa="generic", _core=core)[1]
+        assert got.tobytes() == expected.tobytes(), core
+
+
+def _core_tests(call):
+    """The core's test of every (lane group, tile) of a call of one model
+    plane and one model time and channel: fl(max |w| of the group x the
+    tile's max |nu|) <= 1/8, nu = -r2 / (1 + n) at each record's
+    representatives as the packing forms it (NumPy's float64 operations are
+    the same IEEE operations)."""
+    plane = np.asarray(call["model"][0, 0])
+    l, m = call["l"], call["m"]
+    rows, columns, records = _records(_nonzero(plane, call["pol_map"]), l, m)
+    largest = collections.defaultdict(float)
+    for r, c in records:
+        a, b = rows[r][0], columns[c][0]
+        r2 = l[a] * l[a] + m[b] * m[b]
+        nu = -r2 / (1.0 + np.sqrt(1.0 - r2))
+        largest[r // TILE, c // TILE] = max(largest[r // TILE, c // TILE], abs(nu))
+    scale = call["frequency_coord"] / C_LIGHT
+    w = (call["uvw"][..., 2].reshape(-1)[:, None] * scale[None, :]).reshape(-1)
+    lanes = np.zeros(-(-w.size // 8) * 8)
+    lanes[: w.size] = np.abs(w)  # sample s: row s // n_chan, channel s % n_chan
+    groups = lanes.reshape(-1, 8).max(axis=1)
+    return {bool(g * nu <= 0.125) for g in groups for nu in largest.values()}
+
+
+def test_the_core_and_the_full_function_give_the_same_bits():
+    """_core='full' against the default 'auto', end to end: on a centred small
+    field where every (group, tile) takes the core, and on a wide field of
+    two tile rows where the outer one does not (|w (n - 1)| up to about 2.5
+    turns there) and the inner one does."""
+    small = _o_call("centred_64x64_dense", w_scale=0.1)
+    wide = _o_call(_random_case(58, (2, 131, 7), 0.6, cell=1e-3), w_scale=0.002)
+    assert _core_tests(small) == {True}
+    assert _core_tests(wide) == {True, False}
+    for call in (small, wide):
+        path, auto = _o_run(call)
+        assert path == "B"
+        np.testing.assert_array_equal(
+            _words(_o_run(call, _core="full")[1]), _words(auto)
+        )
+
+
+def _o_split_call():
+    """2 x 2 model planes of 40 x 48 centred pixels (O8 records), 2
+    polarizations, 4 channels and 3 x 60 rows at random maps, with w = 0 rows
+    among w != 0 ones, NaN outputs and skipped rows."""
+    return _b_call(
+        41,
+        n_l=40,
+        n_m=48,
+        m_time=2,
+        m_chan=2,
+        n_time=3,
+        n_baseline=60,
+        n_chan=4,
+        relation="none",
+        nan_out=True,
+        nan_rows=True,
+        w_zero_rows=True,
+    )
+
+
+def test_engine_o_is_bitwise_across_splits_of_the_rows_and_channels():
+    """A call split into 3 calls by rows, or into 3 by channels, writes the
+    single call's bits (NaN outputs and skipped rows kept); each part takes
+    path B with engine O, as decide() says beforehand."""
+    call = _o_split_call()
+    initial = call["vis_data"]
+    path, expected = _o_run(call, vis=initial.copy())
+    assert path == "B"
+    assert np.isnan(expected[0, 1, 0, 0]) and np.isnan(expected[1, 2, -1, -1].imag)
+    assert set(ext.decide(*_o_args(call, initial), _engine="O")[1]) <= {"O", None}
+    by_rows = initial.copy()
+    for times, baselines in [
+        (slice(0, 1), slice(None)),
+        (slice(1, 3), slice(0, 23)),
+        (slice(1, 3), slice(23, 60)),
+    ]:
+        part = dict(
+            call,
+            uvw=np.ascontiguousarray(call["uvw"][times, baselines]),
+            time_map=call["time_map"][times],
+        )
+        vis = np.ascontiguousarray(initial[times, baselines])
+        assert ext.decide(*_o_args(part, vis), _engine="O")[0] == "B"
+        assert _o_run(part, threads=2, vis=vis)[0] == "B"
+        by_rows[times, baselines] = vis
+    assert by_rows.tobytes() == expected.tobytes()
+    by_channels = initial.copy()
+    for channels in ([0], [1, 2], [3]):
+        part = dict(
+            call,
+            frequency_coord=call["frequency_coord"][channels],
+            frequency_map=call["frequency_map"][channels],
+        )
+        vis = np.ascontiguousarray(initial[:, :, channels])
+        assert ext.decide(*_o_args(part, vis), _engine="O")[0] == "B"
+        assert _o_run(part, threads=2, vis=vis)[0] == "B"
+        by_channels[:, :, channels] = vis
+    assert by_channels.tobytes() == expected.tobytes()
+
+
+def test_engine_o_is_bitwise_across_sample_counts():
+    """Calls of 1, 7, 9, 255, 257 and 263 samples (one channel), from the
+    first row and from the fourth (other lanes, groups and items), give those
+    samples' bits of one call of 270."""
+    call = _o_call("centred_64x64_dense", n_time=1, n_baseline=270, n_chan=1)
+    path, expected = _o_run(call)
+    assert path == "B"
+    for start in (0, 3):
+        for count in (1, 7, 9, 255, 257, 263):
+            rows = slice(start, start + count)
+            part = dict(
+                call,
+                uvw=np.ascontiguousarray(call["uvw"][:, rows]),
+                vis_data=np.ascontiguousarray(call["vis_data"][:, rows]),
+            )
+            path, vis = _o_run(part)
+            assert path == "B"
+            assert vis.tobytes() == expected[:, rows].tobytes(), (start, count)
+
+
+def test_concurrent_engine_o_calls_on_disjoint_rows_keep_each_others_samples():
+    """Two calls at once on one vis_data, each predicting the rows that the
+    other skips (a NaN u): each writes only the samples that the reference
+    writes (the slow call has 40 channels, about 5 times engine R's test
+    call, engine O being about that much faster)."""
+    slow = _b_call(32, n_l=128, n_m=128, n_time=1, n_baseline=2000, n_chan=40)
+    quick = dict(
+        slow,
+        model=np.ascontiguousarray(slow["model"][..., 62:66, 62:66]),
+        uvw=slow["uvw"].copy(),
+        l=slow["l"][62:66].copy(),
+        m=slow["m"][62:66].copy(),
+    )
+    slow["uvw"][0, 1000:, 0] = np.nan
+    quick["uvw"][0, :1000, 0] = np.nan
+    expected = {
+        "slow": _o_run(slow, threads=1)[1][0, :1000].tobytes(),
+        "quick": _o_run(quick, threads=1)[1][0, 1000:].tobytes(),
+    }
+    vis = np.full(slow["vis_data"].shape, 7.0 + 7.0j)
+    started, paths = threading.Event(), {}
+
+    def predict_slow():
+        started.set()
+        paths["slow"] = _o_run(slow, threads=1, vis=vis)[0]
+
+    worker = threading.Thread(target=predict_slow)
+    worker.start()
+    started.wait()
+    time.sleep(0.01)
+    paths["quick"] = _o_run(quick, threads=1, vis=vis)[0]
+    worker.join()
+    assert paths == {"slow": "B", "quick": "B"}
+    assert vis[0, :1000].tobytes() == expected["slow"]
+    assert vis[0, 1000:].tobytes() == expected["quick"]
+
+
+@pytest.mark.parametrize(
+    "name, model_dtype, vis_dtype",
+    [
+        ("centred_64x64_dense", np.float32, np.complex64),
+        ("fill_70_complex_4pol_7x131", np.complex128, np.complex128),
+    ],
+)
+def test_misaligned_arrays_give_engine_o_the_aligned_bits(name, model_dtype, vis_dtype):
+    """The model, uvw, vis_data and every other array one byte off their
+    alignment (offset-1 buffers) decide as the aligned call does and give its
+    bits."""
+    call = _o_call(name, model_dtype=model_dtype, vis_dtype=vis_dtype)
+    path, expected = _o_run(call)
+    assert path == "B"
+    misaligned = {k: _misaligned(v) for k, v in call.items()}
+    args = [misaligned[k] for k in PARAMETERS]
+    assert ext.decide(*args, _engine="O") == ("B", ("O",))
+    assert ext.dft_predict(*args, processing_function_threads=3, _engine="O") == "B"
+    assert misaligned["vis_data"].tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("name", O_GRIDS)
+def test_complex64_samples_are_the_complex128_sums_narrowed(name):
+    """A sample's double sums do not depend on the vis dtype: complex64
+    vis_data gets the complex128 values, each part rounded to float32."""
+    call = _o_call(name)
+    wide = _o_run(call)[1]
+    narrow_call = dict(call, vis_data=np.zeros(call["vis_data"].shape, np.complex64))
+    narrow = _o_run(narrow_call)[1]
+    np.testing.assert_array_equal(_words(narrow), _words(wide.astype(np.complex64)))
+
+
+def test_the_gil_is_released_during_an_engine_o_call():
+    """Another Python thread runs while an engine O call computes, with a
+    switch interval longer than the call."""
+    call = _b_call(33, n_l=128, n_m=128, n_time=4, n_baseline=500, n_chan=4)
+    started, done, paths = threading.Event(), threading.Event(), []
+
+    def predict():
+        started.set()
+        paths.append(_o_run(call, threads=1)[0])
+        done.set()
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(30.0)
+    try:
+        worker = threading.Thread(target=predict)
+        worker.start()
+        started.wait()
+        during = not done.is_set()
+        worker.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert during and done.is_set() and paths == ["B"]
+
+
+# ---------------------------------------------------------------- smoke accuracy (until step 4)
+#: 4 O grids, each with one model dtype; with both vis dtypes, the 8 pairs.
+SMOKE = {
+    "centred_64x64_dense": np.float32,
+    "centred_48x64_other_cells": np.float64,
+    "centred_zero_annulus": np.complex64,
+    "l_off_centre_stokes_i": np.complex128,
+}
+
+
+def _norms(call):
+    """sum |M / n| over the pixels of the call's one model plane, per
+    visibility polarization (the same for every sample)."""
+    model = np.asarray(call["model"][0, 0]).astype(np.complex128)
+    l, m = call["l"], call["m"]
+    n = np.sqrt(1.0 - (l[:, None] ** 2 + m[None, :] ** 2))
+    return (np.abs(model) / n).sum(axis=(1, 2))[call["pol_map"]]
+
+
+def _assert_smoke_bound(call, v_o, v_ref):
+    """|V_O - V_ref| <= 1e-12 sum|M/n| per sample, polarization and real
+    component, plus one unit in the last place of the output dtype (the
+    narrowing of either)."""
+    budget = 1e-12 * _norms(call)  # broadcast over the polarization axis
+    for part in (np.real, np.imag):
+        a, b = part(v_o), part(v_ref)
+        ulp = np.spacing(np.maximum(np.abs(a), np.abs(b))).astype(np.float64)
+        error = np.abs(a.astype(np.float64) - b.astype(np.float64))
+        assert np.all(error <= budget + ulp), float(np.max(error / (budget + ulp)))
+
+
+@pytest.mark.parametrize("vis_dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("name", SMOKE)
+def test_engine_o_is_within_the_smoke_bound_of_the_reference(name, vis_dtype):
+    """A smoke test of engine O's accuracy until step 4's oracle bounds, on 4
+    O grids covering the 8 dtype pairs; engine O ran (its complex128 bits are
+    not the reference's)."""
+    call = _o_call(name, uv=1e3, model_dtype=SMOKE[name], vis_dtype=vis_dtype)
+    path, v_o = _o_run(call)
+    assert path == "B"
+    v_ref = _ref_run(call)
+    assert np.isfinite(v_o).all() and np.abs(v_o).max() > 0
+    _assert_smoke_bound(call, v_o, v_ref)
+    if vis_dtype == np.complex128:
+        assert (_words(v_o) != _words(v_ref)).any()
+
+
+# ---------------------------------------------------------------- routing and options
+def test_decide_names_the_forced_engine_on_every_plane_of_path_b():
+    """engines[a_time * m_chan + a_chan] of a 2 x 3 model (model time 1 and
+    model channel 1 without samples): 'O' on every plane with samples under
+    _engine='O', 'R' under 'R' and by default ('auto'); dft_predict then takes
+    path B."""
+    call = _call(
+        _sky(30, (2, 3, 2, 12, 10)),
+        n_time=3,
+        frequency=(1e11, 1.2e11),
+        frequency_map=[2, 0],
+        time_map=[0, 1, 0],
+    )
+    call["uvw"][1, :, 0] = np.nan
+    call["uvw"][2, 5, 2] = 0.25
+    call["uvw"][1, 0] = [0.0, 0.0, 1.0]  # a used row of model time 1
+    shape = call["uvw"].shape[:2] + (2, 2)
+    args = _o_args(call, np.zeros(shape, np.complex128))
+    pattern = (True, False, True, True, False, True)
+    for engine, name in (("O", "O"), ("R", "R"), ("auto", "R")):
+        engines = tuple(name if used else None for used in pattern)
+        assert ext.decide(*args, _engine=engine) == ("B", engines)
+    assert ext.decide(*args) == ext.decide(*args, _engine="auto")
+    vis = np.zeros(shape, np.complex128)
+    assert ext.dft_predict(*_o_args(call, vis), _engine="O") == "B" and vis.any()
+
+
+def test_engine_o_runs_the_d_b2_calls_it_is_forced_on():
+    """D-B2 (w = 0, path S too costly): engine O on every plane under
+    _engine='O', within the smoke bound of the reference's bits."""
+    call = _d_b2_call(m_chan=2)
+    shape = call["uvw"].shape[:2] + (2, 2)  # 2 channels, 2 polarizations
+    assert ext.decide(*_o_args(call, np.zeros(shape, complex)), _engine="O") == (
+        "B",
+        ("O", "O"),
+    )
+    call = _d_b2_call()
+    call["vis_data"] = np.zeros(call["uvw"].shape[:2] + (1, 2), np.complex128)
+    path, v_o = _o_run(call)
+    assert path == "B"
+    _assert_smoke_bound(call, v_o, _ref_run(call))
+
+
+def test_a_path_s_call_stays_s_under_every_engine():
+    """w = 0 everywhere and path S's cost rule holding: 'S' whatever _engine
+    says, with the default call's bits."""
+    call = _call(_stokes_i(19))
+    call["vis_data"] = np.zeros(call["uvw"].shape[:2] + (1, 2), np.complex128)
+    path, expected = _o_run(call, _engine="auto")
+    assert path == "S"
+    for engine in ("R", "O"):
+        assert ext.decide(*_o_args(call, call["vis_data"]), _engine=engine) == (
+            "S",
+            ("S",),
+        )
+        path, vis = _o_run(call, _engine=engine)
+        assert path == "S" and vis.tobytes() == expected.tobytes()
+
+
+def test_bind_returns_the_entry_or_a_wrapper_with_its_options():
+    """bind's defaults give dft_predict itself; other values a functools.wraps
+    wrapper of it that runs the extension with them (engine O's bits under
+    _engine='O', which are not engine R's)."""
+    from astroviper._kernels.fast import dft
+
+    assert {"bind", "dft_predict"} <= set(dft.__all__)
+    assert dft.bind("dft_predict") is dft.dft_predict
+    defaults = {"isa": "best", "_core": "auto", "_engine": "auto"}
+    assert dft.bind("dft_predict", **defaults) is dft.dft_predict
+    call = _o_call("centred_48x64_other_cells", n_baseline=20)
+    default_bits = _o_run(call, _engine="auto")[1].tobytes()
+    for options in (
+        {"isa": "generic"},
+        {"_core": "full"},
+        {"_engine": "R"},
+        {"_engine": "O"},
+        {"isa": "generic", "_core": "full", "_engine": "O"},
+    ):
+        bound = dft.bind("dft_predict", **options)
+        assert bound is not dft.dft_predict and bound.__wrapped__ is dft.dft_predict
+        assert (
+            bound.__name__ == "dft_predict" and bound.__doc__ == dft.dft_predict.__doc__
+        )
+        vis = call["vis_data"].copy()
+        assert bound(*_o_args(call, vis), processing_function_threads=2) is None
+        expected = _o_run(call, threads=2, **(defaults | options))[1]
+        assert vis.tobytes() == expected.tobytes(), options
+        assert (vis.tobytes() == default_bits) == (options.get("_engine") != "O")
+    with pytest.raises(ValueError, match="'dft_image' is not an entry of"):
+        dft.bind("dft_image")
+    with pytest.raises(TypeError):
+        dft.bind("dft_predict", "generic")
+
+
+CORE_OPTION_ERROR = (
+    "_core='fast': expected 'auto' (the core where |w (n - 1)| <= 1/8 in a tile) "
+    "or 'full' (the full function everywhere)"
+)
+ENGINE_OPTION_ERROR = (
+    "_engine='S': expected 'auto' (the engine rule), 'R' (engine R on every plane "
+    "of path B) or 'O' (engine O on every plane of path B)"
+)
+
+
+@pytest.mark.parametrize(
+    "option, value, message",
+    [
+        ("isa", "avx512", ISA_ERROR),
+        ("_core", "fast", CORE_OPTION_ERROR),
+        ("_engine", "S", ENGINE_OPTION_ERROR),
+    ],
+)
+def test_bad_option_values_raise_value_error_naming_the_option(option, value, message):
+    """From bind (also for a value of another type) and from the extension's
+    dft_predict and decide, before anything is written, also where the call
+    itself would decline (a read-only vis_data)."""
+    from astroviper._kernels.fast import dft
+
+    pattern = f"^{re.escape(message)}$"
+    with pytest.raises(ValueError, match=pattern):
+        dft.bind("dft_predict", **{option: value})
+    with pytest.raises(ValueError, match=f"^{re.escape(option)}=1: expected "):
+        dft.bind("dft_predict", **{option: 1})
+    call = _o_call("centred_48x64_other_cells", n_baseline=4, n_chan=1)
+    read_only = call["vis_data"].copy()
+    read_only.setflags(write=False)
+    for function in (ext.dft_predict, ext.decide):
+        for vis in (call["vis_data"].copy(), read_only):
+            with pytest.raises(ValueError, match=pattern):
+                function(*_o_args(call, vis), **{option: value})
+            assert not vis.any()
+
+
+OPTION_KEYWORDS = [("isa", "best"), ("_core", "auto"), ("_engine", "O")]
+
+
+@pytest.mark.parametrize("keyword, value", OPTION_KEYWORDS)
+def test_a_public_option_keyword_is_declined_to_the_reference_s_type_error(
+    keyword, value
+):
+    """PP section 2.4 rule 3: the module's dft_predict (and a bound one) with a
+    keyword isa, _core or _engine declines, and the reference raises its
+    TypeError (it has no such parameter), nothing written."""
+    from astroviper._kernels.fast import dft
+
+    call = _o_call("centred_48x64_other_cells", n_baseline=4, n_chan=1)
+    args = _o_args(call, call["vis_data"])
+    errors = []
+    for function in (
+        dft.dft_predict,
+        dft.bind("dft_predict", _engine="O"),
+        reference_ext.dft_predict,
+    ):
+        with pytest.raises(TypeError) as raised:
+            function(*args, **{keyword: value})
+        errors.append(str(raised.value))
+    assert errors[0] == errors[1] == errors[2]
+    assert not call["vis_data"].any()
+
+
+SHIM_OPTIONS = """
+import json
+import sys
+import numpy as np
+from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import _direct_fourier_transform_ext as ref
+names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
+arrays = np.load(sys.argv[1])
+arguments = [arrays[k] for k in names]
+rows = []
+for keyword, value in json.loads(sys.argv[2]):
+    row = []
+    for function in (shim.dft_predict, ref.dft_predict):
+        try:
+            function(*arguments, **{keyword: value})
+            row.append(None)
+        except Exception as error:
+            row.append([type(error).__name__, str(error)])
+    rows.append(row)
+hooked = shim.dft_predict is not ref.dft_predict
+print(json.dumps({"hooked": hooked, "rows": rows, "written": bool(arguments[1].any())}))
+"""
+
+
+def test_a_public_option_keyword_through_the_hooked_shim_is_the_reference_s(
+    run_python, tmp_path
+):
+    """The same through the hooked shim (ASTROVIPER_KERNELS=dft=fast, in a
+    fresh interpreter; the keywords through argv): the reference's TypeError,
+    nothing written."""
+    call = _o_call("centred_48x64_other_cells", n_baseline=4, n_chan=1)
+    np.savez(tmp_path / "call.npz", **call)
+    out = run_python(
+        "-c",
+        SHIM_OPTIONS,
+        str(tmp_path / "call.npz"),
+        json.dumps(OPTION_KEYWORDS),
+        ASTROVIPER_KERNELS="dft=fast",
+    )
+    result = json.loads(out.strip().splitlines()[-1])
+    assert result["hooked"] and not result["written"]
+    assert len(result["rows"]) == len(OPTION_KEYWORDS)
+    for fast_error, reference_error in result["rows"]:
+        assert fast_error == reference_error and fast_error[0] == "TypeError"

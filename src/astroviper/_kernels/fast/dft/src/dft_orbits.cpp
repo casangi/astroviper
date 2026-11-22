@@ -1,7 +1,8 @@
 // Path B's engine O (stage 2, dft_exact_w.hpp): a model plane's orbits under the mirror
 // symmetries of its axes, the counting pass that sizes their layout and chooses the engine,
-// and the packing. Not yet routed: predict and decide run engine R on every plane of path B,
-// and only the test entry plane_engines counts and packs.
+// the packing, and the items (their sums: src/dft_o_kernels.inc). Not yet routed by the rule:
+// the engine rule gives engine R on every plane of path B, and predict and decide run engine O
+// where the call's _engine option forces it; the test entry plane_engines counts and packs.
 //
 // The definitions (FW section 3.3.1-3.3.2 and 3.4, pinned where it leaves room):
 //
@@ -347,6 +348,73 @@ OTile OLayout::tile(i64 t) const {
     return view;
 }
 
+OClasses OLayout::classes() const {
+    return {row_l.data(), row_star_m.data(), column_m.data(), column_star_l.data()};
+}
+
+void reserve(OScratch& scratch, i64 n_components) {
+    scratch.u.get(kOBlockSamples);
+    scratch.v.get(kOBlockSamples);
+    scratch.w.get(kOBlockSamples);
+    scratch.x_re.get(n_components * kOBlockSamples);
+    scratch.x_im.get(n_components * kOBlockSamples);
+    scratch.tables.get(kOTableDoubles);
+}
+
+template <typename VisT>
+void orbit_item(const Call& call, const Samples& samples, const Plane& plane, const double* scale,
+                const OLayout& packed, const Kernels& routines, OScratch& scratch, i64 item) {
+    const i64* rows = samples.rows.data() + samples.row_start[plane.a_time];
+    const i64* channels = samples.channels.data() + samples.channel_start[plane.a_chan];
+    const i64 n_channels = samples.n_channels(plane.a_chan);
+    const i64 first = item * kOBlockSamples;
+    const i64 count = std::min<i64>(kOBlockSamples, plane.n_samples - first);
+    const i64 groups = round_up(count, kOGroupLanes) / kOGroupLanes;
+    double* u = scratch.u.get(kOBlockSamples);
+    double* v = scratch.v.get(kOBlockSamples);
+    double* w = scratch.w.get(kOBlockSamples);
+    for (i64 k = 0; k < groups * kOGroupLanes; ++k) {  // the lanes past count: 0, unused
+        if (k < count) {
+            const double* uvw = call.uvw + 3 * rows[(first + k) / n_channels];
+            const double factor = scale[channels[(first + k) % n_channels]];
+            u[k] = uvw[0] * factor;
+            v[k] = uvw[1] * factor;
+            w[k] = uvw[2] * factor;
+        } else {
+            u[k] = v[k] = w[k] = 0.0;
+        }
+    }
+    // Per group, max |w| (exact), for the core's test: |fl(w nu)| <= fl(max |w| max |nu|) for
+    // every lane and record of a tile, rounding being monotonic.
+    double max_abs_w[kOBlockSamples / kOGroupLanes];
+    for (i64 g = 0; g < groups; ++g) {
+        max_abs_w[g] = 0.0;
+        for (i64 k = g * kOGroupLanes; k < (g + 1) * kOGroupLanes; ++k)
+            max_abs_w[g] = std::max(max_abs_w[g], std::abs(w[k]));
+    }
+    const i64 n_components = packed.n_components;
+    double* x_re = scratch.x_re.get(n_components * kOBlockSamples);
+    double* x_im = scratch.x_im.get(n_components * kOBlockSamples);
+    std::fill(x_re, x_re + n_components * kOBlockSamples, 0.0);
+    std::fill(x_im, x_im + n_components * kOBlockSamples, 0.0);
+    double* tables = scratch.tables.get(kOTableDoubles);
+    const OClasses classes = packed.classes();
+    const bool core_allowed = call.core == Core::automatic;
+    for (i64 t = 0; t < packed.n_tiles; ++t) {
+        const OTile tile = packed.tile(t);
+        for (i64 g = 0; g < groups; ++g) {
+            const i64 lane = g * kOGroupLanes;
+            routines.o_tables(tile, classes, u + lane, v + lane, tables);
+            const bool core = core_allowed && max_abs_w[g] * tile.max_abs_nu <= 0.125;
+            routines.o_tile(tile, tables, w + lane, n_components, core, x_re + lane, x_im + lane,
+                            kOBlockSamples);
+        }
+    }
+    write_samples<VisT>(call, samples, plane,
+                        n_components > 0 ? plane.layout.correlations.data() : nullptr, x_re,
+                        x_im, kOBlockSamples, first, count);
+}
+
 template <typename ModelT>
 void pack_orbits(const ModelT* plane, i64 n_l, i64 n_m, const PlaneLayout& layout,
                  const double* l, const double* m, const OCounts& counts, Team& team,
@@ -548,5 +616,12 @@ DFT_ORBITS_INSTANTIATE(double)
 DFT_ORBITS_INSTANTIATE(std::complex<float>)
 DFT_ORBITS_INSTANTIATE(std::complex<double>)
 #undef DFT_ORBITS_INSTANTIATE
+
+template void orbit_item<std::complex<float>>(const Call&, const Samples&, const Plane&,
+                                              const double*, const OLayout&, const Kernels&,
+                                              OScratch&, i64);
+template void orbit_item<std::complex<double>>(const Call&, const Samples&, const Plane&,
+                                               const double*, const OLayout&, const Kernels&,
+                                               OScratch&, i64);
 
 }  // namespace dft_fast

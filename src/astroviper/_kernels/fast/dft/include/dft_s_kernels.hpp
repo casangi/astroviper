@@ -3,11 +3,12 @@
 // The routines of path S that are built once per instruction set: the
 // phasors (the reference's cos_sin_of_turns, of the exact phases u l and v m
 // reduced by whole turns and rounded once), the micro-kernel of the GEMM and
-// the sums over the model rows; and those of path B's engine R, the
-// reference's phasors and sums (src/dft_b_kernels.inc). src/dft_s_kernels.inc
-// holds the code of path S that they share; src/dft_s_generic.cpp (baseline
-// ISA) and src/dft_s_avx2.cpp (AVX2, x86-64 only) each compile both files
-// once, with their own micro-kernel.
+// the sums over the model rows; those of path B's engine R, the reference's
+// phasors and sums (src/dft_b_kernels.inc); and those of its engine O, the
+// tables and sums over the orbits of a plane (src/dft_o_kernels.inc).
+// src/dft_s_kernels.inc holds the code of path S that they share;
+// src/dft_s_generic.cpp (baseline ISA) and src/dft_s_avx2.cpp (AVX2, x86-64
+// only) each compile the three files once, with their own micro-kernel.
 //
 // Every version performs the same rounded operations element by element, in
 // the same order and without FMA, so every version gives the same bits.
@@ -68,6 +69,24 @@ struct OTile {
     const double* nu;
     const double* weights;
 };
+
+// The class tables of a packed plane of engine O, by rank (OLayout): the representative's l of
+// each row class and m of each column class, and those of the octant partners, m of A*'s
+// representative per row class A and l of B*'s per column class B (0.0 where none).
+struct OClasses {
+    const double* row_l;
+    const double* row_star_m;
+    const double* column_m;
+    const double* column_star_l;
+};
+
+// The tables of one tile for one lane group of engine O (o_tables writes them, o_tile reads
+// them): kind k at local index i (0 .. kOTileCells - 1) holds the cosines of the group's
+// kOGroupLanes lanes at tables + 2 (k kOTileCells + i) kOGroupLanes and their sines right
+// after; the kinds are R_A by row (kORowR), G_B by column (kOColumnG), G'_A by row
+// (kORowGStar) and R'_B by column (kOColumnRStar).
+constexpr int kORowR = 0, kOColumnG = 1, kORowGStar = 2, kOColumnRStar = 3;
+constexpr i64 kOTableDoubles = 4 * kOTileCells * 2 * kOGroupLanes;
 
 struct Kernels {
     const char* isa;  // "generic" or "avx2"
@@ -133,6 +152,34 @@ struct Kernels {
     // chain counts it stages (the test entry of that evaluation).
     void (*cos_sin_turns_staged)(const double* turns, i64 count, double* cos_values,
                                  double* sin_values);
+
+    // Path B's engine O (src/dft_o_kernels.inc), for a lane group of kOGroupLanes samples (lane
+    // s being sample s), u, v and w in turns.
+
+    // The tables of tile (kOTableDoubles doubles, the layout above) for the group of u and v:
+    // per row class A of the tile with a record, R_A = e(rho(u, l_A)) and, if the tile has O8
+    // records, G'_A = e(gamma(v, m_A*)); per column class B with a record, G_B = e(gamma(v,
+    // m_B)) and, if it has O8 records, R'_B = e(rho(u, l_B*)). e(t) = (cos 2 pi t, sin 2 pi t)
+    // is the reference's cos_sin_of_turns, rho and gamma path S's reduced_turns (u l and v m
+    // reduced exactly before one rounding), l and m those of the classes' representatives.
+    void (*o_tables)(const OTile& tile, const OClasses& classes, const double* u,
+                     const double* v, double* tables);
+
+    // The sums of tile for the group, from its tables: per row class with a record, in order,
+    // sums from +0 of the terms of its O8 records and then of its O4 records, each term
+    // e(w nu) (q_r + i q_i) with q_r, q_i the record's quad sums (dft_o_kernels.inc), the row's
+    // sums then added to the tile's sums from +0, which are added to x_re[c x_stride + s] and
+    // x_im[c x_stride + s] (component c < n_components, lane s < kOGroupLanes). e(w nu) is
+    // the core of cos_sin_of_turns where core is true (the caller's test that |w nu| <= 1/8 in
+    // the tile, where it gives the same bits), else the full function.
+    void (*o_tile)(const OTile& tile, const double* tables, const double* w, i64 n_components,
+                   bool core, double* x_re, double* x_im, i64 x_stride);
+
+    // That core of count turns, each |t| <= 1/8 (the caller checks it), where it is bitwise the
+    // reference's cos_sin_turns: through each chain count that o_tile stages, with 1 to 8-lane
+    // tails (the test entry of the core).
+    void (*cos_sin_turns_core)(const double* turns, i64 count, double* cos_values,
+                               double* sin_values);
 };
 
 Kernels generic_kernels();

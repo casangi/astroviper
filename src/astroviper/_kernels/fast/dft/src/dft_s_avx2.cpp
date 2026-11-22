@@ -17,6 +17,7 @@ namespace {
 
 #include "dft_s_kernels.inc"
 #include "dft_b_kernels.inc"
+#include "dft_o_kernels.inc"
 
 using dft_fast::kTileRows;
 
@@ -50,7 +51,8 @@ void multiply(i64 depth, const double* __restrict a, const double* __restrict b,
 
 dft_fast::Kernels dft_fast::avx2_kernels() {
     return {"avx2", cos_sin_turns, column_phasors, row_phasors, add_row, multiply,
-            b_phasors, b_accumulate_real, b_accumulate_complex, cos_sin_turns_staged};
+            b_phasors, b_accumulate_real, b_accumulate_complex, cos_sin_turns_staged,
+            o_tables, o_tile, cos_sin_turns_core};
 }
 
 #endif  // defined(__x86_64__) || defined(_M_X64)

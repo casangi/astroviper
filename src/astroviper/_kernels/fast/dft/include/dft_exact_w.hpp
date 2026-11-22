@@ -3,8 +3,9 @@
 // Path B of the fast dft_predict (src/dft_exact_w.cpp): the calls with w != 0, and the
 // w = 0 calls whose path S would cost too much (D-B2), by engine R, the reference's own
 // arithmetic vectorised across samples, so that every value it writes is the reference's.
-// Stage 2's engine O (src/dft_orbits.cpp): the layout of a plane's orbits, its counting pass
-// and the choice between the engines (not yet routed: predict runs engine R on every plane).
+// Stage 2's engine O (src/dft_orbits.cpp): the layout of a plane's orbits, its counting pass,
+// the choice between the engines (not yet routed: the engine rule gives engine R everywhere,
+// and engine O runs where the call's _engine option forces it), its packing and its items.
 
 #include <cstdint>
 #include <vector>
@@ -48,10 +49,11 @@ struct BScratch {
 };
 
 // Writes the visibilities of a call that takes path B: every sample of the planes (each with
-// samples, analysed by analyse_plane), u, v and w scaled by scale (per visibility channel).
-// Throws std::bad_alloc or std::system_error (no buffer or thread) only before its first
-// write, as path S; and std::logic_error, also before any write, if a plane's counted pixels
-// are not its layout's (a bug, which predict lets propagate).
+// samples, analysed by analyse_plane), u, v and w scaled by scale (per visibility channel), by
+// the engine of path_b_engine. Throws std::bad_alloc or std::system_error (no buffer or thread)
+// only before its first write, as path S; and std::logic_error if engine R's counted pixels of
+// a plane are not its layout's (before any write) or engine O's packing of a plane differs from
+// its counting pass (before that plane's first write): bugs, which predict lets propagate.
 template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
                      const double* scale);
@@ -84,6 +86,13 @@ AxisClasses axis_classes(const double* x, i64 n, const std::vector<unsigned char
 
 // The engine of path B that computes a plane (engine_of).
 enum class BEngine { R, O };
+
+// The engine of every plane of a call that takes path B, as predict_exact_w computes it and
+// decide names it: engine O where the call's _engine option forces it, else engine R (the
+// engine rule, _engine = "auto", gives engine R until its bounds are tested).
+inline BEngine path_b_engine(const Call& call) {
+    return call.engine == EngineChoice::O ? BEngine::O : BEngine::R;
+}
 
 // The counting pass of one plane (count_orbits): its classes and octant partners, its records
 // per tile, where each is packed, the cost and memory measures of both engines and the choice.
@@ -157,7 +166,38 @@ struct OLayout {
 
     // The view of packed tile t.
     OTile tile(i64 t) const;
+
+    // The view of the class tables.
+    OClasses classes() const;
 };
+
+// The per-worker buffers of engine O (the worker's index in Team::run): an item's samples (u,
+// v and w in turns, kOBlockSamples each), its sums (kOBlockSamples per component) and the
+// tables of one tile for one lane group (kOTableDoubles).
+struct OScratch {
+    Buffer u, v, w;
+    Buffer x_re, x_im;
+    Buffer tables;
+};
+
+// Room in scratch for the items of planes of up to n_components components (orbit_item).
+void reserve(OScratch& scratch, i64 n_components);
+
+// The items of engine O of a plane: kOBlockSamples samples each, the last one partial.
+inline i64 orbit_items(const Plane& plane) {
+    return round_up(plane.n_samples, kOBlockSamples) / kOBlockSamples;
+}
+
+// Item `item` of a plane packed into packed (its samples first = item x kOBlockSamples, ...):
+// u, v and w = uvw x scale[channel] (as engine R forms them), X = +0 per component and sample;
+// for each tile in order and each lane group of kOGroupLanes samples (the lanes past the
+// item's samples have u = v = w = 0 and go unused), routines.o_tables, then routines.o_tile,
+// with the core where the call's _core is "auto" and fl(max |w| of the group x the tile's max
+// |nu|) <= 1/8; then its samples of vis_data, X combined by the layout's correlations
+// (write_samples, as path S writes them). Allocates nothing once scratch is reserved.
+template <typename VisT>
+void orbit_item(const Call& call, const Samples& samples, const Plane& plane, const double* scale,
+                const OLayout& packed, const Kernels& routines, OScratch& scratch, i64 item);
 
 // Packs a plane's records (the plane, layout, l and m of count_orbits, and its counts) into
 // packed, reserved for counts: parallel over the tile rows on team, each record at the offset

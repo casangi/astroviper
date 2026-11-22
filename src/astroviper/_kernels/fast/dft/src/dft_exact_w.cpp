@@ -1,5 +1,6 @@
-// Path B of the fast dft_predict, engine R (dft_exact_w.hpp): the reference's own arithmetic,
-// vectorised across samples.
+// Path B of the fast dft_predict (dft_exact_w.hpp): its driver, and engine R, the reference's
+// own arithmetic, vectorised across samples (engine O's planes are packed and summed by
+// dft_orbits.cpp, where the call's _engine option forces engine O).
 //
 // The reference (processing_functions/imaging/gridders/direct_fourier_transform_cpp/src/
 // direct_fourier_transform.cpp) predicts a sample by one sequential sum per visibility
@@ -21,9 +22,10 @@
 //
 // So every value written is the reference's, bit for bit, and a sample's bits do not depend
 // on the threads, the items or the ISA, nor on how the rows and channels are split between
-// calls that take path B. Every buffer is allocated, the team started and every plane's pixels
-// counted (and checked against its layout) before the first write, so that a call that cannot
-// have them declines with vis_data untouched, and after it nothing can fail.
+// calls that take path B. Every buffer is allocated (engine O's after its counting pass), the
+// team started and every plane's pixels counted (and checked against its layout) before the
+// first write, so that a call that cannot have them declines with vis_data untouched, and after
+// it nothing can fail (but a bug: engine O's packing checks itself against its count).
 
 #include <algorithm>
 #include <cmath>
@@ -71,33 +73,69 @@ template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
                      const double* scale) {
     constexpr int kParts = kComplex<ModelT> ? 2 : 1;
-    const Kernels& routines = kernels();
+    const Kernels& routines = kernels(call.isa);
     const auto* model = static_cast<const ModelT*>(call.model);
     const i64 n_pixels = call.n_l * call.n_m;
     const i64 plane_size = call.m_pol * n_pixels;
     auto n_items = [](const Plane& plane) {
         return round_up(plane.n_samples, kItemSamples) / kItemSamples;
     };
+    auto values_of = [&](const Plane& plane) {
+        return model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
+    };
+    const std::size_t n_planes = planes.size();
+    const std::vector<BEngine> engines(n_planes, path_b_engine(call));
+    auto is_o = [&](std::size_t index) { return engines[index] == BEngine::O; };
 
-    // Everything that can fail first: the chains and the row starts of every plane, the packed
-    // pixels of the largest plane (m, n - 1 and W per chain and part), the buffers of every
-    // worker, then the team: processing_function_threads resolved as the reference resolves it,
-    // against the most work of a plane (its items, or its kept rows for the packing), as path S
-    // does. A call of fewer rows than threads can so have more workers than the reference
-    // starts (one per row at most), but never more than processing_function_threads (for
-    // <= 0, the hardware concurrency).
-    std::vector<Chains> chains;
-    std::vector<std::vector<i64>> row_start;  // per plane: its kept rows' first packed pixels
-    chains.reserve(planes.size());
-    row_start.reserve(planes.size());
-    i64 max_pixels = 0, max_chains = 0;
+    // Everything that can fail first (std::bad_alloc, std::system_error), before the first
+    // write. The counting pass of every plane of engine O, on a team of its own (its loop runs
+    // over the plane's row classes, at most its kept rows; the call's team below is sized from
+    // the tile rows that it counts). Then the chains and the row starts of every plane of
+    // engine R, the packed pixels of its largest plane (m, n - 1 and W per chain and part), the
+    // room of engine O's layout for its largest plane, the buffers of every worker, and the
+    // team: processing_function_threads resolved as the reference resolves it, against the most
+    // work of a plane (its items, or for its packing its kept rows (R) or tile rows (O)), as
+    // path S does. A call of fewer rows than threads can so have more workers than the
+    // reference starts (one per row at most), but never more than processing_function_threads
+    // (for <= 0, the hardware concurrency).
+    std::vector<OCounts> counts(n_planes);  // engine O's planes: their counting pass
+    i64 max_o_rows = -1;
+    for (std::size_t index = 0; index < n_planes; ++index) {
+        if (is_o(index))
+            max_o_rows = std::max(max_o_rows, static_cast<i64>(planes[index].layout.rows.size()));
+    }
+    if (max_o_rows >= 0) {
+        Team counting(resolve_threads(call.threads, max_o_rows));
+        for (std::size_t index = 0; index < n_planes; ++index) {
+            if (!is_o(index)) continue;
+            const Plane& plane = planes[index];
+            counts[index] = count_orbits(values_of(plane), call.n_l, call.n_m, plane.layout, call.l,
+                                         call.m, call.pol_map, call.n_pol, counting);
+        }
+    }
+    std::vector<Chains> chains(n_planes);               // engine R's planes: their chains
+    std::vector<std::vector<i64>> row_start(n_planes);  // and their kept rows' first pixels
+    OLayout packed;
+    i64 max_pixels = 0, max_chains = 0, max_components = 0;
     int workers = 1;
-    for (const Plane& plane : planes) {
+    bool any_r = false;
+    for (std::size_t index = 0; index < n_planes; ++index) {
+        const Plane& plane = planes[index];
+        if (is_o(index)) {
+            const OCounts& plane_counts = counts[index];
+            packed.reserve(plane_counts);
+            max_components = std::max(max_components, plane_counts.n_components);
+            workers = std::max(workers, resolve_threads(call.threads,
+                                                        std::max(orbit_items(plane),
+                                                                 plane_counts.n_tile_rows)));
+            continue;
+        }
+        any_r = true;
         const auto n_rows = static_cast<i64>(plane.layout.rows.size());
-        chains.push_back(chains_of(plane.layout, call.pol_map, call.n_pol));
-        row_start.emplace_back(static_cast<std::size_t>(n_rows + 1), 0);
+        chains[index] = chains_of(plane.layout, call.pol_map, call.n_pol);
+        row_start[index].assign(static_cast<std::size_t>(n_rows + 1), 0);
         max_pixels = std::max(max_pixels, plane.layout.nonzero_pixels);
-        max_chains = std::max(max_chains, static_cast<i64>(chains.back().pols.size()));
+        max_chains = std::max(max_chains, static_cast<i64>(chains[index].pols.size()));
         workers =
             std::max(workers, resolve_threads(call.threads, std::max(n_items(plane), n_rows)));
     }
@@ -105,7 +143,7 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
     double* const m_q = m_buffer.get(max_pixels);
     double* const nm1_q = nm1_buffer.get(max_pixels);
     double* const weight = weight_buffer.get(max_pixels * max_chains * kParts);
-    std::vector<BScratch> scratch(static_cast<std::size_t>(workers));
+    std::vector<BScratch> scratch(any_r ? static_cast<std::size_t>(workers) : 0);
     for (BScratch& room : scratch) {
         room.u.get(kLanes);
         room.v.get(kLanes);
@@ -115,12 +153,15 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
         room.cos_block.get(kPixelBlock * kLanes);
         room.sin_block.get(kPixelBlock * kLanes);
     }
+    std::vector<OScratch> o_scratch(max_o_rows >= 0 ? static_cast<std::size_t>(workers) : 0);
+    for (OScratch& room : o_scratch) reserve(room, max_components);
     Team team(workers);
 
-    // Pass 1 of every plane's packing, before anything is written: the kept pixels of each
-    // kept row (one item per row), then the rows' starts. Their number must be the layout's,
-    // for which the packed buffers are sized.
-    for (std::size_t index = 0; index < planes.size(); ++index) {
+    // Pass 1 of the packing of every plane of engine R, before anything is written: the kept
+    // pixels of each kept row (one item per row), then the rows' starts. Their number must be
+    // the layout's, for which the packed buffers are sized.
+    for (std::size_t index = 0; index < n_planes; ++index) {
+        if (is_o(index)) continue;
         const Plane& plane = planes[index];
         const PlaneLayout& layout = plane.layout;
         const ModelT* values = model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
@@ -137,10 +178,19 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
             throw std::logic_error("dft_fast: path B counted other pixels than the layout's");
     }
 
-    // Then one plane at a time: pass 2 of its packing, then its items, each writing its samples
-    // of vis_data.
+    // Then one plane at a time: its packing (engine R's pass 2, or engine O's records, parallel
+    // over its tile rows), then its items, each writing its samples of vis_data.
     for (std::size_t index = 0; index < planes.size(); ++index) {
         const Plane& plane = planes[index];
+        if (is_o(index)) {
+            pack_orbits(values_of(plane), call.n_l, call.n_m, plane.layout, call.l, call.m,
+                        counts[index], team, packed);
+            team.run(orbit_items(plane), [&](int worker, i64 item) {
+                orbit_item<VisT>(call, samples, plane, scale, packed, routines,
+                                 o_scratch[static_cast<std::size_t>(worker)], item);
+            });
+            continue;
+        }
         const PlaneLayout& layout = plane.layout;
         const Chains& chain = chains[index];
         const ModelT* values = model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
