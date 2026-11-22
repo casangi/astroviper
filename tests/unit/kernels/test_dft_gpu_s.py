@@ -167,8 +167,9 @@ class Twin:
 
     def __init__(self, device):
         self.device = device
-        self.compile_s = 0.0
+        self.compile_s = self.device_s = 0.0
         self.blocks = []  # each block's v (column_phasors)
+        self.closed = False
 
     def put(self, array):
         return np.array(array, copy=True)
@@ -182,6 +183,9 @@ class Twin:
     def wait(self):
         pass
 
+    def close(self):
+        self.closed = True
+
     def column_phasors(self, v, m_a, n, F, var):
         """(cos, sin), each (F, n): of v_k m_f (a = v, b = m)."""
         assert v.shape == (n,) and m_a.shape == (F,) and var in (1, 2)
@@ -190,8 +194,9 @@ class Twin:
 
     def gemm(self, A, B, r0, r1, n, F, emu, flags=None):
         """T (r1 - r0, n): the sequential sum from +0.0 over f of RN(A(r, f)
-        B[f][k]), A(r, f) at ``[r // 6, f, r % 6]``."""
-        assert emu == 0 and flags is None and B.shape == (F, n)
+        B[f][k]), A(r, f) at ``[r // 6, f, r % 6]`` (every EMU mask:
+        ``dmul_emu`` is ``__dmul_rn`` bit for bit)."""
+        assert 0 <= emu <= 15 and flags is None and B.shape == (F, n)
         r = np.arange(r0, r1)
         a = A[r // 6, :, r % 6]  # (r1 - r0, F)
         t = np.zeros((r1 - r0, n))
@@ -218,17 +223,19 @@ class Twin:
 
     def finalize(self, x_re, x_im, corr, n, C, n_pol):
         """The values (n, n_pol, 2): write_samples' arithmetic
-        (``dft_call.hpp:97-108``)."""
+        (``dft_call.hpp:97-108``); ``corr`` = (components, signs)."""
+        idx, sign = corr
+        assert idx.dtype == np.int64 and idx.shape == sign.shape == (n_pol, 2)
         out = np.empty((n, n_pol, 2))
         for p in range(n_pol):
-            i_re, i_im, re_sign, im_sign = corr[p]
+            (i_re, i_im), (re_sign, im_sign) = idx[p], sign[p]
             re, im = np.zeros(n), np.zeros(n)
             if i_re >= 0:
-                re = np.multiply(re_sign, x_re[int(i_re)])
-                im = np.multiply(re_sign, x_im[int(i_re)])
+                re = np.multiply(re_sign, x_re[i_re])
+                im = np.multiply(re_sign, x_im[i_re])
             if i_im >= 0:
-                re = np.subtract(re, np.multiply(im_sign, x_im[int(i_im)]))
-                im = np.add(im, np.multiply(im_sign, x_re[int(i_im)]))
+                re = np.subtract(re, np.multiply(im_sign, x_im[i_im]))
+                im = np.add(im, np.multiply(im_sign, x_re[i_im]))
             out[:, p, 0], out[:, p, 1] = re, im
         return out
 
