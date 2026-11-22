@@ -429,6 +429,58 @@ def test_shared_and_missing_chains_change_no_bit(name):
                     assert not any(w.any() for w in _words(image[:, :, target]))
 
 
+def _many_polarizations(entry, n_pol):
+    """A w == 0 call of n_pol polarizations whose last equals the first, 5
+    equals 2, 3 is stored as +-0 (a zero visibility, or a zero weight for the
+    uv sampling) and, for dft_image, 4 equals 1 in its real parts only."""
+    dtype = "complex64" if entry == cases.IMAGE else "float32"
+    call = cases.synth(entry=entry, dtype=dtype, n_pol=n_pol, w="zero", prior="random")
+    weight = call.values["weight"]
+    weight[..., n_pol - 1], weight[..., 5] = weight[..., 0], weight[..., 2]
+    if entry == cases.UV:
+        weight[..., 3] = 0.0
+        return call
+    vis = call.values["vis_data"]
+    vis[..., n_pol - 1], vis[..., 5] = vis[..., 0], vis[..., 2]
+    vis[..., 3] = 0.0
+    vis.imag[..., 3][::2] = -0.0
+    weight[..., 4] = weight[..., 1]
+    vis.real[..., 4] = vis.real[..., 1]
+    return call
+
+
+#: The chains of _many_polarizations: n_pol 7 and 8 take the one-pass
+#: relations of find_chains (n_pol <= 8), 9 its pairwise comparisons.
+MANY_POLARIZATIONS = {
+    (cases.IMAGE, 7): [0, 1, 2, None, 3, 2, 0],
+    (cases.IMAGE, 8): [0, 1, 2, None, 3, 2, 4, 0],
+    (cases.IMAGE, 9): [0, 1, 2, None, 3, 2, 4, 5, 0],
+    (cases.UV, 7): [0, 1, 2, None, 3, 2, 0],
+    (cases.UV, 8): [0, 1, 2, None, 3, 2, 4, 0],
+    (cases.UV, 9): [0, 1, 2, None, 3, 2, 4, 5, 0],
+}
+
+
+@pytest.mark.parametrize("key", sorted(MANY_POLARIZATIONS))
+def test_many_polarizations_share_chains_with_the_references_bits(key):
+    """Up to 9 polarizations, some equal, one +-0 and one equal to another in
+    its real parts alone: the chains named, and engine IR's bits with and
+    without shared chains are the reference's (w == 0)."""
+    entry, n_pol = key
+    call = _many_polarizations(entry, n_pol)
+    plane_start, *_, values = fast._pack(
+        call.entry, *call.args, write_normalization=False, **call.kwargs
+    )
+    assert _chains(plane_start, values) == [MANY_POLARIZATIONS[key]]
+    expected = _run(_many_polarizations(entry, n_pol), getattr(reference, entry))[1:]
+    for isa in ISAS:
+        for share_chains in (True, False):
+            run = _many_polarizations(entry, n_pol)
+            assert _image(run, isa=isa, share_chains=share_chains) == "I"
+            for got, want in zip(_outputs(run), expected, strict=True):
+                assert _same_bits(got, want), (key, isa, share_chains)
+
+
 #: The fused kernel's register blocks (FD 3.2.4 item 4), w == 0 everywhere:
 #: synth() options giving 4, 3, 2 or 1 chains for a complex image, a real
 #: image or the uv sampling.
