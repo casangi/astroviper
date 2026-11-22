@@ -661,21 +661,48 @@ struct Scratch {
 // n times its sums +0 added (the reference's write of its +0 sums). Within a
 // reference column tile the range's vectors hold consecutive columns, so the
 // sums of column c of a run of them are at 4 (its first vector's place in the
-// range) + c: each run is written as one contiguous loop, each pixel by
-// add_to_pixel of the reference (cpp:178-187) at any alignment: the values
-// narrowed to the image's part type, then added part by part.
+// range) + c: each run is written as one contiguous loop, 4 columns at a
+// time, each pixel by add_to_pixel of the reference (cpp:178-187) at any
+// alignment: the values narrowed to the image's part type, then added part
+// by part.
 template <typename Scalar, int Parts>
 inline void write_columns(unsigned char* out, const double* n, const double* sum_re,
                           const double* sum_im, i64 columns) {
-    constexpr std::size_t kSize = Parts * sizeof(Scalar);
-    for (i64 c = 0; c < columns; ++c) {
+    constexpr i64 kSize = Parts * sizeof(Scalar);
+    typedef double Doubles __attribute__((vector_size(4 * sizeof(double))));
+    typedef Scalar Parts4 __attribute__((vector_size(4 * sizeof(Scalar))));
+    typedef Scalar Parts8 __attribute__((vector_size(8 * sizeof(Scalar))));
+    i64 c = 0;
+    // 4 columns at a time: the same products, narrowings and additions per
+    // part, the parts of a complex pixel interleaved as stored
+    for (; sum_re != nullptr && c + 4 <= columns; c += 4) {
+        Doubles n4, re4;
+        std::memcpy(&n4, n + c, sizeof n4);
+        std::memcpy(&re4, sum_re + c, sizeof re4);
+        const Parts4 re = __builtin_convertvector(n4 * re4, Parts4);
+        if constexpr (Parts == 1) {
+            Parts4 x;
+            std::memcpy(&x, out + c * kSize, sizeof x);
+            x += re;
+            std::memcpy(out + c * kSize, &x, sizeof x);
+        } else {
+            Doubles im4;
+            std::memcpy(&im4, sum_im + c, sizeof im4);
+            const Parts4 im = __builtin_convertvector(n4 * im4, Parts4);
+            Parts8 x;
+            std::memcpy(&x, out + c * kSize, sizeof x);
+            x += __builtin_shufflevector(re, im, 0, 4, 1, 5, 2, 6, 3, 7);
+            std::memcpy(out + c * kSize, &x, sizeof x);
+        }
+    }
+    for (; c < columns; ++c) {
         Scalar x[Parts];
-        std::memcpy(x, out + c * static_cast<i64>(kSize), kSize);
+        std::memcpy(x, out + c * kSize, sizeof x);
         x[0] += static_cast<Scalar>(n[c] * (sum_re == nullptr ? 0.0 : sum_re[c]));
         if constexpr (Parts == 2) {
             x[1] += static_cast<Scalar>(n[c] * (sum_im == nullptr ? 0.0 : sum_im[c]));
         }
-        std::memcpy(out + c * static_cast<i64>(kSize), x, kSize);
+        std::memcpy(out + c * kSize, x, sizeof x);
     }
 }
 
