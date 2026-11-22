@@ -5,15 +5,18 @@
 //
 //   decide     pass 1 over the samples as the reference's collect_samples
 //              walks them (cpp:266-279): the kept samples per plane, and the
-//              checks of the domain (range, values); then the geometry (every
-//              pixel's n; where a kept sample has w != 0, n - 1 and the
-//              reference's tiles' max |n - 1|), and the path. Nothing is
-//              written.
+//              checks of the domain (range; decide() alone also the values);
+//              then the geometry (every pixel's n; where a kept sample has
+//              w != 0, n - 1 and the reference's tiles' max |n - 1|), and the
+//              path. Nothing is written.
 //   allocate   the samples, the units, the padded column grid (m, and n - 1
-//              where a term reads it), the scratch of every worker, and the
-//              team of workers (std::bad_alloc, std::system_error: declined).
+//              where a term reads it), the scratch of the workers, a copy of
+//              the normalization, and the team (std::bad_alloc,
+//              std::system_error: declined).
 //   pass 2     the reference's collect_samples (cpp:282-318), serial: the
-//              stored samples and the normalization (the first write).
+//              stored samples and the normalization's copy, with the checks
+//              of the values (declined if one fails); then the copy is the
+//              first write.
 //   chains     per plane, which polarizations share a chain of sums and
 //              which need none (FD 3.2.3, find_chains).
 //   image      engine IR's units on the team (FD 3.2.2), each one (plane,
@@ -122,15 +125,16 @@ i64 axis_classes(const double* x, i64 n) {
 // Pass 1 (no write): the kept samples per plane and the checks of the domain.
 // counts has n_planes + 1 entries (count of plane p at p + 1); min_two_pi_w,
 // per plane, the least |fl(2 pi w)| over its kept samples with w != 0 (+inf
-// for none).
-template <bool Image>
+// for none). Values: whether pass 1 also checks the values (decide); engine
+// IR checks them in pass 2 instead (fill_entry), where it forms them anyway.
+template <bool Image, bool Values>
 Reason scan_entry(const Call& call, i64* counts, double* min_two_pi_w) {
     const i64 planes = n_planes(call);
     std::fill(counts, counts + planes + 1, i64{0});
     std::fill(min_two_pi_w, min_two_pi_w + planes, std::numeric_limits<double>::infinity());
     std::vector<double> scale(static_cast<std::size_t>(call.n_vis_chan));
     for (i64 c = 0; c < call.n_vis_chan; ++c) scale[c] = call.frequency[c] / kSpeedOfLight;
-    std::vector<double> sums(static_cast<std::size_t>(planes * call.n_pol), 0.0);
+    std::vector<double> sums(Values ? static_cast<std::size_t>(planes * call.n_pol) : 0, 0.0);
     bool values_failed = false;
     double value[2];
     for (i64 t = 0; t < call.n_time; ++t) {
@@ -151,16 +155,18 @@ Reason scan_entry(const Call& call, i64* counts, double* min_two_pi_w) {
                 if (w != 0.0) {
                     min_two_pi_w[plane] = std::min(min_two_pi_w[plane], std::abs(kTwoPi * w));
                 }
-                if (values_failed) continue;  // the range of the other samples still counts
-                double* sum = sums.data() + plane * call.n_pol;
-                for (i64 p = 0; p < call.n_pol; ++p) {
-                    if (!sample_value<Image>(call, base + p, value)) continue;
-                    if (!std::isfinite(value[0]) || !std::isfinite(value[1]) ||
-                        !std::isfinite(call.weight[base + p])) {
-                        values_failed = true;
-                        break;
+                if constexpr (Values) {
+                    if (values_failed) continue;  // the range of the other samples still counts
+                    double* sum = sums.data() + plane * call.n_pol;
+                    for (i64 p = 0; p < call.n_pol; ++p) {
+                        if (!sample_value<Image>(call, base + p, value)) continue;
+                        if (!std::isfinite(value[0]) || !std::isfinite(value[1]) ||
+                            !std::isfinite(call.weight[base + p])) {
+                            values_failed = true;
+                            break;
+                        }
+                        sum[p] += std::abs(value[0]) + std::abs(value[1]);
                     }
-                    sum[p] += std::abs(value[0]) + std::abs(value[1]);
                 }
             }
         }
@@ -172,9 +178,13 @@ Reason scan_entry(const Call& call, i64* counts, double* min_two_pi_w) {
     return Reason::none;
 }
 
-Reason scan(const Call& call, i64* counts, double* min_two_pi_w) {
-    return call.entry == Entry::image ? scan_entry<true>(call, counts, min_two_pi_w)
-                                      : scan_entry<false>(call, counts, min_two_pi_w);
+Reason scan(const Call& call, bool values, i64* counts, double* min_two_pi_w) {
+    if (call.entry == Entry::image) {
+        return values ? scan_entry<true, true>(call, counts, min_two_pi_w)
+                      : scan_entry<true, false>(call, counts, min_two_pi_w);
+    }
+    return values ? scan_entry<false, true>(call, counts, min_two_pi_w)
+                  : scan_entry<false, false>(call, counts, min_two_pi_w);
 }
 
 // The geometry of a call (setup, bit-neutral): max |n - 1| over each reference
@@ -222,17 +232,18 @@ struct Formed {
 };
 
 // The decision, and for the caller the plane starts and (formed given) the
-// geometry. fold: whether to count the axis classes for Decision::fold, which
-// only decide() reports (engine IR does not use it).
+// geometry. decide() reports everything (values, fold); engine IR checks the
+// values in pass 2 and does not use the fold (the axis classes), so run_call
+// asks for neither.
 Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Kernels& routines,
-                     Formed* formed, bool fold) {
+                     Formed* formed, bool values, bool fold) {
     static_cast<void>(engine);  // stage 1 has one engine, IR
     Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
     if (call.n_l * call.n_m == 0) return d;  // n_m = 0: the reference's SIGFPE, kept
     const i64 planes = n_planes(call);
     std::vector<i64> counts(static_cast<std::size_t>(planes + 1));
     std::vector<double> min_two_pi_w(static_cast<std::size_t>(planes));
-    d.reason = scan(call, counts.data(), min_two_pi_w.data());
+    d.reason = scan(call, values, counts.data(), min_two_pi_w.data());
     if (d.reason != Reason::none) return d;
     const Tiling tiles = tiling(call.n_l, call.n_m);
     // A kept sample with w != 0 (min |2 pi w| < +inf, as |w| < 2^50): else every
@@ -283,18 +294,22 @@ inline void add_double(void* p, double v) {
 
 // Pass 2, the reference's collect_samples (cpp:282-318): the samples of each
 // plane in (time, baseline, channel) order from plane_start, and the weights
-// of the valid sample-polarizations added to the normalization in (t, b, c,
-// p) order.
-template <bool Image>
-void fill_entry(const Call& call, const i64* plane_start, double* u, double* v, double* w,
-                double* values, bool write_normalization, std::vector<double>& scale,
-                std::vector<i64>& cursor) {
+// of the valid sample-polarizations added to normalization (the output, or
+// engine IR's copy of it) in (t, b, c, p) order. Each kept sample's slot gets
+// every polarization, +0 for one that is not valid: a sample is written into
+// its plane's next slot while the plane has one, which the next kept sample
+// of the plane overwrites whole. Check (engine IR): pass 1's checks of the
+// values on the same values in the same order, sums planes x n_pol from +0;
+// false at the first value that fails (the normalization copy is then
+// discarded).
+template <bool Image, bool Check>
+bool fill_entry(const Call& call, const i64* plane_start, double* u, double* v, double* w,
+                double* values, unsigned char* normalization, std::vector<double>& scale,
+                std::vector<i64>& cursor, double* sums) {
     constexpr int components = Image ? 2 : 1;
     const i64 planes = n_planes(call);
     for (i64 c = 0; c < call.n_vis_chan; ++c) scale[c] = call.frequency[c] / kSpeedOfLight;
     std::copy(plane_start, plane_start + planes, cursor.begin());
-    std::fill(values, values + plane_start[planes] * call.n_pol * components, 0.0);
-    auto* normalization = static_cast<unsigned char*>(call.normalization);
     double value[2];
     for (i64 t = 0; t < call.n_time; ++t) {
         for (i64 b = 0; b < call.n_baseline; ++b) {
@@ -304,16 +319,29 @@ void fill_entry(const Call& call, const i64* plane_start, double* u, double* v, 
                 const i64 base = ((t * call.n_baseline + b) * call.n_vis_chan + c) * call.n_pol;
                 const i64 plane = call.time_map[t] * call.m_chan + call.frequency_map[c];
                 const i64 k = cursor[plane];
+                const bool room = k < plane_start[plane + 1];
                 bool any = false;
                 for (i64 p = 0; p < call.n_pol; ++p) {
-                    if (!sample_value<Image>(call, base + p, value)) continue;
-                    any = true;
                     double* stored = values + (k * call.n_pol + p) * components;
+                    if (!sample_value<Image>(call, base + p, value)) {
+                        if (room) {
+                            for (int i = 0; i < components; ++i) stored[i] = 0.0;
+                        }
+                        continue;
+                    }
+                    any = true;
                     for (int i = 0; i < components; ++i) stored[i] = value[i];
-                    if (write_normalization) {
+                    if (normalization != nullptr) {
                         add_double(normalization +
                                        (plane * call.m_pol + call.pol_map[p]) * sizeof(double),
                                    call.weight[base + p]);
+                    }
+                    if constexpr (Check) {
+                        if (!std::isfinite(value[0]) || !std::isfinite(value[1]) ||
+                            !std::isfinite(call.weight[base + p])) {
+                            return false;
+                        }
+                        sums[plane * call.n_pol + p] += std::abs(value[0]) + std::abs(value[1]);
                     }
                 }
                 if (!any) continue;
@@ -324,16 +352,19 @@ void fill_entry(const Call& call, const i64* plane_start, double* u, double* v, 
             }
         }
     }
+    return true;
 }
 
-void fill(const Call& call, const i64* plane_start, double* u, double* v, double* w,
-          double* values, bool write_normalization, std::vector<double>& scale,
-          std::vector<i64>& cursor) {
+template <bool Check>
+bool fill(const Call& call, const i64* plane_start, double* u, double* v, double* w,
+          double* values, unsigned char* normalization, std::vector<double>& scale,
+          std::vector<i64>& cursor, double* sums = nullptr) {
     if (call.entry == Entry::image) {
-        fill_entry<true>(call, plane_start, u, v, w, values, write_normalization, scale, cursor);
-    } else {
-        fill_entry<false>(call, plane_start, u, v, w, values, write_normalization, scale, cursor);
+        return fill_entry<true, Check>(call, plane_start, u, v, w, values, normalization, scale,
+                                       cursor, sums);
     }
+    return fill_entry<false, Check>(call, plane_start, u, v, w, values, normalization, scale,
+                                    cursor, sums);
 }
 
 // The chains of the planes (FD 3.2.3), after pass 2. Per plane: no chain for a
@@ -682,8 +713,9 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     const i64 block = knobs.block > 0 ? knobs.block : kMaxBlock;
     // Everything that can fail, before the first write.
     std::vector<i64> plane_start, cursor;
-    std::vector<double> scale;
-    // the samples (fill zeroes the values it does not set) and the geometry
+    std::vector<double> scale, sums;
+    std::vector<unsigned char> normalization_copy;
+    // the samples (fill sets every value of a kept sample) and the geometry
     // (formed once, by decide_call), not value-initialized
     dft_fast::Buffer u_buffer, v_buffer, w_buffer, values_buffer;
     Formed formed;
@@ -703,7 +735,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     try {
         plane_start.resize(static_cast<std::size_t>(planes + 1));
         const Decision d =
-            decide_call(call, engine, plane_start.data(), routines, &formed, false);
+            decide_call(call, engine, plane_start.data(), routines, &formed, false, false);
         if (d.path == Path::declined) return Path::declined;  // n_l n_m = 0 among them
         tiles = tiling(call.n_l, call.n_m);
         u = u_buffer.get(d.n_samples);
@@ -712,6 +744,11 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         values = values_buffer.get(d.n_samples * call.n_pol * components);
         scale.resize(static_cast<std::size_t>(call.n_vis_chan));
         cursor.resize(static_cast<std::size_t>(planes));
+        sums.assign(static_cast<std::size_t>(planes * call.n_pol), 0.0);
+        if (part.write_normalization) {
+            normalization_copy.resize(
+                static_cast<std::size_t>(planes * call.m_pol) * sizeof(double));
+        }
         chains.count.resize(static_cast<std::size_t>(planes));
         chains.chain_pol.resize(static_cast<std::size_t>(planes * call.n_pol));
         chains.pol_chain.resize(chains.chain_pol.size());
@@ -795,8 +832,26 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
         return Path::declined;
     }
 
-    fill(call, plane_start.data(), u, v, w, values,
-         part.write_normalization, scale, cursor);  // the first write
+    // Pass 2 into the samples and, when the part writes it, a copy of the
+    // normalization; the values checked as they are formed (pass 1's checks,
+    // which decide() makes there). A call that fails them declines with both
+    // outputs untouched; else the copy (the output's bytes plus the same
+    // additions in the same order) is the first write.
+    unsigned char* normalization = nullptr;
+    if (part.write_normalization) {
+        std::memcpy(normalization_copy.data(), call.normalization, normalization_copy.size());
+        normalization = normalization_copy.data();
+    }
+    if (!fill<true>(call, plane_start.data(), u, v, w, values, normalization, scale, cursor,
+                    sums.data())) {
+        return Path::declined;
+    }
+    for (const double sum : sums) {
+        if (sum > kSumLimit) return Path::declined;
+    }
+    if (part.write_normalization) {
+        std::memcpy(call.normalization, normalization_copy.data(), normalization_copy.size());
+    }
 
     if (units.empty()) return Path::ir;
     find_chains(call, plane_start.data(), values, components, knobs.share_chains, chains);
@@ -866,7 +921,7 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
 
 Decision decide(const Call& call, Engine engine, i64* plane_start) {
     try {
-        return decide_call(call, engine, plane_start, kernels(Isa::generic), nullptr, true);
+        return decide_call(call, engine, plane_start, kernels(Isa::generic), nullptr, true, true);
     } catch (const std::bad_alloc&) {
         return {Path::declined, Reason::resources, 0, 0, 0, 0.0};
     }
@@ -880,7 +935,9 @@ void pack(const Call& call, const i64* plane_start, double* u, double* v, double
           double* values, bool write_normalization) {
     std::vector<double> scale(static_cast<std::size_t>(call.n_vis_chan));
     std::vector<i64> cursor(static_cast<std::size_t>(n_planes(call)));
-    fill(call, plane_start, u, v, w, values, write_normalization, scale, cursor);
+    fill<false>(call, plane_start, u, v, w, values,
+                write_normalization ? static_cast<unsigned char*>(call.normalization) : nullptr,
+                scale, cursor);
 }
 
 const Kernels& kernels(Isa isa) {
