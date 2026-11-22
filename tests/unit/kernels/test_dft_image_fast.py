@@ -481,6 +481,35 @@ def test_many_polarizations_share_chains_with_the_references_bits(key):
                 assert _same_bits(got, want), (key, isa, share_chains)
 
 
+def _planes_with_flagged_samples(entry):
+    """Two image planes whose times interleave (time_map 0, 1, 0, 1, 0), w
+    == 0: half of time 2's samples and all of time 4's (plane 0's) are not
+    kept, so they come after plane 0's last kept sample and after plane 1's
+    first; a kept sample of time 0 has two polarizations that are not valid."""
+    dtype = "complex64" if entry == cases.IMAGE else "float32"
+    call = cases.synth(
+        entry=entry, dtype=dtype, n_time=5, m_time=2, w="zero", prior="random"
+    )
+    weight = call.values["weight"]
+    weight[2, 4:], weight[4] = np.nan, 0.0
+    weight[0, 0, :, 1:3] = 0.0
+    return call
+
+
+@pytest.mark.parametrize("entry", [cases.IMAGE, cases.UV])
+def test_samples_not_kept_after_a_full_plane_keep_the_references_bits(entry):
+    """Pass 2 writes a sample into its plane's next slot only while the plane
+    has one (a kept sample's invalid polarizations as +0): samples that are
+    not kept, after their plane's last kept sample, write nothing into the
+    next plane's slots."""
+    expected = _run(_planes_with_flagged_samples(entry), getattr(reference, entry))[1:]
+    for isa in ISAS:
+        call = _planes_with_flagged_samples(entry)
+        assert _image(call, isa=isa) == "I"
+        for got, want in zip(_outputs(call), expected, strict=True):
+            assert _same_bits(got, want), (entry, isa)
+
+
 #: The fused kernel's register blocks (FD 3.2.4 item 4), w == 0 everywhere:
 #: synth() options giving 4, 3, 2 or 1 chains for a complex image, a real
 #: image or the uv sampling.
