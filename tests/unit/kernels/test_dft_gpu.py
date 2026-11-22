@@ -23,8 +23,11 @@ which also compares the exception) or of ``vis_data`` as unsigned integers
    pinned, nothing is written, and a ``vis_data`` that overlaps the model gives
    ``"overlap"``.
 4. Routes, on every case of ``fc.DECIDE_CASES`` at each CPU ISA with
-   ``gpu_min_size=0``. S goes to ``"S"``. B within the domain goes to the GPU
-   (the recorder, once), with the plans and chains of some cases pinned. A
+   ``gpu_min_size=0``. S goes to ``gpu_s`` (the recorder of ``_on_gpu_s``,
+   once, with decide()'s S planes; an empty S call is ``"routed"``,
+   ``"empty"``; ``test_dft_gpu_s.py`` tests ``gpu_s`` itself). B within the
+   domain goes to the GPU (the recorder, once), with the plans and chains of
+   some cases pinned. A
    declined call gives the reference's outcome. B outside the domain is
    ``"routed"`` with its reason. Extra cases: five chains, a value of 1e300, an
    ndarray subclass, the keywords ``isa`` and ``_variant``, a stub ``decide``
@@ -41,12 +44,14 @@ which also compares the exception) or of ``vis_data`` as unsigned integers
    floor call runs the reference (``"routed"``, ``cpu_path`` ``"ref"``).
 7. A fresh interpreter, values through argv: importing the module imports
    neither CuPy nor the fast extension. With CuPy refused, a call below the
-   default floor, an S call and a declined call attempt no import of CuPy from
-   AstroVIPER's code and open no device.
+   default floor, an S call that the fill rule routes (``gpu_min_size=1``)
+   and a declined call attempt no import of CuPy from AstroVIPER's code and
+   open no device.
 8. A fresh interpreter without CuPy: ``available()`` is False and
    ``check_environment()`` raises ``RuntimeError`` naming CuPy.
-9. The trace line of each path (S, the B of a stub's engine O, declined, and
-   routed by floor, fill, empty, range, chains and types) through
+9. The trace line of each path (S routed by the fill rule, the B of a stub's
+   engine O, declined, and routed by floor, fill, empty, range, chains and
+   types) through
    ``_switch._call_traced``.
 10. No environment read in the new files.
 """
@@ -128,12 +133,12 @@ EMPTY_CALLS = {
 def _expected(name, path):
     """The route of case ``name`` (whose decide() path is ``path``) at
     ``gpu_min_size=0``: ``ON_GPU`` or the call's last ``(path, fields)``."""
-    if name in EMPTY_CALLS and path == "B":
-        return ("routed", {"reason": "empty", "cpu_path": "B"})
+    if name in EMPTY_CALLS and path in ("B", "S"):
+        return ("routed", {"reason": "empty", "cpu_path": path})
     if name in OUTSIDE_THE_DOMAIN:
         return ("routed", {"reason": OUTSIDE_THE_DOMAIN[name], "cpu_path": "B"})
     if path == "S":
-        return ("S", {})
+        return ON_GPU  # gpu_s
     if path == "B":
         return ON_GPU
     return ("declined", {"reason": BIND_REASONS.get(name) or "fast"})
@@ -165,14 +170,19 @@ def reports(monkeypatch):
 
 @pytest.fixture
 def recorder(monkeypatch):
-    """The GPU route replaced: each call records ``(call, plan, chains,
-    options)``, writes nothing and returns None (the GPU ran it)."""
+    """The GPU routes replaced: each call records ``(call, plan, chains,
+    options)`` (``_on_gpu_s``: ``(call, plan, "S", options)``), writes nothing
+    and returns None (the GPU ran it)."""
     calls = []
 
     def record(fast, call, plan, chains, options, args, kwargs):
         calls.append((call, plan, chains, options))
 
+    def record_s(fast, call, plan, planes, options, args, kwargs):
+        calls.append((call, plan, "S", options))
+
     monkeypatch.setattr(gpu, "_on_gpu", record)
+    monkeypatch.setattr(gpu, "_on_gpu_s", record_s)
     return calls
 
 
@@ -373,7 +383,7 @@ def test_cpu_isa_generic(process, reports, recorder):
         )
         return
     routes = {
-        "S-invariance": ({"gpu_min_size": 0}, ("S", {})),
+        "S-invariance": ({"gpu_min_size": 0}, ON_GPU),
         "routing-scaled_w_below_2^51": (
             {"gpu_min_size": 0},
             ("routed", {"reason": "range", "cpu_path": "B"}),
@@ -429,6 +439,10 @@ def _check_record(name, record, cpu_isa):
     """The recorded plan and chains of a call that the GPU takes."""
     call, plan, chains, options = record
     assert options.min_size == 0 and options.cpu_isa == cpu_isa
+    if chains == "S":  # _on_gpu_s: the planes of decide()'s path S
+        engines = fc._engines(call._asdict(), "S")
+        assert plan.planes == tuple(p for p, e in enumerate(engines) if e is not None)
+        return
     # the planes with samples: those of the file's model of decide() and of decide()
     engines = fc._engines(call._asdict(), "B")
     planes = tuple(p for p, e in enumerate(engines) if e is not None)
@@ -731,7 +745,7 @@ vis = np.zeros((2, 9, 1, 2), np.complex128)
 errors = []
 gpu.dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)  # w != 0, below the floor
 uvw[..., 2] = 0.0
-gpu.bind("dft_predict", gpu_min_size=0)(model, vis, uvw, *rest, np.arange(2), l, -l)
+gpu.bind("dft_predict", gpu_min_size=1)(model, vis, uvw, *rest, np.arange(2), l, -l)
 try:
     gpu.bind("dft_predict", gpu_min_size=0)(model, vis, uvw, *rest, np.array([0, 5]), l, -l)
 except Exception as e:  # the reference's
@@ -756,7 +770,7 @@ def test_importing_and_cpu_routes_import_no_cupy(run_python):
     assert result["after_import"] == {"cupy": False, "fast": False}
     assert result["reports"] == [
         ["routed", {"reason": "floor", "cpu_path": "B"}],
-        ["S", {}],
+        ["routed", {"reason": "fill", "cpu_path": "S"}],
         ["declined", {"reason": "maps"}],
     ]
     assert result["errors"] == ["RuntimeError"]
@@ -791,9 +805,9 @@ def test_available_and_check_environment_without_cupy(run_python):
 TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
     "S": (
         fc.DECIDE_CASES["S-invariance"][0],
-        {"gpu_min_size": 0},
+        {"gpu_min_size": 1},
         None,
-        ("S", None, None),
+        ("routed", "fill", "S"),
     ),
     "B_of_engine_O": (
         fc.DECIDE_CASES["B-xx_eq_yy"][0],
