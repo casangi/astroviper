@@ -1007,6 +1007,11 @@ FOLD_CASES = {
     "horizon_33x33": dict(
         n_l=33, n_m=33, cell=float(np.sqrt(0.999 / 512.0)), w="mixed", n_time=3
     ),
+    # closer still (0.99999: kappa ~ 1e5, where the rounding of n alone can
+    # exceed the bound's other terms)
+    "horizon_33x33_deep": dict(
+        n_l=33, n_m=33, cell=float(np.sqrt(0.99999 / 512.0)), w="mixed", n_time=3
+    ),
     # grids that fold on one axis (F ~ 1.8) or on none (F = 1), and the
     # corpus's 12 x 10 grid (F = 2.86): engine IR's
     "one_axis_m_shifted": dict(n_l=16, n_m=16, w="mixed", m_shift=0.3),
