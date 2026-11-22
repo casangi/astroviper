@@ -91,6 +91,24 @@ def tiny_fft():
 """
 
 
+#: Source of ``tiny_asp()``: one small ``aspclean.clean`` call through the
+#: shim, on a 32 x 32 plane (below asp=gpu's default pixel floor).
+TINY_ASP = """
+def tiny_asp():
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.deconvolvers import aspclean
+
+    n = 32
+    y, x = np.mgrid[0:n, 0:n] - n // 2
+    psf = np.exp(-0.5 * (x**2 + y**2) / 2.0)
+    residual = np.roll(psf, (2, -3), (0, 1))
+    return aspclean.clean(
+        residual, psf, np.zeros_like(residual), max_iter_per_cycle_updated=5
+    )
+"""
+
+
 #: Source of ``tiny_grid()``: one call of each gridder entry through the shim,
 #: of one sample at the centre of a 16 x 16 grid.
 TINY_GRID = """

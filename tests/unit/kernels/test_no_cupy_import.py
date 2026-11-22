@@ -22,11 +22,12 @@ from pathlib import Path
 import pytest
 
 from astroviper._kernels._switch import parse
-from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import _runtime, aspclean
 from tests.unit.kernels.conftest import (
     ALL_REF,
     SELF_HOOKED,
     SHIMS,
+    TINY_ASP,
     TINY_FFT,
     TINY_HOGBOM,
 )
@@ -94,8 +95,9 @@ for module in {HOOKED!r} + {CALLERS!r}:
     importlib.import_module(module)
 {TINY_HOGBOM}
 {TINY_FFT}
+{TINY_ASP}
 errors = {{}}
-for kernel, call in (("hogbom", tiny_hogbom), ("fft", tiny_fft)):
+for kernel, call in (("hogbom", tiny_hogbom), ("fft", tiny_fft), ("asp", tiny_asp)):
     try:
         call()
     except RuntimeError as e:  # a gpu call, without CuPy
@@ -148,29 +150,43 @@ FAST_ASP = pytest.param(
     ),
 )
 
-# A hogbom=gpu or fft=gpu call of 8 x 8 pixels runs on the CPU (below the
-# pixel floor).
+# A hogbom=gpu or fft=gpu call of 8 x 8 pixels, and an asp=gpu call of 32 x 32
+# pixels, run on the CPU (below the pixel floor).
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
+GPU_ASP = "asp=gpu"
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
 
 
 def _gpu_check(selection):
     """--check's status for a gpu selection: 1 without CuPy, or where CuPy
-    would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT)."""
+    would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT; for
+    ``asp=gpu``, where its host module is not built)."""
     try:
         _runtime.check_environment()
         if parse(selection)["fft"] == "gpu":
             _runtime.check_cufft()
     except (RuntimeError, ValueError):
         return 1
+    if parse(selection)["asp"] == "gpu" and not aspclean.available():
+        return 1
     return 0
 
 
 @pytest.mark.parametrize(
     "selection",
-    ["ref", ALL_REF, FAST_DFT, FAST_HOGBOM, FAST_ASP, GPU_HOGBOM, GPU_FFT, "gpu"],
+    [
+        "ref",
+        ALL_REF,
+        FAST_DFT,
+        FAST_HOGBOM,
+        FAST_ASP,
+        GPU_HOGBOM,
+        GPU_FFT,
+        GPU_ASP,
+        "gpu",
+    ],
 )
 def test_hooked_process_never_imports_cupy(run_python, selection):
     out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=selection)
@@ -187,10 +203,11 @@ def test_hooked_process_never_imports_cupy(run_python, selection):
     [
         ("hogbom", "ASTROVIPER_KERNELS_GPU_MIN_PIXELS"),
         ("fft", "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS"),
+        ("asp", "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS"),
     ],
 )
 def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel, floor):
-    """The same process with its Hogbom or FFT calls on the GPU: the one
+    """The same process with its Hogbom, FFT or Asp calls on the GPU: the one
     AstroVIPER import of CuPy is the GPU runtime's, at that call, which then
     raises RuntimeError (here because the import is refused)."""
     out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=f"{kernel}=gpu", **{floor: "0"})

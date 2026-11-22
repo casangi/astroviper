@@ -118,16 +118,19 @@ def test_reference_selections(value):
         ("fast,dft=ref", "ref", "fast", "fast", "ref", "ref"),
         ("asp=fast", "ref", "ref", "fast", "ref", "ref"),
         ("fast,asp=ref", "fast", "fast", "ref", "ref", "ref"),
-        ("gpu", "ref", "gpu", "ref", "gpu", "ref"),
+        ("gpu", "ref", "gpu", "gpu", "gpu", "ref"),
         ("fast,hogbom=gpu", "fast", "gpu", "fast", "ref", "ref"),
         ("fft=gpu", "ref", "ref", "ref", "gpu", "ref"),
-        ("gpu,fft=ref", "ref", "gpu", "ref", "ref", "ref"),
+        ("gpu,fft=ref", "ref", "gpu", "gpu", "ref", "ref"),
+        ("asp=gpu", "ref", "ref", "gpu", "ref", "ref"),
+        ("fast,asp=gpu", "fast", "fast", "gpu", "ref", "ref"),
+        ("gpu,asp=fast", "ref", "gpu", "fast", "gpu", "ref"),
         ("fast,fft=gpu,hogbom=gpu", "fast", "gpu", "fast", "gpu", "ref"),
         ("grid=ref1", "ref", "ref", "ref", "ref", "ref1"),
         ("ref1", "ref", "ref", "ref", "ref", "ref1"),
         ("*=ref1,grid=ref", "ref", "ref", "ref", "ref", "ref"),
         ("fast,ref1", "fast", "fast", "fast", "ref", "ref1"),
-        ("GRID = Ref1,gpu", "ref", "gpu", "ref", "gpu", "ref1"),
+        ("GRID = Ref1,gpu", "ref", "gpu", "gpu", "gpu", "ref1"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast", "gpu", "fast", "gpu", "ref"),
     ],
 )
@@ -147,8 +150,8 @@ def test_defaults_overrides_and_later_tokens_win(
             "unknown implementation 'fsat'; implementations: fast, gpu, ref, ref1",
         ),
         (
-            "asp=gpu",
-            "'asp' has no implementation 'gpu'; its implementations: fast, ref",
+            "asp=ref1",
+            "'asp' has no implementation 'ref1'; its implementations: fast, gpu, ref",
         ),
         ("hogbom=ref1", "'hogbom' has no implementation 'ref1'"),
         (
@@ -202,7 +205,7 @@ def test_registry_holds_the_reference_pairs():
     assert {k: set(v) for k, v in _switch._REGISTRY.items()} == {
         "dft": {"ref", "fast"},
         "hogbom": {"ref", "fast", "gpu"},
-        "asp": {"ref", "fast"},
+        "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
         "grid": {"ref", "ref1"},
     }
@@ -298,8 +301,8 @@ def test_a_self_hooked_reference_is_the_modules_own_function(monkeypatch):
 def test_impl_rejects_unhooked_entries_and_unregistered_pairs():
     with pytest.raises(ValueError, match="not a hooked entry"):
         impl("hogbom", "clean", "ref")
-    with pytest.raises(ValueError, match="has no implementation 'gpu'"):
-        impl("asp", "clean", "gpu")
+    with pytest.raises(ValueError, match="has no implementation 'ref1'"):
+        impl("asp", "clean", "ref1")
 
 
 def test_dispatch_wrapper_carries_the_shim_names(monkeypatch):
@@ -610,11 +613,11 @@ def test_check_command(run_python):
         "astroviper._kernels",
         "--check",
         check=False,
-        ASTROVIPER_KERNELS="asp=gpu",
+        ASTROVIPER_KERNELS="asp=ref1",
     )
     assert done.returncode == 1
     assert "ASTROVIPER_KERNELS check failed: " in done.stderr
-    assert "'asp' has no implementation 'gpu'" in done.stderr
+    assert "'asp' has no implementation 'ref1'" in done.stderr
 
 
 def test_hooked_entries_pickle_by_reference(run_python):

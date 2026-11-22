@@ -19,7 +19,8 @@ and the three directives (``unifdef -UASP_DEVICE``) and compares the result
 with a base revision, byte for byte:
 
 * every C++ source (``.cpp``, ``.hpp``, ``.h``) of the base's
-  ``_kernels/fast/aspclean``, stripped, equals the base file;
+  ``_kernels/fast/aspclean``, stripped, equals the base file stripped (a base
+  with no device block is its own strip; a later base may have blocks);
 * every other file of the base there is unchanged, but ``CMakeLists.txt``,
   which may only grow (the base text is a prefix: the fast module's call is
   the base's);
@@ -136,8 +137,9 @@ def compare(root, base, show_diff=False, out=sys.stdout):
             continue
         new = current.read_bytes().decode()
         if path.endswith(SOURCES):
-            try:
+            try:  # both sides: a base with device blocks compares as its fast module's sources
                 new = strip(new, path)
+                old = strip(old, f"{base}:{path}")
             except MalformedBlock as e:
                 print(f"MALFORMED {e}", file=out)
                 failures += 1

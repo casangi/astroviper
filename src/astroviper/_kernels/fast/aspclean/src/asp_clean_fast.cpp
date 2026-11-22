@@ -531,6 +531,9 @@ public:
             return res;
         }
         const int retval = aspclean();
+#if ASP_DEVICE
+        if (dev_ && dev_->on_device()) dev_->leave();  // the end of the model update: the residual back (DESIGN §5)
+#endif
         const double t_setup = res.t_setup;
         res = timing_;
         res.t_setup = t_setup;
@@ -546,6 +549,11 @@ public:
         res.scale_noise = noiseScale_;
         return res;
     }
+#if ASP_DEVICE
+
+    // The plane's device mode (clean_plane), which the device sites below drive.
+    void attach(aspdev::PlaneDevice<T>* device) { dev_ = device; }
+#endif
 
 private:
     T* residual_;
@@ -626,6 +634,55 @@ private:
 #if ASP_DEVICE
     double sumSquaresErr_ = 0.0;      // radius of sumSquares_ (aspdev::Sum); 0: exact
     double bboxSumSquaresErr_ = 0.0;  // radius of bboxSumSquares_; 0: exact
+    // The plane's device mode (asp=gpu, DESIGN §5; null: none), driven at the device sites: the Hogbom-mode
+    // passes of the current run (the plane enters the device at the run's second point update), the last device
+    // step's result, and the generation counters that tie the scale-0 search to it.
+    aspdev::PlaneDevice<T>* dev_ = nullptr;
+    unsigned int hogbomPasses_ = 0;
+    aspdev::StepResult step_;
+    std::uint64_t stepGen_ = 0;                                            // device steps made
+    std::uint64_t searchGen_ = std::numeric_limits<std::uint64_t>::max();  // the step peakResidualMasked took
+
+    // Before the plane's first write to its residual or model: the replay snapshot (DESIGN P6).
+    void beforeWrite() {
+        if (dev_) dev_->before_write();
+    }
+    // DEVICE -> HOST (DESIGN §5): the residual back into the host buffer, then the host's serial
+    // peakResidualMasked makes both sums exact (its peak and peakSigned_ are the device's: Lemma L1).
+    void ensureHost() {
+        if (!dev_ || !dev_->on_device()) return;
+        dev_->leave();
+        static_cast<void>(peakResidualMasked());
+    }
+    // A Hogbom-mode point update on the device, from a run's second point update on (hogbomPasses_ >= 1): HOST
+    // -> DEVICE when the plane is on the host, then the host's modelAdd and the device step, in the reference's
+    // order. False, with nothing done, when the plane stays on the host: the host update then runs.
+    bool devicePointUpdate(double scaleFactor) {
+        if (!dev_ || !switchedToHogbom_ || hogbomPasses_ < 1) return false;
+        beforeWrite();
+        if (!dev_->on_device()) {
+            const Box& b = initScaleMaskBoxes_[0];
+            if (!dev_->enter(psfd_.data(), initScaleMasks_[0].d.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1},
+                             psf_.bytes))
+                return false;
+        }
+        modelAdd(posOptI_, posOptJ_, scaleFactor);
+        step_ = dev_->step(posOptI_, posOptJ_, scaleFactor);
+        ++stepGen_;
+        return true;
+    }
+    // peakResidualMasked of the residual on the device (DESIGN §5, one iteration, step 4): the last step's
+    // extrema give the peak and peakSigned_ (masked_peak), sumSquares_ is its device sum with the radius, and
+    // bboxSumSquares_ is inexact (the device does not compute it: its readers require_exact). The step's
+    // extrema are then the scale-0 search's (searchGen_), for getActiveSetAspen on the same residual.
+    double devicePeakResidualMasked() {
+        sumSquares_ = step_.sum.value;
+        sumSquaresErr_ = step_.sum.radius;
+        bboxSumSquares_ = std::numeric_limits<double>::quiet_NaN();
+        bboxSumSquaresErr_ = std::numeric_limits<double>::infinity();
+        searchGen_ = stepGen_;
+        return aspdev::masked_peak(step_, peakSigned_);
+    }
 #endif
     AspResult timing_;
     std::vector<double> components_;
@@ -1143,6 +1200,9 @@ private:
         bool any = false;
         for (double v : acc) any = any || v != 0.0;
         if (any) {
+#if ASP_DEVICE
+            beforeWrite();  // the residual phase's write-back: a first write (DESIGN P6)
+#endif
             parallel_for(threads_for(nt, double(nb), kElemGrain), static_cast<std::size_t>(by),
                          [&](std::size_t b, std::size_t e) {
                              for (std::size_t j = b; j < e; ++j)
@@ -1389,12 +1449,27 @@ private:
         numIterNoGoodAspen_.clear();
         numHogbomIter_ = 51;
         if (runlong) numHogbomIter_ = 510;
+#if ASP_DEVICE
+        hogbomPasses_ = 0;  // a new run: its second point update enters the device
+#endif
     }
 
     // The masked extrema of the residual (scale 0) and of its convolutions
     // with the other initial scales, on their mask boxes (the search of
     // maxDirtyConvInitScales).
     void searchScales(std::vector<double>& maxima, std::vector<int>& posMaxI, std::vector<int>& posMaxJ) {
+#if ASP_DEVICE
+        if (dev_ && dev_->on_device()) {
+            // A Hogbom-mode search (scale 0) of the residual whose extrema peakResidualMasked took from the last
+            // device step (Lemma L1); a search of more scales, or one in Asp mode (whose next switch test reads
+            // the exact bounding-box sum), needs the residual on the host.
+            if (nInitScales_ <= 1 && switchedToHogbom_ && searchGen_ == stepGen_) {
+                aspdev::search_extrema(step_, dev_->whole_image(), nx_, maxima[0], posMaxI[0], posMaxJ[0]);
+                return;
+            }
+            ensureHost();
+        }
+#endif
         if (static_cast<int>(rowExtrema_.size()) < nInitScales_) rowExtrema_.resize(static_cast<std::size_t>(nInitScales_));
         find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
                               posMaxJ[0], nthreads(), rowExtrema_[0]);
@@ -1550,6 +1625,9 @@ private:
     }
 
     double peakResidualMasked() {
+#if ASP_DEVICE
+        if (dev_ && dev_->on_device()) return devicePeakResidualMasked();
+#endif
         double minVal = 0.0;
         double maxVal = 0.0;
         sumSquares_ = 0.0;
@@ -1729,7 +1807,16 @@ private:
                 components_.push_back(scaleFactor);
             }
             lap(clock);
+#if ASP_DEVICE
+            if (usedScale == 0.0 && devicePointUpdate(scaleFactor)) {
+                timing_.t_update_point += lap(clock);
+                timing_.n_point_components += 1;
+            } else if (usedScale == 0.0) {
+                ensureHost();
+                beforeWrite();
+#else
             if (usedScale == 0.0) {
+#endif
                 modelAdd(posOptI_, posOptJ_, scaleFactor);
                 const int di = nx_ / 2 - posOptI_, dj = ny_ / 2 - posOptJ_;
                 const int i0 = std::max(0, -di), i1 = std::min(nx_, nx_ - di);
@@ -1775,6 +1862,9 @@ private:
             if (!switchedToHogbom_ && std::fabs(peakResidual_ - prevPeakResidual_) < noChange) numNoChange_ += 1;
 
             if (switchedToHogbom_) {
+#if ASP_DEVICE
+                ++hogbomPasses_;
+#endif
                 if (numHogbomIter_ == 0) {
                     switchedToHogbom_ = false;
 #if ASP_DEVICE
@@ -1811,6 +1901,10 @@ private:
     // each row applied as it is made.
     void scaleUpdate(const std::vector<cd>& X, const std::vector<cd>& Y, const std::vector<double>& rx,
                      const std::vector<double>& ry, double norm, double scaleFactor) {
+#if ASP_DEVICE
+        ensureHost();
+        beforeWrite();
+#endif
         const std::size_t hx = static_cast<std::size_t>(padNx_) / 2 + 1;
         const std::size_t nt = nthreads();
         padSpec_.resize(static_cast<std::size_t>(ny_) * hx);
@@ -1860,11 +1954,39 @@ AspResult clean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask
                 residual[k] = T(0);
             }
     }
+#if ASP_DEVICE
+    // asp=gpu (DESIGN §5, P6): the plane may hold a slot of the thread's table during its Hogbom runs. It keeps
+    // its residual and model as they are at its first write; on Uncertain, NonFinite or DeviceFailure they are
+    // restored and a cleaner without a device runs the plane again, here, so its bits are the fast's. The device
+    // takes no plane whose model is its residual (the host's modelAdd would write the residual's stale host
+    // copy), and no call that reads a sum of squares at every iteration (the history) or at the end of each
+    // Hogbom run (the stop after a Hogbom run), or that has no Hogbom runs (a negative fused threshold).
+    aspdev::PlaneDevice<T> device(aspdev::thread_table(), residual, model, nx, ny,
+                                  model != residual && !asp_stop_after_hogbom_run &&
+                                      !options.record_iteration_history && !(asp_fused_threshold < 0));
+    AspResult result;
+    try {
+        Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
+                           asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
+                           asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
+                           fft_threads, options);
+        cleaner.attach(&device);
+        result = cleaner.run();
+    } catch (const aspdev::Replay& why) {
+        device.replay(why);
+        Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
+                           asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
+                           asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
+                           fft_threads, options);
+        result = cleaner.run();
+    }
+#else
     Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
                        asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
                        asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence, fft_threads,
                        options);
     const AspResult result = cleaner.run();
+#endif
     for (const auto& [k, value] : nonFinite) residual[k] = value;
     return result;
 }
@@ -1989,7 +2111,15 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
     std::atomic<int> active(nthreads);
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
     std::atomic<int> next(0);
+#if ASP_DEVICE
+    // The calling thread's table (asp=gpu), for the workers' planes: each takes a free slot at its first write
+    // and returns it at its end (aspdev::PlaneDevice).
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::call_table();
+#endif
     auto worker = [&]() {
+#if ASP_DEVICE
+        const aspdev::ThreadTable scope(table);
+#endif
         int p;
         while ((p = next.fetch_add(1)) < nplanes) {
             // A plane that needs the reference, with the threads that the

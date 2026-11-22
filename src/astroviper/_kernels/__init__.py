@@ -12,12 +12,13 @@ imported and nothing can switch later in that process.
     Comma-separated, case-insensitive, whitespace ignored, later tokens win.
     ``<impl>`` (or ``*=<impl>``) selects ``<impl>`` for every kernel that has
     it; ``<kernel>=<impl>`` for one kernel; unnamed kernels stay ``ref``.
-    So a bare ``gpu`` selects ``hogbom=gpu`` and, since ``fft=gpu`` exists,
-    ``fft=gpu`` too (``gpu,fft=ref`` keeps the transforms on the CPU), and a
-    bare ``ref1`` selects ``grid=ref1``. A bare token takes in every kernel
-    that registers its implementation, later ones included, so it selects
-    more as implementations land; a selection that must stay the same names
-    its kernels (``fast,hogbom=gpu,fft=gpu,grid=ref``).
+    So a bare ``gpu`` selects ``hogbom=gpu`` and, since ``fft=gpu`` and
+    ``asp=gpu`` exist, ``fft=gpu`` and ``asp=gpu`` too (``gpu,fft=ref`` keeps
+    the transforms on the CPU), and a bare ``ref1`` selects ``grid=ref1``. A
+    bare token takes in every kernel that registers its implementation, later
+    ones included, so it selects more as implementations land; a selection
+    that must stay the same names its kernels
+    (``fast,hogbom=gpu,fft=gpu,grid=ref``).
     ``ref`` installs the wrappers but runs the reference (the overhead
     control). Anything invalid raises ``ValueError`` naming the options.
     ``python -m astroviper._kernels --check`` validates the value and imports
@@ -31,7 +32,7 @@ kernel      entries                           implementations
 ``dft``     ``dft_predict``                   ``ref``, ``fast``
 ``hogbom``  ``clean_cube``,                   ``ref``, ``fast``, ``gpu``
             ``clean_cube_many_threads``
-``asp``     ``clean``, ``clean_cube``         ``ref``, ``fast``
+``asp``     ``clean``, ``clean_cube``         ``ref``, ``fast``, ``gpu``
 ``fft``     ``ifft_uv_to_lm``,                ``ref``, ``gpu``
             ``fft_lm_to_uv``
 ``grid``    ``anti_alias_grid``,              ``ref``, ``ref1``
@@ -66,6 +67,12 @@ reference, the calls whose planes have fewer than
 ``CUPY_GPU_MEMORY_LIMIT``. It keeps the cuFFT plans of its last plane shapes
 on the device, which a GPU call (of either kernel) that would not fit
 otherwise drops first.
+``asp=gpu`` (see ``_kernels.gpu.aspclean``) runs the Hogbom runs of the fast
+Asp model update on the GPU, bit for bit the reference; calls whose planes
+have fewer than ``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS`` pixels, and the
+others it routes (the iteration history, a busy device, ...), run with
+``asp=fast``. Its host side, ``_aspclean_dev_ext``, is built with the fast
+kernels on Linux x86-64 only.
 
 ``ASTROVIPER_KERNELS_TRACE=<dir>``
     Each wrapped call appends one JSON line to

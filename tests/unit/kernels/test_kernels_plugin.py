@@ -98,6 +98,47 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
     assert kernels_plugin._executed(record, {"fft": "gpu"}) is executed
 
 
+ASP_FILE = "tests/unit/processing_functions/imaging/test_aspclean.py"
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_asp_gpu_executes_on_path_gpu_only(path, executed):
+    """An asp=gpu call executes it only when a plane ran device steps (path
+    "gpu", INTEGRATION P5); a routed call ran asp=fast, a declined one the
+    reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="clean")
+    record["kernel"] = "asp"
+    selection = {"asp": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, ASP_FILE)], {ASP_FILE}
+    )
+    assert (f"{ASP_FILE}: asp.clean=gpu" not in missing) is executed
+
+
+HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
+
+
+@pytest.mark.parametrize("error, satisfied", [(None, True), ("ValueError", False)])
+def test_asp_gpu_files_routed_by_design_need_a_call_that_reached_it(error, satisfied):
+    """The measured asp files whose asp calls all record the iteration history
+    (routed by design under asp=gpu) need one asp=gpu call that did not
+    raise, on any path."""
+    assert set(DECLINED_BY_DESIGN["asp", "gpu"]) == {
+        HISTORY_FILE,
+        "tests/unit/processing_functions/imaging/test_max_cycles_auto.py",
+    }
+    record = _record(15.0, impl="gpu", path="routed", error=error)
+    record["kernel"] = "asp"
+    selection = {"asp": "gpu"}
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, HISTORY_FILE)], {HISTORY_FILE}
+    )
+    assert (missing == []) is satisfied
+
+
 @pytest.mark.parametrize(
     "name, executed, foreign",
     [("ref1", True, {}), ("ref", False, {("grid", "ref"): 1})],
