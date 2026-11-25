@@ -199,23 +199,3 @@ def interpolate_direction_to_times(
     dec_interp = CubicSpline(t_src, dec)(t_tgt)
 
     return ra_interp, dec_interp
-
-
-def is_ephemeris_ms(ms) -> bool:
-    """
-    Return True if the MS contains ephemeris data.
-
-    Detection is based on field_and_source_xds.attrs["type"]:
-      "field_and_source_ephemeris" -> True
-      anything else                -> False
-
-    Parameters
-    ----------
-    ms : msv4 DataTree
-
-    Returns
-    -------
-    bool
-    """
-    fxds = ms.xr_ms.get_field_and_source_xds()
-    return fxds.attrs.get("type") == "field_and_source_ephemeris"

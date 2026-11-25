@@ -1,7 +1,7 @@
 import astropy.units as u
 import numpy as np
 import pytest
-from astropy.coordinates import EarthLocation
+from astropy.coordinates import EarthLocation, angular_separation
 from astropy.time import Time
 
 from astroviper.utils.direction_frame_conversion import (
@@ -12,7 +12,10 @@ from astroviper.utils.direction_frame_conversion import (
 ALMA = EarthLocation.from_geodetic(
     lon=-67.7549 * u.deg, lat=-23.0293 * u.deg, height=5058.7 * u.m
 )
-
+VLA = EarthLocation.from_geodetic(
+    lon=-107.6184 * u.deg, lat=34.0784 * u.deg, height=2124 * u.m
+)
+# Galactic centre (l=0, b=0) and North Galactic Pole (b=90) in ICRS.
 GC_ICRS = (266.40500, -28.93617)
 NGP_ICRS = (192.85948, 27.12825)
 
@@ -64,6 +67,17 @@ class TestInputValidation:
         with pytest.raises(ValueError, match="location is required"):
             convert_direction_frame(
                 np.array([0.0]), np.array([0.0]), "ICRS", frame, _times(1)
+            )
+
+    def test_ephemeris_argument_removed(self):
+        with pytest.raises(TypeError):
+            convert_direction_frame(
+                np.array([0.0]),
+                np.array([0.0]),
+                "ICRS",
+                "GALACTIC",
+                _times(1),
+                ephemeris=True,
             )
 
     def test_frame_names_case_insensitive(self):
@@ -223,6 +237,94 @@ class TestLocationDependentFrames:
         # 1e-6 deg = 3.6 mas, far looser than the expected error
         np.testing.assert_allclose(_angle_diff(az1, az0), 0.0, atol=1e-6)
         np.testing.assert_allclose(el1, el0, atol=1e-6)
+
+
+SITES = [ALMA, VLA]
+SITE_IDS = ["ALMA", "VLA"]
+
+
+class TestSiderealTime:
+    """
+    Predict ICRS RA / Dec from position and time using local sidereal time.
+    HADEC input (any hour angle):
+      RA  = LST - HA
+      Dec = dec
+    ALTAZ input on the meridian (az = 0 or 180) at upper culmination,
+    where HA = 0:
+      RA  = LST
+      Dec = lat + (90 - el)   looking north (az = 0)
+      Dec = lat - (90 - el)   looking south (az = 180)
+    (valid when the point is above the celestial pole: el = 60 > |lat| here)
+    LST and these Dec values are in the frame of date (true equator and
+    equinox of the observation time). ICRS is ~J2000, so the two differ
+    mainly by precession, ~0.37 deg for 2000 -> 2026. The check is
+    therefore loose (0.5 deg): enough to catch gross errors such as a wrong
+    longitude sign, hours vs degrees, or a wrong azimuth convention.
+    """
+
+    # UTC, fixed so the precession offset from J2000 stays constant
+    utc = "2026-11-17 23:00:00"
+    # Elevation (in degree) for the ALTAZ tests
+    el = 60.0
+    # Declination (in degree) for the HADEC tests
+    dec_hadec = -30.0
+
+    @staticmethod
+    def _time_utc(site):
+        return Time(TestSiderealTime.utc, scale="utc", location=site)
+
+    @staticmethod
+    def _lst(site):
+        """obtain local sidereal time from UTC, in degrees"""
+        return TestSiderealTime._time_utc(site).sidereal_time("apparent").to(u.deg)
+
+    def _predict_altaz(self, site, az):
+        """RA / Dec expected from LST and elevation."""
+        if az == 0.0:
+            dec = site.lat.deg + (90 - self.el)
+        else:
+            dec = site.lat.deg - (90 - self.el)
+        return self._lst(site), dec * u.deg
+
+    def _predict_hadec(self, site, ha):
+        """RA / Dec expected from LST and hour angle."""
+        return self._lst(site) - ha * u.deg, self.dec_hadec * u.deg
+
+    def _convert(self, site, frame, v0, v1):
+        """ALTAZ or HADEC direction -> ICRS, as astropy Quantities."""
+        ra, dec, outframe = convert_direction_frame(
+            np.array([v0]),
+            np.array([v1]),
+            frame,
+            "ICRS",
+            times=Time([self._time_utc(site)]),
+            location=site,
+            interpolate=False,
+        )
+        assert outframe == "ICRS"
+        return ra[0] * u.deg, dec[0] * u.deg
+
+    @staticmethod
+    def _check(ra, dec, ra_exp, dec_exp):
+        """ICRS output within precession distance of the LST prediction."""
+        sep = angular_separation(ra, dec, ra_exp, dec_exp)
+        assert sep < 0.5 * u.deg, f"separation {sep.to(u.arcmin):.2f}"
+
+    @pytest.mark.parametrize("site", SITES, ids=SITE_IDS)
+    @pytest.mark.parametrize("az", [0.0, 180.0], ids=["north", "south"])
+    def test_altaz_meridian(self, site, az):
+        """ALTAZ on the meridian: RA = LST, Dec from elevation."""
+        ra, dec = self._convert(site, "ALTAZ", az, self.el)
+        ra_exp, dec_exp = self._predict_altaz(site, az)
+        self._check(ra, dec, ra_exp, dec_exp)
+
+    @pytest.mark.parametrize("site", SITES, ids=SITE_IDS)
+    @pytest.mark.parametrize("ha", [-90.0, -30.0, 0.0, 45.0, 120.0])
+    def test_hadec(self, site, ha):
+        """HADEC at any hour angle: RA = LST - HA, Dec unchanged."""
+        ra, dec = self._convert(site, "HADEC", ha, self.dec_hadec)
+        ra_exp, dec_exp = self._predict_hadec(site, ha)
+        self._check(ra, dec, ra_exp, dec_exp)
 
 
 class TestInterpolateDirectionToTimes:
