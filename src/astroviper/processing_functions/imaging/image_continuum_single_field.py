@@ -2742,7 +2742,7 @@ def residual_update_continuum_single_field(
     import numpy as np
     import pandas as pd
 
-    from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
+    from astroviper.processing_functions.imaging.residual_update.residual_update import (
         residual_cycle_continuum_single_field,
     )
     from astroviper.processing_functions.imaging.utils import accumulate_timing

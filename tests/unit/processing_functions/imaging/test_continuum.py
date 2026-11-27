@@ -46,14 +46,14 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
 from astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field import (
     add_uv_sampling_grid_continuum_single_field,
 )
-from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
-    residual_cycle_continuum_single_field,
-)
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.residual_update import (
+    residual_cycle_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.utils import Key
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
@@ -2477,7 +2477,7 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         module, "imaging_preparation_continuum_single_field", fake_setup
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_cycle_continuum_single_field."
+        "astroviper.processing_functions.imaging.residual_update.residual_update."
         "residual_cycle_continuum_single_field",
         fake_cycle,
     )
