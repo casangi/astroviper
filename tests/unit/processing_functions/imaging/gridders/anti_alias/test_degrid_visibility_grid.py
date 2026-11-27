@@ -12,9 +12,6 @@ import unittest
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.get_visibility_grid import (
-    get_visibility_grid_single_field,
-)
 from astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid import (
     degrid_visibility_grid_single_field,
 )
@@ -23,6 +20,9 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_prolate_spheroidal import (
     create_prolate_spheroidal_kernel_1D,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+    get_visibility_grid_single_field,
 )
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,

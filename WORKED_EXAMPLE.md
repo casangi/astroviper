@@ -144,7 +144,7 @@ via the cycle control functions on `cycle_control_state`:
   step of forming the PSF).
 - Undeconvolved (dirty/residual) image gridding: `residual_update/make_undeconvolved_image.py`
   (`make_undeconvolved_image_single_field`).
-- Degridding (model uv grid → vis): `get_visibility_grid.py`.
+- Degridding (model uv grid → vis): `residual_update/make_visibility_grid.py`.
 - FFT + normalization: `normalization/normalize_image.py`.
 - Primary beam: `primary_beam/make_primary_beam.py`
   (`make_primary_beam_single_field`, evaluated with

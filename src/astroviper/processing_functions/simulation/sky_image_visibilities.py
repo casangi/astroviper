@@ -2,13 +2,13 @@
 
 The image is predicted with the imager's own prediction functions:
 ``"dft"`` with
-:func:`~astroviper.processing_functions.imaging.get_visibility_grid.get_visibility_grid_single_field`
+:func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`
 and the gridder ``"direct_fourier_transform"`` (the exact measurement equation
 of the simulator, the w term included when the ``uvw`` hold it), ``"gridded"``
 with the anti-aliasing kernel of ``gridding_kernel_params``
 (:func:`~astroviper.processing_functions.imaging.normalization.normalize_image.fft_norm_img_xds`
 and
-:func:`~astroviper.processing_functions.imaging.get_visibility_grid.get_visibility_grid_single_field`
+:func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`
 with the gridder ``"anti_alias"``), which is two dimensional: it has no w term.
 """
 
@@ -169,7 +169,7 @@ def sky_image_visibilities(
     )
 
     if predict == "dft":
-        from astroviper.processing_functions.imaging.get_visibility_grid import (
+        from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
             get_visibility_grid_single_field,
         )
 
@@ -185,14 +185,14 @@ def sky_image_visibilities(
             gridder="direct_fourier_transform",
         )
     else:
-        from astroviper.processing_functions.imaging.get_visibility_grid import (
-            get_visibility_grid_single_field,
-        )
         from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
             make_gridding_kernel,
         )
         from astroviper.processing_functions.imaging.normalization.normalize_image import (
             fft_norm_img_xds,
+        )
+        from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+            get_visibility_grid_single_field,
         )
 
         kernel = make_gridding_kernel(gridding_kernel_params, fft_padding)

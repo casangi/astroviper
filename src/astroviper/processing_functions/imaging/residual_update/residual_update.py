@@ -1,8 +1,5 @@
 import time
 
-from astroviper.processing_functions.imaging.get_visibility_grid import (
-    get_visibility_grid_single_field,
-)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -451,7 +448,7 @@ def make_visibility_model_single_field(
     """Degrid the model image into model visibilities for every measurement set.
 
     Wraps
-    :func:`~astroviper.processing_functions.imaging.get_visibility_grid.get_visibility_grid_single_field`
+    :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`
     over each measurement set in the processing set, writing the degridded model
     visibilities (``VISIBILITY_MODEL``) into the ``model`` data group.
 
@@ -494,6 +491,10 @@ def make_visibility_model_single_field(
         ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
         which uses neither ``gcf_xds`` nor ``fft_padding``.
     """
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+        get_visibility_grid_single_field,
+    )
+
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {
             "correlated_data": "VISIBILITY_MODEL",

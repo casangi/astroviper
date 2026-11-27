@@ -15,9 +15,6 @@ import unittest
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.get_visibility_grid import (
-    get_visibility_grid_single_field,
-)
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
 )
@@ -29,6 +26,7 @@ from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_fun
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_single_field,
+    get_visibility_grid_single_field,
 )
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     calculate_frequency_boundaries,

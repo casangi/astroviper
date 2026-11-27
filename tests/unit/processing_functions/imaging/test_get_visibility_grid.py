@@ -15,7 +15,7 @@ import unittest
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.get_visibility_grid import (
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     get_visibility_grid_single_field,
 )
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
