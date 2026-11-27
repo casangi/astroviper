@@ -263,12 +263,12 @@ def residual_cycle_continuum_single_field(
     from astroviper.processing_functions.imaging.image_continuum_single_field import (
         prepare_model_uv_mvc_single_field,
     )
+    from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
+        calculate_residual_visibilities,
+    )
     from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
         make_visibility_model_continuum_single_field,
         make_visibility_model_single_field,
-    )
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        calculate_residual_visibilities,
     )
 
     if image_data_variables_keep is None:

@@ -2573,7 +2573,7 @@ def test_residual_cycle_times_prediction_stages_once(
         lambda *args, **kwargs: None,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update.residual_update."
+        "astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities."
         "calculate_residual_visibilities",
         lambda *args, **kwargs: None,
     )
