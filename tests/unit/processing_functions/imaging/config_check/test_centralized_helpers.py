@@ -88,7 +88,7 @@ def test_direct_restoration_rejects_cutoff_before_accessing_products():
 
 
 def test_direct_prediction_rejects_order_before_accessing_products():
-    from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
         make_visibility_model_continuum_single_field,
     )
 

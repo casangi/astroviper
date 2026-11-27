@@ -15,7 +15,7 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
     point_spread_function_gaussian_fit_continuum,
     restore_continuum_image,
 )
-from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
+from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
 )
 from tests.utils.continuum_images import make_continuum_image

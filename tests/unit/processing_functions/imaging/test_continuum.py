@@ -47,11 +47,13 @@ from astroviper.processing_functions.imaging.make_point_spread_function_continuu
     add_uv_sampling_grid_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
-    make_visibility_model_continuum_single_field,
     residual_cycle_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
+    make_visibility_model_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.utils import Key
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
@@ -2556,7 +2558,7 @@ def test_residual_cycle_times_prediction_stages_once(
         return xr.Dataset()
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_cycle_continuum_single_field."
+        "astroviper.processing_functions.imaging.residual_update.make_visibility_model."
         "make_visibility_model_continuum_single_field",
         fake_predict,
     )
@@ -2566,7 +2568,7 @@ def test_residual_cycle_times_prediction_stages_once(
         fake_prepare_model,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update.residual_update."
+        "astroviper.processing_functions.imaging.residual_update.make_visibility_model."
         "make_visibility_model_single_field",
         lambda *args, **kwargs: None,
     )

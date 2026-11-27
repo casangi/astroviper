@@ -218,6 +218,9 @@ def residual_update_cube_single_field(
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         make_gridding_kernel,
     )
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
+        make_visibility_model_single_field,
+    )
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []
@@ -431,89 +434,6 @@ def residual_update_cube_single_field(
     return_df = pd.concat([return_df, make_undeconvolved_image_return_df], axis=1)
 
     return img_xds, return_df
-
-
-def make_visibility_model_single_field(
-    ps_xdt,
-    img_xds,
-    gcf_xds,
-    ms_data_group_in_name="base",
-    ms_data_group_out_name="model",
-    ms_data_group_out_modified=None,
-    image_data_group_in_name="model",
-    processing_function_threads=1,
-    fft_padding=1.2,
-    gridder="anti_alias",
-):
-    """Degrid the model image into model visibilities for every measurement set.
-
-    Wraps
-    :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`
-    over each measurement set in the processing set, writing the degridded model
-    visibilities (``VISIBILITY_MODEL``) into the ``model`` data group.
-
-    Parameters
-    ----------
-    ps_xdt : xarray.DataTree
-        Processing set; model visibilities are written into each measurement set
-        in place.
-    img_xds : xarray.Dataset
-        Image dataset holding the model uv-grid to degrid from (the model of
-        the ``degrid_role`` of the gridder: the model image for
-        ``"direct_fourier_transform"``).
-    gcf_xds : xarray.Dataset
-        The ``gcf_xds`` of the gridding kernel, from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
-        or from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
-        for a bare table of CASA's prolate spheroidal kernel of support 7.
-    ms_data_group_in_name : str, optional
-        Measurement-set data group being imaged (the caller's
-        ``processing_set_data_group_name``).  The degridder reads its ``uvw``
-        and the shape of its ``correlated_data``, and the output group inherits
-        its remaining roles (``flag``, ``weight``, ...).  Must exist in every
-        measurement set.  Default ``"base"``.
-    ms_data_group_out_name : str, optional
-        Measurement-set data group for the model visibilities.  Default
-        ``"model"``.
-    ms_data_group_out_modified : dict, optional
-        Data-variable override for the output group.  Default
-        ``{"correlated_data": "VISIBILITY_MODEL"}``.
-    image_data_group_in_name : str, optional
-        Image data group holding the model uv-grid.  Default ``"model"``.
-    processing_function_threads : int, optional
-        Threads handed to the degridder kernel.  Default ``1``.
-    fft_padding : float, optional
-        Padding factor used during degridding.  Default ``1.2``.
-    gridder : str, optional
-        Registry name of the gridder (a key of
-        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
-        which uses neither ``gcf_xds`` nor ``fft_padding``.
-    """
-    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
-        get_visibility_grid_single_field,
-    )
-
-    if ms_data_group_out_modified is None:
-        ms_data_group_out_modified = {
-            "correlated_data": "VISIBILITY_MODEL",
-        }
-    for ms_xdt in ps_xdt.values():
-        get_visibility_grid_single_field(
-            ms_xdt,
-            gcf_xds,
-            img_xds,
-            ms_data_group_in_name=ms_data_group_in_name,
-            ms_data_group_out_name=ms_data_group_out_name,
-            ms_data_group_out_modified=ms_data_group_out_modified,
-            image_data_group_in_name=image_data_group_in_name,
-            overwrite=True,
-            chan_mode="cube",
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            gridder=gridder,
-        )
 
 
 def calculate_residual_visibilities(

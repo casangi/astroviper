@@ -29,8 +29,10 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.kern
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     imaging_setup_single_field,
 )
-from astroviper.processing_functions.imaging.residual_update.residual_update import (
+from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.residual_update import (
     residual_update_cube_single_field,
 )
 from astroviper.utils.data_group_tools import (
