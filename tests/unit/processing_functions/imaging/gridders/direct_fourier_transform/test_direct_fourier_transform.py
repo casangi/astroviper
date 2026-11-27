@@ -27,9 +27,6 @@ import astroviper.distributed_applications as distributed_applications
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     LINEAR_CORR_TO_STOKES,
 )
-from astroviper.processing_functions.imaging.add_visibility_grid import (
-    add_visibility_grid_single_field,
-)
 from astroviper.processing_functions.imaging.add_visibility_grid_continuum import (
     add_visibility_grid_continuum_single_field,
 )
@@ -52,6 +49,9 @@ from astroviper.processing_functions.imaging.make_undeconvolved_image_continuum 
 )
 from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
     make_visibility_model_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+    add_visibility_grid_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.residual_update import (
     calculate_residual_visibilities,

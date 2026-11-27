@@ -744,7 +744,7 @@ per-variable nodes.
   and graph-serialization cost low — follow the local pattern in the file you're
   editing. No * imports.
 - **Docstrings**: **NumPy-style** for all functions/classes (see
-  `data_group_tools.py` and `add_visibility_grid.py` for exemplars — Parameters,
+  `data_group_tools.py` and `make_visibility_grid.py` for exemplars — Parameters,
   Returns, Raises, See Also).
 - **Shared parameter docs (`astroviper.utils.param_docs`) — the rule for
   repeated APIs**: when the same parameter is spelled out in more than one

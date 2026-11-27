@@ -125,11 +125,11 @@ def add_visibility_grid_mvc_single_field(
             mode=CONTINUUM_SINGLE_FIELD,
         )
 
-    from astroviper.processing_functions.imaging.add_visibility_grid import (
-        _add_grid_single_field,
-    )
     from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
         GridderAntiAlias,
+    )
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+        _add_grid_single_field,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,

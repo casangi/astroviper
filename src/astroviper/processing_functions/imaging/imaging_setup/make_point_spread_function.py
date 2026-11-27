@@ -302,7 +302,7 @@ def add_uv_sampling_grid_single_field(
     --------
     add_uv_sampling_grid_mosaic : Mosaic (direction-dependent GCF) variant.
     """
-    from astroviper.processing_functions.imaging.add_visibility_grid import (
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
         _add_grid_single_field,
     )
 

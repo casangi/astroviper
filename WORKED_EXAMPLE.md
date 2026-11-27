@@ -135,7 +135,7 @@ via the cycle control functions on `cycle_control_state`:
 > `imaging_setup_single_field`, …).
 
 - Weighting: `imaging_setup/imaging_weighting/calculate_imaging_weights.py` (`"natural"`, `"briggs"`/robust).
-- Gridding (vis → uv grid): `add_visibility_grid.py`
+- Gridding (vis → uv grid): `residual_update/make_visibility_grid.py`
   (`add_visibility_grid_single_field`).
 - PSF / UV-sampling grid: `imaging_setup/make_point_spread_function.py`
   (`make_point_spread_function_single_field`, plus the

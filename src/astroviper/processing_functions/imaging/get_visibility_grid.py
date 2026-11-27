@@ -28,7 +28,7 @@ def get_visibility_grid_single_field(
     :func:`~astroviper.utils.data_group_tools.modify_data_groups_xds`.
 
     This function is the inverse of
-    :func:`~astroviper.processing_functions.imaging.add_visibility_grid.add_visibility_grid_single_field`:
+    :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.add_visibility_grid_single_field`:
     it predicts visibilities *from* a UV-plane model rather than gridding
     observed visibilities onto a UV plane.  It uses the separable C++ anti-aliasing degridder (the standard gridder in CASA), so its ``gcf_xds``
     needs only the anti-alias term. Cube and continuum callers share that numerical
@@ -120,7 +120,7 @@ def get_visibility_grid_single_field(
 
     See Also
     --------
-    astroviper.processing_functions.imaging.add_visibility_grid.add_visibility_grid_single_field :
+    astroviper.processing_functions.imaging.residual_update.make_visibility_grid.add_visibility_grid_single_field :
         Forward (gridding) counterpart.
     degrid_visibility_grid_single_field :
         Shared anti-aliasing gridder numerical primitive.

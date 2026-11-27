@@ -104,11 +104,11 @@ def make_undeconvolved_image_single_field(
     import numpy as np
     import pandas as pd
 
-    from astroviper.processing_functions.imaging.add_visibility_grid import (
-        add_visibility_grid_single_field,
-    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+        add_visibility_grid_single_field,
     )
     from astroviper.processing_functions.imaging.utils import drop_auto_correlations
 
