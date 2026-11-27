@@ -5,7 +5,7 @@ import pytest
 
 def test_direct_gridder_checks_once_then_trusts_checked_input(monkeypatch):
     import astroviper.processing_functions.imaging.config_check as checks
-    from astroviper.processing_functions.imaging.add_visibility_grid_continuum import (
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
         add_visibility_grid_continuum_single_field,
     )
 
