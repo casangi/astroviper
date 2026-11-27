@@ -126,8 +126,8 @@ def test_the_gridder_reaches_the_setup(monkeypatch):
     import importlib
 
     graph_map = importlib.import_module("graphviper.graph_tools.map")
-    residual_update = importlib.import_module(
-        "astroviper.processing_functions.imaging.residual_update.residual_update"
+    imaging_setup = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_setup"
     )
 
     class SetupReached(Exception):
@@ -136,7 +136,7 @@ def test_the_gridder_reaches_the_setup(monkeypatch):
     def setup(*args, **kwargs):
         raise SetupReached(kwargs["gridder"])
 
-    monkeypatch.setattr(residual_update, "imaging_setup_single_field", setup)
+    monkeypatch.setattr(imaging_setup, "imaging_setup_single_field", setup)
     node_task = graph_map.make_graph_node_task(point_spread_function_cube_single_field)
     with pytest.raises(SetupReached, match="^direct_fourier_transform$"):
         node_task(

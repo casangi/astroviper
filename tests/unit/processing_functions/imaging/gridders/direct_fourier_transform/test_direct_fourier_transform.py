@@ -37,6 +37,9 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     make_gridding_kernel,
     map_error,
 )
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    imaging_setup_single_field,
+)
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     make_point_spread_function_single_field,
     make_subtraction_point_spread_function_single_field,
@@ -52,7 +55,6 @@ from astroviper.processing_functions.imaging.residual_cycle_continuum_single_fie
 )
 from astroviper.processing_functions.imaging.residual_update.residual_update import (
     calculate_residual_visibilities,
-    imaging_setup_single_field,
     make_visibility_model_single_field,
     residual_update_cube_single_field,
 )

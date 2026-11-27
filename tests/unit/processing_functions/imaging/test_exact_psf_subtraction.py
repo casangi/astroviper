@@ -119,11 +119,11 @@ def test_the_psf_of_twice_the_image_size(
     monkeypatch, n, single_precision_image, imaging_weights_params
 ):
     import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        imaging_setup_single_field,
+    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         calculate_imaging_weights,
-    )
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        imaging_setup_single_field,
     )
 
     image_params = {**IMAGE_PARAMS, "image_size": [n, n]}
@@ -230,7 +230,7 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
     unequal weights a grid per correlation. Both give the bits of the PSF
     maker on a 2n image of both correlations."""
     import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
     )
 

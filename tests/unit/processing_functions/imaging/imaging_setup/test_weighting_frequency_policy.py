@@ -197,6 +197,7 @@ def test_one_channel_continuum_weights_equal_cube_weights(monkeypatch, weighting
 
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_continuum_single_field,
+        imaging_setup_single_field,
     )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting import (
         calculate_briggs_params,
@@ -205,9 +206,6 @@ def test_one_channel_continuum_weights_equal_cube_weights(monkeypatch, weighting
         degrid_imaging_weights_continuum,
         grid_imaging_weight_density_continuum,
         normalize_imaging_weight_params,
-    )
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        imaging_setup_single_field,
     )
 
     def stop(*args, **kwargs):

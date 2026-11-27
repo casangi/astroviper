@@ -26,8 +26,10 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_
 from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_lookup import (
     stencil_values,
 )
-from astroviper.processing_functions.imaging.residual_update.residual_update import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     imaging_setup_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.residual_update import (
     make_visibility_model_single_field,
     residual_update_cube_single_field,
 )
@@ -543,7 +545,7 @@ def test_make_visibility_model_missing_input_data_group_raises():
 
 
 def test_direct_cube_setup_checks_fitter_before_input_access():
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
     )
 

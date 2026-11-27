@@ -237,7 +237,7 @@ PHASES = [
     # call, so the module attributes wrapped here are what it calls
     ("astroviper.utils.node_task_io", "load_processing_set", 2.5),
     (
-        "astroviper.processing_functions.imaging.residual_update.residual_update",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_setup",
         "imaging_setup_single_field",
         10.5,
     ),
