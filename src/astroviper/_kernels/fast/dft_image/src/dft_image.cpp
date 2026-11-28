@@ -281,8 +281,11 @@ struct Formed {
 // geometry. decide() reports everything (values, fold); engine IR checks the
 // values in pass 2, so run_call does not ask for them, and the fold (the axis
 // classes) is formed where the engine option routes (not "I") or decide()
-// asks for it. Routing (FD 2.4 (3)): engine XA iff F >= kFoldMin (or the
-// option "X"), else engine IR.
+// asks for it. Routing (FD 2.4 (3)): engine XA iff F >= kFoldMin and the
+// call has at least its entry's floor (kXaMinSamplesImage, kXaMinSamplesUv)
+// of kept samples per plane with a kept sample (or the option "X"), else
+// engine IR; a call without a kept sample takes the engine of its grid (it
+// writes nothing). Neither depends on the threads or the instruction set.
 Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Kernels& routines,
                      Formed* formed, bool values, bool fold) {
     Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
@@ -324,7 +327,11 @@ Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Ke
         d.fold = static_cast<double>(call.n_l * call.n_m) /
                  static_cast<double>(static_cast<i64>(rows.representative.size()) *
                                      static_cast<i64>(columns.representative.size()));
-        if (engine == Engine::xa || (engine == Engine::automatic && d.fold >= kFoldMin)) {
+        const i64 xa_floor =
+            call.entry == Entry::image ? kXaMinSamplesImage : kXaMinSamplesUv;
+        if (engine == Engine::xa ||
+            (engine == Engine::automatic && d.fold >= kFoldMin &&
+             d.n_samples >= xa_floor * d.planes_with_samples)) {
             d.path = Path::xa;
         }
         if (formed != nullptr) {

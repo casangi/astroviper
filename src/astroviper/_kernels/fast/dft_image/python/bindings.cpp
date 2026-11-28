@@ -459,6 +459,12 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
     module.attr("ISA") = dft_image_fast::kernels(dft_image_fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     module.attr("SMALL_ANGLE") = dft_image_fast::kSmallAngleMode;
+    // The routing rule's sample floors for engine XA, per entry: kept samples
+    // per plane with a kept sample.
+    py::dict floors;
+    floors["dft_image"] = dft_image_fast::kXaMinSamplesImage;
+    floors["dft_image_uv_sampling"] = dft_image_fast::kXaMinSamplesUv;
+    module.attr("XA_MIN_SAMPLES") = floors;
     module.def(
         "dft_image",
         [](const py::args& args, const std::string& isa, const py::kwargs& kwargs) {

@@ -23,8 +23,10 @@
 // 3.3.6); its bits are tests/unit/kernels/dft_image_twin.py's xa_twin, not
 // the reference's. A call takes one path, decided from its inputs alone
 // before anything is written (src/dft_image.cpp): engine XA where the grid
-// folds (F = n_l n_m / (row classes x column classes) >= 3, the routing
-// rule), else engine IR, or declined (nothing written; the caller runs the
+// folds (F = n_l n_m / (row classes x column classes) >= 3) and the call has
+// at least its entry's floor of kept samples per plane with one (the
+// routing rule),
+// else engine IR, or declined (nothing written; the caller runs the
 // reference binding with the same arguments).
 //
 // This header is included by the AVX2 unit and therefore declares only plain
@@ -55,6 +57,19 @@ enum class Path { ir, xa, declined };
 enum class Engine { automatic, ir, xa };
 // The routing rule's least fold factor for engine XA (FD 2.4 (3)).
 constexpr double kFoldMin = 3.0;
+// The routing rule's sample floors for engine XA (FD 2.4 (3)), per entry: a
+// call takes engine XA only with at least this many kept samples per plane
+// with a kept sample (n_samples >= floor * planes_with_samples). XA's work
+// per plane has a fixed part over its classes (its C tiles, their
+// combination) that engine IR does not have, so below their crossover
+// engine IR is the faster. Measured (M, L9b S2.5, two runs): the largest
+// crossover on memo A2's and A3's grids at 1 and 6 threads with the AVX2
+// routines was 96 samples per plane (complex64 image) and 256 (float32
+// PSF); each floor is the least power of two from which engine XA is at
+// least 5 % faster than engine IR in all of those. The floors depend on
+// neither the threads nor the instruction set (the bits would).
+constexpr i64 kXaMinSamplesImage = 128;
+constexpr i64 kXaMinSamplesUv = 256;
 // Why a call is declined (none when it is not), in the order the predicate
 // tests them (tests/unit/kernels/dft_image_cases.py, decline_reason): the
 // reference binding would convert an argument or raise; an output shares

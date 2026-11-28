@@ -12,8 +12,9 @@ Engine IR's rows run with ``engine="I"`` (``_image``, and the GPU imager's
 whole-call route ``image_part(rows=(0, n_l), write_normalization=True,
 engine="I")``), so that they hold whatever the routing rule gives a call;
 the rows of the public entries expect the routing rule's path (engine XA
-where the grid folds, F >= 3; ``test_dft_image_fast_xa.py`` tests engine
-XA) and its engine's twin.
+where the grid folds, F >= 3, and the call has at least its entry's sample
+floor of kept samples per plane with one; ``test_dft_image_fast_xa.py``
+tests engine XA) and its engine's twin.
 
 * Engine IR is ``ir_twin(small_angle="P")`` bit for bit (uint views of the
   image and the normalization) on every corpus case, at both instruction

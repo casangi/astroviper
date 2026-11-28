@@ -2,8 +2,10 @@
 
 One fresh interpreter, whose values (its work, Dask and trace directories)
 arrive through its command line, simulates a small processing set (6 ALMA
-antennas, 4 times, two channels 4 % apart, four linear correlations, a
-polarized point source off centre, the w term on) and starts a ToolVIPER
+antennas, 24 times, two channels 4 % apart, four linear correlations, a
+polarized point source off centre, the w term on; 24 times so that every
+image plane of the products holds more kept samples than engine XA's sample
+floors, ``XA_MIN_SAMPLES``) and starts a ToolVIPER
 ``local_client`` of two worker processes, spawned, one thread each.
 :func:`rebind_shim`, run in every worker by ``client.run`` with the trace
 directory as its argument, makes the reference shim's two imager entries
@@ -25,7 +27,8 @@ helper at R1). Each worker then runs, as tasks:
 Each task's calls are traced to a directory of their own, so that every
 trace line names the path its task's calls take by the routing rule (no
 decline, no error): engine XA (``"X"``) for the products, on the true w and
-with w zeroed, whose 64 x 64 grid folds, and engine IR (``"I"``) for the
+with w zeroed, whose 64 x 64 grid folds and whose planes are above the
+sample floors, and engine IR (``"I"``) for the
 shipped corpus calls (12 x 10 grids, which do not fold). Each worker's DFT
 products are those of the same calls in the driver process with the shim
 rebound, bit for bit. In the driver, with w zeroed, engine IR (the shim
@@ -285,7 +288,7 @@ def simulate(work_dir):
             time_params={
                 "time_start": "2019-10-03T19:00:00.000",
                 "time_delta": 600.0,
-                "n_samples": 4,
+                "n_samples": 24,
             },
             frequency_params={
                 "freq_start": FREQUENCIES[0],
@@ -557,8 +560,9 @@ def outcome(run_python, tmp_path_factory):
 
 
 #: The path of every call of a task or run by the routing rule: the products
-#: (true w and w zeroed) take engine XA (the 64 x 64 grid folds); the shipped
-#: corpus calls engine IR (12 x 10 grids, F = 2.86).
+#: (true w and w zeroed) take engine XA (the 64 x 64 grid folds, and every
+#: plane is above the sample floors); the shipped corpus calls engine IR
+#: (12 x 10 grids, F = 2.86).
 def _routed_path(label):
     if label.endswith(("true_w", "w_zeroed")):
         return "X"

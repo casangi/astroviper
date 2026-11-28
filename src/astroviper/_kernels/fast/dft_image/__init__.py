@@ -41,7 +41,12 @@ field ``small_angle``:
     into classes of bitwise opposite values (xradio's grids, and every
     centred grid), and a call takes engine XA when the fold factor
     F = n_l n_m / (row classes x column classes) is at least 3 (a centred
-    square grid: F ~ 3.9), else engine IR; there is no option. Per plane,
+    square grid: F ~ 3.9) and the call has at least
+    ``XA_MIN_SAMPLES[entry]`` kept samples per plane with a kept sample (128
+    for ``dft_image``, 256 for ``dft_image_uv_sampling``: below them engine
+    IR, which has no fixed work over the classes, is the faster), else
+    engine IR; neither depends on the threads or the instruction set, and
+    there is no option. Per plane,
     its w = 0 samples are one real GEMM over the classes' representatives
     (its Z part), and its w != 0 samples share, per sample, the w term
     cos_sin_of_turns(fl(w (n - 1))) of the four mirror pixels of a class
@@ -98,6 +103,7 @@ from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     DECLINED,
     ISA,
     SMALL_ANGLE,
+    XA_MIN_SAMPLES,
 )
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as _reference,
@@ -108,6 +114,7 @@ __all__ = [
     "ISA",
     "RATES",
     "SMALL_ANGLE",
+    "XA_MIN_SAMPLES",
     "bind",
     "decide",
     "dft_image",
@@ -236,8 +243,10 @@ def decide(entry, *args, engine="auto", **kwargs):
     ``"values"`` or ``"resources"``; those of
     ``tests/unit/kernels/dft_image_cases.py``'s ``decline_reason`` but the
     last). The path of a call that is taken is ``"X"`` (engine XA) where F is
-    at least 3, else ``"I"``, whatever its w; ``engine="I"`` (engine IR
-    whatever the grid) is the GPU imager's choice for its CPU routes.
+    at least 3 and ``"samples"`` is at least ``XA_MIN_SAMPLES[entry]`` times
+    ``"planes_with_samples"``, else ``"I"``, whatever its w; ``engine="I"``
+    (engine IR whatever the grid) is the GPU imager's choice for its CPU
+    routes.
     """
     _check_entry(entry)
     return _ext.decide(entry, args, kwargs, _check_engine(engine))
