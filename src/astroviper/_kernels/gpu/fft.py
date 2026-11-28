@@ -35,7 +35,8 @@ values, not necessarily in the same places. The GPU's results are
 deterministic: the same call gives the same bits. One plane is on the device
 at a time; each call ends by freeing the cached blocks of CuPy's memory pool,
 and the cuFFT plans of the last ``PLAN_CACHE`` plane shapes are kept with
-their work areas (about one plane each), for all threads. A call of
+their work areas (none for most powers of two, up to about four planes for
+sizes with a large prime factor), for all threads. A call of
 ``fft=gpu`` or ``hogbom=gpu`` that would not fit in device memory drops them
 first (``_runtime.Device.reclaim``).
 
@@ -55,11 +56,13 @@ Each call takes one path, reported to the kernel switch for its trace line:
     hold it: its planes have fewer than ``gpu_min_size`` pixels (the option
     of :func:`bind`, ``kernels["gpu_min_size"]["fft"]``; default
     ``DEFAULT_MIN_SIZE``), an axis of one pixel or more pixels
-    than a cuFFT plan takes (2**31 - 1), or its device buffers and cuFFT plan
-    do not fit in the device memory that is free and that its
-    ``gpu_memory_limit`` (and CuPy's pool limit) allows, once the kept plans
-    are dropped (a plan that cuFFT cannot allocate, ``CUFFT_ALLOC_FAILED``,
-    does not fit; logged once). The trace line has ``reason``.
+    than a cuFFT plan takes (2**31 - 1), or its device buffers and the work
+    area of its cuFFT plan (cuFFT's size of it, found before the plan is
+    made; a kept plan of the call's shape already holds its own) do not fit
+    in the device memory that is free and that its ``gpu_memory_limit`` (and
+    CuPy's pool limit) allows, once the kept plans are dropped (a plan that
+    cuFFT cannot allocate, ``CUFFT_ALLOC_FAILED``, does not fit; logged
+    once). The trace line has ``reason``.
 ``"declined"``
     The reference ran it, as given, because the GPU entries do not take its
     arguments as given, so that its conversions and errors stay the
@@ -184,8 +187,9 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     gpu_memory_limit : int, str or None
         The most device memory a call may use, as
         ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
-        ``"<p>%"`` of the device's memory); a call whose buffers do not fit
-        runs on the CPU. None: no limit but CuPy's.
+        ``"<p>%"`` of the device's memory); a call whose buffers and cuFFT
+        plan (its work area) do not fit runs on the CPU. None: no limit but
+        CuPy's.
 
     Returns
     -------
@@ -438,29 +442,43 @@ class _Transform:
 
     def _allocate(self):
         """The call's device buffers (one plane, two when it rolls) and its
-        cuFFT plan, from the cache, or ``_DoesNotFit``."""
+        cuFFT plan, from the cache, or ``_DoesNotFit``.
+
+        The call needs its buffers and its plan's work area (cuFFT's size,
+        ``Device.fft_work_size``; none for most powers of two), counted once:
+        a kept plan of the call's shape is already in the pool's used bytes,
+        which ``Device.available`` subtracts, so only a new plan's work area
+        is added to the buffers."""
         cp, call, device = self.cp, self.call, self.device
-        shape = (self.n0, self.n1)
+        shape, key = (self.n0, self.n1), (self.n0, self.n1, call.dtype)
         count = 1 if self.even else 2
-        needed = count * self.n0 * self.n1 * call.dtype.itemsize
+        planes = count * _runtime.pool_bytes(self.n0 * self.n1 * call.dtype.itemsize)
+        work = None
         for attempt in (0, 1):
             available, cap = device.available(self.limit)
-            if needed <= available:
-                try:
+            try:
+                work = 0 if key in _plans else device.fft_work_size(*key)
+                if planes + work <= available:
                     buffers = [cp.empty(shape, call.dtype) for _ in range(count)]
                     return buffers, self._plan(buffers[0])
-                except Exception as e:
-                    if not self._out_of_memory(e):
-                        raise
-                    buffers = None
+            except Exception as e:
+                if not self._out_of_memory(e):
+                    raise
+                buffers = None
             # Drop the kept plans (their work areas), then try again.
             if attempt == 0 and device.reclaim():
                 continue
             break
+        needed = f"more than {planes}" if work is None else planes + work
+        area = (
+            "a work area that cuFFT could not size"
+            if work is None
+            else f"{work} for the plan's work area"
+        )
         raise _DoesNotFit(
             f"a call on planes of {self.n0} x {self.n1} {call.dtype} needs {needed} "
-            f"bytes of device memory and a cuFFT plan, {available} bytes are "
-            f"available ({_runtime.limit_text(cap)})"
+            f"bytes of device memory and a cuFFT plan ({planes} for its planes, "
+            f"{area}), {available} bytes are available ({_runtime.limit_text(cap)})"
         )
 
     def _out_of_memory(self, error):

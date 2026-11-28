@@ -460,12 +460,12 @@ def test_the_options_of_bind_are_validated():
         (
             {"gpu_min_size": -1},
             ValueError,
-            "gpu_min_size=-1: expected a pixel count >= 0",
+            "gpu_min_size=-1: expected an integer >= 0",
         ),
         (
             {"gpu_min_size": 2.0},
             TypeError,
-            "gpu_min_size=2.0: expected a pixel count >= 0, not float",
+            "gpu_min_size=2.0: expected an integer >= 0, not float",
         ),
         (
             {"gpu_memory_limit": 0},
@@ -536,9 +536,81 @@ def test_gpu_memory_limit_caps_a_call(device, monkeypatch, paths):
     assert [path for path, _ in paths] == ["gpu", "routed"] * 2
     for _, fields in paths[1::2]:
         assert "bytes of device memory and a cuFFT plan" in fields["reason"]
-        assert "kernels['gpu_memory_limit']" in fields["reason"]
+        assert (
+            "the smaller of gpu_memory_limit and CuPy's pool limit" in fields["reason"]
+        )
     impl("fft", "ifft_uv_to_lm", "gpu", gpu_min_size=0)(planes[512].copy())
     assert paths[-1][0] == "gpu" and device.pool.get_limit() == pool_limit
+
+
+def _work_area(device, shape, dtype):
+    """The device memory that the work area of CuPy's plan of a plane takes
+    (as ``fft=gpu`` plans it), from a plan made and dropped here."""
+    from cupyx.scipy.fft import get_fft_plan
+
+    probe = device.cp.empty(shape, dtype)
+    plan = get_fft_plan(probe, axes=(0, 1))
+    size = 0 if plan.work_area is None else plan.work_area.mem.size
+    del plan, probe
+    device.pool.free_all_blocks()
+    return size
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize(
+    "shape", [(16, 16), (20, 14), (1024, 1024), (1025, 1025), (500, 500), (65538, 2)]
+)
+def test_the_work_area_is_sized_before_the_plan_is_made(device, dtype, shape):
+    """``Device.fft_work_size`` gives, without making a plan, the device memory
+    that the work area of the plan of ``Device.fft_plan`` takes from the pool:
+    0 for these powers of two, a pool-rounded size otherwise."""
+    with device.lock, device.cp.cuda.Device(device.id):
+        sized = device.fft_work_size(*shape, np.dtype(dtype))
+    assert sized == _work_area(device, shape, dtype)
+    if shape in ((16, 16), (1024, 1024)):
+        assert sized == 0
+
+
+def test_the_work_area_of_the_plan_counts_once_in_gpu_memory_limit(
+    device, monkeypatch, paths
+):
+    """``gpu_memory_limit`` bounds a call's buffers and the work area of its
+    cuFFT plan: a 1025 x 1025 complex128 plane, whose plan needs a work area
+    of about half its two buffers, runs on the CPU (the reference's bits, path
+    ``routed``, no plan made) when the limit holds the buffers but not the
+    work area, every call alike. With a limit that holds both, the plan that
+    the first call keeps is counted once: the later calls reuse it on the GPU
+    (none is dropped and made again)."""
+    monkeypatch.setattr(fft, "_plans", collections.OrderedDict())
+    monkeypatch.setattr(fft, "_warned", False)
+    made, make = [], _runtime.Device.fft_plan
+    monkeypatch.setattr(
+        _runtime.Device,
+        "fft_plan",
+        lambda self, a: made.append(a.shape) or make(self, a),
+    )
+    n, dtype = 1025, np.dtype(np.complex128)
+    work = _work_area(device, (n, n), dtype)
+    if work == 0:
+        pytest.skip("this cuFFT gives the plan of 1025 x 1025 no work area")
+    planes = 2 * (-(-n * n * dtype.itemsize // 512) * 512)  # two buffers: it rolls
+    used = device.pool.used_bytes()  # what the pool holds already (other plans)
+    x = _plane((n, n), dtype, "random", seed=17)
+    expected = REFERENCE["fft_lm_to_uv"](x.copy())
+    tight = fft.bind(
+        "fft_lm_to_uv", gpu_min_size=0, gpu_memory_limit=used + planes + work // 2
+    )
+    for _ in range(3):
+        assert tight(x.copy()).tobytes() == expected.tobytes()
+    assert [p for p, _ in paths] == ["routed"] * 3 and made == [] and not fft._plans
+    assert "for the plan's work area" in paths[0][1]["reason"]
+    enough = fft.bind(
+        "fft_lm_to_uv", gpu_min_size=0, gpu_memory_limit=used + planes + work
+    )
+    results = [enough(x.copy()) for _ in range(3)]
+    assert [p for p, _ in paths[3:]] == ["gpu"] * 3 and made == [(n, n)]
+    assert len({r.tobytes() for r in results}) == 1
+    assert max(r.max() for r in _ratios(results[0], expected.astype(LONG))) <= 2.0
 
 
 def _trace(tmp_path):
@@ -776,7 +848,10 @@ def test_the_prewarm_reports_a_plane_that_does_not_fit(device, run_python):
     assert done.returncode == 1, done.stderr
     prefix = "GPU prewarm failed: a call on planes of 64 x 64 complex64 needs 32768 "
     (line,) = (line for line in done.stderr.splitlines() if line.startswith(prefix))
-    assert "bytes of device memory and a cuFFT plan, 4096 bytes are available" in line
+    assert (
+        "bytes of device memory and a cuFFT plan (32768 for its planes, 0 for the "
+        "plan's work area), 4096 bytes are available"
+    ) in line
     assert "Traceback" not in done.stderr
 
 

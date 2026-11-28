@@ -1094,8 +1094,12 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.\n'
         "``fast`` and ``gpu`` give the reference's results bit for bit except\n"
         "``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the\n"
-        'string under ``"selection"`` with the options ``"gpu_min_size"``,\n'
-        '``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.'
+        'string under ``"selection"`` with the options ``"gpu_min_size"`` (the\n'
+        "size below which a ``gpu`` call runs on the CPU),\n"
+        '``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of\n'
+        "the device memory; a ``gpu`` call that does not fit in it or in the\n"
+        'free device memory runs on the CPU) and ``"trace"`` (a directory for\n'
+        "one JSON line per kernel call); see :mod:`astroviper._kernels`."
     ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'

@@ -34,6 +34,7 @@ plans) is registered with :func:`register_cache`, so that a call of another
 kernel that would not fit frees it first (:meth:`Device.reclaim`).
 """
 
+import ctypes
 import importlib.resources
 import importlib.util
 import logging
@@ -55,6 +56,9 @@ OPTIONS = ("--std=c++17", "--fmad=false")
 
 #: cuFFT's library in the NVIDIA wheels (CUDA 13).
 _CUFFT_LIBRARY = "libcufft.so.12"
+#: The unit in which CuPy's memory pool allocates (cupy.cuda.memory).
+POOL_UNIT = 512
+_WORK_SIZES_MAX = 256  # plan shapes whose work-area size a Device keeps
 
 _logger = logging.getLogger("astroviper.kernels")
 _lock = threading.Lock()
@@ -78,13 +82,13 @@ os.register_at_fork(after_in_child=_after_fork_in_child)
 def bind_options(gpu_min_size, gpu_memory_limit):
     """``(floor, limit)``: the options of a GPU module's ``bind``, validated.
 
-    ``gpu_min_size`` is ``None`` (the module's default) or a pixel count
-    ``>= 0`` (an int; ``TypeError`` for another type, ``ValueError`` for a
-    negative one). ``gpu_memory_limit`` is ``None`` or a limit as
+    ``gpu_min_size`` is ``None`` (the module's default) or an integer ``>= 0``
+    in the kernel's unit (``TypeError`` for another type, ``ValueError`` for
+    a negative one). ``gpu_memory_limit`` is ``None`` or a limit as
     ``kernels["gpu_memory_limit"]`` takes it; ``limit`` is what it sets, as
     :meth:`Device.available` takes it."""
     if gpu_min_size is not None:
-        expected = f"gpu_min_size={gpu_min_size!r}: expected a pixel count >= 0"
+        expected = f"gpu_min_size={gpu_min_size!r}: expected an integer >= 0"
         if type(gpu_min_size) is bool or not isinstance(gpu_min_size, int):
             raise TypeError(f"{expected}, not {type(gpu_min_size).__name__}")
         if gpu_min_size < 0:
@@ -94,13 +98,19 @@ def bind_options(gpu_min_size, gpu_memory_limit):
 
 
 def limit_text(cap):
-    """The words of a fit message for the cap of :meth:`Device.available`."""
-    if not cap:
-        return "no limit set by kernels['gpu_memory_limit'] or CuPy's pool"
+    """The words of a fit message for the cap of :meth:`Device.available`
+    (the option is named as both ``kernels`` and :func:`bind_options` take it)."""
+    if cap is None:
+        return "no limit set by gpu_memory_limit or CuPy's pool"
     return (
-        f"a limit of {cap} bytes, the smaller of kernels['gpu_memory_limit'] "
-        "and CuPy's pool limit"
+        f"a limit of {cap} bytes, the smaller of gpu_memory_limit and CuPy's pool limit"
     )
+
+
+def pool_bytes(nbytes):
+    """The device memory that CuPy's pool takes for an allocation of
+    ``nbytes``: rounded up to :data:`POOL_UNIT`."""
+    return -(-int(nbytes) // POOL_UNIT) * POOL_UNIT
 
 
 def register_cache(name, evict):
@@ -157,6 +167,8 @@ class Device:
         self.compile_s = {}
         self._modules = {}
         self._max_blocks = {}
+        self._work_sizes = {}  # (n0, n1, dtype) -> bytes: see fft_work_size()
+        self._get_size_many = None  # cuFFT's cufftGetSizeMany and its handles
 
     def module(self, name, name_expressions, cooperative=False):
         """The kernels ``name_expressions`` of ``cuda/<name>.cu``: a dict of
@@ -196,23 +208,25 @@ class Device:
 
     def available(self, limit=None):
         """``(bytes, cap)``: the device memory a call can still allocate and
-        the most the pool may hold for it (0: no cap).
+        the most the pool may hold for it (None: no cap).
 
         ``bytes`` is the device's free memory and the pool's free blocks,
         within ``cap`` less what the pool already holds, never negative.
         ``cap`` is the smaller of the pool's own limit and ``limit``, the
         call's (``None``, ``("bytes", n)`` or ``("fraction", f)`` of the
-        device's memory: see ``kernels["gpu_memory_limit"]``), ignoring
-        those that are unset. The pool's limit is only read, never set."""
+        device's memory, at least one byte: see
+        ``kernels["gpu_memory_limit"]``), ignoring those that are unset (the
+        pool's limit 0 is CuPy's "no limit"). The pool's limit is only read,
+        never set."""
         free, total = self.cp.cuda.runtime.memGetInfo()
         pool = self.pool
         available = free + pool.free_bytes()
-        cap = pool.get_limit()
+        cap = pool.get_limit() or None
         if limit is not None:
             kind, value = limit
-            option = value if kind == "bytes" else int(value * total)
-            cap = min(cap, option) if cap else option
-        if cap:
+            option = value if kind == "bytes" else max(1, int(value * total))
+            cap = option if cap is None else min(cap, option)
+        if cap is not None:
             available = min(available, cap - pool.used_bytes())
         return max(available, 0), cap
 
@@ -227,17 +241,14 @@ class Device:
         self.pool.free_all_blocks()
         return held
 
-    def fft_plan(self, array):
-        """A cuFFT plan of the complex 2-D transform of ``array``, a C-ordered
-        CuPy array of two axes, with its work area from the memory pool. CuPy's
-        cuFFT is loaded at the first plan: ``RuntimeError`` (as
+    def _cufft(self):
+        """CuPy's cuFFT module, loaded at the first use: ``RuntimeError`` (as
         :func:`check_cufft` raises it) when cuda.pathfinder cannot find it."""
         try:
             from cupy.cuda import cufft
-            from cupyx.scipy.fft import get_fft_plan
 
             self.fft_errors = (cufft.CuFFTError,)
-            return get_fft_plan(array, axes=(0, 1))
+            return cufft
         except (ImportError, RuntimeError) as e:
             # cuda.pathfinder's DynamicLibNotFoundError (a RuntimeError), which
             # CuPy's lazy import of cupy.cuda.cufft re-raises as an ImportError.
@@ -246,6 +257,77 @@ class Device:
             if pathfinder and isinstance(missing, pathfinder.DynamicLibNotFoundError):
                 raise _no_cufft(self.cp.__file__, missing) from e
             raise
+
+    def fft_plan(self, array):
+        """A cuFFT plan of the complex 2-D transform of ``array``, a C-ordered
+        CuPy array of two axes, with its work area from the memory pool. CuPy's
+        cuFFT is loaded at the first plan: ``RuntimeError`` (as
+        :func:`check_cufft` raises it) when cuda.pathfinder cannot find it."""
+        self._cufft()
+        from cupyx.scipy.fft import get_fft_plan
+
+        return get_fft_plan(array, axes=(0, 1))
+
+    def fft_work_size(self, n0, n1, dtype):
+        """The device memory that the work area of :meth:`fft_plan`'s plan of an
+        ``(n0, n1)`` plane of ``dtype`` (complex64 or complex128) takes from
+        the pool, in bytes (0 for most powers of two), found without making
+        the plan: cuFFT's ``cufftGetSizeMany`` with the layout of CuPy's plan
+        (a C-ordered plane, one batch), rounded up to :data:`POOL_UNIT`. Kept
+        per shape. A cuFFT error raises CuPy's ``CuFFTError``; cuFFT is
+        loaded as :meth:`fft_plan` loads it. Under :attr:`lock`."""
+        key = (int(n0), int(n1), str(dtype))
+        size = self._work_sizes.get(key)
+        if size is not None:
+            return size
+        cufft = self._cufft()
+        get_size, create, destroy = self._get_size_many or self._bind_get_size()
+        kind = cufft.CUFFT_C2C if key[2] == "complex64" else cufft.CUFFT_Z2Z
+        handle, work = ctypes.c_int(), ctypes.c_size_t(0)
+        cufft.check_result(create(ctypes.byref(handle)))
+        try:
+            n = (ctypes.c_int * 2)(key[0], key[1])
+            result = get_size(
+                handle, 2, n, n, 1, 1, n, 1, 1, kind, 1, ctypes.byref(work)
+            )
+        finally:
+            destroy(handle)
+        cufft.check_result(result)
+        if len(self._work_sizes) >= _WORK_SIZES_MAX:
+            self._work_sizes.clear()
+        size = self._work_sizes[key] = pool_bytes(work.value)
+        return size
+
+    def _bind_get_size(self):
+        """``(cufftGetSizeMany, cufftCreate, cufftDestroy)`` of the cuFFT that
+        CuPy loaded (cuda.pathfinder's, else the library's soname)."""
+        pathfinder = _pathfinder()
+        path = (
+            pathfinder.load_nvidia_dynamic_lib("cufft").abs_path
+            if pathfinder
+            else _CUFFT_LIBRARY
+        )
+        try:
+            library = ctypes.CDLL(path)
+            get_size, create = library.cufftGetSizeMany, library.cufftCreate
+            destroy = library.cufftDestroy
+        except (OSError, AttributeError) as e:
+            raise RuntimeError(f"cannot load cuFFT's cufftGetSizeMany: {e}") from e
+        ints = ctypes.POINTER(ctypes.c_int)
+        get_size.argtypes = [ctypes.c_int, ctypes.c_int, ints, ints, ctypes.c_int]
+        get_size.argtypes += [ctypes.c_int, ints, ctypes.c_int, ctypes.c_int]
+        get_size.argtypes += [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        create.argtypes, destroy.argtypes = (
+            [ctypes.POINTER(ctypes.c_int)],
+            [ctypes.c_int],
+        )
+        get_size.restype = create.restype = destroy.restype = ctypes.c_int
+        self._get_size_many = (get_size, create, destroy)
+        return self._get_size_many
 
     def max_blocks(self, kernel, threads):
         """The most blocks of ``threads`` threads of ``kernel`` that the device

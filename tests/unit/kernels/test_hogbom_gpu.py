@@ -30,10 +30,11 @@ both entries and both dtypes (the NaN-payload tests).
 * Failures: a forced watchdog abort and a failing launch raise RuntimeError,
   leave the plane they hit and the later ones unchanged, say how many planes
   they wrote, hold no device memory while the exception is kept, and the next
-  call is right; a call that does not fit in its ``gpu_memory_limit`` raises
-  RuntimeError having written nothing, and one that does not fit in the pool's
-  limit does so after dropping the cuFFT plans that ``fft=gpu`` keeps (a call
-  that fits once they are dropped runs on the GPU); without a device the
+  call is right; a call that does not fit in its ``gpu_memory_limit``, or
+  whose buffers the free device memory does not hold, runs on the CPU
+  (``hogbom=fast``, path ``routed``) having written nothing on the GPU, after
+  dropping the cuFFT plans that ``fft=gpu`` keeps (a call that fits once they
+  are dropped runs on the GPU); without a device the
   first GPU call raises RuntimeError and routed calls still run; in a process
   forked during a GPU call the GPU call raises RuntimeError at once; a missing
   kernel source raises RuntimeError; ``--check`` and the prewarm validate the
@@ -44,9 +45,11 @@ both entries and both dtypes (the NaN-payload tests).
 * Resources: launches stay short, and host memory within the inputs + 10 %.
 """
 
+import collections
 import importlib.resources
 import importlib.util
 import json
+import logging
 import os
 import re
 import socket
@@ -57,7 +60,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from astroviper._kernels import impl, resolve
+from astroviper._kernels import _switch, impl, resolve
 from astroviper._kernels.__main__ import main as check_main
 from astroviper._kernels.gpu import _runtime, fft, hogbom, prewarm
 from tests.unit.kernels.test_hogbom_fast import (
@@ -547,12 +550,12 @@ def test_the_options_of_bind_are_validated():
         (
             {"gpu_min_size": -1},
             ValueError,
-            "gpu_min_size=-1: expected a pixel count >= 0",
+            "gpu_min_size=-1: expected an integer >= 0",
         ),
         (
             {"gpu_min_size": "0"},
             TypeError,
-            "gpu_min_size='0': expected a pixel count >= 0, not str",
+            "gpu_min_size='0': expected an integer >= 0, not str",
         ),
         (
             {"gpu_memory_limit": -1},
@@ -594,26 +597,81 @@ def test_gpu_min_size_sets_the_floor_of_a_call(device, monkeypatch, entry):
 
 def test_the_call_limit_caps_what_the_pool_may_hold(device):
     """``Device.available(limit)``: the smaller of the pool's own limit and
-    the call's, which is only read."""
+    the call's, which is only read; a percentage is at least one byte."""
     pool = device.pool
     pool_limit = pool.get_limit()
     _, total = device.cp.cuda.runtime.memGetInfo()
-    assert device.available()[1] == pool_limit
+    assert device.available()[1] == (pool_limit or None)
     assert device.available(("bytes", 4096))[1] == 4096
     assert device.available(("bytes", total))[1] == min(pool_limit or total, total)
     half = int(0.5 * total)
     assert device.available(("fraction", 0.5))[1] == min(pool_limit or half, half)
     available, cap = device.available(("bytes", 1))
     assert cap == 1 and available == max(0, 1 - pool.used_bytes())
+    assert device.available(("fraction", 1e-15))[1] == 1
     assert pool.get_limit() == pool_limit
 
 
-def test_gpu_memory_limit_caps_a_call(device):
-    """A call whose device buffers do not fit in its ``gpu_memory_limit``
-    raises RuntimeError having written nothing: 1 MiB, as a byte count and as
-    a percentage of the device's memory, holds the call of 32 x 32 planes but
-    not that of 256 x 256 planes. Without the option it runs; the pool's own
-    limit never changes."""
+class _StubPool:
+    def __init__(self, limit, used=0, free=0):
+        self.limit, self.used, self.free = limit, used, free
+
+    def get_limit(self):
+        return self.limit
+
+    def used_bytes(self):
+        return self.used
+
+    def free_bytes(self):
+        return self.free
+
+
+def _stub_device(pool_limit, used=0, free=24 * 2**30, total=24 * 2**30):
+    """A stand-in for ``Device`` with ``available`` alone: a device of
+    ``total`` bytes, ``free`` of them free, and a pool (no GPU needed)."""
+    stub = type("StubDevice", (), {"available": _runtime.Device.available})()
+    runtime = type("Runtime", (), {"memGetInfo": staticmethod(lambda: (free, total))})
+    stub.cp = type("CuPy", (), {"cuda": type("Cuda", (), {"runtime": runtime})})
+    stub.pool = _StubPool(pool_limit, used)
+    return stub
+
+
+@pytest.mark.parametrize("pool_limit", [0, 6 * 2**30], ids=["no pool limit", "6 GiB"])
+def test_a_percentage_below_one_byte_is_the_strictest_limit(pool_limit):
+    """A ``gpu_memory_limit`` percentage whose bytes round down to 0 caps the
+    call at one byte, never lifts the cap (``None`` alone means no limit),
+    and keeps the pool's own limit in the decision."""
+    device = _stub_device(pool_limit)
+    total = 24 * 2**30
+    limit = _switch.memory_limit("0.000000001%", "gpu_memory_limit")
+    assert limit[0] == "fraction" and int(limit[1] * total) == 0
+    assert device.available(limit) == (1, 1)
+    assert device.available(("fraction", 0.01)) == (int(0.01 * total),) * 2
+    assert device.available(None) == (
+        (total, None) if pool_limit == 0 else (pool_limit, pool_limit)
+    )
+    assert _runtime.limit_text(None).startswith("no limit set by gpu_memory_limit")
+    assert _runtime.limit_text(1).startswith("a limit of 1 bytes")
+
+
+def _reported(monkeypatch):
+    """The paths ``hogbom=gpu`` reports, as (path, fields) in call order."""
+    reported = []
+    monkeypatch.setattr(
+        hogbom, "report_path", lambda kernel, path, **f: reported.append((path, f))
+    )
+    return reported
+
+
+def test_gpu_memory_limit_caps_a_call(device, monkeypatch, caplog):
+    """A call whose device buffers do not fit in its ``gpu_memory_limit`` runs
+    on the CPU (``hogbom=fast``, the reference's bits), decided before the GPU
+    writes anything, with path ``routed`` and the reason, logged once: 1 MiB,
+    as a byte count and as a percentage of the device's memory, holds the call
+    of 32 x 32 planes but not that of 256 x 256 planes. Without the option it
+    runs on the GPU; the pool's own limit never changes."""
+    monkeypatch.setattr(hogbom, "_warned_fit", False, raising=False)
+    reported, runs = _reported(monkeypatch), _counting(monkeypatch)
     pool_limit = device.pool.get_limit()
     _, total = device.cp.cuda.runtime.memGetInfo()
     small = _case(32, 32, np.float64, planes=(1, 1, 2), niter=20, seed=63)
@@ -633,18 +691,66 @@ def test_gpu_memory_limit_caps_a_call(device):
             "clean_cube",
         ),
     ]
-    for bound in limited:
-        _assert_same(_run(REFERENCE["clean_cube"], small), _run(bound, small))
-        residual, model = large["residual"].copy(), large["model"].copy()
-        with pytest.raises(RuntimeError, match="hogbom=gpu: the call needs") as raised:
-            bound(residual, large["psf"], model, **large["kwargs"])
-        assert "the smaller of kernels['gpu_memory_limit']" in str(raised.value)
-        assert np.array_equal(_bits(residual), _bits(large["residual"]))
-        assert np.array_equal(_bits(model), _bits(large["model"]))
-        assert device.pool.get_limit() == pool_limit
+    expected = {"small": _run(REFERENCE["clean_cube"], small)}
+    expected["large"] = _run(REFERENCE["clean_cube"], large)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for bound in limited:
+            count = len(runs)
+            _assert_same(expected["small"], _run(bound, small))
+            assert reported[-1][0] == "gpu"
+            _assert_same(expected["large"], _run(bound, large))
+            path, fields = reported[-1]
+            assert path == "routed", reported
+            assert fields["reason"].startswith("hogbom=gpu: the call needs ")
+            assert (
+                "the smaller of gpu_memory_limit and CuPy's pool limit"
+                in (fields["reason"])
+            )
+            assert len(runs) == count + 2  # both tried the GPU's fit
+            assert device.pool.get_limit() == pool_limit
+    logged = [r for r in caplog.records if "the CPU runs such calls" in r.getMessage()]
+    assert len(logged) == 1
     unlimited = impl("hogbom", "clean_cube", "gpu", gpu_min_size=0)
-    _assert_same(_run(REFERENCE["clean_cube"], large), _run(unlimited, large))
-    assert device.pool.get_limit() == pool_limit
+    _assert_same(expected["large"], _run(unlimited, large))
+    assert reported[-1][0] == "gpu" and device.pool.get_limit() == pool_limit
+
+
+def _out_of_memory(cp):
+    """CuPy's ``OutOfMemoryError`` of an allocation."""
+    for args in ((512, 0, 0), (512, 0)):
+        try:
+            return cp.cuda.memory.OutOfMemoryError(*args)
+        except TypeError:
+            continue
+    pytest.skip("cannot make CuPy's OutOfMemoryError")
+
+
+def test_buffers_that_the_free_device_memory_does_not_hold_run_on_the_cpu(
+    device, monkeypatch
+):
+    """An allocation that runs out of device memory after the fit check (CuPy's
+    ``OutOfMemoryError`` at a buffer) is a call that does not fit: the kept
+    cuFFT plans are dropped and the buffers tried again, and when that fails
+    too ``hogbom=fast`` runs the call (path ``routed``), which the GPU has not
+    changed: the reference's bits."""
+    reported = _reported(monkeypatch)
+    case = _case(32, 32, np.float64, planes=(1, 1, 2), niter=20, seed=64)
+    expected = _run(REFERENCE["clean_cube"], case)
+    plans = collections.OrderedDict(kept=None)  # one kept cuFFT plan, to drop
+    monkeypatch.setattr(fft, "_plans", plans)
+    cp, attempts = device.cp, []
+
+    def failing(*args, **kwargs):
+        attempts.append(args)
+        raise _out_of_memory(cp)
+
+    monkeypatch.setattr(cp, "empty", failing)
+    actual = _run(GPU["clean_cube"], case)
+    monkeypatch.undo()
+    _assert_same(expected, actual)
+    assert len(attempts) == 2 and not plans  # before and after dropping the plan
+    path, fields = reported[-1]
+    assert path == "routed" and "hogbom=gpu: the call needs" in fields["reason"]
 
 
 def test_the_prewarm_takes_a_kernels_value(device, capsys):

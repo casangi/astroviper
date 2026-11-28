@@ -844,11 +844,11 @@ def test_the_real_gpu_modules_take_their_options(fresh):
                 impl(kernel, entry, "gpu", isa="best")
             with pytest.raises(ValueError) as raised:
                 impl(kernel, entry, "gpu", gpu_min_size=-1)
-            assert str(raised.value) == "gpu_min_size=-1: expected a pixel count >= 0"
+            assert str(raised.value) == "gpu_min_size=-1: expected an integer >= 0"
             with pytest.raises(TypeError) as raised:
                 impl(kernel, entry, "gpu", gpu_min_size=True)
             assert str(raised.value) == (
-                "gpu_min_size=True: expected a pixel count >= 0, not bool"
+                "gpu_min_size=True: expected an integer >= 0, not bool"
             )
             with pytest.raises(ValueError) as raised:
                 impl(kernel, entry, "gpu", gpu_memory_limit="4GiB")

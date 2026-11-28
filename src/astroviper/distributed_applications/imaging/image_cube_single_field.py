@@ -889,8 +889,12 @@ def image_cube_single_field(
         ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
         ``fast`` and ``gpu`` give the reference's results bit for bit except
         ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
-        string under ``"selection"`` with the options ``"gpu_min_size"``,
-        ``"gpu_memory_limit"`` and ``"trace"``; see :mod:`astroviper._kernels`.
+        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
+        size below which a ``gpu`` call runs on the CPU),
+        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
+        the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.

@@ -63,16 +63,18 @@ default, any other key is refused, and the dict is never modified:
 ``"gpu_memory_limit"`` (int, str or None, default None)
     The most device memory a ``gpu`` call may use, counting what CuPy's memory
     pool of the process already holds: a byte count ``> 0`` or ``"<p>%"``
-    (``0 < p <= 100``) of the device's memory. A call whose estimate does not
-    fit, once the cuFFT plans that ``fft=gpu`` keeps are dropped, runs on the
-    CPU (``fft``) or raises ``RuntimeError`` having written nothing
-    (``hogbom``). CuPy's own pool limit, when set, applies as well; the
-    pool's limit itself is never changed, so other CuPy code of the process
-    is not limited by this option. None: no limit beyond CuPy's.
+    (``0 < p <= 100``) of the device's memory (at least one byte). A call
+    whose device memory does not fit in it or in the free device memory,
+    once the cuFFT plans that ``fft=gpu`` keeps are dropped, runs on the CPU,
+    decided before it writes anything: ``fft`` with the reference, counting
+    the work area of the call's cuFFT plan; ``hogbom`` with ``hogbom=fast``.
+    CuPy's own pool limit, when set, applies as well; the pool's limit itself
+    is never changed, so other CuPy code of the process is not limited by
+    this option. None: no limit beyond CuPy's.
 ``"trace"`` (str or None, default None)
     A directory: each call appends one JSON line to
     ``<trace>/kernels-<host>-<pid>.jsonl`` (see below). The directory is made
-    at the first write.
+    by :func:`check` (and so by ``config_check``) or at the first write.
 
 Invalid values raise ``TypeError`` (a wrong type) or ``ValueError`` (a wrong
 value) whose message names ``kernels``, the token or the key, and the valid
@@ -84,13 +86,13 @@ a JSON object) runs :func:`check`.
 With ``hogbom=fast`` a call may put several threads on one plane, where the
 reference ``clean_cube`` runs one per plane, and it never starts more threads
 than the CPUs it may run on. ``hogbom=gpu`` (CuPy, see ``_kernels.gpu.hogbom``)
-runs the calls below its ``gpu_min_size`` with ``hogbom=fast`` (the reference
-when that is not built), and a call that fails on the GPU may have cleaned its
-first planes. ``fft=gpu`` (CuPy's cuFFT, see ``_kernels.gpu.fft``) runs on
-the CPU, with the reference, the calls below its ``gpu_min_size`` or that do
-not fit in device memory. It keeps the cuFFT plans of its last plane shapes on
-the device, which a GPU call (of either kernel) that would not fit otherwise
-drops first.
+runs the calls below its ``gpu_min_size`` or that do not fit in device memory
+with ``hogbom=fast`` (the reference when that is not built), and a call that
+fails on the GPU may have cleaned its first planes. ``fft=gpu`` (CuPy's
+cuFFT, see ``_kernels.gpu.fft``) runs on the CPU, with the reference, the
+calls below its ``gpu_min_size`` or that do not fit in device memory. It keeps
+the cuFFT plans of its last plane shapes on the device, which a GPU call (of
+either kernel) that would not fit otherwise drops first.
 
 The trace
 ---------

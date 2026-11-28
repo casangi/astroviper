@@ -49,10 +49,15 @@ Each call takes one path, reported to the kernel switch for its trace line:
     :func:`bind`, ``kernels["gpu_min_size"]["hogbom"]``; default
     ``DEFAULT_MIN_SIZE``), the calls whose
     planes the GPU cannot clean in short launches (see ``_iteration_ms``),
-    whatever the floor, and every call the GPU entries do not take as given:
-    an argument of another type than the production callers pass (an array
-    subclass, a scalar that is not a Python or NumPy number, a clean box that
-    is not a tuple), and the calls ``hogbom=fast`` declines.
+    whatever the floor, the calls whose device buffers do not fit in the
+    device memory that is free and that its ``gpu_memory_limit`` (and CuPy's
+    pool limit) allows, once the cuFFT plans that ``fft=gpu`` keeps are
+    dropped (decided before the call writes anything; the trace line has
+    ``reason``, and the first such call is logged), and every call the GPU
+    entries do not take as given: an argument of another type than the
+    production callers pass (an array subclass, a scalar that is not a Python
+    or NumPy number, a clean box that is not a tuple), and the calls
+    ``hogbom=fast`` declines.
 ``"declined"``
     The reference ran it, because ``hogbom=fast`` declined it (every call that
     the reference binding would not run exactly as given, so that its
@@ -70,11 +75,8 @@ GPU.
 
 Errors are not retried on the CPU. ``RuntimeError``, raised before the call
 writes anything: CuPy or a CUDA device is missing (at the first call that
-needs them), the process was forked after its parent had opened the device,
-or the call needs more device memory than is free or than its
-``gpu_memory_limit`` (and CuPy's pool limit) allows once the cuFFT plans that
-``fft=gpu`` keeps are dropped (see ``_runtime``).
-``RuntimeError`` too when a launch fails or the
+needs them), or the process was forked after its parent had opened the
+device. ``RuntimeError`` too when a launch fails or the
 watchdog aborts it: the planes before that plane are cleaned and written,
 that plane and the later ones are as they were, and the device stays usable
 for the next call (the kernel ends normally). Whatever a call raises once its
@@ -208,8 +210,8 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
     gpu_memory_limit : int, str or None
         The most device memory a call may use, as
         ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
-        ``"<p>%"`` of the device's memory); a call that does not fit raises
-        ``RuntimeError`` having written nothing. None: no limit but CuPy's.
+        ``"<p>%"`` of the device's memory); a call whose buffers do not fit
+        runs on the CPU (``hogbom=fast``). None: no limit but CuPy's.
 
     Returns
     -------
@@ -250,6 +252,11 @@ def check_environment():
     _runtime.check_environment()
 
 
+class _DoesNotFit(RuntimeError):
+    """The call's device buffers do not fit in device memory (raised before
+    the call writes anything)."""
+
+
 def _call(entry, floor, limit, args, kwargs):
     """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
     device memory limit of :func:`bind`."""
@@ -259,15 +266,37 @@ def _call(entry, floor, limit, args, kwargs):
         return _on_cpu(entry, args, kwargs)
     stats = {}
     try:
-        return _run(call, stats, limit)
-    finally:
-        report_path(
-            "hogbom",
-            GPU,
-            init_s=stats.get("open_s", 0.0) + stats.get("module_s", 0.0),
-            device_s=stats.get("device_s"),
-            versions=stats.get("versions"),
-        )
+        result = _run(call, stats, limit)
+    except _DoesNotFit as e:  # nothing is written yet: the CPU runs the call
+        reason = str(e)
+    except BaseException:
+        _report_gpu(stats)
+        raise
+    else:
+        _report_gpu(stats)
+        return result
+    _log_once(f"{reason}; the CPU runs such calls")
+    return _on_cpu(entry, args, kwargs, reason=reason)
+
+
+def _report_gpu(stats):
+    report_path(
+        "hogbom",
+        GPU,
+        init_s=stats.get("open_s", 0.0) + stats.get("module_s", 0.0),
+        device_s=stats.get("device_s"),
+        versions=stats.get("versions"),
+    )
+
+
+_warned_fit = False  # whether a call that does not fit in device memory was logged
+
+
+def _log_once(message):
+    global _warned_fit
+    if not _warned_fit:
+        _warned_fit = True
+        _logger.warning(message)
 
 
 def _iteration_ms(ny, nx, strips_per_block=1):
@@ -307,10 +336,12 @@ def _on_gpu(call, floor):
 _warned = False  # whether _on_cpu logged that the fast module is missing
 
 
-def _on_cpu(entry, args, kwargs):
+def _on_cpu(entry, args, kwargs, reason=None):
     """The call run by ``hogbom=fast`` (which runs the reference for the calls
-    it declines), or by the reference when the fast module is not built."""
+    it declines), or by the reference when the fast module is not built.
+    ``reason``, when given, joins the trace line."""
     global _warned
+    fields = {} if reason is None else {"reason": reason}
     try:
         function = impl("hogbom", entry, "fast")
     except ImportError as e:
@@ -319,9 +350,9 @@ def _on_cpu(entry, args, kwargs):
             _logger.warning(
                 "hogbom=gpu: %s; the reference runs the calls the GPU does not", e
             )
-        report_path("hogbom", DECLINED)
+        report_path("hogbom", DECLINED, **fields)
         return impl("hogbom", entry, "ref")(*args, **kwargs)
-    report_path("hogbom", ROUTED)
+    report_path("hogbom", ROUTED, **fields)
     return function(*args, **kwargs)
 
 
@@ -674,19 +705,25 @@ class _Cleaner:
             -(-int(np.prod(s)) * np.dtype(d).itemsize // 512) * 512
             for s, d in sizes.values()
         )
-        available, cap = self.device.available(self.limit)
-        # What other GPU kernels keep between calls (fft=gpu's cuFFT plans)
-        # gives way to a call that would not fit otherwise.
-        if needed > available and self.device.reclaim():
-            available, cap = self.device.available(self.limit)
         self.stats["device_bytes"] = needed
-        if needed > available:
-            raise RuntimeError(
-                f"hogbom=gpu: the call needs {needed} bytes of device memory, "
-                f"{available} are available ({_runtime.limit_text(cap)}; "
-                f"{item * n} per image plane)"
-            )
-        self.buffers = {k: cp.empty(s, d) for k, (s, d) in sizes.items()}
+        for attempt in (0, 1):
+            available, cap = self.device.available(self.limit)
+            if needed <= available:
+                try:
+                    self.buffers = {k: cp.empty(s, d) for k, (s, d) in sizes.items()}
+                    return
+                except cp.cuda.memory.OutOfMemoryError:
+                    pass  # the device's free memory ran out: as not fitting
+            # What other GPU kernels keep between calls (fft=gpu's cuFFT plans)
+            # gives way to a call that would not fit otherwise.
+            if attempt == 0 and self.device.reclaim():
+                continue
+            break
+        raise _DoesNotFit(
+            f"hogbom=gpu: the call needs {needed} bytes of device memory, "
+            f"{available} are available ({_runtime.limit_text(cap)}; "
+            f"{item * n} per image plane)"
+        )
 
     def _planes(self):
         call, b = self.call, self.buffers
