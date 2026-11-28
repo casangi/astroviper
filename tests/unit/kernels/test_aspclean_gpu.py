@@ -95,7 +95,15 @@ Hogbom runs on the device), with the floor at 0:
 * T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
   cause, the prewarm's default set (P8) and its cube on the device (the
   unset identity and the absence of a CuPy import are in
-  ``test_unset_identity`` and ``test_no_cupy_import``).
+  ``test_unset_identity`` and ``test_no_cupy_import``);
+* stage 2 (DESIGN §6, T16-T17 in part): the D2 slot sizes of every placed
+  pass, both dtypes; the residency of the residual; whole calls, cubes and two
+  planes in two slots at each ``_place`` (host, each pass alone, all) give the
+  reference's bytes, and the passes placed that a scene runs ran on the
+  device, only they; whole calls whose switch tests read the bounding-box sum
+  while a device search keeps the residual on the device make it exact from
+  the device's rows (``lazy_sums``). The pass differentials are in
+  ``test_aspclean_gpu_passes.py``.
 
 T10, a node task in a spawned Dask worker, is ``test_aspclean_gpu_dask.py``.
 """
@@ -861,7 +869,7 @@ def _grid_arena(nx, ny, forward, backward, lines, blocks, shared):
     return total, uses_work
 
 
-def _d2(ny, nx, passes, blocks, shared):
+def _d2(ny, nx, passes, blocks, shared, itemsize=8):
     """DESIGN §10's D2 terms of the placed passes, as this step lays them out:
     psf: the padded half spectrum psfXfrPad 16 hp py, and an arena of the PSF
     (8 N), the padded grid (8 px py), the work spectrum (the FFT ping-pong's
@@ -895,6 +903,46 @@ def _d2(ny, nx, passes, blocks, shared):
         )
         sizes["scale_masks"] = 4 * n
         arena = max(arena, masks)
+    for p in ("search", "noise"):
+        if p not in passes:
+            continue
+        # the residual's convolutions with the scales: double(residual) for float32 (8 N), F and P, the work
+        # spectrum, the inverse's rows (8 N), the 1-D spectra of 4 scales; the search's row extrema (48 bytes for
+        # each of the 4 scales' ny rows: it reads the scale masks, 4 N bytes, too), the noise's sample indices and
+        # values (8 + 8 bytes for each of 4 scales' samples, at most ceil(N / stride) with estimateScaleNoise's
+        # stride max(1, N // 400000))
+        hx = nx // 2 + 1
+        grid, uses_work = _grid_arena(nx, ny, True, True, ny, blocks, shared)
+        scales = grid + (_take(8 * n) if itemsize == 4 else 0) + 2 * _take(16 * hx * ny)
+        scales += _take(16 * hx * ny) if uses_work else 0
+        scales += _take(8 * n) + _take(16 * hx * 4) + _take(16 * ny * 4)
+        if p == "search":
+            scales += _take(48 * 4 * ny)
+            sizes["scale_masks"] = 4 * n
+        else:
+            samples = 4 * -(-n // max(1, n // 400000))
+            scales += _take(8 * samples) + _take(8 * samples)
+        arena = max(arena, scales)
+    if "scale_update" in passes:
+        # the padded grid's backward (the rows j < ny): P, the work spectrum, the inverse's rows (8 px ny), the
+        # component's 1-D inputs X (16 hp), ay (16 py), gy (8 ny), rx (8 nx); the model's device copy (b N) and the
+        # padded PSF spectrum it reads (16 hp py)
+        px, py = gpu_asp.dev()._stage2_sizes(np.float64, ny, nx)["grids"][
+            "scale_update"
+        ][::-1]
+        hp = px // 2 + 1
+        grid, uses_work = _grid_arena(px, py, False, True, ny, blocks, shared)
+        update = grid + _take(16 * hp * py) + (_take(16 * hp * py) if uses_work else 0)
+        update += (
+            _take(8 * px * ny)
+            + _take(16 * hp)
+            + _take(16 * py)
+            + _take(8 * ny)
+            + _take(8 * nx)
+        )
+        sizes["model"] = itemsize * n
+        sizes["psf_xfr"] = 16 * hp * py
+        arena = max(arena, update)
     if arena:
         sizes["arena"] = arena
     return sizes
@@ -911,11 +959,16 @@ def test_the_slot_sizes_are_d2(shape):
     blocks, shared = 410, 101376
     d1 = gpu_asp.slot_sizes(np.float64, ny, nx)
     assert gpu_asp.slot_sizes(np.float64, ny, nx, passes=()) == d1
-    for passes in (("psf",), ("masks",), ("psf", "masks")):
-        sizes = gpu_asp.slot_sizes(
-            np.float64, ny, nx, passes=passes, row_blocks=blocks, shared_bytes=shared
-        )
-        assert sizes == d1 | _d2(ny, nx, passes, blocks, shared), passes
+    combinations = [(p,) for p in gpu_asp.PASSES]
+    combinations += [("psf", "masks"), ("search", "scale_update"), gpu_asp.PASSES]
+    for dtype in (np.float64, np.float32):
+        d1 = gpu_asp.slot_sizes(dtype, ny, nx)
+        for passes in combinations:
+            sizes = gpu_asp.slot_sizes(
+                dtype, ny, nx, passes=passes, row_blocks=blocks, shared_bytes=shared
+            )
+            expected = _d2(ny, nx, passes, blocks, shared, np.dtype(dtype).itemsize)
+            assert sizes == d1 | expected, (dtype, passes)
     both = gpu_asp.slot_sizes(
         np.float32, ny, nx, passes=gpu_asp.PASSES, row_blocks=blocks
     )
@@ -1797,7 +1850,15 @@ def test_misaligned_arrays_on_the_device(gpu, entry):
 # ---------------------------------------------------------------- stage 2: the passes at each place
 #: The places of stage 2's passes (bind's _place) and the passes each puts on
 #: the device.
-PLACES = {"host": set(), "psf": {"psf"}, "masks": {"masks"}, "all": {"psf", "masks"}}
+PLACES = {
+    "host": set(),
+    "psf": {"psf"},
+    "masks": {"masks"},
+    "noise": {"noise"},
+    "search": {"search"},
+    "scale_update": {"scale_update"},
+    "all": set(gpu_asp.PASSES),
+}
 
 
 def _fast_scene(name, base, dtype=np.float64):
@@ -1819,68 +1880,137 @@ def _t6_scene(n, mask, base, long_runs, dtype, max_iter):
     return inputs, options
 
 
+def _lazy_scene(n, base):
+    inputs, _ = _scene(n, "edge_box", 150, seed=1)
+    options = (KERNEL if base == "kernel" else PRODUCTION) | {
+        "asp_no_change_tolerance": 0.5
+    }
+    return inputs, options
+
+
+#: The passes of each kind of scene (measured: dev probe scene_passes.py at
+#: "all"): every plane runs the setup passes and searches of every scale; the
+#: residual components and the significance estimate the noise; a call with a
+#: scale component updates on the padded grid.
+SETUP = frozenset({"psf", "masks", "search"})
+SCALE = SETUP | {"scale_update"}
 #: name -> (the call's inputs and options, its thread counts, whether its
-#: planes run device steps): L5's T6 scenes (point skies with long Hogbom runs)
-#: and the fast suite's (two boxes, a taper, holes in a tight mask), 128^2 to
-#: 384^2, the kernel's options and production's, both dtypes.
+#: planes run device steps, the passes its planes run): L5's T6 scenes (point
+#: skies with long Hogbom runs) and the fast suite's (two boxes, a taper, holes
+#: in a tight mask), 128^2 to 384^2, the kernel's options and production's,
+#: both dtypes.
 PLACE_SCENES = {
     "t6_128_edge_box_kernel": (
         lambda: _t6_scene(128, "edge_box", "kernel", "fused", np.float64, 200),
         (1, 2, 6),
         True,
+        SCALE,
     ),
     "t6_256_disk_production_f32": (
         lambda: _t6_scene(256, "disk", "production", "fused", np.float32, 120),
         (1, 6),
         True,
+        SCALE | {"noise"},
     ),
     "t6_384_disk_kernel": (
         lambda: _t6_scene(384, "disk", "kernel", "fused", np.float64, 200),
         (2,),
         True,
+        SCALE,
     ),
     "t6_160_none_production_no_change": (
         lambda: _t6_scene(160, "none", "production", "no_change", np.float64, 120),
         (1, 6),
         True,
+        SCALE | {"noise"},
     ),
-    "fast_two_boxes_coral": (lambda: _fast_scene("two_boxes", "coral"), (1, 6), False),
-    "fast_taper_coral": (lambda: _fast_scene("taper", "coral"), (2,), False),
+    "fast_two_boxes_coral": (
+        lambda: _fast_scene("two_boxes", "coral"),
+        (1, 6),
+        False,
+        SETUP | {"noise"},
+    ),
+    "fast_taper_coral": (
+        lambda: _fast_scene("taper", "coral"),
+        (2,),
+        False,
+        SCALE | {"noise"},
+    ),
     "fast_holes_kernel_f32": (
         lambda: _fast_scene("holes", "kernel", np.float32),
         (1, 6),
         False,
+        SCALE,
+    ),
+    # a search on the device after a Hogbom run (the residual stays there), then the no-change switch's runlong
+    # test: the bounding-box sum is made from the device's rows (dev probe lazy_scan.py)
+    "lazy_128_edge_box_kernel": (
+        lambda: _t6_scene(128, "edge_box", "kernel", "no_change", np.float64, 150),
+        (1, 6),
+        True,
+        SCALE,
+    ),
+    "lazy_192_edge_box_production": (
+        lambda: _lazy_scene(192, "production"),
+        (1, 2),
+        True,
+        SCALE | {"noise"},
     ),
 }
+#: The scenes whose call at "all" makes a bounding-box sum exact from the
+#: device's rows (lazy_sums > 0).
+LAZY_SCENES = ("lazy_128_edge_box_kernel", "lazy_192_edge_box_production")
 
 
-def _assert_passes(runs, place):
-    """Each call's trace: the passes the place puts on the device ran there
-    (and only they), and its path is "gpu" when a pass or a step ran."""
+def _assert_passes(runs, place, exercises=frozenset(gpu_asp.PASSES)):
+    """Each call's trace: the passes the place puts on the device that the
+    call's planes run (``exercises``: a call without the residual components or
+    the significance has no noise, one without a scale component no scale
+    update) ran there, and only they; its path is "gpu" when a pass or a step
+    ran; bounding-box sums are made exact from the device's rows only where a
+    device search keeps the residual there (after device steps or a device
+    scale update)."""
     for r in runs:
         passes = r["device_passes"]
-        assert set(passes) == PLACES[place], (place, r)
+        assert set(passes) == PLACES[place] & set(exercises), (place, r)
         assert all(count > 0 for count in passes.values()), r
         ran = bool(passes) or r["device_iterations"] > 0
         assert r["path"] == ("gpu" if ran else "routed"), r
         assert r["upload_bytes"] >= 0 and r["download_bytes"] >= 0
         assert r["pass_s"] >= 0.0 and (r["pass_s"] > 0.0) == bool(passes)
+        assert r["lazy_sums"] == 0 or "search" in passes, r
 
 
 @pytest.mark.parametrize("place", list(PLACES))
 @pytest.mark.parametrize("scene", list(PLACE_SCENES))
 def test_whole_calls_at_each_place(gpu, scene, place):
-    """T16-T17 (step 1's passes): asp=gpu's whole call at each place of the
-    setup passes gives the reference's and asp=fast's bytes (the digests of
+    """T16-T17 (steps 1 and 2): asp=gpu's whole call at each place of the
+    stage-2 passes gives the reference's and asp=fast's bytes (the digests of
     the residual, the model and every value of the result), at 1 to 6
-    threads; the passes placed ran on the device (device_passes > 0), none at
-    "host" ({})."""
-    build, threads, device_run = PLACE_SCENES[scene]
+    threads; the passes placed that the scene runs ran on the device
+    (device_passes > 0), and only they; none at "host" ({})."""
+    build, threads, device_run, exercises = PLACE_SCENES[scene]
     inputs, options = build()
     _, runs = _check_gpu(
         gpu, inputs, threads=threads, device_run=device_run, place=place, **options
     )
-    _assert_passes(runs, place)
+    _assert_passes(runs, place, exercises)
+
+
+@pytest.mark.parametrize("scene", LAZY_SCENES)
+def test_lazy_sums_in_whole_calls(gpu, scene):
+    """DESIGN §6.2's lazy exact sum in a whole call: with every pass on the
+    device, a search keeps the residual on the device after a Hogbom run, and
+    the next switch's runlong test reads the bounding-box sum, made exact from
+    the device's rows; the call gives the reference's and asp=fast's bytes at
+    every thread count. At "host" the stage-1 residual comes back for that
+    search instead, and no sum is made from the device's rows."""
+    build, threads, _, _ = PLACE_SCENES[scene]
+    inputs, options = build()
+    for place, lazy in (("all", True), ("host", False)):
+        _, runs = _check_gpu(gpu, inputs, threads=threads, place=place, **options)
+        for r in runs:
+            assert (r["lazy_sums"] > 0) == lazy, (place, r)
 
 
 @pytest.mark.parametrize("place", list(PLACES))
@@ -1897,9 +2027,10 @@ def test_cubes_at_each_place(gpu, broadcast, place):
         place=place,
         **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
     )
-    _assert_passes(runs, place)
+    _assert_passes(runs, place, SCALE)  # measured: cube_passes.py
     for r in runs:
-        assert all(count == 3 for count in r["device_passes"].values()), r
+        setup = {p: c for p, c in r["device_passes"].items() if p in ("psf", "masks")}
+        assert all(count == 3 for count in setup.values()), r  # once per plane
 
 
 @pytest.mark.parametrize("place", list(PLACES))
@@ -1915,9 +2046,10 @@ def test_two_planes_with_slots_at_each_place(gpu, place):
         place=place,
         **(PRODUCTION_CUBE | {"asp_fused_threshold": fused}),
     )
-    _assert_passes(runs, place)
+    _assert_passes(runs, place, SCALE | {"noise"})  # measured: cube_passes.py
     assert runs[0]["slots"] == 2 and runs[0]["device_planes"] == 2
-    assert all(count == 2 for count in runs[0]["device_passes"].values())
+    setup = {p: c for p, c in runs[0]["device_passes"].items() if p in ("psf", "masks")}
+    assert all(count == 2 for count in setup.values())
 
 
 def test_a_plane_without_a_budget_runs_no_pass(gpu):
@@ -1934,7 +2066,8 @@ def test_a_plane_without_a_budget_runs_no_pass(gpu):
         **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
     )
     for r in runs:
-        assert r["device_passes"] == {"psf": 2, "masks": 2}, r
+        passes = r["device_passes"]
+        assert set(passes) == SCALE and (passes["psf"], passes["masks"]) == (2, 2), r
 
 
 # ---------------------------------------------------------------- T7: forced replays

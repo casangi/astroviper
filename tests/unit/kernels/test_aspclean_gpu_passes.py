@@ -3,9 +3,12 @@
 asp=gpu's stage 2 runs the fast Asp model update's FFT passes on the GPU with
 the exact pocketfft port (``gpu/cuda/pocketfft_exact.cu``), driven from C++
 (``_kernels/fast/aspclean/src/asp_gpu_exec.cpp``) on a slot of the call's
-device table. This file holds the tests of this stage's first step: the
-executor and the two setup passes, ``psf`` (the padded PSF spectrum) and
-``masks`` (the scale masks and their boxes), each placed on the device per
+device table. This file holds the tests of the executor and of the passes:
+the setup passes ``psf`` (the padded PSF spectrum) and ``masks`` (the scale
+masks and their boxes), and the passes on the residual, ``noise`` (the noise
+samples of its convolutions with the scales), ``search`` (the search of the
+scales) and ``scale_update`` (a scale component's update of the residual and
+the model, which then stay on the device), each placed on the device per
 call by ``gpu.aspclean.bind``'s ``_place`` (the placement table keeps every
 pass on the host).
 
@@ -39,6 +42,21 @@ With a GPU (one slot of a table whose buffers hold the largest case):
   boxes, the fast suite's soft masks (0.5 with a box of 1, a taper, 0.995 on a
   disk), values next to 0.99 and a coverage at the mask's value, with 1, 3
   and 5 initial scales and borders past the plane's edge;
+* T16 ``noise``: the samples of each scale's convolution (before their
+  medians) and the noise values are the host's (``_pass_check`` with the
+  significance on) on masks with pixels off them, a 1024^2 plane with a
+  stride of 2 among them, both dtypes, 3 and 5 initial scales;
+* T16 ``search``: the setup's search of every initial scale (extreme and
+  position per scale) is the host's on T16 masks' masks, with the scale masks
+  of the masks pass or the host's uploaded;
+* T16 ``scale_update`` (``_update_check``: the setup, then per component a
+  scale update, its peakResidualMasked and a search): the residual and the
+  model, the peak and signed peak, the search after each update and the exact
+  bounding-box sum made from the device's rows (the lazy sum) are the host's,
+  and the host's sum of squares lies within the device sum's radius; at three
+  placements, both dtypes, a prime row count among the planes (the update on
+  the device, the search on the host); consecutive updates move the residual
+  and the model up once;
 * a grid off the engine (2017 rows) keeps ``masks`` on the host while ``psf``
   runs; a stage-2 buffer one byte too small keeps its pass on the host with
   the same bits; ``_set_device`` refuses an unknown pass and negative
@@ -136,11 +154,13 @@ def test_place_must_be_a_str(value, kind):
         gpu_asp.bind("clean", _place=value)
 
 
-@pytest.mark.parametrize("value", ["gpu", "Psf", "", "psf,masks", "noise", " host"])
+@pytest.mark.parametrize(
+    "value", ["gpu", "Psf", "", "psf,masks", "objective", " host", "scale-update"]
+)
 def test_place_must_be_known(value):
     message = (
         f"_place={value!r}: expected 'auto' (the placement table), 'host', 'all' "
-        "or a pass: psf, masks"
+        "or a pass: psf, masks, noise, search, scale_update"
     )
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         gpu_asp.bind("clean_cube", _place=value)
@@ -169,7 +189,7 @@ def test_bind_imports_neither_cupy_nor_the_host_module():
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout.splitlines()[-1]) == [
         ["ValueError", "TypeError", "ValueError"],
-        [True, True],
+        [True] * 5,
         [],
     ]
 
@@ -178,12 +198,14 @@ def test_the_placement_table():
     """Every pass stays on the host by the table until the benchmarks set it
     (D-L6b-1); "host" places none, "all" every pass from 0 pixels, a pass only
     that one."""
-    assert gpu_asp.PASSES == ("psf", "masks")
-    assert gpu_asp.PLACEMENT == {"psf": None, "masks": None}
+    passes = ("psf", "masks", "noise", "search", "scale_update")
+    assert gpu_asp.PASSES == passes
+    assert gpu_asp.PLACEMENT == dict.fromkeys(passes)
     assert gpu_asp._placement("auto") == {}
     assert gpu_asp._placement("host") == {}
-    assert gpu_asp._placement("all") == {"psf": 0, "masks": 0}
+    assert gpu_asp._placement("all") == dict.fromkeys(passes, 0)
     assert gpu_asp._placement("masks") == {"masks": 0}
+    assert gpu_asp._placement("scale_update") == {"scale_update": 0}
 
 
 # ---------------------------------------------------------------- the host side of the passes
@@ -195,25 +217,41 @@ def test_the_pass_kernels():
         "asp_scale_product<double>",
         "asp_scale_threshold<double>",
         "asp_scale_boxes<unsigned char>",
+        "asp_widen<float>",
+        "asp_row_extrema<double>",
+        "asp_gather<double>",
+        "asp_update_product<double>",
+        "asp_scale_apply<float>",
+        "asp_scale_apply<double>",
     ]
 
 
 def test_the_pass_grids():
-    """The grid of each pass (psf: the padded one, setup()'s good_fft_size((3 n +
-    1) / 2); masks: the image) and whether the engine supports it."""
+    """The grid of each pass (psf and scale_update: the padded one, setup()'s
+    good_fft_size((3 n + 1) / 2); masks, noise and search: the image) and
+    whether the engine supports it."""
+    padded, image = (3072, 96), (2017, 64)
     r = dev._stage2_sizes(np.float64, 2017, 64)
-    assert r["grids"] == {"psf": (3072, 96), "masks": (2017, 64)}
-    assert r["supported"] == {"psf": True, "masks": False}
-    assert "column length 2017" in r["reasons"]["masks"]
+    assert r["grids"] == {
+        "psf": padded,
+        "masks": image,
+        "noise": image,
+        "search": image,
+        "scale_update": padded,
+    }
+    on_image = {"masks": False, "noise": False, "search": False}
+    assert r["supported"] == {"psf": True, "scale_update": True} | on_image
+    for p in on_image:
+        assert "column length 2017" in r["reasons"][p]
     r = dev._stage2_sizes(np.float32, 1536, 1023)
-    assert r["supported"] == {"psf": True, "masks": False}
-    assert r["reasons"]["masks"] == "row length 1023 has the factor 31 (above 11)"
+    assert r["supported"] == {"psf": True, "scale_update": True} | on_image
+    assert r["reasons"]["search"] == "row length 1023 has the factor 31 (above 11)"
     assert dev._stage2_sizes(np.float64, 100, 70)["buffers"] == {}
 
 
 def test_the_stage2_sizes_refuse_unknown_passes():
-    with pytest.raises(ValueError, match="^_stage2_sizes: no pass 'noise'"):
-        dev._stage2_sizes(np.float64, 8, 8, ["noise"])
+    with pytest.raises(ValueError, match="^_stage2_sizes: no pass 'objective'"):
+        dev._stage2_sizes(np.float64, 8, 8, ["objective"])
     with pytest.raises(ValueError, match="float32 or float64"):
         dev._stage2_sizes(np.int32, 8, 8, ["psf"])
 
@@ -243,21 +281,36 @@ def test_the_pass_kernels_are_exact(arch):
     step = ptx_audit.module_ptx(
         gpu_asp.SOURCE, gpu_asp.names(np.float64), arch, prelude=gpu_asp.PRELUDE
     )
-    assert not [m for m in _entries(step) if "asp_pad_psf" in m or "asp_scale_" in m]
+    stage2 = ("asp_pad_psf", "asp_scale_", "asp_widen", "asp_row_extrema", "asp_gather")
+    stage2 += ("asp_update_product",)
+    assert not [m for m in _entries(step) if any(s in m for s in stage2)]
     for expression in names:
-        name = expression.partition("<")[0]
-        texts = [t for mangled, t in entries.items() if name in mangled]
-        assert len(texts) == 1, name
+        name, _, of = expression.partition("<")
+        f32 = of == "float>"
+        code = {"float>": "IfE", "double>": "IdE", "unsigned char>": "IhE"}[of]
+        texts = [t for m, t in entries.items() if f"{name}{code}" in m]
+        assert len(texts) == 1, (expression, list(entries))
         text = texts[0]
         allow = ("div.rn.f64",) if name == "asp_scale_threshold" else ()
-        assert ptx_audit.violations(text, allow=allow, cvt=()) == [], name
+        # the float32 kernels convert as the prelude does (cvt without .ftz), nothing else
+        cvt = ptx_audit.PRELUDE_PROBE_CVT if f32 else ()
+        assert ptx_audit.violations(text, allow=allow, cvt=cvt) == [], expression
         ops = {".".join(op) for op in ptx_audit.float_ops(text)}
         if name == "asp_scale_threshold":
             assert "div.rn.f64" in ops
-        if name == "asp_scale_product":
+        if name in ("asp_scale_product", "asp_update_product"):
             assert {"mul.rn.f64", "add.rn.f64", "sub.rn.f64"} <= ops
-        if name in ("asp_pad_psf", "asp_scale_boxes"):
+        if name in ("asp_pad_psf", "asp_scale_boxes", "asp_gather"):
             assert not {op for op in ops if not op.startswith(("ld.", "st.", "mov."))}
+        if name == "asp_widen":
+            assert {op for op in ops if op.startswith("cvt")} == {"cvt.f64.f32"}
+        if name == "asp_row_extrema":
+            assert "mul.rn.f64" in ops
+        if name == "asp_scale_apply":
+            assert {"mul.rn.f64", "sub.rn.f64"} <= ops
+            assert ("add.rn.f32" if f32 else "add.rn.f64") in ops
+            if f32:
+                assert {op for op in ops if op.startswith("cvt")} == set(cvt)
 
 
 # ---------------------------------------------------------------- the device
@@ -615,10 +668,12 @@ def test_t16_a_grid_off_the_engine_keeps_masks_on_the_host(attached, record):
 def test_t16_a_buffer_too_small_keeps_its_pass_on_the_host(
     device, stage2, short, record
 ):
-    """A stage-2 buffer one byte under the pass's need: that pass stays on the
-    host (never an error) and the bits are the same."""
+    """A stage-2 buffer one byte under the passes' need (a slot of the setup's
+    passes, psf, masks and search): a pass that needs it stays on the host
+    (never an error) and the bits are the same."""
     shape = (96, 160)
-    sizes = _sizes(stage2, shape)
+    setup = ("psf", "masks", "search")
+    sizes = _sizes(stage2, shape, setup)
     k = gpu_asp.kernels(device, np.float64)
     made = gpu_asp.Table(
         device, [k], [dict(sizes, **{short: sizes[short] - 1})], stage2=stage2
@@ -631,14 +686,252 @@ def test_t16_a_buffer_too_small_keeps_its_pass_on_the_host(
         made.close()
     ran = r["device"]["passes"]
     if short == "psf_xfr":
-        assert ran == {"masks": 1}
-    elif short == "scale_masks":
+        assert ran == {"masks": 1, "search": 1}
+    elif short == "scale_masks":  # the masks' bytes, which the search reads too
         assert ran == {"psf": 1}
-    else:  # the arena is the larger pass's need: that one stays on the host
-        need = {p: _sizes(stage2, shape, (p,))["arena"] for p in gpu_asp.PASSES}
-        assert ran == {p: 1 for p in gpu_asp.PASSES if need[p] < sizes["arena"]}
-        assert max(need.values()) == sizes["arena"] and len(ran) < 2
+    else:  # the arena is the largest pass's need: that one stays on the host
+        need = {p: _sizes(stage2, shape, (p,))["arena"] for p in setup}
+        assert ran == {p: 1 for p in setup if need[p] < sizes["arena"]}
+        assert max(need.values()) == sizes["arena"] and len(ran) < len(setup)
     _check_arms(r, record)
+    _check_search(r, record)
+
+
+# ---------------------------------------------------------------- T16 "noise" and "search"
+def _check_search(r, record):
+    """The device arm's search of the setup (every initial scale's extreme and
+    its position) is the host arm's, bit for bit."""
+    host, device = r["host"], r["device"]
+    differing = total = 0
+    for key in ("maxima", "pos_i", "pos_j"):
+        assert host[key].shape == device[key].shape, key
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    record("search.words", total)
+    record("search.differing_words", differing)
+    assert differing == 0
+
+
+def _check_noise(r, record):
+    """The device arm's noise samples (every scale's, before their medians) and
+    noise values are the host arm's, bit for bit."""
+    host, device = r["host"], r["device"]
+    assert len(host["noise_samples"]) == len(device["noise_samples"]) > 0
+    differing = total = 0
+    for h, d in zip(host["noise_samples"], device["noise_samples"], strict=True):
+        total += words(h).size
+        differing += differing_words(d, h)
+    total += words(host["noise"]).size
+    differing += differing_words(device["noise"], host["noise"])
+    record("noise.words", total)
+    record("noise.differing_words", differing)
+    assert differing == 0
+
+
+#: name -> (ny, nx, mask builder (None: no mask)): the noise scenes
+#: (estimateScaleNoise samples every max(1, N / 400000)-th pixel off the mask
+#: and its scale's border: none without a mask), one with a stride of 2.
+NOISE_SCENES = {
+    "none_128": (128, 128, None),
+    "disk_160": (160, 160, lambda: fast_suite._disk(160, 160, 80, 80, 64.0)),
+    "two_boxes": (256, 256, lambda: fast_suite._two_boxes()[2]),
+    "taper": (128, 128, lambda: fast_suite._taper()[2]),
+    "edge_box_192": (192, 192, lambda: _edge_box(192)),
+    "stride_2_1024": (
+        1024,
+        1024,
+        lambda: fast_suite._disk(1024, 1024, 512, 400, 300.0),
+    ),
+}
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize("scales", [3, 5])
+@pytest.mark.parametrize("name", list(NOISE_SCENES))
+def test_t16_the_noise_samples_are_the_hosts(attached, name, scales, dtype, record):
+    """T16 noise: estimateScaleNoise's samples of the residual's convolutions
+    with each scale s >= 1 (made on the device, gathered there in index order)
+    and the noise values (the host's medians of them) are the host's; the
+    other passes stay on the host."""
+    ny, nx, build = NOISE_SCENES[name]
+    residual, psf = _plane_inputs(ny, nx, dtype, 70)
+    mask = None if build is None else np.ascontiguousarray(build(), dtype)
+    options = SCALES[scales] | {"asp_scale_significance": True}
+    r = dev._pass_check("noise", residual, psf, mask, options)
+    host, device = r["host"], r["device"]
+    assert device["passes"] == {"noise": 1} and host["passes"] == {}
+    assert len(device["noise_samples"]) == scales
+    sampled = sum(len(v) >= 100 for v in device["noise_samples"][1:])
+    assert sampled == 0 if build is None else sampled >= 1
+    _check_noise(r, record)
+    _check_search(r, record)
+    _check_arms(r, record)
+
+
+@pytest.mark.parametrize(
+    "passes", ["search", ["masks", "search"]], ids=["search", "masks_search"]
+)
+@pytest.mark.parametrize("scales", [3, 5])
+@pytest.mark.parametrize("name", list(MASK_SCENES))
+def test_t16_the_search_is_the_hosts(attached, name, scales, passes, record):
+    """T16 search: the setup's search of every initial scale, the scales s >= 1
+    on the device (each convolution's rows on its box, their extrema on its
+    scale mask: the masks pass's bytes, or the host's uploaded), merged by the
+    host, is the host's search, extreme and position, on the masks of T16
+    masks."""
+    ny, nx, build, options = MASK_SCENES[name]
+    residual, psf = _plane_inputs(ny, nx, np.float64, 71)
+    mask = None if build is None else np.ascontiguousarray(build(), np.float64)
+    r = dev._pass_check(passes, residual, psf, mask, SCALES[scales] | options)
+    device = r["device"]
+    assert device["passes"].get("search") == 1, device["passes"]
+    assert device["masks_device"] == ("masks" in passes)
+    assert len(device["maxima"]) == scales
+    _check_search(r, record)
+    _check_arms(r, record)
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+def test_t16_noise_and_search_on_soft_masks(attached, dtype, record):
+    """Every setup pass on the device at once (psf, masks, noise, search) on
+    the fast suite's soft mask, a float32 plane among them."""
+    residual, psf = _plane_inputs(128, 128, dtype, 72)
+    mask = fast_suite._soft_0995()[2].astype(dtype)
+    options = SCALES[5] | {"asp_scale_significance": True}
+    r = dev._pass_check("all", residual, psf, mask, options)
+    assert r["device"]["passes"] == {"psf": 1, "masks": 1, "noise": 1, "search": 1}
+    _check_noise(r, record)
+    _check_search(r, record)
+    _check_arms(r, record)
+
+
+# ---------------------------------------------------------------- T16 "scale_update"
+def _disk_mask(n):
+    return fast_suite._disk(n, n, n // 2, n // 2, 0.4 * n)
+
+
+#: name -> (ny, nx, mask builder (None: no mask), components (posI, posJ,
+#: scale, factor)): scale components at the centre, near and on the edges and
+#: corners, of narrow and wide scales, both signs; 257 x 193 has a prime row
+#: count (the image grid is off the engine: the search stays on the host while
+#: the update, on the padded grid, runs).
+UPDATE_CASES = {
+    "none_96x160": (
+        96,
+        160,
+        None,
+        [(80, 48, 4.0, 0.3), (5, 90, 0.5, -0.2), (159, 0, 12.0, 0.05)],
+    ),
+    "disk_128": (
+        128,
+        128,
+        lambda: _disk_mask(128),
+        [(64, 64, 6.0, 0.1), (40, 70, 2.0, 0.4), (64, 64, 6.0, -0.05)],
+    ),
+    "edge_box_192": (
+        192,
+        192,
+        lambda: _edge_box(192),
+        [(150, 20, 8.0, 0.2), (191, 0, 1.0, 0.3), (100, 10, 30.0, -0.1)],
+    ),
+    "two_boxes_256": (
+        256,
+        256,
+        lambda: fast_suite._two_boxes()[2],
+        [(60, 60, 3.0, 0.2), (200, 190, 5.0, 0.15)],
+    ),
+    "prime_257x193": (257, 193, None, [(96, 128, 4.0, 0.25), (0, 256, 2.5, 0.1)]),
+}
+#: The placements of _update_check's device arm, and whether the device then
+#: holds the residual at the end (a device search keeps it there; a host search
+#: brings it back).
+UPDATE_PLACES = {
+    "scale_update": ("scale_update", False),
+    "update_search": (["scale_update", "search"], True),
+    "all": ("all", True),
+}
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize("place", list(UPDATE_PLACES))
+@pytest.mark.parametrize("name", list(UPDATE_CASES))
+def test_t16_the_scale_update_is_the_hosts(attached, name, place, dtype, record):
+    """T16 scale update: per component, scaleUpdate on the device (the product
+    with the padded PSF spectrum, the c2r of the image rows, the residual and
+    model updates, then the measure of the box) gives the host's residual and
+    model, the host's peakResidualMasked (peak and signed peak bit for bit; its
+    sum of squares inside the device sum's radius), and the search after it is
+    the host's; the exact bounding-box sum made from the device's rows (the lazy
+    sum) is the host's serial sum, bit for bit."""
+    ny, nx, build, components = UPDATE_CASES[name]
+    passes, held = UPDATE_PLACES[place]
+    residual, psf = _plane_inputs(ny, nx, dtype, 73)
+    mask = None if build is None else np.ascontiguousarray(build(), dtype)
+    r = dev._update_check(passes, residual, psf, mask, SCALES[5], components)
+    host, device = r["host"], r["device"]
+    k = len(components)
+    assert device["passes"]["scale_update"] == k and host["passes"] == {}
+    image_grid = gpu_asp.dev()._stage2_sizes(dtype, ny, nx)["supported"]["search"]
+    searched = held and image_grid
+    # the setup's search and one after each component
+    assert device["passes"].get("search", 0) == (k + 1 if searched else 0), device
+    assert device["device_at_end"] == searched and not host["device_at_end"]
+    assert device["lazy_sums"] == (1 if searched else 0) and host["lazy_sums"] == 0
+    differing = total = 0
+    for key in ("peak", "peak_signed", "maxima", "pos_i", "pos_j", "residual", "model"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    total += 1
+    bbox = (np.float64(host["bbox_sum"]), np.float64(device["bbox_sum"]))
+    differing += int(bbox[0].tobytes() != bbox[1].tobytes())
+    lo, hi = device["sum"] - device["radius"], device["sum"] + device["radius"]
+    assert np.all((lo <= host["sum"]) & (host["sum"] <= hi)), (host["sum"], lo, hi)
+    assert np.all(host["radius"] == 0.0) and np.all(device["radius"] > 0.0)
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+def test_t16_scale_updates_keep_the_residual_and_model_on_the_device(attached):
+    """Residency: consecutive device scale updates with a device search between
+    them move the residual and the model up once each (b N), with the PSF
+    (8 N) and the box mask at the plane's first entry; nothing more but the
+    1-D inputs, the tables, the masks' bytes and the measures' 64 bytes go up,
+    and only the search's row extrema, the measures, the lazy sum's rows and
+    the arrays at the end come down."""
+    ny = nx = 128
+    residual, psf = _plane_inputs(ny, nx, np.float64, 74)
+    components = [(64, 64, 4.0, 0.1), (60, 70, 2.0, 0.1), (70, 60, 8.0, -0.05)]
+    one = dev._update_check(
+        ["psf", "masks", "search", "scale_update"],
+        residual,
+        psf,
+        None,
+        SCALES[5],
+        components[:1],
+    )["device"]
+    three = dev._update_check(
+        ["psf", "masks", "search", "scale_update"],
+        residual,
+        psf,
+        None,
+        SCALES[5],
+        components,
+    )["device"]
+    n = ny * nx
+    # the residual, the model, the PSF and the arrays at the end move once per plane: two more components add
+    # their own small inputs only (well under one plane's b N)
+    assert three["upload_bytes"] - one["upload_bytes"] < 8 * n
+    assert three["download_bytes"] - one["download_bytes"] < 8 * n
+    assert (
+        one["upload_bytes"] >= 8 * n + 8 * n + 8 * n
+    )  # the residual, the model, the PSF
+    assert (
+        one["download_bytes"] >= 8 * n + 8 * n
+    )  # the residual and the model at the end
+
+
+# ---------------------------------------------------------------- _set_device
 
 
 # ---------------------------------------------------------------- _set_device
@@ -648,8 +941,9 @@ def test_set_device_refuses_bad_stage2_entries(table):
     good = table.table
     bad = [
         (
-            dict(good, placement={"noise": 0}),
-            "_set_device: no pass 'noise' (passes: psf, masks)",
+            dict(good, placement={"objective": 0}),
+            "_set_device: no pass 'objective' "
+            "(passes: psf, masks, noise, search, scale_update)",
         ),
         (
             dict(good, placement={"psf": -1}),
