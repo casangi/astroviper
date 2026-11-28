@@ -290,9 +290,11 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                py::arg("isa") = "best");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
-               "phasors (the reference's cos_sin_of_turns, with the routines of isa, as for "
-               "dft_predict, which path S evaluates at its exact reduced phases): bitwise the "
-               "reference's cos_sin_turns for finite turns (for NaN or infinite turns both give "
-               "NaN, not always with the same sign bit or payload).",
+               "phasors (the reference's cos_sin_of_turns in its default form, with the routines "
+               "of isa, as for dft_predict, which path S evaluates at its exact reduced phases, "
+               "all below 2^51 turns): bitwise the reference's cos_sin_turns for finite turns "
+               "below 2^51 in magnitude. From 2^51 turns on the reference reduces exactly "
+               "(reduce_turns) and this function does not. For NaN or infinite turns both give "
+               "NaN, not always with the same sign bit or payload.",
                py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
 }
