@@ -41,6 +41,7 @@ fails fails every test of its cluster, run once). Cap: 4 GiB (guarded, as
 the other kernel tests).
 """
 
+import importlib
 import json
 from pathlib import Path
 
@@ -369,12 +370,17 @@ def _records(trace):
 def device():
     """The GPU tests skip without CuPy or a device (GD §8), and without the
     fast imager, whose IR is the driver's oracle and which the GPU imager
-    needs (P22); a fast imager that is built but does not import fails."""
-    pytest.importorskip(
-        MODULES["fast"],
-        reason="the fast DFT imager (_dft_image_fast_ext) is not built",
-        exc_type=ModuleNotFoundError,
-    )
+    needs (P22): its package's import raises ``ModuleNotFoundError`` naming
+    the extension (L9's ``f149eb43``); a fast imager that is built but does
+    not import (any other import error) fails."""
+    # params: fail instead of skip under --kernels-expect-fast
+    # (conftest.OPTIONS["expect_fast"]) at the merge
+    try:
+        importlib.import_module(MODULES["fast"])
+    except ModuleNotFoundError as e:
+        if e.name not in (MODULES["fast"], f"{MODULES['fast']}._dft_image_fast_ext"):
+            raise
+        pytest.skip("the fast DFT imager (_dft_image_fast_ext) is not built")
     from astroviper._kernels.gpu import _runtime
 
     try:

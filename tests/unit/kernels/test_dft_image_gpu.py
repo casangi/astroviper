@@ -27,7 +27,9 @@ exceptions for every call that the shared predicate
 * **C1** (GD 8, required where the fast imager is built: a build without
   it, where ``dft_image=gpu`` cannot run at all (P22, the subprocess test
   below), skips these tests as #461's tests skip a module that is not built
-  (``ModuleNotFoundError``); any other import error fails them, and
+  (a ``ModuleNotFoundError`` naming its extension, which the package raises
+  since L9's ``f149eb43``; a fresh interpreter that blocks the extension
+  checks the skip and the stand-in); any other import error fails them, and
   ``test_binary_isa`` fails a build without the module where fast kernels
   are expected, as in the lane gate). The oracle of every bitwise
   comparison below (tests 3, 4, 6 and 7) is the fast imager's own call
@@ -104,7 +106,9 @@ The ``fast`` fixture is the built ``astroviper._kernels.fast.dft_image``
 ``_pack`` the twin's ``collect_samples``, its ``_image_part`` the twin in
 mode P; the fresh interpreters register it under the module's name), and
 every C1 comparison skips; two tests of the stand-in's own call records run
-only then, against the twin's bytes (C-I3).
+only then, against the twin's bytes (C-I3). A fresh interpreter whose finder
+blocks the extension runs those two, a C1 test and a Dask test, and checks
+that the first pass and the others skip.
 """
 
 import contextlib
@@ -205,10 +209,27 @@ class TwinFast:
         return "I"
 
 
+def _not_built(error):
+    """Whether ``error``, raised by importing the fast imager, says that it is
+    not built: a ``ModuleNotFoundError`` naming its extension (which the
+    package's import raises since L9's ``f149eb43``) or the package itself.
+    Any other import error, a dependency's of a built package included, is a
+    failure."""
+    return isinstance(error, ModuleNotFoundError) and error.name in (
+        gpu._FAST,
+        gpu._FAST_EXT,
+    )
+
+
 def _real_fast():
+    """The built fast imager, or None where it is not built (:func:`_not_built`)."""
+    # params: fail instead of None under --kernels-expect-fast
+    # (conftest.OPTIONS["expect_fast"]) at the merge
     try:
         return importlib.import_module(gpu._FAST)
-    except ModuleNotFoundError:  # not built (another import error fails)
+    except ModuleNotFoundError as e:
+        if not _not_built(e):
+            raise
         return None
 
 
@@ -265,11 +286,18 @@ NOT_BUILT = f"C1 needs the fast DFT imager, {gpu._FAST_EXT}: not built"
 def _built_fast():
     """The built fast imager, which C1 needs. A build without it (no fast
     kernels: ``dft_image=gpu`` cannot run there, P22) skips the test, as
-    #461's tests skip a module that is not built (``ModuleNotFoundError``);
-    any other import error fails it, and ``test_binary_isa`` fails a build
-    that lacks the module where fast kernels are expected (the lane gate)."""
-    pytest.importorskip(gpu._FAST, reason=NOT_BUILT, exc_type=ModuleNotFoundError)
-    return importlib.import_module(gpu._FAST)
+    #461's tests skip a module that is not built (a ``ModuleNotFoundError``
+    naming it, :func:`_not_built`); any other import error fails it, and
+    ``test_binary_isa`` fails a build that lacks the module where fast
+    kernels are expected (the lane gate's ``ASTROVIPER_EXPECT_FAST_KERNELS``).
+    ``test_without_the_fast_imager_c1_skips_and_the_stand_in_runs`` checks the
+    skip."""
+    # params: fail instead of skip under --kernels-expect-fast
+    # (conftest.OPTIONS["expect_fast"]) at the merge
+    fast = _real_fast()
+    if fast is None:
+        pytest.skip(NOT_BUILT)
+    return fast
 
 
 def _c1_isas(fast):
@@ -846,6 +874,94 @@ def test_without_the_fast_imager_nothing_runs():
     ]
 
 
+#: Run in a fresh interpreter whose finder blocks the fast imager's extension
+#: as a build without it lacks it (``test_hogbom_fast``'s ``NotBuilt``):
+#: argv[1] the repository, argv[2] the source of :class:`TwinFast`, argv[3]
+#: :data:`FAST_SETUP`, argv[4] a scratch directory, argv[5:] pytest node ids
+#: of this file and the Dask file, run by ``pytest.main`` in the interpreter.
+WITHOUT_FAST = r"""
+import importlib.abc
+import json
+import sys
+
+import pytest
+
+EXT = "astroviper._kernels.fast.dft_image._dft_image_fast_ext"
+
+
+class NotBuilt(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == EXT:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+class Outcomes:
+    def __init__(self):
+        self.reports = {}
+
+    def pytest_runtest_logreport(self, report):
+        name = report.nodeid.rpartition("::")[2]
+        self.reports.setdefault(name, []).append([report.when, report.outcome])
+
+
+sys.meta_path.insert(0, NotBuilt())
+repository, twin_source, setup, scratch, *nodes = sys.argv[1:]
+outcomes = Outcomes()
+code = pytest.main(
+    ["-p", "no:cacheprovider", "-q", f"--basetemp={scratch}", "--rootdir", repository, *nodes],
+    plugins=[outcomes],
+)
+sys.argv = [sys.argv[0], repository, twin_source]
+namespace = {}
+exec(setup, namespace)
+result = {"code": int(code), "reports": outcomes.reports, "setup": namespace["FAST"]}
+print("RESULT", json.dumps(result))
+"""
+
+#: The tests that :data:`WITHOUT_FAST` runs, and their outcomes there: the
+#: stand-in's two call-record tests run, C1 and the Dask tests skip.
+WITHOUT_FAST_TESTS = {
+    "test_a_call_below_the_shape_bound_runs_ir_without_decide": "passed",
+    "test_a_call_below_the_floor_by_its_kept_samples_runs_ir": "passed",
+    "test_c1_gpu_and_fast_take_each_call_alike[complex64_mixed]": "skipped",
+    "test_the_fast_imagers_interface_as_built[planes_2x3]": "skipped",
+    "test_two_workers_of_two_threads_start_with_the_references_entries[threads]": (
+        "skipped"
+    ),
+}
+
+
+def test_without_the_fast_imager_c1_skips_and_the_stand_in_runs(run_python, tmp_path):
+    """A build without the fast imager (H1 of review round 2): in a fresh
+    interpreter whose finder blocks its extension, ``_built_fast()`` skips
+    C1 (and the Dask file's fixture its tests) and the ``fast`` fixture falls
+    back to :class:`TwinFast`, whose two call-record tests run and pass;
+    :data:`FAST_SETUP` registers the stand-in. Before L9's ``f149eb43`` the
+    package raised a plain ``ImportError`` there, and these tests errored."""
+    here = Path(__file__)
+    dask = here.with_name("test_dft_image_gpu_dask.py")
+    nodes = [f"{dask if 'workers' in t else here}::{t}" for t in WITHOUT_FAST_TESTS]
+    out = run_python(
+        "-W",
+        "ignore::DeprecationWarning",
+        "-c",
+        WITHOUT_FAST,
+        str(REPO),
+        inspect.getsource(TwinFast),
+        FAST_SETUP,
+        str(tmp_path / "inner"),
+        *nodes,
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    outcomes = {}
+    for name, reports in result["reports"].items():
+        bad = [outcome for _, outcome in reports if outcome != "passed"]
+        outcomes[name] = bad[0] if bad else "passed"
+    assert outcomes == WITHOUT_FAST_TESTS, result
+    assert result["code"] == 0 and result["setup"] == "stand-in"
+
+
 # ---------------------------------------------------------------------------------------------- options and routes
 @pytest.mark.parametrize(
     "options, error, text",
@@ -1073,6 +1189,7 @@ FAST_SETUP = r"""
 import importlib
 import sys
 import types
+import weakref
 
 sys.path.insert(0, sys.argv[1])
 import numpy as np
@@ -1081,10 +1198,12 @@ from astroviper._kernels.gpu import dft_image as gpu
 from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import dft_image_twin as twin
 
-try:
+try:  # params: fail instead of the stand-in under --kernels-expect-fast at the merge
     importlib.import_module(gpu._FAST)
     FAST = "built"
-except ModuleNotFoundError:  # not built (another import error fails the test)
+except ModuleNotFoundError as e:  # not built (another import error fails the test)
+    if e.name not in (gpu._FAST, gpu._FAST_EXT):
+        raise
     namespace = {"cases": cases, "twin": twin, "np": np}
     exec(sys.argv[2], namespace)
     standin = namespace["TwinFast"]()
