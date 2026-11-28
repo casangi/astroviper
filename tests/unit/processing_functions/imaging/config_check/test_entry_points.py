@@ -88,7 +88,7 @@ def test_continuum_gridder_checks_explicit_overrides_before_reading_data(
     options, message
 ):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum"
+        "astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image"
     )
     with pytest.raises((TypeError, ValueError), match=message):
         module.make_undeconvolved_image_continuum_single_field(
@@ -105,7 +105,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
     monkeypatch, checked
 ):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum"
+        "astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image"
     )
     check = Mock(wraps=config_check.check_residual_update)
     monkeypatch.setattr(config_check, "check_residual_update", check)

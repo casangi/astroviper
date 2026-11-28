@@ -2583,7 +2583,7 @@ def test_residual_cycle_times_prediction_stages_once(
         return args[1], pd.DataFrame()
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum."
+        "astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image."
         "make_undeconvolved_image_continuum_single_field",
         fake_grid,
     )

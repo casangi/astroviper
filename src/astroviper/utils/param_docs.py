@@ -128,7 +128,6 @@ def _target_files():
         "processing_functions/imaging/primary_beam/continuum_primary_beam.py",
         "processing_functions/imaging/primary_beam/make_pb_symmetric.py",
         "processing_functions/imaging/primary_beam/make_primary_beam.py",
-        "processing_functions/imaging/make_undeconvolved_image_continuum.py",
         "processing_functions/imaging/make_undeconvolved_image_continuum_mvc.py",
         "processing_functions/imaging/residual_update/residual_update.py",
         "processing_functions/imaging/model_update/model_update.py",

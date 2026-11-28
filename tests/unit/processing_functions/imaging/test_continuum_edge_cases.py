@@ -22,7 +22,7 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
     _validate_continuum_parameters,
     _validate_n_taylor_terms,
 )
-from astroviper.processing_functions.imaging.make_undeconvolved_image_continuum import (
+from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
     make_undeconvolved_image_continuum_single_field,
 )
 

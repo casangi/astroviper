@@ -854,7 +854,7 @@ def residual_update_grid_continuum_single_field(
     start = time.time()
 
     if continuum_mode == "mfs":
-        from astroviper.processing_functions.imaging.make_undeconvolved_image_continuum import (
+        from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
             make_undeconvolved_image_continuum_single_field,
         )
 

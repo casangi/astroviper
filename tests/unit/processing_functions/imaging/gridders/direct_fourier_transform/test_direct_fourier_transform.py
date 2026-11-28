@@ -39,11 +39,11 @@ from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_fun
     make_point_spread_function_single_field,
     make_subtraction_point_spread_function_single_field,
 )
-from astroviper.processing_functions.imaging.make_undeconvolved_image_continuum import (
-    make_undeconvolved_image_continuum_single_field,
-)
 from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
     calculate_residual_visibilities,
+)
+from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
+    make_undeconvolved_image_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_continuum_single_field,
