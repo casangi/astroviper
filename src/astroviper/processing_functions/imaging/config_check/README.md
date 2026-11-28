@@ -570,8 +570,10 @@ validates, as `check_fft_backend` does. `None`, the default, returns at once and
 imports nothing. A string or dict is parsed strictly, every implementation it
 selects must be built, a `gpu` implementation must find CuPy, NVRTC and the
 CUDA headers (`fft=gpu` also cuFFT) without touching the device, and a `trace`
-directory must be writable. The residual-update and model-update validators
-each call it when `kernels` is supplied and not `None`; feather, simulate and
-delphi call it themselves. The value is never rewritten. Each kernel call site
-validates it again, so a bad value is refused with `input_checked=True` and on
-direct calls.
+directory must be writable (it is made when it is missing). The residual-update
+and model-update validators each call it when `kernels` is supplied and not
+`None`; feather, simulate, delphi and the four deconvolution entry points
+(`deconvolve`, `hogbom_clean`, `hogbom_clean_many_threads`, `asp_clean`) call it
+themselves, before they change their inputs. The value is never rewritten. Each
+kernel call site validates it again, so a bad value is refused with
+`input_checked=True` and on direct calls.

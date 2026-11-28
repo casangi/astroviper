@@ -370,3 +370,76 @@ def test_the_schemas_take_a_str_a_dict_or_none(path, function):
     for kernels in (3, ["fast"], True, 1.5):
         assert not validator.validate({"kernels": kernels})
         assert set(validator.errors) == {"kernels"}
+
+
+def test_deconvolve_refuses_a_bad_value_before_it_changes_the_dataset():
+    """``deconvolve`` validates ``kernels`` (``input_checked=False``) before it
+    adds a model to ``img_xds``: the dataset keeps its variables and groups."""
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.deconvolution import deconvolve
+    from tests.unit.processing_functions.imaging.test_deconvolution import (
+        _make_img_xds,
+    )
+
+    xds = _make_img_xds()
+    before = (
+        sorted(xds.data_vars),
+        json.dumps(xds.attrs["data_groups"], sort_keys=True, default=str),
+    )
+    residual = np.array(xds["RESIDUAL"].values, copy=True)
+    with pytest.raises(ValueError) as raised:
+        deconvolve(
+            img_xds=xds,
+            deconvolve_params={"gain": 0.1, "max_iter": 5},
+            kernels="hogbom=gpux",
+        )
+    assert str(raised.value).startswith(
+        "kernels='hogbom=gpux', token 'hogbom=gpux': unknown implementation 'gpux'"
+    )
+    after = (
+        sorted(xds.data_vars),
+        json.dumps(xds.attrs["data_groups"], sort_keys=True, default=str),
+    )
+    assert after == before
+    assert np.array_equal(xds["RESIDUAL"].values, residual)
+
+
+@pytest.mark.parametrize(
+    "name", ["deconvolve", "hogbom_clean", "hogbom_clean_many_threads", "asp_clean"]
+)
+def test_the_deconvolution_entry_points_run_the_whole_check(tmp_path, name):
+    """The four entry points of ``deconvolution.py`` that validate run
+    ``check_kernels`` (not only the parse at the call site): a ``trace`` that
+    cannot be a directory raises ``OSError`` before the call changes its
+    inputs, as ``check_model_update`` raises it."""
+    import numpy as np
+
+    from astroviper.processing_functions.imaging import deconvolution
+    from tests.unit.processing_functions.imaging.test_deconvolution import (
+        _make_img_xds,
+    )
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("")
+    kernels = {"selection": "ref", "trace": str(blocker)}
+    params = {"gain": 0.1, "max_iter": 5}
+    if name == "deconvolve":
+        xds = _make_img_xds()
+        variables = sorted(xds.data_vars)
+        with pytest.raises(OSError, match="cannot write a trace file there"):
+            deconvolution.deconvolve(
+                img_xds=xds, deconvolve_params=params, kernels=kernels
+            )
+        assert sorted(xds.data_vars) == variables
+        return
+    residual = np.zeros((1, 1, 1, 16, 16))
+    residual[..., 8, 8] = 1.0
+    psf = np.zeros_like(residual)
+    psf[..., 8, 8] = 1.0
+    model = np.zeros_like(residual)
+    with pytest.raises(OSError, match="cannot write a trace file there"):
+        getattr(deconvolution, name)(
+            residual.copy(), psf, model, deconvolve_params=params, kernels=kernels
+        )
+    assert not model.any()

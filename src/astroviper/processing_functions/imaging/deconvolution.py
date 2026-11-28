@@ -818,11 +818,15 @@ def deconvolve(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {"deconvolver": algorithm, "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     exact_psf_subtraction = (deconvolve_params or {}).get(
         "exact_psf_subtraction", False
@@ -1265,11 +1269,15 @@ def hogbom_clean(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {"deconvolver": "hogbom", "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     deconvolve_params = _validate_deconvolve_params(
         deconvolve_params, input_checked=True
@@ -1383,6 +1391,9 @@ def hogbom_clean_many_threads(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {
@@ -1391,6 +1402,7 @@ def hogbom_clean_many_threads(
             },
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     deconvolve_params = _validate_deconvolve_params(
         deconvolve_params, input_checked=True
@@ -1665,11 +1677,15 @@ def asp_clean(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {"deconvolver": "asp", "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     deconvolve_params = _validate_deconvolve_params(
         deconvolve_params, input_checked=True
