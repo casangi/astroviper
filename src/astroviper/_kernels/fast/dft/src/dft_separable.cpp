@@ -212,7 +212,41 @@ struct Decision {
     std::vector<double> scale;       // per visibility channel: frequency / c
     std::optional<Samples> samples;  // once u, v and w are in range
     std::vector<Plane> planes;       // the model planes with samples, analysed
+    // Path B: per plane, its engine and, for engine O, its counting pass (choose_engines).
+    std::vector<BEngine> engines;
+    std::vector<OCounts> counts;
 };
+
+// The engine of every plane of a call that takes path B (FW section 2.1, step 4): engine R
+// or engine O where the call's _engine option forces it; else, for a call with w != 0, E(p)
+// of the plane's counting pass (engine_of: a function of the plane, l, m and pol_map alone,
+// never of the samples, the threads or the ISA), and engine R for a D-B2 call (w = 0: the
+// reference's bits, those of the decline it replaces). The counting pass runs before anything
+// is allocated for the packing, on a team of its own (its loop runs over a plane's row
+// classes, at most its kept rows); the counts of the planes of engine O are kept for their
+// packing, those of engine R dropped.
+template <typename ModelT>
+void choose_engines(const Call& call, bool has_w, Decision& decision) {
+    const std::vector<Plane>& planes = decision.planes;
+    decision.engines.assign(planes.size(), BEngine::R);
+    decision.counts.assign(planes.size(), OCounts{});
+    const bool forced_o = call.engine == EngineChoice::O;
+    if (!forced_o && !(call.engine == EngineChoice::automatic && has_w)) return;
+    const auto* model = static_cast<const ModelT*>(call.model);
+    const i64 plane_size = call.m_pol * call.n_l * call.n_m;
+    i64 max_rows = 0;
+    for (const Plane& plane : planes)
+        max_rows = std::max(max_rows, static_cast<i64>(plane.layout.rows.size()));
+    Team counting(resolve_threads(call.threads, max_rows));
+    for (std::size_t index = 0; index < planes.size(); ++index) {
+        const Plane& plane = planes[index];
+        const ModelT* values = model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
+        OCounts counts = count_orbits(values, call.n_l, call.n_m, plane.layout, call.l, call.m,
+                                      call.pol_map, call.n_pol, counting);
+        decision.engines[index] = forced_o ? BEngine::O : counts.engine;
+        if (decision.engines[index] == BEngine::O) decision.counts[index] = std::move(counts);
+    }
+}
 
 template <typename ModelT>
 Decision decide_call(const Call& call) {
@@ -267,10 +301,12 @@ Decision decide_call(const Call& call) {
             planes.push_back(std::move(plane));
         }
     }
-    // (4) A call with w != 0 takes path B; (5) one at w = 0 takes path S where
-    // the cost rule holds, (6) and path B otherwise (D-B2), whose engine R
-    // gives the reference's bits, those of the decline it replaces.
+    // (4) A call with w != 0 takes path B, each plane by its engine E(p); (5)
+    // one at w = 0 takes path S where the cost rule holds, (6) and path B
+    // otherwise (D-B2), whose engine R gives the reference's bits, those of the
+    // decline it replaces.
     decision.path = has_w || !(cost <= kAlpha * reference_cost) ? Path::exact_w : Path::separable;
+    if (decision.path == Path::exact_w) choose_engines<ModelT>(call, has_w, decision);
     return decision;
 }
 
@@ -283,7 +319,8 @@ Path predict_typed(const Call& call) {
     const std::vector<Plane>& planes = decision.planes;
     const std::vector<double>& scale = decision.scale;
     if (decision.path == Path::exact_w) {
-        predict_exact_w<ModelT, VisT>(call, samples, planes, scale.data());
+        predict_exact_w<ModelT, VisT>(call, samples, planes, scale.data(), decision.engines,
+                                      decision.counts);
         return Path::exact_w;
     }
     const auto* model = static_cast<const ModelT*>(call.model);
@@ -338,18 +375,20 @@ Path predict_model(const Call& call) {
 
 // The decision of predict_typed, with the engine of each plane with samples:
 // all of path S's planes are S's, and path B's are those that predict_exact_w
-// computes them with (path_b_engine).
+// computes them with (the decision's engines: choose_engines).
 template <typename ModelT>
 Route decide_model(const Call& call) {
     const Decision decision = decide_call<ModelT>(call);
     Route route{decision.path, {}};
     if (decision.path == Path::declined) return route;
     route.engines.assign(static_cast<std::size_t>(call.m_time * call.m_chan), Engine::none);
-    Engine engine = Engine::S;
-    if (decision.path == Path::exact_w)
-        engine = path_b_engine(call) == BEngine::O ? Engine::O : Engine::R;
-    for (const Plane& plane : decision.planes)
+    for (std::size_t index = 0; index < decision.planes.size(); ++index) {
+        const Plane& plane = decision.planes[index];
+        Engine engine = Engine::S;
+        if (decision.path == Path::exact_w)
+            engine = decision.engines[index] == BEngine::O ? Engine::O : Engine::R;
         route.engines[static_cast<std::size_t>(plane.a_time * call.m_chan + plane.a_chan)] = engine;
+    }
     return route;
 }
 

@@ -17,7 +17,13 @@ With ``kernel_weights=True`` it evaluates instead the exact sum of the
 weights that path S shares with the reference, bit for bit: W = fl(M / fl(n)),
 n formed as the kernels form it (the phases stay exact). Path S differs from
 that sum only by its own arithmetic, whatever the phases (w = 0, the case of
-path S).
+path S). With ``kernel_n_minus_one=True`` the w phase is that of the n - 1
+that the kernels share with the reference, bit for bit: nu = fl(n - 1) formed
+in float64 as the reference's ``direction_n`` forms it (r2 = l l + m m, n =
+sqrt(1 - r2), nu = -r2 / (1 + n)), the phase w nu then formed in long double
+(the reference's own product fl(w nu) differs from it by one rounding). With
+both, path B's engine O differs from the sum only by its own arithmetic and
+that one rounding of w nu, whatever the phases.
 
 NumPy's long double is the x87 80-bit format on x86-64 (64-bit significand)
 and IEEE binary128 on aarch64 Linux, so the oracle's error is about 1e-18 of
@@ -82,11 +88,14 @@ def predict(
     l,
     m,
     kernel_weights=False,
+    kernel_n_minus_one=False,
+    return_w_turns=False,
 ):
     """The exact visibilities of ``dft_predict``'s sum, with its error scales.
 
     Parameters are those of ``dft_predict`` without ``vis_data``, and
-    ``kernel_weights`` (see the module docstring).
+    ``kernel_weights`` and ``kernel_n_minus_one`` (see the module docstring).
+    With ``return_w_turns``, a fourth array is returned.
 
     Returns
     -------
@@ -97,6 +106,11 @@ def predict(
         sum_q |M_q / n_q| of each sample's model plane and polarization.
     turns : numpy.ndarray of float64
         max over the non-zero pixels of |u l| + |v m| + |w (n - 1)| per sample.
+    w_turns : numpy.ndarray of float64
+        Only with ``return_w_turns``: T_w, the max over the sample's non-zero
+        pixels of |w (n - 1)| (with the n - 1 that ``kernel_n_minus_one``
+        selects); 0 where the plane has no non-zero pixel, NaN for the rows
+        the kernels skip.
     """
     model = np.asarray(model)
     uvw = np.asarray(uvw, np.float64)
@@ -108,12 +122,18 @@ def predict(
     vis = np.full(shape, np.nan, np.clongdouble)
     norm = np.full(shape, np.nan)
     turns = np.full(shape, np.nan)
+    w_turns_max = np.full(shape, np.nan)
 
     r2 = l.astype(LONG)[:, None] ** 2 + m.astype(LONG)[None, :] ** 2
     n = np.sqrt(1 - r2)
     n_minus_one = -r2 / (1 + n)
-    if kernel_weights:  # n = sqrt(1 - (l l + m m)) in float64, as the kernels do
-        n = np.sqrt(1.0 - (l[:, None] * l[:, None] + m[None, :] * m[None, :]))
+    # r2, n and n - 1 in float64, as the kernels and direction_n form them
+    r2_kernel = l[:, None] * l[:, None] + m[None, :] * m[None, :]
+    n_kernel = np.sqrt(1.0 - r2_kernel)
+    if kernel_weights:
+        n = n_kernel
+    if kernel_n_minus_one:
+        n_minus_one = (-r2_kernel / (1.0 + n_kernel)).astype(LONG)
     scale = frequency / C
     weights = {}
     for t in range(n_time):
@@ -147,8 +167,14 @@ def predict(
                     re = neumaier_sum(weight * cos - weight_im * sin)
                     im = neumaier_sum(weight * sin + weight_im * cos)
                     vis[t, rows[ks], c, p] = re + 1j * im
+                    w_span = np.abs(w_turns.astype(np.float64))
                     span = np.abs(uk * l[None, i]) + np.abs(vk * m[None, j])
-                    span = span + np.abs(w_turns.astype(np.float64))
+                    span = span + w_span
                     turns[t, rows[ks], c, p] = span.max(axis=1) if i.size else 0.0
+                    w_turns_max[t, rows[ks], c, p] = (
+                        w_span.max(axis=1) if i.size else 0.0
+                    )
                 norm[t, rows, c, p] = flux
+    if return_w_turns:
+        return vis, norm, turns, w_turns_max
     return vis, norm, turns

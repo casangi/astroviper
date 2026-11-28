@@ -25,9 +25,10 @@ planes of at most 64 x 64 pixels, and one of 7 x 131.
 * Both refuse bad arguments with ``TypeError`` or ``ValueError`` naming them,
   tampered layouts included, and an unknown ``isa`` with the rework's text.
 
-Engine choice (FW test 8, the test entry ``plane_engines``; the rule is not
-routed yet): every field of its tuple per plane, ``(engine, n4, n8, F_O, F_R,
-M_O, M_R)``, equals an independent NumPy classifier of the plane's orbits
+Engine choice (FW test 8, the test entry ``plane_engines``: the rule by which
+path B's calls with w != 0 route): every field of its tuple per plane,
+``(engine, n4, n8, F_O, F_R, M_O, M_R)``, equals an independent NumPy
+classifier of the plane's orbits
 (``_orbits``: axis classes, quads, octant merges, tiles) and of the engine
 rule (``_engine_rule``), on the named grids of the design (centred dense with
 O8 records, centred with different cells and O4 only, a zero annulus, 5 %
@@ -38,8 +39,8 @@ and checks the packing against the counting pass; its negative controls
 the values or on their float32 or float64 storage; the planes come in the
 order ``a_time * m_chan + a_chan``.
 
-Engine O, forced with ``_engine="O"`` (the default stays engine R until the
-bounds tests of step 4):
+Engine O, where the engine rule chooses it (the default) and forced with
+``_engine="O"``:
 
 * Its core (FW test 7): ``cos_sin_turns_core`` is bitwise the reference's
   ``cos_sin_turns`` on 1e6 uniform turns in [-1/8, 1/8], log-uniform ones
@@ -52,11 +53,28 @@ bounds tests of step 4):
   ``_core`` (where every tile takes the core and where some do not), splits
   of the rows and channels, sample counts around the lane groups and items,
   concurrent calls on disjoint rows, misaligned arrays and the two vis
-  dtypes; the GIL is released.
-* Smoke accuracy until step 4: within 1e-12 sum|M/n| of the reference per
-  sample on 4 O grids and the 8 dtype pairs.
+  dtypes; the GIL is released. Each of these with ``_engine="O"`` and again
+  with the default engine (the rule's, NumPy's as decide names it).
+* The oracle bounds (FW test 9, ``_violations_o``), per sample, polarization
+  and real component: (1_O) against the long-double oracle, (1t_O) against
+  the exact sum of engine O's own weights and n - 1 (``oracles.predict``'s
+  ``kernel_weights`` and ``kernel_n_minus_one``), whose only other error is
+  the rounding of w (n - 1), (2_O) against the reference's error, and (c64)
+  for complex64 outputs; with ``C_O`` measured on these cases. On test 8's O
+  grids, a wide centred field (the full function), full Stokes (4
+  components), a complex 4-polarization model (8: chunks), u = v = 0,
+  near-horizon pixels, a subnormal model, the float32 overflow edge (two 1 x
+  n strips, forced), every dtype pair, and two R grids forced to engine O.
+* Negative controls (FW test 10): a slot weight perturbed by 64 sample
+  budgets, two slots swapped, an oracle with a record's n - 1 moved by
+  2^-30, NaN, infinite and largest values, and an error of (L_O + 16) eps
+  sum|W| at the largest |w| fail (1t_O) (the last (1t_O) only).
+* Path B's cases of test 1 (``B_CASES``) on the default engine: the planes
+  that decide names R are the reference's bits; those it names O are within
+  test 9's bounds, and the call is bitwise invariant across threads.
 * Routing and options: ``decide`` names ``"O"`` or ``"R"`` as forced on every
-  plane of path B (D-B2 included), ``"R"`` by default, ``"S"`` for path S;
+  plane of path B (D-B2 included), the NumPy rule's by default (engine R on
+  every plane of a D-B2 call), ``"S"`` for path S;
   ``bind``'s identity and closures; bad values raise ``ValueError`` naming the
   option; a public keyword ``isa``, ``_core`` or ``_engine`` is declined to the
   reference's ``TypeError``, through the module and through the hooked shim.
@@ -79,7 +97,10 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
     cos_sin_turns as reference_cos_sin_turns,
 )
+from tests.unit.kernels import oracles
 from tests.unit.kernels.test_dft_fast import (
+    B_CASES,
+    EPS,
     PARAMETERS,
     REPO,
     _axes,
@@ -87,8 +108,10 @@ from tests.unit.kernels.test_dft_fast import (
     _call,
     _d_b2_call,
     _misaligned,
+    _plane_terms,
     _sky,
     _stokes_i,
+    _ulp,
     _words,
 )
 
@@ -787,6 +810,31 @@ def _engines(plane, pol_map, l, m, **options):
     return result
 
 
+def _route(call):
+    """The engines that decide names by default for a call of path B (its
+    arguments by name), by the NumPy rule: per model plane, a_time * m_chan +
+    a_chan, None without samples, else "R" for a D-B2 call (no used row with
+    w != 0), else the rule's engine of the plane (_expected_engines)."""
+    model = np.asarray(call["model"])
+    uvw = np.asarray(call["uvw"])
+    used = np.isfinite(uvw).all(axis=2)
+    has_w = bool((used & (uvw[..., 2] != 0.0)).any())
+    times = set(np.asarray(call["time_map"])[used.any(axis=1)].tolist())
+    channels = set(np.asarray(call["frequency_map"]).tolist())
+    pol_map = np.asarray(call["pol_map"], np.int64)
+    l, m = np.asarray(call["l"], np.float64), np.asarray(call["m"], np.float64)
+    engines = []
+    for a_time, a_chan in np.ndindex(model.shape[:2]):
+        if a_time not in times or a_chan not in channels:
+            engines.append(None)
+        elif not has_w:
+            engines.append("R")
+        else:
+            plane = np.ascontiguousarray(model[a_time, a_chan])
+            engines.append(_expected_engines(plane, pol_map, l, m)[0])
+    return tuple(engines)
+
+
 def _lm(n_l, n_m, cell=3e-5, m_cell=None, l_offset=0.0, m_offset=0.0):
     """l and m as _axes makes them, each optionally shifted (in cells)."""
     m_cell = cell if m_cell is None else m_cell
@@ -1325,11 +1373,26 @@ def _o_args(call, vis):
 
 def _o_run(call, threads=3, vis=None, **options):
     """(path, vis) of the extension's call, engine O forced unless options
-    give another _engine (options: isa, _core, _engine)."""
+    give another _engine (options: isa, _core, _engine; an option None is not
+    passed, so that _engine=None runs the default engine)."""
     vis = call["vis_data"].copy() if vis is None else vis
     options = {"_engine": "O"} | options
+    options = {k: v for k, v in options.items() if v is not None}
     args = _o_args(call, vis)
     return ext.dft_predict(*args, processing_function_threads=threads, **options), vis
+
+
+#: The engine options of FW test 11: engine O forced, and the default engine
+#: (the rule's: test 11 again on the default engine).
+ENGINES = pytest.mark.parametrize("engine", ["O", None], ids=["forced_O", "default"])
+
+
+def _decided(call, engine):
+    """The engines that decide must name for a call under the option engine:
+    "O" on every plane with samples where it is forced, else the NumPy rule's
+    (_route)."""
+    route = _route(call)
+    return route if engine is None else tuple(e and engine for e in route)
 
 
 def _ref_run(call, threads=3):
@@ -1339,27 +1402,33 @@ def _ref_run(call, threads=3):
 
 
 # ---------------------------------------------------------------- invariance (FW test 11)
+@ENGINES
 @pytest.mark.parametrize("name", O_GRIDS)
-def test_engine_o_is_bitwise_across_thread_counts(name):
+def test_engine_o_is_bitwise_across_thread_counts(name, engine):
     """900 samples (4 items of 256, the last partial) at threads 0, -1, 2, 3,
-    7 and 24 give one thread's bits; decide names engine O."""
+    7 and 24 give one thread's bits; decide names engine O (forced), or the
+    rule's engine (by default: O on test 8's O grids)."""
     call = _o_call(name)
-    assert ext.decide(*_o_args(call, call["vis_data"]), _engine="O") == ("B", ("O",))
-    path, expected = _o_run(call, threads=1)
+    options = {"_engine": engine} if engine else {}
+    decision = ext.decide(*_o_args(call, call["vis_data"]), **options)
+    assert decision == ("B", _decided(call, engine))
+    path, expected = _o_run(call, threads=1, _engine=engine)
     assert path == "B"
     for threads in (0, -1, 2, 3, 7, 24):
-        assert _o_run(call, threads=threads)[1].tobytes() == expected.tobytes(), threads
+        got = _o_run(call, threads=threads, _engine=engine)[1]
+        assert got.tobytes() == expected.tobytes(), threads
 
 
 @pytest.mark.skipif(ext.ISA != "avx2", reason="ISA is not 'avx2' in this session")
+@ENGINES
 @pytest.mark.parametrize("name", O_GRIDS)
-def test_engine_o_gives_the_same_bits_with_either_instruction_set(name):
+def test_engine_o_gives_the_same_bits_with_either_instruction_set(name, engine):
     """In process: isa='generic' (with the core and with the full function)
     gives the bits of isa='best', the AVX2 routines."""
     call = _o_call(name)
-    expected = _o_run(call, isa="best")[1]
+    expected = _o_run(call, isa="best", _engine=engine)[1]
     for core in ("auto", "full"):
-        got = _o_run(call, isa="generic", _core=core)[1]
+        got = _o_run(call, isa="generic", _core=core, _engine=engine)[1]
         assert got.tobytes() == expected.tobytes(), core
 
 
@@ -1386,20 +1455,25 @@ def _core_tests(call):
     return {bool(g * nu <= 0.125) for g in groups for nu in largest.values()}
 
 
-def test_the_core_and_the_full_function_give_the_same_bits():
+@ENGINES
+def test_the_core_and_the_full_function_give_the_same_bits(engine):
     """_core='full' against the default 'auto', end to end: on a centred small
     field where every (group, tile) takes the core, and on a wide field of
-    two tile rows where the outer one does not (|w (n - 1)| up to about 2.5
-    turns there) and the inner one does."""
+    two tile rows (dense, one polarization) where some (group, tile) do not
+    (|w (n - 1)| up to about 2 turns) and others do; by default, the rule
+    gives both engine O."""
     small = _o_call("centred_64x64_dense", w_scale=0.1)
-    wide = _o_call(_random_case(58, (2, 131, 7), 0.6, cell=1e-3), w_scale=0.002)
+    wide = _o_call(
+        (_sky(58, (1, 131, 7)), np.arange(1), *_lm(131, 7, 1e-3)), w_scale=0.002
+    )
     assert _core_tests(small) == {True}
     assert _core_tests(wide) == {True, False}
     for call in (small, wide):
-        path, auto = _o_run(call)
+        assert _decided(call, engine) == ("O",)
+        path, auto = _o_run(call, _engine=engine)
         assert path == "B"
         np.testing.assert_array_equal(
-            _words(_o_run(call, _core="full")[1]), _words(auto)
+            _words(_o_run(call, _core="full", _engine=engine)[1]), _words(auto)
         )
 
 
@@ -1423,16 +1497,20 @@ def _o_split_call():
     )
 
 
-def test_engine_o_is_bitwise_across_splits_of_the_rows_and_channels():
+@ENGINES
+def test_engine_o_is_bitwise_across_splits_of_the_rows_and_channels(engine):
     """A call split into 3 calls by rows, or into 3 by channels, writes the
     single call's bits (NaN outputs and skipped rows kept); each part takes
-    path B with engine O, as decide() says beforehand."""
+    path B with engine O (forced) or with the rule's engines, the call's (a
+    plane's engine depends on the plane alone), as decide() says beforehand."""
     call = _o_split_call()
     initial = call["vis_data"]
-    path, expected = _o_run(call, vis=initial.copy())
+    options = {"_engine": engine} if engine else {}
+    path, expected = _o_run(call, vis=initial.copy(), _engine=engine)
     assert path == "B"
     assert np.isnan(expected[0, 1, 0, 0]) and np.isnan(expected[1, 2, -1, -1].imag)
-    assert set(ext.decide(*_o_args(call, initial), _engine="O")[1]) <= {"O", None}
+    decision = ext.decide(*_o_args(call, initial), **options)
+    assert decision == ("B", _decided(call, engine)) and "O" in decision[1]
     by_rows = initial.copy()
     for times, baselines in [
         (slice(0, 1), slice(None)),
@@ -1445,8 +1523,11 @@ def test_engine_o_is_bitwise_across_splits_of_the_rows_and_channels():
             time_map=call["time_map"][times],
         )
         vis = np.ascontiguousarray(initial[times, baselines])
-        assert ext.decide(*_o_args(part, vis), _engine="O")[0] == "B"
-        assert _o_run(part, threads=2, vis=vis)[0] == "B"
+        assert ext.decide(*_o_args(part, vis), **options) == (
+            "B",
+            _decided(part, engine),
+        )
+        assert _o_run(part, threads=2, vis=vis, _engine=engine)[0] == "B"
         by_rows[times, baselines] = vis
     assert by_rows.tobytes() == expected.tobytes()
     by_channels = initial.copy()
@@ -1457,18 +1538,23 @@ def test_engine_o_is_bitwise_across_splits_of_the_rows_and_channels():
             frequency_map=call["frequency_map"][channels],
         )
         vis = np.ascontiguousarray(initial[:, :, channels])
-        assert ext.decide(*_o_args(part, vis), _engine="O")[0] == "B"
-        assert _o_run(part, threads=2, vis=vis)[0] == "B"
+        assert ext.decide(*_o_args(part, vis), **options) == (
+            "B",
+            _decided(part, engine),
+        )
+        assert _o_run(part, threads=2, vis=vis, _engine=engine)[0] == "B"
         by_channels[:, :, channels] = vis
     assert by_channels.tobytes() == expected.tobytes()
 
 
-def test_engine_o_is_bitwise_across_sample_counts():
+@ENGINES
+def test_engine_o_is_bitwise_across_sample_counts(engine):
     """Calls of 1, 7, 9, 255, 257 and 263 samples (one channel), from the
     first row and from the fourth (other lanes, groups and items), give those
     samples' bits of one call of 270."""
     call = _o_call("centred_64x64_dense", n_time=1, n_baseline=270, n_chan=1)
-    path, expected = _o_run(call)
+    assert _decided(call, engine) == ("O",)
+    path, expected = _o_run(call, _engine=engine)
     assert path == "B"
     for start in (0, 3):
         for count in (1, 7, 9, 255, 257, 263):
@@ -1478,16 +1564,18 @@ def test_engine_o_is_bitwise_across_sample_counts():
                 uvw=np.ascontiguousarray(call["uvw"][:, rows]),
                 vis_data=np.ascontiguousarray(call["vis_data"][:, rows]),
             )
-            path, vis = _o_run(part)
+            path, vis = _o_run(part, _engine=engine)
             assert path == "B"
             assert vis.tobytes() == expected[:, rows].tobytes(), (start, count)
 
 
-def test_concurrent_engine_o_calls_on_disjoint_rows_keep_each_others_samples():
+@ENGINES
+def test_concurrent_engine_o_calls_on_disjoint_rows_keep_each_others_samples(engine):
     """Two calls at once on one vis_data, each predicting the rows that the
     other skips (a NaN u): each writes only the samples that the reference
     writes (the slow call has 40 channels, about 5 times engine R's test
-    call, engine O being about that much faster)."""
+    call, engine O being about that much faster; by default, the rule gives
+    the slow call engine O)."""
     slow = _b_call(32, n_l=128, n_m=128, n_time=1, n_baseline=2000, n_chan=40)
     quick = dict(
         slow,
@@ -1498,28 +1586,31 @@ def test_concurrent_engine_o_calls_on_disjoint_rows_keep_each_others_samples():
     )
     slow["uvw"][0, 1000:, 0] = np.nan
     quick["uvw"][0, :1000, 0] = np.nan
+    if engine is None:
+        assert ext.decide(*_o_args(slow, slow["vis_data"]))[1] == ("O",)
     expected = {
-        "slow": _o_run(slow, threads=1)[1][0, :1000].tobytes(),
-        "quick": _o_run(quick, threads=1)[1][0, 1000:].tobytes(),
+        "slow": _o_run(slow, threads=1, _engine=engine)[1][0, :1000].tobytes(),
+        "quick": _o_run(quick, threads=1, _engine=engine)[1][0, 1000:].tobytes(),
     }
     vis = np.full(slow["vis_data"].shape, 7.0 + 7.0j)
     started, paths = threading.Event(), {}
 
     def predict_slow():
         started.set()
-        paths["slow"] = _o_run(slow, threads=1, vis=vis)[0]
+        paths["slow"] = _o_run(slow, threads=1, vis=vis, _engine=engine)[0]
 
     worker = threading.Thread(target=predict_slow)
     worker.start()
     started.wait()
     time.sleep(0.01)
-    paths["quick"] = _o_run(quick, threads=1, vis=vis)[0]
+    paths["quick"] = _o_run(quick, threads=1, vis=vis, _engine=engine)[0]
     worker.join()
     assert paths == {"slow": "B", "quick": "B"}
     assert vis[0, :1000].tobytes() == expected["slow"]
     assert vis[0, 1000:].tobytes() == expected["quick"]
 
 
+@ENGINES
 @pytest.mark.parametrize(
     "name, model_dtype, vis_dtype",
     [
@@ -1527,40 +1618,47 @@ def test_concurrent_engine_o_calls_on_disjoint_rows_keep_each_others_samples():
         ("fill_70_complex_4pol_7x131", np.complex128, np.complex128),
     ],
 )
-def test_misaligned_arrays_give_engine_o_the_aligned_bits(name, model_dtype, vis_dtype):
+def test_misaligned_arrays_give_engine_o_the_aligned_bits(
+    name, model_dtype, vis_dtype, engine
+):
     """The model, uvw, vis_data and every other array one byte off their
     alignment (offset-1 buffers) decide as the aligned call does and give its
     bits."""
     call = _o_call(name, model_dtype=model_dtype, vis_dtype=vis_dtype)
-    path, expected = _o_run(call)
+    options = {"_engine": engine} if engine else {}
+    path, expected = _o_run(call, _engine=engine)
     assert path == "B"
     misaligned = {k: _misaligned(v) for k, v in call.items()}
     args = [misaligned[k] for k in PARAMETERS]
-    assert ext.decide(*args, _engine="O") == ("B", ("O",))
-    assert ext.dft_predict(*args, processing_function_threads=3, _engine="O") == "B"
+    assert ext.decide(*args, **options) == ("B", _decided(call, engine))
+    assert ext.dft_predict(*args, processing_function_threads=3, **options) == "B"
     assert misaligned["vis_data"].tobytes() == expected.tobytes()
 
 
+@ENGINES
 @pytest.mark.parametrize("name", O_GRIDS)
-def test_complex64_samples_are_the_complex128_sums_narrowed(name):
+def test_complex64_samples_are_the_complex128_sums_narrowed(name, engine):
     """A sample's double sums do not depend on the vis dtype: complex64
     vis_data gets the complex128 values, each part rounded to float32."""
     call = _o_call(name)
-    wide = _o_run(call)[1]
+    wide = _o_run(call, _engine=engine)[1]
     narrow_call = dict(call, vis_data=np.zeros(call["vis_data"].shape, np.complex64))
-    narrow = _o_run(narrow_call)[1]
+    narrow = _o_run(narrow_call, _engine=engine)[1]
     np.testing.assert_array_equal(_words(narrow), _words(wide.astype(np.complex64)))
 
 
-def test_the_gil_is_released_during_an_engine_o_call():
+@ENGINES
+def test_the_gil_is_released_during_an_engine_o_call(engine):
     """Another Python thread runs while an engine O call computes, with a
-    switch interval longer than the call."""
+    switch interval longer than the call (by default, the rule's engine O)."""
     call = _b_call(33, n_l=128, n_m=128, n_time=4, n_baseline=500, n_chan=4)
+    if engine is None:
+        assert ext.decide(*_o_args(call, call["vis_data"]))[1] == ("O",)
     started, done, paths = threading.Event(), threading.Event(), []
 
     def predict():
         started.set()
-        paths.append(_o_run(call, threads=1)[0])
+        paths.append(_o_run(call, threads=1, _engine=engine)[0])
         done.set()
 
     interval = sys.getswitchinterval()
@@ -1576,59 +1674,726 @@ def test_the_gil_is_released_during_an_engine_o_call():
     assert during and done.is_set() and paths == ["B"]
 
 
-# ---------------------------------------------------------------- smoke accuracy (until step 4)
-#: 4 O grids, each with one model dtype; with both vis dtypes, the 8 pairs.
-SMOKE = {
-    "centred_64x64_dense": np.float32,
-    "centred_48x64_other_cells": np.float64,
-    "centred_zero_annulus": np.complex64,
-    "l_off_centre_stokes_i": np.complex128,
+# ---------------------------------------------------------------- the oracle bounds (FW test 9)
+needs_oracle = pytest.mark.skipif(
+    not oracles.AVAILABLE, reason="long double is double precision here"
+)
+#: c_O of the bounds (1_O) and (1t_O) (16 in FW section 2.3): the smallest
+#: integer >= 0 covering the largest value that any component of test 9's
+#: cases needs, as path S's 8 was measured (M, lane l3b step 4, dev_s4_1:
+#: at most -128.3 for (1_O) and (1t_O), the components within their L_O = 129
+#: + n_tiles with that much to spare; NOTES_l3b.md).
+C_O = 0
+#: The most oracle terms of one check (FW section 7): the non-zero pixels of
+#: every used sample's plane and polarization, both oracles together.
+ORACLE_TERMS = 10**6
+#: Engine O's products and quotients per sample, each of which rounds by up
+#: to 2^-1075 absolute where its result is subnormal (the underflow allowance
+#: U = their number x 2^-1074): per record, w nu, e(w nu) (the full function's
+#: 25 products, counted 32) and the quad products (2 per O4, 4 per O8 record);
+#: per record and component, its slots' quotients W = M / n (4 or 8), their
+#: folded weights' products with the quad products (4 or 8) and the 4 products
+#: with e(w nu); per table entry (rows_t + cols_t per tile, twice where it has
+#: O8 records), S's reduced turns (8) and the full function (32).
+O4_PRODUCTS, O4_COMPONENT_PRODUCTS = 35, 12
+O8_PRODUCTS, O8_COMPONENT_PRODUCTS = 37, 20
+TABLE_PRODUCTS = 40
+#: No component fails a bound.
+ACCURATE_O = {"bound1_O": 0, "bound1t_O": 0, "bound2_O": 0, "complex64": 0}
+
+
+def _oracle_call(call):
+    """The oracle's arguments: the call's, without vis_data."""
+    return {k: call[k] for k in PARAMETERS if k != "vis_data"}
+
+
+def _oracle_terms(call):
+    """The terms of both oracles of a call: per used sample and polarization,
+    the non-zero pixels of its model plane and polarization."""
+    model = np.asarray(call["model"])
+    used = np.isfinite(call["uvw"]).all(axis=2).sum(axis=1)
+    terms = 0
+    for rows, a_time in zip(used.tolist(), call["time_map"].tolist(), strict=True):
+        for a_chan in call["frequency_map"].tolist():
+            for pol in call["pol_map"].tolist():
+                terms += rows * int(np.count_nonzero(model[a_time, a_chan, pol]))
+    return 2 * terms
+
+
+def _o_plane_terms(call):
+    """(m_time, m_chan, 2): per model plane, engine O's chain length L_O =
+    129 + n_tiles (FW section 3.3.6) and its products and quotients per
+    sample (above), from the NumPy classifier (_orbits) and N_c of the
+    analysis."""
+    model = np.asarray(call["model"])
+    pol_map, l, m = call["pol_map"], call["l"], call["m"]
+    terms = np.zeros(model.shape[:2] + (2,))
+    for index in np.ndindex(model.shape[:2]):
+        plane = np.ascontiguousarray(model[index])
+        n4, n8, tiles = _orbits(_nonzero(plane, pol_map), l, m)
+        layout = ext._analyse(plane, pol_map, m)
+        n_c = len(layout["components"]) if layout is not None else 0
+        tables = sum((1 + has_o8) * (r + c) for r, c, has_o8 in tiles.values())
+        products = n4 * (O4_PRODUCTS + O4_COMPONENT_PRODUCTS * n_c)
+        products += n8 * (O8_PRODUCTS + O8_COMPONENT_PRODUCTS * n_c)
+        terms[index] = 129 + len(tiles), products + TABLE_PRODUCTS * tables
+    return terms
+
+
+def _per_sample(call, per_plane, shape):
+    """A (m_time, m_chan) array of per-plane values at every sample."""
+    index = (
+        call["time_map"][:, None, None, None],
+        call["frequency_map"][None, None, :, None],
+    )
+    return np.broadcast_to(per_plane[index], shape)
+
+
+def _violations_o(
+    call,
+    v,
+    v_ref,
+    v_ref128=None,
+    keep=True,
+    c_o=C_O,
+    shift=None,
+    needs=None,
+    details=None,
+):
+    """Where engine O's per-sample bounds fail (FW section 2.3), per
+    polarization and real component:
+
+    (1_O) |V - V_or| <= (L_O + 2 pi (6 + kappa) T_w + c_O + kappa) eps
+        sum|M/n| + U + 1/2 ulp_out against the long-double oracle V_or: no 2 pi
+        T term (u l and v m are reduced exactly), the w phase's error that of
+        n - 1 (shared with the reference, kappa near the horizon) and of the
+        product w (n - 1);
+    (1t_O) |V - V_kw| <= (L_O + 2 pi T_w + c_O) eps sum|W| + U + 1/2 ulp_out
+        against V_kw, the exact sum of engine O's own weights W = fl(M / n) and
+        n - 1 = fl(n - 1) (``oracles.predict(kernel_weights=True,
+        kernel_n_minus_one=True)``), whose phases differ from engine O's by the
+        rounding of fl(w (n - 1)) only (2 pi T_w): an inexact u or v phase, a
+        wrong orbit or slot fails it at any phase;
+    (2_O) |V - V_or| <= |V_ref - V_or| + (16 + kappa) eps sum|M/n| + U + 1
+        ulp_out: engine O at least as close to the exact sum as the reference,
+        up to the weights' error; checked on these inputs, not a per-sample
+        theorem (as path S's (2));
+    (c64) complex64 outputs: |V - V_ref| <= 1 ulp32 + (1_O) + |V_ref,128 -
+        V_or| where the reference's complex64 result is finite.
+
+    L_O = 129 + n_tiles bounds engine O's longest chain (records per row,
+    rows per tile, tiles); T_w is the sample's largest |w (n - 1)| over its
+    plane's non-zero pixels (``return_w_turns``); kappa and ulp_out as in
+    test_dft_fast's ``_plane_terms`` and ``_ulp``; U = engine O's products and
+    quotients per sample (``_o_plane_terms``) x 2^-1074. Only the predicted
+    samples count (``keep``); a NaN or infinite output there fails (1_O),
+    (1t_O) and (2_O), and (c64) where the reference's output is finite.
+    ``shift`` is added to V_kw (a perturbed oracle, test 10). ``needs``
+    collects, per bound, the largest c_O that a component needs and the
+    largest error over its budget; ``details`` receives (1t_O)'s failures and
+    allowances (budget + 1/2 ulp_out) per real part, over the used samples.
+    Returns ``{criterion: number of failing components}``.
+    """
+    arguments = _oracle_call(call)
+    assert _oracle_terms(call) <= ORACLE_TERMS
+    exact, norm, _, t_w = oracles.predict(**arguments, return_w_turns=True)
+    kernel, norm_kernel, _, t_w_kernel = oracles.predict(
+        **arguments, kernel_weights=True, kernel_n_minus_one=True, return_w_turns=True
+    )
+    if shift is not None:
+        kernel = kernel + shift
+    used = np.isfinite(norm) & keep
+    kappa = _per_sample(call, _plane_terms(call)[..., 1], norm.shape)[used]
+    o_terms = _o_plane_terms(call)
+    chain = _per_sample(call, o_terms[..., 0], norm.shape)[used]
+    underflow = _per_sample(call, o_terms[..., 1], norm.shape)[used] * 2.0**-1074
+    t_w, t_w_kernel = t_w[used], t_w_kernel[used]
+    scale, scale_kernel = EPS * norm[used], EPS * norm_kernel[used]
+    other1 = chain + 2 * np.pi * (6 + kappa) * t_w + kappa
+    other1t = chain + 2 * np.pi * t_w_kernel
+    budgets = (
+        (other1 + c_o) * scale + underflow,
+        (other1t + c_o) * scale_kernel + underflow,
+        (16 + kappa) * scale + underflow,
+    )
+    budget1, budget1t, budget2 = (b.astype(oracles.LONG) for b in budgets)
+    failed = dict.fromkeys(ACCURATE_O, 0)
+    if details is not None:
+        details.update(fail1t=[], allowance1t=[], used=used)
+    for part in (np.real, np.imag):
+        x_or, x_kw = part(exact[used]), part(kernel[used])
+        x = part(v[used]).astype(oracles.LONG)
+        x_ref = part(v_ref[used]).astype(oracles.LONG)
+        dtype = v.real.dtype
+        ulp1 = _ulp(np.maximum(np.abs(x_or), np.abs(x)), dtype)
+        ulp1t = _ulp(np.maximum(np.abs(x_kw), np.abs(x)), dtype)
+        ulp2 = _ulp(
+            np.maximum(np.maximum(np.abs(x_or), np.abs(x)), np.abs(x_ref)), dtype
+        )
+        # Each bound counts the components it cannot confirm (not error <=
+        # budget), so that a NaN, which compares false, fails it.
+        error, error_kw = np.abs(x - x_or), np.abs(x - x_kw)
+        fail1t = ~(error_kw <= budget1t + ulp1t / 2)
+        failed["bound1_O"] += int(np.sum(~(error <= budget1 + ulp1 / 2)))
+        failed["bound1t_O"] += int(np.sum(fail1t))
+        failed["bound2_O"] += int(
+            np.sum(~(error <= np.abs(x_ref - x_or) + budget2 + ulp2))
+        )
+        if v.dtype == np.complex64:
+            ref128 = np.abs(part(v_ref128[used]).astype(oracles.LONG) - x_or)
+            ulp32 = _ulp(np.maximum(np.abs(x), np.abs(x_ref)), np.float32)
+            with np.errstate(invalid="ignore"):  # inf - inf where both are
+                close = np.abs(x - x_ref) <= ulp32 + budget1 + ulp1 / 2 + ref128
+            failed["complex64"] += int(np.sum(~close & np.isfinite(x_ref)))
+        if details is not None:
+            details["fail1t"].append(fail1t)
+            details["allowance1t"].append(budget1t + ulp1t / 2)
+        if needs is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                for key, err, ulp, other, s, budget in (
+                    ("bound1_O", error, ulp1, other1, scale, budget1 + ulp1 / 2),
+                    (
+                        "bound1t_O",
+                        error_kw,
+                        ulp1t,
+                        other1t,
+                        scale_kernel,
+                        budget1t + ulp1t / 2,
+                    ),
+                ):
+                    need = (err - underflow - ulp / 2) / s - other
+                    need = need[np.isfinite(need) & (s > 0)]
+                    ratio = float(np.max(err / budget, initial=0.0))
+                    best = needs.get(key, (-np.inf, 0.0))
+                    needs[key] = (
+                        max(best[0], float(np.max(need, initial=-np.inf))),
+                        max(best[1], ratio),
+                    )
+                ratio2 = float(
+                    np.max(error / (np.abs(x_ref - x_or) + budget2 + ulp2), initial=0.0)
+                )
+                needs["bound2_O"] = max(needs.get("bound2_O", 0.0), ratio2)
+    return failed
+
+
+def _strip_call(m_cells, values):
+    """A 1 x n strip of real values at m = m_cells x 1e-12 and l = 0, one
+    sample at u = v = 0 and w = 1e-6 turns (f = c; n = 1 and e(w (n - 1)) = 1
+    in float64), complex64 vis_data."""
+    return {
+        "model": np.array(values).reshape(1, 1, 1, 1, len(values)),
+        "vis_data": np.zeros((1, 1, 1, 1), np.complex64),
+        "uvw": np.array([[[0.0, 0.0, 1e-6]]]),
+        "frequency_coord": np.array([C_LIGHT]),
+        "frequency_map": np.zeros(1, np.int64),
+        "time_map": np.zeros(1, np.int64),
+        "pol_map": np.zeros(1, np.int64),
+        "l": np.array([0.0]),
+        "m": np.array(m_cells) * 1e-12,
+    }
+
+
+def _wide_centred(uv=0.1):
+    """|l|, |m| up to 0.3 (21 x 21 cells of 0.03, Stokes I): |w (n - 1)| up to
+    about 3 turns (uv = 0.1 m; ``uv``), so that no lane group takes the core."""
+    plane = _stokes_i(61, 21, 21)[0, 0]
+    case = (plane, np.arange(2), *_lm(21, 21, 0.03))
+    return _o_call(case, n_time=1, n_baseline=120, uv=uv)
+
+
+def _full_stokes():
+    """XX = I + Q, XY = U + iV, YX = U - iV, YY = I - Q (complex128, 24 x 24):
+    N_c = 4, XY's parts serving YX (its imaginary part negated)."""
+    rng = np.random.default_rng(62)
+    i, q, u, v = (rng.uniform(-1e-3, 1e-3, (24, 24)) for _ in range(4))
+    i = np.abs(i)
+    plane = np.stack([i + q + 0j, u + 1j * v, u - 1j * v, i - q + 0j])
+    return _o_call((plane, np.arange(4), *_lm(24, 24)), n_time=1, n_baseline=60)
+
+
+def _uv_zero():
+    """u = v = 0 in every row, w != 0: e(0) = (1, 0) in every table."""
+    call = _o_call("centred_48x64_other_cells", n_time=1, n_baseline=40)
+    call["uvw"][..., :2] = 0.0
+    return call
+
+
+def _near_horizon():
+    """n down to 4.5e-6 at the corners (kappa about 5e10, path S's case),
+    Stokes I, w up to about 3 turns."""
+    plane = _stokes_i(64, 6, 6)[0, 0]
+    l = np.array([-0.6, -0.36, -0.12, 0.12, 0.36, 0.6])
+    edge = 0.8 - 1.25e-11
+    m = np.array([-edge, -0.48, -0.16, 0.16, 0.48, edge])
+    return _o_call((plane, np.arange(2), l, m), n_time=1, n_baseline=200, uv=0.01)
+
+
+def _two_pols(model_dtype, vis_dtype):
+    case = (_sky(66, (2, 32, 32)), np.arange(2), *_lm(32, 32))
+    return _o_call(
+        case, n_time=1, n_baseline=60, model_dtype=model_dtype, vis_dtype=vis_dtype
+    )
+
+
+#: The float32 overflow edge: 1 x n strips whose sums are near T = 2^128 -
+#: 2^103, where float32 rounds to inf (path S's strips; engine O forced, the
+#: rule giving a strip engine R). Without mirror pairs engine O sums the
+#: columns in their order, as the reference: both T - 2^75, the largest
+#: float32, the exact sum being T + 2^75; with pairs it adds each pair's sum
+#: of 5 2^72 + 5 2^72 to T - 3 2^75 and gets T - 2^75 (the largest float32),
+#: where the reference, adding the four in turn, gets T + 2^75 (inf), the
+#: exact sum being T - 2^74.
+F32_EDGE = {
+    "f32_edge_unpaired": (
+        [-1, 2, 3, 4, 5, 6, 7, 8, 9],
+        [2.0**128 - 2.0**103 - 2.0**75] + [2.0**73] * 8,
+        float(np.finfo(np.float32).max),
+    ),
+    "f32_edge_paired": (
+        [-3, -2, -1, 1, 2],
+        [2.0**128 - 2.0**103 - 3 * 2.0**75] + [5 * 2.0**72] * 4,
+        np.inf,
+    ),
+}
+#: Test 9's cases: name -> (call, the _engine option: None for the default,
+#: which must give every plane engine O, or "O" where the rule gives R).
+BOUND_CASES = {
+    **{
+        name: lambda name=name, rows=rows: (
+            _o_call(name, n_time=1, n_baseline=rows),
+            None,
+        )
+        for name, rows in (
+            ("centred_64x64_dense", 40),
+            ("centred_48x64_other_cells", 40),
+            ("centred_zero_annulus", 40),
+            ("l_off_centre_stokes_i", 20),
+        )
+    },
+    "wide_centred": lambda: (_wide_centred(), None),
+    "full_stokes": lambda: (_full_stokes(), None),
+    "complex_4pol": lambda: (
+        _o_call(
+            (_sky(63, (4, 48, 48), True), np.arange(4), *_lm(48, 48)),
+            n_time=1,
+            n_baseline=16,
+        ),
+        None,
+    ),
+    "uv_zero": lambda: (_uv_zero(), None),
+    "near_horizon": lambda: (_near_horizon(), None),
+    "subnormal_model": lambda: (
+        _o_call(
+            (_stokes_i(65)[0, 0] * 1e-310, np.arange(2), *_lm(24, 24)),
+            n_time=1,
+            n_baseline=100,
+        ),
+        None,
+    ),
+    **{
+        name: lambda cells=cells, values=values: (_strip_call(cells, values), "O")
+        for name, (cells, values, _) in F32_EDGE.items()
+    },
+    **{
+        f"dtype_{np.dtype(model).name}_{np.dtype(vis).name}": lambda model=model, vis=vis: (
+            _two_pols(model, vis),
+            None,
+        )
+        for model in (np.float32, np.float64, np.complex64, np.complex128)
+        for vis in (np.complex64, np.complex128)
+    },
+    "sparse_5_percent_forced": lambda: (
+        _o_call("sparse_5_percent", n_time=1, n_baseline=200),
+        "O",
+    ),
+    "both_axes_off_centre_forced": lambda: (
+        _o_call("both_axes_off_centre", n_time=1, n_baseline=40),
+        "O",
+    ),
 }
 
 
-def _norms(call):
-    """sum |M / n| over the pixels of the call's one model plane, per
-    visibility polarization (the same for every sample)."""
-    model = np.asarray(call["model"][0, 0]).astype(np.complex128)
-    l, m = call["l"], call["m"]
-    n = np.sqrt(1.0 - (l[:, None] ** 2 + m[None, :] ** 2))
-    return (np.abs(model) / n).sum(axis=(1, 2))[call["pol_map"]]
-
-
-def _assert_smoke_bound(call, v_o, v_ref):
-    """|V_O - V_ref| <= 1e-12 sum|M/n| per sample, polarization and real
-    component, plus one unit in the last place of the output dtype (the
-    narrowing of either)."""
-    budget = 1e-12 * _norms(call)  # broadcast over the polarization axis
-    for part in (np.real, np.imag):
-        a, b = part(v_o), part(v_ref)
-        ulp = np.spacing(np.maximum(np.abs(a), np.abs(b))).astype(np.float64)
-        error = np.abs(a.astype(np.float64) - b.astype(np.float64))
-        assert np.all(error <= budget + ulp), float(np.max(error / (budget + ulp)))
-
-
-@pytest.mark.parametrize("vis_dtype", [np.complex64, np.complex128])
-@pytest.mark.parametrize("name", SMOKE)
-def test_engine_o_is_within_the_smoke_bound_of_the_reference(name, vis_dtype):
-    """A smoke test of engine O's accuracy until step 4's oracle bounds, on 4
-    O grids covering the 8 dtype pairs; engine O ran (its complex128 bits are
-    not the reference's)."""
-    call = _o_call(name, uv=1e3, model_dtype=SMOKE[name], vis_dtype=vis_dtype)
-    path, v_o = _o_run(call)
+def _bound_run(name):
+    """(call, V_O, V_ref, V_ref,128 or None) of a test 9 case, after checking
+    the engines that decide names (all O by default, R where forced)."""
+    call, engine = BOUND_CASES[name]()
+    route = set(ext.decide(*_o_args(call, call["vis_data"]))[1]) - {None}
+    assert route == ({"O"} if engine is None else {"R"})
+    path, v = _o_run(call, _engine=engine)
     assert path == "B"
     v_ref = _ref_run(call)
-    assert np.isfinite(v_o).all() and np.abs(v_o).max() > 0
-    _assert_smoke_bound(call, v_o, v_ref)
-    if vis_dtype == np.complex128:
-        assert (_words(v_o) != _words(v_ref)).any()
+    v_ref128 = None
+    if v.dtype == np.complex64:
+        wide = dict(call, vis_data=np.zeros(call["vis_data"].shape, np.complex128))
+        v_ref128 = _ref_run(wide)
+    return call, v, v_ref, v_ref128
+
+
+@needs_oracle
+@pytest.mark.parametrize("name", BOUND_CASES)
+def test_engine_o_is_within_the_oracle_bounds(name):
+    """FW test 9: (1_O), (1t_O), (2_O) and (c64) hold on every component (the
+    oracle terms within ORACLE_TERMS). The wide field runs the full function
+    in every lane group; the strips give the expected float32 values."""
+    call, v, v_ref, v_ref128 = _bound_run(name)
+    if name == "wide_centred":
+        assert _core_tests(call) == {False}
+    if name in F32_EDGE:
+        largest = float(np.finfo(np.float32).max)
+        assert v.item().real == largest and v_ref.item().real == F32_EDGE[name][2]
+    if name in ("full_stokes", "complex_4pol"):
+        layout = ext._analyse(call["model"][0, 0], call["pol_map"], call["m"])
+        assert len(layout["components"]) == {"full_stokes": 4, "complex_4pol": 8}[name]
+    assert _violations_o(call, v, v_ref, v_ref128) == ACCURATE_O
+
+
+@needs_oracle
+def test_the_shared_w_rounding_can_put_the_reference_closer():
+    """(2_O) is not a per-sample theorem (FW section 2.3), as path S's (2) is
+    not: on the wide centred field at |w (n - 1)| up to about 300 turns (uv = 10
+    m), engine O and the reference share the roundings of n - 1 and of w (n -
+    1) (up to about 2 pi 6 T_w eps per term), and at some samples the
+    reference's own roundings of u l, v m and their sum cancel part of them,
+    so that it is closer to the exact sum than (2_O)'s 16 eps sum|M/n| allow;
+    (1_O), (1t_O), which bound engine O's error, hold there."""
+    call = _wide_centred(uv=10.0)
+    assert _core_tests(call) == {False}
+    assert ext.decide(*_o_args(call, call["vis_data"])) == ("B", ("O",))
+    path, v = _o_run(call, _engine=None)
+    assert path == "B"
+    failed = _violations_o(call, v, _ref_run(call))
+    assert failed["bound2_O"] > 0
+    assert failed == ACCURATE_O | {"bound2_O": failed["bound2_O"]}
+
+
+# ---------------------------------------------------------------- negative controls (FW test 10)
+def _control_call(uv=3e4, w_scale=1.0, n_baseline=100):
+    """One real polarization of 24 x 24 centred pixels (O8 records), 100 rows,
+    one channel; |u|, |v| and |w| up to about 1e7 turns (T about 7000 turns,
+    T_w about 1.3 at the largest |w|)."""
+    case = (_sky(70, (1, 24, 24)), np.arange(1), *_lm(24, 24))
+    return _o_call(
+        case, n_time=1, n_baseline=n_baseline, n_chan=1, uv=uv, w_scale=w_scale
+    )
+
+
+def _o8_slots(call):
+    """The slots' pixels (i, j) of one O8 record of the call's one plane (FW
+    section 3.3.1): its quad's W1 .. W4, then its partner quad's, every slot
+    present; the record of the largest r2."""
+    plane = np.asarray(call["model"][0, 0])
+    l, m = call["l"], call["m"]
+    rows, columns, records = _records(_nonzero(plane, call["pol_map"]), l, m)
+
+    def size(x, i):
+        return int(np.abs(x[[i]]).view(np.uint64)[0])
+
+    def slots(row_class, column_class):
+        (a, a2), (b, b2) = row_class, column_class
+        return [(a, b), (a, b2), (a2, b), (a2, b2)]
+
+    found = []
+    for (r, c), kind in records.items():
+        if kind != 8:
+            continue
+        (a, _), (b, _) = rows[r], columns[c]
+        r_star = [k for k, (x, _) in enumerate(rows) if size(l, x) == size(m, b)]
+        c_star = [k for k, (y, _) in enumerate(columns) if size(m, y) == size(l, a)]
+        quads = slots(rows[r], columns[c]) + slots(rows[r_star[0]], columns[c_star[0]])
+        if all(i >= 0 and j >= 0 for i, j in quads):
+            found.append((l[a] * l[a] + m[b] * m[b], quads))
+    return max(found)[1]
+
+
+def _delta_oracle(call, deltas):
+    """The kernel oracle's sum of a model with only the given pixel values
+    {(i, j): value} (the change of a linear sum)."""
+    model = np.zeros_like(call["model"])
+    for (i, j), value in deltas.items():
+        model[0, 0, 0, i, j] = value
+    arguments = _oracle_call(dict(call, model=model))
+    return oracles.predict(**arguments, kernel_weights=True, kernel_n_minus_one=True)[0]
+
+
+def _assert_fails_where_moved(moved, details, factor=2.0):
+    """(1t_O) fails at every component that the change ``moved`` (of the
+    oracle, at the used samples) takes more than ``factor`` allowances away,
+    and there is at least one."""
+    used = details["used"]
+    count = 0
+    for part, fail, allowance in zip(
+        (np.real, np.imag), details["fail1t"], details["allowance1t"], strict=True
+    ):
+        far = np.abs(part(moved[used])) > factor * allowance
+        assert np.all(fail[far])
+        count += int(far.sum())
+    assert count > 0
+    return count
+
+
+@needs_oracle
+def test_a_perturbed_slot_weight_fails_the_kernel_bound():
+    """FW test 10 (a): engine O on the model with one non-representative pixel
+    of an O8 orbit (the partner quad's W4) changed by 64 sample budgets of
+    (1t_O), against the unperturbed oracle, fails (1t_O) wherever the change
+    shows (more than two allowances)."""
+    call = _control_call()
+    path, v = _o_run(call, _engine=None)
+    assert path == "B" and ext.decide(*_o_args(call, v))[1] == ("O",)
+    details = {}
+    assert _violations_o(call, v, _ref_run(call), details=details) == ACCURATE_O
+    i, j = _o8_slots(call)[7]
+    n = np.sqrt(1.0 - (call["l"][i] ** 2 + call["m"][j] ** 2))
+    delta = 64 * float(np.max(details["allowance1t"])) * n
+    perturbed = dict(call, model=call["model"].copy())
+    perturbed["model"][0, 0, 0, i, j] += delta
+    path, v_bad = _o_run(perturbed, _engine=None)
+    assert path == "B" and ext.decide(*_o_args(perturbed, v_bad))[1] == ("O",)
+    moved = _delta_oracle(call, {(i, j): delta})
+    found = {}
+    failed = _violations_o(call, v_bad, v_bad, details=found)
+    assert failed["bound1t_O"] > 0
+    _assert_fails_where_moved(moved, found)
+
+
+@needs_oracle
+def test_swapped_slots_fail_the_kernel_bound():
+    """FW test 10 (a): engine O on the model with the W2 and W3 pixels of one
+    O8 record's quad swapped, against the unswapped oracle, fails (1t_O)
+    wherever the swap shows (u a - v b not an integer: u v != 0 here), and
+    passes at the samples of u = v = 0, where the swap is invisible."""
+    call = _control_call()
+    call["uvw"][0, :4, :2] = 0.0  # 4 rows at u = v = 0
+    slots = _o8_slots(call)
+    (i2, j2), (i3, j3) = slots[1], slots[2]
+    w2, w3 = call["model"][0, 0, 0, i2, j2], call["model"][0, 0, 0, i3, j3]
+    swapped = dict(call, model=call["model"].copy())
+    swapped["model"][0, 0, 0, i2, j2], swapped["model"][0, 0, 0, i3, j3] = w3, w2
+    path, v_bad = _o_run(swapped, _engine=None)
+    assert path == "B" and ext.decide(*_o_args(swapped, v_bad))[1] == ("O",)
+    moved = _delta_oracle(call, {(i2, j2): w3 - w2, (i3, j3): w2 - w3})
+    details = {}
+    _violations_o(call, v_bad, v_bad, details=details)
+    _assert_fails_where_moved(moved, details)
+    zero = np.zeros(call["vis_data"].shape, bool)
+    zero[0, :4] = True
+    for fail in details["fail1t"]:
+        assert not fail[zero[details["used"]]].any()
+    assert (np.asarray(details["fail1t"])[:, ~zero[details["used"]]]).any()
+
+
+def _nu_shift(call, pixels):
+    """The change of the kernel oracle when n - 1 at the given pixels is nu (1 +
+    2^-30) (the reference's nu, formed as direction_n forms it): sum over the
+    pixels of W (e(phase + w nu 2^-30) - e(phase)), in long double, with the
+    oracle's exact phases."""
+    long = oracles.LONG
+    scale = call["frequency_coord"] / C_LIGHT
+    uvw = call["uvw"][:, :, None, :] * scale[None, None, :, None]
+    u, v, w = (uvw[..., k] for k in range(3))
+    shift = np.zeros(call["vis_data"].shape, np.clongdouble)
+    for i, j in pixels:
+        l, m = call["l"][i], call["m"][j]
+        r2 = l * l + m * m
+        n = np.sqrt(1.0 - r2)
+        nu = -r2 / (1.0 + n)
+        weight = long(call["model"][0, 0, 0, i, j] / n)
+        w_turns = w.astype(long) * long(nu)
+        phase = oracles.reduced_turns(u, l) + oracles.reduced_turns(v, m)
+        phase = phase + (w_turns - np.rint(w_turns))
+        moved = phase + w_turns * long(2.0**-30)
+        change = np.exp(1j * oracles.TWO_PI * moved) - np.exp(
+            1j * oracles.TWO_PI * phase
+        )
+        shift[..., 0] += weight * change
+    return shift
+
+
+@needs_oracle
+def test_an_oracle_with_a_moved_n_minus_one_fails_the_kernel_bound():
+    """FW test 10 (b): engine O's correct result against an oracle whose n - 1
+    at one O8 record's 8 pixels is nu (1 + 2^-30) fails (1t_O) wherever that
+    moves the oracle by more than two allowances; |w| makes the move at least
+    64 allowances at some samples."""
+    call = _control_call()
+    path, v = _o_run(call, _engine=None)
+    assert path == "B"
+    shift = _nu_shift(call, _o8_slots(call))
+    details = {}
+    _violations_o(call, v, v, shift=shift, details=details)
+    assert _assert_fails_where_moved(shift, details, factor=64.0) > 0
+    _assert_fails_where_moved(shift, details)
+
+
+@needs_oracle
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, "largest"])
+@pytest.mark.parametrize("imaginary", [False, True])
+def test_a_non_finite_or_largest_result_fails_every_bound(dtype, bad, imaginary):
+    """FW test 10 (c): a NaN, infinite or largest-float part of one predicted
+    sample of engine O fails (1_O), (1t_O), (2_O) and, for complex64, (c64)."""
+    call = _control_call(uv=1.5e3, n_baseline=12)
+    call["vis_data"] = call["vis_data"].astype(dtype)
+    path, v = _o_run(call, _engine=None)
+    v_ref = _ref_run(call)
+    wide = dict(call, vis_data=np.zeros(call["vis_data"].shape, np.complex128))
+    v_ref128 = _ref_run(wide) if dtype == np.complex64 else None
+    assert path == "B" and _violations_o(call, v, v_ref, v_ref128) == ACCURATE_O
+    value = np.finfo(dtype).max if bad == "largest" else bad
+    (v.imag if imaginary else v.real)[0, 0, 0, 0] = value
+    failed = {"bound1_O": 1, "bound1t_O": 1, "bound2_O": 1}
+    failed |= {"complex64": 1} if dtype == np.complex64 else {}
+    assert _violations_o(call, v, v_ref, v_ref128) == ACCURATE_O | failed
+
+
+@needs_oracle
+def test_the_bounds_detect_an_error_of_the_chain_length_at_the_largest_w():
+    """FW test 10 (d), as path S's perturbed test: at the sample of the largest
+    |w| (T_w about 1.3 turns; u and v 20 times w, up to about 2e8 turns, T
+    about 7e4 turns there), an error of (L_O + 16) eps sum|W| beyond engine O's
+    own fails (1t_O), which (1_O) and (2_O) cannot see there (their budgets
+    have 2 pi (6 + kappa) T_w, and the reference is farther off)."""
+    call = _control_call(uv=6e5, w_scale=0.05)
+    path, v = _o_run(call, _engine=None)
+    v_ref = _ref_run(call)
+    assert path == "B" and _violations_o(call, v, v_ref) == ACCURATE_O
+    kernel, norm = oracles.predict(
+        **_oracle_call(call), kernel_weights=True, kernel_n_minus_one=True
+    )[:2]
+    w = np.abs(call["uvw"][..., 2])[:, :, None] * call["frequency_coord"] / C_LIGHT
+    k = (*np.unravel_index(np.argmax(w), w.shape), 0)
+    chain = _o_plane_terms(call)[0, 0, 0]
+    sign = 1.0 if v[k].real >= kernel[k].real else -1.0
+    perturbed = v.copy()
+    perturbed[k] += sign * (chain + 16) * EPS * norm[k]
+    assert _violations_o(call, perturbed, v_ref) == ACCURATE_O | {"bound1t_O": 1}
+
+
+# ---------------------------------------------------------------- path B's cases on the default engine
+def _triangle_violations(call, v, v_r, keep=True, c_o=C_O, chunk=64):
+    """Where |V - V_R| exceeds (1_O) plus engine R's bound (FW section 2.2:
+    (L + 2 pi (3 T + (5 + kappa / 2) T_w) + 8 + kappa) eps sum|M/n| + U_R + 1/2
+    ulp_out, L the plane's non-zero pixels), the triangle around engine R's
+    result V_R (the reference's bits) for engine O's V, computed in NumPy
+    without the oracle: per sample and polarization, sum|M/n|, T and T_w over
+    its plane's non-zero pixels (float64), kappa, L_O and U of engine O
+    (_o_plane_terms) and of engine R (32 products and quotients per pixel).
+    Returns the number of failing components (a NaN fails)."""
+    model = np.asarray(call["model"])
+    l, m = call["l"], call["m"]
+    r2 = l[:, None] * l[:, None] + m[None, :] * m[None, :]
+    n = np.sqrt(1.0 - r2)
+    nu = -r2 / (1.0 + n)
+    kappa_plane = _plane_terms(call)[..., 1]
+    o_terms = _o_plane_terms(call)
+    scale = call["frequency_coord"] / C_LIGHT
+    referenced = sorted(set(call["pol_map"].tolist()))
+    keep = np.broadcast_to(keep, v.shape)
+    failed = 0
+    for t, a_time in enumerate(call["time_map"].tolist()):
+        for c, a_chan in enumerate(call["frequency_map"].tolist()):
+            plane = model[a_time, a_chan]
+            union = (plane[referenced] != 0).any(axis=0)
+            kappa, (chain_o, products_o) = (
+                kappa_plane[a_time, a_chan],
+                o_terms[a_time, a_chan],
+            )
+            for p, pol in enumerate(call["pol_map"].tolist()):
+                i, j = np.nonzero(plane[pol])
+                flux = float(np.sum(np.abs(plane[pol][i, j]) / n[i, j]))
+                for b0 in range(0, call["uvw"].shape[1], chunk):
+                    rows = call["uvw"][t, b0 : b0 + chunk]
+                    ok = np.isfinite(rows).all(axis=1) & keep[t, b0 : b0 + chunk, c, p]
+                    if not ok.any():
+                        continue
+                    u, vv, w = (rows[ok, k, None] * scale[c] for k in range(3))
+                    w_turns = np.abs(w * nu[i, j][None, :])
+                    span = (
+                        np.abs(u * l[i][None, :]) + np.abs(vv * m[j][None, :]) + w_turns
+                    )
+                    big_t = span.max(axis=1, initial=0.0)
+                    big_tw = w_turns.max(axis=1, initial=0.0)
+                    budget = chain_o + 2 * np.pi * (6 + kappa) * big_tw + c_o + kappa
+                    budget = (
+                        budget
+                        + union.sum()
+                        + 2 * np.pi * (3 * big_t + (5 + kappa / 2) * big_tw)
+                    )
+                    budget = (budget + 8 + kappa) * EPS * flux
+                    budget = budget + (products_o + 32 * union.sum()) * 2.0**-1074
+                    for part in (np.real, np.imag):
+                        x = part(v[t, b0 : b0 + chunk, c, p][ok]).astype(np.float64)
+                        y = part(v_r[t, b0 : b0 + chunk, c, p][ok]).astype(np.float64)
+                        ulp = _ulp(np.maximum(np.abs(x), np.abs(y)), v.real.dtype)
+                        allowed = budget + ulp.astype(np.float64)
+                        failed += int(np.sum(~(np.abs(x - y) <= allowed)))
+    return failed
+
+
+def _plane_samples(call, shape):
+    """Per sample (n_time, n_baseline, n_vis_chan, n_pol): its plane's index
+    a_time * m_chan + a_chan."""
+    m_chan = np.asarray(call["model"]).shape[1]
+    index = call["time_map"][:, None, None, None] * m_chan
+    return np.broadcast_to(index + call["frequency_map"][None, None, :, None], shape)
+
+
+#: B_CASES where (2_O) fails at some samples: the wide field of |w (n - 1)| up
+#: to about 6e5 turns (test_the_shared_w_rounding_can_put_the_reference_closer).
+BOUND2_COUNTEREXAMPLES = {"wide_field_large_w"}
+
+
+@needs_oracle
+@pytest.mark.parametrize("name", B_CASES)
+def test_path_b_s_cases_on_the_default_engine(name):
+    """Test 1's cases (B_CASES) on the default engine: decide names the NumPy
+    rule's engines; every word of the planes it names R, written or kept, is
+    the reference's; on those it names O every kept word (NaN outputs,
+    skipped rows) is the reference's and every written sample is within test
+    9's bounds and within the triangle of (1_O) and engine R's bound around
+    the reference's result (only the triangle where the oracle would not
+    fit); and the call has the same bits at 1, 0 and 7 threads. (2_O), not a
+    per-sample theorem, fails on the wide field of |w (n - 1)| up to about 6e5
+    turns, as test_the_shared_w_rounding_can_put_the_reference_closer shows
+    (BOUND2_COUNTEREXAMPLES), where (1_O), (1t_O) and the triangle hold."""
+    call = B_CASES[name]()
+    initial = call["vis_data"]
+    path, engines = ext.decide(*_o_args(call, initial))
+    assert path == "B" and engines == _route(call)
+    path, vis = _o_run(call, _engine=None)
+    assert path == "B"
+    expected = _ref_run(call)
+    expected128 = None
+    if vis.dtype == np.complex64:
+        wide = dict(call, vis_data=initial.astype(np.complex128))
+        expected128 = _ref_run(wide)
+    plane = _plane_samples(call, vis.shape)
+    on_o = np.isin(plane, [k for k, e in enumerate(engines) if e == "O"])
+    skipped = ~np.isfinite(call["uvw"]).all(axis=2)[:, :, None, None]
+    kept = np.isnan(initial.real) | np.isnan(initial.imag) | skipped
+    same = np.repeat(~on_o | kept, 2, axis=-1)
+    assert np.array_equal(_words(vis)[same], _words(expected)[same])
+    if on_o.any():
+        written = on_o & ~kept
+        if _oracle_terms(call) <= ORACLE_TERMS:
+            failed = _violations_o(call, vis, expected, expected128, keep=written)
+            if name in BOUND2_COUNTEREXAMPLES:
+                assert failed["bound2_O"] > 0
+                failed["bound2_O"] = 0
+            assert failed == ACCURATE_O
+        assert _triangle_violations(call, vis, expected, keep=written) == 0
+    for threads in (1, 0, 7):
+        again = _o_run(call, threads=threads, _engine=None)[1]
+        assert again.tobytes() == vis.tobytes(), threads
 
 
 # ---------------------------------------------------------------- routing and options
 def test_decide_names_the_forced_engine_on_every_plane_of_path_b():
     """engines[a_time * m_chan + a_chan] of a 2 x 3 model (model time 1 and
     model channel 1 without samples): 'O' on every plane with samples under
-    _engine='O', 'R' under 'R' and by default ('auto'); dft_predict then takes
-    path B."""
+    _engine='O', 'R' under 'R', and by default ('auto') the NumPy rule's
+    engine of each (engine R on these small planes, whose tables cost more
+    than half of engine R's operations); dft_predict then takes path B."""
     call = _call(
         _sky(30, (2, 3, 2, 12, 10)),
         n_time=3,
@@ -1642,28 +2407,32 @@ def test_decide_names_the_forced_engine_on_every_plane_of_path_b():
     shape = call["uvw"].shape[:2] + (2, 2)
     args = _o_args(call, np.zeros(shape, np.complex128))
     pattern = (True, False, True, True, False, True)
-    for engine, name in (("O", "O"), ("R", "R"), ("auto", "R")):
+    for engine, name in (("O", "O"), ("R", "R")):
         engines = tuple(name if used else None for used in pattern)
         assert ext.decide(*args, _engine=engine) == ("B", engines)
+    rule = _route(call)
+    assert tuple(e is not None for e in rule) == pattern and set(rule) == {"R", None}
+    assert ext.decide(*args, _engine="auto") == ("B", rule)
     assert ext.decide(*args) == ext.decide(*args, _engine="auto")
     vis = np.zeros(shape, np.complex128)
     assert ext.dft_predict(*_o_args(call, vis), _engine="O") == "B" and vis.any()
 
 
+@needs_oracle
 def test_engine_o_runs_the_d_b2_calls_it_is_forced_on():
-    """D-B2 (w = 0, path S too costly): engine O on every plane under
-    _engine='O', within the smoke bound of the reference's bits."""
+    """D-B2 (w = 0, path S too costly): engine R on every plane by default
+    (the reference's bits), engine O on every plane under _engine='O', within
+    test 9's bounds."""
     call = _d_b2_call(m_chan=2)
     shape = call["uvw"].shape[:2] + (2, 2)  # 2 channels, 2 polarizations
-    assert ext.decide(*_o_args(call, np.zeros(shape, complex)), _engine="O") == (
-        "B",
-        ("O", "O"),
-    )
+    args = _o_args(call, np.zeros(shape, complex))
+    assert ext.decide(*args) == ("B", ("R", "R"))
+    assert ext.decide(*args, _engine="O") == ("B", ("O", "O"))
     call = _d_b2_call()
     call["vis_data"] = np.zeros(call["uvw"].shape[:2] + (1, 2), np.complex128)
     path, v_o = _o_run(call)
     assert path == "B"
-    _assert_smoke_bound(call, v_o, _ref_run(call))
+    assert _violations_o(call, v_o, _ref_run(call)) == ACCURATE_O
 
 
 def test_a_path_s_call_stays_s_under_every_engine():
@@ -1684,8 +2453,9 @@ def test_a_path_s_call_stays_s_under_every_engine():
 
 def test_bind_returns_the_entry_or_a_wrapper_with_its_options():
     """bind's defaults give dft_predict itself; other values a functools.wraps
-    wrapper of it that runs the extension with them (engine O's bits under
-    _engine='O', which are not engine R's)."""
+    wrapper of it that runs the extension with them (engine R's bits under
+    _engine='R', which are not engine O's, the rule's engine of this plane
+    and the default's)."""
     from astroviper._kernels.fast import dft
 
     assert {"bind", "dft_predict"} <= set(dft.__all__)
@@ -1693,6 +2463,7 @@ def test_bind_returns_the_entry_or_a_wrapper_with_its_options():
     defaults = {"isa": "best", "_core": "auto", "_engine": "auto"}
     assert dft.bind("dft_predict", **defaults) is dft.dft_predict
     call = _o_call("centred_48x64_other_cells", n_baseline=20)
+    assert ext.decide(*_o_args(call, call["vis_data"])) == ("B", ("O",))
     default_bits = _o_run(call, _engine="auto")[1].tobytes()
     for options in (
         {"isa": "generic"},
@@ -1710,7 +2481,7 @@ def test_bind_returns_the_entry_or_a_wrapper_with_its_options():
         assert bound(*_o_args(call, vis), processing_function_threads=2) is None
         expected = _o_run(call, threads=2, **(defaults | options))[1]
         assert vis.tobytes() == expected.tobytes(), options
-        assert (vis.tobytes() == default_bits) == (options.get("_engine") != "O")
+        assert (vis.tobytes() == default_bits) == (options.get("_engine") != "R")
     with pytest.raises(ValueError, match="'dft_image' is not an entry of"):
         dft.bind("dft_image")
     with pytest.raises(TypeError):

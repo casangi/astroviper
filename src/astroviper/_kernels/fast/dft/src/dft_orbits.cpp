@@ -1,8 +1,9 @@
 // Path B's engine O (stage 2, dft_exact_w.hpp): a model plane's orbits under the mirror
 // symmetries of its axes, the counting pass that sizes their layout and chooses the engine,
-// the packing, and the items (their sums: src/dft_o_kernels.inc). Not yet routed by the rule:
-// the engine rule gives engine R on every plane of path B, and predict and decide run engine O
-// where the call's _engine option forces it; the test entry plane_engines counts and packs.
+// the packing, and the items (their sums: src/dft_o_kernels.inc). The decision (dft_separable.cpp,
+// choose_engines) runs the counting pass of every plane of a call of path B with w != 0 and
+// gives it engine O where the rule (engine_of) says so, or where the call's _engine option
+// forces it; the test entry plane_engines counts and packs.
 //
 // The definitions (FW section 3.3.1-3.3.2 and 3.4, pinned where it leaves room):
 //

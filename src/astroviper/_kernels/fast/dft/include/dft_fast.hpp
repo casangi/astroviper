@@ -20,15 +20,19 @@
 //                       they are the same however the rows and channels are
 //                       split into calls that take S;
 //   exact_w (path B)    a used row has w != 0, or path S would cost too much
-//                       (D-B2): engine R, the reference's own operations in its
-//                       order, vectorised across samples (dft_exact_w.cpp), so
-//                       that every value written is the reference's, bit for
-//                       bit, at any thread count and with either ISA; or,
-//                       where the call's engine option forces it (stage 2,
-//                       not yet the default), engine O, the sum over the
-//                       orbits of the axes' mirror symmetries (dft_orbits.cpp),
-//                       exact algebra whose bits depend only on a sample's u,
-//                       v, w and model plane;
+//                       (D-B2), plane by plane by the engine that the engine
+//                       rule chooses from the plane, l, m and pol_map alone
+//                       (engine R for every plane of a D-B2 call): engine R,
+//                       the reference's own operations in its order,
+//                       vectorised across samples (dft_exact_w.cpp), so that
+//                       every value written on its planes is the reference's,
+//                       bit for bit, at any thread count and with either ISA;
+//                       or engine O, on dense mirror-symmetric planes, the sum
+//                       over the orbits of the axes' mirror symmetries
+//                       (dft_orbits.cpp), exact algebra within an oracle bound
+//                       of the exact value as path S is. A sample's bits
+//                       depend only on its u, v and w, its model plane, l, m
+//                       and pol_map (not on the threads or the ISA);
 //   declined            anything else, including a call that cannot allocate
 //                       its buffers or start its threads; nothing is written
 //                       and the caller runs the reference binding (its bits,
@@ -66,8 +70,9 @@ enum class Element { float32, float64, complex64, complex128 };
 enum class Core { automatic, full };
 
 // The engine of path B's planes (the _engine option, for tests and
-// benchmarks): the engine rule (automatic; engine R in this stage), or engine R
-// or engine O on every plane of path B.
+// benchmarks): the engine rule (automatic: E(p) of each plane's counting pass,
+// engine R on every plane of a D-B2 call), or engine R or engine O on every
+// plane of path B.
 enum class EngineChoice { automatic, R, O };
 
 // One call, as the reference binding sees it after its checks: C-contiguous

@@ -1,11 +1,14 @@
 #pragma once
 
 // Path B of the fast dft_predict (src/dft_exact_w.cpp): the calls with w != 0, and the
-// w = 0 calls whose path S would cost too much (D-B2), by engine R, the reference's own
-// arithmetic vectorised across samples, so that every value it writes is the reference's.
-// Stage 2's engine O (src/dft_orbits.cpp): the layout of a plane's orbits, its counting pass,
-// the choice between the engines (not yet routed: the engine rule gives engine R everywhere,
-// and engine O runs where the call's _engine option forces it), its packing and its items.
+// w = 0 calls whose path S would cost too much (D-B2), plane by plane by one of two engines:
+// engine R, the reference's own arithmetic vectorised across samples, so that every value it
+// writes on its planes is the reference's; or engine O (src/dft_orbits.cpp), the exact sum over
+// the orbits of the axes' mirror symmetries, within an oracle bound of the exact value as path
+// S is, on the dense mirror-symmetric planes where the engine rule (engine_of) chooses it: the
+// layout of a plane's orbits, its counting pass, the choice between the engines, its packing
+// and its items. The rule is a function of the plane, l, m and pol_map alone; a D-B2 call takes
+// engine R on every plane, and the call's _engine option can force either engine.
 
 #include <cstdint>
 #include <vector>
@@ -48,16 +51,6 @@ struct BScratch {
     Buffer cos_block, sin_block;  // their phasors at a block of pixels: kLanes per pixel
 };
 
-// Writes the visibilities of a call that takes path B: every sample of the planes (each with
-// samples, analysed by analyse_plane), u, v and w scaled by scale (per visibility channel), by
-// the engine of path_b_engine. Throws std::bad_alloc or std::system_error (no buffer or thread)
-// only before its first write, as path S; and std::logic_error if engine R's counted pixels of
-// a plane are not its layout's (before any write) or engine O's packing of a plane differs from
-// its counting pass (before that plane's first write): bugs, which predict lets propagate.
-template <typename ModelT, typename VisT>
-void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
-                     const double* scale);
-
 // ---------------------------------------------------------------- engine O's layout
 //
 // Engine O sums a plane over the orbits of its pixels under the mirror symmetries of its axes
@@ -86,13 +79,6 @@ AxisClasses axis_classes(const double* x, i64 n, const std::vector<unsigned char
 
 // The engine of path B that computes a plane (engine_of).
 enum class BEngine { R, O };
-
-// The engine of every plane of a call that takes path B, as predict_exact_w computes it and
-// decide names it: engine O where the call's _engine option forces it, else engine R (the
-// engine rule, _engine = "auto", gives engine R until its bounds are tested).
-inline BEngine path_b_engine(const Call& call) {
-    return call.engine == EngineChoice::O ? BEngine::O : BEngine::R;
-}
 
 // The counting pass of one plane (count_orbits): its classes and octant partners, its records
 // per tile, where each is packed, the cost and memory measures of both engines and the choice.
@@ -212,5 +198,21 @@ void pack_orbits(const ModelT* plane, i64 n_l, i64 n_m, const PlaneLayout& layou
 // The test entry's check of a packed layout against its counting pass, through the tiles'
 // views: the tiles, their rows' records tables, records and offsets (std::logic_error).
 void check_layout(const OCounts& counts, const OLayout& packed);
+
+// ---------------------------------------------------------------- path B's driver
+
+// Writes the visibilities of a call that takes path B: every sample of the planes (each with
+// samples, analysed by analyse_plane), u, v and w scaled by scale (per visibility channel), plane
+// p by engines[p] (the call's decision: the engine rule from the counting pass, D-B2's engine R,
+// or the engine that the _engine option forces), engine O from its counting pass counts[p]
+// (empty for the planes of engine R). Throws std::bad_alloc or std::system_error (no buffer or
+// thread) only before its first write, as path S; and std::logic_error if engine R's counted
+// pixels of a plane are not its layout's (before any write) or engine O's packing of a plane
+// differs from its counting pass (before that plane's first write): bugs, which predict lets
+// propagate.
+template <typename ModelT, typename VisT>
+void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
+                     const double* scale, const std::vector<BEngine>& engines,
+                     const std::vector<OCounts>& counts);
 
 }  // namespace dft_fast

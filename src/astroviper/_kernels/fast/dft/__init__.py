@@ -7,9 +7,11 @@ It computes the reference's exact direct sum (``direct_fourier_transform_cpp``)
 
 without approximating any term: by an exact algebraic refactoring at
 ``w == 0`` (path S, within rounding of the exact value but not bitwise equal
-to the reference), or by the reference's own arithmetic (path B, bit for bit
-the reference). Each call takes one path, chosen in C++ from its inputs alone
-(all of its model planes, rows and w) before anything is written:
+to the reference), or, with ``w``, by the reference's own arithmetic (path B's
+engine R, bit for bit the reference) or by an exact algebraic refactoring
+(path B's engine O, within rounding of the exact value). Each call takes one
+path, chosen in C++ from its inputs alone (all of its model planes, rows and
+w) before anything is written:
 
 ``"S"``
     Every used row (all three uvw finite) has ``w == 0``, and the separable
@@ -32,20 +34,31 @@ the reference). Each call takes one path, chosen in C++ from its inputs alone
 ``"B"``
     A used row has ``w != 0`` (``-0.0`` counts as 0), or the call is one of
     ``w == 0`` that the separable sum would cost too much for (a sparse
-    model): engine R, the reference's own operations in its order, vectorised
-    across samples, so that every value it writes is the reference's, bit for
-    bit (signed zeros and subnormals included), whatever the threads and the
-    instruction set. It writes the samples that the reference writes and no
-    other, and a sample's bits do not depend on how the rows and channels are
-    split into calls that take B (a part whose used rows all have ``w == 0``
-    can take S). Its scaled ``|u|``, ``|v|`` and ``|w|`` must be below 2^51
-    turns, as for S. Stage 2's engine O, the exact sum over the orbits of the
-    mirror symmetries of the image axes (up to 8 pixels per record, the
-    phases ``u l`` and ``v m`` exact before one rounding, as in S), runs only
-    where the test and benchmark option ``_engine="O"`` forces it (below): it
-    is within rounding of the exact value, not bitwise the reference, and a
-    sample's bits do not depend on the threads, the instruction set or the
-    splits of the call either.
+    model). Each model plane is computed by one of two engines, which the
+    engine rule chooses from the plane alone (its referenced polarizations,
+    ``l``, ``m`` and ``pol_map``; never from the samples, the threads or the
+    instruction set), engine R for every plane of a ``w == 0`` call:
+
+    * engine R, the reference's own operations in its order, vectorised
+      across samples, so that every value it writes on its planes is the
+      reference's, bit for bit (signed zeros and subnormals included),
+      whatever the threads and the instruction set;
+    * engine O, on dense mirror-symmetric planes (the rule's choice where it
+      needs at most half of engine R's operations and no more memory), the
+      exact sum over the orbits of the mirror symmetries of the image axes
+      (up to 8 pixels per record, the phases ``u l`` and ``v m`` exact before
+      one rounding, as in S, and the reference's own ``w (n - 1)``): exact
+      algebra, within an oracle bound of the exact value as S is (not bitwise
+      the reference), its bits as invariant as engine R's.
+
+    The test entry ``_dft_fast_ext.plane_engines`` exposes the rule's choice
+    per plane, and ``decide`` names each plane's engine (below). A sample's
+    bits depend only on its ``u``, ``v`` and ``w``, its model plane, ``l``,
+    ``m`` and ``pol_map``: not on the threads or the instruction set, nor on
+    how the rows and channels are split into calls that take B (a part whose
+    used rows all have ``w == 0`` can take S, or engine R by D-B2). It writes
+    the samples that the reference writes and no other. Its scaled ``|u|``,
+    ``|v|`` and ``|w|`` must be below 2^51 turns, as for S.
 ``"declined"``
     Anything else, including every call the reference binding would convert
     or reject and a call that cannot allocate its buffers or start its
@@ -69,11 +82,12 @@ the entry with these options (``dft_predict`` itself for the defaults):
   ``_core`` is engine O's ``e(w (n - 1))``: ``"auto"`` (the core of the
   reference's ``cos_sin_of_turns``, without its reductions, in a tile where
   ``|w (n - 1)| <= 1/8``) or ``"full"`` (the full function everywhere), which
-  give the same bits. ``_engine``: ``"auto"`` (the engine rule, which gives
-  engine R in this stage), ``"R"``, or ``"O"``, which forces engine O on every
-  plane of path B (D-B2's calls included; calls of path S stay S), without the
-  engine rule's guarantee that its packed plane takes no more memory than
-  engine R's (M_O <= M_R).
+  give the same bits. ``_engine``: ``"auto"`` (the engine rule, above),
+  ``"R"``, which forces engine R on every plane of path B (the reference's
+  bits), or ``"O"``, which forces engine O on every plane of path B (D-B2's
+  calls included; calls of path S stay S), without the engine rule's
+  guarantee that its packed plane takes no more memory than engine R's (M_O
+  <= M_R).
 
 A call of ``dft_predict`` with a keyword ``isa``, ``_core`` or ``_engine`` is
 declined, and the reference raises its ``TypeError`` (it has no such
@@ -87,20 +101,25 @@ bad value of an option:
 
 * ``path`` is the path that the extension's ``dft_predict`` takes for the
   same arguments (``"S"``, ``"B"`` or ``"declined"``): its acceptance and
-  then its decision, the same C++ function, without packing a plane. A call
-  that cannot allocate its buffers or start its threads declines there,
-  which ``decide`` cannot foresee.
+  then its decision, the same C++ function, without packing a plane (for
+  path B it runs engine O's counting pass of each plane, which the engine
+  rule needs). A call that cannot allocate its buffers or start its threads
+  declines there, which ``decide`` cannot foresee.
 * ``engines`` names, per model plane ``(a_time, a_chan)`` at index
   ``a_time * m_chan + a_chan``, what computes its samples: ``"S"`` (path S),
   ``"R"`` (path B's engine R, the reference's bits), ``"O"`` (path B's engine
-  O), or ``None`` for a plane without samples (no used row of its time or no
-  channel of its channel); ``()`` when the call declines.
+  O, within an oracle bound; never the reference's bits), or ``None`` for a
+  plane without samples (no used row of its time or no channel of its
+  channel); ``()`` when the call declines. With the default ``_engine``,
+  these are the engine rule's.
 
 Since a sample's bits do not depend on how the rows and channels are split
 into calls that take the same path, a share of a call (some of its rows or
 channels) writes the call's bits for its samples when ``decide`` gives it
-the call's path; a share can take another path (one whose used rows all have
-``w == 0`` can take S).
+the call's path and engines (a plane's engine depends on the plane alone, so
+a share of path B with w != 0 has the call's engines); a share can take
+another path (one whose used rows all have ``w == 0`` can take S, or path B
+with engine R by D-B2).
 
 ``_analyse(plane, pol_map, m, threads=1, *, isa="best")`` and ``_pack(plane,
 layout, l, m, threads=1, *, isa="best")`` are private entries for
@@ -164,7 +183,7 @@ def bind(entry, *, isa="best", _core="auto", _engine="auto"):
         ``cos_sin_of_turns`` in a tile where ``|w (n - 1)| <= 1/8``) or
         ``"full"`` (the full function everywhere). Both give the same bits.
     _engine : str
-        ``"auto"`` (the default: the engine rule, engine R in this stage),
+        ``"auto"`` (the default: the engine rule, per plane of path B),
         ``"R"`` or ``"O"`` (that engine on every plane of path B; ``"O"``
         without the rule's guarantee M_O <= M_R). Calls of path S stay S.
 

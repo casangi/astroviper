@@ -14,8 +14,14 @@ Every DFT call of the workers' trace files takes path S, none declines.
 The ``w_term=True`` variant runs the same driver with w != 0 in the shipped
 predicts and ``uvw_params={"w_term": True}`` in the simulate, once under
 ``dft=fast`` and once with ``ASTROVIPER_KERNELS`` unset (the reference arm):
-every DFT call of the workers takes path B, and the simulated ``VISIBILITY``
-and the shipped predict are bitwise the reference arm's.
+every DFT call of the workers takes path B. The driver's ``decide()`` names
+engine O for the shipped predict's dense centred model (the engine rule's),
+whose worker results are bitwise the driver's (engine O invariant across
+processes and misaligned frames); against the reference arm the shipped
+predict is within the triangle of (1_O) and engine R's bound, computed in
+NumPy (test_dft_fast_o.py's ``_triangle_violations``), and the simulated
+``VISIBILITY`` within 1e-10 of the largest reference value (the w term itself
+is about 2e-4 of it), both arms finite and non-zero.
 """
 
 import json
@@ -23,6 +29,8 @@ import socket
 
 import numpy as np
 import pytest
+
+from tests.unit.kernels.test_dft_fast_o import _triangle_violations
 
 pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
@@ -37,6 +45,7 @@ from xradio.image import make_empty_sky_image, write_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper._kernels.fast.dft import _dft_fast_ext as fast_ext
 from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
@@ -66,6 +75,7 @@ frequency = np.array([1e11])
 maps = (np.zeros(1, np.int64), np.zeros(3, np.int64), np.arange(2, dtype=np.int64))
 expected = np.zeros((3, 40, 1, 2), np.complex128)
 shim.dft_predict(model, expected, uvw, frequency, *maps, l, m)
+path, engines = fast_ext.decide(model, expected, uvw, frequency, *maps, l, m)
 
 center = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 phase_center = np.array([[center.ra.rad, center.dec.rad]])
@@ -79,6 +89,10 @@ sky = np.zeros((1, 1, 1, 64, 64))
 sky[0, 0, 0, 24:40, 20:44] = rng.uniform(0, 1e-3, (16, 24))
 image["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
 work = os.environ["WORK_DIR"]
+np.savez(
+    os.path.join(work, "shipped.npz"), model=model, uvw=uvw, frequency_coord=frequency,
+    frequency_map=maps[0], time_map=maps[1], pol_map=maps[2], l=l, m=m, vis=expected,
+)
 write_image(image, os.path.join(work, "model.img.zarr"), out_format="zarr", overwrite=True)
 
 client = local_client(
@@ -124,6 +138,7 @@ np.save(os.path.join(work, "visibility.npy"), xds.VISIBILITY.values)
 print("RESULT", json.dumps({
     "driver": os.getpid(), "shipped": shipped,
     "expected": hashlib.sha256(expected.tobytes()).hexdigest(),
+    "decide": [path, list(engines)],
     "max_abs_w": float(np.nanmax(np.abs(xds.UVW.values[..., 2]))),
 }))
 """
@@ -167,13 +182,24 @@ def test_dask_workers_take_path_s(run_python, tmp_path):
         ASTROVIPER_KERNELS_TRACE=str(trace),
     )
     calls = _worker_calls(trace, result)
+    assert result["decide"] == ["S", ["S"]]
     assert {(r["impl"], r["path"], r["error"]) for r in calls} == {("fast", "S", None)}
     assert len(calls) > len(result["shipped"])  # the simulate's calls ran there too
 
 
-def test_dask_workers_take_path_b_with_the_reference_bits(run_python, tmp_path):
-    """``w_term=True``: every worker call takes path B, and the simulated
-    VISIBILITY and the shipped predict are bitwise the reference arm's."""
+#: The shipped predict's arrays that shipped.npz holds besides its result.
+SHIPPED = ("model", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map")
+SHIPPED += ("l", "m")
+
+
+def test_dask_workers_take_path_b_within_the_bounds_of_the_reference_arm(
+    run_python, tmp_path
+):
+    """``w_term=True``: every worker call takes path B; the shipped predict's
+    dense centred model takes engine O (decide), whose worker results are
+    bitwise the driver's (checked in ``_run``) and within the triangle of
+    (1_O) and engine R's bound of the reference arm's; the simulated
+    VISIBILITY within 1e-10 of the reference arm's largest value."""
     trace = tmp_path / "trace"
     fast = _run(
         run_python,
@@ -184,12 +210,21 @@ def test_dask_workers_take_path_b_with_the_reference_bits(run_python, tmp_path):
     )
     ref = _run(run_python, tmp_path / "ref", True)  # ASTROVIPER_KERNELS unset
     assert fast["max_abs_w"] > 0 and ref["max_abs_w"] == fast["max_abs_w"]
+    assert fast["decide"] == ref["decide"] == ["B", ["O"]]
     calls = _worker_calls(trace, fast)
     assert {(r["impl"], r["path"], r["error"]) for r in calls} == {("fast", "B", None)}
     assert len(calls) > len(fast["shipped"])  # the simulate's calls ran there too
-    assert fast["expected"] == ref["expected"]  # the shipped predict, B = reference
+    shipped = {arm: np.load(tmp_path / arm / "shipped.npz") for arm in ("fast", "ref")}
+    call = {k: shipped["fast"][k] for k in SHIPPED}
+    for k in SHIPPED:
+        assert shipped["ref"][k].tobytes() == call[k].tobytes(), k
+    v_o, v_ref = shipped["fast"]["vis"], shipped["ref"]["vis"]
+    assert np.isfinite(v_o).all() and v_o.tobytes() != v_ref.tobytes()  # engine O ran
+    assert _triangle_violations(call, v_o, v_ref) == 0
     vis = {arm: np.load(tmp_path / arm / "visibility.npy") for arm in ("fast", "ref")}
     assert vis["fast"].dtype == vis["ref"].dtype
     assert vis["fast"].shape == vis["ref"].shape
-    assert np.count_nonzero(vis["ref"]) > 0
-    assert vis["fast"].tobytes() == vis["ref"].tobytes()
+    for arm in ("fast", "ref"):
+        assert np.isfinite(vis[arm]).all() and np.count_nonzero(vis[arm]) > 0, arm
+    largest = np.abs(vis["ref"]).max()
+    assert np.abs(vis["fast"] - vis["ref"]).max() <= 1e-10 * largest

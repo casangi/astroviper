@@ -8,11 +8,13 @@
 // same bits. _core and _engine are test and benchmark options of path B's
 // engine O: _core "auto" (its core where |w (n - 1)| <= 1/8 in a tile) or
 // "full" (the full function everywhere), which give the same bits; _engine
-// "auto" (the engine rule: engine R in this stage), "R" or "O" (that engine on
-// every plane of path B). Any other value of the three raises ValueError. For
-// its other arguments it never raises: it declines every call that the
-// reference binding would not run exactly as given, so that pybind11's
-// conversions, the defaults and every error message stay the reference's:
+// "auto" (the engine rule: per plane, engine O where its counting pass says so
+// in a call with w != 0, else engine R, as in every D-B2 call), "R" or "O"
+// (that engine on every plane of path B). Any other value of the three raises
+// ValueError. For its other arguments it never raises: it declines every call
+// that the reference binding would not run exactly as given, so that
+// pybind11's conversions, the defaults and every error message stay the
+// reference's:
 //
 // * argument names, as pybind11 binds them to the reference's parameters
 //   (too many positional ones, an unknown, repeated or missing name);
@@ -37,7 +39,9 @@
 // (dft_fast::decide), and returns it without writing anything: (path,
 // engines), the path that dft_predict takes and the engine of each model
 // plane, a_time * m_chan + a_chan: "S" (path S), "R" or "O" (path B's engine R
-// or O) or None (a plane without samples); () if it declines.
+// or O, as the engine rule or the _engine option gives it: the decision runs
+// the counting pass of engine O) or None (a plane without samples); () if it
+// declines.
 //
 // cos_sin_turns_core(turns, *, isa="best") is a test entry of engine O's core
 // of cos_sin_of_turns, for |turns| <= 1/8 (ValueError for any other or
@@ -55,9 +59,10 @@
 // routines and return the same values.
 //
 // plane_engines(model, l, m, pol_map, *, _threads=1, _miscount=None) is a test
-// entry of path B's engine O (stage 2, not yet the rule's): per model plane,
-// a_time * m_chan + a_chan, None where analyse_plane rejects it, else (engine,
-// n4, n8, F_O, F_R, M_O, M_R) of its counting pass (count_orbits, engine_of).
+// entry of path B's engine O, the engine rule's choice exposed: per model
+// plane, a_time * m_chan + a_chan, None where analyse_plane rejects it, else
+// (engine, n4, n8, F_O, F_R, M_O, M_R) of its counting pass (count_orbits,
+// engine_of; the engine that a call with w != 0 gives the plane).
 // It also packs every plane (pack_orbits) and checks the packed layout against
 // the counting pass (check_layout), raising RuntimeError where they differ;
 // _miscount perturbs the counts before the packing (the check's negative
@@ -818,21 +823,23 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
     module.doc() =
         "Fast dft_predict: the exact separable sum at w = 0 (path S) and path B (w != 0, and "
         "the w = 0 calls that path S would cost too much for): engine R, the reference's own "
-        "arithmetic, vectorised, or engine O, the exact sum over the orbits of the axes' "
-        "mirror symmetries (where _engine='O' forces it); declining every other call to the "
-        "reference";
+        "arithmetic, vectorised (the reference's bits), or engine O, the exact sum over the "
+        "orbits of the axes' mirror symmetries (within an oracle bound, as path S), plane by "
+        "plane as the engine rule chooses; declining every other call to the reference";
     module.attr("ISA") = dft_fast::kernels().isa;  // chosen once, at this import
     module.attr("DECLINED") = kDeclined;
     module.def("dft_predict", &dft_predict,
                "dft_predict(*args, isa='best', _core='auto', _engine='auto', **kwargs) with the "
                "reference's arguments: writes the visibilities and returns 'S' or 'B' (engine "
-               "R: the reference's bits), or writes nothing and returns 'declined' (the caller "
-               "then runs the reference). isa: the routines of paths S and B, 'best' (those of "
-               "ISA) or 'generic' (the baseline ones, the same bits). _core and _engine, test "
-               "and benchmark options of path B's engine O: _core 'auto' (its core where "
-               "|w (n - 1)| <= 1/8 in a tile) or 'full' (the full function everywhere), the same "
-               "bits; _engine 'auto' (the engine rule: engine R), 'R' or 'O' (that engine on "
-               "every plane of path B). Another value of an option raises ValueError.",
+               "R's planes: the reference's bits; engine O's: within an oracle bound), or writes "
+               "nothing and returns 'declined' (the caller then runs the reference). isa: the "
+               "routines of paths S and B, 'best' (those of ISA) or 'generic' (the baseline "
+               "ones, the same bits). _core and _engine, test and benchmark options of path B's "
+               "engine O: _core 'auto' (its core where |w (n - 1)| <= 1/8 in a tile) or 'full' "
+               "(the full function everywhere), the same bits; _engine 'auto' (the engine rule: "
+               "per plane, engine O where its counting pass chooses it in a call with w != 0, "
+               "else engine R), 'R' or 'O' (that engine on every plane of path B). Another value "
+               "of an option raises ValueError.",
                py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto");
     module.def("decide", &decide,
                "decide(*args, isa='best', _core='auto', _engine='auto', **kwargs) with "
@@ -840,8 +847,9 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "without writing anything, as (path, engines): the path that dft_predict takes "
                "('S', 'B' or 'declined'; it declines where decide does not when it cannot "
                "allocate its buffers or start its threads), and per model plane, a_time * "
-               "m_chan + a_chan, 'S' (path S), 'R' or 'O' (path B's engine R or O) or None (a "
-               "plane without samples); () if it declines.",
+               "m_chan + a_chan, 'S' (path S), 'R' or 'O' (path B's engine R or O: the engine "
+               "rule's or the _engine option's) or None (a plane without samples); () if it "
+               "declines.",
                py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
@@ -897,7 +905,7 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                py::arg("threads") = 1, py::kw_only(), py::arg("isa") = "best");
     module.def("plane_engines", &plane_engines_entry,
                "plane_engines(model, l, m, pol_map, *, _threads=1, _miscount=None): a test entry "
-               "of path B's engine O (its rule is not yet routed). model: an ndarray (m_time, "
+               "of path B's engine O (the engine rule's choice). model: an ndarray (m_time, "
                "m_chan, m_pol, n_l, n_m) of float32, float64, complex64 or complex128; l, m: "
                "float64 of n_l and n_m finite values with max(l^2) + max(m^2) < 1; pol_map: 1-D "
                "int64, values in "
