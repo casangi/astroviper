@@ -503,10 +503,13 @@ Path predict(const Call& call, const KeptDecision* kept) {
     // thread (std::system_error) declines: both can happen only before the
     // first write of path S or B, so vis_data is untouched, and the reference
     // then runs and succeeds or fails on its own terms. Nothing else is
-    // expected to throw (every size comes from an existing array); anything
-    // else would be a bug (such as path B's std::logic_error, also thrown
-    // before any write), and it propagates (the switch's trace records it)
-    // instead of being hidden by a decline.
+    // expected to throw (every size comes from an existing array) but for a
+    // kept decision of other arguments (std::invalid_argument, before any
+    // write); anything else would be a bug, such as path B's std::logic_error:
+    // thrown before any write by engine R's check of its counted pixels, but
+    // by engine O's check of its packing before that plane's first write,
+    // which can follow an earlier plane's writes. Both propagate (the
+    // switch's trace records them) instead of being hidden by a decline.
     try {
         switch (call.model_type) {
             case Element::float32:
