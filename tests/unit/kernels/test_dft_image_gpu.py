@@ -2653,6 +2653,39 @@ def test_a_short_last_band_with_a_longer_block_is_within_need(
     assert _differing(call.values["normalization"], normalization) == 0
 
 
+@pytest.mark.parametrize(
+    "name, parts",
+    [
+        ("complex64_mixed", 2),
+        ("float32_mixed", 1),
+        ("uv_float64_mixed", 1),
+        ("pol3", 2),
+    ],
+)
+def test_real_images_and_the_uv_sampling_hold_one_part_of_the_sums(
+    device, fast, monkeypatch, name, parts
+):
+    """A real image and the uv sampling have no imaginary sums: the host's
+    plane sums and the device's (``need()``) hold one part of a chain and
+    pixel, a complex image two (review round 2, R4); IR's bytes, and the
+    pool's high-water mark within ``need()``."""
+    shapes, plane = [], gpu._Run._plane
+
+    def keep(self, *args):
+        sums = plane(self, *args)
+        shapes.append(sums.shape[1])
+        return sums
+
+    monkeypatch.setattr(gpu._Run, "_plane", keep)
+    call = cases.case(name)
+    image, normalization = _expected(call)
+    run, high = _measured(call, gpu.bind(call.entry, gpu_min_size=0), monkeypatch)
+    assert shapes and set(shapes) == {parts} and run.parts == parts
+    assert 0 < high <= run.need()
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+
+
 # ---------------------------------------------------------------------------------------------- concurrency (GD 12)
 def test_two_threads_at_once_give_the_serial_bytes(device, fast, monkeypatch):
     names = ("planes_2x3", "pol6_repeated")

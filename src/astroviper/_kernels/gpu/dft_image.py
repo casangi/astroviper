@@ -86,7 +86,8 @@ Paths (the trace line of each call, ``report_path("dft_image", path, ...)``)
     overflow a sum), and its conversions, results and exceptions are the
     reference's.
 
-Memory. Host: the plane's sums (16 bytes a chain and pixel), the geometry
+Memory. Host: the plane's sums (8 bytes a chain and pixel per part: 16 for a
+complex image, 8 for a real one and the uv sampling), the geometry
 (n and n - 1, 16 bytes a pixel, formed with 24 at most), the fast imager's
 stored samples, and per pixel band its pixel list and the write's
 temporaries (12 bytes a band pixel). Device (``_Run.need``, checked before
@@ -976,6 +977,7 @@ class _Run:
         self.stats = stats
         m_time, m_chan, self.m_pol, self.n_l, self.n_m = call.shape
         self.cplx, self.ncomp = _kinds(call)
+        self.parts = 2 if self.cplx else 1  # the sums' parts: (re, im), or re
         self.samples = int(info["samples"])
         self.n_pol = call["weight"].shape[3]
         self.n, self.nm1, self.tile_max = call.geometry
@@ -1049,11 +1051,11 @@ class _Run:
         tiles = -(-rows // 4) * _column_tiles(self.n_m)[0]
         chunk = min(self.samples, _CHUNK)
         block = min(self._block(r0, r1), chunk) or 1
-        chains = self.n_pol
+        chains, part_bytes = self.n_pol, 8 * self.parts  # a chain's sums: per pixel
         return _rounded(
             *(4 * pixels,) * 3,
             8 * pixels,
-            *(16 * min(chains - g, 4) * pixels for g in range(0, chains, 4)),
+            *(part_bytes * min(chains - g, 4) * pixels for g in range(0, chains, 4)),
             8 * tiles,
             8 * self.n_l,
             8 * self.n_m,
@@ -1129,7 +1131,8 @@ class _Run:
             self.stats["planes"] = position
 
     def _plane(self, position, smp, values):
-        """The sums (n_chains, 2, r_gpu, n_m) of one plane on the device.
+        """The sums (n_chains, parts, r_gpu, n_m) of one plane on the device:
+        (re, im) for a complex image, re for a real one and the uv sampling.
 
         A band's buffers are released before the next band's are allocated,
         and an upload chunk's before the next chunk's, so that the pool holds
@@ -1138,7 +1141,7 @@ class _Run:
         cp, f = self.cp, self.functions
         n_chains, n_s = values.shape[1], smp.shape[0]
         groups = [list(range(g, min(g + 4, n_chains))) for g in range(0, n_chains, 4)]
-        sums = np.zeros((n_chains, 2, self.r_gpu, self.n_m))
+        sums = np.zeros((n_chains, self.parts, self.r_gpu, self.n_m))
         axis, paths = f[f"dft_image_axis<{self.var}>"], f["dft_image_paths"]
         image_names = _image_names(self.cplx, self.ncomp, self.var, self.emu)
         n_ct = _column_tiles(self.n_m)[0]
@@ -1154,7 +1157,7 @@ class _Run:
             d_tiles = cp.asarray(
                 np.ascontiguousarray(self.tile_max[r0 // 4 : -(-r1 // 4)])
             )
-            accs = [cp.zeros((n_px, len(g), 2)) for g in groups]
+            accs = [cp.zeros((n_px, len(g), self.parts)) for g in groups]
             # no launch has more samples than an upload chunk of the plane
             block = min(self._block(r0, r1), n_s, _CHUNK)
             d_ru = cp.empty((block, n_lb, 2))
@@ -1207,9 +1210,9 @@ class _Run:
             while not done.done:
                 time.sleep(0.002)  # a blocking synchronize would spin a core
             for g, acc in zip(groups, accs, strict=True):
-                host = acc.get()  # (n_px, len(g), 2)
+                host = acc.get()  # (n_px, len(g), parts)
                 for h, chain in enumerate(g):
-                    for part in (0, 1):
+                    for part in range(self.parts):
                         sums[chain, part, pix[0], pix[1]] = host[:, h, part]
                 del host
             # every reference to the band's buffers, the loop variables included
