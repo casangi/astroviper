@@ -354,12 +354,14 @@ def test_the_shims_are_the_switch_s():
     """``SHIMS`` names, for each kernel, the module that holds its reference
     entries: its reference extension's package (a shim), or the module itself
     for a self-hooked kernel, with the switch's entries."""
-    from astroviper._kernels._switch import _ENTRIES, _REGISTRY, _SELF_HOOKED
+    from astroviper._kernels._switch import _ENTRIES, _PYTHON_REFERENCE, _REGISTRY
 
     expected = {}
     for kernel, implementations in _REGISTRY.items():
         reference = implementations["ref"]
-        module = reference if kernel in _SELF_HOOKED else reference.rpartition(".")[0]
+        module = (
+            reference if kernel in _PYTHON_REFERENCE else reference.rpartition(".")[0]
+        )
         expected[module] = (kernel, _ENTRIES[kernel])
     assert SHIMS == expected
 

@@ -80,7 +80,7 @@ INVALID = [
         "fast,hogbom=gpux",
         ValueError,
         "kernels='fast,hogbom=gpux', token 'hogbom=gpux': unknown implementation "
-        "'gpux'; implementations: fast, gpu, ref, ref1",
+        "'gpux'; implementations: fast, gpu, ref",
     ),
     (
         "hogbum=fast",
@@ -103,7 +103,8 @@ INVALID = [
     (
         "ref1",
         ValueError,
-        "kernels='ref1', token 'ref1': no kernel implements 'ref1' yet",
+        "kernels='ref1', token 'ref1': unknown implementation 'ref1'; "
+        "implementations: fast, gpu, ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -191,7 +192,7 @@ def fresh_selection(monkeypatch):
     implementation)."""
     from astroviper._kernels import _switch
 
-    for name in ("_resolved", "_choices", "_plans", "_originals"):
+    for name in ("_resolved", "_bound", "_choices", "_plans", "_originals"):
         monkeypatch.setattr(_switch, name, {})
     monkeypatch.setattr(_switch, "_logged", set())
 

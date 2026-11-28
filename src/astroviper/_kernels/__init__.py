@@ -35,7 +35,7 @@ a selection::
     selection := token { "," token }
     token     := <impl>              (allowed only as the first token)
                | <kernel>=<impl>
-    <impl>    := ref | fast | gpu | ref1
+    <impl>    := ref | fast | gpu
     <kernel>  := dft | hogbom | asp | fft
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so

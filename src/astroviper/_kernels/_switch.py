@@ -26,7 +26,7 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 #: Every implementation name the grammar knows.
-IMPLEMENTATIONS = ("ref", "fast", "gpu", "ref1")
+IMPLEMENTATIONS = ("ref", "fast", "gpu")
 #: Kernel names that are planned but not switched yet; selecting one is an error.
 RESERVED = ("grid", "pol", "dft_image", "mtmfs", "vis", "ring", "psf_fit", "pb")
 
@@ -45,7 +45,7 @@ _ENTRIES = {
 #: of their reference extensions): when the test plugin rebinds them, the
 #: module holds the wrappers, and their reference is the function that wrap()
 #: recorded (see impl()).
-_SELF_HOOKED = ("fft",)
+_PYTHON_REFERENCE = ("fft",)
 
 #: Valid (kernel, implementation) pairs: the module that provides the kernel's
 #: entries under the same names and signatures. A static table, extended as
@@ -84,25 +84,37 @@ _logger = logging.getLogger("astroviper.kernels")
 # Guards the bookkeeping below; never held across an import or a kernel call.
 _lock = threading.Lock()
 _resolved = {}  # (kernel, entry, impl) -> callable
+_bound = {}  # (kernel, entry, impl, typed options) -> callable: see impl()
 _logged = set()  # (kernel, impl) announced on the logger
 _traced = set()  # (kernel, entry, impl) that wrote a trace line
 _trace_failed = set()  # trace directories whose write failure was logged
 _reported = threading.local()  # .value = (kernel, path): see report_path()
 _wrappers = weakref.WeakSet()  # the wrappers that wrap() made
-_originals = {}  # (kernel, entry) -> a _SELF_HOOKED module's own function
+_originals = {}  # (kernel, entry) -> a _PYTHON_REFERENCE module's own function
 _choices = {}  # cache key of a kernels value -> its KernelChoice
 _plans = {}  # (cache key, kernel, entry) -> (impl, its options, traced wrapper)
-_CACHE_MAX = 256  # entries kept by each of the two caches above
+_CACHE_MAX = 256  # entries kept by each of _choices, _plans and _bound
 
 
 def _names(names):
     return ", ".join(sorted(names))
 
 
+def _not_an_entry(kernel, entry):
+    """The message for an ``entry`` that ``kernel`` does not have."""
+    if kernel not in _ENTRIES:
+        return f"{entry!r}: unknown kernel {kernel!r}; kernels: {_names(_ENTRIES)}"
+    return (
+        f"{entry!r} is not an entry of kernel {kernel!r}; its entries: "
+        f"{_names(_ENTRIES[kernel])}"
+    )
+
+
 def _own(kernel, entry, function):
     """Whether ``function`` is the function ``entry`` that the reference
-    module of ``kernel``, a ``_SELF_HOOKED`` kernel, defines: not a wrapper,
-    nor a replacement of the module's attribute (such as a test's spy)."""
+    module of ``kernel``, a ``_PYTHON_REFERENCE`` kernel, defines: not a
+    wrapper, nor a replacement of the module's attribute (such as a test's
+    spy)."""
     return (
         type(function) is types.FunctionType
         and function.__name__ == entry
@@ -122,8 +134,6 @@ class KernelChoice(NamedTuple):
 
     #: ``{kernel: impl}`` over every registered kernel.
     selection: MappingProxyType
-    #: The kernels that the selection's ``<kernel>=<impl>`` tokens name.
-    named: tuple
     #: ``{kernel: int}``: the floors the value gives (the other kernels keep
     #: their module's default).
     gpu_min_size: MappingProxyType
@@ -134,7 +144,7 @@ class KernelChoice(NamedTuple):
 
 
 def _parse_selection(value, label):
-    """``(selection, named)`` of the selection string ``value`` (the strict
+    """``{kernel: impl}`` of the selection string ``value`` (the strict
     grammar of the package docstring); ``label`` names it in the errors."""
     if value == "":
         raise ValueError(
@@ -179,7 +189,7 @@ def _parse_selection(value, label):
             named.append(kernel)
             kernels = [kernel]
         selection.update(dict.fromkeys(kernels, name))
-    return MappingProxyType(selection), tuple(named)
+    return MappingProxyType(selection)
 
 
 def memory_limit(value, label):
@@ -209,8 +219,8 @@ def memory_limit(value, label):
 def _parse(kernels):
     """The KernelChoice of ``kernels`` (a str or a dict), uncached."""
     if isinstance(kernels, str):
-        selection, named = _parse_selection(kernels, "kernels")
-        return KernelChoice(selection, named, MappingProxyType({}), None, None)
+        selection = _parse_selection(kernels, "kernels")
+        return KernelChoice(selection, MappingProxyType({}), None, None)
     if not isinstance(kernels, dict):
         raise TypeError(
             f"kernels must be None, a str or a dict, not {type(kernels).__name__}"
@@ -223,7 +233,7 @@ def _parse(kernels):
         raise TypeError(
             f"kernels['selection'] must be a str, not {type(value).__name__}"
         )
-    selection, named = _parse_selection(value, "kernels['selection']")
+    selection = _parse_selection(value, "kernels['selection']")
     floors = kernels.get("gpu_min_size", {})
     if not isinstance(floors, dict):
         raise TypeError(
@@ -254,7 +264,7 @@ def _parse(kernels):
     if trace == "":
         raise ValueError("kernels['trace']='': expected a directory path")
     floors = MappingProxyType({k: int(v) for k, v in floors.items()})
-    return KernelChoice(selection, named, floors, limit, trace)
+    return KernelChoice(selection, floors, limit, trace)
 
 
 def _key(kernels):
@@ -289,11 +299,10 @@ def parse_kernels(kernels):
     -------
     KernelChoice
         Read-only record: ``selection`` (``{kernel: impl}`` over every
-        registered kernel), ``named`` (the kernels the tokens name),
-        ``gpu_min_size`` (``{kernel: int}``, overrides only),
-        ``gpu_memory_limit`` (``None``, a byte count or a percentage string,
-        as given) and ``trace`` (``str`` or ``None``). Cached per distinct
-        value; the caller's dict is not modified.
+        registered kernel), ``gpu_min_size`` (``{kernel: int}``, overrides
+        only), ``gpu_memory_limit`` (``None``, a byte count or a percentage
+        string, as given) and ``trace`` (``str`` or ``None``). Cached per
+        distinct value; the caller's dict is not modified.
 
     Raises
     ------
@@ -367,7 +376,7 @@ def _resolve(key, kernels, kernel, entry):
     if plan is None:
         choice = parse_kernels(kernels)
         if entry not in _ENTRIES.get(kernel, ()):
-            raise ValueError(f"{entry!r} is not a hooked entry of kernel {kernel!r}")
+            raise ValueError(_not_an_entry(kernel, entry))
         name = choice.selection[kernel]
         options = _options(choice, kernel, name)
         _target(kernel, entry, name, options)  # an ImportError now, not at a call
@@ -469,12 +478,12 @@ def wrap(kernels, kernel, function):
     ``__name__`` = ``__qualname__`` = the entry), so that Dask pickles it by
     reference, with the entry's ``__doc__`` and ``__wrapped__`` =
     ``function``. ``kernels`` is validated now and copied, so that a later
-    change of the caller's dict changes nothing. For a ``_SELF_HOOKED``
+    change of the caller's dict changes nothing. For a ``_PYTHON_REFERENCE``
     kernel, the module's own function is recorded as its ``ref`` entry (see
     :func:`impl`)."""
     entry = function.__name__
     if entry not in _ENTRIES.get(kernel, ()):
-        raise ValueError(f"{entry!r} is not a hooked entry of kernel {kernel!r}")
+        raise ValueError(_not_an_entry(kernel, entry))
     parse_kernels(kernels)
     if isinstance(kernels, dict):
         kernels = {k: dict(v) if isinstance(v, dict) else v for k, v in kernels.items()}
@@ -489,9 +498,9 @@ def wrap(kernels, kernel, function):
 
 
 def _record_original(kernel, entry, function):
-    """Record ``function`` as the ``ref`` entry of a ``_SELF_HOOKED`` kernel
+    """Record ``function`` as the ``ref`` entry of a ``_PYTHON_REFERENCE`` kernel
     when it is the function its module defines."""
-    if kernel in _SELF_HOOKED and _own(kernel, entry, function):
+    if kernel in _PYTHON_REFERENCE and _own(kernel, entry, function):
         with _lock:  # the latest definition (a reloaded module's) wins
             _originals[(kernel, entry)] = function
             _resolved.pop((kernel, entry, "ref"), None)
@@ -503,7 +512,7 @@ def _as_shim_attribute(wrapper, kernel, entry):
     # (a pybind11 entry's own __qualname__ is not an attribute path).
     reference = _REGISTRY[kernel]["ref"]
     wrapper.__module__ = (
-        reference if kernel in _SELF_HOOKED else reference.rpartition(".")[0]
+        reference if kernel in _PYTHON_REFERENCE else reference.rpartition(".")[0]
     )
     wrapper.__qualname__ = entry
     _wrappers.add(wrapper)
@@ -535,29 +544,34 @@ def impl(kernel, entry, name, **options):
     ``gpu_memory_limit`` for every ``gpu`` implementation, ``isa`` (``"best"``
     or ``"generic"``) for every ``fast`` one. An option the implementation
     does not take raises ``TypeError`` naming those it takes. The result is
-    cached per ``(kernel, entry, name)`` and options (options of a value that
-    cannot be hashed are not cached); without options it is the module's
-    attribute.
+    cached per ``(kernel, entry, name)`` and options, with their types (``1``,
+    ``1.0`` and ``True`` are distinct options: the implementation validates
+    each); options of a value that cannot be hashed are not cached, and the
+    entries bound to options are kept for at most ``_CACHE_MAX`` distinct
+    options. Without options it is the module's attribute.
 
-    The ``ref`` entry of a ``_SELF_HOOKED`` kernel is the function its module
-    defines, as :func:`wrap` recorded it when the module's entry was rebound,
-    so it does not depend on what the module's attribute holds at the first
-    call (a test may have replaced it). Without a record (the module's entry
-    was not rebound) it is the module's attribute, or the function that a
-    wrapper there wraps; a replacement of it is returned but not kept.
+    The ``ref`` entry of a ``_PYTHON_REFERENCE`` kernel is the function its
+    module defines, as :func:`wrap` recorded it when the module's entry was
+    rebound, so it does not depend on what the module's attribute holds at
+    the first call (a test may have replaced it). Without a record (the
+    module's entry was not rebound) it is the module's attribute, or the
+    function that a wrapper there wraps; a replacement of it is returned but
+    not kept.
     """
-    key = (kernel, entry, name)
+    key, cache = (kernel, entry, name), _resolved
     if options:
-        key += (tuple(sorted(options.items())),)
+        # With the types: 1 == 1.0 == True, and they hash alike.
+        key += (tuple(sorted((k, type(v), v) for k, v in options.items())),)
+        cache = _bound
         try:
             hash(key)
         except TypeError:
             key = None
-    function = _resolved.get(key) if key is not None else None
+    function = cache.get(key) if key is not None else None
     if function is not None:
         return function
     if entry not in _ENTRIES.get(kernel, ()):
-        raise ValueError(f"{entry!r} is not a hooked entry of kernel {kernel!r}")
+        raise ValueError(_not_an_entry(kernel, entry))
     module_name = _REGISTRY[kernel].get(name)
     if module_name is None:
         raise ValueError(f"{kernel!r} has no implementation {name!r}")
@@ -583,7 +597,7 @@ def impl(kernel, entry, name, **options):
     keep = key is not None
     if options:
         function = _bind(kernel, name, module, entry, options)
-    elif kernel in _SELF_HOOKED and name == "ref":
+    elif kernel in _PYTHON_REFERENCE and name == "ref":
         function = _originals.get((kernel, entry))
         if function is None:
             function = getattr(module, entry)
@@ -592,8 +606,10 @@ def impl(kernel, entry, name, **options):
             keep = _own(kernel, entry, function)
     else:
         function = getattr(module, entry)
+    if keep and options:
+        function = _cache(_bound, key, function)
     with _lock:
-        if keep:
+        if keep and not options:
             function = _resolved.setdefault(key, function)
         announce = (kernel, name) not in _logged
         _logged.add((kernel, name))
@@ -610,7 +626,7 @@ def impl(kernel, entry, name, **options):
 
 
 def report_path(kernel, path, **fields):
-    """Report the path that the running call of a hooked entry of ``kernel`` takes.
+    """Report the path that the running call of an entry of ``kernel`` takes.
 
     For implementations with more than one path, such as ``dft=fast`` (``"S"``
     or ``"declined"``): called once per call, once the path is known and before

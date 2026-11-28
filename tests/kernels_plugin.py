@@ -170,7 +170,7 @@ _IMAGING = "astroviper.processing_functions.imaging"
 #: ``--kernels-path=shims`` rebinds, which are the shims of the kernels'
 #: reference extensions and the FFT module, whose entries are its own
 #: functions (``astroviper._kernels._switch``'s ``_REGISTRY``,
-#: ``_SELF_HOOKED`` and ``_ENTRIES``).
+#: ``_PYTHON_REFERENCE`` and ``_ENTRIES``).
 SHIMS = {
     f"{_IMAGING}.gridders.direct_fourier_transform_cpp": ("dft", ("dft_predict",)),
     f"{_IMAGING}.deconvolvers.hogbom": (

@@ -1,5 +1,6 @@
 """Tests of the kernel switch: the ``kernels`` value (its strict grammar, the
-dict form and its options, every error of DESIGN section 2.4), ``resolve``,
+dict form and its options, and every error of its invalid values, as the
+package docstring of ``astroviper._kernels`` describes them), ``resolve``,
 ``wrap``, ``check``, ``impl``'s options, the caches and the trace.
 
 The in-process tests drive ``astroviper._kernels._switch`` directly; whatever
@@ -44,7 +45,7 @@ def clean_cube(*args, **kwargs):
 def fake_fast(monkeypatch):
     """Register this module as ``hogbom=fast`` for one test."""
     monkeypatch.setitem(_switch._REGISTRY["hogbom"], "fast", __name__)
-    for name in ("_resolved", "_choices", "_plans"):
+    for name in ("_resolved", "_bound", "_choices", "_plans"):
         monkeypatch.setattr(_switch, name, {})
 
 
@@ -54,7 +55,7 @@ def fake_module(monkeypatch, tmp_path):
     ``hogbom=fast``, written from ``source`` (``None``: no such module)."""
     names = []
     monkeypatch.syspath_prepend(str(tmp_path))
-    for name in ("_resolved", "_choices", "_plans"):
+    for name in ("_resolved", "_bound", "_choices", "_plans"):
         monkeypatch.setattr(_switch, name, {})
     monkeypatch.setattr(_switch, "_logged", set())
 
@@ -104,7 +105,7 @@ def test_registry_holds_the_reference_pairs():
             assert impl(kernel, entry, "ref") is getattr(
                 import_module(f"{shim}.{ext}"), entry
             )
-    assert tuple(SELF_HOOKED) == _switch._SELF_HOOKED
+    assert tuple(SELF_HOOKED) == _switch._PYTHON_REFERENCE
     for kernel, (name, entries, _) in SELF_HOOKED.items():
         assert _switch._ENTRIES[kernel] == entries
         assert _switch._REGISTRY[kernel]["ref"] == name
@@ -163,7 +164,8 @@ def test_a_self_hooked_reference_is_the_modules_own_function(monkeypatch):
 
 
 def test_impl_rejects_unhooked_entries_and_unregistered_pairs():
-    with pytest.raises(ValueError, match="not a hooked entry"):
+    message = "is not an entry of kernel .hogbom.; its entries: clean_cube, clean_cube_"
+    with pytest.raises(ValueError, match=message):
         impl("hogbom", "clean", "ref")
     with pytest.raises(ValueError, match="has no implementation 'gpu'"):
         impl("asp", "clean", "gpu")
@@ -402,7 +404,7 @@ def test_check_command(run_python):
 def fresh(monkeypatch):
     """Empty caches of the switch for one test (their values depend on the
     registry, which a test may change)."""
-    for name in ("_resolved", "_choices", "_plans", "_originals"):
+    for name in ("_resolved", "_bound", "_choices", "_plans", "_originals"):
         monkeypatch.setattr(_switch, name, {})
     monkeypatch.setattr(_switch, "_logged", set())
 
@@ -444,7 +446,7 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None, force=None):
     return bound
 """
 
-#: The messages of DESIGN section 2.4 (exact), one value each.
+#: The messages of the invalid values (exact), one value each.
 INVALID_VALUES = [
     ([], TypeError, "kernels must be None, a str or a dict, not list"),
     (3, TypeError, "kernels must be None, a str or a dict, not int"),
@@ -482,7 +484,7 @@ INVALID_VALUES = [
         "fast,hogbom=gpux",
         ValueError,
         "kernels='fast,hogbom=gpux', token 'hogbom=gpux': unknown implementation "
-        "'gpux'; implementations: fast, gpu, ref, ref1",
+        "'gpux'; implementations: fast, gpu, ref",
     ),
     (
         "hogbum=fast",
@@ -514,7 +516,8 @@ INVALID_VALUES = [
     (
         "ref1",
         ValueError,
-        "kernels='ref1', token 'ref1': no kernel implements 'ref1' yet",
+        "kernels='ref1', token 'ref1': unknown implementation 'ref1'; "
+        "implementations: fast, gpu, ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -644,30 +647,31 @@ def test_none_is_not_parsed():
 
 
 @pytest.mark.parametrize(
-    "value, selection, named",
+    "value, selection",
     [
-        ("ref", "ref ref ref ref", ()),
-        ("fast", "fast fast fast ref", ()),
-        ("gpu", "ref gpu ref gpu", ()),
-        ("gpu,fft=ref", "ref gpu ref ref", ("fft",)),
-        ("fast,hogbom=gpu", "fast gpu fast ref", ("hogbom",)),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu", ("hogbom", "fft")),
-        ("dft=fast", "fast ref ref ref", ("dft",)),
-        ("ref,hogbom=fast", "ref fast ref ref", ("hogbom",)),
-        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref", ("hogbom", "dft", "asp")),
-        ({}, "ref ref ref ref", ()),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu", ("fft",)),
+        ("ref", "ref ref ref ref"),
+        ("fast", "fast fast fast ref"),
+        ("gpu", "ref gpu ref gpu"),
+        ("gpu,fft=ref", "ref gpu ref ref"),
+        ("fast,hogbom=gpu", "fast gpu fast ref"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu"),
+        ("dft=fast", "fast ref ref ref"),
+        ("ref,hogbom=fast", "ref fast ref ref"),
+        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref"),
+        ({}, "ref ref ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu"),
     ],
     ids=str,
 )
-def test_valid_selections(fresh, value, selection, named):
+def test_valid_selections(fresh, value, selection):
     """A leading bare implementation for every kernel that has it, then one
     kernel per token; kernels no token names stay ``ref``."""
     choice = _switch.parse_kernels(value)
     expected = dict(
         zip(("dft", "hogbom", "asp", "fft"), selection.split(), strict=True)
     )
-    assert choice.selection == expected and choice.named == named
+    assert choice.selection == expected
+    assert choice._fields == ("selection", "gpu_min_size", "gpu_memory_limit", "trace")
     assert (choice.gpu_min_size, choice.gpu_memory_limit, choice.trace) == (
         {},
         None,
@@ -761,9 +765,11 @@ def test_ref_resolves_to_the_reference_entries_themselves(fresh):
 def test_resolve_runs_the_selection(fake_fast, fresh):
     assert resolve("hogbom=fast", "hogbom", "clean_cube") is clean_cube
     assert resolve("fast", "hogbom", "clean_cube")() == "fast"
-    with pytest.raises(ValueError, match="'clean' is not a hooked entry of kernel"):
+    with pytest.raises(ValueError, match="'clean' is not an entry of kernel"):
         resolve("ref", "hogbom", "clean")
-    with pytest.raises(ValueError, match="'clean' is not a hooked entry of kernel"):
+    with pytest.raises(
+        ValueError, match="'clean': unknown kernel 'pol'; kernels: asp, dft"
+    ):
         resolve("ref", "pol", "clean")
 
 
@@ -860,6 +866,59 @@ def test_the_real_gpu_modules_take_their_options(fresh):
                 module.bind("clean")
 
 
+def test_impl_validates_each_options_type_whatever_was_cached():
+    """``1``, ``1.0`` and ``True`` are equal and hash alike, but each is its
+    own option value: an entry bound to one is never returned for another,
+    so the implementation's checks do not depend on the calls before."""
+    for kernel, entry in (("hogbom", "clean_cube"), ("fft", "ifft_uv_to_lm")):
+        one = impl(kernel, entry, "gpu", gpu_min_size=1)
+        impl(kernel, entry, "gpu", gpu_min_size=0)
+        assert impl(kernel, entry, "gpu", gpu_min_size=1) is one
+        for value, name in ((True, "bool"), (1.0, "float"), (False, "bool")):
+            with pytest.raises(TypeError) as raised:
+                impl(kernel, entry, "gpu", gpu_min_size=value)
+            assert str(raised.value) == (
+                f"gpu_min_size={value!r}: expected an integer >= 0, not {name}"
+            )
+        limited = impl(kernel, entry, "gpu", gpu_memory_limit=1)
+        with pytest.raises(TypeError, match="not bool"):
+            impl(kernel, entry, "gpu", gpu_memory_limit=True)
+        assert impl(kernel, entry, "gpu", gpu_memory_limit=1) is limited
+
+
+def test_the_entries_bound_to_options_are_bounded():
+    """``impl`` keeps the entries it bound to options for at most
+    ``_CACHE_MAX`` distinct options (a worker that sees a new
+    ``gpu_min_size`` per task keeps no more), and the option-less entries as
+    before."""
+    module = import_module(_switch._REGISTRY["hogbom"]["gpu"])
+    resolved = len(_switch._resolved)
+    for floor in range(2 * _switch._CACHE_MAX + 7):
+        bound = impl("hogbom", "clean_cube", "gpu", gpu_min_size=10**9 + floor)
+        assert bound.__wrapped__ is module.clean_cube
+        value = {"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 10**10 + floor}}
+        assert resolve(value, "hogbom", "clean_cube").__wrapped__ is module.clean_cube
+    assert len(_switch._resolved) <= resolved + 1  # the module's own entry, at most
+    assert len(_switch._bound) <= _switch._CACHE_MAX
+    assert len(_switch._plans) <= _switch._CACHE_MAX
+
+
+def test_an_implementation_that_no_kernel_registers_yet(fresh, monkeypatch):
+    """A name the grammar knows before any kernel registers it is refused as
+    a bare token (none at PR #461: every implementation has a kernel)."""
+    assert all(
+        any(name in impls for impls in _switch._REGISTRY.values())
+        for name in _switch.IMPLEMENTATIONS
+    )
+    names = (*_switch.IMPLEMENTATIONS, "next")
+    monkeypatch.setattr(_switch, "IMPLEMENTATIONS", names)
+    with pytest.raises(ValueError) as raised:
+        _switch.parse_kernels("next")
+    assert str(raised.value) == (
+        "kernels='next', token 'next': no kernel implements 'next' yet"
+    )
+
+
 def test_resolve_names_kernels_for_a_module_that_is_not_built(fake_module, fresh):
     module = fake_module("_kernels_fake_not_built")
     with pytest.raises(ImportError) as raised:
@@ -954,7 +1013,7 @@ def test_wrap_carries_the_shim_names_and_runs_the_selection(fake_fast, fresh):
     result = reference(**switched)
     for key, value in expected.items():
         assert np.array_equal(result[key], value)
-    with pytest.raises(ValueError, match="'clean' is not a hooked entry"):
+    with pytest.raises(ValueError, match="'clean' is not an entry of kernel 'hogbom'"):
         _switch.wrap("ref", "hogbom", _hogbom_ext.clean)
 
 

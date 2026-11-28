@@ -80,7 +80,7 @@ SHIMS = {
 
 #: kernel -> (module, switched entries, modules that import the entries by
 #: name): the kernels whose reference entries are Python functions of their
-#: own module (``_switch._SELF_HOOKED``).
+#: own module (``_switch._PYTHON_REFERENCE``).
 SELF_HOOKED = {
     "fft": (
         f"{_IMAGING}.fft_normalize_anti_alias_gridder",
