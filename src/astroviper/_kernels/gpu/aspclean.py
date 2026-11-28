@@ -28,7 +28,7 @@ and model taken at its first write (see ``include/asp_device.hpp``). Any
 other access to the residual (a search of more scales, a scale update, the
 end of the model update) brings it back to the host first.
 
-Stage 2 (DESIGN §6), its first passes: the setup passes of the fast cleaner
+Stage 2 (DESIGN §6), its passes so far: the FFT passes of the fast cleaner
 can run on the GPU too, through the exact pocketfft port (``cuda/pocketfft_exact.cu``,
 pocketfft's own plans: the bits of the header the reference transforms with)
 driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
@@ -45,6 +45,35 @@ driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
     scale's box), kept in the slot as bytes; the host makes the scale-0 mask
     (their mask test) and makes its Mats of the others (0.0 and 1.0) only when
     its search of the scales reads them.
+
+and the passes on the residual, which run on the residual's device copy in the
+slot (uploaded when that copy is stale; the PSF and the box mask go up with it
+at the plane's first entry):
+
+``"noise"``
+    The noise samples of the residual's convolutions with the initial scales
+    (``estimateScaleNoise``: the same pixels in the same order), downloaded;
+    the host keeps the scale-0 samples and takes the medians.
+``"search"``
+    The search of the scales s >= 1 (``searchScales``: each convolution's rows
+    on its box, with each row's extrema on its scale mask, merged by the host
+    in row order); the scale masks are the ``"masks"`` pass's, or the host's
+    uploaded once. The scale-0 search is the host's, or, when the device holds
+    the residual, the device's last measure (the same values: the box's
+    extrema).
+``"scale_update"``
+    A scale component's update (``scaleUpdate``: its spectrum times the padded
+    PSF spectrum, the c2r of the image rows, then the residual and model
+    updates) on the residual and the model in the slot, whose host copies are
+    then stale; the PSF spectrum is the ``"psf"`` pass's, or the host's
+    uploaded once. A measure follows (the step kernel without a point update:
+    the box's extrema and its sum of squares with its radius, the stage-1
+    contract), and the bounding-box sum of squares, which only the switch
+    tests read, is made exact when they read it (the device's rows of the
+    mask's bounding box come down for the serial sum: ``lazy_sums``). Any host
+    access to the residual or the model (a fit's objective, a point update on
+    the host, the residual-shaped phase, the end of the model update) brings
+    its copy back first.
 
 Each pass is placed per call (:data:`PLACEMENT`, the placement table: per pass
 the least grid pixel count from which it runs on the device, None for the host
@@ -70,10 +99,11 @@ more than the planes that have at least the floor of pixels, a budget and a
 search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
 (:func:`slot_sizes`; one PSF buffer for all when the planes share one PSF
 plane), cut to what fits, a stream each; with passes placed, each slot has
-D2 = D1 + the placed passes' buffers too (:func:`slot_sizes`: the padded PSF
-spectrum 16 hp py, the scale masks' bytes, and an arena for the passes' image
-and spectrum buffers, tables and the global rows' work 16 n B), cut first by
-D2 and, when no D2 slot fits, by D1 with every pass on the host. A plane takes
+D2 = D1 + the placed passes' buffers too (:func:`slot_sizes`: the model b N,
+the padded PSF spectrum 16 hp py, the scale masks' bytes, and an arena for the
+passes' image and spectrum buffers, their inputs and outputs, tables and the
+global rows' work 16 n B), cut first by D2 and, when no D2 slot fits, by D1
+with every pass on the host. A plane takes
 a free slot at its first device pass or its first write (with its replay
 snapshot, 2 b N bytes of host memory, at its first write) and returns it at
 its end; a plane that finds none stays on the host, with no snapshot. The call
@@ -134,8 +164,9 @@ the steps summed over the planes), ``versions``, ``slots`` (W),
 ``replays`` and ``replay_reasons`` (``uncertain``, ``nonfinite``,
 ``device_failure``), and ``upload_s``, ``step_s``, ``download_s``; and stage
 2's ``device_passes`` (the passes run on the device, by pass, counted over the
-planes; ``{}`` for none), ``pass_s`` (their seconds) and ``upload_bytes``,
-``download_bytes`` (every copy to and from the device).
+planes; ``{}`` for none), ``pass_s`` (their seconds), ``upload_bytes``,
+``download_bytes`` (every copy to and from the device) and ``lazy_sums`` (the
+bounding-box sums made exact from the device's rows).
 
 Errors. A call that would run on the GPU (one that none of the routes above
 takes before the device is needed) raises, before it writes anything:
@@ -240,13 +271,13 @@ MIN_PIXELS_ENV = _knobs.GPU_FLOORS["asp"]
 DEFAULT_MIN_PIXELS = 128 * 128
 #: The kernel source (``cuda/asp_exact.cu``) and its prelude.
 SOURCE, PRELUDE = "asp_exact", "exact_fp.cuh"
-#: Stage 2's device passes, in the order a plane meets them (DESIGN §6.2; this
-#: step: the setup passes).
-PASSES = ("psf", "masks")
+#: Stage 2's device passes, in the order a plane meets them (DESIGN §6.2: the
+#: setup passes, then the passes on the residual).
+PASSES = ("psf", "masks", "noise", "search", "scale_update")
 #: The placement table: per pass, the least grid pixel count from which a call
-#: places it on the device (the padded grid of "psf", the image of "masks"), or
-#: None for the host at any size. Every pass stays on the host until the
-#: stage-2 benchmarks (B4) set it (D-L6b-1).
+#: places it on the device (the padded grid of "psf" and "scale_update", the
+#: image of the others), or None for the host at any size. Every pass stays on
+#: the host until the stage-2 benchmarks (B4) set it (D-L6b-1).
 PLACEMENT = dict.fromkeys(PASSES)
 #: The exact pocketfft port (stage 2's engine), its zero-row test, and the
 #: global row layout's block size (pocketfft_exact_driver's launches).
@@ -423,7 +454,8 @@ def slot_sizes(
     ``box_pixels`` pixels (default: the plane's) in at most ``box_rows`` rows
     (default ``ny``): the residual b N, the PSF as doubles 8 N, the box mask
     as bytes, the row partials and the step result; with ``passes`` placed on
-    the device, D2: those passes' buffers too (``_stage2_sizes``: the padded PSF
+    the device, D2: those passes' buffers too (``_stage2_sizes``: the model
+    ``model`` (scale_update), the padded PSF
     spectrum ``psf_xfr``, the scale masks' bytes ``scale_masks`` and the
     ``arena`` of the passes' scratch, with the global rows' work 16 n B for
     ``row_blocks`` resident blocks B; ``shared_bytes`` the shared row layout's
@@ -1201,6 +1233,7 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
                 "pass_s": stats["pass_s"],
                 "upload_bytes": stats["upload_bytes"],
                 "download_bytes": stats["download_bytes"],
+                "lazy_sums": stats["lazy_sums"],
             }
             if stats["iterations"] > 0 or stats["passes"]:
                 _report(GPU, **fields)
