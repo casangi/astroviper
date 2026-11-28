@@ -184,8 +184,15 @@ EMU masks, and the "auto" variant's choice by the device's FP64 rate.
 40. ``_variant``: "g3", "g2,emu16", "G2", "g2,emu" and 2 raise L10's
     ``ValueError``; each part of a valid spelling left out is the "auto"
     rule's.
+
+Tests from 41 on (review round 1):
+
+41. A text test: every call of the fast extension's ``decide`` or
+    ``dft_predict`` (five) has a ``# params:`` mark naming ``isa=`` above it
+    and the call's options in scope.
 """
 
+import ast
 import functools
 import importlib
 import importlib.resources
@@ -1109,6 +1116,60 @@ def test_no_environment_read_in_the_new_files():
         text = path.read_text(encoding="utf-8")
         for name in banned:
             assert name not in text, (path.name, name)
+
+
+# ---------------------------------------------------------------------------------------------- 41. the isa at the merge
+def test_every_cpu_route_can_take_the_isa():
+    """Every call of the fast extension's ``decide`` or ``dft_predict`` (the
+    decision, the CPU routes and the share) carries a ``# params:`` mark on
+    the line above it and runs where the call's options are in scope (a
+    parameter ``options``, or a method of a class whose ``__init__`` takes
+    them), so that the merge passes ``isa=options.cpu_isa`` to each (WAVE2
+    §1.5 #4): five sites."""
+    source = inspect.getsource(gpu)
+    lines = source.splitlines()
+    tree = ast.parse(source)
+    takes_options = {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+        for item in node.body
+        if isinstance(item, ast.FunctionDef)
+        and item.name == "__init__"
+        and "options" in {a.arg for a in item.args.args}
+    }
+    owner = {
+        id(item): node.name
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+        for item in node.body
+    }
+    sites = []
+    for function in ast.walk(tree):
+        if not isinstance(function, ast.FunctionDef):
+            continue
+        for node in ast.walk(function):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("decide", "dft_predict")
+                and ast.unparse(node.func.value) in ("fast", "self.fast")
+            ):
+                continue
+            sites.append((function.name, node.func.attr))
+            assert "# params:" in lines[node.lineno - 2], (function.name, node.lineno)
+            assert "isa=" in lines[node.lineno - 2], (function.name, node.lineno)
+            parameters = {a.arg for a in function.args.args}
+            assert (
+                "options" in parameters or owner.get(id(function)) in takes_options
+            ), function.name
+    assert sorted(sites) == [
+        ("_call", "decide"),
+        ("_cpu", "dft_predict"),
+        ("_fast", "dft_predict"),
+        ("_run", "dft_predict"),
+        ("_share", "decide"),
+    ]
 
 
 # ---------------------------------------------------------------------------------------------- the device

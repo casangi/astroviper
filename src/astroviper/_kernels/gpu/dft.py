@@ -848,17 +848,18 @@ def _call(options, args, kwargs):
     if options.min_size:
         bound = _shape_bound(args, kwargs)
         if bound is not None and bound < options.min_size:
-            return _cpu(fast, FLOOR, args, kwargs)
+            return _cpu(fast, FLOOR, options, args, kwargs)
+    # params: pass isa=options.cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
     path, engines = fast.decide(*args, **kwargs)
     if path == fast.DECLINED:
         # A keyword isa or _variant lands here: the reference raises its TypeError.
         call, reason = _bind(args, kwargs)
         return _declined(FAST if call is not None else reason, args, kwargs)
     if path != "B" or any(e not in ("R", None) for e in engines):
-        return _fast(fast, args, kwargs)
+        return _fast(fast, options, args, kwargs)
     call, reason = _bind(args, kwargs)
     if call is None:
-        return _cpu(fast, reason, args, kwargs)
+        return _cpu(fast, reason, options, args, kwargs)
     reason, plan = _route(call, options, _FILL_PER_THREAD["fast"])
     chains = None
     if reason is None:
@@ -866,7 +867,7 @@ def _call(options, args, kwargs):
     if reason is None:
         reason = _on_gpu(fast, call, plan, chains, options, args, kwargs)
     if reason is not None:
-        return _cpu(fast, reason, args, kwargs)
+        return _cpu(fast, reason, options, args, kwargs)
     return None
 
 
@@ -876,23 +877,25 @@ def _call_without_fast(options, args, kwargs):
     if call is None:
         return _declined(reason, args, kwargs)
     if options.min_size and _shape_bound(args, kwargs) < options.min_size:
-        return _cpu(None, FLOOR, args, kwargs)
+        return _cpu(None, FLOOR, options, args, kwargs)
     reason, plan = _route(call, options, _FILL_PER_THREAD["ref"])
     if reason is not None:
-        return _cpu(None, reason, args, kwargs)
+        return _cpu(None, reason, options, args, kwargs)
     reason, chains = _domain(call, plan)
     if reason is not None:
         return _declined(reason, args, kwargs)
     reason = _on_gpu(None, call, plan, chains, options, args, kwargs)
     if reason is not None:
-        return _cpu(None, reason, args, kwargs)
+        return _cpu(None, reason, options, args, kwargs)
     return None
 
 
-def _cpu(fast, reason, args, kwargs):
+def _cpu(fast, reason, options, args, kwargs):
     """The call run on the CPU by the fast extension, whose bytes the GPU
-    writes (by the reference when it declines it, or without it)."""
+    writes (by the reference when it declines it, or without it), at the
+    instruction set of ``options.cpu_isa`` once the merge passes it."""
     if fast is not None:
+        # params: pass isa=options.cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
         path = fast.dft_predict(*args, **kwargs)
         report_path(KERNEL, ROUTED, reason=reason, cpu_path=path)
         if path != fast.DECLINED:
@@ -908,9 +911,11 @@ def _declined(reason, args, kwargs):
     return None
 
 
-def _fast(fast, args, kwargs):
+def _fast(fast, options, args, kwargs):
     """The call run by dft=fast on its own path (the reference when it
-    declines it at run time, for lack of resources)."""
+    declines it at run time, for lack of resources), at the instruction set
+    of ``options.cpu_isa`` once the merge passes it."""
+    # params: pass isa=options.cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
     path = fast.dft_predict(*args, **kwargs)
     if path == fast.DECLINED:
         return _declined(RESOURCES, args, kwargs)
@@ -1340,8 +1345,9 @@ class _Share:
     (``kwargs``) in a worker thread, while the GPU computes the rows
     [0, split); the extension releases the GIL."""
 
-    def __init__(self, fast, split, end, kwargs):
+    def __init__(self, fast, split, end, kwargs, options):
         self.fast, self.split, self.end, self.kwargs = fast, split, end, kwargs
+        self.options = options  # the call's (its cpu_isa at the merge)
         self.thread = None
         self.path = self.error = None
         self.seconds = 0.0
@@ -1352,9 +1358,9 @@ class _Share:
         self.thread = thread
 
     def _run(self):
-        # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
         t0 = _clock()
         try:
+            # params: pass isa=self.options.cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
             self.path = self.fast.dft_predict(**self.kwargs)
         except BaseException as e:  # raised after the GPU's part
             self.error = e
@@ -1381,7 +1387,7 @@ def _share(fast, device, call, plan, chains, options, stats):
     if g >= units:
         return None
     kwargs = _share_arguments(call, unit, g)
-    # params: pass isa=_cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
+    # params: pass isa=options.cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
     path, engines = fast.decide(**kwargs)
     refused = path
     if path == "B":
@@ -1391,7 +1397,7 @@ def _share(fast, device, call, plan, chains, options, stats):
         return None
     n, split = plan.used.size, g * rows
     stats.update(cpu_rows=n - split, cpu_share=(n - split) / n)
-    return _Share(fast, split, n, kwargs)
+    return _Share(fast, split, n, kwargs, options)
 
 
 def _calibrate(device, call, plan, chains, gpu_samples, gpu_s, cpu_s):
