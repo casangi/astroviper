@@ -64,7 +64,8 @@ exceptions for every call that the shared predicate
   reference survives (the 13 of its ``test_binding_validation`` among them)
   is traced ``declined`` with the predicate's reason and gives the
   reference's exception (type and message) or bytes, without a device claim
-  or ``_pack``; n_m = 0 (the reference's SIGFPE) only in a fresh interpreter
+  or ``_pack``; n_m = 0 (the reference dies of SIGFPE on it before main's
+  #479, the fix of #473) only in a fresh interpreter
   with the reference replaced by a recorder.
 * **Routes** (GD 6): the thread counts {1, 3, 0, -1, True, numpy 3} change
   no byte; the floors of the shape bound and of the terms and the fill rule
@@ -1177,7 +1178,8 @@ def _same(call, expected):
 
 # ---------------------------------------------------------------------------------------------- declines (GD 5)
 ERRORS = {"RuntimeError": RuntimeError, "TypeError": TypeError}
-#: The declines run in process (n_m = 0 kills the process in the reference).
+#: The declines run in process (n_m = 0, which kills the reference before main's #479,
+#: runs in a fresh interpreter).
 RUN_DECLINES = sorted(k for k, d in cases.DECLINES.items() if d.label != cases.CRASHES)
 #: The imager calls of the reference's ``test_binding_validation``
 #: (``test_direct_fourier_transform_cpp.py:427-470``), in its order.
@@ -1281,7 +1283,7 @@ import json
 called = []
 
 
-class Recorder:  # in place of the reference, which dies of SIGFPE on n_m = 0
+class Recorder:  # in place of the reference (SIGFPE on n_m = 0 before main's #479)
     def __getattr__(self, entry):
         return lambda *args, **kwargs: called.append(entry)
 
