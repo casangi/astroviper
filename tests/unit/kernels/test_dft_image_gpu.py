@@ -663,6 +663,62 @@ def test_every_prewarm_call_instance_passes_the_ptx_audit(prewarm_instances, arc
     assert ptx_audit.violations(ptx, cvt=()) == []
 
 
+#: Calls of the memo's size (160 x 160 pixels, one band) of each image kind
+#: and dominant path: ``name -> (entry, dtype, w kind)``.
+MEMO_SIZE = {
+    f"{kind}_{w}": (entry, dtype, w)
+    for kind, entry, dtype in (
+        ("complex64", "dft_image", "complex64"),
+        ("float32", "dft_image", "float32"),
+        ("uv_float32", "dft_image_uv_sampling", "float32"),
+    )
+    for w in ("zero", "small", "large")
+}
+
+
+@pytest.mark.parametrize("name", list(MEMO_SIZE))
+def test_prewarm_compiled_the_kernels_of_a_memo_size_call(
+    device, fast, prewarm_instances, monkeypatch, name
+):
+    """A 160 x 160 call (the memo's cell: G2 where its band has two warps a
+    multiprocessor, and "auto"'s EMU mask of its dominant path) of each
+    image kind and dominant path asks the device for no kernel that
+    ``prewarm_call()`` did not compile (review round 2, R3: it compiled the
+    64 x 64 calls' kernels only, G1 there)."""
+    entry, dtype, w = MEMO_SIZE[name]
+    call = cases.synth(
+        entry=entry,
+        dtype=dtype,
+        n_l=160,
+        n_m=160,
+        cell=1.0e-5,
+        n_time=2,
+        n_baseline=5,
+        n_pol=1,
+        w=w,
+        seed=20261128,
+    )
+    prewarmed = {e for _, expressions, _ in prewarm_instances for e in expressions}
+    asked, runs = [], []
+    module, prepare = type(device).module, gpu._Run.prepare
+
+    def recorded(self, source, expressions, *args, **kwargs):
+        asked.extend(expressions)
+        return module(self, source, expressions, *args, **kwargs)
+
+    def keep(self):
+        runs.append(self)
+        return prepare(self)
+
+    monkeypatch.setattr(type(device), "module", recorded)
+    monkeypatch.setattr(gpu._Run, "prepare", keep)
+    call.run(gpu.bind(entry, gpu_min_size=0))
+    (run,) = runs
+    assert run.code == {"zero": 0, "small": 1, "large": 2}[w]
+    assert run.bands == [(0, 160)]
+    assert asked and set(asked) <= prewarmed, sorted(set(asked) - prewarmed)
+
+
 # ---------------------------------------------------------------------------------------------- bitwise
 #: The variants every corpus case runs at.
 VARIANTS = ("g1,emu0", "g2,emu0", "g1,emu15", "g2,emu15", "auto")

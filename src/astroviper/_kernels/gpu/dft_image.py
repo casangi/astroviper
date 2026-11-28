@@ -902,19 +902,27 @@ def _capability(device):
     return str(device.cp.cuda.Device(device.id).compute_capability)
 
 
-def _variant(device, call, options, code, band_pixels):
-    """``(VAR, EMU)``: forced by ``_variant``, else G2 (G1 below two warps a
-    multiprocessor) and the EMU mask of the dominant path on devices whose FP64
-    rate is a small fraction of their FP32 rate (:data:`_AUTO_EMU`)."""
-    var = options.var
-    if var is None:
-        var = 1 if band_pixels < 64 * device.sm_count else 2
-    emu = options.emu
-    if emu is None:
-        emu = 0
-        if not call.uv and _capability(device) not in _FULL_RATE_FP64:
-            emu = _AUTO_EMU[code][band_pixels >= 1 << 16]
+def _auto_variant(device, uv, code, band_pixels):
+    """The ``(VAR, EMU)`` of the "auto" variant for a call of the uv sampling
+    (``uv``) or an image whose dominant path is ``code`` and whose bands have
+    ``band_pixels`` pixels: G2 (G1 below two warps a multiprocessor) and the
+    EMU mask of the dominant path on devices whose FP64 rate is a small
+    fraction of their FP32 rate (:data:`_AUTO_EMU`)."""
+    var = 1 if band_pixels < 64 * device.sm_count else 2
+    emu = 0
+    if not uv and _capability(device) not in _FULL_RATE_FP64:
+        emu = _AUTO_EMU[code][band_pixels >= 1 << 16]
     return var, emu
+
+
+def _variant(device, call, options, code, band_pixels):
+    """``(VAR, EMU)``: each forced by ``_variant``, else "auto"'s
+    (:func:`_auto_variant`)."""
+    var, emu = _auto_variant(device, call.uv, code, band_pixels)
+    return (
+        var if options.var is None else options.var,
+        emu if options.emu is None else options.emu,
+    )
 
 
 class _DoesNotFit(Exception):
@@ -1418,10 +1426,20 @@ def _paths(entry, *args, **kwargs):
         return out.get()[: w.size]
 
 
+#: The band pixels of the calls whose kernels :func:`prewarm_call` compiles
+#: without running one: the memo's 160 x 160 cell (one band).
+_PREWARM_PIXELS = 160 * 160
+
+
 def prewarm_call():
     """Compile and run the GPU path once (GPU-module prewarm): a 64 x 64,
     two-plane, true-w call of each entry, for every image dtype, through the
-    entries with ``gpu_min_size=0``. Needs the fast imager."""
+    entries with ``gpu_min_size=0``; then compile, without running them, the
+    kernels that "auto" chooses (:func:`_auto_variant`) for a call of the
+    memo's size (``_PREWARM_PIXELS``) of each image kind (complex, real, the
+    uv sampling) and dominant path (w = 0, small-angle, full phase), which the
+    64 x 64 calls (G1 below two warps a multiprocessor) do not ask for. Needs
+    the fast imager."""
     fast = _fast()
     _check_mode(fast)
     rng = np.random.default_rng(0)
@@ -1459,3 +1477,11 @@ def prewarm_call():
             if entry != "dft_image":
                 del values["vis_data"]
             function(**values)
+    device = _runtime.require_device()
+    with device.lock, device.cp.cuda.Device(device.id):
+        for cplx, ncomp in ((True, 2), (False, 2), (False, 1)):
+            for code in (0, 1, 2):
+                var, emu = _auto_variant(device, ncomp == 1, code, _PREWARM_PIXELS)
+                device.module(
+                    "dft_image", _names(cplx, ncomp, var, emu), prelude=_PRELUDE
+                )
