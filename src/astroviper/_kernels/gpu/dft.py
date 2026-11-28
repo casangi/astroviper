@@ -73,8 +73,13 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     returned: ``"B"``, or ``"declined"``; None without a share or when it
     raised), ``share_refused`` (the share's path, or its engine on a plane
     where it has samples, when ``decide()`` gave it another than the call's;
-    else None) and ``cpu_share_declined`` (the share declined and the GPU
-    computed its rows).
+    else None), ``cpu_share_declined`` (the share declined and the GPU
+    computed its rows) and ``share_reason`` (why the ``"auto"`` share gave
+    the GPU every row: ``"unrated"``, the device's FP64 class has no
+    measured rates and no GPU call of the call's kind has measured one in
+    this process; ``"fraction"``, the CPU's fraction of the two rates is
+    outside [0.1, 0.9]; ``"units"``, a side would have no unit; ``"short"``,
+    a part would take less than 0.2 s; else None).
 ``"S"``, ``"B"``
     ``dft=fast`` ran it, on its own path, as ``dft=fast`` would.
 ``"routed"``
@@ -146,8 +151,14 @@ N - round(f N) units, N the units (rows or times); ``"auto"`` shares when
 the CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
 [0.1, 0.9] and each part takes at least 0.2 s at its rate, R_cpu(T) being
 engine R's estimated rate per thread times the call's threads and R_gpu the
-GPU's estimate at the call's samples per plane, both scaled by the walls of
-the last shared call of the same largest chain count and kind),
+GPU's estimate at the call's samples per plane (the RTX 3090's measured
+rates at the same warps per multiprocessor, times the multiprocessors),
+both times the calibration factors of the call's kind (its largest chain
+count, and whether a chain is complex), which the walls of the GPU calls
+and of their shares measure, each wall moving a factor by at most a factor
+2; on a device of another FP64 class than the 3090's (compute capability
+8.6), the GPU computes every row of a kind until a GPU call of that kind
+has measured the GPU's rate there),
 ``_cpu_isa`` (``"best"`` or ``"generic"``: the instruction set of the CPU
 routes) and ``_fail_plane`` (k: the GPU's k-th plane with samples, 1 the
 first, fails at its first launch).
@@ -311,6 +322,16 @@ _GPU_RATE = (
 _GPU_RATE_EMU = ((20992, 8.18e9), (70140, 7.83e9))
 _SHARE_BOUNDS = (0.1, 0.9)
 _SHARE_MIN_S = 0.2
+#: The compute capabilities of the FP64 class on which _GPU_RATE and
+#: _GPU_RATE_EMU were measured: the RTX 3090's, 8.6. No rate is scaled to
+#: another class: on a device of any other, "auto" gives the GPU every row of
+#: a call (``share_reason`` ``"unrated"``) until a GPU call of the same kind
+#: has measured the GPU's rate there (:class:`_Calibration`).
+_RATED_FP64 = frozenset({"86"})
+#: The most that one measured wall moves a calibration factor, up or down.
+_FACTOR_STEP = 2.0
+#: Why the "auto" share gave the GPU every row (the trace's share_reason).
+UNRATED, FRACTION, UNITS, SHORT = "unrated", "fraction", "units", "short"
 #: The clock of the shares' walls (which calibrate the "auto" share's rates).
 _clock = time.perf_counter
 
@@ -1214,20 +1235,25 @@ def _gpu_rate(samples, emu=False):
 def _rates(device, plan):
     """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimate at the call's
     samples per plane with samples (the integer pipe's rates where the "auto"
-    variant of such a plane's block has a mask), scaled by the device's
-    multiprocessors, and engine R's at the call's threads T (at most the
-    cores)."""
+    variant of such a plane's block has a mask), read at the same warps per
+    multiprocessor on the RTX 3090's 82 (the tables' device) and scaled by
+    the device's multiprocessors, and engine R's at the call's threads T (at
+    most the cores). The GPU's is an estimate only on the 3090's FP64 class
+    (:data:`_RATED_FP64`)."""
     per_plane = plan.total / max(len(plan.planes), 1)
     threads = min(plan.threads, os.cpu_count() or 1)
     block = min(per_plane, _S_BLK)
     emu = _auto_variant(_capability(device), device.sm_count, block)[1] != 0
-    return _gpu_rate(per_plane, emu) * device.sm_count / 82, _CPU_RATE_R * threads
+    at = per_plane * 82 / device.sm_count
+    return _gpu_rate(at, emu) * device.sm_count / 82, _CPU_RATE_R * threads
 
 
-def _gpu_units(share, units, terms, rates, factors=(1.0, 1.0)):
-    """g: the GPU computes the first units [0, g) of a call of ``units``
-    units (rows or times, :func:`_unit`) and ``terms`` terms, and the CPU's
-    share is the units [g, units) (none at g = units).
+def _split(share, units, terms, rates, factors=(1.0, 1.0)):
+    """``(g, reason)``: the GPU computes the first units [0, g) of a call of
+    ``units`` units (rows or times, :func:`_unit`) and ``terms`` terms, and
+    the CPU's share is the units [g, units) (none at g = units); ``reason``
+    is why the ``"auto"`` rule gave the GPU every unit (``"fraction"``,
+    ``"units"``, ``"short"``), else None.
 
     ``share`` ``"off"``: no share; the GPU's fraction f in [0, 1]: g =
     round(f units) (ties to even); ``"auto"``: with the rates ``(R_gpu,
@@ -1238,58 +1264,99 @@ def _gpu_units(share, units, terms, rates, factors=(1.0, 1.0)):
     fraction of the units of the terms); else no share. Timing only: no byte
     depends on g."""
     if share == "off":
-        return units
+        return units, None
     if share != "auto":
-        return min(units, round(share * units))
+        return min(units, round(share * units)), None
     r_gpu, r_cpu = rates[0] * factors[0], rates[1] * factors[1]
     if not (r_gpu > 0.0 and r_cpu > 0.0):  # NaN fails too
-        return units
+        return units, FRACTION
     f = r_cpu / (r_cpu + r_gpu)
     low, high = _SHARE_BOUNDS
     if not low <= f <= high:
-        return units
+        return units, FRACTION
     g = round((1.0 - f) * units)
     if not 0 < g < units:
-        return units
+        return units, UNITS
     gpu_s = terms * g / units / r_gpu
     cpu_s = terms * (units - g) / units / r_cpu
     if min(gpu_s, cpu_s) < _SHARE_MIN_S:
-        return units
-    return g
+        return units, SHORT
+    return g, None
 
 
-def _calibrated(rates, gpu_terms, gpu_s, cpu_terms, cpu_s):
-    """The calibration factors ``(GPU, CPU)`` of a shared call's walls: each
-    part's measured rate (its terms over its wall) over its estimate in
-    ``rates`` (:func:`_rates`); None when a part has no terms or a wall is
+def _gpu_units(share, units, terms, rates, factors=(1.0, 1.0)):
+    """The GPU's units of :func:`_split`."""
+    return _split(share, units, terms, rates, factors)[0]
+
+
+def _measured(terms, seconds, rate):
+    """A part's calibration factor: its measured rate (its terms over its
+    wall) over its estimate ``rate``; None without terms, or for a wall
     shorter than :data:`_SHARE_MIN_S` (no measure of a rate)."""
-    if not (gpu_terms > 0 and cpu_terms > 0):
+    if not (terms > 0 and seconds >= _SHARE_MIN_S and rate > 0.0):  # NaN fails
         return None
-    if not (gpu_s >= _SHARE_MIN_S and cpu_s >= _SHARE_MIN_S):
-        return None
-    return gpu_terms / gpu_s / rates[0], cpu_terms / cpu_s / rates[1]
+    return terms / seconds / rate
+
+
+def _stepped(current, measured, free=False):
+    """The factor ``measured`` moved from ``current`` (None: 1, the
+    estimate's, before a first measure) by at most :data:`_FACTOR_STEP` up or
+    down; ``free``: a first measure (``current`` None) is taken as it is."""
+    if current is None:
+        if free:
+            return measured
+        current = 1.0
+    return min(max(measured, current / _FACTOR_STEP), current * _FACTOR_STEP)
 
 
 class _Calibration:
-    """The factors of the "auto" share's rates by the call's kind (its
-    largest chain count, and whether a chain is complex), from the walls of
-    the last shared call of that kind: process state under a lock (timing
-    only)."""
+    """The factors of the "auto" share's rates (measured over estimated) by
+    the call's kind (its largest chain count, and whether a chain is
+    complex): process state under a lock (timing only).
+
+    The GPU's factor is measured by every GPU call at the "auto" variant
+    whose GPU wall is at least :data:`_SHARE_MIN_S` (and that loaded no
+    kernel), shared or not; the CPU's by the CPU share of a shared one. Each
+    measure moves a factor by at most :data:`_FACTOR_STEP` (:func:`_stepped`),
+    so that one wall off by more (say a CPU share slowed by another task's
+    threads) cannot set a split that the next calls never measure again;
+    but on a device of an FP64 class without measured rates
+    (:data:`_RATED_FP64`) the first GPU measure of a kind sets its factor,
+    there being no estimate to bound it by."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.factors = {}
+        self.gpu, self.cpu = {}, {}
 
     def get(self, key):
+        """``(GPU factor, CPU factor)`` of the kind ``key`` (1 before a
+        measure)."""
         with self.lock:
-            return self.factors.get(key, (1.0, 1.0))
+            return self.gpu.get(key, 1.0), self.cpu.get(key, 1.0)
 
-    def set(self, key, factors):
+    def measured(self, key):
+        """Whether a GPU call of the kind ``key`` has measured the GPU's
+        rate."""
         with self.lock:
-            self.factors[key] = factors
+            return key in self.gpu
+
+    def measure(self, key, gpu, cpu, rated):
+        """Record the measured factors ``gpu`` and ``cpu`` (None: not
+        measured) of the kind ``key``, on a device whose FP64 class is
+        ``rated`` or not."""
+        with self.lock:
+            if gpu is not None:
+                self.gpu[key] = _stepped(self.gpu.get(key), gpu, free=not rated)
+            if cpu is not None:
+                self.cpu[key] = _stepped(self.cpu.get(key), cpu)
 
 
 _calibration = _Calibration()
+
+
+def _rated(device):
+    """Whether the GPU's rates were measured on the device's FP64 class."""
+    return _capability(device) in _RATED_FP64
 
 
 def _kind(chains):
@@ -1377,14 +1444,23 @@ def _share(fast, device, call, plan, chains, options, stats):
     extension. A share runs only when ``decide()`` gives it the call's path,
     ``"B"``, and, on every plane where it has samples, the call's engine,
     ``"R"`` (INTEGRATION P1, the rule of ``fast/dft/__init__.py``); else
-    ``stats["share_refused"]`` is its path or that engine."""
+    ``stats["share_refused"]`` is its path or that engine. An ``"auto"``
+    share that gives the GPU every row says why in
+    ``stats["share_reason"]``: on a device of an FP64 class without measured
+    rates, until a GPU call of the kind has measured the GPU's rate,
+    ``"unrated"``; else :func:`_split`'s reason."""
     if fast is None or options.share == "off":
         return None
     unit = _unit(call, plan)
     units, rows, _ = unit
-    factors = _calibration.get(_kind(chains))
-    g = _gpu_units(options.share, units, plan.terms, _rates(device, plan), factors)
+    kind = _kind(chains)
+    if options.share == "auto" and not (_rated(device) or _calibration.measured(kind)):
+        stats["share_reason"] = UNRATED
+        return None
+    factors = _calibration.get(kind)
+    g, reason = _split(options.share, units, plan.terms, _rates(device, plan), factors)
     if g >= units:
+        stats["share_reason"] = reason
         return None
     kwargs = _share_arguments(call, unit, g)
     # params: pass isa=options.cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
@@ -1400,19 +1476,22 @@ def _share(fast, device, call, plan, chains, options, stats):
     return _Share(fast, split, n, kwargs, options)
 
 
-def _calibrate(device, call, plan, chains, gpu_samples, gpu_s, cpu_s):
-    """After a shared call whose share took path B: the factors of its walls
-    (:func:`_calibrated`) for the next "auto" share of its kind."""
+def _calibrate(device, call, plan, chains, options, gpu_samples, gpu_s, cpu_s, loaded):
+    """After a call that the GPU ran (``gpu_samples`` of its samples, in
+    ``gpu_s`` seconds) at the "auto" variant (a forced one runs at another
+    rate): the factors that its walls measure (:func:`_measured`), for the
+    next "auto" share of its kind: the GPU's (none when the call ``loaded``
+    or compiled a kernel, whose time its wall holds) and, after a share that
+    took path B (``cpu_s`` its wall; None: no share), the CPU's."""
+    if options.var is not None or options.emu is not None:
+        return
     pixels = call.model.shape[3] * call.model.shape[4]
-    factors = _calibrated(
-        _rates(device, plan),
-        gpu_samples * pixels,
-        gpu_s,
-        (plan.total - gpu_samples) * pixels,
-        cpu_s,
-    )
-    if factors is not None:
-        _calibration.set(_kind(chains), factors)
+    r_gpu, r_cpu = _rates(device, plan)
+    gpu = None if loaded else _measured(gpu_samples * pixels, gpu_s, r_gpu)
+    cpu = None
+    if cpu_s is not None:
+        cpu = _measured((plan.total - gpu_samples) * pixels, cpu_s, r_cpu)
+    _calibration.measure(_kind(chains), gpu, cpu, _rated(device))
 
 
 # ---------------------------------------------------------------------------------------------- the run
@@ -1461,6 +1540,7 @@ class _Run:
             cpu_path=None,
             share_refused=None,
             cpu_share_declined=False,
+            share_reason=None,
         )
 
     def close(self):
@@ -1603,11 +1683,12 @@ def _note(run, share):
     return f"{note} (but for the rows {share.split} to {share.end - 1}, {clause})"
 
 
-def _run_shared(device, run, share, call, plan, chains, stats):
+def _run_shared(device, run, share, call, plan, chains, options, stats):
     """The GPU's rows [0, split) while the worker computes the share, then
     the share's outcome: path B calibrates the "auto" share; a share that
     declined is computed by the GPU; a share that raised (or returned another
     path) raises ``RuntimeError`` (the GPU's error, if any, wins)."""
+    loaded = len(device.compile_s)
     share.start()
     t0 = _clock()
     try:
@@ -1626,7 +1707,21 @@ def _run_shared(device, run, share, call, plan, chains, stats):
         return
     if share.path != "B":
         raise RuntimeError(f"dft=gpu: {rows} returned {share.path!r}, not 'B'")
-    _calibrate(device, call, plan, chains, run.written, gpu_s, share.seconds)
+    loaded = len(device.compile_s) != loaded
+    _calibrate(
+        device, call, plan, chains, options, run.written, gpu_s, share.seconds, loaded
+    )
+
+
+def _run_alone(device, run, call, plan, chains, options):
+    """Every row on the GPU; its wall calibrates the "auto" share's GPU
+    rate."""
+    loaded = len(device.compile_s)
+    t0 = _clock()
+    run.rows(0, plan.used.size)
+    gpu_s = _clock() - t0
+    loaded = len(device.compile_s) != loaded
+    _calibrate(device, call, plan, chains, options, run.written, gpu_s, None, loaded)
 
 
 def _gpu(device, fast, call, plan, chains, options, args, kwargs):
@@ -1650,9 +1745,9 @@ def _gpu(device, fast, call, plan, chains, options, args, kwargs):
             started = True
             share = _share(fast, device, call, plan, chains, options, stats)
             if share is None:
-                run.rows(0, plan.used.size)
+                _run_alone(device, run, call, plan, chains, options)
             else:
-                _run_shared(device, run, share, call, plan, chains, stats)
+                _run_shared(device, run, share, call, plan, chains, options, stats)
     except BaseException as e:
         _runtime.clear_frames(e)  # a kept exception must not keep the buffers
         error = e

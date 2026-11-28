@@ -197,6 +197,14 @@ Tests from 41 on (review round 1):
     ulp on each side of it): in reference-bytes mode "declined"/"values"
     above A and the GPU at A and below (test 6); on the device, every one
     the reference's bytes.
+44. "auto" on a device of an FP64 class without measured rates (only the
+    RTX 3090's, 8.6, has them): the GPU alone (``share_reason``
+    ``"unrated"``) until a GPU call of the kind has measured its rate,
+    which the next call's split then uses; a forced share runs anyway. The
+    tables are read at the call's warps per multiprocessor (test 26).
+45. The calibration: an unshared GPU call measures the GPU's factor; one
+    wall moves a factor by at most 2, so that a CPU share slowed six times
+    does not switch the share off; ``_split``'s reasons.
 """
 
 import ast
@@ -2101,6 +2109,7 @@ GPU_FIELDS = {
     "cpu_path",
     "share_refused",
     "cpu_share_declined",
+    "share_reason",
 }
 
 
@@ -2109,6 +2118,13 @@ def test_trace_of_a_gpu_call(device, tmp_path):
     args, kwargs = make()
     call = gpu._bind(args, kwargs)[0]
     plan = gpu._plan(call)
+    if gpu._capability(device) in getattr(gpu, "_RATED_FP64", ()):
+        units = gpu._unit(call, plan)[0]
+        rates = gpu._rates(device, plan)
+        reason = gpu._split("auto", units, plan.terms, rates)[1]
+        assert reason is not None  # too small to share
+    else:
+        reason = "unrated"
     _switch._call_traced(
         str(tmp_path), "dft", "dft_predict", "gpu", _on_device(), args, kwargs
     )
@@ -2120,7 +2136,7 @@ def test_trace_of_a_gpu_call(device, tmp_path):
     assert "reason" not in record and record["device_bytes"] > 0
     assert (record["cpu_rows"], record["cpu_share"], record["cpu_s"]) == (0, 0.0, 0.0)
     assert record["cpu_path"] is None and record["share_refused"] is None
-    assert record["cpu_share_declined"] is False
+    assert record["cpu_share_declined"] is False and record["share_reason"] == reason
     assert gpu._VARIANT.fullmatch(record["variant"])  # "g<v>,emu<m>"
     assert "," in record["variant"]
     assert record["samples"] == plan.total and record["planes"] == len(plan.planes)
@@ -2258,6 +2274,7 @@ def test_a_forced_share_is_the_unshared_call(
     cpu_rows = n - g * rows
     assert (fields["cpu_rows"], fields["cpu_share"]) == (cpu_rows, cpu_rows / n)
     assert fields["share_refused"] is None and fields["cpu_share_declined"] is False
+    assert fields["share_reason"] is None  # a forced share, or "off"
     if cpu_rows:
         assert fields["cpu_path"] == "B" and fields["cpu_s"] > 0.0
     else:
@@ -2330,6 +2347,7 @@ def test_a_share_that_decide_routes_otherwise_never_runs_on_the_cpu(
     assert path == "gpu" and calls == []
     assert (fields["cpu_rows"], fields["share_refused"]) == (0, refused)
     assert fields["cpu_path"] is None and fields["cpu_s"] == 0.0
+    assert fields["share_reason"] is None
     _check_same(got, fc._outcome(reference, make))
 
 
@@ -2407,13 +2425,53 @@ def test_auto_share_rule_takes_the_calibrated_rates():
     assert gpu._gpu_units("auto", 16, 1e6, (1.0, 1.0), (1.0, 0.0)) == 16
     assert gpu._gpu_units("auto", 16, 1e6, (math.nan, 1.0)) == 16
     assert gpu._gpu_units("auto", 16, 1e6, (1.0, math.inf)) == 16
-    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 3.0, 0.25) == (10.0, 3.0)
+    # a part's measured rate over its estimate: its terms over its wall, from
+    # a wall of 0.2 s on
     short = float(np.nextafter(0.2, 0.0))
-    assert gpu._calibrated((2.0, 4.0), 10.0, 0.2, 3.0, 0.2) == (25.0, 3.75)
-    assert gpu._calibrated((2.0, 4.0), 10.0, short, 3.0, 0.5) is None
-    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 3.0, short) is None
-    assert gpu._calibrated((2.0, 4.0), 0, 0.5, 3.0, 0.5) is None
-    assert gpu._calibrated((2.0, 4.0), 10.0, 0.5, 0, 0.5) is None
+    assert gpu._measured(10.0, 0.5, 2.0) == 10.0
+    assert gpu._measured(10.0, 0.2, 2.0) == 25.0
+    assert gpu._measured(10.0, short, 2.0) is None
+    assert gpu._measured(0, 0.5, 2.0) is None
+    assert gpu._measured(10.0, math.nan, 2.0) is None
+    assert gpu._measured(10.0, 0.5, 0.0) is None
+
+
+def test_the_reasons_of_the_auto_rule():
+    """``_split``: the GPU's units and why "auto" gave it every unit."""
+    assert gpu._split("auto", 16, 1e6, (1.0, 1.0)) == (8, None)
+    assert gpu._split("auto", 16, 1e6, (9.0, 1.0)) == (14, None)  # f = 0.1
+    assert gpu._split("auto", 16, 1e6, (1.0, 0.0)) == (16, "fraction")
+    assert gpu._split("auto", 16, 1e6, (20.0, 1.0)) == (16, "fraction")
+    assert gpu._split("auto", 16, 1e6, (1.0, 20.0)) == (16, "fraction")
+    assert gpu._split("auto", 2, 1e9, (9.0, 1.0)) == (2, "units")  # 0.9 of 2 is 2
+    assert gpu._split("auto", 16, 0.39, (1.0, 1.0)) == (16, "short")
+    for share, units in (("off", 13), (0.3, 4), (0.0, 0), (1.0, 13)):
+        assert gpu._split(share, 13, 1e9, (1.0, 1.0)) == (units, None)
+    for args in ((16, 1e6, (1.0, 1.0)), (16, 0.39, (1.0, 1.0)), (2, 1e9, (9.0, 1.0))):
+        assert gpu._gpu_units("auto", *args) == gpu._split("auto", *args)[0]
+
+
+def test_a_calibration_factor_moves_by_at_most_a_step():
+    """One wall moves a factor by at most _FACTOR_STEP (2) from its current
+    value, 1 (the estimate's) before the first; but the first GPU rate of a
+    kind measured on a device of an unrated FP64 class sets its factor."""
+    assert gpu._FACTOR_STEP == 2.0
+    assert gpu._stepped(None, 6.0) == 2.0 and gpu._stepped(None, 1 / 6) == 0.5
+    assert gpu._stepped(None, 1.5) == 1.5 and gpu._stepped(None, 6.0, True) == 6.0
+    assert gpu._stepped(2.0, 6.0) == 4.0 and gpu._stepped(2.0, 0.1) == 1.0
+    assert gpu._stepped(2.0, 3.0) == 3.0 and gpu._stepped(2.0, 6.0, True) == 4.0
+    calibration = gpu._Calibration()
+    kind = (2, False)
+    assert calibration.get(kind) == (1.0, 1.0) and not calibration.measured(kind)
+    calibration.measure(kind, None, 1 / 6, rated=True)
+    assert calibration.get(kind) == (1.0, 0.5) and not calibration.measured(kind)
+    calibration.measure(kind, 6.0, None, rated=True)
+    assert calibration.get(kind) == (2.0, 0.5) and calibration.measured(kind)
+    unrated = gpu._Calibration()
+    unrated.measure(kind, 6.0, 1 / 6, rated=False)
+    assert unrated.get(kind) == (6.0, 0.5)
+    unrated.measure(kind, 30.0, None, rated=False)
+    assert unrated.get(kind) == (12.0, 0.5)
 
 
 def test_the_rates_are_the_estimates(monkeypatch):
@@ -2425,20 +2483,30 @@ def test_the_rates_are_the_estimates(monkeypatch):
     # the integer pipe's (GD4 §5, w != 0): from 6 warps per multiprocessor
     assert gpu._GPU_RATE_EMU == ((20992, 8.18e9), (70140, 7.83e9))
     assert gpu._gpu_rate(1, True) == 8.18e9 and gpu._gpu_rate(10**6, True) == 7.83e9
+    # the tables are the RTX 3090's (82 multiprocessors), read at the call's
+    # warps per multiprocessor: n samples on 41 multiprocessors as 2 n on 82
     plan = types.SimpleNamespace(total=6000, planes=(0, 1), threads=3)
     device = types.SimpleNamespace(sm_count=41)
     for capability in ("86", "80"):
         monkeypatch.setattr(gpu, "_capability", lambda device, c=capability: c)
         r_gpu, r_cpu = gpu._rates(device, plan)  # 2.3 warps per multiprocessor
-        assert r_gpu == gpu._gpu_rate(3000) * 41 / 82
+        assert r_gpu == gpu._gpu_rate(3000 * 82 / 41) * 41 / 82
         assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count())
     warp = 32 * 41
     for per_plane, emu in ((6 * warp - 1, False), (6 * warp, True), (2**20, True)):
         plan = types.SimpleNamespace(total=2 * per_plane, planes=(0, 1), threads=3)
+        at = per_plane * 82 / 41
         monkeypatch.setattr(gpu, "_capability", lambda device: "86")
-        assert gpu._rates(device, plan)[0] == gpu._gpu_rate(per_plane, emu) * 41 / 82
+        assert gpu._rates(device, plan)[0] == gpu._gpu_rate(at, emu) * 41 / 82
         monkeypatch.setattr(gpu, "_capability", lambda device: "80")  # full rate
-        assert gpu._rates(device, plan)[0] == gpu._gpu_rate(per_plane) * 41 / 82
+        assert gpu._rates(device, plan)[0] == gpu._gpu_rate(at) * 41 / 82
+    # on 82 multiprocessors the table is read at the samples themselves
+    device = types.SimpleNamespace(sm_count=82)
+    plan = types.SimpleNamespace(total=6000, planes=(0, 1), threads=3)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    assert gpu._rates(device, plan)[0] == gpu._gpu_rate(3000)
+    # only the RTX 3090's FP64 class (compute capability 8.6) has measured rates
+    assert getattr(gpu, "_RATED_FP64", None) == frozenset({"86"})
 
 
 # ---------------------------------------------------------------------------------------------- 27. calibration
@@ -2461,32 +2529,120 @@ class _Walls:
         return self.walls[host] * (k % 2)
 
 
+def _rated(monkeypatch, device, rated=True):
+    """This device's FP64 class rated (its rates taken as measured) or not.
+    Set even where the module has no such constant, so that a test of the
+    rule fails on the rule, not on the patch."""
+    classes = frozenset({gpu._capability(device)}) if rated else frozenset()
+    monkeypatch.setattr(gpu, "_RATED_FP64", classes, raising=False)
+
+
+def _warm(make):
+    """One unshared call of ``make``, so that its kernels are loaded (a call
+    that loads one measures no GPU rate) and its real wall, far below 0.2 s,
+    measures none either."""
+    fc._outcome(_on_device(_share="off"), make)
+
+
 def test_auto_share_rule_calibrates_from_a_shared_calls_walls(
     device, reports, monkeypatch, calibration
 ):
     """The rates (1e5, 1e5) terms/s: "auto" shares 48 of 96 rows (parts of
-    0.46 s); the walls 2 s (GPU) and 1 s (CPU) give the factors, under which
-    the next call's split is another one."""
+    0.46 s); the walls 0.4608 s (GPU) and 0.9216 s (CPU) measure the factors
+    1 and 1/2, under which the next call's split is 64 GPU rows to 32."""
     make = fc._given(fc.B_CASES["many_rows_96x2ch"])
     call, plan, chains, (units, _, _) = _share_plan(make)
     pixels = call.l.size * call.m.size
     rates = (1.0e5, 1.0e5)
     monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
-    walls = _Walls(gpu_s=2.0, cpu_s=1.0)
+    _rated(monkeypatch, device)
+    _warm(make)
+    walls = _Walls(gpu_s=0.4608, cpu_s=0.9216)
     monkeypatch.setattr(gpu, "_clock", walls)
     want = fc._outcome(reference, make)
     path, fields, got = _ran(_on_device(), make, reports)
-    assert path == "gpu" and fields["cpu_rows"] == 48 and fields["cpu_s"] == 1.0
+    assert path == "gpu" and fields["cpu_rows"] == 48 and fields["cpu_s"] == 0.9216
     _check_same(got, want)
     half = plan.total // 2 * pixels
-    factors = (half / 2.0 / rates[0], half / 1.0 / rates[1])
-    assert calibration.factors == {gpu._kind(chains): factors}
+    measured = (half / 0.4608 / rates[0], half / 0.9216 / rates[1])
+    assert measured == (pytest.approx(1.0), pytest.approx(0.5))
+    factors = calibration.get(gpu._kind(chains))
+    assert factors == (pytest.approx(1.0), pytest.approx(0.5))
     g = gpu._gpu_units("auto", units, plan.terms, rates, factors)
-    assert 0 < g < units and g != 48
+    assert g == 64
     path, fields, got = _ran(_on_device(), make, reports)
     assert path == "gpu" and fields["cpu_rows"] == units - g
     _check_same(got, want)
     assert walls.calls == {True: 4, False: 4}
+
+
+def test_the_calibration_learns_from_every_gpu_call_and_is_bounded(
+    device, reports, monkeypatch, calibration
+):
+    """Rates (5e4, 5e4) terms/s, walls 0.4608 s (GPU) and 5.5296 s (CPU). An
+    unshared call (``_share="off"``) measures the GPU factor 4, kept as 2 (one
+    wall moves a factor by at most 2). A shared call (``_share=0.5``)
+    measures the GPU factor 2 and the CPU factor 1/6 (a CPU share slowed six
+    times, say by another task's threads), kept as 1/2. The next "auto"
+    call still shares (f_cpu = 0.2: 19 of 96 rows); unbounded, the CPU factor
+    1/6 would give f_cpu = 0.077, below 0.1, and no later call would share or
+    measure it again."""
+    make = fc._given(fc.B_CASES["many_rows_96x2ch"])
+    call, plan, chains, (units, _, _) = _share_plan(make)
+    kind = gpu._kind(chains)
+    rates = (5.0e4, 5.0e4)
+    monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
+    _rated(monkeypatch, device)
+    _warm(make)
+    monkeypatch.setattr(gpu, "_clock", _Walls(gpu_s=0.4608, cpu_s=5.5296))
+    want = fc._outcome(reference, make)
+    path, fields, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == 0
+    assert plan.terms / 0.4608 / rates[0] == pytest.approx(4.0)
+    assert calibration.get(kind) == (2.0, 1.0)
+    path, fields, got = _ran(_on_device(_share=0.5), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == 48
+    measured = (plan.terms / 2 / 0.4608 / rates[0], plan.terms / 2 / 5.5296 / rates[1])
+    assert measured == (pytest.approx(2.0), pytest.approx(1 / 6))
+    assert calibration.get(kind) == (pytest.approx(2.0), 0.5)
+    assert gpu._gpu_units("auto", units, plan.terms, rates, (2.0, 1 / 6)) == units
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == 19 and fields["share_reason"] is None
+    _check_same(got, want)
+
+
+def test_auto_share_on_an_unrated_device_waits_for_a_measured_rate(
+    device, reports, monkeypatch, calibration
+):
+    """On a device of an FP64 class whose rates were not measured, "auto"
+    gives the GPU every row (``share_reason`` ``"unrated"``) until a GPU call
+    of the kind has measured the GPU's rate there; that first measure (the
+    factor 4, wall 0.4608 s at the rates (5e4, 5e4)) is taken as it is, and
+    the next call shares by it (f_cpu = 0.2: 19 of 96 rows). A forced share
+    runs on any device."""
+    make = fc._given(fc.B_CASES["many_rows_96x2ch"])
+    call, plan, chains, (units, _, _) = _share_plan(make)
+    kind = gpu._kind(chains)
+    rates = (5.0e4, 5.0e4)
+    monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
+    _rated(monkeypatch, device, rated=False)
+    _warm(make)
+    monkeypatch.setattr(gpu, "_clock", _Walls(gpu_s=0.4608, cpu_s=0.9216))
+    want = fc._outcome(reference, make)
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == 0
+    assert fields["share_reason"] == "unrated"
+    _check_same(got, want)
+    assert calibration.get(kind) == (pytest.approx(4.0), 1.0)
+    assert calibration.measured(kind)
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] == 19 and fields["share_reason"] is None
+    _check_same(got, want)
+    fresh = gpu._Calibration()
+    monkeypatch.setattr(gpu, "_calibration", fresh)
+    path, fields, got = _ran(_on_device(_share=0.5), make, reports)
+    assert fields["cpu_rows"] == 48 and fields["share_reason"] is None
+    _check_same(got, want)
 
 
 # ---------------------------------------------------------------------------------------------- 28. a share that fails
@@ -2924,7 +3080,7 @@ def test_trace_of_a_shared_call(device, tmp_path):
         "B",
     )
     assert record["cpu_s"] > 0.0 and record["share_refused"] is None
-    assert record["cpu_share_declined"] is False
+    assert record["cpu_share_declined"] is False and record["share_reason"] is None
     assert record["samples"] == 192 and record["planes"] == 1
 
 
