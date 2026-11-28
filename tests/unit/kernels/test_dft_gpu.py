@@ -190,6 +190,9 @@ Tests from 41 on (review round 1):
 41. A text test: every call of the fast extension's ``decide`` or
     ``dft_predict`` (five) has a ``# params:`` mark naming ``isa=`` above it
     and the call's options in scope.
+42. Test 12's pins are each inside the body of the function that runs them,
+    and a change of one inside its function is seen whatever copies the rest
+    of the file holds.
 """
 
 import ast
@@ -199,6 +202,7 @@ import importlib.resources
 import inspect
 import json
 import math
+import operator
 import os
 import re
 import sys
@@ -1307,107 +1311,208 @@ EMU_COPY = {"cos_sin_g1": "cos_sin_g1x", "cos_sin_g2": "cos_sin_g2x"}
 
 
 def _body(code, name):
-    """The body of the function ``name`` in ``code`` (comments stripped):
-    the text between the braces after its parameter list."""
-    start = code.index(f" {name}(")
-    open_brace = code.index("{", code.index(")", start))
+    """The body of the function ``name`` defined in ``code`` (C++ or CUDA,
+    comments stripped): the text between the braces after the parameter
+    list of the first occurrence of `` name(`` that is a definition (its
+    parameter list, parentheses balanced, followed by a brace), not a call."""
+    start = 0
+    while True:
+        start = code.index(f" {name}(", start) + len(name) + 2  # ValueError: none
+        depth, end = 1, start
+        while depth:
+            depth += {"(": 1, ")": -1}.get(code[end], 0)
+            end += 1
+        rest = code[end:]
+        if rest.lstrip().startswith("{"):
+            break
+    open_brace = end + len(rest) - len(rest.lstrip())
     depth = 0
-    for end in range(open_brace, len(code)):
-        depth += {"{": 1, "}": -1}.get(code[end], 0)
+    for close in range(open_brace, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[close], 0)
         if depth == 0:
-            return code[open_brace + 1 : end]
+            return code[open_brace + 1 : close]
     raise AssertionError(f"no end of {name}")
 
 
 #: The reference's lines (``direct_fourier_transform.cpp``) and the lines of
 #: the kernel (comments stripped) and of the host (``gpu.dft``) that do the
-#: same operations in the same order.
+#: same operations in the same order, each as ``(function, text)``: the text
+#: is pinned inside the body of that function (the reference's functions of
+#: the prediction, block_cos_sin, sum_pixels, direction_n and dft_predict,
+#: so that a copy of a line elsewhere in the file, such as the imager's,
+#: cannot stand in for it).
 ORDER = {
     "turns": (
-        "const double turns = u * l_block[j] + v * m_block[j] + w * n_minus_one_block[j];",
-        ("return add(add(mul(u, l), mul(v, m)), mul(w, n_minus_one));",),
+        (
+            (
+                "block_cos_sin",
+                "const double turns = u * l_block[j] + v * m_block[j] + w * "
+                "n_minus_one_block[j];",
+            ),
+        ),
+        (("turns_at", "return add(add(mul(u, l), mul(v, m)), mul(w, n_minus_one));"),),
         (),
     ),
-    "cos_sin": ("cos_sin_of_turns(turns, c, s);", ("dft_phasor::cos_sin<VAR>(",), ()),
-    "chains": (
-        "re[p] += model_re * cos_block[j] - model_im * sin_block[j];\n"
-        "            im[p] += model_re * sin_block[j] + model_im * cos_block[j];",
+    "cos_sin": (
+        (("block_cos_sin", "cos_sin_of_turns(turns, c, s);"),),
         (
-            "re[h] = add(re[h], sub(mul(mr, c), mul(mi, s)));\n"
-            "            im[h] = add(im[h], add(mul(mr, s), mul(mi, c)));",
-            "re[h] = add(re[h], mul(mr, c));\n"
-            "            im[h] = add(im[h], mul(mr, s));",
+            ("cos_sin_x", "if (EMU == 0) dft_phasor::cos_sin<VAR>(t, c, s);"),
+            (
+                "dft_direct",
+                "double c0, s0, c1, s1;\n"
+                "        dft_direct_ops::cos_sin_x<VAR, EMU>(dft_direct_ops::turns_at<W0>(u, v, "
+                "w, px + 3 * p), c0, s0);",
+            ),
+        ),
+        (),
+    ),
+    "chains": (
+        (
+            (
+                "sum_pixels",
+                "re[p] += model_re * cos_block[j] - model_im * sin_block[j];\n"
+                "            im[p] += model_re * sin_block[j] + model_im * cos_block[j];",
+            ),
+        ),
+        (
+            (
+                "add_pixel",
+                "re[h] = add(re[h], sub(mul(mr, c), mul(mi, s)));\n"
+                "            im[h] = add(im[h], add(mul(mr, s), mul(mi, c)));",
+            ),
+            (
+                "add_pixel",
+                "re[h] = add(re[h], mul(mr, c));\n            im[h] = add(im[h], mul(mr, s));",
+            ),
         ),
         (),
     ),
     "pixels_in_order": (
-        "for (std::int64_t j = 0; j < count; ++j) {",
         (
-            "for (; p + 1 < p_end; p += 2) {",
-            "add_pixel<NC, CPLX>(val + p * width, c0, s0, re, im);\n"
-            "        dft_direct_ops::add_pixel<NC, CPLX>(val + (p + 1) * width, c1, s1, re, im);",
+            ("block_cos_sin", "for (std::int64_t j = 0; j < count; ++j) {"),
+            ("sum_pixels", "for (std::int64_t j = 0; j < count; ++j) {"),
+        ),
+        (
+            ("dft_direct", "for (; p + 1 < p_end; p += 2) {"),
+            (
+                "dft_direct",
+                "add_pixel<NC, CPLX>(val + p * width, c0, s0, re, im);\n"
+                "        dft_direct_ops::add_pixel<NC, CPLX>(val + (p + 1) * width, c1, s1, "
+                "re, im);",
+            ),
         ),
         (),
     ),
     "chains_from_zero": (
-        "std::fill(sum_re.begin(), sum_re.end(), 0.0);",
+        (("dft_predict", "std::fill(sum_re.begin(), sum_re.end(), 0.0);"),),
         (),
-        ("d_sums = cp.zeros((n, len(chains.chains), 2))",),
+        (("_Run._block", "d_sums = cp.zeros((n, len(chains.chains), 2))"),),
     ),
     "direction_n": (
-        "const double r2 = l * l + m * m;\n    n = std::sqrt(1.0 - r2);\n"
-        "    n_minus_one = -r2 / (1.0 + n);",
+        (
+            (
+                "direction_n",
+                "const double r2 = l * l + m * m;\n    n = std::sqrt(1.0 - r2);\n"
+                "    n_minus_one = -r2 / (1.0 + n);",
+            ),
+        ),
         (),
         (
-            "r2 = np.add(np.multiply(l, l), np.multiply(m, m))",
-            "n = np.sqrt(np.subtract(1.0, r2))",
-            "np.divide(np.negative(r2), np.add(1.0, n), out=px[:, 2])",
+            ("_pack_band", "r2 = np.add(np.multiply(l, l), np.multiply(m, m))"),
+            ("_pack_band", "n = np.sqrt(np.subtract(1.0, r2))"),
+            ("_pack_band", "np.divide(np.negative(r2), np.add(1.0, n), out=px[:, 2])"),
         ),
     ),
     "model_over_n": (
-        "model_over_n[(q * m_pol + a_pol) * 2 + 0] = re / n;",
+        (("dft_predict", "model_over_n[(q * m_pol + a_pol) * 2 + 0] = re / n;"),),
         (),
-        ("np.divide(x.real.astype(np.float64), n, out=val[:, h, 0])",),
+        (("_pack_band", "np.divide(x.real.astype(np.float64), n, out=val[:, h, 0])"),),
     ),
     "scale": (
-        "scale[c] = frequency_coord[c] / kSpeedOfLight;",
+        (("dft_predict", "scale[c] = frequency_coord[c] / kSpeedOfLight;"),),
         (),
-        ("scale = np.divide(call.frequency[chans], _SPEED_OF_LIGHT)",),
+        (("_scaled", "scale = np.divide(call.frequency[chans], _SPEED_OF_LIGHT)"),),
     ),
     "uvw": (
-        "const double u = uvw_b[0] * scale[c];",
+        (("dft_predict", "const double u = uvw_b[0] * scale[c];"),),
         (),
-        ("np.multiply(uvw[:, None, :], scale[None, :, None])",),
+        (("_scaled", "np.multiply(uvw[:, None, :], scale[None, :, None])"),),
     ),
     "write": (
-        "if (std::isnan(static_cast<double>(current.real())) ||\n"
-        "                        std::isnan(static_cast<double>(current.imag())))\n"
-        "                        continue;\n"
-        "                    out[p] = VisT(static_cast<VisElement>(sum_re[p]),",
+        (
+            (
+                "dft_predict",
+                "if (std::isnan(static_cast<double>(current.real())) ||\n"
+                "                        std::isnan(static_cast<double>(current.imag())))\n"
+                "                        continue;\n"
+                "                    out[p] = VisT(static_cast<VisElement>(sum_re[p]),",
+            ),
+        ),
         (),
         (
-            "keep = ~(np.isnan(current.real) | np.isnan(current.imag))",
-            "value.real = sums[:, h, 0].astype(real)",
-            "vis[rows[keep], chans[keep], p] = value[keep]",
+            ("_write", "keep = ~(np.isnan(current.real) | np.isnan(current.imag))"),
+            ("_write", "value.real = sums[:, h, 0].astype(real)"),
+            ("_write", "vis[rows[keep], chans[keep], p] = value[keep]"),
         ),
     ),
 }
+ORDER_SIDES = ("reference", "kernel", "host")
+
+
+def _order_sources():
+    """The bodies of the functions of each side, ``{side: body(function)}``:
+    the reference's and the kernel's C++ (comments stripped) and the host's
+    Python (``inspect.getsource``)."""
+    reference = _code(REFERENCE_SOURCE.read_text(encoding="utf-8"))
+    kernel = _code(_source())
+    return {
+        "reference": lambda function: _body(reference, function),
+        "kernel": lambda function: _body(kernel, function),
+        "host": lambda function: inspect.getsource(operator.attrgetter(function)(gpu)),
+    }
+
+
+def _order_missing(step, sources):
+    """The pins of ``step`` that are not in the body of their function:
+    ``[(side, function, text)]``."""
+    return [
+        (side, function, text)
+        for side, pins in zip(ORDER_SIDES, ORDER[step], strict=True)
+        for function, text in pins
+        if text not in sources[side](function)
+    ]
 
 
 @pytest.mark.parametrize("step", ORDER)
 def test_the_operation_order_is_the_references(step):
     """The kernel's and the host's operations follow the reference's lines
-    (GD4 §3.1-3.2 and §3.4 prove that their bytes are the reference's)."""
+    (GD4 §3.1-3.2 and §3.4 prove that their bytes are the reference's), each
+    inside the function that runs it."""
     if not REFERENCE_SOURCE.is_file():
         pytest.skip(f"no reference source at {REFERENCE_SOURCE}")
-    reference_line, kernel_lines, host_lines = ORDER[step]
-    assert reference_line in REFERENCE_SOURCE.read_text(encoding="utf-8")
-    code = _code(_source())
-    for line in kernel_lines:
-        assert line in code, line
-    host = inspect.getsource(gpu)
-    for line in host_lines:
-        assert line in host, line
+    assert _order_missing(step, _order_sources()) == []
+
+
+@pytest.mark.parametrize("step", ORDER)
+def test_each_order_pin_sees_only_its_function(step):
+    """A change of a pinned line inside its function is seen, whatever copies
+    of it the rest of the file holds (the reference's "cos_sin", "pixels in
+    order" and "scale" lines also stand in the imager and collect_samples):
+    each pin, changed in its function's body alone, is reported missing."""
+    if not REFERENCE_SOURCE.is_file():
+        pytest.skip(f"no reference source at {REFERENCE_SOURCE}")
+    sources = _order_sources()
+    for side, pins in zip(ORDER_SIDES, ORDER[step], strict=True):
+        for function, text in pins:
+            body = sources[side](function)
+            assert body.count(text) == 1, (side, function, text)
+            half = len(text) // 2
+            changed = body.replace(text, f"{text[:half]}@{text[half:]}")
+            mutated = dict(sources)
+            mutated[side] = lambda name, f=function, b=changed, s=sources[side]: (
+                b if name == f else s(name)
+            )
+            assert (side, function, text) in _order_missing(step, mutated)
 
 
 # ---------------------------------------------------------------------------------------------- 13. PTX audit
