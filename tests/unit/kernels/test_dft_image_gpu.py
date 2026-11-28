@@ -1473,6 +1473,52 @@ def test_a_call_whose_pack_declines_runs_on_the_cpu(
     assert _same(call, expected)  # the normalization written once
 
 
+#: Each CPU route: its case, the bind options that take it, whether it needs
+#: the device, and a setup (monkeypatch, fast, call) of the route.
+CPU_ROUTES = {
+    "floor_shape": ("complex128_mixed", {"gpu_min_size": 5 * 8 * 12 * 10 + 1}, False),
+    "floor_terms": ("weights_nan_zero", {"gpu_min_size": "terms"}, False),
+    "fill": ("complex64_mixed", {"gpu_min_size": 1}, False),
+    "fit": ("planes_2x3", {"gpu_memory_limit": 1}, True),
+    "device_busy": ("pol6_repeated", {}, True),
+    "resources": ("planes_2x3", {}, True),
+}
+
+
+@pytest.mark.parametrize("isa", ("generic", "best"))
+@pytest.mark.parametrize("route", list(CPU_ROUTES))
+def test_every_cpu_route_runs_at_the_cpu_isa(request, fast, monkeypatch, route, isa):
+    """PP §2.2: ``_cpu_isa`` is the instruction set of the CPU routes as of
+    the share: each route's ``_image_part`` takes it, and the call has IR's
+    bytes (both ISAs give the same bits, so only the argument can tell)."""
+    name, options, needs_device = CPU_ROUTES[route]
+    call = cases.case(name)
+    if options.get("gpu_min_size") == "terms":
+        options = {"gpu_min_size": _kept(call) * 12 * 10 + 1}
+    held = contextlib.nullcontext()
+    if needs_device:
+        device = request.getfixturevalue("device")
+        held = _Held(device) if route == "device_busy" else held
+    expected = _expected(call)
+    if route == "resources":
+        monkeypatch.setattr(fast, "_pack", lambda *a, **k: None)
+    isas = []
+    image_part = fast._image_part
+
+    def spy(*args, **kwargs):
+        isas.append(kwargs.get("isa"))
+        return image_part(*args, **kwargs)
+
+    monkeypatch.setattr(fast, "_image_part", spy)
+    reports = _traced(monkeypatch)
+    with held:
+        call.run(gpu.bind(call.entry, **({"gpu_min_size": 0} | options), _cpu_isa=isa))
+    reason = {"floor_shape": "floor", "floor_terms": "floor"}.get(route, route)
+    assert reports == [("routed", {"reason": reason, "cpu_path": "I"})]
+    assert isas == [isa]
+    assert _same(call, expected)
+
+
 def test_the_routes_are_the_designs():
     """U-I2 (b): the CPU routes and the decision run engine IR; there is no
     ``cpu_engine`` route."""
