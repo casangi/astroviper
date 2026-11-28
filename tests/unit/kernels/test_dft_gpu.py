@@ -193,6 +193,10 @@ Tests from 41 on (review round 1):
 42. Test 12's pins are each inside the body of the function that runs them,
     and a change of one inside its function is seen whatever copies the rest
     of the file holds.
+43. The overflow half of "values" (1e300, the bound A = 2^987 n_min and one
+    ulp on each side of it): in reference-bytes mode "declined"/"values"
+    above A and the GPU at A and below (test 6); on the device, every one
+    the reference's bytes.
 """
 
 import ast
@@ -879,6 +883,65 @@ def test_reference_bytes_mode(no_fast, name, reports, recorder):
         assert outcome == _untouched(make)
     else:
         assert outcome == fc._outcome(reference, make)
+
+
+def _value_bound_call(value):
+    """``_large_value``'s call (16 x 16 pixels, a float64 model) with its
+    largest referenced value ``value(A)``, A the overflow bound of the values:
+    32 A n_l n_m = 2^1000 n_min, i.e. A = 2^987 n_min, exactly (every factor a
+    power of two)."""
+
+    def build():
+        call = fc._b_call(6, n_l=16, n_m=16)
+        n_min = math.sqrt(1.0 - gpu._r2_max(call["l"], call["m"]))
+        bound = math.ldexp(n_min, 987)
+        assert 32.0 * bound * 16 * 16 == gpu._OVERFLOW * n_min
+        call["model"][0, 0, 0, 3, 4] = value(bound)
+        return call
+
+    return fc._given(build)
+
+
+#: name: (the largest value from the bound A, the route without the fast
+#: extension at gpu_min_size=0): above the bound "values", at or below it the
+#: GPU.
+VALUE_BOUND = {
+    "1e300": (lambda bound: 1e300, ("declined", {"reason": "values"})),
+    "one_ulp_above": (
+        lambda bound: float(np.nextafter(bound, np.inf)),
+        ("declined", {"reason": "values"}),
+    ),
+    "at_the_bound": (lambda bound: bound, ON_GPU),
+    "one_ulp_below": (lambda bound: float(np.nextafter(bound, 0.0)), ON_GPU),
+}
+
+
+@pytest.mark.parametrize("name", VALUE_BOUND)
+def test_reference_bytes_mode_at_the_value_bound(no_fast, name, reports, recorder):
+    """The overflow half of "values" (GD4 §2.3: it keeps inf - inf out of the
+    GPU path), which only this mode reaches (dft=fast's own value bound
+    declines first)."""
+    value, expected = VALUE_BOUND[name]
+    make = _value_bound_call(value)
+    route, outcome = _routed(
+        gpu.bind("dft_predict", gpu_min_size=0), make, reports, recorder
+    )
+    assert route == expected
+    if route == ON_GPU:
+        assert outcome == _untouched(make)
+    else:
+        assert outcome == fc._outcome(reference, make)
+
+
+@pytest.mark.parametrize("name", VALUE_BOUND)
+def test_values_at_the_bound_give_the_references_bytes(device, no_fast, name, reports):
+    """On the device: the calls at the bound and one ulp below it run on the
+    GPU, the others on the reference; every one gives the reference's bytes."""
+    value, expected = VALUE_BOUND[name]
+    make = _value_bound_call(value)
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert path == ("gpu" if expected == ON_GPU else "declined")
+    _check_same(got, fc._outcome(reference, make))
 
 
 def test_reference_bytes_mode_runs_a_floor_call_on_the_reference(
