@@ -312,10 +312,14 @@ def _assert_accurate(call, dtype=np.complex128, threads=4):
 def _definitions(text):
     constants = dict(re.findall(r"constexpr double (k\w+) = ([^;]+);", text))
     functions = re.findall(
-        r"^inline \w+ (?:round_to_integer|cos_sin_of_turns)\(.*?^\}", text, re.M | re.S
+        r"^(?:template <[^>\n]*>\n)?inline \w+ "
+        r"(?:round_to_integer|reduce_turns|cos_sin_of_turns)\(.*?^\}",
+        text,
+        re.M | re.S,
     )
-    names = [f"kSin{i}" for i in range(6)] + [f"kCos{i}" for i in range(6)]
-    return {k: constants[k] for k in ["kTwoPi", "kRoundMagic", *names]}, functions
+    names = ["kTwoPi", "kRoundMagic", "kTwoTo51", "kTwoTo52"]
+    names += [f"kSin{i}" for i in range(6)] + [f"kCos{i}" for i in range(6)]
+    return {k: constants[k] for k in names}, functions
 
 
 def test_phasors_are_a_verbatim_copy_of_the_reference():
@@ -331,12 +335,15 @@ def test_phasors_are_a_verbatim_copy_of_the_reference():
     ref_constants, ref_functions = _definitions(ref_text)
     fast_constants, fast_functions = _definitions(fast_text)
     assert fast_constants == ref_constants
-    assert len(ref_functions) == 2 and fast_functions == ref_functions
+    assert len(ref_functions) == 3 and fast_functions == ref_functions
 
 
 def test_phasors_are_bitwise_the_reference():
-    """For finite turns (path S's range guard keeps |u l|, |v m| < 2^51; for a
-    NaN or infinite turn both give NaN, with another sign bit or payload)."""
+    """For finite turns below 2^51 in magnitude, the range that path S's guard
+    keeps (|u l|, |v m| < 2^51), as the turns here are; at 2^51 and above the
+    reference's cos_sin_turns reduces the turns otherwise (its
+    cos_sin_of_turns<true>, since #480), and path S declines such calls. For a
+    NaN or infinite turn both give NaN, with another sign bit or payload."""
     rng = np.random.default_rng(1)
     edges = [
         0.0,
