@@ -659,7 +659,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_undeconvolved_image_mvc_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
-    "residual_cycle_continuum_single_field.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
+    "residual_update_grid_continuum_single_field.image_params": (
+        _CONTINUUM_IMAGE_PARAMS_DOC
+    ),
     "imaging_weights_params": (
         'Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,\n'
         '``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an\n'

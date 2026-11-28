@@ -2743,7 +2743,7 @@ def residual_update_continuum_single_field(
     import pandas as pd
 
     from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        residual_cycle_continuum_single_field,
+        residual_update_grid_continuum_single_field,
     )
     from astroviper.processing_functions.imaging.utils import accumulate_timing
 
@@ -2822,7 +2822,7 @@ def residual_update_continuum_single_field(
     # -------------------------------------------------------------
     start = time.time()
 
-    img_xds, residual_return_df = residual_cycle_continuum_single_field(
+    img_xds, residual_return_df = residual_update_grid_continuum_single_field(
         ps_xdt,
         img_xds,
         model_uv_xds,

@@ -436,7 +436,7 @@ def residual_update_cube_single_field(
 
 
 @shares_param_docs
-def residual_cycle_continuum_single_field(
+def residual_update_grid_continuum_single_field(
     ps_xdt,
     img_xds,
     model_uv_xds,
