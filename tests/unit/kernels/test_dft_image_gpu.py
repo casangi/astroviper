@@ -74,9 +74,10 @@ exceptions for every call that the shared predicate
   the reference when IR declines too); a stub ``decide`` that declines runs
   the reference and never touches the device. Each routed call has IR's
   bytes; there is no ``cpu_engine`` route.
-* **Rates and sharing** (GD 7, v1.1): IR's rates per core are the fast
-  imager's ``RATES`` value by value (else the module's table), at the call's
-  threads, in the fill rule and the share; forced GPU fractions {one tile,
+* **Rates and sharing** (GD 7, v1.1): IR's one-thread rates are the fast
+  imager's ``RATES`` value by value (else the module's table), times the
+  call's threads (at most the logical CPUs of the process's affinity set),
+  in the fill rule and the share; forced GPU fractions {one tile,
   0, 0.3, 0.5, all but the last tile, 1} on four cases (33 rows, a
   non-injective map, planes, 13 rows: a band of only the last row) run the
   CPU band through ``_image_part(rows=(r_s, n_l), write_normalization=False,
@@ -1675,20 +1676,29 @@ _IR_RATE = gpu._CPU_RATE["dft_image"]
     ],
 )
 def test_irs_rates_are_the_fast_imagers_where_it_has_them(rates, want):
-    """``RATES = {"I": {entry: (path 0, path 1, path 2)}}`` in terms/s per
-    core, value by value; the module's table for every missing or invalid one."""
+    """``RATES = {"I": {entry: (path 0, path 1, path 2)}}`` in terms/s of one
+    thread, value by value; the module's table for every missing or invalid one."""
     fast = object() if rates is None else _Rated(rates)
     got = gpu._cpu_rates(fast, "dft_image")
     assert got == want and all(type(r) is float for r in got)
 
 
-@pytest.mark.parametrize("threads", (1, 2, 0))
-def test_the_estimates_take_irs_rates_at_the_calls_threads(threads):
+#: (T, the threads of IR's estimate) in a process whose CPU affinity set has 4
+#: of the machine's 24 logical CPUs (a Dask worker's or a container's set).
+AFFINITY_THREADS = ((1, 1), (2, 2), (4, 4), (6, 4), (24, 4), (0, 4), (-1, 4))
+
+
+@pytest.mark.parametrize("threads, used", AFFINITY_THREADS)
+def test_the_estimates_take_irs_rates_at_the_calls_threads(monkeypatch, threads, used):
+    """IR's one-thread rates times min(T, the process's logical CPUs), its CPU
+    affinity set (T <= 0: all of them), not ``os.cpu_count()`` (review round
+    2, R2)."""
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 5, 6, 11})
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
     fast = _Rated({"I": {"dft_image": (4.0e9, 2.0e9, 1.0e9)}})
     case = cases.case("planes_2x3").replace(processing_function_threads=threads)
     call = gpu._named(case.entry, case.args, case.kwargs)
-    cores = os.cpu_count() or 1
-    used = min(threads if threads > 0 else cores, cores)
+    assert gpu._cpus() == 4
     for code in (0, 1, 2):
         assert gpu._rates(fast, call, code) == (
             gpu._gpu_rate("dft_image", code, 12 * 10),
@@ -1702,9 +1712,19 @@ def test_the_estimates_take_irs_rates_at_the_calls_threads(threads):
     )
 
 
+def test_without_affinity_sets_the_cpus_are_the_machines(monkeypatch):
+    """A platform without ``os.sched_getaffinity``: ``os.cpu_count()``, at
+    least 1."""
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    assert gpu._cpus() == 6
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert gpu._cpus() == 1
+
+
 def test_the_fill_rule_reads_the_fast_imagers_rates(device, fast, monkeypatch):
     """The tiny call that the estimates route ``fill`` (above) runs on the GPU
-    when IR's rates per core are 1 term/s."""
+    when IR's one-thread rates are 1 term/s."""
     rates = {"I": {e: (1.0, 1.0, 1.0) for e in gpu._PARAMETERS}}
     monkeypatch.setattr(fast, "RATES", rates, raising=False)
     reports = _traced(monkeypatch)
@@ -1977,7 +1997,7 @@ def test_a_shared_call_at_any_thread_count(device, fast, monkeypatch, threads):
 
 
 def _rated(monkeypatch, fast, gpu_rate, cpu_rate):
-    """IR's rate per core (every entry and path) in the fast imager's
+    """IR's one-thread rate (every entry and path) in the fast imager's
     ``RATES``, and the GPU's estimate, for the "auto" share."""
     rates = {"I": {e: (cpu_rate,) * 3 for e in gpu._PARAMETERS}}
     monkeypatch.setattr(fast, "RATES", rates, raising=False)

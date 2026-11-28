@@ -55,8 +55,9 @@ the rows in [0, 1]: the last rows, in whole 4-row tiles, run on the CPU
 meanwhile, by IR with the whole call's tiling; ``"auto"`` shares when the
 CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
 [0.2, 0.9] and each part takes at least 0.2 s, the rates being the GPU's
-estimate and the fast imager's ``RATES`` per core, both scaled by the walls
-of the last shared call), ``_fail_plane`` (k: the k-th plane with samples, 1 the first,
+estimate and the fast imager's one-thread ``RATES`` times min(T, the
+process's logical CPUs), both scaled by the walls of the last shared call),
+``_fail_plane`` (k: the k-th plane with samples, 1 the first,
 fails at its first launch), ``_cpu_isa`` (``"best"`` or ``"generic"``: the
 instruction set of the CPU routes and share), ``_block`` (samples per launch)
 and ``_band_rows`` (image rows per pixel band, a multiple of 4).
@@ -529,9 +530,11 @@ class _Call:
 
     @property
     def threads(self):
+        """The call's thread count; T <= 0 (the reference's
+        ``hardware_concurrency()``) counts as :func:`_cpus`."""
         value = self.values["processing_function_threads"]
         threads = int(value) if isinstance(value, bool) else int(_index(value))
-        return threads if threads > 0 else max(os.cpu_count() or 1, 1)
+        return threads if threads > 0 else _cpus()
 
     @functools.cached_property
     def geometry(self):
@@ -598,9 +601,18 @@ def _positive(value):
     return value if math.isfinite(value) and value > 0.0 else None
 
 
+def _cpus():
+    """The logical CPUs this process may run on: its CPU affinity set (a Dask
+    worker's or a container's CPU set, not the machine's), at least 1."""
+    try:
+        return max(len(os.sched_getaffinity(0)), 1)
+    except (AttributeError, OSError):  # a platform without affinity sets
+        return max(os.cpu_count() or 1, 1)
+
+
 def _cpu_rates(fast, entry):
-    """IR's rates per core (terms/s) of ``entry`` by path (0, 1, 2): the fast
-    imager's ``RATES["I"][entry]`` where it has a finite value > 0, else
+    """IR's rates of one thread (terms/s) of ``entry`` by path (0, 1, 2): the
+    fast imager's ``RATES["I"][entry]`` where it has a finite value > 0, else
     :data:`_CPU_RATE`'s, value by value."""
     rates = getattr(fast, "RATES", None)
     rates = rates.get(_IR) if isinstance(rates, dict) else None
@@ -613,9 +625,11 @@ def _cpu_rates(fast, entry):
 
 def _rates(fast, call, code):
     """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimated rate on the call's
-    pixels and dominant path, and IR's at the call's threads (min(T, cores))."""
+    pixels and dominant path, and IR's one-thread rate times min(T, the
+    process's logical CPUs, :func:`_cpus`): a linear model, whose bias at
+    many threads (they scale less than T) :data:`_FILL_FACTOR` absorbs."""
     pixels = call.shape[3] * call.shape[4]
-    threads = min(call.threads, os.cpu_count() or 1)
+    threads = min(call.threads, _cpus())
     return (
         _gpu_rate(call.entry, code, pixels),
         _cpu_rates(fast, call.entry)[code] * threads,
