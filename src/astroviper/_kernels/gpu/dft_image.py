@@ -771,12 +771,21 @@ def _call(entry, options, args, kwargs):
     reason = _route(fast, call, info, options)
     if reason is None:
         device = _runtime.require_device()
-        with _runtime.claim(device, KERNEL) as held:
-            reason = (
-                _gpu(device, fast, call, info, options, args, kwargs)
-                if held
-                else _runtime.DEVICE_BUSY
-            )
+        try:
+            with _runtime.claim(device, KERNEL) as held:
+                reason = (
+                    _gpu(device, fast, call, info, options, args, kwargs)
+                    if held
+                    else _runtime.DEVICE_BUSY
+                )
+        except BaseException as e:
+            # A kept exception must not keep the call's buffers: the frames
+            # below this one, _gpu's included (its run, with the device's l
+            # and m, the stored samples and the CPU band), which _gpu cannot
+            # clear while it runs, and this frame's call (its geometry).
+            _runtime.clear_frames(e)
+            call = None
+            raise
     if reason is not None:
         return _cpu(fast, entry, options, reason, args, kwargs)
     return None

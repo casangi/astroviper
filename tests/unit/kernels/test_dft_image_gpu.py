@@ -113,6 +113,7 @@ that the first pass and the others skip.
 """
 
 import contextlib
+import gc
 import importlib
 import importlib.resources
 import inspect
@@ -126,6 +127,7 @@ import threading
 import time
 import tracemalloc
 import types
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -2292,6 +2294,39 @@ def test_a_launch_failure_in_plane_2_of_3(device, fast, monkeypatch, share):
     assert _differing(got[1:], prior[1:]) > 0 or rows == 12
     ((path, fields),) = reports
     assert path == "gpu" and fields["planes"] == 1 and fields["cpu_rows"] == 12 - rows
+
+
+def test_a_kept_exception_keeps_no_buffer_of_the_call(device, fast, monkeypatch):
+    """After a GPU call fails (a launch failure in plane 2), its exception,
+    kept (pytest's ``excinfo``, or a Dask worker's failed task), holds neither
+    the run (its device ``l`` and ``m``), the stored samples nor the call's
+    geometry: they are collected, and the pool's blocks in use are those
+    before the call (review round 2, R6)."""
+    refs = {}
+    init, pack = gpu._Run.__init__, fast._pack
+
+    def keep_run(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        refs["run"], refs["geometry"] = weakref.ref(self), weakref.ref(self.n)
+
+    def keep_pack(*args, **kwargs):
+        packed = pack(*args, **kwargs)
+        refs["samples"] = weakref.ref(packed[4])
+        return packed
+
+    monkeypatch.setattr(gpu._Run, "__init__", keep_run)
+    monkeypatch.setattr(fast, "_pack", keep_pack)
+    call = _three_planes()
+    gc.collect()
+    used = device.pool.used_bytes()
+    with pytest.raises(RuntimeError, match="injected launch failure") as kept:
+        call.run(gpu.bind(call.entry, gpu_min_size=0, _fail_plane=2, _share="off"))
+    gc.collect()
+    assert kept.value.planes_written == 1 and len(refs) == 3
+    assert {name: ref() is None for name, ref in refs.items()} == dict.fromkeys(
+        refs, True
+    )
+    assert device.pool.used_bytes() == used
 
 
 FORKED = (
