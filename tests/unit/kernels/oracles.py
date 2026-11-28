@@ -33,9 +33,20 @@ by its own arithmetic, whatever the phases (FW section 2.3, erratum of
 2026-11-28: the bounds (1t_O) and (2'_O)).
 
 NumPy's long double is the x87 80-bit format on x86-64 (64-bit significand)
-and IEEE binary128 on aarch64 Linux, so the oracle's error is about 1e-18 of
-sum |M / n| or less; on macOS arm64 it is double precision and ``AVAILABLE``
-is false (tests that need the oracle skip there).
+and IEEE binary128 on aarch64 Linux; on macOS arm64 it is double precision
+and ``AVAILABLE`` is false (tests that need the oracle skip there). With a
+64-bit significand the oracle's error is about 1e-18 of sum |M / n| (of
+sum |W| with ``kernel_weights``), plus, where the w phase is formed in long
+double (without ``kernel_w_product``), that of its long-double w (n - 1): up
+to about 2 pi (5.75 + kappa / 2) T_w 2^-64 sum |M / n| for the exact n - 1
+(about 2 pi T_w 2^-64 sum |W| for ``kernel_n_minus_one``'s), T_w = max |w (n -
+1)| over the sample's non-zero pixels and kappa = max r2 / (1 - r2): about
+1.8e4 eps sum |M / n| at T_w = 1e6 turns in the worst case, below the 2 pi (6
++ kappa) T_w eps sum |M / n| of a bound against it by 2^11, but above a
+bound of a few eps sum |M / n| without a T_w term at large T_w. With
+``kernel_w_product`` the w phase is a float64 product whose fractional part
+is exact, so the error is about 1e-18 of sum |W| whatever T_w (review r1,
+H4).
 """
 
 import numpy as np
