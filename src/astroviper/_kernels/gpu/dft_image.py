@@ -511,8 +511,9 @@ def _shape_bound(entry, args, kwargs):
 
 
 class _Call:
-    """A call that the fast imager takes: its arguments by name, and the
-    reference's geometry of its image (:func:`_geometry`, formed once)."""
+    """A call that the fast imager takes: its arguments by name, the
+    reference's geometry of its image (:func:`_geometry`) and its dominant w
+    path (:func:`_dominant_code`), each formed once."""
 
     def __init__(self, entry, values):
         self.entry, self.values = entry, values
@@ -539,6 +540,10 @@ class _Call:
     @functools.cached_property
     def geometry(self):
         return _geometry(self.values["l"], self.values["m"])
+
+    @functools.cached_property
+    def code(self):
+        return _dominant_code(self, self.geometry[2])
 
 
 def _index(value):
@@ -656,8 +661,7 @@ def _route(fast, call, info, options):
     if max(n_l, n_m) > _INT_MAX:
         return FIT
     if options.min_size:
-        code = _dominant_code(call, call.geometry[2])
-        gpu, cpu = _seconds(call, samples, _rates(fast, call, code))
+        gpu, cpu = _seconds(call, samples, _rates(fast, call, call.code))
         if gpu > _FILL_FACTOR * cpu:
             return FILL
     return None
@@ -961,7 +965,7 @@ class _Run:
         self.samples = int(info["samples"])
         self.n_pol = call["weight"].shape[3]
         self.n, self.nm1, self.tile_max = call.geometry
-        self.code = _dominant_code(call, self.tile_max)
+        self.code = call.code
         self.rates = _rates(fast, call, self.code)  # the estimates, uncalibrated
         self.r_gpu = _share_rows(
             options.share,
@@ -1092,7 +1096,10 @@ class _Run:
             if self.bands:  # else the CPU band has every row
                 sums = None
                 if chains:
-                    sums = self._plane(position, smp[k0:k1], values[k0:k1][:, chains])
+                    plane_values = values[k0:k1]  # a view of the stored values
+                    if chains != list(range(self.n_pol)):
+                        plane_values = plane_values[:, chains]  # the chains' only
+                    sums = self._plane(position, smp[k0:k1], plane_values)
                 t0 = time.perf_counter()
                 a_time, a_chan = divmod(plane, m_chan)
                 _write(

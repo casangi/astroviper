@@ -2705,6 +2705,53 @@ def test_the_gil_is_released_while_the_host_waits(device, fast, monkeypatch):
     assert errors == [] and seen > 0
 
 
+def test_a_gpu_call_forms_its_dominant_path_once(device, fast, monkeypatch):
+    """The fill rule's estimate (above the floor) and the run share the
+    call's dominant path: one pass over uvw a call (review round 2, R5)."""
+    passes = []
+    dominant = gpu._dominant_code
+
+    def counted(call, tile_max):
+        passes.append(call.entry)
+        return dominant(call, tile_max)
+
+    monkeypatch.setattr(gpu, "_dominant_code", counted)
+    _no_fill(monkeypatch)
+    reports = _traced(monkeypatch)
+    _check(cases.case("complex64_mixed"), gpu_min_size=1)
+    assert [path for path, _ in reports] == ["gpu"]
+    assert passes == ["dft_image"]
+
+
+@pytest.mark.parametrize(
+    "name, chains, view",
+    [("complex128_mixed", 4, True), ("chains_stokes_i", 1, False), ("pol2", 2, True)],
+)
+def test_a_plane_whose_polarizations_are_its_chains_is_not_copied(
+    device, fast, monkeypatch, name, chains, view
+):
+    """When every polarization is its own chain, in order, the plane's values
+    reach the device from the stored samples without a copy of the plane
+    (each upload chunk is still one); otherwise the chains' values are taken
+    first (review round 2, R5). The bytes are IR's either way."""
+    stored, planes = [], []
+    pack, plane = fast._pack, gpu._Run._plane
+
+    def keep_pack(*args, **kwargs):
+        packed = pack(*args, **kwargs)
+        stored.append(packed[4])
+        return packed
+
+    def keep_plane(self, position, smp, values):
+        planes.append((values.shape[1], np.shares_memory(values, stored[0])))
+        return plane(self, position, smp, values)
+
+    monkeypatch.setattr(fast, "_pack", keep_pack)
+    monkeypatch.setattr(gpu._Run, "_plane", keep_plane)
+    _check(cases.case(name))
+    assert planes == [(chains, view)]
+
+
 # ---------------------------------------------------------------------------------------------- trace (GD 13)
 #: GD §7.6's fields of a "gpu" line as amended (``mode`` for ``w1``, step 1's list).
 GPU_FIELDS = {
