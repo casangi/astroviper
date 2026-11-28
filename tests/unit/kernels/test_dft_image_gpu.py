@@ -2442,6 +2442,106 @@ def test_the_memory_of_a_call_is_within_the_design(
     assert host_peak <= host_bound + 512, measured
 
 
+def _measured(call, function, monkeypatch):
+    """Run ``call`` by ``function`` under :func:`_high_water`: its
+    :class:`_Run` and the pool's high-water mark."""
+    runs = []
+    prepare = gpu._Run.prepare
+
+    def keep(self):
+        runs.append(self)
+        return prepare(self)
+
+    monkeypatch.setattr(gpu._Run, "prepare", keep)
+    hook = _high_water()
+    with hook:
+        call.run(function)
+    (run,) = runs
+    return run, hook.high
+
+
+#: The default launch plan (no ``_block``: each band its own block) with the
+#: upload chunk and the band shrunk (review round 2, H6): ``(_CHUNK,
+#: _BAND_PIXELS)``, so that a plane takes several chunks and an image several
+#: bands of 4 rows or more (e.g. 33 x 17 pixels: 8 of 4 rows and one of 1; of
+#: 12, 12 and 9 rows; 7 x 131: 4 and 3 rows).
+SHRUNK = {"chunk_7,band_64": (7, 64), "chunk_7,band_256": (7, 256)}
+SHRUNK_CASES = (
+    "shape_33x17",
+    "shape_7x131",
+    "uv_shape_7x131",
+    "planes_2x3",
+    "uv_planes",
+    "pol6_repeated",
+    "float32_mixed",
+)
+
+
+@pytest.mark.parametrize("plan", list(SHRUNK))
+@pytest.mark.parametrize("name", SHRUNK_CASES)
+def test_shrunk_chunks_and_bands_are_ir_bit_for_bit(
+    request, device, fast, monkeypatch, name, plan
+):
+    """Planes of several upload chunks (``_CHUNK`` 7: the transitions
+    between chunks) in several bands, the last one short, by the default
+    rule's blocks: IR's bytes, and the pool's high-water mark within
+    ``_Run.need()``, the trace's ``device_bytes``."""
+    chunk, band = SHRUNK[plan]
+    call = cases.case(name)
+    image, normalization = _expected(call)
+    monkeypatch.setattr(gpu, "_CHUNK", chunk)
+    monkeypatch.setattr(gpu, "_BAND_PIXELS", band)
+    reports = _traced(monkeypatch)
+    run, high = _measured(call, gpu.bind(call.entry, gpu_min_size=0), monkeypatch)
+    request.node.user_properties += [("bands", run.bands), ("high", high)]
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+    ((path, fields),) = reports
+    assert path == "gpu" and fields["bands"] == len(run.bands)
+    assert max(np.diff(_plane_start(call))) > chunk  # a plane of several chunks
+    assert 0 < high <= run.need() == fields["device_bytes"]
+
+
+@pytest.mark.parametrize("entry", ("dft_image", "dft_image_uv_sampling"))
+def test_a_short_last_band_with_a_longer_block_is_within_need(
+    request, device, fast, monkeypatch, entry
+):
+    """R1 of review round 2: each band has its own launch block (about
+    ``TARGET_MS`` of work: the fewer its pixels, the more samples), so a short
+    last band can hold more device memory than the largest band, which
+    ``need()`` counted alone. 68 x 16 pixels in bands of 64 and 4 rows
+    (``_BAND_PIXELS`` 1024), one polarization, 700 samples in chunks of 300,
+    and ``TARGET_MS`` such that the long band's block is 16 samples and the
+    short band's 256: the pool's high-water mark is within ``need()``, the
+    short band holds more than the long one, and the bytes are IR's."""
+    dtype = "complex128" if entry == "dft_image" else "float64"
+    call = cases.synth(
+        entry=entry,
+        dtype=dtype,
+        n_l=68,
+        n_m=16,
+        n_time=35,
+        n_baseline=20,
+        n_pol=1,
+        w="zero",
+        seed=20261128,
+    )
+    image, normalization = _expected(call)
+    monkeypatch.setattr(gpu, "_BAND_PIXELS", 1024)
+    monkeypatch.setattr(gpu, "_CHUNK", 300)
+    target = 16.0 * 1024 / (1.0e-3 * gpu._gpu_rate(entry, 0, 1024))
+    monkeypatch.setattr(gpu, "TARGET_MS", target)
+    run, high = _measured(call, gpu.bind(entry, gpu_min_size=0), monkeypatch)
+    request.node.user_properties += [("high", high), ("need", run.need())]
+    assert 0 < high <= run.need(), (high, run.need())
+    assert run.bands == [(0, 64), (64, 68)] and run.samples == 700 and run.code == 0
+    assert (run._block(0, 64), run._block(64, 68)) == (16, 256)
+    assert run._band_need(64, 68) > run._band_need(0, 64)
+    assert run.need() == run._band_need(64, 68)
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+
+
 # ---------------------------------------------------------------------------------------------- concurrency (GD 12)
 def test_two_threads_at_once_give_the_serial_bytes(device, fast, monkeypatch):
     names = ("planes_2x3", "pol6_repeated")

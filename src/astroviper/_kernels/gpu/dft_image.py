@@ -991,11 +991,20 @@ class _Run:
         return max(1, min(_BLOCK_MAX, target, phasors))
 
     def need(self):
-        """The device bytes of the call's largest band (pixel list, sums of
-        every chain, its tiles), the sample chunk and the block phasors."""
+        """The device bytes of the call: the most that one of its bands
+        holds (:meth:`_band_need`; a band's buffers are released before the
+        next band's). Each band has its own launch block (:meth:`_block`:
+        the fewer its pixels, the more samples), so a short last band can
+        hold more than the largest band."""
         if not self.bands:
             return 0
-        r0, r1 = max(self.bands, key=lambda b: b[1] - b[0])
+        sizes = {r1 - r0: (r0, r1) for r0, r1 in self.bands}  # every band size once
+        return max(self._band_need(r0, r1) for r0, r1 in sizes.values())
+
+    def _band_need(self, r0, r1):
+        """The device bytes while the band of rows [r0, r1) runs: its pixel
+        list, the sums of every chain and its tiles, ``l`` and ``m``, the
+        sample chunk and the phasors and path bytes of the band's block."""
         pixels, rows = (r1 - r0) * self.n_m, r1 - r0
         tiles = -(-rows // 4) * _column_tiles(self.n_m)[0]
         chunk = min(self.samples, _CHUNK)
