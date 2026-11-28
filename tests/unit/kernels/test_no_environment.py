@@ -17,7 +17,10 @@ The names are built from their parts here, so that this file does not hold
 them either and a plain ``grep`` of the tree for them finds nothing.
 """
 
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -121,3 +124,33 @@ def test_the_read_pattern_finds_every_form():
     ]
     assert all(READ.search(line) for line in reads)
     assert not READ.search("std::fegetenv(&state);")
+
+
+def test_the_kernel_suites_options_are_taken_by_any_run_of_the_tests(tmp_path):
+    """``--kernels-isa``, ``--kernels-build-dir`` and ``--kernels-expect-fast``
+    (which replace the removed variables of the kernel suite) are options of
+    every run, as ``tests/conftest.py`` registers them: a run whose path lies
+    outside ``tests/unit/kernels``, such as a CI job's ``pytest tests/``,
+    takes them."""
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/unit/utils/test_gaussian_math.py",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--kernels-isa=generic",
+            "--kernels-expect-fast",
+            f"--kernels-build-dir={tmp_path}",
+            f"--basetemp={tmp_path / 'inner'}",
+        ],
+        cwd=ROOT,
+        env=os.environ | {"PYTEST_ADDOPTS": ""},  # an outer harness's options stay out
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]

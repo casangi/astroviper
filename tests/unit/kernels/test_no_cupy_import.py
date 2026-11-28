@@ -12,7 +12,8 @@ production modules that call them, and calls a Hogbom and the FFT entries
 through ``resolve`` with that value, as the call sites do. A positive
 control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
 The FFT module defines its own entries: it is imported with the shims, and
-feather.py, which imports them by name, with the callers.
+feather.py, which imports them by name, with the callers. The prewarm module
+imports where ``click`` is missing too (only its Dask preload hook needs it).
 """
 
 import importlib
@@ -200,3 +201,30 @@ def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
     assert list(result["errors"]) == [kernel]
     assert result["errors"][kernel].startswith("CuPy is not available")
     assert result["checked"] == _gpu_check(kernels) and result["caught"] is True
+
+
+#: Imports the prewarm module where ``import click`` fails, then looks up its
+#: Dask preload hook.
+WITHOUT_CLICK = """
+import json, sys
+
+sys.modules["click"] = None  # import click raises ImportError
+from astroviper._kernels.gpu import prewarm
+
+try:
+    prewarm.dask_setup
+    hook = "made"
+except ImportError:
+    hook = "ImportError"
+print("RESULT", json.dumps({"main": callable(prewarm.main), "hook": hook}))
+"""
+
+
+def test_the_prewarm_needs_click_only_for_its_dask_hook(run_python):
+    """The prewarm module (``python -m astroviper._kernels.gpu.prewarm``,
+    ``prewarm()``) imports without ``click``, a dependency of Dask's
+    distributed that AstroVIPER does not declare; only its Dask preload hook,
+    ``dask_setup``, made at its first lookup, needs it."""
+    out = run_python("-c", WITHOUT_CLICK)
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result == {"main": True, "hook": "ImportError"}

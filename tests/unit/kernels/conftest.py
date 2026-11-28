@@ -4,11 +4,11 @@ The kernels are selected per call, by a ``kernels`` value; the tests that
 need a fresh interpreter (what a default call imports, Dask clusters) run
 Python in a subprocess, with their values in its arguments.
 
-The suite's options (``pytest tests/unit/kernels --help``, where this file
-is an initial conftest): ``--kernels-isa`` (the instruction set of the fast
-entries that the comparisons call), ``--kernels-build-dir`` and
-``--kernels-expect-fast`` (``test_binary_isa.py``). Test modules read them
-from ``OPTIONS`` at their import.
+The suite's options, which ``tests/conftest.py`` registers (so that any run
+of the tests takes them, ``pytest tests/ --help`` included): ``--kernels-isa``
+(the instruction set of the fast entries that the comparisons call),
+``--kernels-build-dir`` and ``--kernels-expect-fast`` (``test_binary_isa.py``).
+Test modules read them from ``OPTIONS`` at their import.
 """
 
 import os
@@ -22,33 +22,6 @@ _IMAGING = "astroviper.processing_functions.imaging"
 #: The suite's options as the session gives them (``pytest_configure``); these
 #: are their defaults.
 OPTIONS = {"isa": "best", "build_dir": None, "expect_fast": False}
-
-
-def pytest_addoption(parser):
-    group = parser.getgroup(
-        "kernels-suite", "AstroVIPER kernel suite (tests/unit/kernels)"
-    )
-    group.addoption(
-        "--kernels-isa",
-        choices=("best", "generic"),
-        default="best",
-        help="isa option of the fast entries that the suite compares (their "
-        "bind(entry, isa=...)): best (default) or generic, the baseline routines",
-    )
-    group.addoption(
-        "--kernels-build-dir",
-        metavar="DIR",
-        default=None,
-        help="build tree whose object files test_binary_isa.py reads (default: "
-        "build/* of the repository)",
-    )
-    group.addoption(
-        "--kernels-expect-fast",
-        action="store_true",
-        default=False,
-        help="fail, instead of skip, the tests of test_binary_isa.py on a fast "
-        "module that is not installed (as a Linux x86-64 CI job should)",
-    )
 
 
 def pytest_configure(config):

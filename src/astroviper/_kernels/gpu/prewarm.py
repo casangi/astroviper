@@ -23,12 +23,12 @@ prewarms each worker, and a worker that cannot use the GPU fails to start.
 """
 
 import argparse
+import functools
 import json
 import os
 import sys
 import time
 
-import click
 import numpy as np
 
 from astroviper._kernels._switch import check, kernels_argument, memory_limit
@@ -120,12 +120,28 @@ _KERNELS_HELP = (
 )
 
 
-@click.command()
-@click.option("--kernels", default=None, metavar="KERNELS", help=_KERNELS_HELP)
-def dask_setup(worker, kernels):
-    """Dask's hook of a worker preload: prewarm the worker's process (Dask
-    passes ``--kernels`` from the preload's argv)."""
-    prewarm(None if kernels is None else kernels_argument(kernels))
+@functools.cache
+def _dask_setup():
+    """``dask_setup``, Dask's hook of a worker preload, as the ``click``
+    command that Dask runs with the preload's argv. Made at the first lookup
+    of the name, so that this module needs ``click`` (a dependency of Dask's
+    distributed) only where Dask uses it."""
+    import click
+
+    @click.command()
+    @click.option("--kernels", default=None, metavar="KERNELS", help=_KERNELS_HELP)
+    def dask_setup(worker, kernels):
+        """Dask's hook of a worker preload: prewarm the worker's process (Dask
+        passes ``--kernels`` from the preload's argv)."""
+        prewarm(None if kernels is None else kernels_argument(kernels))
+
+    return dask_setup
+
+
+def __getattr__(name):
+    if name == "dask_setup":
+        return _dask_setup()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main(argv=None):
