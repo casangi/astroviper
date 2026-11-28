@@ -42,9 +42,12 @@ One module for the tests of every implementation of the ``dft_image`` kernel
 * The fold of an image grid, for ``dft_image=fast``'s engine XA
   (dft-image-fast DESIGN 2.4 (3), 3.3.1): :func:`axis_classes` (mirror pairs
   of an axis and its singletons), :func:`fold_factor` (F = n_l n_m over the
-  product of the class counts), :func:`expected_path` (the routing rule
-  restated: ``"declined"``, else ``"X"`` when F >= :data:`FOLD_MIN`, else
-  ``"I"``) and :data:`FOLD_CASES`, a corpus of its own (:func:`fold_case`):
+  product of the class counts), :func:`kept_counts` (the kept samples and the
+  planes with one), :func:`expected_path` (the routing rule restated:
+  ``"declined"``, else ``"X"`` when F >= :data:`FOLD_MIN` and the call has at
+  least its entry's :data:`XA_MIN_SAMPLES` kept samples per plane with one,
+  else ``"I"``)
+  and :data:`FOLD_CASES`, a corpus of its own (:func:`fold_case`):
   centred grids, even and odd, square and rectangular, every w kind, both
   entries, sample counts at engine XA's block boundaries, and grids that
   fold on one axis or not at all. :data:`CORPUS` is left as it was, so that
@@ -227,8 +230,12 @@ def tile_max(n_minus_one):
 
 
 # ------------------------------------------------------ the fold (engine XA)
-#: Engine XA takes a call iff its grid's fold factor is at least this.
+#: Engine XA takes a call iff its grid's fold factor is at least this ...
 FOLD_MIN = 3.0
+#: ... and it has at least this many kept samples per plane with a kept sample
+#: (the sample floor of its entry, dft-image-fast DESIGN 2.4 (3): below it
+#: engine IR is the faster engine).
+XA_MIN_SAMPLES = {IMAGE: 128, UV: 256}
 
 
 def axis_classes(x):
@@ -275,17 +282,35 @@ def fold_factor(l, m):
     return float(np.float64(len(l) * len(m)) / np.float64(rows * columns))
 
 
+def kept_counts(entry, v):
+    """``(samples, planes)`` of an accepted call of ``entry`` (its named
+    arguments ``v``): the kept samples, rows with finite uvw and at least one
+    valid polarization (as :func:`_domain` and the reference keep them), and
+    the image planes (time, channel) with a kept sample."""
+    valid = _valid(entry, v)[2]
+    kept = valid.any(axis=-1) & np.isfinite(v["uvw"]).all(axis=-1)[:, :, None]
+    m_chan = v["image"].shape[1]
+    plane = v["time_map"][:, None, None] * m_chan + v["frequency_map"][None, None, :]
+    plane = np.broadcast_to(plane, kept.shape)[kept]
+    return int(np.count_nonzero(kept)), int(np.unique(plane).size)
+
+
 def expected_path(call):
     """The path that ``dft_image=fast`` gives ``call`` by its routing rule
     (dft-image-fast DESIGN 2.4): ``"declined"`` when :func:`decline_reason`
     is not ``None`` (an allocation failure, the one other decline, is never
     provoked), else ``"X"`` (engine XA) when the grid's :func:`fold_factor`
-    is at least :data:`FOLD_MIN`, else ``"I"`` (engine IR). The engine is a
-    function of l and m alone: the same for a call without a kept sample."""
+    is at least :data:`FOLD_MIN` and the call has at least
+    :data:`XA_MIN_SAMPLES` (its entry's) kept samples per plane with a kept sample
+    (:func:`kept_counts`), else ``"I"`` (engine IR). A call without a kept
+    sample takes the engine of its grid (it writes nothing)."""
     if call.reason() is not None:
         return "declined"
     v = named(call.entry, call.args, call.kwargs)
-    return "X" if fold_factor(v["l"], v["m"]) >= FOLD_MIN else "I"
+    if fold_factor(v["l"], v["m"]) < FOLD_MIN:
+        return "I"
+    samples, planes = kept_counts(call.entry, v)
+    return "X" if samples >= XA_MIN_SAMPLES[call.entry] * planes else "I"
 
 
 # --------------------------------------------------------- the predicate
@@ -399,12 +424,11 @@ def _overlaps(entry, v):
     )
 
 
-def _domain(entry, v):
-    """:data:`RANGE`, :data:`VALUES` or ``None`` for an accepted call: the
-    checks of the kept samples (rows with finite uvw, one valid polarization
-    at least, as the reference keeps them, ``cpp:246-279``)."""
-    weight, uvw = v["weight"], v["uvw"]
-    scale = v["frequency_coord"] / C
+def _valid(entry, v):
+    """``(re, im, valid)``: the weighted values of an accepted call and its
+    valid (row, channel, polarization) values, as the reference reads them
+    (``cpp:246-279``)."""
+    weight = v["weight"]
     with np.errstate(invalid="ignore", over="ignore"):
         if entry == IMAGE:
             re, im = v["vis_data"].real * weight, v["vis_data"].imag * weight
@@ -412,6 +436,17 @@ def _domain(entry, v):
         else:
             re, im = weight, np.zeros_like(weight)
             valid = ~np.isnan(weight) & (weight != 0)
+    return re, im, valid
+
+
+def _domain(entry, v):
+    """:data:`RANGE`, :data:`VALUES` or ``None`` for an accepted call: the
+    checks of the kept samples (rows with finite uvw, one valid polarization
+    at least, as the reference keeps them, ``cpp:246-279``)."""
+    weight, uvw = v["weight"], v["uvw"]
+    scale = v["frequency_coord"] / C
+    re, im, valid = _valid(entry, v)
+    with np.errstate(invalid="ignore", over="ignore"):
         kept = valid.any(axis=-1) & np.isfinite(uvw).all(axis=-1)[:, :, None]
         u, vv, w = (uvw[:, :, i, None] * scale for i in range(3))
         if np.any(kept & ~((np.abs(u) + np.abs(vv)) + np.abs(w) < RANGE_LIMIT)):
