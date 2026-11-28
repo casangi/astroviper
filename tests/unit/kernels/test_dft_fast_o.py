@@ -76,8 +76,16 @@ Engine O, where the engine rule chooses it (the default) and forced with
   plane of path B (D-B2 included), the NumPy rule's by default (engine R on
   every plane of a D-B2 call), ``"S"`` for path S;
   ``bind``'s identity and closures; bad values raise ``ValueError`` naming the
-  option; a public keyword ``isa``, ``_core`` or ``_engine`` is declined to the
-  reference's ``TypeError``, through the module and through the hooked shim.
+  option; a public keyword ``isa``, ``_core``, ``_engine`` or ``_decision`` is
+  declined to the reference's ``TypeError``, through the module and through
+  the hooked shim.
+* A router's decision (review r1, R3): ``decide(..., _keep=True)``'s decision
+  makes ``dft_predict(..., _decision=...)`` take its path, engines and
+  counting passes with the bits of the call without it (O, R, mixed, forced,
+  D-B2 and S calls); a decision of other arguments is refused with
+  ``ValueError`` naming what differs, before anything is written; a plane
+  changed under the decision's keys fails the packing's check (no second
+  counting pass); bad ``_keep`` and ``_decision`` values raise ``TypeError``.
 """
 
 import ast
@@ -2451,6 +2459,206 @@ def test_a_path_s_call_stays_s_under_every_engine():
         assert path == "S" and vis.tobytes() == expected.tobytes()
 
 
+# ---------------------------------------------------------------- a router's decision (review r1, R3)
+def _mixed_call():
+    """One image, two model channels: the centred dense 64 x 64 plane (engine
+    O by the rule) and a 5 % sparse copy of it (engine R)."""
+    dense, pol_map, l, m = _case("centred_64x64_dense")
+    keep = np.random.default_rng(71).uniform(size=dense.shape[1:]) < 0.05
+    call = _o_call((dense, pol_map, l, m), n_time=1, n_baseline=60, n_chan=2)
+    call["model"] = np.ascontiguousarray(np.stack([dense, dense * keep])[None])
+    call["frequency_map"] = np.arange(2, dtype=np.int64)
+    return call
+
+
+def _with_vis(call, shape_tail):
+    return dict(call, vis_data=np.zeros(call["uvw"].shape[:2] + shape_tail, complex))
+
+
+#: A router's calls: name -> (call, options of decide and dft_predict).
+ROUTER_CASES = {
+    "o_plane": lambda: (_o_call("centred_64x64_dense", n_time=1, n_baseline=40), {}),
+    "r_plane": lambda: (_o_call("sparse_5_percent", n_time=1, n_baseline=40), {}),
+    "o_and_r_planes": lambda: (_mixed_call(), {}),
+    "forced_o": lambda: (
+        _o_call("sparse_5_percent", n_time=1, n_baseline=40),
+        {"_engine": "O"},
+    ),
+    "forced_r": lambda: (
+        _o_call("centred_64x64_dense", n_time=1, n_baseline=40),
+        {"_engine": "R"},
+    ),
+    "d_b2": lambda: (_with_vis(_d_b2_call(), (1, 2)), {}),
+    "path_s": lambda: (_with_vis(_call(_stokes_i(19)), (1, 2)), {}),
+}
+
+
+@pytest.mark.parametrize("name", ROUTER_CASES)
+def test_dft_predict_takes_the_decision_that_decide_kept(name):
+    """Review r1, R3: decide(..., _keep=True) gives decide's (path, engines)
+    and a decision; dft_predict with it takes that path and gives the bits of
+    the call without it, at 1 and 7 threads and with isa='generic' (none of
+    which the decision depends on), and the decision serves again (it is not
+    consumed)."""
+    call, options = ROUTER_CASES[name]()
+    args = _o_args(call, call["vis_data"])
+    path, engines, decision = ext.decide(*args, _keep=True, **options)
+    assert (path, engines) == ext.decide(*args, **options)
+    assert type(decision) is ext._Decision
+    if name == "o_and_r_planes":
+        assert engines == ("O", "R") == _route(call)
+    for threads, isa in ((1, "best"), (7, "best"), (1, "generic"), (1, "best")):
+        expected = call["vis_data"].copy()
+        assert (
+            ext.dft_predict(
+                *_o_args(call, expected),
+                processing_function_threads=threads,
+                isa=isa,
+                **options,
+            )
+            == path
+        )
+        vis = call["vis_data"].copy()
+        got = ext.dft_predict(
+            *_o_args(call, vis),
+            processing_function_threads=threads,
+            isa=isa,
+            _decision=decision,
+            **options,
+        )
+        assert got == path and vis.tobytes() == expected.tobytes(), (threads, isa)
+
+
+def _refused(name):
+    """(call, options, decision): a decision that decide kept for other
+    arguments than the call's (``name`` says which differ)."""
+    base = _o_call("centred_64x64_dense", n_time=1, n_baseline=40)
+
+    def kept(call, **options):
+        return ext.decide(*_o_args(call, call["vis_data"]), _keep=True, **options)[2]
+
+    if name == "l":
+        l = base["l"].copy()
+        l[1] = np.nextafter(l[1], np.inf)
+        return dict(base, l=l), {}, kept(base)
+    if name == "m":
+        m = base["m"].copy()
+        m[-1] = np.nextafter(m[-1], -np.inf)
+        return dict(base, m=m), {}, kept(base)
+    if name == "pol_map":
+        two = _o_call((_stokes_i(46, 64, 64)[0, 0], np.arange(2), *_lm(64, 64)))
+        return dict(two, pol_map=np.array([1, 0])), {}, kept(two)
+    if name == "model":
+        return dict(base, model=base["model"].astype(np.float32)), {}, kept(base)
+    if name == "path":
+        flat = dict(base, uvw=base["uvw"].copy())
+        flat["uvw"][..., 2] = 0.0  # path S
+        return flat, {}, kept(base)
+    if name == "w":
+        d_b2 = _with_vis(_d_b2_call(), (1, 2))  # path B at w = 0
+        with_w = dict(d_b2, uvw=d_b2["uvw"].copy())
+        with_w["uvw"][0, 0, 2] = 0.5  # path B with w
+        return with_w, {}, kept(d_b2)
+    if name == "_engine":
+        return base, {}, kept(base, _engine="O")
+    if name == "kept pixels":
+        model = base["model"].copy()
+        model[0, 0, 0, 5, 7] = 0.0
+        return dict(base, model=model), {}, kept(base)
+    if name == "planes":
+        mixed = _mixed_call()
+        one = dict(mixed, frequency_map=np.array([1, 1], np.int64))
+        return one, {}, kept(mixed)
+    raise AssertionError(name)
+
+
+@pytest.mark.parametrize(
+    "name, what",
+    [
+        ("l", "l or m"),
+        ("m", "l or m"),
+        ("pol_map", "pol_map"),
+        ("model", "model dtype or shape"),
+        ("path", "path"),
+        ("w", "w: w = 0 in every used row, or not"),
+        ("_engine", "_engine option"),
+        ("kept pixels", "planes, or kept pixels of a plane"),
+        ("planes", "planes, or kept pixels of a plane"),
+    ],
+)
+def test_a_decision_kept_for_other_arguments_is_refused(name, what):
+    """Review r1, R3: dft_predict refuses, with ValueError naming what
+    differs and before anything is written, a decision that decide kept for
+    other arguments; without it, the call runs."""
+    call, options, decision = _refused(name)
+    vis = call["vis_data"].copy()
+    message = "^_decision: decide\\(\\) kept it for other arguments \\(another "
+    with pytest.raises(ValueError, match=message + re.escape(what) + "\\)"):
+        ext.dft_predict(*_o_args(call, vis), _decision=decision, **options)
+    assert not vis.any()
+    assert ext.dft_predict(*_o_args(call, vis), **options) in ("S", "B")
+
+
+def test_dft_predict_with_a_decision_does_not_count_again():
+    """Review r1, R3: the decision's counting pass is the one path B packs
+    by. A plane whose pixels changed after decide, its kept pixels, kept rows
+    and components (the decision's keys) the same, but one O8 record fewer
+    (a quad emptied, a pixel of a full quad restored), raises the packing
+    check's RuntimeError with that decision before writing (dft_predict did
+    not count again); without it, dft_predict predicts the plane."""
+    call = _o_call("centred_64x64_dense", n_time=1, n_baseline=40)
+    rows, columns = (10, 54), (20, 44)  # l = +-22 cells, m = -+12 cells
+    decided = call["model"].copy()
+    predicted = call["model"].copy()
+    for i in rows:
+        for j in columns:
+            decided[0, 0, 0, i, j] = predicted[0, 0, 0, i, j] = 0.0
+    decided[0, 0, 0, 10, 20] = call["model"][0, 0, 0, 10, 20]  # one slot left
+    decided[0, 0, 0, 12, 25] = 0.0  # a slot of another, full quad
+    for model in (decided, predicted):
+        assert np.count_nonzero(model) == 64 * 64 - 4
+    l, m = call["l"], call["m"]
+    pol_map = np.arange(1)
+    assert _engines(decided[0, 0], pol_map, l, m)[:3] == ("O", 33, 528)
+    assert _engines(predicted[0, 0], pol_map, l, m)[:3] == ("O", 34, 527)
+    first = dict(call, model=decided)
+    path, engines, decision = ext.decide(*_o_args(first, call["vis_data"]), _keep=True)
+    assert (path, engines) == ("B", ("O",))
+    second = dict(call, model=predicted)
+    vis = call["vis_data"].copy()
+    with pytest.raises(RuntimeError, match=ENGINES_ERROR):
+        ext.dft_predict(*_o_args(second, vis), _decision=decision)
+    assert not vis.any()
+    assert ext.dft_predict(*_o_args(second, vis)) == "B" and vis.any()
+
+
+def test_decide_keeps_a_decision_only_when_asked():
+    """Review r1, R3: decide returns (path, engines) by default and (path,
+    engines, decision) with _keep=True (None where the call declines); _keep
+    takes True or False only; dft_predict's _decision takes None or a
+    decision (TypeError naming it otherwise, nothing written); a decision is
+    not made from Python."""
+    call = _o_call("centred_64x64_dense", n_time=1, n_baseline=8)
+    args = _o_args(call, call["vis_data"])
+    assert len(ext.decide(*args)) == 2 and len(ext.decide(*args, _keep=False)) == 2
+    read_only = call["vis_data"].copy()
+    read_only.setflags(write=False)
+    assert ext.decide(*_o_args(call, read_only), _keep=True) == ("declined", (), None)
+    with pytest.raises(TypeError):
+        ext.decide(*args, _keep=1)
+    for bad in ("decision", ext.decide(*args), 0):
+        vis = call["vis_data"].copy()
+        with pytest.raises(
+            TypeError, match="^_decision: expected None or the decision"
+        ):
+            ext.dft_predict(*_o_args(call, vis), _decision=bad)
+        assert not vis.any()
+    vis = call["vis_data"].copy()
+    assert ext.dft_predict(*_o_args(call, vis), _decision=None) == "B" and vis.any()
+    with pytest.raises(TypeError):
+        ext._Decision()
+
+
 def test_bind_returns_the_entry_or_a_wrapper_with_its_options():
     """bind's defaults give dft_predict itself; other values a functools.wraps
     wrapper of it that runs the extension with them (engine R's bits under
@@ -2527,7 +2735,12 @@ def test_bad_option_values_raise_value_error_naming_the_option(option, value, me
             assert not vis.any()
 
 
-OPTION_KEYWORDS = [("isa", "best"), ("_core", "auto"), ("_engine", "O")]
+OPTION_KEYWORDS = [
+    ("isa", "best"),
+    ("_core", "auto"),
+    ("_engine", "O"),
+    ("_decision", None),
+]
 
 
 @pytest.mark.parametrize("keyword, value", OPTION_KEYWORDS)
@@ -2535,8 +2748,8 @@ def test_a_public_option_keyword_is_declined_to_the_reference_s_type_error(
     keyword, value
 ):
     """PP section 2.4 rule 3: the module's dft_predict (and a bound one) with a
-    keyword isa, _core or _engine declines, and the reference raises its
-    TypeError (it has no such parameter), nothing written."""
+    keyword isa, _core, _engine or _decision declines, and the reference
+    raises its TypeError (it has no such parameter), nothing written."""
     from astroviper._kernels.fast import dft
 
     call = _o_call("centred_48x64_other_cells", n_baseline=4, n_chan=1)

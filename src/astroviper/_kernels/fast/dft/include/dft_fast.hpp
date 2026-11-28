@@ -99,12 +99,25 @@ struct Call {
     EngineChoice engine = EngineChoice::automatic;  // the entry's _engine option
 };
 
+// A decision that decide kept for a later predict of the same arguments
+// (dft_separable.cpp): the path, the engine of every plane of path B and the
+// counting pass of every plane of engine O, with the inputs they depend on, so
+// that predict takes them instead of choosing the engines and counting again
+// (a router's decide, then dft_predict). Immutable once made.
+struct KeptDecision;
+
 // Decides the path of a call and, for paths S and B, writes its visibilities:
 // the samples that the reference writes (those of the used rows whose value is
 // not NaN), and no other byte of vis. Called without the GIL. Raises nothing
 // for a resource failure: a call that cannot allocate or start its threads
-// declines with vis untouched.
-Path predict(const Call& call);
+// declines with vis untouched. With kept (decide's for the same arguments),
+// path B takes its engines and counting passes; std::invalid_argument, before
+// anything is written, if kept was decided for other arguments (another path,
+// w, _engine option, model type or shape, l, m, pol_map, or other planes or
+// kept pixels of a plane). A plane whose pixels changed since without changing
+// those can fail engine O's check of its packing against the kept counting
+// pass (std::logic_error, before that plane's first write).
+Path predict(const Call& call, const KeptDecision* kept = nullptr);
 
 // What computes the samples of a model plane: path S's separable sum (S),
 // path B's engine R (R) or engine O (O), or nothing (none: a plane without
@@ -123,8 +136,9 @@ struct Route {
 // it cannot allocate its buffers or start its threads (it then declines),
 // which decide cannot foresee. Called without the GIL. Raises nothing for a
 // resource failure: a decision that cannot allocate or start the threads of
-// its analysis declines.
-Route decide(const Call& call);
+// its analysis declines. With kept, a decision of path S or B is also kept
+// there (*kept = nullptr for a declined one), for predict(call, kept).
+Route decide(const Call& call, std::shared_ptr<const KeptDecision>* kept = nullptr);
 
 // The routines of the instruction set chosen for this process
 // (astroviper::fast::select_isa of fast/common/isa.hpp), read once, at the

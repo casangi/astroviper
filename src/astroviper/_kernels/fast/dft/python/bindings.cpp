@@ -1,20 +1,25 @@
 // Python entry of the fast dft_predict.
 //
-// dft_predict(*args, isa="best", _core="auto", _engine="auto", **kwargs) takes
-// the reference's arguments and returns the path it took: "S" or "B" (the
-// visibilities are written) or "declined" (nothing was written, and the caller
-// runs the reference binding with the same arguments). isa names the routines
-// of paths S and B (fast/common/isa.hpp): "best" or "generic", which give the
-// same bits. _core and _engine are test and benchmark options of path B's
-// engine O: _core "auto" (its core where |w (n - 1)| <= 1/8 in a tile) or
-// "full" (the full function everywhere), which give the same bits; _engine
-// "auto" (the engine rule: per plane, engine O where its counting pass says so
-// in a call with w != 0, else engine R, as in every D-B2 call), "R" or "O"
-// (that engine on every plane of path B). Any other value of the three raises
-// ValueError. For its other arguments it never raises: it declines every call
-// that the reference binding would not run exactly as given, so that
-// pybind11's conversions, the defaults and every error message stay the
-// reference's:
+// dft_predict(*args, isa="best", _core="auto", _engine="auto", _decision=None,
+// **kwargs) takes the reference's arguments and returns the path it took: "S"
+// or "B" (the visibilities are written) or "declined" (nothing was written,
+// and the caller runs the reference binding with the same arguments). isa
+// names the routines of paths S and B (fast/common/isa.hpp): "best" or
+// "generic", which give the same bits. _core and _engine are test and
+// benchmark options of path B's engine O: _core "auto" (its core where
+// |w (n - 1)| <= 1/8 in a tile) or "full" (the full function everywhere),
+// which give the same bits; _engine "auto" (the engine rule: per plane, engine
+// O where its counting pass says so in a call with w != 0, else engine R, as
+// in every D-B2 call), "R" or "O" (that engine on every plane of path B). Any
+// other value of the three raises ValueError. _decision is a router's (L4,
+// L4b: decide, then dft_predict): None, or the decision that decide(...,
+// _keep=True) kept for the same arguments and options, whose engines and
+// counting passes path B takes instead of choosing and counting again (the
+// same bits; ValueError, before anything is written, if it was kept for other
+// arguments; TypeError for another object). For its other arguments it never
+// raises: it declines every call that the reference binding would not run
+// exactly as given, so that pybind11's conversions, the defaults and every
+// error message stay the reference's:
 //
 // * argument names, as pybind11 binds them to the reference's parameters
 //   (too many positional ones, an unknown, repeated or missing name);
@@ -34,14 +39,17 @@
 // decided in C++ from the inputs (dft_separable.cpp), without the GIL, before
 // anything is written.
 //
-// decide(*args, isa="best", _core="auto", _engine="auto", **kwargs) takes the
-// same arguments, runs the same acceptance and then the same decision
-// (dft_fast::decide), and returns it without writing anything: (path,
-// engines), the path that dft_predict takes and the engine of each model
-// plane, a_time * m_chan + a_chan: "S" (path S), "R" or "O" (path B's engine R
-// or O, as the engine rule or the _engine option gives it: the decision runs
-// the counting pass of engine O) or None (a plane without samples); () if it
-// declines.
+// decide(*args, isa="best", _core="auto", _engine="auto", _keep=False,
+// **kwargs) takes the same arguments, runs the same acceptance and then the
+// same decision (dft_fast::decide), and returns it without writing anything:
+// (path, engines), the path that dft_predict takes and the engine of each
+// model plane, a_time * m_chan + a_chan: "S" (path S), "R" or "O" (path B's
+// engine R or O, as the engine rule or the _engine option gives it: the
+// decision runs the counting pass of engine O) or None (a plane without
+// samples); () if it declines. decide(..., _keep=True) returns (path, engines,
+// decision), decision a _Decision (dft_fast::KeptDecision: the engines and
+// engine O's counting passes) for dft_predict's _decision, or None where the
+// call declines.
 //
 // cos_sin_turns_core(turns, *, isa="best") is a test entry of engine O's core
 // of cos_sin_of_turns, for |turns| <= 1/8 (ValueError for any other or
@@ -78,6 +86,7 @@
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -341,31 +350,58 @@ std::optional<Accepted> accept_with(const py::args& args, const py::kwargs& kwar
     return accepted;
 }
 
+// The decision that decide(..., _keep=True) keeps for dft_predict's _decision
+// (dft_fast::KeptDecision): opaque and immutable, made by decide only.
+struct KeptDecisionObject {
+    std::shared_ptr<const dft_fast::KeptDecision> kept;
+};
+
+// dft_predict's _decision: None, or a decision that decide kept (TypeError otherwise).
+std::shared_ptr<const dft_fast::KeptDecision> kept_of(const py::object& decision) {
+    if (decision.is_none()) return nullptr;
+    if (!py::isinstance<KeptDecisionObject>(decision)) {
+        throw py::type_error(
+            "_decision: expected None or the decision that decide(..., _keep=True) returns, "
+            "not " +
+            std::string(py::str(py::type::of(decision).attr("__name__"))));
+    }
+    return decision.cast<const KeptDecisionObject&>().kept;
+}
+
 py::str dft_predict(const py::args& args, const std::string& isa, const std::string& core,
-                    const std::string& engine, const py::kwargs& kwargs) {
+                    const std::string& engine, const py::object& decision,
+                    const py::kwargs& kwargs) {
+    const std::shared_ptr<const dft_fast::KeptDecision> kept = kept_of(decision);
     const std::optional<Accepted> accepted = accept_with(args, kwargs, isa, core, engine);
     if (!accepted) return kDeclined;
     dft_fast::Path path;
     {
         py::gil_scoped_release release;
-        path = dft_fast::predict(accepted->call);
+        path = dft_fast::predict(accepted->call, kept.get());
     }
     return name_of(path);
 }  // the inputs (and their aligned copies) are released here, with the GIL
 
 py::tuple decide(const py::args& args, const std::string& isa, const std::string& core,
-                 const std::string& engine, const py::kwargs& kwargs) {
+                 const std::string& engine, bool keep, const py::kwargs& kwargs) {
     const std::optional<Accepted> accepted = accept_with(args, kwargs, isa, core, engine);
-    if (!accepted) return py::make_tuple(kDeclined, py::tuple());
+    if (!accepted) {
+        if (keep) return py::make_tuple(kDeclined, py::tuple(), py::none());
+        return py::make_tuple(kDeclined, py::tuple());
+    }
     dft_fast::Route route;
+    std::shared_ptr<const dft_fast::KeptDecision> kept;
     {
         py::gil_scoped_release release;
-        route = dft_fast::decide(accepted->call);
+        route = dft_fast::decide(accepted->call, keep ? &kept : nullptr);
     }
     py::tuple engines(route.engines.size());
     for (std::size_t plane = 0; plane < route.engines.size(); ++plane)
         engines[plane] = name_of(route.engines[plane]);
-    return py::make_tuple(name_of(route.path), engines);
+    if (!keep) return py::make_tuple(name_of(route.path), engines);
+    py::object kept_object = py::none();
+    if (kept) kept_object = py::cast(KeptDecisionObject{kept});
+    return py::make_tuple(name_of(route.path), engines, kept_object);
 }
 
 py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
@@ -828,29 +864,41 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
         "plane as the engine rule chooses; declining every other call to the reference";
     module.attr("ISA") = dft_fast::kernels().isa;  // chosen once, at this import
     module.attr("DECLINED") = kDeclined;
+    py::class_<KeptDecisionObject>(
+        module, "_Decision",
+        "A decision that decide(..., _keep=True) kept for dft_predict's _decision: path B's "
+        "engines and engine O's counting passes, for the same arguments. Made by decide only.");
     module.def("dft_predict", &dft_predict,
-               "dft_predict(*args, isa='best', _core='auto', _engine='auto', **kwargs) with the "
-               "reference's arguments: writes the visibilities and returns 'S' or 'B' (engine "
-               "R's planes: the reference's bits; engine O's: within an oracle bound), or writes "
-               "nothing and returns 'declined' (the caller then runs the reference). isa: the "
-               "routines of paths S and B, 'best' (those of ISA) or 'generic' (the baseline "
-               "ones, the same bits). _core and _engine, test and benchmark options of path B's "
-               "engine O: _core 'auto' (its core where |w (n - 1)| <= 1/8 in a tile) or 'full' "
-               "(the full function everywhere), the same bits; _engine 'auto' (the engine rule: "
-               "per plane, engine O where its counting pass chooses it in a call with w != 0, "
-               "else engine R), 'R' or 'O' (that engine on every plane of path B). Another value "
-               "of an option raises ValueError.",
-               py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto");
+               "dft_predict(*args, isa='best', _core='auto', _engine='auto', _decision=None, "
+               "**kwargs) with the reference's arguments: writes the visibilities and returns 'S' "
+               "or 'B' (engine R's planes: the reference's bits; engine O's: within an oracle "
+               "bound), or writes nothing and returns 'declined' (the caller then runs the "
+               "reference). isa: the routines of paths S and B, 'best' (those of ISA) or "
+               "'generic' (the baseline ones, the same bits). _core and _engine, test and "
+               "benchmark options of path B's engine O: _core 'auto' (its core where |w (n - 1)| "
+               "<= 1/8 in a tile) or 'full' (the full function everywhere), the same bits; "
+               "_engine 'auto' (the engine rule: per plane, engine O where its counting pass "
+               "chooses it in a call with w != 0, else engine R), 'R' or 'O' (that engine on "
+               "every plane of path B). _decision, for a router that called decide first: the "
+               "decision that decide(..., _keep=True) returned for the same arguments and "
+               "options, whose engines and counting passes path B then takes instead of "
+               "counting again (the same bits); ValueError, before anything is written, for a "
+               "decision of other arguments. Another value of an option raises ValueError.",
+               py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto",
+               py::arg("_decision") = py::none());
     module.def("decide", &decide,
-               "decide(*args, isa='best', _core='auto', _engine='auto', **kwargs) with "
-               "dft_predict's arguments and options: its decision, made by the same function "
-               "without writing anything, as (path, engines): the path that dft_predict takes "
-               "('S', 'B' or 'declined'; it declines where decide does not when it cannot "
-               "allocate its buffers or start its threads), and per model plane, a_time * "
-               "m_chan + a_chan, 'S' (path S), 'R' or 'O' (path B's engine R or O: the engine "
-               "rule's or the _engine option's) or None (a plane without samples); () if it "
-               "declines.",
-               py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto");
+               "decide(*args, isa='best', _core='auto', _engine='auto', _keep=False, **kwargs) "
+               "with dft_predict's arguments and options: its decision, made by the same "
+               "function without writing anything, as (path, engines): the path that "
+               "dft_predict takes ('S', 'B' or 'declined'; it declines where decide does not "
+               "when it cannot allocate its buffers or start its threads), and per model plane, "
+               "a_time * m_chan + a_chan, 'S' (path S), 'R' or 'O' (path B's engine R or O: the "
+               "engine rule's or the _engine option's; the decision runs engine O's counting "
+               "pass of every plane of path B with w != 0) or None (a plane without samples); () "
+               "if it declines. With _keep=True: (path, engines, decision), decision a _Decision "
+               "for dft_predict's _decision (None where the call declines).",
+               py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto",
+               py::arg("_keep").noconvert() = false);
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
                "phasors (the reference's cos_sin_of_turns, with the selected instruction set, "

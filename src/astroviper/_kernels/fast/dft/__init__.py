@@ -89,15 +89,16 @@ the entry with these options (``dft_predict`` itself for the defaults):
   guarantee that its packed plane takes no more memory than engine R's (M_O
   <= M_R).
 
-A call of ``dft_predict`` with a keyword ``isa``, ``_core`` or ``_engine`` is
-declined, and the reference raises its ``TypeError`` (it has no such
-parameter): the options are ``bind``'s.
+A call of ``dft_predict`` with a keyword ``isa``, ``_core``, ``_engine`` or
+``_decision`` is declined, and the reference raises its ``TypeError`` (it
+has no such parameter): the options are ``bind``'s, and ``_decision`` is
+the extension's (below).
 
-``decide(*args, isa="best", _core="auto", _engine="auto", **kwargs)`` takes
-``dft_predict``'s arguments and the extension's options and returns its
-decision, ``(path, engines)``, without writing anything (and without the
-GIL); it reports nothing to the switch, and raises only ``ValueError`` for a
-bad value of an option:
+``decide(*args, isa="best", _core="auto", _engine="auto", _keep=False,
+**kwargs)`` takes ``dft_predict``'s arguments and the extension's options and
+returns its decision, ``(path, engines)``, without writing anything (and
+without the GIL); it reports nothing to the switch, and raises only
+``ValueError`` for a bad value of an option:
 
 * ``path`` is the path that the extension's ``dft_predict`` takes for the
   same arguments (``"S"``, ``"B"`` or ``"declined"``): its acceptance and
@@ -112,6 +113,19 @@ bad value of an option:
   plane without samples (no used row of its time or no channel of its
   channel); ``()`` when the call declines. With the default ``_engine``,
   these are the engine rule's.
+* With ``_keep=True`` it returns ``(path, engines, decision)``: ``decision``
+  (a ``_dft_fast_ext._Decision``, ``None`` where the call declines) keeps
+  path B's engines and engine O's counting passes for the extension's
+  ``dft_predict(*args, ..., _decision=decision, **kwargs)`` of the same
+  arguments and options, which then takes them instead of choosing and
+  counting again (a router's ``decide``, then ``dft_predict``: the same
+  bits, without a second counting pass). ``dft_predict`` raises
+  ``ValueError``, before anything is written, for a decision kept for other
+  arguments (another path, ``w``, ``_engine``, model dtype or shape, ``l``,
+  ``m``, ``pol_map``, planes with samples or kept pixels of a plane), and
+  ``TypeError`` for an object that is not one; a model whose values changed
+  since without changing those can fail engine O's check of its packing
+  (``RuntimeError``).
 
 Since a sample's bits do not depend on how the rows and channels are split
 into calls that take the same path, a share of a call (some of its rows or
@@ -153,7 +167,7 @@ _ISAS = ("best", "generic")
 _CORES = ("auto", "full")
 _ENGINES = ("auto", "R", "O")
 #: The extension's option keywords, which the reference does not have.
-_OPTIONS = frozenset({"isa", "_core", "_engine"})
+_OPTIONS = frozenset({"isa", "_core", "_engine", "_decision"})
 
 
 def dft_predict(*args, **kwargs):
@@ -244,8 +258,9 @@ def _check_engine(engine):
 
 
 def _predict(isa, core, engine, args, kwargs):
-    # A keyword named isa, _core or _engine is not one of the reference's: the
-    # call is declined, and the reference refuses it (PP section 2.4, rule 3).
+    # A keyword named isa, _core, _engine or _decision is not one of the
+    # reference's: the call is declined, and the reference refuses it (PP
+    # section 2.4, rule 3).
     if _OPTIONS.intersection(kwargs):
         path = DECLINED
     else:

@@ -38,8 +38,11 @@
 // vis_data may be misaligned. The inputs are read without the GIL, so they
 // must not change during the call (as for the reference).
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstring>
+#include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -54,6 +57,29 @@
 #include "strict_fp.hpp"
 
 namespace dft_fast {
+
+// A decision kept by decide (dft_fast.hpp): its path, path B's engines and engine O's counting
+// passes, and the inputs that they depend on besides the model's values (the engine rule and
+// the counts are functions of a plane's kept pixels, l, m and pol_map; the planes with samples,
+// of the rows and maps), which predict compares with its own call's before it takes them.
+struct KeptDecision {
+    // A plane with samples: its model time and channel, and its layout's kept pixels, kept
+    // rows and components.
+    struct PlaneKey {
+        i64 a_time, a_chan, nonzero_pixels, kept_rows, components;
+        bool operator==(const PlaneKey&) const = default;
+    };
+    Path path = Path::declined;
+    bool has_w = false;
+    EngineChoice engine = EngineChoice::automatic;
+    Element model_type = Element::float64;
+    i64 m_time = 0, m_chan = 0, m_pol = 0, n_l = 0, n_m = 0, n_pol = 0;
+    std::vector<double> l, m;
+    std::vector<i64> pol_map;
+    std::vector<PlaneKey> planes;
+    std::vector<BEngine> engines;  // path B: per plane
+    std::vector<OCounts> counts;   // path B: per plane, its counting pass if engine O's
+};
 
 namespace {
 
@@ -209,6 +235,7 @@ void compute_block(const Call& call, const Samples& samples, const Plane& plane,
 // decision of the module (predict_typed takes it, and decide returns it).
 struct Decision {
     Path path = Path::declined;
+    bool has_w = false;              // some used row has w != 0 (step 1)
     std::vector<double> scale;       // per visibility channel: frequency / c
     std::optional<Samples> samples;  // once u, v and w are in range
     std::vector<Plane> planes;       // the model planes with samples, analysed
@@ -248,13 +275,14 @@ void choose_engines(const Call& call, bool has_w, Decision& decision) {
     }
 }
 
+// The path of a call, steps (1) to (6) of the decision (FW section 2.1), without the engines.
 template <typename ModelT>
-Decision decide_call(const Call& call) {
+Decision decide_path(const Call& call) {
     Decision decision;
     const i64 n_rows = call.n_time * call.n_baseline;
     // (1) Whether some used row has w != 0 (-0.0 is 0, a single 5e-324 is
     // not): such a call is path B's.
-    bool has_w = false;
+    bool& has_w = decision.has_w;
     for (i64 row = 0; row < n_rows && !has_w; ++row) {
         const double* uvw = call.uvw + 3 * row;
         has_w = used(uvw) && uvw[2] != 0.0;
@@ -306,21 +334,75 @@ Decision decide_call(const Call& call) {
     // otherwise (D-B2), whose engine R gives the reference's bits, those of the
     // decline it replaces.
     decision.path = has_w || !(cost <= kAlpha * reference_cost) ? Path::exact_w : Path::separable;
-    if (decision.path == Path::exact_w) choose_engines<ModelT>(call, has_w, decision);
+    return decision;
+}
+
+// The keys of a call's planes with samples (KeptDecision::PlaneKey).
+std::vector<KeptDecision::PlaneKey> plane_keys(const std::vector<Plane>& planes) {
+    std::vector<KeptDecision::PlaneKey> keys;
+    keys.reserve(planes.size());
+    for (const Plane& plane : planes) {
+        keys.push_back({plane.a_time, plane.a_chan, plane.layout.nonzero_pixels,
+                        static_cast<i64>(plane.layout.rows.size()),
+                        static_cast<i64>(plane.layout.components.size())});
+    }
+    return keys;
+}
+
+// Throws std::invalid_argument, naming what differs, unless kept was decided for a call of
+// these inputs: the path that decide_path gave this call, its w, its _engine option, model
+// type and shape, l and m (bitwise), pol_map and planes with samples (their kept pixels, kept
+// rows and components). The model's values are not compared: a change of a kept pixel that
+// keeps all of these is either harmless (the counts still size the plane's records) or found
+// by engine O's packing, which checks itself against the counts (std::logic_error).
+void check_kept(const Call& call, const KeptDecision& kept, const Decision& decision) {
+    const auto differ = [](const char* what) {
+        throw std::invalid_argument(
+            std::string("_decision: decide() kept it for other arguments (another ") + what +
+            "); pass the decision of the same arguments, or none");
+    };
+    if (kept.path != decision.path) differ("path");
+    if (kept.has_w != decision.has_w) differ("w: w = 0 in every used row, or not");
+    if (kept.engine != call.engine) differ("_engine option");
+    if (kept.model_type != call.model_type || kept.m_time != call.m_time ||
+        kept.m_chan != call.m_chan || kept.m_pol != call.m_pol || kept.n_l != call.n_l ||
+        kept.n_m != call.n_m)
+        differ("model dtype or shape");
+    if (kept.n_pol != call.n_pol || !std::equal(kept.pol_map.begin(), kept.pol_map.end(),
+                                                call.pol_map))
+        differ("pol_map");
+    if (std::memcmp(kept.l.data(), call.l, sizeof(double) * kept.l.size()) != 0 ||
+        std::memcmp(kept.m.data(), call.m, sizeof(double) * kept.m.size()) != 0)
+        differ("l or m");
+    if (kept.planes != plane_keys(decision.planes)) differ("planes, or kept pixels of a plane");
+}
+
+// The decision of a call: its path and, for path B, its engines and engine O's counting passes
+// (choose_engines), or those of kept, decide's decision for the same arguments (check_kept).
+// With kept, decision.engines and decision.counts stay empty: the caller reads kept's.
+template <typename ModelT>
+Decision decide_call(const Call& call, const KeptDecision* kept) {
+    Decision decision = decide_path<ModelT>(call);
+    if (kept != nullptr) {
+        check_kept(call, *kept, decision);
+    } else if (decision.path == Path::exact_w) {
+        choose_engines<ModelT>(call, decision.has_w, decision);
+    }
     return decision;
 }
 
 template <typename ModelT, typename VisT>
-Path predict_typed(const Call& call) {
-    const Decision decision = decide_call<ModelT>(call);
+Path predict_typed(const Call& call, const KeptDecision* kept) {
+    const Decision decision = decide_call<ModelT>(call, kept);
     const i64 n_values = call.n_time * call.n_baseline * call.n_vis_chan * call.n_pol;
     if (decision.path == Path::declined || n_values == 0) return decision.path;  // no write
     const Samples& samples = *decision.samples;
     const std::vector<Plane>& planes = decision.planes;
     const std::vector<double>& scale = decision.scale;
     if (decision.path == Path::exact_w) {
-        predict_exact_w<ModelT, VisT>(call, samples, planes, scale.data(), decision.engines,
-                                      decision.counts);
+        predict_exact_w<ModelT, VisT>(call, samples, planes, scale.data(),
+                                      kept != nullptr ? kept->engines : decision.engines,
+                                      kept != nullptr ? kept->counts : decision.counts);
         return Path::exact_w;
     }
     const auto* model = static_cast<const ModelT*>(call.model);
@@ -368,17 +450,19 @@ Path predict_typed(const Call& call) {
 }
 
 template <typename ModelT>
-Path predict_model(const Call& call) {
-    return call.vis_type == Element::complex128 ? predict_typed<ModelT, std::complex<double>>(call)
-                                                : predict_typed<ModelT, std::complex<float>>(call);
+Path predict_model(const Call& call, const KeptDecision* kept) {
+    return call.vis_type == Element::complex128
+               ? predict_typed<ModelT, std::complex<double>>(call, kept)
+               : predict_typed<ModelT, std::complex<float>>(call, kept);
 }
 
 // The decision of predict_typed, with the engine of each plane with samples:
 // all of path S's planes are S's, and path B's are those that predict_exact_w
-// computes them with (the decision's engines: choose_engines).
+// computes them with (the decision's engines: choose_engines). With kept, the
+// decision of path S or B is moved there (engine O's counting passes with it).
 template <typename ModelT>
-Route decide_model(const Call& call) {
-    const Decision decision = decide_call<ModelT>(call);
+Route decide_model(const Call& call, std::shared_ptr<const KeptDecision>* kept) {
+    Decision decision = decide_call<ModelT>(call, nullptr);
     Route route{decision.path, {}};
     if (decision.path == Path::declined) return route;
     route.engines.assign(static_cast<std::size_t>(call.m_time * call.m_chan), Engine::none);
@@ -389,12 +473,32 @@ Route decide_model(const Call& call) {
             engine = decision.engines[index] == BEngine::O ? Engine::O : Engine::R;
         route.engines[static_cast<std::size_t>(plane.a_time * call.m_chan + plane.a_chan)] = engine;
     }
+    if (kept != nullptr) {
+        auto made = std::make_shared<KeptDecision>();
+        made->path = decision.path;
+        made->has_w = decision.has_w;
+        made->engine = call.engine;
+        made->model_type = call.model_type;
+        made->m_time = call.m_time;
+        made->m_chan = call.m_chan;
+        made->m_pol = call.m_pol;
+        made->n_l = call.n_l;
+        made->n_m = call.n_m;
+        made->n_pol = call.n_pol;
+        made->l.assign(call.l, call.l + call.n_l);
+        made->m.assign(call.m, call.m + call.n_m);
+        made->pol_map.assign(call.pol_map, call.pol_map + call.n_pol);
+        made->planes = plane_keys(decision.planes);
+        made->engines = std::move(decision.engines);
+        made->counts = std::move(decision.counts);
+        *kept = std::move(made);
+    }
     return route;
 }
 
 }  // namespace
 
-Path predict(const Call& call) {
+Path predict(const Call& call, const KeptDecision* kept) {
     // A call that cannot allocate its buffers (std::bad_alloc) or start a
     // thread (std::system_error) declines: both can happen only before the
     // first write of path S or B, so vis_data is untouched, and the reference
@@ -406,13 +510,13 @@ Path predict(const Call& call) {
     try {
         switch (call.model_type) {
             case Element::float32:
-                return predict_model<float>(call);
+                return predict_model<float>(call, kept);
             case Element::float64:
-                return predict_model<double>(call);
+                return predict_model<double>(call, kept);
             case Element::complex64:
-                return predict_model<std::complex<float>>(call);
+                return predict_model<std::complex<float>>(call, kept);
             case Element::complex128:
-                return predict_model<std::complex<double>>(call);
+                return predict_model<std::complex<double>>(call, kept);
         }
     } catch (const std::bad_alloc&) {
         return Path::declined;
@@ -422,19 +526,21 @@ Path predict(const Call& call) {
     return Path::declined;
 }
 
-Route decide(const Call& call) {
+Route decide(const Call& call, std::shared_ptr<const KeptDecision>* kept) {
     // As predict: a decision that cannot allocate (std::bad_alloc) or start
-    // the threads of analyse_plane (std::system_error) declines.
+    // the threads of analyse_plane (std::system_error) declines (and keeps
+    // nothing).
+    if (kept != nullptr) kept->reset();
     try {
         switch (call.model_type) {
             case Element::float32:
-                return decide_model<float>(call);
+                return decide_model<float>(call, kept);
             case Element::float64:
-                return decide_model<double>(call);
+                return decide_model<double>(call, kept);
             case Element::complex64:
-                return decide_model<std::complex<float>>(call);
+                return decide_model<std::complex<float>>(call, kept);
             case Element::complex128:
-                return decide_model<std::complex<double>>(call);
+                return decide_model<std::complex<double>>(call, kept);
         }
     } catch (const std::bad_alloc&) {
         return Route{};
