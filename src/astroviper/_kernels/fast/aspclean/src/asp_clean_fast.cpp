@@ -540,6 +540,7 @@ public:
         const int retval = aspclean();
 #if ASP_DEVICE
         if (dev_ && dev_->on_device()) dev_->leave();  // the end of the model update: the residual back (DESIGN §5)
+        ensureHostModel();                             // and the model, when a device scale update left it there
 #endif
         const double t_setup = res.t_setup;
         res = timing_;
@@ -565,7 +566,10 @@ public:
     // holds it (its host copies of what the device made, made now when the setup itself did not need them).
     aspdev::SetupProbe probeSetup() {
         aspdev::SetupProbe p;
+        probe_ = &p;  // the noise samples and the setup's search
         setup();
+        probe_ = nullptr;
+        p.noise = noiseScale_;
         p.padNx = padNx_;
         p.padNy = padNy_;
         p.noClean = noClean_;
@@ -580,6 +584,53 @@ public:
         if (!p.psfXfr.empty()) std::memcpy(p.psfXfr.data(), psfXfrPad_.data(), psfXfrPad_.size() * sizeof(cpx));
         for (const Mat& m : initScaleMasks_) p.masks.push_back(m.d);
         for (const Box& b : initScaleMaskBoxes_) p.boxes.push_back({b.i0, b.j0, b.i1, b.j1});
+        if (dev_) p.stats = dev_->stats();
+        return p;
+    }
+
+    // The update probe (the dev module's _update_check, tests): setup(), then per component k (posI, posJ, scale >=
+    // 0.4, factor) aspclean()'s scale branch (the profiles, their 1-D spectra and scaleUpdate), its
+    // peakResidualMasked and a search of every initial scale, each one's values recorded; then the exact bounding-box
+    // sum (the lazy one, from the device's rows when the device holds the residual) and the residual and the model
+    // as the host holds them at the end of a model update.
+    aspdev::UpdateProbe probeUpdate(const std::vector<std::array<double, 4>>& components) {
+        aspdev::UpdateProbe p;
+        setup();
+        if (noClean_) throw std::invalid_argument("_update_check: the mask leaves nothing to clean");
+        nInitScales_ = static_cast<int>(initScaleSizes_.size());
+        for (const std::array<double, 4>& c : components) {
+            const int posI = static_cast<int>(c[0]), posJ = static_cast<int>(c[1]);
+            const double usedScale = c[2], scaleFactor = c[3];
+            const std::vector<double> rx = gaussian_profile(nx_, posI, usedScale, 0, nx_ - 1);
+            const std::vector<double> ry = gaussian_profile(ny_, posJ, usedScale, 0, ny_ - 1);
+            std::vector<double> gx(padNx_, 0.0), gy(padNy_, 0.0);
+            std::copy(rx.begin(), rx.end(), gx.begin());
+            std::copy(ry.begin(), ry.end(), gy.begin());
+            const std::vector<cd> X = aspfft::rfft1d_half(gx);
+            const std::vector<cd> Y = aspfft::fft1d_forward(gy);
+            const double norm = 1.0 / (kSqrtTwoPi * usedScale);
+            scaleUpdate(X, Y, rx, ry, norm, scaleFactor);
+            p.peak.push_back(peakResidualMasked());
+            p.peakSigned.push_back(peakSigned_);
+            p.sum.push_back(sumSquares_);
+            p.radius.push_back(sumSquaresErr_);
+            std::vector<double> maxima(nInitScales_, 0.0);
+            std::vector<int> posMaxI(nInitScales_, 0), posMaxJ(nInitScales_, 0);
+            searchScales(maxima, posMaxI, posMaxJ);
+            p.maxima.push_back(maxima);
+            p.posI.push_back(posMaxI);
+            p.posJ.push_back(posMaxJ);
+        }
+        p.deviceAtEnd = dev_ && dev_->on_device();
+        exactBboxSumSquares();
+        p.bboxSum = bboxSumSquares_;
+        if (dev_ && dev_->on_device()) dev_->leave();
+        ensureHostModel();
+        const std::size_t bytes = sizeof(T) * static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
+        p.residual.resize(bytes);
+        p.model.resize(bytes);
+        std::memcpy(p.residual.data(), residual_, bytes);
+        std::memcpy(p.model.data(), model_, bytes);
         if (dev_) p.stats = dev_->stats();
         return p;
     }
@@ -686,16 +737,20 @@ private:
     }
     // A Hogbom-mode point update on the device, from a run's second point update on (hogbomPasses_ >= 1): HOST
     // -> DEVICE when the plane is on the host, then the host's modelAdd and the device step, in the reference's
-    // order. False, with nothing done, when the plane stays on the host: the host update then runs.
+    // order. False, with nothing done, when the plane stays on the host: the host update then runs. A run whose
+    // residual a stage-2 pass left on the device enters it too (counted as a run; nothing goes up).
+    bool runEntered_ = false;  // the current Hogbom run has entered the device (reset by switchedToHogbom)
     bool devicePointUpdate(double scaleFactor) {
         if (!dev_ || !switchedToHogbom_ || hogbomPasses_ < 1) return false;
         beforeWrite();
-        if (!dev_->on_device()) {
+        if (!dev_->on_device() || !runEntered_) {
             const Box& b = initScaleMaskBoxes_[0];
             if (!dev_->enter(psfd_.data(), initScaleMasks_[0].d.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1},
                              psf_.bytes))
                 return false;
+            runEntered_ = true;
         }
+        ensureHostModel();        // a device scale update may hold it
         hostWrites(false, true);  // the model's host copy: modelAdd
         modelAdd(posOptI_, posOptJ_, scaleFactor);
         step_ = dev_->step(posOptI_, posOptJ_, scaleFactor);
@@ -802,6 +857,196 @@ private:
             initScaleMasks_[static_cast<std::size_t>(s)] = std::move(m);
         }
         masksHost_ = true;
+    }
+
+    // asp=gpu stage 2, the passes on the residual (DESIGN §6.2): "noise", "search" and "scale_update" run on the
+    // plane's slot, on the residual's device copy (made valid there: deviceResident), when the call places them for
+    // their grid and the slot's buffers hold them; else the fast's lines run. A device scale update leaves the
+    // residual and the model on the device (their host copies stale): peakResidualMasked then takes the device's
+    // measure (devicePeakResidualMasked), the search the measure's scale-0 extrema (Lemma L1), and the runlong tests
+    // the exact bounding-box sum made from the device's rows (exactBboxSumSquares); every host reader of the residual
+    // or the model brings its copy back first (ensureHost, ensureHostModel).
+    bool psfXfrUploaded_ = false;          // the host's psfXfrPad_ is in the slot (a device update, psf on the host)
+    bool masksUploaded_ = false;           // the host's scale masks are in the slot (a device search, masks on the host)
+    aspdev::SetupProbe* probe_ = nullptr;  // the setup probe's (tests): the noise samples and the last search
+
+    static constexpr int kElemBytes = static_cast<int>(sizeof(T));
+
+    // The residual's device copy made valid on the plane's slot (PlaneDevice::resident); false: the pass stays on the
+    // host.
+    bool deviceResident() {
+        const Box& b = initScaleMaskBoxes_[0];
+        return dev_->resident(psfd_.data(), initScaleMasks_[0].d.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1},
+                              psf_.bytes);
+    }
+    // The model's host copy (after a device scale update the device holds it), before a host write or read.
+    void ensureHostModel() {
+        if (dev_) dev_->ensure_host_model();
+    }
+    aspdev::ScaleRows scaleRows(int scales, const std::vector<int>& rb, const std::vector<int>& re) const {
+        aspdev::ScaleRows in;
+        in.nx = nx_;
+        in.ny = ny_;
+        in.scales = scales;
+        in.elemBytes = kElemBytes;
+        in.X = initScaleXfrX_.data();
+        in.Y = initScaleXfrY_.data();
+        in.rb = rb.data();
+        in.re = re.data();
+        return in;
+    }
+
+    // The "noise" pass: estimateScaleNoise's samples of the convolutions with the scales s >= 1 on the rows [rb[s],
+    // re[s]) into vals (the host's scale-0 samples and medians stay); false: the host's convolveScalesRows runs.
+    bool deviceNoise(std::vector<std::vector<double>>& vals, const std::vector<int>& rb, const std::vector<int>& re) {
+        const double pixels = static_cast<double>(nx_) * static_cast<double>(ny_);
+        const int ns = static_cast<int>(initScaleSizes_.size());
+        if (!dev_ || ns < 2 || ns > aspdev::kMaxScales || !dev_->places(aspdev::Pass::kNoise, pixels) ||
+            !aspdev::pass_grid_supported(aspdev::Pass::kNoise, nx_, ny_))
+            return false;
+        std::size_t samples = 0;
+        for (int s = 1; s < ns; ++s)
+            if (re[s] > rb[s]) samples += noiseIdx_[s].size();
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kNoise, pixels);
+        if (!slot || !aspdev::noise_fit(*slot, nx_, ny_, ns, samples, kElemBytes) || !deviceResident()) return false;
+        if (!aspdev::noise_pass(dev_->exec_slot(), scaleRows(ns, rb, re), noiseIdx_, vals))
+            throw aspdev::DeviceFailure("asp device: the noise pass did not run on the slot that holds it");
+        dev_->pass_done(aspdev::Pass::kNoise, t0);
+        return true;
+    }
+
+    // searchScales' device side: the stage-1 Hogbom-mode search (scale 0 from the last device step), or the "search"
+    // pass (the scales s >= 1 on the device; scale 0 from the device's last measure or step when the device holds the
+    // residual, else the host's); false: the host searches, the residual brought back first.
+    bool deviceSearch(std::vector<double>& maxima, std::vector<int>& posMaxI, std::vector<int>& posMaxJ) {
+        if (!dev_) return false;
+        const bool fromStep = dev_->on_device() && searchGen_ == stepGen_;
+        if (nInitScales_ <= 1 && fromStep && switchedToHogbom_) {
+            // A Hogbom-mode search (scale 0) of the residual whose extrema peakResidualMasked took from the last
+            // device step (Lemma L1)
+            aspdev::search_extrema(step_, dev_->whole_image(), nx_, maxima[0], posMaxI[0], posMaxJ[0]);
+            return true;
+        }
+        const double pixels = static_cast<double>(nx_) * static_cast<double>(ny_);
+        std::optional<aspdev::ExecSlot> slot;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (nInitScales_ > 1 && nInitScales_ <= aspdev::kMaxScales && dev_->places(aspdev::Pass::kSearch, pixels) &&
+            aspdev::pass_grid_supported(aspdev::Pass::kSearch, nx_, ny_))
+            slot = dev_->pass_slot(aspdev::Pass::kSearch, pixels);
+        if (!slot || !aspdev::search_fit(*slot, nx_, ny_, nInitScales_, kElemBytes) || !deviceResident()) {
+            // the host's search of more scales, or of one in Asp mode (its next switch test reads the exact
+            // bounding-box sum), reads the residual on the host
+            ensureHost();
+            return false;
+        }
+        const std::size_t n = static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
+        if (!masksDevice_ && !masksUploaded_) {  // the host's scale masks s >= 1, as bytes, once
+            std::vector<unsigned char> bytes(n * static_cast<std::size_t>(nInitScales_ - 1));
+            for (int s = 1; s < nInitScales_; ++s) {
+                const std::vector<double>& m = initScaleMasks_[static_cast<std::size_t>(s)].d;
+                unsigned char* b = bytes.data() + n * static_cast<std::size_t>(s - 1);
+                for (std::size_t k = 0; k < n; ++k) b[k] = m[k] != 0.0 ? 1 : 0;
+            }
+            if (!aspdev::masks_upload(*slot, n, nInitScales_, bytes.data()))
+                throw aspdev::DeviceFailure("asp device: the scale masks do not fit the slot that holds the search");
+            masksUploaded_ = true;
+        }
+        if (fromStep) {
+            aspdev::search_extrema(step_, dev_->whole_image(), nx_, maxima[0], posMaxI[0], posMaxJ[0]);
+        } else {
+            ensureHost();  // the device holds the residual only after a measure or a step: not reached
+            if (static_cast<int>(rowExtrema_.size()) < 1) rowExtrema_.resize(1);
+            find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
+                                  posMaxJ[0], nthreads(), rowExtrema_[0]);
+        }
+        std::vector<int> rb(nInitScales_, 0), re(nInitScales_, 0), i0(nInitScales_, 0), i1(nInitScales_, -1);
+        for (int s = 1; s < nInitScales_; ++s) {
+            const Box& b = initScaleMaskBoxes_[s];
+            if (b.i1 < b.i0) continue;
+            rb[s] = b.j0;
+            re[s] = b.j1 + 1;
+            i0[s] = b.i0;
+            i1[s] = b.i1;
+        }
+        std::vector<std::vector<aspdev::RowExtremaWords>> rows;
+        if (!aspdev::search_pass(dev_->exec_slot(), scaleRows(nInitScales_, rb, re), i0.data(), i1.data(), rows))
+            throw aspdev::DeviceFailure("asp device: the search pass did not run on the slot that holds it");
+        std::vector<RowExtrema> merged;
+        for (int s = 1; s < nInitScales_; ++s) {
+            const Box& b = initScaleMaskBoxes_[s];
+            if (b.i1 < b.i0) { maxima[s] = 0.0; posMaxI[s] = 0; posMaxJ[s] = 0; continue; }
+            const std::vector<aspdev::RowExtremaWords>& w = rows[static_cast<std::size_t>(s)];
+            merged.assign(w.size(), RowExtrema{});
+            for (std::size_t r = 0; r < w.size(); ++r)
+                merged[r] = RowExtrema{w[r].mx, w[r].mn, static_cast<int>(w[r].mxI), static_cast<int>(w[r].mnI)};
+            const bool whole = b.i0 == 0 && b.j0 == 0 && b.i1 == nx_ - 1 && b.j1 == ny_ - 1;
+            const double start = whole ? w[0].v0 : 0.0;  // row[0] * mask_s(0, 0), the fast's start
+            merge_extrema(merged.data(), b.j0, re[s] - rb[s], start, maxima[s], posMaxI[s], posMaxJ[s]);
+        }
+        dev_->pass_done(aspdev::Pass::kSearch, t0);
+        return true;
+    }
+
+    // The "scale_update" pass: scaleUpdate on the slot's residual and model (their host copies stale after it), then
+    // the measure that the next peakResidualMasked takes; false: the host's scaleUpdate runs.
+    bool deviceScaleUpdate(const std::vector<cd>& X, const std::vector<cd>& Y, const std::vector<double>& rx,
+                           const std::vector<double>& ry, double norm, double scaleFactor) {
+        const double pixels = static_cast<double>(padNx_) * static_cast<double>(padNy_);
+        if (!dev_ || !dev_->places(aspdev::Pass::kScaleUpdate, pixels) ||
+            !aspdev::pass_grid_supported(aspdev::Pass::kScaleUpdate, nx_, ny_))
+            return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kScaleUpdate, pixels);
+        if (!slot || !aspdev::scale_update_fit(*slot, nx_, ny_, padNx_, padNy_, kElemBytes)) return false;
+        beforeWrite();  // the replay snapshot, at the plane's first write (the host copies are valid then)
+        if (!deviceResident() || !dev_->ensure_device_model()) return false;
+        if (!psfXfrDevice_ && !psfXfrUploaded_) {  // the host made psfXfrPad_: into the slot, once
+            if (!aspdev::psf_upload(*slot, padNx_, padNy_, psfXfrPad_.data()))
+                throw aspdev::DeviceFailure("asp device: the PSF spectrum does not fit the slot that holds the update");
+            psfXfrUploaded_ = true;
+        }
+        std::vector<cd> ay(static_cast<std::size_t>(padNy_));
+        for (int ky = 0; ky < padNy_; ++ky) ay[static_cast<std::size_t>(ky)] = norm * Y[static_cast<std::size_t>(ky)];
+        std::vector<double> gy(static_cast<std::size_t>(ny_));
+        for (int j = 0; j < ny_; ++j) gy[static_cast<std::size_t>(j)] = norm * ry[static_cast<std::size_t>(j)];
+        aspdev::UpdateInputs in;
+        in.nx = nx_;
+        in.ny = ny_;
+        in.padNx = padNx_;
+        in.padNy = padNy_;
+        in.elemBytes = kElemBytes;
+        in.scaleFactor = scaleFactor;
+        in.X = &X;
+        in.ay = &ay;
+        in.gy = &gy;
+        in.rx = &rx;
+        if (!aspdev::scale_update_pass(dev_->exec_slot(), in))
+            throw aspdev::DeviceFailure("asp device: the scale update did not run on the slot that holds it");
+        dev_->device_wrote(true, true);
+        step_ = dev_->measure();  // the box's extrema and sum after the update (and the pass's flag word)
+        ++stepGen_;
+        dev_->pass_done(aspdev::Pass::kScaleUpdate, t0);
+        return true;
+    }
+
+    // The exact bounding-box sum of squares (DESIGN §6.2, the lazy sum): peakResidualMasked's serial bboxSumSquares_
+    // loop over the residual, the device's rows of the bounding box brought down first when the device holds it.
+    void exactBboxSumSquares() {
+        std::vector<T> rows;
+        const bool device = dev_ && dev_->on_device();
+        if (device) dev_->residual_rows(blc1_, trc1_ + 1, rows);
+        bboxSumSquares_ = 0.0;
+        for (int j = blc1_; j <= trc1_; ++j) {
+            const T* drow = device ? rows.data() + static_cast<std::size_t>(j - blc1_) * nx_
+                                   : residual_ + static_cast<std::size_t>(j) * nx_;
+            for (int i = blc0_; i <= trc0_; ++i) {
+                const double d = static_cast<double>(drow[i]);
+                bboxSumSquares_ += d * d;
+            }
+        }
+        bboxSumSquaresErr_ = 0.0;
+        if (device) dev_->lazy_sum();
     }
 #endif
     AspResult timing_;
@@ -1067,6 +1312,9 @@ private:
     // Robust noise of the residual and of its convolution with each initial
     // scale (reference estimateScaleNoise): the same samples in the same order.
     void estimateScaleNoise() {
+#if ASP_DEVICE
+        ensureHost();  // its scale-0 samples are the residual's values on the host
+#endif
         const int ns = static_cast<int>(initScaleSizes_.size());
         noiseScale_.assign(ns, std::numeric_limits<double>::infinity());
         const std::size_t n_all = static_cast<std::size_t>(nx_) * ny_;
@@ -1105,6 +1353,9 @@ private:
                 rb[s] = static_cast<int>(noiseIdx_[s].front() / nx_);
                 re[s] = static_cast<int>(noiseIdx_[s].back() / nx_) + 1;
             }
+#if ASP_DEVICE
+            if (!deviceNoise(vals, rb, re))  // asp=gpu's "noise" pass (DESIGN §6.2), else the host's convolution
+#endif
             convolveScalesRows(
                 ns, [](int) { return true; },
                 [&](int j, double* dst) {
@@ -1120,6 +1371,9 @@ private:
                         vals[s][m] = row[idx[m] - base];
                 });
         }
+#if ASP_DEVICE
+        if (probe_) probe_->noiseSamples = vals;  // the setup probe (tests): the samples before their medians
+#endif
         parallel_for(std::min<std::size_t>(nthreads(), static_cast<std::size_t>(ns)), static_cast<std::size_t>(ns),
                      [&](std::size_t b, std::size_t e) {
                          for (std::size_t s = b; s < e; ++s) {
@@ -1137,6 +1391,9 @@ private:
 
     // The residual-shaped component phase (reference residualComponentPhase).
     int residualComponentPhase() {
+#if ASP_DEVICE
+        ensureHost();  // it reads the residual's box on the host
+#endif
         auto clock = std::chrono::steady_clock::now();
         const Box& box = initScaleMaskBoxes_[0];
         if (box.i1 < box.i0) return deconvolvers::STOP_NONE;
@@ -1328,6 +1585,7 @@ private:
         if (any) {
 #if ASP_DEVICE
             beforeWrite();  // the residual phase's write-back: a first write (DESIGN P6)
+            ensureHostModel();
             hostWrites(true, true);
 #endif
             parallel_for(threads_for(nt, double(nb), kElemGrain), static_cast<std::size_t>(by),
@@ -1603,6 +1861,7 @@ private:
         if (runlong) numHogbomIter_ = 510;
 #if ASP_DEVICE
         hogbomPasses_ = 0;  // a new run: its second point update enters the device
+        runEntered_ = false;
 #endif
     }
 
@@ -1611,16 +1870,9 @@ private:
     // maxDirtyConvInitScales).
     void searchScales(std::vector<double>& maxima, std::vector<int>& posMaxI, std::vector<int>& posMaxJ) {
 #if ASP_DEVICE
-        if (dev_ && dev_->on_device()) {
-            // A Hogbom-mode search (scale 0) of the residual whose extrema peakResidualMasked took from the last
-            // device step (Lemma L1); a search of more scales, or one in Asp mode (whose next switch test reads
-            // the exact bounding-box sum), needs the residual on the host.
-            if (nInitScales_ <= 1 && switchedToHogbom_ && searchGen_ == stepGen_) {
-                aspdev::search_extrema(step_, dev_->whole_image(), nx_, maxima[0], posMaxI[0], posMaxJ[0]);
-                return;
-            }
-            ensureHost();
-        }
+        // The device's search (deviceSearch: stage 1's Hogbom-mode scale-0 search from the last device step, or the
+        // "search" pass), else the host's, the residual on the host.
+        if (deviceSearch(maxima, posMaxI, posMaxJ)) return;
 #endif
         if (static_cast<int>(rowExtrema_.size()) < nInitScales_) rowExtrema_.resize(static_cast<std::size_t>(nInitScales_));
         find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
@@ -1663,6 +1915,13 @@ private:
         std::vector<double> maxima(nInitScales_, 0.0);
         std::vector<int> posMaxI(nInitScales_, 0), posMaxJ(nInitScales_, 0);
         searchScales(maxima, posMaxI, posMaxJ);
+#if ASP_DEVICE
+        if (probe_) {  // the setup probe (tests): the last search's extrema per scale
+            probe_->maxima = maxima;
+            probe_->posI = posMaxI;
+            probe_->posJ = posMaxJ;
+        }
+#endif
         for (int s = 0; s < nInitScales_; ++s) {
             if (normMethod_ == 2 && s > 0) {
                 const double normalization = std::sqrt(kTwoPi * initScaleSizes_[s]);
@@ -1731,6 +1990,7 @@ private:
                              posI, posJ, 1.0 / rescale, fftThreads_, objWork_};
 #if ASP_DEVICE
         if (psfXfrDevice_ && !psfXfrHost_) obj.needPsfXfrPad = [this] { ensureHostPsfXfrPad(); };
+        ensureHost();  // the fit's objective (and dirtyAt below) read the residual on the host
 #endif
         std::vector<double> x = {strengthOptimum / rescale, initScaleSizes_[optimumScale]};
         std::vector<double> sc = {std::fabs(strengthOptimum) / rescale, initScaleSizes_[optimumScale]};
@@ -1864,9 +2124,20 @@ private:
             ++iteration_;
             lap(clock);
             const auto iterationStart = clock;
-            const double rms = rmsResidual();
 #if ASP_DEVICE
-            const double rmsRadius = bboxSumSquaresErr_;
+            // a bounding-box sum the device left inexact (after a device measure) is made exact at its readers, the
+            // runlong tests (DESIGN §6.2, the lazy sum): nothing changes the residual between its peakResidualMasked
+            // and them
+            double rms = rmsResidual();
+            double rmsRadius = bboxSumSquaresErr_;
+            auto exactRms = [&]() {
+                if (rmsRadius == 0.0) return;
+                exactBboxSumSquares();
+                rms = rmsResidual();
+                rmsRadius = bboxSumSquaresErr_;
+            };
+#else
+            const double rms = rmsResidual();
 #endif
             double usedScale = switchedToHogbom_ ? 0.0 : optimumScaleSize_;
             timing_.t_bookkeeping += lap(clock);
@@ -1876,6 +2147,7 @@ private:
                     (std::abs(peakResidual_) < fusedThreshold_ ||
                      ((std::abs(strengthOptimum_) < (5e-4 * fusedThreshold_)) && (numNoChange_ >= 2)))) {
 #if ASP_DEVICE
+                    exactRms();
                     aspdev::require_exact("the runlong test", initRMSRadius, rmsRadius);
 #endif
                     bool runlong = (initRMSResidual > rms && initRMSResidual / rms < 1.5);
@@ -1886,6 +2158,7 @@ private:
                 if (!switchedToHogbom_ && numNoChange_ >= 2) {
                     numNoChange_ = 0;
 #if ASP_DEVICE
+                    exactRms();
                     aspdev::require_exact("the runlong test", initRMSRadius, rmsRadius);
 #endif
                     bool runlong = (initRMSResidual > rms && initRMSResidual / rms < 1.5);
@@ -1971,6 +2244,7 @@ private:
                 timing_.n_point_components += 1;
             } else if (usedScale == 0.0) {
                 ensureHost();
+                ensureHostModel();
                 beforeWrite();
                 hostWrites(true, true);
 #else
@@ -2061,7 +2335,9 @@ private:
     void scaleUpdate(const std::vector<cd>& X, const std::vector<cd>& Y, const std::vector<double>& rx,
                      const std::vector<double>& ry, double norm, double scaleFactor) {
 #if ASP_DEVICE
+        if (deviceScaleUpdate(X, Y, rx, ry, norm, scaleFactor)) return;  // asp=gpu's "scale_update" pass (DESIGN §6.2)
         ensureHost();
+        ensureHostModel();
         beforeWrite();
         hostWrites(true, true);
         ensureHostPsfXfrPad();  // a host consumer of psfXfrPad_
@@ -2343,6 +2619,32 @@ template aspdev::SetupProbe probe_setup<float>(float*, float*, const float*, con
                                                const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>);
 template aspdev::SetupProbe probe_setup<double>(double*, double*, const double*, const double*, int, int,
                                                 const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>);
+
+// The update probe of the dev module's _update_check (tests; asp_device.hpp): probe_setup's cleaner, then
+// Cleaner::probeUpdate on `components` ((posI, posJ, scale, factor) each).
+template <typename T>
+aspdev::UpdateProbe probe_update(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
+                                 const aspdev::ProbeOptions& o, std::shared_ptr<aspdev::DeviceTable> table,
+                                 const std::vector<std::array<double, 4>>& components) {
+    AspOptions options;
+    options.asp_min_mask_coverage = o.minMaskCoverage;
+    options.asp_scale_significance = o.scaleSignificance;
+    const deconvolvers::DivergenceControl<double> divergence{-1, 1.0, 1.0};
+    const FftThreads threads{std::max(1, o.threads), nullptr};
+    const bool attached = table != nullptr;
+    aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
+    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
+                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, 0.0, 100, 0.0,
+                       o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
+    if (attached) cleaner.attach(&device);
+    return cleaner.probeUpdate(components);
+}
+template aspdev::UpdateProbe probe_update<float>(float*, float*, const float*, const float*, int, int,
+                                                 const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>,
+                                                 const std::vector<std::array<double, 4>>&);
+template aspdev::UpdateProbe probe_update<double>(double*, double*, const double*, const double*, int, int,
+                                                  const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>,
+                                                  const std::vector<std::array<double, 4>>&);
 #endif
 template bool needs_reference<float>(Unaligned<float>, Unaligned<float>, Unaligned<float>, Unaligned<float>,
                                       std::size_t, std::size_t, int);

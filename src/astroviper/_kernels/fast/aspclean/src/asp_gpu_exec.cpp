@@ -48,6 +48,14 @@ constexpr const char* kPadPsf = "asp_pad_psf<double>";
 constexpr const char* kScaleProduct = "asp_scale_product<double>";
 constexpr const char* kScaleThreshold = "asp_scale_threshold<double>";
 constexpr const char* kScaleBoxes = "asp_scale_boxes<unsigned char>";
+constexpr const char* kWidenFloat = "asp_widen<float>";
+constexpr const char* kRowExtrema = "asp_row_extrema<double>";
+constexpr const char* kGather = "asp_gather<double>";
+constexpr const char* kUpdateProduct = "asp_update_product<double>";
+constexpr const char* kApplyFloat = "asp_scale_apply<float>";
+constexpr const char* kApplyDouble = "asp_scale_apply<double>";
+
+const char* apply_kernel(int elemBytes) { return elemBytes == 4 ? kApplyFloat : kApplyDouble; }
 
 // The schedule's code `scale` of a launch with the factor fct: whether it multiplies (the header's fct != 1.).
 int scale_flag(int scale, double fct) {
@@ -377,6 +385,67 @@ MasksLayout plan_masks(int nx, int ny, int scales, int rows, const RowLimits& li
     return m;
 }
 
+// The passes on the residual's convolutions with the scales ("search", "noise"): the image grid's forward and
+// backward plans, double(residual) (the slot's residual for float64; widened into `real` for float32), the search
+// spectrum F, the product P, the work spectrum, the inverse's rows (`out`, maxRows rows), the scales' 1-D spectra, and
+// the consumer's buffers: the search's row extrema (resultRows of 48 bytes) or the noise's sample indices and values.
+struct ScalesLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t real = 0, F = 0, P = 0, work = 0, out = 0, X = 0, Y = 0, results = 0, idx = 0, vals = 0;
+};
+
+ScalesLayout plan_scales(int nx, int ny, int scales, int maxRows, int elemBytes, std::size_t resultRows,
+                         std::size_t samples, const RowLimits& limits) {
+    ScalesLayout m;
+    const std::size_t rows = static_cast<std::size_t>(std::max(maxRows, 1));
+    m.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true,
+                       static_cast<std::size_t>(ny), rows, limits, m.layout);
+    if (!m.grid.supported) return m;
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    const std::size_t spectrum = 16 * m.grid.hx * m.grid.ny;
+    const std::size_t s1 = static_cast<std::size_t>(std::max(scales - 1, 0));
+    if (elemBytes != 8) m.real = m.layout.take(sizeof(double) * n);
+    m.F = m.layout.take(spectrum);
+    m.P = m.layout.take(spectrum);
+    if (uses_work(m.grid)) m.work = m.layout.take(spectrum);
+    m.out = m.layout.take(sizeof(double) * static_cast<std::size_t>(nx) * rows);
+    m.X = m.layout.take(16 * m.grid.hx * s1);
+    m.Y = m.layout.take(16 * m.grid.ny * s1);
+    if (resultRows > 0) m.results = m.layout.take(sizeof(RowExtremaWords) * resultRows);
+    if (samples > 0) {
+        m.idx = m.layout.take(sizeof(std::int64_t) * samples);
+        m.vals = m.layout.take(sizeof(double) * samples);
+    }
+    return m;
+}
+
+// The scale update's: the padded grid's backward plan (the rows j < ny), the product P, the work spectrum, the
+// inverse's rows (ny rows of padNx), and the 1-D inputs X (padNx/2 + 1), ay (padNy), gy (ny) and rx (nx).
+struct UpdateLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t P = 0, work = 0, out = 0, X = 0, ay = 0, gy = 0, rx = 0;
+    std::size_t xfrBytes = 0;  // the psf_xfr buffer it reads: 16 hp py
+};
+
+UpdateLayout plan_update(int nx, int ny, int padNx, int padNy, const RowLimits& limits) {
+    UpdateLayout u;
+    u.grid = plan_grid(static_cast<std::size_t>(padNx), static_cast<std::size_t>(padNy), false, true, 0,
+                       static_cast<std::size_t>(std::max(ny, 1)), limits, u.layout);
+    if (!u.grid.supported) return u;
+    const std::size_t spectrum = 16 * u.grid.hx * u.grid.ny;
+    u.xfrBytes = spectrum;
+    u.P = u.layout.take(spectrum);
+    if (uses_work(u.grid)) u.work = u.layout.take(spectrum);
+    u.out = u.layout.take(sizeof(double) * static_cast<std::size_t>(padNx) * static_cast<std::size_t>(ny));
+    u.X = u.layout.take(16 * u.grid.hx);
+    u.ay = u.layout.take(16 * u.grid.ny);
+    u.gy = u.layout.take(sizeof(double) * static_cast<std::size_t>(ny));
+    u.rx = u.layout.take(sizeof(double) * static_cast<std::size_t>(nx));
+    return u;
+}
+
 // verify_box of asp_clean_fast.cpp on (b0, b1, t0, t1): the box clamped to the plane.
 std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx, int ny) {
     b0 = std::max(0, std::min(b0, nx - 1));
@@ -392,7 +461,13 @@ std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx,
 // Public helpers.
 // ---------------------------------------------------------------------------
 std::vector<std::string> pass_kernel_names() {
-    return {kPadPsf, kScaleProduct, kScaleThreshold, kScaleBoxes};
+    return {kPadPsf,      kScaleProduct,  kScaleThreshold, kScaleBoxes, kWidenFloat,
+            kRowExtrema, kGather,        kUpdateProduct,  kApplyFloat, kApplyDouble};
+}
+
+std::size_t noise_samples_bound(std::size_t n) {
+    const std::size_t stride = std::max<std::size_t>(1, n / 400000);
+    return (n + stride - 1) / stride;
 }
 
 RowLimits row_limits(const PassKernels& kernels) {
@@ -408,7 +483,9 @@ int padded_size(int n) { return good_fft_size((3 * n + 1) / 2); }
 bool pass_grid_supported(Pass pass, int nx, int ny, std::string* reason) {
     const RowLimits any{pp::kRowSharedBytes, 1, 1};
     Layout layout;
-    const Grid g = pass == Pass::kPsf
+    // the padded grid's plans (psf forward, scale_update backward) and the image's (both directions) are each one
+    // pair of 1-D plans: a direction is supported where the other is
+    const Grid g = padded_pass(pass)
                        ? plan_grid(static_cast<std::size_t>(padded_size(nx)), static_cast<std::size_t>(padded_size(ny)),
                                    true, false, 1, 0, any, layout)
                        : plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true, 1, 1, any,
@@ -417,8 +494,10 @@ bool pass_grid_supported(Pass pass, int nx, int ny, std::string* reason) {
     return g.supported;
 }
 
-Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits) {
+Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes) {
     Stage2Sizes z;
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    const std::size_t s1 = static_cast<std::size_t>(kMaxScales - 1);
     for (const Pass p : passes) {
         if (p == Pass::kPsf) {
             const PsfLayout l = plan_psf(nx, ny, padded_size(nx), padded_size(ny), limits);
@@ -429,6 +508,19 @@ Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const 
             const MasksLayout l = plan_masks(nx, ny, kMaxScales, ny, limits);
             if (!l.grid.supported) continue;
             z.scaleMasks = l.masksBytes;
+            z.arena = std::max(z.arena, l.layout.bytes);
+        } else if (p == Pass::kSearch || p == Pass::kNoise) {
+            const bool search = p == Pass::kSearch;
+            const ScalesLayout l = plan_scales(nx, ny, kMaxScales, ny, elemBytes, search ? s1 * ny : 0,
+                                               search ? 0 : s1 * noise_samples_bound(n), limits);
+            if (!l.grid.supported) continue;
+            if (search) z.scaleMasks = s1 * n;  // the scale masks it reads (the host's, uploaded, when masks is not placed)
+            z.arena = std::max(z.arena, l.layout.bytes);
+        } else if (p == Pass::kScaleUpdate) {
+            const UpdateLayout l = plan_update(nx, ny, padded_size(nx), padded_size(ny), limits);
+            if (!l.grid.supported) continue;
+            z.model = static_cast<std::size_t>(elemBytes) * n;
+            z.psfXfr = l.xfrBytes;  // the padded PSF spectrum it reads (the host's, uploaded, when psf is not placed)
             z.arena = std::max(z.arena, l.layout.bytes);
         }
     }
@@ -591,6 +683,280 @@ void masks_download(const ExecSlot& slot, std::size_t n, int scales, unsigned ch
         throw DeviceFailure("asp device: the slot holds no scale masks");
     e.down(out, slot.buffers.scaleMasks, bytes, "the scale masks");
     e.sync("the scale masks' download");
+}
+
+bool masks_upload(const ExecSlot& slot, std::size_t n, int scales, const unsigned char* bytes) {
+    const std::size_t total = n * static_cast<std::size_t>(std::max(scales - 1, 0));
+    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < total) return false;
+    const FftEngine e(slot);
+    e.up(slot.buffers.scaleMasks, bytes, total, "the host's scale masks");
+    e.sync("the scale masks' upload");
+    return true;
+}
+
+bool psf_upload(const ExecSlot& slot, int padNx, int padNy, const void* host) {
+    const std::size_t bytes = 16 * (static_cast<std::size_t>(padNx) / 2 + 1) * static_cast<std::size_t>(padNy);
+    if (slot.buffers.psfXfr == 0 || slot.buffers.psfXfrBytes < bytes) return false;
+    const FftEngine e(slot);
+    e.up(slot.buffers.psfXfr, host, bytes, "the host's padded PSF spectrum");
+    e.sync("the padded PSF spectrum's upload");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// "search" and "noise": the residual's convolutions with the scales
+// ---------------------------------------------------------------------------
+namespace {
+
+bool residual_fits(const ExecSlot& slot, int nx, int ny, int elemBytes) {
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    return (elemBytes == 4 || elemBytes == 8) && slot.residual != 0 &&
+           slot.residualBytes >= static_cast<std::size_t>(elemBytes) * n;
+}
+
+// The layout of a scales pass on the slot (maxRows, resultRows, samples: plan_scales'), or false when it does not run
+// there: the sizes, the grid, the kernels (the engine's, the product's, the widening's for float32 and `consumer`)
+// and the buffers.
+bool scales_layout(const ExecSlot& slot, int nx, int ny, int scales, int maxRows, int elemBytes, std::size_t resultRows,
+                   std::size_t samples, const char* consumer, ScalesLayout& m) {
+    if (scales < 2 || scales > kMaxScales || nx < 1 || ny < 1 || maxRows < 0 || maxRows > ny) return false;
+    if (!residual_fits(slot, nx, ny, elemBytes)) return false;
+    m = plan_scales(nx, ny, scales, maxRows, elemBytes, resultRows, samples, row_limits(*slot.kernels));
+    if (!m.grid.supported || !kernels_present(m.grid, *slot.kernels, {kScaleProduct, consumer}) ||
+        (elemBytes != 8 && slot.kernels->get(kWidenFloat) == nullptr))
+        return false;
+    return slot.buffers.arena != 0 && slot.buffers.arenaBytes >= m.layout.bytes;
+}
+
+// The rows of each scale's inverse at most (re[s] - rb[s]), and over the scales.
+void scale_rows(const ScaleRows& in, int& maxRows, std::size_t& totalRows) {
+    maxRows = 0;
+    totalRows = 0;
+    for (int s = 1; s < in.scales; ++s) {
+        const int rows = std::max(0, in.re[s] - in.rb[s]);
+        maxRows = std::max(maxRows, rows);
+        totalRows += static_cast<std::size_t>(rows);
+    }
+}
+
+// The scales' convolutions (ScaleRows) on the slot's residual, consume(s, out) after each scale's inverse (its rows in
+// `out`, re[s] - rb[s] of nx doubles). `keep`: the host buffers the uploads read (alive until the caller's sync).
+template <typename Consume>
+bool run_scales(const ExecSlot& slot, const ScalesLayout& m, const ScaleRows& in,
+                std::vector<std::vector<std::complex<double>>>& keep,
+                Consume&& consume) {
+    const std::size_t nx = static_cast<std::size_t>(in.nx), ny = static_cast<std::size_t>(in.ny), n = nx * ny;
+    const std::size_t hx = m.grid.hx;
+    const int S = in.scales;
+    for (int s = 1; s < S; ++s)
+        if (in.re[s] > in.rb[s] && (in.X[s].size() != hx || in.Y[s].size() != ny || in.rb[s] < 0 || in.re[s] > in.ny))
+            return false;  // not the 1-D spectra of this grid, or rows off it
+    const FftEngine e(slot);
+    e.upload(m.grid);
+    keep.assign(2, {});
+    keep[0].assign(hx * static_cast<std::size_t>(S - 1), {});
+    keep[1].assign(ny * static_cast<std::size_t>(S - 1), {});
+    for (int s = 1; s < S; ++s) {
+        if (in.re[s] <= in.rb[s]) continue;
+        const std::size_t q = static_cast<std::size_t>(s - 1);
+        std::copy(in.X[s].begin(), in.X[s].end(), keep[0].begin() + static_cast<std::ptrdiff_t>(q * hx));
+        std::copy(in.Y[s].begin(), in.Y[s].end(), keep[1].begin() + static_cast<std::ptrdiff_t>(q * ny));
+    }
+    e.up(e.at(m.X), keep[0].data(), sizeof(std::complex<double>) * keep[0].size(), "the scales' x spectra");
+    e.up(e.at(m.Y), keep[1].data(), sizeof(std::complex<double>) * keep[1].size(), "the scales' y spectra");
+    CUdeviceptr image = slot.residual;
+    if (in.elemBytes != 8) {  // double(residual), exactly (cvt.f64.f32)
+        CUdeviceptr src = slot.residual, dst = e.at(m.real);
+        long long count = static_cast<long long>(n);
+        void* params[] = {&src, &count, &dst};
+        e.launch(kWidenFloat, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        image = dst;
+    }
+    const CUdeviceptr F = e.at(m.F), P = e.at(m.P), out = e.at(m.out);
+    const CUdeviceptr work = uses_work(m.grid) ? e.at(m.work) : 0;
+    e.rfft2_half(m.grid, image, F, work, 0);  // every row (the fast's search and noise load them all)
+    for (int s = 1; s < S; ++s) {
+        if (in.re[s] <= in.rb[s]) continue;
+        const std::size_t q = static_cast<std::size_t>(s - 1);
+        {  // P = mul(F[ky][kx], mul(X_s[kx], Y_s[ky])) (convolveScalesRows' product)
+            CUdeviceptr f = F, x = e.at(m.X) + 16 * hx * q, y = e.at(m.Y) + 16 * ny * q, p = P;
+            int ihx = static_cast<int>(hx), iny = in.ny;
+            void* params[] = {&f, &x, &y, &p, &ihx, &iny};
+            e.launch(kScaleProduct, (hx * ny + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        }
+        e.irfft2_half(m.grid, P, out, work, static_cast<std::size_t>(in.rb[s]), static_cast<std::size_t>(in.re[s]));
+        consume(s, e, out);
+    }
+    return true;
+}
+
+}  // namespace
+
+bool search_fit(const ExecSlot& slot, int nx, int ny, int scales, int elemBytes) {
+    ScalesLayout m;
+    const std::size_t s1 = static_cast<std::size_t>(std::max(scales - 1, 0));
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    return scales_layout(slot, nx, ny, scales, ny, elemBytes, s1 * static_cast<std::size_t>(ny), 0, kRowExtrema, m) &&
+           slot.buffers.scaleMasks != 0 && slot.buffers.scaleMasksBytes >= s1 * n;
+}
+
+bool search_pass(const ExecSlot& slot, const ScaleRows& in, const int* i0, const int* i1,
+                 std::vector<std::vector<RowExtremaWords>>& out) {
+    int maxRows = 0;
+    std::size_t totalRows = 0;
+    scale_rows(in, maxRows, totalRows);
+    const std::size_t n = static_cast<std::size_t>(in.nx) * static_cast<std::size_t>(in.ny);
+    const std::size_t s1 = static_cast<std::size_t>(std::max(in.scales - 1, 0));
+    if (slot.buffers.scaleMasks == 0 || slot.buffers.scaleMasksBytes < s1 * n) return false;
+    if (totalRows == 0) {  // no scale has a box: convolveScalesRows transforms nothing either
+        out.assign(static_cast<std::size_t>(std::max(in.scales, 0)), {});
+        return true;
+    }
+    ScalesLayout m;
+    if (!scales_layout(slot, in.nx, in.ny, in.scales, maxRows, in.elemBytes, std::max<std::size_t>(totalRows, 1), 0,
+                       kRowExtrema, m))
+        return false;
+    for (int s = 1; s < in.scales; ++s)
+        if (in.re[s] > in.rb[s] && (i0[s] < 0 || i1[s] >= in.nx || i1[s] < i0[s])) return false;
+    std::vector<std::size_t> at(static_cast<std::size_t>(in.scales), 0);  // each scale's first result row
+    for (int s = 1, r = 0; s < in.scales; ++s) {
+        at[static_cast<std::size_t>(s)] = static_cast<std::size_t>(r);
+        r += std::max(0, in.re[s] - in.rb[s]);
+    }
+    std::vector<std::vector<std::complex<double>>> keep;
+    const bool ran = run_scales(slot, m, in, keep, [&](int s, const FftEngine& e, CUdeviceptr rows) {
+        CUdeviceptr r = rows, masks = slot.buffers.scaleMasks + n * static_cast<std::size_t>(s - 1);
+        CUdeviceptr results = e.at(m.results) + sizeof(RowExtremaWords) * at[static_cast<std::size_t>(s)];
+        int inx = in.nx, a = i0[s], b = i1[s], r0 = in.rb[s];
+        void* params[] = {&r, &inx, &a, &b, &masks, &r0, &results};
+        e.launch(kRowExtrema, static_cast<std::size_t>(in.re[s] - in.rb[s]), 1, kExecThreads, 0, params);
+    });
+    if (!ran) return false;
+    const FftEngine e(slot);
+    out.assign(static_cast<std::size_t>(in.scales), {});
+    for (int s = 1; s < in.scales; ++s) {
+        const int rows = in.re[s] - in.rb[s];
+        if (rows <= 0) continue;
+        std::vector<RowExtremaWords>& o = out[static_cast<std::size_t>(s)];
+        o.resize(static_cast<std::size_t>(rows));
+        e.down(o.data(), e.at(m.results) + sizeof(RowExtremaWords) * at[static_cast<std::size_t>(s)],
+               sizeof(RowExtremaWords) * o.size(), "the search's row extrema");
+    }
+    e.sync("the search pass");
+    return true;
+}
+
+bool noise_fit(const ExecSlot& slot, int nx, int ny, int scales, std::size_t samples, int elemBytes) {
+    ScalesLayout m;
+    return scales_layout(slot, nx, ny, scales, ny, elemBytes, 0, std::max<std::size_t>(samples, 1), kGather, m);
+}
+
+bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std::vector<std::size_t>>& idx,
+                std::vector<std::vector<double>>& vals) {
+    int maxRows = 0;
+    std::size_t totalRows = 0;
+    scale_rows(in, maxRows, totalRows);
+    if (idx.size() < static_cast<std::size_t>(in.scales) || vals.size() < static_cast<std::size_t>(in.scales))
+        return false;
+    const std::size_t nx = static_cast<std::size_t>(in.nx);
+    std::vector<std::size_t> at(static_cast<std::size_t>(in.scales), 0);  // each scale's first sample
+    std::size_t samples = 0;
+    for (int s = 1; s < in.scales; ++s) {
+        if (in.re[s] <= in.rb[s]) continue;
+        const std::vector<std::size_t>& k = idx[static_cast<std::size_t>(s)];
+        if (k.empty() || vals[static_cast<std::size_t>(s)].size() != k.size() ||
+            k.front() < static_cast<std::size_t>(in.rb[s]) * nx || k.back() >= static_cast<std::size_t>(in.re[s]) * nx)
+            return false;  // a sample off the scale's rows
+        at[static_cast<std::size_t>(s)] = samples;
+        samples += k.size();
+    }
+    if (totalRows == 0) return true;  // no scale has samples: convolveScalesRows transforms nothing either
+    ScalesLayout m;
+    if (!scales_layout(slot, in.nx, in.ny, in.scales, maxRows, in.elemBytes, 0, std::max<std::size_t>(samples, 1),
+                       kGather, m))
+        return false;
+    static_assert(sizeof(std::size_t) == sizeof(std::int64_t), "the sample indices go up as int64");
+    std::vector<std::vector<std::complex<double>>> keep;
+    const bool ran = run_scales(slot, m, in, keep, [&](int s, const FftEngine& e, CUdeviceptr rows) {
+        const std::vector<std::size_t>& k = idx[static_cast<std::size_t>(s)];
+        const std::size_t first = at[static_cast<std::size_t>(s)];
+        CUdeviceptr ix = e.at(m.idx) + sizeof(std::int64_t) * first, v = e.at(m.vals) + sizeof(double) * first;
+        e.up(ix, k.data(), sizeof(std::int64_t) * k.size(), "the noise samples' pixels");
+        CUdeviceptr r = rows;
+        long long base = static_cast<long long>(static_cast<std::size_t>(in.rb[s]) * nx);
+        long long count = static_cast<long long>(k.size());
+        void* params[] = {&r, &base, &ix, &count, &v};
+        e.launch(kGather, (k.size() + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    });
+    if (!ran) return false;
+    const FftEngine e(slot);
+    for (int s = 1; s < in.scales; ++s) {
+        if (in.re[s] <= in.rb[s]) continue;
+        std::vector<double>& v = vals[static_cast<std::size_t>(s)];
+        e.down(v.data(), e.at(m.vals) + sizeof(double) * at[static_cast<std::size_t>(s)], sizeof(double) * v.size(),
+               "the noise samples");
+    }
+    e.sync("the noise pass");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// "scale_update"
+// ---------------------------------------------------------------------------
+namespace {
+
+bool update_layout(const ExecSlot& slot, int nx, int ny, int padNx, int padNy, int elemBytes, UpdateLayout& u) {
+    if (nx < 1 || ny < 1 || padNx < nx || padNy < ny || !residual_fits(slot, nx, ny, elemBytes) || slot.result == 0)
+        return false;
+    u = plan_update(nx, ny, padNx, padNy, row_limits(*slot.kernels));
+    if (!u.grid.supported || !kernels_present(u.grid, *slot.kernels, {kUpdateProduct, apply_kernel(elemBytes)}))
+        return false;
+    const Stage2Buffers& b = slot.buffers;
+    const std::size_t modelBytes =
+        static_cast<std::size_t>(elemBytes) * static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    return b.psfXfr != 0 && b.psfXfrBytes >= u.xfrBytes && b.model != 0 && b.modelBytes >= modelBytes &&
+           b.arena != 0 && b.arenaBytes >= u.layout.bytes;
+}
+
+}  // namespace
+
+bool scale_update_fit(const ExecSlot& slot, int nx, int ny, int padNx, int padNy, int elemBytes) {
+    UpdateLayout u;
+    return update_layout(slot, nx, ny, padNx, padNy, elemBytes, u);
+}
+
+bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in) {
+    UpdateLayout u;
+    if (!update_layout(slot, in.nx, in.ny, in.padNx, in.padNy, in.elemBytes, u)) return false;
+    const std::size_t hp = u.grid.hx, py = u.grid.ny;
+    if (in.X->size() != hp || in.ay->size() != py || in.gy->size() != static_cast<std::size_t>(in.ny) ||
+        in.rx->size() != static_cast<std::size_t>(in.nx))
+        return false;
+    const FftEngine e(slot);
+    e.upload(u.grid);
+    e.up(e.at(u.X), in.X->data(), 16 * hp, "the component's x spectrum");
+    e.up(e.at(u.ay), in.ay->data(), 16 * py, "the component's y spectrum");
+    e.up(e.at(u.gy), in.gy->data(), sizeof(double) * in.gy->size(), "the component's y profile");
+    e.up(e.at(u.rx), in.rx->data(), sizeof(double) * in.rx->size(), "the component's x profile");
+    const CUdeviceptr P = e.at(u.P), out = e.at(u.out), work = uses_work(u.grid) ? e.at(u.work) : 0;
+    {  // P = mul(mul(ay[ky], X[kx]), psfXfrPad[ky][kx]) (scaleUpdate's product)
+        CUdeviceptr psf = slot.buffers.psfXfr, x = e.at(u.X), ay = e.at(u.ay), p = P;
+        int ihp = static_cast<int>(hp), ipy = static_cast<int>(py);
+        void* params[] = {&psf, &x, &ay, &p, &ihp, &ipy};
+        e.launch(kUpdateProduct, (hp * py + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    e.irfft2_half(u.grid, P, out, work, 0, static_cast<std::size_t>(in.ny));
+    {  // the model and the residual on the image (scaleUpdate's row consumer)
+        CUdeviceptr rows = out, gy = e.at(u.gy), rx = e.at(u.rx), r = slot.residual, model = slot.buffers.model;
+        CUdeviceptr flag = slot.result + kStepFlagWordOffset;
+        int ipx = in.padNx, inx = in.nx, iny = in.ny;
+        double sf = in.scaleFactor;
+        void* params[] = {&rows, &ipx, &inx, &iny, &sf, &gy, &rx, &r, &model, &flag};
+        const std::size_t n = static_cast<std::size_t>(in.nx) * static_cast<std::size_t>(in.ny);
+        e.launch(apply_kernel(in.elemBytes), (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    e.sync("the scale update pass");
+    return true;
 }
 
 // ---------------------------------------------------------------------------

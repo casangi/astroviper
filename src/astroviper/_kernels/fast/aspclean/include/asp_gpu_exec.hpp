@@ -3,9 +3,9 @@
 // asp=gpu stage 2 (DESIGN §6): the C++ executor of the exact pocketfft port and the device passes of the fast
 // cleaner, compiled only into _aspclean_dev_ext (src/asp_gpu_exec.cpp). asp_device.hpp includes this header after
 // its replay reasons (the executor throws DeviceFailure); nothing else includes it.
-//  * Pass and Placement: the passes that may run on the device (this stage: the setup passes "psf" and "masks";
-//    later ones add noise, search, scale_update, residual_phase, padded_convolve, objective) and, per pass, the least
-//    grid pixel count from which a call places it on the device, or the host;
+//  * Pass and Placement: the passes that may run on the device (the setup passes "psf" and "masks"; "noise", "search"
+//    and "scale_update"; later ones add residual_phase, padded_convolve, objective) and, per pass, the least grid
+//    pixel count from which a call places it on the device, or the host;
 //  * PassKernels: the stage-2 kernels' CUfunction handles by name expression (gpu/cuda/pocketfft_exact.cu's row and
 //    column engines and its zero-row test, gpu/cuda/asp_exact.cu's pass kernels), the global row kernels' resident
 //    blocks and the device's opt-in shared memory per block, from gpu/aspclean.py's table;
@@ -16,7 +16,12 @@
 //    tests/unit/kernels/pocketfft_exact_driver.py (256 threads per column and elementwise launch, the row schedule's
 //    threads per row block), per-call plan, twiddle and step tables and zero-row spectra in the slot's arena;
 //  * the setup passes (DESIGN §6.2): "psf", the padded grid's rfft2_half of the PSF (the fast's psfXfrPad_), and
-//    "masks", the scale masks s >= 1 of setInitScaleMasks with their borders and boxes.
+//    "masks", the scale masks s >= 1 of setInitScaleMasks with their borders and boxes;
+//  * the passes on the residual (DESIGN §6.2), which read the slot's residual (the plane's DeviceLink keeps it
+//    there): "noise", estimateScaleNoise's samples of the residual's convolutions with the scales s >= 1 (the host
+//    takes their medians); "search", searchScales' row extrema of those convolutions on the scales' boxes and masks
+//    (the host merges them); "scale_update", scaleUpdate's padded-grid convolution of a scale component with the PSF
+//    and its residual and model updates on the slot's residual and model.
 // Every device value is the fast's value bit for bit (the engine is pocketfft's, T14-T15; the elementwise kernels
 // are the fast's expressions with correctly rounded operations, T16). A pass whose grid the engine does not support
 // (Bluestein, a factor above 11), whose kernels the table lacks or whose buffers are missing or too small stays on the
@@ -41,10 +46,12 @@ namespace aspdev {
 // ---------------------------------------------------------------------------
 // The passes and their placement.
 // ---------------------------------------------------------------------------
-enum class Pass : int { kPsf = 0, kMasks = 1 };
-inline constexpr std::size_t kPassCount = 2;
-inline constexpr std::array<const char*, kPassCount> kPassNames{"psf", "masks"};
+enum class Pass : int { kPsf = 0, kMasks = 1, kNoise = 2, kSearch = 3, kScaleUpdate = 4 };
+inline constexpr std::size_t kPassCount = 5;
+inline constexpr std::array<const char*, kPassCount> kPassNames{"psf", "masks", "noise", "search", "scale_update"};
 inline std::size_t pass_slot_index(Pass p) { return static_cast<std::size_t>(p); }
+// Whether a pass runs on the padded grid (padNx x padNy: "psf", "scale_update"); the others run on the image's.
+inline bool padded_pass(Pass p) { return p == Pass::kPsf || p == Pass::kScaleUpdate; }
 
 // The pass of a name, or -1.
 inline int pass_index(const std::string& name) {
@@ -54,11 +61,11 @@ inline int pass_index(const std::string& name) {
 }
 
 // Per pass, the least grid pixel count from which the pass runs on the device (a grid of fewer pixels runs it on the
-// host), or kHost: the host at any size. The grid of "psf" is the padded one (padNx x padNy), that of "masks" the
-// image (nx x ny).
+// host), or kHost: the host at any size. The grid of "psf" and "scale_update" is the padded one (padNx x padNy),
+// that of the others the image (nx x ny).
 struct Placement {
     static constexpr std::int64_t kHost = -1;
-    std::array<std::int64_t, kPassCount> least{kHost, kHost};
+    std::array<std::int64_t, kPassCount> least{kHost, kHost, kHost, kHost, kHost};
 
     bool device(Pass p, double pixels) const {
         const std::int64_t l = least[pass_slot_index(p)];
@@ -117,7 +124,14 @@ struct ExecSlot {
     const PassKernels* kernels = nullptr;
     Stage2Buffers buffers;
     Transfers* transfers = nullptr;  // counted when not null
+    // The slot's stage-1 buffers the passes on the residual use: the residual (the plane's values, b N bytes) and the
+    // step result, whose flag word (StepOut's acc) a pass sets when it makes a value that is not finite (the next
+    // device step or measure reports it).
+    cudadrv::CUdeviceptr residual = 0, result = 0;
+    std::size_t residualBytes = 0;
 };
+// The byte offset of the flag word in the step result (asp_exact.cu's StepOut::acc; asp_device.hpp checks it).
+inline constexpr std::size_t kStepFlagWordOffset = 52;
 
 // The row engine's limits a layout depends on: the shared layout's limit and the global row kernels' resident blocks.
 struct RowLimits {
@@ -135,14 +149,19 @@ inline constexpr int kMaxScales = 5;  // the initial scales of setInitScales: at
 int good_fft_size(int n);
 int padded_size(int n);
 
-// The stage-2 buffers of one slot for planes of nx x ny pixels with the passes `passes` placed (a pass whose grid the
-// engine does not support takes none): psf_xfr (psf: 16 hp py, the padded half spectrum), scale_masks (masks: the
-// bytes of kMaxScales - 1 scale masks, N each) and the arena, the largest scratch of a placed pass (the image and
-// spectrum buffers, the tables, the zero-row spectra and the global rows' work 16 n B with B = min(lines, resident)).
+// The stage-2 buffers of one slot for planes of nx x ny pixels of elemBytes (4 or 8) a value with the passes
+// `passes` placed (a pass whose grid the engine does not support takes none): model (scale_update: b N, the model's
+// device copy), psf_xfr (psf, scale_update: 16 hp py, the padded half spectrum), scale_masks (masks, search: the bytes
+// of kMaxScales - 1 scale masks, N each) and the arena, the largest scratch of a placed pass (the image and spectrum
+// buffers, the tables, the zero-row spectra, the passes' inputs and outputs and the global rows' work 16 n B with
+// B = min(lines, resident)).
 struct Stage2Sizes {
     std::size_t model = 0, psfXfr = 0, scaleMasks = 0, arena = 0;
 };
-Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits);
+Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes = 8);
+
+// The noise samples of a plane at most, per scale: estimateScaleNoise's stride max(1, N / 400000) over N pixels.
+std::size_t noise_samples_bound(std::size_t n);
 
 // Whether the engine supports the grid of `pass` for planes of nx x ny pixels (its row and column plans are FFTPACK
 // with factors of at most 11), with the reason when it does not.
@@ -184,6 +203,67 @@ bool masks_fit(const ExecSlot& slot, int nx, int ny, int scales, int rows);
 bool masks_pass(const ExecSlot& slot, const MaskInputs& in, std::vector<std::array<int, 4>>& boxes);
 // The bytes of the scale masks s in [1, scales) ((scales - 1) n bytes, n = nx ny, scale s at (s - 1) n).
 void masks_download(const ExecSlot& slot, std::size_t n, int scales, unsigned char* out);
+// The host's scale masks s in [1, scales) (their Mats of 0.0 and 1.0, made by the host's masks pass) into the slot's
+// scale_masks buffer as bytes, for a device search; false (nothing done) when the buffer is missing or too small.
+bool masks_upload(const ExecSlot& slot, std::size_t n, int scales, const unsigned char* bytes);
+// The host's psfXfrPad_ ([padNy][padNx/2 + 1] complex128) into the slot's psf_xfr buffer, for a device scale update
+// whose PSF spectrum the host made; false (nothing done) when the buffer is missing or too small.
+bool psf_upload(const ExecSlot& slot, int padNx, int padNy, const void* host);
+
+// ---------------------------------------------------------------------------
+// The passes on the residual (DESIGN §6.2). The residual is the slot's (ExecSlot::residual, nx * ny values of
+// elemBytes, made valid there by the caller). Each returns false, having done nothing, when it stays on the host;
+// a CUDA call that fails throws DeviceFailure.
+// ---------------------------------------------------------------------------
+// convolveScalesRows of the residual: rfft2_half of every row of double(residual) (the fast transforms them all), and
+// per scale s in [1, scales) with rows (re[s] > rb[s]) the product mul(F[ky], mul(X_s[kx], Y_s[ky])), the backward
+// columns and the c2r of the rows [rb[s], re[s]) with fct 1 / (nx ny).
+struct ScaleRows {
+    int nx = 0, ny = 0, scales = 0;  // scales: the initial scales, scale 0 among them (2 to kMaxScales)
+    int elemBytes = 8;               // the residual's values: 4 (float32) or 8 (float64)
+    const std::vector<std::complex<double>>* X = nullptr;  // per scale s (index s; 0 unused): nx/2 + 1
+    const std::vector<std::complex<double>>* Y = nullptr;  // per scale s: ny, with the norm
+    const int* rb = nullptr;  // per scale s: the first row and one past the last row (rb[s] = re[s]: none)
+    const int* re = nullptr;
+};
+
+// "search": per scale s with rows, row_extrema of each convolution row j in [rb[s], re[s]) on the columns
+// [i0[s], i1[s]] of its scale mask (the slot's scale_masks bytes, scale s at (s - 1) N, as 0.0 or 1.0): the first
+// strict largest and smallest v = row[i] * mask and their columns (-1: none), and v at i0[s] (the search's start
+// when the box is the whole image and j = 0).
+struct RowExtremaWords {
+    double mx, mn, v0;
+    std::int64_t mxI, mnI;
+    std::int64_t pad;
+};
+static_assert(sizeof(RowExtremaWords) == 48, "RowExtremaWords is asp_exact.cu's RowExtremaOut");
+bool search_fit(const ExecSlot& slot, int nx, int ny, int scales, int elemBytes);
+// i0, i1: per scale s, the box's columns; out[s] gets re[s] - rb[s] rows (s >= 1 with rows; the others are cleared).
+bool search_pass(const ExecSlot& slot, const ScaleRows& in, const int* i0, const int* i1,
+                 std::vector<std::vector<RowExtremaWords>>& out);
+
+// "noise": per scale s with rows, the convolution's values at the sampled pixels idx[s] (linear indices in
+// increasing order, every one on the rows [rb[s], re[s])) into vals[s] (as many, in their order).
+bool noise_fit(const ExecSlot& slot, int nx, int ny, int scales, std::size_t samples, int elemBytes);
+bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std::vector<std::size_t>>& idx,
+                std::vector<std::vector<double>>& vals);
+
+// "scale_update": scaleUpdate of a scale component on the slot's residual and model (nx * ny values of elemBytes
+// each): the product mul(mul(ay[ky], X[kx]), psfXfrPad[ky][kx]) on the padded half spectrum (the slot's psf_xfr), the
+// backward columns and the c2r of the rows j < ny with fct 1 / (padNx padNy), then for i < nx, j < ny
+//   model(i, j) += T(sf * (gy[j] * rx[i])),  residual(i, j) = T(double(residual(i, j)) - sf * row_j[i]),
+// with the flag word set when a value made is not finite.
+struct UpdateInputs {
+    int nx = 0, ny = 0, padNx = 0, padNy = 0;
+    int elemBytes = 8;
+    double scaleFactor = 0.0;
+    const std::vector<std::complex<double>>* X = nullptr;   // padNx/2 + 1: rfft1d_half of the padded x profile
+    const std::vector<std::complex<double>>* ay = nullptr;  // padNy: norm * Y[ky]
+    const std::vector<double>* gy = nullptr;                // ny: norm * ry[j]
+    const std::vector<double>* rx = nullptr;                // nx
+};
+bool scale_update_fit(const ExecSlot& slot, int nx, int ny, int padNx, int padNy, int elemBytes);
+bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in);
 
 // ---------------------------------------------------------------------------
 // The executor's own check (the dev module's _exec_check): aspfft::rfft2_half and irfft2_half of a grid on a slot,

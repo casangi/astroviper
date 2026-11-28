@@ -249,3 +249,116 @@ asp_scale_boxes(const M* __restrict__ masks, int nx, int i0, int j0, int i1, int
         atomicMax(box + 3, j);
     }
 }
+
+// ============================================================================= stage 2: the passes on the residual
+// The elementwise kernels of asp=gpu's passes "search", "noise" and "scale_update" (include/asp_gpu_exec.hpp, DESIGN
+// §6.2), launched as the setup passes' (256 threads per block); templates for the same reason.
+//  * asp_widen: double(r) of a float32 residual (the prelude's cvt.f64.f32, exact), the input of the transforms that
+//    the fast loads with static_cast<double>.
+//  * asp_row_extrema: row_extrema of asp_clean_fast.cpp on one row of a scale's convolution per block: over the
+//    columns [i0, i1], v = row[i] * m with m the scale mask's byte as 1.0 or 0.0 (the host's Mat of the mask holds
+//    exactly those doubles), the largest and the smallest v, each at its lowest column (the serial scan's first
+//    strict extreme: "the larger value, and of equal values (-0 = +0) the lower index" is associative and commutative,
+//    DESIGN Lemma L1), and v at i0; the host merges the rows in their order (merge_extrema).
+//  * asp_gather: estimateScaleNoise's samples: vals[m] = the convolution at the pixel idx[m], from the rows that the
+//    inverse made (the first at the pixel `base`); copies move bits.
+//  * asp_update_product: scaleUpdate's product on the padded half spectrum, mul(mul(ay[ky], X[kx]), psf[ky][kx]) with
+//    aspfft2::vmul's formula in its operand order.
+//  * asp_scale_apply: scaleUpdate's row consumer for i < nx, j < ny: model += T(sf * (gy[j] * rx[i])) (a T add: PTX
+//    add.rn.f32 for float32, never flushed), residual = T(double(residual) - sf * row_j[i]); a value made that is not
+//    finite sets the flag word (the step result's acc: the next measure reports it, and the plane replays).
+
+// One row's extrema (include/asp_gpu_exec.hpp: RowExtremaWords).
+struct RowExtremaOut {
+    double mx, mn, v0;
+    i64 mxI, mnI;  // -1: no candidate
+    i64 pad;
+};
+static_assert(sizeof(RowExtremaOut) == 48, "RowExtremaOut is 48 bytes");
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+asp_widen(const T* __restrict__ r, long long n, double* __restrict__ out) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    out[t] = to_f64(r[t]);
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_row_extrema(const R* __restrict__ rows, int nx, int i0, int i1, const unsigned char* __restrict__ mask, int r0,
+                RowExtremaOut* __restrict__ out) {
+    const int r = (int)blockIdx.x;
+    const R* row = rows + (i64)r * nx;
+    const unsigned char* mrow = mask + (i64)(r0 + r) * nx;
+    double mx = minus_inf(), mn = plus_inf(), v0 = 0.0;
+    i64 kmx = -1, kmn = -1;
+    for (int i = i0 + (int)threadIdx.x; i <= i1; i += (int)blockDim.x) {
+        const double m = mrow[i] != 0 ? 1.0 : 0.0;
+        const double v = __dmul_rn(row[i], m);
+        if (i == i0) v0 = v;  // thread 0's first column
+        if (v > mx) { mx = v; kmx = i; }  // this thread's columns increase: its first strict extreme
+        if (v < mn) { mn = v; kmn = i; }
+    }
+    __shared__ double smx[256], smn[256];
+    __shared__ i64 skx[256], skn[256];
+    const int t = (int)threadIdx.x;
+    smx[t] = mx; smn[t] = mn; skx[t] = kmx; skn[t] = kmn;
+    __syncthreads();
+    for (int w = 128; w > 0; w >>= 1) {
+        if (t < w) {
+            take_max(smx[t], skx[t], smx[t + w], skx[t + w]);
+            take_min(smn[t], skn[t], smn[t + w], skn[t + w]);
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        RowExtremaOut o;
+        o.mx = smx[0]; o.mn = smn[0]; o.v0 = v0; o.mxI = skx[0]; o.mnI = skn[0]; o.pad = 0;
+        out[r] = o;
+    }
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_gather(const R* __restrict__ rows, long long base, const long long* __restrict__ idx, long long count,
+           R* __restrict__ vals) {
+    static_assert(sizeof(R) == sizeof(u64), "the samples are doubles");
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= count) return;
+    reinterpret_cast<u64*>(vals)[t] = reinterpret_cast<const u64*>(rows)[idx[t] - base];
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_update_product(const R* __restrict__ psf, const R* __restrict__ X, const R* __restrict__ ay, R* __restrict__ P,
+                   int hp, int py) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)hp * py) return;
+    const int ky = (int)(t / hp), kx = (int)(t % hp);
+    R gr, gi, pr, pi;
+    asp_cmul(ay[2 * ky], ay[2 * ky + 1], X[2 * kx], X[2 * kx + 1], gr, gi);
+    asp_cmul(gr, gi, psf[2 * t], psf[2 * t + 1], pr, pi);
+    P[2 * t] = pr;
+    P[2 * t + 1] = pi;
+}
+
+// a + b of T, rounded once (float32: PTX add.rn.f32, which no -ftz flushes).
+__device__ __forceinline__ double asp_add(double a, double b) { return __dadd_rn(a, b); }
+__device__ __forceinline__ float asp_add(float a, float b) {
+    float c; asm("add.rn.f32 %0, %1, %2;" : "=f"(c) : "f"(a), "f"(b)); return c; }
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+asp_scale_apply(const double* __restrict__ rows, int padNx, int nx, int ny, double sf, const double* __restrict__ gy,
+                const double* __restrict__ rx, T* __restrict__ r, T* __restrict__ model,
+                unsigned int* __restrict__ flag) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)nx * ny) return;
+    const int j = (int)(t / nx), i = (int)(t % nx);
+    const T m = asp_add(model[t], from_f64<T>(__dmul_rn(sf, __dmul_rn(gy[j], rx[i]))));
+    model[t] = m;
+    const T v = from_f64<T>(__dsub_rn(to_f64(r[t]), __dmul_rn(sf, rows[(i64)j * padNx + i])));
+    r[t] = v;
+    if (!finite_t(m) || !finite_t(v)) atomicOr(flag, 1u);
+}

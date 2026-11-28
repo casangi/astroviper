@@ -397,6 +397,7 @@ py::object take_device_stats() {
     r["pass_s"] = s.pass_s;
     r["upload_bytes"] = s.upload_bytes;
     r["download_bytes"] = s.download_bytes;
+    r["lazy_sums"] = s.lazy_sums;
     return r;
 }
 
@@ -685,8 +686,9 @@ py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, c
     const int iny = plane_side(ny, "_stage2_sizes"), inx = plane_side(nx, "_stage2_sizes");
     const std::vector<aspdev::Pass> passes = passes_of(names, "_stage2_sizes");
     if (row_blocks < 0) throw std::invalid_argument("_stage2_sizes: row_blocks is negative");
-    const aspdev::Stage2Sizes z =
-        aspdev::stage2_sizes(inx, iny, passes, aspdev::RowLimits{shared_bytes, row_blocks, row_blocks});
+    const aspdev::Stage2Sizes z = aspdev::stage2_sizes(inx, iny, passes, aspdev::RowLimits{shared_bytes, row_blocks,
+                                                                                          row_blocks},
+                                                       static_cast<int>(dt.itemsize()));
     py::dict buffers, grids, supported, reasons;
     if (z.model) buffers["model"] = z.model;
     if (z.psfXfr) buffers["psf_xfr"] = z.psfXfr;
@@ -695,7 +697,7 @@ py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, c
     for (std::size_t p = 0; p < aspdev::kPassCount; ++p) {
         const auto pass = static_cast<aspdev::Pass>(p);
         const char* name = aspdev::kPassNames[p];
-        const bool padded = pass == aspdev::Pass::kPsf;
+        const bool padded = aspdev::padded_pass(pass);
         grids[name] = py::make_tuple(padded ? aspdev::padded_size(iny) : iny, padded ? aspdev::padded_size(inx) : inx);
         std::string why;
         supported[name] = aspdev::pass_grid_supported(pass, inx, iny, &why);
@@ -716,7 +718,11 @@ aspdev::ExecSlot exec_slot(const HeldSlot& held, aspdev::Transfers& moved) {
     if (made != cudadrv::kSuccess)
         throw aspdev::DeviceFailure("asp device: cuCtxSetCurrent failed: " + t.driver->error_name(made));
     const aspdev::Slot& s = t.slots.at(static_cast<std::size_t>(held.slot()));
-    return aspdev::ExecSlot{t.driver, s.stream, &t.passKernels, s.stage2, &moved};
+    aspdev::ExecSlot e{t.driver, s.stream, &t.passKernels, s.stage2, &moved};
+    e.residual = s.residual;
+    e.residualBytes = s.residualBytes;
+    e.result = s.result;
+    return e;
 }
 
 py::dict exec_info(const aspdev::ExecInfo& info) {
@@ -797,6 +803,25 @@ private:
     aspdev::Placement saved_;
 };
 
+py::array_t<double> doubles(const std::vector<double>& v) {
+    py::array_t<double> a(static_cast<py::ssize_t>(v.size()));
+    if (!v.empty()) std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(double));
+    return a;
+}
+
+py::array_t<std::int64_t> ints(const std::vector<int>& v) {
+    py::array_t<std::int64_t> a(static_cast<py::ssize_t>(v.size()));
+    for (std::size_t k = 0; k < v.size(); ++k) a.mutable_at(static_cast<py::ssize_t>(k)) = v[k];
+    return a;
+}
+
+py::dict pass_counts(const aspdev::DeviceStats& s) {
+    py::dict passes;
+    for (std::size_t q = 0; q < aspdev::kPassCount; ++q)
+        if (s.passes[q] > 0) passes[aspdev::kPassNames[q]] = s.passes[q];
+    return passes;
+}
+
 py::dict probe_arm(const aspdev::SetupProbe& p, py::ssize_t ny, py::ssize_t nx) {
     py::dict a;
     a["pad"] = py::make_tuple(p.padNy, p.padNx);
@@ -830,6 +855,13 @@ py::dict probe_arm(const aspdev::SetupProbe& p, py::ssize_t ny, py::ssize_t nx) 
     a["passes"] = passes;
     a["upload_bytes"] = p.stats.upload_bytes;
     a["download_bytes"] = p.stats.download_bytes;
+    a["noise"] = doubles(p.noise);
+    py::list samples;
+    for (const std::vector<double>& v : p.noiseSamples) samples.append(doubles(v));
+    a["noise_samples"] = samples;
+    a["maxima"] = doubles(p.maxima);
+    a["pos_i"] = ints(p.posI);
+    a["pos_j"] = ints(p.posJ);
     return a;
 }
 
@@ -847,6 +879,109 @@ aspdev::ProbeOptions probe_options(const py::object& options) {
     }
     aspclean_fast::check_controls(o.psfWidth, o.largestScale, -1, 1, o.minMaskCoverage);
     return o;
+}
+
+// The placement of the check's device arm: "all", a pass, or a list of passes, each from 0 pixels.
+aspdev::Placement check_placement(const py::object& passes, const char* entry) {
+    std::vector<std::string> names;
+    if (py::isinstance<py::str>(passes)) {
+        const std::string name = py::cast<std::string>(passes);
+        if (name == "all")
+            names.assign(aspdev::kPassNames.begin(), aspdev::kPassNames.end());
+        else
+            names.push_back(name);
+    } else {
+        names = py::cast<std::vector<std::string>>(passes);
+    }
+    aspdev::Placement placement;
+    for (const aspdev::Pass p : passes_of(names, entry)) placement.least[aspdev::pass_slot_index(p)] = 0;
+    return placement;
+}
+
+py::dict update_arm(const aspdev::UpdateProbe& p, const py::dtype& dt, py::ssize_t ny, py::ssize_t nx) {
+    py::dict a;
+    a["peak"] = doubles(p.peak);
+    a["peak_signed"] = doubles(p.peakSigned);
+    a["sum"] = doubles(p.sum);
+    a["radius"] = doubles(p.radius);
+    const py::ssize_t k = static_cast<py::ssize_t>(p.maxima.size());
+    const py::ssize_t S = k > 0 ? static_cast<py::ssize_t>(p.maxima[0].size()) : 0;
+    py::array_t<double> maxima({k, S});
+    py::array_t<std::int64_t> posI({k, S}), posJ({k, S});
+    for (py::ssize_t c = 0; c < k; ++c)
+        for (py::ssize_t s = 0; s < S; ++s) {
+            maxima.mutable_at(c, s) = p.maxima[static_cast<std::size_t>(c)][static_cast<std::size_t>(s)];
+            posI.mutable_at(c, s) = p.posI[static_cast<std::size_t>(c)][static_cast<std::size_t>(s)];
+            posJ.mutable_at(c, s) = p.posJ[static_cast<std::size_t>(c)][static_cast<std::size_t>(s)];
+        }
+    a["maxima"] = maxima;
+    a["pos_i"] = posI;
+    a["pos_j"] = posJ;
+    a["device_at_end"] = p.deviceAtEnd;
+    a["bbox_sum"] = p.bboxSum;
+    py::array residual(dt, {ny, nx}), model(dt, {ny, nx});
+    std::memcpy(residual.mutable_data(), p.residual.data(), p.residual.size());
+    std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
+    a["residual"] = residual;
+    a["model"] = model;
+    a["passes"] = pass_counts(p.stats);
+    a["upload_bytes"] = p.stats.upload_bytes;
+    a["download_bytes"] = p.stats.download_bytes;
+    a["lazy_sums"] = p.stats.lazy_sums;
+    return a;
+}
+
+template <typename T>
+py::dict update_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                        const py::object& mask, const aspdev::ProbeOptions& o,
+                        const std::vector<std::array<double, 4>>& components) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_update_check"), iny = plane_side(ny, "_update_check");
+    for (const std::array<double, 4>& c : components)
+        if (!(c[0] >= 0 && c[0] < inx && c[1] >= 0 && c[1] < iny && c[2] >= 0.4 && std::isfinite(c[3])))
+            throw std::invalid_argument("_update_check: a component is (posI, posJ, scale >= 0.4, factor) on the plane");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::UpdateProbe host =
+        aspclean_fast::probe_update<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr, components);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::UpdateProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_update<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table,
+                                                components);
+    }
+    const py::dtype dt = py::dtype::of<T>();
+    py::dict r;
+    r["host"] = update_arm(host, dt, ny, nx);
+    r["device"] = update_arm(device, dt, ny, nx);
+    return r;
+}
+
+// The update probe of one plane on the host and with `passes` on the device (T16: the scale update, its measure, the
+// search after it, the lazy bounding-box sum); components: (posI, posJ, scale, factor) rows.
+py::dict update_check(const py::object& passes, const py::array& residual, const py::array& psf,
+                      const py::object& mask, const py::object& options,
+                      const std::vector<std::array<double, 4>>& components) {
+    const aspdev::Placement placement = check_placement(passes, "_update_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return update_check_t<float>(placement, residual, psf, mask, o, components);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return update_check_t<double>(placement, residual, psf, mask, o, components);
+    throw std::invalid_argument("residual must be float32 or float64");
 }
 
 template <typename T>
@@ -885,18 +1020,7 @@ py::dict pass_check_t(const aspdev::Placement& placement, const py::array& resid
 // passes: "all", a pass, or a list of passes: placed on the device (from 0 pixels) in the device arm only.
 py::dict pass_check(const py::object& passes, const py::array& residual, const py::array& psf, const py::object& mask,
                     const py::object& options) {
-    std::vector<std::string> names;
-    if (py::isinstance<py::str>(passes)) {
-        const std::string name = py::cast<std::string>(passes);
-        if (name == "all")
-            names.assign(aspdev::kPassNames.begin(), aspdev::kPassNames.end());
-        else
-            names.push_back(name);
-    } else {
-        names = py::cast<std::vector<std::string>>(passes);
-    }
-    aspdev::Placement placement;
-    for (const aspdev::Pass p : passes_of(names, "_pass_check")) placement.least[aspdev::pass_slot_index(p)] = 0;
+    const aspdev::Placement placement = check_placement(passes, "_pass_check");
     const aspdev::ProbeOptions o = probe_options(options);
     if (residual.dtype().equal(py::dtype::of<float>())) return pass_check_t<float>(placement, residual, psf, mask, o);
     if (residual.dtype().equal(py::dtype::of<double>())) return pass_check_t<double>(placement, residual, psf, mask, o);
@@ -1738,5 +1862,14 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "host copies, the passes run and the bytes moved.",
           py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
           py::arg("options") = py::none());
+    m.def("_update_check", &device_check::update_check,
+          "Tests (T16): one fast cleaner's setup and then, per component (posI, posJ, scale >= 0.4, factor), "
+          "aspclean's scale update, its peakResidualMasked and a search of every initial scale, with every pass on "
+          "the host and with `passes` (as _pass_check's) on the device; then the exact bounding-box sum and the "
+          "residual and model at the end: a dict \"host\" and \"device\" of the values (peak, peak_signed, sum, "
+          "radius, maxima, pos_i, pos_j per component; device_at_end, bbox_sum, residual, model), the passes run, "
+          "the bytes moved and the lazy sums made.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none(), py::arg("components") = std::vector<std::array<double, 4>>{});
 #endif
 }

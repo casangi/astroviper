@@ -394,6 +394,7 @@ struct StepWords {
     std::int64_t pad;
 };
 static_assert(sizeof(StepWords) == kResultBytes, "StepWords is asp_exact.cu's StepOut");
+static_assert(offsetof(StepWords, acc) == kStepFlagWordOffset, "a pass's flag word is the step's acc");
 
 // The scale-0 mask box of a plane, inclusive (the fast's Box).
 struct BoxIndex {
@@ -487,8 +488,10 @@ struct DeviceStats {
     std::array<std::int64_t, kPassCount> passes{};  // stage 2: the device passes run, by pass
     double pass_s = 0.0;                            // their seconds, transfers included
     std::int64_t upload_bytes = 0, download_bytes = 0;  // every copy to and from the device
+    std::int64_t lazy_sums = 0;  // the bounding-box sums of squares made exact at their readers (DESIGN §6.2)
 
     void add(const DeviceStats& o) {
+        lazy_sums += o.lazy_sums;
         planes += o.planes; runs += o.runs; iterations += o.iterations; snapshots += o.snapshots;
         replays += o.replays; uncertain += o.uncertain; nonfinite += o.nonfinite;
         device_failure += o.device_failure; fp_state += o.fp_state;
@@ -677,7 +680,40 @@ public:
     // steps 3 and 4): two launches, a copy of kResultBytes to page-locked
     // memory and a wait for the stream.
     StepResult step(int posI, int posJ, double sf) {
-        const Overlap o = point_overlap(nx_, ny_, posI, posJ);
+        return launch_step(point_overlap(nx_, ny_, posI, posJ), sf, true);
+    }
+
+    // The box's extrema and sum of squares of the residual the device holds, which nothing changes here: a step
+    // without an overlap (stage 2: the peakResidualMasked of a residual that a device pass wrote, DESIGN §6.2). A flag
+    // word that the pass set reports NonFinite.
+    StepResult measure() { return launch_step(Overlap{0, 0, 0, 0, 0, 0}, 0.0, false); }
+
+    // A device pass wrote the residual (whose device copy it read: valid): the host copy is stale.
+    void device_wrote_residual() {
+        if (!residualDevice_) throw DeviceFailure("asp device: a pass wrote a residual the device did not hold");
+        residualHost_ = false;
+    }
+
+    // The rows [j0, j1) of the residual the device holds (j1 - j0 rows of nx values) into `dst`.
+    void download_rows(T* dst, int j0, int j1) {
+        if (!residualDevice_ || j0 < 0 || j1 > ny_ || j1 < j0)
+            throw DeviceFailure("asp device: rows of a residual the device does not hold");
+        const std::size_t row = sizeof(T) * static_cast<std::size_t>(nx_);
+        const std::size_t bytes = row * static_cast<std::size_t>(j1 - j0);
+        if (bytes == 0) return;
+        check(table_.driver->memcpy_dtoh_async(dst, slot_.residual + row * static_cast<std::size_t>(j0), bytes,
+                                               slot_.stream),
+              "cuMemcpyDtoHAsync (the residual's rows)");
+        if (transfers_ != nullptr) transfers_->download += static_cast<std::int64_t>(bytes);
+        sync("the residual's rows' download");
+    }
+
+    // Whether the device's copy of the residual (of the model) is valid; the host's copy of the model.
+    bool residual_on_device() const { return residualDevice_; }
+    bool model_on_host() const { return modelHost_; }
+
+private:
+    StepResult launch_step(const Overlap& o, double sf, bool update) {
         int r0 = box_.j0, r1 = box_.j1 + 1;
         if (o.i1 > o.i0 && o.j1 > o.j0) {
             r0 = std::min(r0, o.j0);
@@ -702,7 +738,7 @@ public:
         check(d.memcpy_dtoh_async(slot_.pinned, slot_.result, kResultBytes, slot_.stream),
               "cuMemcpyDtoHAsync (the step result)");
         if (transfers_ != nullptr) transfers_->download += static_cast<std::int64_t>(kResultBytes);
-        residualHost_ = false;  // the device wrote the residual
+        if (update) residualHost_ = false;  // the device wrote the residual
         sync("the device step");
         StepWords w;
         std::memcpy(&w, slot_.pinned, sizeof w);
@@ -719,6 +755,7 @@ public:
         return result;
     }
 
+public:
     // Moves the residual back into the host buffer `residual` (nx * ny values)
     // when the host copy is stale; both copies are valid after it.
     void leave(T* residual) {
@@ -983,6 +1020,60 @@ public:
         if (link_) link_->host_wrote(residual, model);
     }
 
+    // Stage 2's passes on the residual (DESIGN §6.2). resident(): the residual's device copy made valid for a pass on
+    // the plane's slot (the link made and entered, DeviceLink::enter: the PSF and the box mask at the plane's first
+    // entry, the residual when its device copy is stale), with no snapshot (a pass that only reads writes nothing) and
+    // not counted as a run; false, as at enter(), when the slot or the box mask cannot take the plane, which then
+    // stays on the host for good.
+    bool resident(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey) {
+        if (!active() || !acquire()) return false;
+        if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
+        const auto t0 = Clock::now();
+        const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
+        mine_.upload_s += seconds(t0);
+        if (!entered) {
+            eligible_ = false;
+            release();
+            return false;
+        }
+        return true;
+    }
+    // The measure of the residual a device pass wrote (DeviceLink::measure), its radius scaled as a step's
+    // (UNCERTAIN); not a device step (neither counted nor seen by the step knobs).
+    StepResult measure() {
+        const auto t0 = Clock::now();
+        StepResult r = link_->measure();
+        mine_.step_s += seconds(t0);
+        r.sum.radius *= table_->knobs.radius_scale;
+        return r;
+    }
+    // A device pass wrote the residual and/or the model: their host copies are stale (the poison fills each host
+    // copy that was valid, as at a device step).
+    void device_wrote(bool residual, bool model) {
+        const bool poison = table_->knobs.poison;
+        if (residual) {
+            const bool wasValid = !link_->on_device();
+            link_->device_wrote_residual();
+            if (poison && wasValid) std::fill_n(residual_, n_, std::numeric_limits<T>::quiet_NaN());
+        }
+        if (model) {
+            const bool wasValid = link_->model_on_host();
+            link_->device_wrote_model();
+            if (poison && wasValid) std::fill_n(model_, n_, std::numeric_limits<T>::quiet_NaN());
+        }
+    }
+    // The model's copies (DeviceLink): its device copy made valid (false: the slot has no model buffer), its host copy.
+    bool ensure_device_model() { return link_ && link_->ensure_device_model(model_); }
+    void ensure_host_model() {
+        if (link_) link_->ensure_host_model(model_);
+    }
+    // The rows [j0, j1) of the residual the device holds, into `rows`.
+    void residual_rows(int j0, int j1, std::vector<T>& rows) {
+        rows.resize(static_cast<std::size_t>(std::max(nx_, 0)) * static_cast<std::size_t>(std::max(j1 - j0, 0)));
+        link_->download_rows(rows.data(), j0, j1);
+    }
+    void lazy_sum() { ++mine_.lazy_sums; }  // a bounding-box sum made exact at its reader (counted)
+
     // Whether the table places `pass` on the device for a grid of `pixels` pixels and the plane may still use it.
     bool places(Pass pass, double pixels) const { return active() && table_->placement.device(pass, pixels); }
 
@@ -1007,7 +1098,11 @@ public:
     ExecSlot exec_slot() {
         if (slot_ < 0) throw DeviceFailure("asp device: the plane holds no slot");
         const Slot& s = table_->slots.at(static_cast<std::size_t>(slot_));
-        return ExecSlot{table_->driver, s.stream, &table_->passKernels, s.stage2, &transfers_};
+        ExecSlot e{table_->driver, s.stream, &table_->passKernels, s.stage2, &transfers_};
+        e.residual = s.residual;
+        e.residualBytes = s.residualBytes;
+        e.result = s.result;
+        return e;
     }
 
     // The plane's counts so far, the bytes moved among them.
@@ -1085,6 +1180,22 @@ struct SetupProbe {
     std::vector<std::complex<double>> psfXfr;        // [padNy][padNx/2 + 1]
     std::vector<std::vector<double>> masks;          // per scale, [ny][nx]
     std::vector<std::array<int, 4>> boxes;           // per scale (i0, j0, i1, j1)
+    std::vector<double> noise;                       // noiseScale_ (empty: the setup estimated none)
+    std::vector<std::vector<double>> noiseSamples;   // per scale, the samples before their medians
+    std::vector<double> maxima;                      // the setup's search: per scale, its extreme and position
+    std::vector<int> posI, posJ;
+    DeviceStats stats;
+};
+
+// The update probe of the dev module's _update_check (tests): per component, peakResidualMasked's values after its
+// scale update and a search of every initial scale; then the exact bounding-box sum and the plane's arrays (bytes).
+struct UpdateProbe {
+    std::vector<double> peak, peakSigned, sum, radius;
+    std::vector<std::vector<double>> maxima;
+    std::vector<std::vector<int>> posI, posJ;
+    bool deviceAtEnd = false;  // the device held the residual (its host copy stale) after the last component
+    double bboxSum = 0.0;
+    std::vector<unsigned char> residual, model;
     DeviceStats stats;
 };
 
@@ -1105,5 +1216,10 @@ namespace aspclean_fast {
 template <typename T>
 aspdev::SetupProbe probe_setup(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
                                const aspdev::ProbeOptions& options, std::shared_ptr<aspdev::DeviceTable> table);
+// components: (posI, posJ, scale, factor) each, a scale >= 0.4.
+template <typename T>
+aspdev::UpdateProbe probe_update(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
+                                 const aspdev::ProbeOptions& options, std::shared_ptr<aspdev::DeviceTable> table,
+                                 const std::vector<std::array<double, 4>>& components);
 
 }  // namespace aspclean_fast
