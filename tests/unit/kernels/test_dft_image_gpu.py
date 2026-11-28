@@ -2869,3 +2869,25 @@ def test_the_trace_line_of_each_path(request, fast, monkeypatch, tmp_path, kind)
         assert record["path"] == "routed" and record["reason"] == kind
         assert record["cpu_path"] == "I"
         assert not (GPU_FIELDS - {"cpu_path"}) & set(record)
+
+
+def test_init_s_is_the_calls_own_first_use(device, fast, monkeypatch):
+    """A "gpu" line's ``init_s`` is the seconds the call itself spent on first
+    use, opening the device and its kernels' compile or load, as hogbom=gpu
+    and fft=gpu report it, not the process's CUDA start on every line (review
+    round 2, H3): the device's ``init_s`` (set to 1e6 s here) is in no line,
+    and a slow open is in its call's."""
+    monkeypatch.setattr(device, "init_s", 1.0e6)
+    reports = _traced(monkeypatch)
+    cases.case("complex64_mixed").run(gpu.bind("dft_image", gpu_min_size=0))
+    opened = _runtime.require_device
+
+    def slow():
+        time.sleep(0.05)
+        return opened()
+
+    monkeypatch.setattr(_runtime, "require_device", slow)
+    cases.case("complex64_mixed").run(gpu.bind("dft_image", gpu_min_size=0))
+    first, second = (fields["init_s"] for path, fields in reports)
+    assert [path for path, _ in reports] == ["gpu", "gpu"]
+    assert 0.0 <= first < 1.0e6 and 0.05 <= second < 1.0e6

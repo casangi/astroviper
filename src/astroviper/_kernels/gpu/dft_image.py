@@ -66,9 +66,12 @@ Paths (the trace line of each call, ``report_path("dft_image", path, ...)``)
 -------------------------------------------------------------------------
 ``"gpu"``
     The GPU ran the call (with ``mode``, ``variant``, ``samples``, ``pixels``,
-    ``planes``, ``chains``, ``bands``, ``launches``, ``init_s``,
-    ``device_s``, ``host_s``, ``cpu_rows``, ``cpu_s``, ``cpu_path``: the
-    path of its CPU band, or None without one, and ``device_bytes``).
+    ``planes``, ``chains``, ``bands``, ``launches``, ``init_s``: the seconds
+    the call spent on first use, opening the device (CuPy's import and the
+    CUDA context, the process's first GPU call) and compiling or loading its
+    kernels, about 0 for a later call, ``device_s``, ``host_s``,
+    ``cpu_rows``, ``cpu_s``, ``cpu_path``: the path of its CPU band, or None
+    without one, and ``device_bytes``).
 ``"routed"``
     IR ran it on the CPU, ``reason`` ``"floor"``, ``"fill"``, ``"fit"``,
     ``"device_busy"`` (another call held the device: ``_runtime.claim``) or
@@ -770,11 +773,13 @@ def _call(entry, options, args, kwargs):
     call = _named(entry, args, kwargs)
     reason = _route(fast, call, info, options)
     if reason is None:
+        t0 = time.perf_counter()
         device = _runtime.require_device()
+        open_s = time.perf_counter() - t0  # the process's first call opens it
         try:
             with _runtime.claim(device, KERNEL) as held:
                 reason = (
-                    _gpu(device, fast, call, info, options, args, kwargs)
+                    _gpu(device, fast, call, info, options, args, kwargs, open_s)
                     if held
                     else _runtime.DEVICE_BUSY
                 )
@@ -1005,7 +1010,7 @@ class _Run:
             chains=[],
             bands=len(self.bands),
             launches=0,
-            init_s=device.init_s,
+            init_s=0.0,  # _gpu's: the call's own first use of the device
             device_s=0.0,
             host_s=0.0,
             cpu_rows=self.n_l - self.r_gpu,
@@ -1246,12 +1251,15 @@ def _write(target, pol_map, chain_of, sums, n, band_rows):
                         part += term.astype(part.dtype, copy=False)
 
 
-def _gpu(device, fast, call, info, options, args, kwargs):
+def _gpu(device, fast, call, info, options, args, kwargs, open_s=0.0):
     """Run the call on the GPU, holding the device: None, or the reason the
     CPU runs it, nothing written: ``"fit"`` when it does not fit the device
     memory it may use, ``"resources"`` when the fast imager declines to store
     its samples (``_pack`` returns None: an allocation failed after
-    ``decide`` took the call)."""
+    ``decide`` took the call). ``open_s``: the seconds the call took to open
+    the device (:func:`_runtime.require_device`; about 0 but for the
+    process's first GPU call), its trace's ``init_s`` with its kernels'
+    compile or load."""
     stats = {}
     cp = device.cp
     run = None
@@ -1293,7 +1301,7 @@ def _gpu(device, fast, call, info, options, args, kwargs):
     finally:
         device.pool.free_all_blocks()
         if report:
-            stats["init_s"] = stats.get("init_s", 0.0) + stats.pop("module_s", 0.0)
+            stats["init_s"] = open_s + stats.pop("module_s", 0.0)
             report_path(KERNEL, GPU, **stats)
     return None
 
