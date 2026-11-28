@@ -16,11 +16,14 @@ divided by the pixel count), skipped where long double is double.
 * Contract: the result's dtype, shape and C order, real inputs and
   ``complex_dtype``; without ``overwrite_input`` the input is kept, with it the
   result is in the input's buffer; the thread count and the backend change no
-  bit.
+  bit; inputs at every offset below their alignment (Dask's frames) run on the
+  GPU with the aligned call's bits, and the bytes around them are untouched.
 * Paths: the calls the GPU entries do not take run the reference (its results,
   exceptions and input changes; ``declined``); planes below the floor or with
   an axis of one pixel, and calls that do not fit in their
-  ``gpu_memory_limit``, run the reference (``routed``); the trace names each
+  ``gpu_memory_limit`` (their buffers and the work area of their cuFFT plan,
+  sized before the plan is made and counted once), run the reference
+  (``routed``); the trace names each
   call's path and a GPU call's times; the options are validated; the FFT
   module's own callers run the GPU entries when their ``kernels`` selects
   them, and feather.py holds the module's own functions.
@@ -295,6 +298,58 @@ def test_overwrite_input_puts_the_result_in_the_inputs_buffer(gpu, entry, shape)
     original = image.copy()
     result = GPU[entry](image, overwrite_input=True)
     assert result.dtype == np.complex128 and image.tobytes() == original.tobytes()
+
+
+#: The complex dtype of each input dtype's precision.
+_PRECISION = {
+    np.dtype(np.float32): np.complex64,
+    np.dtype(np.float64): np.complex128,
+    np.dtype(np.complex64): np.complex64,
+    np.dtype(np.complex128): np.complex128,
+}
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128, np.float32, np.float64])
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("shape", [(18, 24), (2, 17, 23)], ids=str)
+def test_unaligned_inputs_run_on_the_gpu(
+    gpu, paths, unaligned_array, entry, dtype, overwrite, shape
+):
+    """Inputs at every offset below their dtype's alignment, as Dask hands a
+    worker its frames: the GPU runs them (path ``gpu``) with the bits of the
+    aligned call, which are within the FFT bound of the reference's (and of
+    the oracle); with ``overwrite_input`` and an input of the result's dtype
+    the result is in the input's buffer, otherwise the input is kept; the
+    bytes around the input (0xA5) are untouched. Even planes (the
+    checkerboard) and odd ones (the rolls)."""
+    x = _plane(shape, dtype, "random", seed=sum(shape) + 19)
+    complex_dtype = _PRECISION[x.dtype]
+    kwargs = {"overwrite_input": overwrite}
+    if entry == "fft_lm_to_uv":
+        kwargs["complex_dtype"] = complex_dtype
+    aligned = GPU[entry](x.copy(), **kwargs)
+    assert aligned.dtype == complex_dtype and paths[-1][0] == "gpu"
+    reference = REFERENCE[entry](x.copy(), **kwargs)
+    norm, element = _ratios(aligned, reference.astype(LONG))
+    assert norm.max() <= 2.0 and element.max() <= 2.0, (norm, element)
+    if AVAILABLE:
+        y = _oracle(x.astype(complex_dtype), entry == "ifft_uv_to_lm")
+        assert max(r.max() for r in _ratios(aligned, y)) <= 1.0
+    in_place = overwrite and x.dtype == complex_dtype
+    for offset in range(1, x.dtype.alignment):
+        unaligned = unaligned_array(x, offset)
+        assert not unaligned.flags.aligned
+        runs = len(gpu)
+        result = GPU[entry](unaligned, **kwargs)
+        assert len(gpu) == runs + 1 and paths[-1][0] == "gpu", offset
+        assert result.dtype == complex_dtype and result.tobytes() == aligned.tobytes()
+        assert np.shares_memory(result, unaligned) == in_place, offset
+        if not in_place:
+            assert unaligned.tobytes() == x.tobytes(), offset
+        backing = unaligned.base
+        assert backing[:offset] == bytearray([0xA5]) * offset, offset
+        assert backing[-1] == 0xA5, offset
 
 
 @pytest.mark.parametrize("entry", ENTRIES)

@@ -411,6 +411,40 @@ def test_misaligned_arrays_run_on_the_gpu(gpu, entry):
     _assert_same(expected, (result, residual, model))
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_each_unaligned_array_runs_on_the_gpu(gpu, entry, dtype, unaligned_array):
+    """Each array of a masked call (the residual, PSF and model cubes, the
+    thresholds and the budgets; the mask, a bool, cannot be misaligned) at
+    every offset below its dtype's alignment, one array at a time, as Dask
+    hands a worker its frames: the GPU runs the call and gives the
+    reference's bits, and the bytes around the array (0xA5) are untouched."""
+    case = _case(40, 44, dtype, planes=(1, 2, 1), niter=30, seed=66)
+    assert case["kwargs"]["mask_cube"] is not None
+    expected = _run(REFERENCE[entry], case)
+    arrays = {
+        "residual_cube": case["residual"],
+        "psf_cube": case["psf"],
+        "model_cube": case["model"],
+        "threshold_per_cycle": case["kwargs"]["threshold_per_cycle"],
+        "max_iter_per_cycle_updated": case["kwargs"]["max_iter_per_cycle_updated"],
+    }
+    for name, value in arrays.items():
+        for offset in range(1, value.dtype.alignment):
+            trial = {k: v.copy() for k, v in arrays.items()}
+            trial[name] = unaligned_array(value, offset)
+            assert not trial[name].flags.aligned
+            runs = len(gpu)
+            result = GPU[entry](**(case["kwargs"] | trial))
+            assert len(gpu) == runs + 1, (name, offset)
+            _assert_same(
+                expected, (result, trial["residual_cube"], trial["model_cube"])
+            )
+            backing = trial[name].base
+            assert backing[:offset] == bytearray([0xA5]) * offset, (name, offset)
+            assert backing[-1] == 0xA5, (name, offset)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
