@@ -173,13 +173,23 @@ planes with samples in order, each in blocks of rows x channels: those
 written hold the reference's bytes, the later ones are untouched), and a
 note that says so and what the CPU's share wrote.
 
-Memory (GD4 §8). Device: the call's largest band of kept pixels (their l,
-m, n - 1 and values, twice: the band being computed and the next one) and
-its largest block of samples (u, v, w) and sums, checked before anything is
-written; the pool's cached blocks are freed at the end of every call, and
-an exception that a caller keeps holds no device memory. Host: two bands
-with their temporaries and a block's samples, independent of the number of
-planes.
+Memory (GD4 §8; B f the kept pixels of a band, at most 2^19 pixels or one
+image row, c = 2 for complex chains else 1, NC the chains, S a block's
+samples). Device: the call's largest band of kept pixels (their l, m, n - 1
+and values, 8 (3 + c NC) B f bytes, twice: the band being computed and the
+next one) and its largest block of samples (u, v, w) and sums, (24 + 16 NC)
+S bytes, checked before anything is written; the pool's cached blocks are
+freed at the end of every call, and an exception that a caller keeps holds
+no device memory. Host, independent of the number of planes: two bands with
+their temporaries and a block's samples (GD4 §8's H, which tracemalloc
+sees); the two pinned upload buffers, 8 (3 + c NC) B f bytes each at the
+call's largest band, allocated outside CuPy's pinned memory pool and kept
+between calls, each as large as the largest that a call of the process has
+needed, at most 2^19 x 88 bytes (:data:`_PINNED_KEEP`: 92 MB for both; a
+call that needs more, with image rows wider than 2^19 pixels, has buffers of
+its own, freed at its end); and, while a CPU share runs, dft=fast's own
+peak memory for the share's rows (its decision and path B, C++ allocations,
+which tracemalloc does not see).
 """
 
 import functools
@@ -1113,13 +1123,72 @@ def _wait(event):
         time.sleep(_POLL_S)
 
 
+#: The pinned upload buffer that the process keeps between calls, at most,
+#: in bytes, for each of the two: a band of 2^19 kept pixels with four
+#: complex chains (8 (3 + 2 x 4) bytes a pixel).
+_PINNED_KEEP = _B_PX * 8 * (3 + 2 * _MAX_CHAINS)
+
+
+class _Pinned:
+    """The two pinned host buffers of the bands' uploads (GD4 §4.4), kept
+    between the calls of the process (a call uses them under the device
+    lock) and allocated outside CuPy's pinned memory pool, whose blocks are
+    other code's: each as large as the largest that a call has needed, up to
+    :data:`_PINNED_KEEP` bytes; a call that needs more has a buffer of its
+    own, freed once it is dropped."""
+
+    def __init__(self):
+        self.kept = [None, None]
+
+    def buffer(self, cp, k, values):
+        """Upload buffer ``k`` (0 or 1): pinned host memory of ``values``
+        float64 values."""
+        held = self.kept[k]
+        if held is not None and held.size >= values:
+            return held[:values]
+        keep = 8 * values <= _PINNED_KEEP
+        if keep:
+            self.kept[k] = held = None  # freed before the larger one is allocated
+        memory = cp.cuda.PinnedMemory(8 * values, cp.cuda.runtime.hostAllocPortable)
+        array = np.ndarray(
+            (values,), np.float64, buffer=cp.cuda.PinnedMemoryPointer(memory, 0)
+        )
+        if keep:
+            self.kept[k] = array
+        return array
+
+    def nbytes(self):
+        """The pinned bytes kept between calls."""
+        return sum(0 if a is None else a.nbytes for a in self.kept)
+
+    def drop(self):
+        """Free the kept buffers (after a call whose copies may not have
+        finished)."""
+        self.kept = [None, None]
+
+
+_pinned = _Pinned()
+
+
+def _settle(device):
+    """After a call that raised: wait for the work on the device's stream (a
+    copy from a kept pinned buffer may still run); when the device cannot (a
+    CUDA error), free the kept buffers instead of using them again."""
+    try:
+        device.stream.synchronize()
+    except device.errors:
+        _pinned.drop()
+
+
 class _Slot:
     """One of the two upload buffers of the bands (GD4 §4.4): pinned host
-    memory, device memory, and the event recorded after the launches of the
-    band that used them last."""
+    memory (:data:`_pinned`'s buffer ``k``) and device memory of ``values``
+    float64 values each, the call's largest band's (:func:`_footprint`),
+    allocated at the slot's first upload, and the event recorded after the
+    launches of the band that used them last."""
 
-    def __init__(self, cp):
-        self.cp = cp
+    def __init__(self, cp, k, values):
+        self.cp, self.k, self.values = cp, k, values
         self.host = self.device = self.event = None
 
     def upload(self, px, val, stream):
@@ -1131,11 +1200,9 @@ class _Slot:
             _wait(self.event)
             self.event = None
         size = px.size + val.size
-        if self.host is None or self.host.size < size:
-            self.host = self.device = None  # the old buffers back to the pools
-            memory = self.cp.cuda.alloc_pinned_memory(8 * size)
-            self.host = np.ndarray((size,), np.float64, buffer=memory)
-            self.device = self.cp.empty(size)
+        if self.host is None:  # once a call, at its largest band
+            self.host = _pinned.buffer(self.cp, self.k, self.values)
+            self.device = self.cp.empty(self.values)
         self.host[: px.size] = px.reshape(-1)
         self.host[px.size : size] = val.reshape(-1)
         self.device[:size].set(self.host[:size], stream=stream)
@@ -1154,29 +1221,36 @@ def _rounded(*sizes):
     return sum(-(-int(s) // unit) * unit for s in sizes)
 
 
-def _need(call, plan, chains, bands):
-    """The device bytes of the call's largest band and sample block (GD4 §8),
-    each allocation rounded as CuPy's pool rounds it: the two upload buffers
-    (:class:`_Slot`) of the largest band's kept pixels, 8 (3 + c NC) bytes a
-    pixel (its l, m and n - 1 and the values of its NC chains, c = 2 for
-    complex chains, else 1), and the largest block's samples (u, v and w, 24
-    bytes each) and sums (16 NC bytes each), c, NC and the blocks those of
-    each plane with samples: 2 B f (24 + 8 c NC) + (24 + 16 NC) S, B f the
-    kept pixels of a band and S = min(_S_BLK, a plane's samples)."""
+def _footprint(call, plan, chains, bands):
+    """``(need, values)``: the device bytes of the call's largest band and
+    sample block (GD4 §8), each allocation rounded as CuPy's pool rounds it,
+    and the values (float64) of an upload buffer, the largest band's.
+
+    The two upload buffers (:class:`_Slot`) hold the largest band's kept
+    pixels, 3 + c NC values (8 bytes each) a pixel (its l, m and n - 1 and
+    the values of its NC chains, c = 2 for complex chains, else 1), and a
+    block's samples (u, v and w, 24 bytes each) and sums (16 NC bytes each),
+    c, NC and the blocks those of each plane with samples: 2 B f (24 + 8 c
+    NC) + (24 + 16 NC) S, B f the kept pixels of a band and S = min(_S_BLK,
+    a plane's samples)."""
     m_chan = call.model.shape[1]
-    band = block = 0
+    values = block = 0
     for p, plane in zip(plan.planes, chains, strict=True):
-        values = call.model[p // m_chan, p % m_chan]
+        model = call.model[p // m_chan, p % m_chan]
         nc = len(plane.chains)
-        per_pixel = 8 * (3 + nc * (2 if plane.cplx else 1))
         kept = max(
-            (int(np.count_nonzero(_kept(values, plane, r0, r1))) for r0, r1 in bands),
+            (int(np.count_nonzero(_kept(model, plane, r0, r1))) for r0, r1 in bands),
             default=0,
         )
-        band = max(band, _rounded(per_pixel * kept))
+        values = max(values, kept * (3 + nc * (2 if plane.cplx else 1)))
         samples = min(_S_BLK, plan.samples[p])
         block = max(block, _rounded(24 * samples, 16 * nc * samples))
-    return 2 * band + block
+    return 2 * _rounded(8 * values) + block, values
+
+
+def _need(call, plan, chains, bands):
+    """The device bytes that :func:`_footprint` gives."""
+    return _footprint(call, plan, chains, bands)[0]
 
 
 def _available(device, limit):
@@ -1515,7 +1589,7 @@ class _Run:
         self.vis = call.vis.reshape(n_time * n_baseline, n_chan, n_pol)
         self.used = plan.used.reshape(-1)
         self.time_of_row = np.repeat(call.time_map, n_baseline)
-        self.slots = (_Slot(self.cp), _Slot(self.cp))
+        self.slots = ()  # the two upload buffers, once the call fits (_gpu)
         self.uploads = 0
         self.by_variant = {}  # samples per (cos/sin variant, EMU mask)
         self.position = 0  # the planes with samples begun (_fail_plane's count)
@@ -1545,7 +1619,9 @@ class _Run:
 
     def close(self):
         """The stats' variant (the one that ran the most samples, with its
-        mask), and every buffer back to its pool."""
+        mask), and every device buffer back to its pool (the pinned upload
+        buffers stay with :data:`_pinned`, or are freed when they are the
+        call's own)."""
         if self.by_variant:
             var, emu = max(self.by_variant, key=self.by_variant.get)
             self.stats["variant"] = f"g{var},emu{emu}"
@@ -1607,7 +1683,8 @@ class _Run:
         sample_rows, sample_chans = rows[k // n_chans], chans[k % n_chans]
         host_s = time.perf_counter() - t0
         t1 = time.perf_counter()
-        d_smp = cp.asarray(smp)
+        d_smp = cp.empty(smp.shape)  # set from pageable memory: no pinned staging
+        d_smp.set(smp, stream=self.stream)
         d_sums = cp.zeros((n, len(chains.chains), 2))
         grid = -(-n // _THREADS)
         estimate = TARGET_MS * 1e-3 * _R_EST * (self.device.sm_count / 82) / n
@@ -1738,10 +1815,11 @@ def _gpu(device, fast, call, plan, chains, options, args, kwargs):
     try:
         with cp.cuda.Device(device.id), device.stream:
             run = _Run(device, call, plan, chains, options, stats)
-            need = _need(call, plan, chains, run.bands)
+            need, values = _footprint(call, plan, chains, run.bands)
             if not _fits(device, options.limit, need):
                 return FIT
             stats["device_bytes"] = need
+            run.slots = (_Slot(cp, 0, values), _Slot(cp, 1, values))
             started = True
             share = _share(fast, device, call, plan, chains, options, stats)
             if share is None:
@@ -1750,6 +1828,7 @@ def _gpu(device, fast, call, plan, chains, options, args, kwargs):
                 _run_shared(device, run, share, call, plan, chains, options, stats)
     except BaseException as e:
         _runtime.clear_frames(e)  # a kept exception must not keep the buffers
+        _settle(device)
         error = e
         if isinstance(e, cp.cuda.memory.OutOfMemoryError):
             error = RuntimeError(f"dft=gpu: out of device memory: {e}")
@@ -1763,8 +1842,7 @@ def _gpu(device, fast, call, plan, chains, options, args, kwargs):
     finally:
         if run is not None:
             run.close()
-        device.pool.free_all_blocks()
-        cp.get_default_pinned_memory_pool().free_all_blocks()
+        device.pool.free_all_blocks()  # CuPy's pinned pool is not this module's
         if started:
             report_path(KERNEL, GPU, **stats)
     return None

@@ -205,6 +205,11 @@ Tests from 41 on (review round 1):
 45. The calibration: an unshared GPU call measures the GPU's factor; one
     wall moves a factor by at most 2, so that a CPU share slowed six times
     does not switch the share off; ``_split``'s reasons.
+46. The pinned upload buffers: allocated once per slot at the call's largest
+    band, outside CuPy's pinned memory pool (whose free blocks stay), kept
+    for the next call, and not kept above ``_PINNED_KEEP``. Test 32 runs at
+    ``_share="off"`` and at the default ``"auto"`` (sharing half the rows)
+    and counts the pinned buffers against 2 x 8 (3 + c NC) B f.
 """
 
 import ast
@@ -2886,7 +2891,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
         available = iter([(0, 0), (1 << 40, 0)])
         monkeypatch.setattr(gpu, "_available", lambda device, limit: next(available))
     else:
-        monkeypatch.setattr(gpu, "_need", lambda *args: 1 << 62)
+        monkeypatch.setattr(gpu, "_footprint", lambda *args: (1 << 62, 1))
     make = fc._given(fc.B_CASES["planes_and_maps"])
     path, fields, got = _ran(_on_device(), make, reports)
     assert reclaimed == [True]
@@ -2933,10 +2938,27 @@ def _memory_case():
     )
 
 
-def test_memory_within_the_bounds(device, reports, request):
+@pytest.mark.parametrize("share", ("off", "auto"))
+def test_memory_within_the_bounds(device, reports, request, monkeypatch, share):
+    """At ``_share="off"`` and at the default, ``"auto"``, whose rates are
+    patched so that it shares half the rows (the call is too small to share
+    at the estimates). Device: the GPU part's pool high-water mark (the share
+    uses no device memory). Host: tracemalloc's peak (NumPy's buffers and
+    Python's, in every thread; the share's own buffers are dft=fast's C++
+    allocations, which tracemalloc does not see: dft=fast's peak for those
+    rows) and the pinned upload buffers, which tracemalloc does not see
+    either: counted by the module (``_Pinned.nbytes``) against 2 x 8 (3 + c
+    NC) B f."""
     make = fc._given(_memory_case, threads=6)
-    function = _on_device(_share="off")
+    function = _on_device(_share=share) if share == "off" else _on_device()
+    if share == "auto":
+        monkeypatch.setattr(gpu, "_rates", lambda device, plan: (1e9, 1e9))
+        _rated(monkeypatch, device)
     fc._outcome(function, make)  # compiles the kernel, outside the measurement
+    pinned = gpu._Pinned()  # the measured call's pinned buffers alone
+    monkeypatch.setattr(gpu, "_pinned", pinned)
+    # the measured call's split at the patched rates (not at the warm call's walls)
+    monkeypatch.setattr(gpu, "_calibration", gpu._Calibration())
     args, kwargs = make()
     call, plan, chains, _ = _share_plan(lambda: (args, kwargs))
     hook = _high_water()
@@ -2950,13 +2972,15 @@ def test_memory_within_the_bounds(device, reports, request):
         tracemalloc.stop()
     ((_, path, fields),) = reports
     assert path == "gpu" and fields["samples"] == 3000 and fields["bands"] == 1
-    assert fields["chains"] == [2] and fields["cpu_rows"] == 0
+    assert fields["chains"] == [2]
+    assert fields["cpu_rows"] == (0 if share == "off" else 1500)
     # GD4 §8: B = min(2^19, n_l n_m), f the band's kept fraction, c = 1, NC = 2
     b, s, c, nc = 512 * 512, 3000, 1, 2
     kept = fields["pixels"]
     f = kept / b
     device_bound = 2 * kept * (24 + 8 * c * nc) + (24 + 16 * nc) * s
     host_bound = 2 * b * (1 + f * (104 + 16 * c * nc)) + 100 * s + 8 * min(2**21, 2 * b)
+    pinned_bound = 2 * 8 * (3 + c * nc) * b * f
     need = gpu._need(call, plan, chains, ((0, 512),))
     measured = {
         "device_high_water": hook.high,
@@ -2964,6 +2988,9 @@ def test_memory_within_the_bounds(device, reports, request):
         "device_gd4": device_bound,
         "host_peak": host_peak,
         "host_gd4": host_bound,
+        "pinned": pinned.nbytes(),
+        "pinned_bound": pinned_bound,
+        "cpu_rows": fields["cpu_rows"],
     }
     for key, value in measured.items():
         request.node.user_properties.append((key, value))  # in a junit XML
@@ -2971,6 +2998,70 @@ def test_memory_within_the_bounds(device, reports, request):
     # four allocations, each rounded up to 512 bytes by the pool
     assert 0 < hook.high <= need <= device_bound + 4 * 512, measured
     assert host_peak <= host_bound + 512, measured
+    # one band, one block: one upload buffer of the band's kept pixels
+    assert pinned.nbytes() == 8 * (3 + c * nc) * kept <= pinned_bound, measured
+
+
+# ---------------------------------------------------------------------------------------------- 46. upload buffers
+def _growing_bands():
+    """8 x 8 pixels, one polarization, the k-th image row with k + 1 non-zero
+    pixels: with one row a band, each band has more kept pixels than the one
+    before."""
+    call = fc._b_call(zlib.crc32(b"growing_bands"), n_l=8, n_m=8, m_pol=1, pol_map=(0,))
+    for row in range(8):
+        call["model"][0, 0, 0, row, row + 1 :] = 0.0
+    return call
+
+
+def test_the_upload_buffers_are_sized_once_and_kept(device, reports, monkeypatch):
+    """Eight bands of one row, each with more kept pixels than the one before:
+    the two pinned upload buffers are allocated once, at the largest band
+    (4 values a pixel: l, m, n - 1 and one real chain), outside CuPy's pinned
+    memory pool, whose free blocks (another user's) stay; a second call
+    allocates none (kept); a call whose buffers would exceed _PINNED_KEEP
+    keeps none."""
+    cp = device.cp
+    held = cp.cuda.alloc_pinned_memory(4096)  # another user's block, then freed
+    del held
+    pool = cp.get_default_pinned_memory_pool()
+    free = pool.n_free_blocks()
+    assert free >= 1
+    allocations = []
+
+    def spied(name):
+        real = getattr(cp.cuda, name)
+
+        def spy(size, *args):
+            allocations.append((name, size))
+            return real(size, *args)
+
+        return spy
+
+    for name in ("PinnedMemory", "alloc_pinned_memory"):
+        monkeypatch.setattr(cp.cuda, name, spied(name))
+    if hasattr(gpu, "_Pinned"):
+        monkeypatch.setattr(gpu, "_pinned", gpu._Pinned())
+    monkeypatch.setattr(gpu, "_B_PX", 8)  # one image row a band
+    make = fc._given(_growing_bands)
+    want = fc._outcome(reference, make)
+    path, fields, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and fields["bands"] == 8 and fields["pixels"] == 36
+    _check_same(got, want)
+    largest = 8 * 4 * 8  # bytes: 8 kept pixels x 4 values
+    assert allocations == [("PinnedMemory", largest)] * 2
+    assert pool.n_free_blocks() == free
+    path, fields, got = _ran(_on_device(_share="off"), make, reports)
+    assert allocations == [("PinnedMemory", largest)] * 2  # kept
+    assert gpu._pinned.nbytes() == 2 * largest
+    assert pool.n_free_blocks() == free  # nothing staged through the pool either
+    _check_same(got, want)
+    monkeypatch.setattr(gpu, "_pinned", gpu._Pinned())
+    monkeypatch.setattr(gpu, "_PINNED_KEEP", largest - 1)
+    path, fields, got = _ran(_on_device(_share="off"), make, reports)
+    assert allocations == [("PinnedMemory", largest)] * 4
+    assert gpu._pinned.nbytes() == 0  # the call's own, freed at its end
+    assert pool.n_free_blocks() == free
+    _check_same(got, want)
 
 
 # ---------------------------------------------------------------------------------------------- 33-34. concurrency
