@@ -2898,6 +2898,25 @@ def test_bad_option_values_raise_value_error_naming_the_option(option, value, me
             assert not vis.any()
 
 
+@pytest.mark.parametrize("option", ["isa", "_core", "_engine"])
+@pytest.mark.parametrize("value", [1, None, 2.5])
+def test_a_non_string_option_value_raises_type_error_from_the_extension(option, value):
+    """Review r1 H3, the documented behaviour: the extension's dft_predict and
+    decide take isa, _core and _engine as strings, so a value that is not one
+    fails pybind11's conversion with TypeError before anything is written;
+    bind checks the type itself and raises ValueError (as tested above)."""
+    from astroviper._kernels.fast import dft
+
+    call = _o_call("centred_48x64_other_cells", n_baseline=4, n_chan=1)
+    for function in (ext.dft_predict, ext.decide):
+        vis = call["vis_data"].copy()
+        with pytest.raises(TypeError, match="incompatible function arguments"):
+            function(*_o_args(call, vis), **{option: value})
+        assert not vis.any()
+    with pytest.raises(ValueError, match=f"^{re.escape(option)}={value!r}: expected "):
+        dft.bind("dft_predict", **{option: value})
+
+
 OPTION_KEYWORDS = [
     ("isa", "best"),
     ("_core", "auto"),

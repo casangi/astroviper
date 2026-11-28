@@ -11,7 +11,8 @@
 // which give the same bits; _engine "auto" (the engine rule: per plane, engine
 // O where its counting pass says so in a call with w != 0, else engine R, as
 // in every D-B2 call), "R" or "O" (that engine on every plane of path B). Any
-// other value of the three raises ValueError. _decision is a router's (L4,
+// other string value of the three raises ValueError, and a value that is not
+// a string TypeError (pybind11's conversion). _decision is a router's (L4,
 // L4b: decide, then dft_predict): None, or the decision that decide(...,
 // _keep=True) kept for the same arguments and options, whose engines and
 // counting passes path B takes instead of choosing and counting again (the
@@ -335,7 +336,8 @@ std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs,
 }
 
 // The call of dft_predict and decide with its options: they are parsed first, so that a bad
-// value raises ValueError (std::invalid_argument) whether or not the call declines.
+// string value raises ValueError (std::invalid_argument) whether or not the call declines (a
+// value that is not a string fails pybind11's conversion before this: TypeError).
 std::optional<Accepted> accept_with(const py::args& args, const py::kwargs& kwargs,
                                     const std::string& isa, const std::string& core,
                                     const std::string& engine) {
@@ -883,7 +885,8 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "decision that decide(..., _keep=True) returned for the same arguments and "
                "options, whose engines and counting passes path B then takes instead of "
                "counting again (the same bits); ValueError, before anything is written, for a "
-               "decision of other arguments. Another value of an option raises ValueError.",
+               "decision of other arguments. Another string value of an option raises ValueError, "
+               "and a value that is not a string TypeError.",
                py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto",
                py::arg("_decision") = py::none());
     module.def("decide", &decide,
@@ -896,7 +899,9 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "engine rule's or the _engine option's; the decision runs engine O's counting "
                "pass of every plane of path B with w != 0) or None (a plane without samples); () "
                "if it declines. With _keep=True: (path, engines, decision), decision a _Decision "
-               "for dft_predict's _decision (None where the call declines).",
+               "for dft_predict's _decision (None where the call declines). Another string value "
+               "of an option raises ValueError, and a value that is not a string (or a _keep "
+               "that is not a bool) TypeError.",
                py::arg("isa") = "best", py::arg("_core") = "auto", py::arg("_engine") = "auto",
                py::arg("_keep").noconvert() = false);
     module.def("cos_sin_turns", &cos_sin_turns,

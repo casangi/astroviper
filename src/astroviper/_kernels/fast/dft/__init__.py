@@ -97,8 +97,10 @@ the extension's (below).
 ``decide(*args, isa="best", _core="auto", _engine="auto", _keep=False,
 **kwargs)`` takes ``dft_predict``'s arguments and the extension's options and
 returns its decision, ``(path, engines)``, without writing anything (and
-without the GIL); it reports nothing to the switch, and raises only
-``ValueError`` for a bad value of an option:
+without the GIL); it reports nothing to the switch. A bad value of an option
+raises ``ValueError`` if it is a string and ``TypeError`` (pybind11's
+conversion) if it is not, before anything else (``bind`` checks the type
+itself: ``ValueError`` for both):
 
 * ``path`` is the path that the extension's ``dft_predict`` takes for the
   same arguments (``"S"``, ``"B"`` or ``"declined"``): its acceptance and
