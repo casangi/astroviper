@@ -43,7 +43,7 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
     _convert_primary_beam_to_reference_frequency,
     _mfs_channel_imaging_weight_sums,
 )
-from astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field import (
+from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (

@@ -684,7 +684,7 @@ def imaging_setup_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
         make_point_spread_function_continuum_single_field,
         make_point_spread_function_mvc_single_field,
     )

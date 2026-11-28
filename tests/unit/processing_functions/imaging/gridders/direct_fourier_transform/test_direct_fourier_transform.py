@@ -35,11 +35,9 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
     imaging_setup_single_field,
 )
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+    make_point_spread_function_continuum_single_field,
     make_point_spread_function_single_field,
     make_subtraction_point_spread_function_single_field,
-)
-from astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field import (
-    make_point_spread_function_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.make_undeconvolved_image_continuum import (
     make_undeconvolved_image_continuum_single_field,

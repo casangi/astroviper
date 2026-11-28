@@ -12,7 +12,7 @@ from astroviper.processing_functions.imaging import config_check
 @pytest.mark.parametrize("kind", ["continuum", "mvc"])
 def test_psf_rejects_invalid_configuration_before_reading_data(kind):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field"
+        "astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function"
     )
     function = getattr(module, f"make_point_spread_function_{kind}_single_field")
     with pytest.raises(ValueError, match="frequency_coords"):
@@ -24,7 +24,7 @@ def test_mfs_dft_dispatch_preserves_configuration_and_skips_kernel(
     monkeypatch, checked
 ):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.make_point_spread_function_continuum_single_field"
+        "astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function"
     )
     kernel = importlib.import_module(
         "astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term"
