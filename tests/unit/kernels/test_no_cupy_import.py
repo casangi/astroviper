@@ -124,7 +124,7 @@ print("RESULT", json.dumps({{"blocked": found, "cached": cached, "caught": caugh
 def _installed(relative):
     """Whether the extension module ``astroviper/<relative>`` is installed: its
     file, found without importing it (an import would import the reference
-    shims, and fix the process ISA, at collection)."""
+    shims at collection)."""
     package = Path(importlib.util.find_spec("astroviper").origin).parent
     suffixes = importlib.machinery.EXTENSION_SUFFIXES
     return any((package / (relative + suffix)).is_file() for suffix in suffixes)

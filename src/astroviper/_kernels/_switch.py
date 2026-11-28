@@ -413,7 +413,8 @@ def kernels_argument(text):
 
 
 def _check_trace_dir(trace_dir):
-    """Raise ``OSError`` unless a trace file can be created in ``trace_dir``."""
+    """Raise ``OSError`` unless a trace file can be created in ``trace_dir``,
+    which is made when it is missing."""
     os.makedirs(trace_dir, exist_ok=True)
     with tempfile.TemporaryFile(dir=trace_dir, prefix="kernels-check-"):
         pass
@@ -425,7 +426,8 @@ def check(kernels):
     Imports every selected implementation (with its options), runs its
     module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC,
     the CUDA headers, cuFFT for ``fft``; no device is touched) and checks that
-    a trace file can be created in ``trace``. ``config_check`` and
+    a trace file can be created in ``trace``, making the directory when it is
+    missing (as the first trace line would). ``config_check`` and
     ``python -m astroviper._kernels --check KERNELS`` call it.
 
     Returns

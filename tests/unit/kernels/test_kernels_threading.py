@@ -2,7 +2,7 @@
 
 An ``ast`` walk over ``src/astroviper`` (nothing is imported). ``CHAIN``
 lists every function on the way from a distributed application to a kernel
-call site (DESIGN 3.3). Names are resolved through the imports of each
+call site (the table below). Names are resolved through the imports of each
 function and module, and through the packages' re-exports, so a call by name,
 by attribute (``pf.imaging.image_cube_single_field``) or by an import alias is
 the same function. The tests check that:

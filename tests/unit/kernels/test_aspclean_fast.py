@@ -706,7 +706,7 @@ def test_float32_mask_at_the_search_threshold():
 
 
 def _mixed_model(shape, dtype, seed):
-    """A model as an imaging run passes it from its second major cycle on,
+    """A model as an imaging run passes it from its second imaging cycle on,
     with the values whose updates are easy to get wrong: -0, the smallest
     subnormals of both signs, and values."""
     rng = np.random.default_rng(seed)

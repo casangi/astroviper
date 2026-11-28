@@ -288,7 +288,8 @@ def check_kernels(kernels):
         A selected ``gpu`` implementation cannot find CuPy, NVRTC, the CUDA headers
         or cuFFT (no device is touched).
     OSError
-        The ``trace`` directory cannot be written.
+        The ``trace`` directory cannot be written (it is made when it is
+        missing, as the first trace line would make it).
     """
     if kernels is None:
         return
