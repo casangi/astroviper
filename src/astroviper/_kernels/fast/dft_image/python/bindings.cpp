@@ -417,11 +417,16 @@ py::str image_part_entry(const std::string& entry, const py::tuple& args, const 
 py::str image_knobs_entry(const std::string& entry, const py::tuple& args, const py::dict& kwargs,
                           const std::string& engine, i64 band_rows, i64 block, bool share_chains,
                           i64 c_tile, const std::string& core, const std::string& isa,
-                          const std::string& tables) {
+                          const std::string& tables, i64 units) {
     const Entry which = parse_entry(entry);
     const Engine selected = parse_engine(engine, true);
     Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
     knobs.xa_tables = parse_tables(tables);
+    if (units < 0 || units > dft_image_fast::kXaMaxUnitsPerWorker)
+        throw std::invalid_argument("units=" + std::to_string(units) +
+                                    ": expected 0 (the production rule) or 1 to 64 units per "
+                                    "worker");
+    knobs.xa_units = units;
     const Isa routines = parse_isa(isa);
     const auto [accepted, reason] = accept(which, args, kwargs);
     if (!accepted) return kDeclined;
@@ -499,12 +504,13 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
                py::arg("isa"));
     module.def("image", &image_knobs_entry,
                "image(entry, args, kwargs, engine, band_rows, block, share_chains, c_tile, core, "
-               "isa, tables='auto') -> path: the whole call as the entry runs it, its work cut "
-               "by the knobs (0 and 'auto': the production rule), with the same bits. Tests "
-               "only.",
+               "isa, tables='auto', units=0) -> path: the whole call as the entry runs it, its "
+               "work cut by the knobs (0 and 'auto': the production rule), with the same bits. "
+               "Tests only.",
                py::arg("entry"), py::arg("args"), py::arg("kwargs"), py::arg("engine"),
                py::arg("band_rows"), py::arg("block"), py::arg("share_chains"),
-               py::arg("c_tile"), py::arg("core"), py::arg("isa"), py::arg("tables") = "auto");
+               py::arg("c_tile"), py::arg("core"), py::arg("isa"), py::arg("tables") = "auto",
+               py::arg("units") = 0);
     module.def(
         "cos_sin_turns",
         [](py::array_t<double, py::array::c_style | py::array::forcecast> turns,

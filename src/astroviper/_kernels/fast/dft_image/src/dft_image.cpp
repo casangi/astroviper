@@ -887,17 +887,17 @@ std::vector<i64> xa_cuts(i64 n, i64 parts, i64 size) {
 
 // The production numbers of bands and tiles (FD 3.3.7): bands of at most
 // max_band row classes and tiles of at most kXaMaxTile column classes, then
-// narrowed until the planes with samples have at least 2 units per worker:
-// the larger of a band's and a tile's classes first (bands_first: the bands
-// first, as with shared tables, where a narrower band costs no table and a
-// narrower tile rebuilds every band's A panels once more), bands to no
-// fewer than 2 classes and tiles to no fewer than 3 (one panel of 6 GEMM
-// columns).
+// narrowed until the planes with samples have at least `units` units (2 per
+// worker; with shared tables, xa_units per worker): the larger of a band's
+// and a tile's classes first (bands_first: the bands first, as with shared
+// tables, where a narrower band costs no table and a narrower tile rebuilds
+// every band's A panels once more), bands to no fewer than 2 classes and
+// tiles to no fewer than 3 (one panel of 6 GEMM columns).
 std::pair<i64, i64> xa_split(i64 row_classes, i64 column_classes, i64 max_band, i64 planes,
-                             i64 workers, bool bands_first) {
+                             i64 units, bool bands_first) {
     const auto ceiling = [](i64 a, i64 b) { return (a + b - 1) / b; };
     i64 bands = ceiling(row_classes, max_band), tiles = ceiling(column_classes, kXaMaxTile);
-    while (planes * bands * tiles < 2 * workers) {
+    while (planes * bands * tiles < units) {
         const bool band_narrows = ceiling(row_classes, bands + 1) >= 2;
         const bool tile_narrows = ceiling(column_classes, tiles + 1) >= 3;
         const bool band_wider =
@@ -1124,10 +1124,14 @@ Path run_xa(const Call& call, const Part& part, const Knobs& knobs, const Kernel
             // shared tables: the plane's units on their own (planes in turn)
             shared = knobs.xa_tables == XaTables::shared ||
                      (knobs.xa_tables == XaTables::automatic && narrowed);
+            // shared tables: finer units, so that the dynamic loop balances
+            // workers of unequal speed (S2.6)
+            const i64 per_worker = knobs.xa_units > 0 ? knobs.xa_units : kXaSharedUnitsPerWorker;
             for (int attempt = 0; attempt < 2; ++attempt) {
                 const auto [bands, tiles] =
                     xa_split(row_classes, column_classes, band_limit,
-                             shared ? 1 : d.planes_with_samples, workers, shared);
+                             shared ? 1 : d.planes_with_samples,
+                             (shared ? per_worker : 2) * workers, shared);
                 const std::vector<i64> band_cuts = xa_cuts(row_classes, bands, knobs.xa_tile);
                 const std::vector<i64> tile_cuts = xa_cuts(column_classes, tiles, knobs.xa_tile);
                 max_band = max_tile = 0;

@@ -180,8 +180,9 @@ struct Knobs {
     // production rule (FD 3.3.7), bands of at most kXaMaxTile row classes
     // (fewer when a unit's GEMM rows would pass kXaMaxRows) and tiles of at
     // most kXaMaxTile column classes, narrowed, the larger of the two first,
-    // until the planes with samples have at least 2 units per worker (bands
-    // of at least 2 classes, tiles of at least 3).
+    // until the planes with samples have at least 2 units per worker (with
+    // shared tables: a plane, bands first, xa_units per worker; bands of at
+    // least 2 classes, tiles of at least 3).
     i64 xa_tile = 0;
     // Engine XA's Z part tables (FD 3.3.7): the production rule (automatic:
     // shared where the units were narrowed for the workers and the plane's C
@@ -189,6 +190,12 @@ struct Knobs {
     // or shared (once per (plane, block) for every class, the planes in
     // turn, each with its own units; one block a round, for the tests).
     XaTables xa_tables = XaTables::automatic;
+    // Engine XA's units per worker where its tables are shared: the bands
+    // narrowed until a plane has at least xa_units units per worker (1 ..
+    // kXaMaxUnitsPerWorker, bands of at least 2 classes); 0: the production
+    // rule, kXaSharedUnitsPerWorker. Each unit's (class pair) sums are its
+    // own, so this changes no bit.
+    i64 xa_units = 0;
 };
 
 // The largest block (samples) and column range (vectors of 4 columns).
@@ -207,6 +214,18 @@ constexpr i64 kXaBlockN = 128;
 // most GEMM rows of a production unit ((row class, chain, part) rows).
 constexpr i64 kXaMaxTile = 64;
 constexpr i64 kXaMaxRows = 1024;
+// The units per worker of a plane whose tables are shared (Knobs::xa_units'
+// production value), and the knob's largest value. With shared tables every
+// round of blocks ends in a barrier, and the team hands out units to
+// whichever worker is free; with 2 units per worker the round waited for the
+// slowest worker, which on the 5900X is often a core of the second CCD
+// (CPPC ranks 166-191 against 196-216) where the scheduler put a thread. M
+// (L9b S2.6, A2 160^2 c64 w zeroed, fresh processes, medians): T = 6 0.711 s
+// with 2, 0.680 with 4, 0.699 with 8, 0.687 with 16 (6 threads on one CCD:
+// 0.687 whatever the units); T = 12 0.577 / 0.492 / 0.499 (2 / 4 / 16);
+// T = 24 0.509 / 0.515 / 0.577.
+constexpr i64 kXaSharedUnitsPerWorker = 4;
+constexpr i64 kXaMaxUnitsPerWorker = 64;
 // The most rows of a production band (the S1.3 probe: 32-row bands beat
 // 56 and 64 at one thread; the review probe, l9/r1/band_probe_1.json: with
 // half-tile column ranges they beat 4- to 16-row bands at 6, 12 and 24).

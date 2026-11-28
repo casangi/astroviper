@@ -689,17 +689,22 @@ def test_engine_xa_keeps_its_bits_without_shared_chains_and_with_ir_knobs(
         _assert_bits(call, expected, options)
 
 
-#: Engine XA's tables (``_image``'s ``tables``) at thread counts and C tiles:
-#: shared, one block a round (every round's boundary, the C tiles kept
-#: between the rounds, bands narrowed first), and each unit its own, forced.
+#: Engine XA's tables (``_image``'s ``tables``) at thread counts, C tiles and
+#: units per worker (``units``, where the tables are shared): shared, one
+#: block a round (every round's boundary, the C tiles kept between the rounds,
+#: bands narrowed first), each unit its own, forced, and the production rule.
 TABLE_RUNS = (
-    (1, 0, "shared"),
-    (3, 6, "shared"),
-    (7, 1, "shared"),
-    (24, 0, "shared"),
-    (2, 64, "shared"),
-    (24, 0, "unit"),
-    (6, 0, "unit"),
+    (1, 0, "shared", 0),
+    (3, 6, "shared", 0),
+    (7, 1, "shared", 0),
+    (24, 0, "shared", 0),
+    (2, 64, "shared", 0),
+    (24, 0, "unit", 0),
+    (6, 0, "unit", 0),
+    (6, 0, "shared", 8),
+    (3, 0, "shared", 1),
+    (7, 0, "auto", 64),
+    (24, 0, "auto", 16),
 )
 
 
@@ -708,11 +713,12 @@ TABLE_RUNS = (
 def test_engine_xa_keeps_its_bits_with_shared_tables(fast, name, isa):
     """FD 3.3.7's tuning: the Z part's tables once per (plane, block) for
     every class in a first parallel loop, read by the units' GEMMs in a
-    second (``tables="shared"``), or each unit's own (``"unit"``), change no
-    bit of engine XA's."""
+    second (``tables="shared"``), or each unit's own (``"unit"``), and the
+    units per worker of shared tables (``units``) change no bit of engine
+    XA's."""
     _skip_generic(fast, isa)
     expected = _xa_bits(name)
-    for threads, c_tile, tables in TABLE_RUNS:
+    for threads, c_tile, tables, units in TABLE_RUNS:
         call = _xa_call(name).replace(processing_function_threads=threads)
         with np.errstate(all="ignore"):
             path = fast._image(
@@ -721,11 +727,12 @@ def test_engine_xa_keeps_its_bits_with_shared_tables(fast, name, isa):
                 engine="X",
                 c_tile=c_tile,
                 tables=tables,
+                units=units,
                 isa=isa,
                 **call.kwargs,
             )
         assert path == "X"
-        _assert_bits(call, expected, (threads, c_tile, tables))
+        _assert_bits(call, expected, (threads, c_tile, tables, units))
 
 
 @needs_oracle

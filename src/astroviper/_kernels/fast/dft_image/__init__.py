@@ -348,6 +348,7 @@ def _image(
     core="auto",
     isa="best",
     tables="auto",
+    units=0,
     **kwargs,
 ):
     """The path of the whole call, as ``bind(entry, isa=isa)`` runs it (not
@@ -387,8 +388,9 @@ def _image(
         rest); 0: bands of at most 64 row classes (at most 1024 GEMM rows of
         (class, polarization, part)) and tiles of at most 64 column classes,
         narrowed, the larger first, until the planes with samples have at
-        least 2 units per worker (bands of at least 2 classes, tiles of at
-        least 3).
+        least 2 units per worker (where the tables are shared: a plane, the
+        bands first, ``units`` per worker; bands of at least 2 classes, tiles
+        of at least 3).
     core : str
         How the engines evaluate the w term where the reduction-free core
         of ``cos_sin_of_turns`` is the full function bit for bit (|t| <= 1/8
@@ -411,6 +413,12 @@ def _image(
         where the units were narrowed for the workers and the C tiles of a
         plane's units and a block's tables fit 1 MiB per worker, in rounds of
         as many blocks as 1 MiB per worker holds, else each its own.
+    units : int
+        1 .. 64: where engine XA's tables are shared, its bands are narrowed
+        (to no fewer than 2 classes) until a plane has at least ``units``
+        units per worker, so that the parallel loops, which hand the units
+        to whichever worker is free, balance workers of unequal speed; 0:
+        the production rule, 4.
 
     Raises ValueError naming the option for a value outside its range.
     """
@@ -427,6 +435,7 @@ def _image(
         _check_core(core),
         _check_isa(isa),
         tables=_check_tables(tables),
+        units=_check_count("units", units, _UNITS),
     )
 
 
@@ -442,6 +451,10 @@ _BLOCK = (
 _C_TILE = (
     set(range(65)),
     "expected 0 (the production rule) or a column range of 1 to 64 vectors of 4 columns",
+)
+_UNITS = (
+    set(range(65)),
+    "expected 0 (the production rule) or 1 to 64 units per worker",
 )
 
 
