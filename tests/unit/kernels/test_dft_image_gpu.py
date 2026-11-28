@@ -544,8 +544,29 @@ def test_the_kernel_source_keeps_the_rules_of_the_exact_kernels():
     assert gpu._PRELUDE == ptx_audit.DFT_PRELUDES
 
 
+#: PP §2.4 rule 1's reads of the environment in any spelling: the os
+#: module's mapping by any name (its attribute, or the bare name that
+#: ``from os import`` binds, with ``.get`` or ``[...]``), its bytes twin, and
+#: the get, set (monkeypatch's included), unset and put functions; the
+#: pattern is split so that this file names none of them.
+BANNED = re.compile(
+    r"\b" + "env" + r"ironb?\b|" + "get" + "env|" + "set" + "env|put" + "env"
+)
+
+
 def test_no_environment_read_in_the_new_files():
-    banned = ("os." + "environ", "get" + "env", "set" + "env", "put" + "env")
+    forms = ("os.", "from os import ", "", "monkeypatch.set", "os.get", "os.put")
+    names = (
+        "env" + "iron",
+        "env" + "iron",
+        "env" + "iron.get('X')",
+        "env",
+        "env",
+        "env",
+    )
+    for form, name in zip(forms, names, strict=True):
+        assert BANNED.search(form + name), form + name
+    assert not BANNED.search("check_environment(), no environment read")
     files = [
         Path(gpu.__file__),
         Path(str(CUDA.joinpath("dft_image.cu"))),
@@ -554,8 +575,7 @@ def test_no_environment_read_in_the_new_files():
     ]
     for path in files:
         text = path.read_text(encoding="utf-8")
-        for name in banned:
-            assert name not in text, (path.name, name)
+        assert BANNED.findall(text) == [], path.name
 
 
 def _audited():
