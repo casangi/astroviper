@@ -53,8 +53,10 @@ its mode ``"R"`` (``test_dft_image_twin.py``). Small inputs only.
   pixel q is n_q times the visibility the reference predicts from a model
   n_q at q, conjugated, bit for bit.
 * The interface of the GPU imager (``decide``, ``_pack``, ``_image_part``,
-  the re-exports) and a subprocess importing the module and making a call
-  without importing CuPy.
+  the re-exports), a subprocess importing the module and making a call
+  without importing CuPy, and one without the extension: the package's
+  import raises ``ModuleNotFoundError`` naming it, which
+  ``pytest.importorskip`` skips.
 """
 
 import dataclasses
@@ -1643,7 +1645,8 @@ def test_the_module_keeps_to_its_namespace_and_the_fast_dfts_read_only_files():
 def test_the_package_re_exports_what_the_gpu_imager_uses():
     """A P19: the package holds ``decide``, ``DECLINED``, ``SMALL_ANGLE``,
     ``_pack``, ``_image_part``, ``ISA`` and ``RATES``, and imports the
-    extension at import (a missing one is the package's ImportError)."""
+    extension at import (a missing one is the package's
+    ``ModuleNotFoundError``, the next test)."""
     for name in ("decide", "DECLINED", "SMALL_ANGLE", "_pack", "_image_part"):
         assert callable(getattr(fast, name)) or isinstance(getattr(fast, name), str)
     assert (fast.DECLINED, fast.SMALL_ANGLE, fast.ISA) == (
@@ -1654,6 +1657,62 @@ def test_the_package_re_exports_what_the_gpu_imager_uses():
     assert set(fast.RATES) == {"I"}
     assert fast._ext is ext
     assert sys.modules[f"{fast.__name__}._dft_image_fast_ext"] is ext
+
+
+#: Run in a fresh interpreter, whose finder blocks the extension as a build
+#: without it (fast kernels OFF, or a failed compile probe) lacks it.
+NOT_BUILT = r"""
+import importlib.abc
+import json
+import sys
+
+import pytest
+
+PACKAGE = "astroviper._kernels.fast.dft_image"
+NAME = PACKAGE + "._dft_image_fast_ext"
+
+
+class NotBuilt(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == NAME:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+sys.meta_path.insert(0, NotBuilt())
+try:
+    import astroviper._kernels.fast.dft_image
+    raised = None
+except ImportError as error:
+    raised = [type(error).__name__, error.name]
+skipped = {}
+for module in (NAME, PACKAGE):
+    try:
+        pytest.importorskip(module, reason="not built", exc_type=ModuleNotFoundError)
+        skipped[module] = False
+    except pytest.skip.Exception:
+        skipped[module] = True
+    except ImportError as error:
+        skipped[module] = type(error).__name__
+print("RESULT", json.dumps({"raised": raised, "skipped": skipped}))
+"""
+
+
+def test_without_the_extension_the_package_raises_module_not_found(run_python):
+    """A build without the extension (a finder blocks it in a fresh
+    interpreter): importing the package raises ``ModuleNotFoundError`` naming
+    the extension, as hogbom=fast's package does, so that
+    ``pytest.importorskip`` of the extension or of the package skips (this
+    file's own import, and dft_image=gpu's tests of a build without it). The
+    form ``from <package> import <module>`` raised a plain ``ImportError``
+    there, which ``importorskip`` re-raises: those tests errored instead."""
+    out = run_python("-c", NOT_BUILT)
+    result = json.loads(out.rpartition("RESULT ")[2])
+    name = "astroviper._kernels.fast.dft_image._dft_image_fast_ext"
+    assert result == {
+        "raised": ["ModuleNotFoundError", name],
+        "skipped": {name: True, "astroviper._kernels.fast.dft_image": True},
+    }
 
 
 def test_rates_are_the_measured_terms_per_second_of_each_entry_and_path():
