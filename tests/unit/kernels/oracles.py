@@ -23,7 +23,14 @@ in float64 as the reference's ``direction_n`` forms it (r2 = l l + m m, n =
 sqrt(1 - r2), nu = -r2 / (1 + n)), the phase w nu then formed in long double
 (the reference's own product fl(w nu) differs from it by one rounding). With
 both, path B's engine O differs from the sum only by its own arithmetic and
-that one rounding of w nu, whatever the phases.
+that one rounding of w nu, whatever the phases. With ``kernel_w_product=True``
+as well, the w phase is that product itself, t = fl(w nu) formed in float64 as
+engine O and the reference form it, bit for bit, whose fractional part t -
+rint(t) is exact in float64: with all three options the oracle is V_sh, the
+exact sum with every rounding that engine O shares with the reference (W =
+fl(M / n), nu = fl(n - 1) and t = fl(w nu)), from which engine O differs only
+by its own arithmetic, whatever the phases (FW section 2.3, erratum of
+2026-11-28: the bounds (1t_O) and (2'_O)).
 
 NumPy's long double is the x87 80-bit format on x86-64 (64-bit significand)
 and IEEE binary128 on aarch64 Linux, so the oracle's error is about 1e-18 of
@@ -90,11 +97,13 @@ def predict(
     kernel_weights=False,
     kernel_n_minus_one=False,
     return_w_turns=False,
+    kernel_w_product=False,
 ):
     """The exact visibilities of ``dft_predict``'s sum, with its error scales.
 
     Parameters are those of ``dft_predict`` without ``vis_data``, and
-    ``kernel_weights`` and ``kernel_n_minus_one`` (see the module docstring).
+    ``kernel_weights``, ``kernel_n_minus_one`` and ``kernel_w_product`` (see
+    the module docstring; ``kernel_w_product`` needs ``kernel_n_minus_one``).
     With ``return_w_turns``, a fourth array is returned.
 
     Returns
@@ -109,9 +118,11 @@ def predict(
     w_turns : numpy.ndarray of float64
         Only with ``return_w_turns``: T_w, the max over the sample's non-zero
         pixels of |w (n - 1)| (with the n - 1 that ``kernel_n_minus_one``
-        selects); 0 where the plane has no non-zero pixel, NaN for the rows
+        selects, and |fl(w nu)| with ``kernel_w_product``); 0 where the plane has no non-zero pixel, NaN for the rows
         the kernels skip.
     """
+    if kernel_w_product and not kernel_n_minus_one:
+        raise ValueError("kernel_w_product=True needs kernel_n_minus_one=True")
     model = np.asarray(model)
     uvw = np.asarray(uvw, np.float64)
     frequency = np.asarray(frequency_coord, np.float64)
@@ -132,8 +143,9 @@ def predict(
     n_kernel = np.sqrt(1.0 - r2_kernel)
     if kernel_weights:
         n = n_kernel
+    nu_kernel = -r2_kernel / (1.0 + n_kernel)
     if kernel_n_minus_one:
-        n_minus_one = (-r2_kernel / (1.0 + n_kernel)).astype(LONG)
+        n_minus_one = nu_kernel.astype(LONG)
     scale = frequency / C
     weights = {}
     for t in range(n_time):
@@ -157,11 +169,16 @@ def predict(
                 for k0 in range(0, rows.size, CHUNK):
                     ks = slice(k0, k0 + CHUNK)
                     uk, vk, wk = u[ks, None], v[ks, None], w[ks, None]
-                    w_turns = wk.astype(LONG) * n_minus_one[i, j][None, :]
+                    if kernel_w_product:  # t = fl(w nu), its fraction exact
+                        w_turns = wk * nu_kernel[i, j][None, :]
+                        w_fraction = (w_turns - np.rint(w_turns)).astype(LONG)
+                    else:
+                        w_turns = wk.astype(LONG) * n_minus_one[i, j][None, :]
+                        w_fraction = w_turns - np.rint(w_turns)
                     phase = (
                         reduced_turns(uk, l[None, i])
                         + reduced_turns(vk, m[None, j])
-                        + (w_turns - np.rint(w_turns))
+                        + w_fraction
                     )
                     cos, sin = np.cos(TWO_PI * phase), np.sin(TWO_PI * phase)
                     re = neumaier_sum(weight * cos - weight_im * sin)

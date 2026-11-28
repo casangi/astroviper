@@ -1,5 +1,26 @@
 """Tests of ``dft=fast``'s stage 2 (path B's engine O) and of the private
-entries ``_analyse`` and ``_pack``, path S's layout of a model plane, which
+entries ``_analyse`` and ``_pack``, path S's layout of a model plane, * The oracle bounds (FW test 9, ``_violations_o``; FW section 2.3 as its
+  erratum E1 of 2026-11-28 corrects it), per sample, polarization and real
+  component: (1_O) against the long-double oracle, (1t_O) against V_sh, the
+  exact sum with every rounding that engine O shares with the reference (its
+  W, n - 1 and fl(w (n - 1)): ``oracles.predict``'s ``kernel_weights``,
+  ``kernel_n_minus_one`` and ``kernel_w_product``), (2'_O) engine O's error
+  against V_sh at most the reference's, and (c64) for complex64 outputs;
+  with ``C_O`` measured on these cases. On test 8's O grids, a wide centred
+  field (the full function, |w (n - 1)| up to about 380 turns), full Stokes
+  (4 components), a complex 4-polarization model (8: chunks), u = v = 0,
+  near-horizon pixels, a subnormal model, the float32 overflow edge (two 1 x
+  n strips, forced), every dtype pair, and two R grids forced to engine O.
+  The (2_O) first stated, against the long-double oracle, fails on correct
+  output at large |w (n - 1)|, where (2'_O) holds (the erratum's reason).
+* Negative controls (FW test 10): a slot weight perturbed by 64 sample
+  budgets, two slots swapped, an oracle with a record's n - 1 moved by
+  2^-30, NaN, infinite and largest values, and an error of (L_O + 16) eps
+  sum|W| at the largest |w| fail (1t_O) (the last (1t_O) only); a w phase
+  off by one relative rounding at one pixel fails (1t_O), where the first
+  statement's 2 pi T_w slack passed it; an error of twice (2'_O)'s allowance
+  at one component fails (2'_O), where (1_O) passes it.
+hich
 ``dft=gpu``'s path S packs with.
 
 This file is the home of every stage-2 test; ``test_dft_fast.py`` (stage 1)
@@ -55,20 +76,27 @@ Engine O, where the engine rule chooses it (the default) and forced with
   concurrent calls on disjoint rows, misaligned arrays and the two vis
   dtypes; the GIL is released. Each of these with ``_engine="O"`` and again
   with the default engine (the rule's, NumPy's as decide names it).
-* The oracle bounds (FW test 9, ``_violations_o``), per sample, polarization
-  and real component: (1_O) against the long-double oracle, (1t_O) against
-  the exact sum of engine O's own weights and n - 1 (``oracles.predict``'s
-  ``kernel_weights`` and ``kernel_n_minus_one``), whose only other error is
-  the rounding of w (n - 1), (2_O) against the reference's error, and (c64)
-  for complex64 outputs; with ``C_O`` measured on these cases. On test 8's O
-  grids, a wide centred field (the full function), full Stokes (4
-  components), a complex 4-polarization model (8: chunks), u = v = 0,
+* The oracle bounds (FW test 9, ``_violations_o``; FW section 2.3 as its
+  erratum E1 of 2026-11-28 corrects it), per sample, polarization and real
+  component: (1_O) against the long-double oracle, (1t_O) against V_sh, the
+  exact sum with every rounding that engine O shares with the reference (its
+  W, n - 1 and fl(w (n - 1)): ``oracles.predict``'s ``kernel_weights``,
+  ``kernel_n_minus_one`` and ``kernel_w_product``), (2'_O) engine O's error
+  against V_sh at most the reference's, and (c64) for complex64 outputs;
+  with ``C_O`` measured on these cases. On test 8's O grids, a wide centred
+  field (the full function, |w (n - 1)| up to about 380 turns), full Stokes
+  (4 components), a complex 4-polarization model (8: chunks), u = v = 0,
   near-horizon pixels, a subnormal model, the float32 overflow edge (two 1 x
   n strips, forced), every dtype pair, and two R grids forced to engine O.
+  The (2_O) first stated, against the long-double oracle, fails on correct
+  output at large |w (n - 1)|, where (2'_O) holds (the erratum's reason).
 * Negative controls (FW test 10): a slot weight perturbed by 64 sample
   budgets, two slots swapped, an oracle with a record's n - 1 moved by
   2^-30, NaN, infinite and largest values, and an error of (L_O + 16) eps
-  sum|W| at the largest |w| fail (1t_O) (the last (1t_O) only).
+  sum|W| at the largest |w| fail (1t_O) (the last (1t_O) only); a w phase
+  off by one relative rounding at one pixel fails (1t_O), where the first
+  statement's 2 pi T_w slack passed it; an error of twice (2'_O)'s allowance
+  at one component fails (2'_O), where (1_O) passes it.
 * Path B's cases of test 1 (``B_CASES``) on the default engine: the planes
   that decide names R are the reference's bits; those it names O are within
   test 9's bounds, and the call is bitwise invariant across threads.
@@ -1690,7 +1718,10 @@ needs_oracle = pytest.mark.skipif(
 #: integer >= 0 covering the largest value that any component of test 9's
 #: cases needs, as path S's 8 was measured (M, lane l3b step 4, dev_s4_1:
 #: at most -128.3 for (1_O) and (1t_O), the components within their L_O = 129
-#: + n_tiles with that much to spare; NOTES_l3b.md).
+#: + n_tiles with that much to spare; NOTES_l3b.md). Again with (1t_O)
+#: against V_sh and without its 2 pi T_w term (erratum E1; M, fix round 1,
+#: dev_f1_1, over test 9's cases, LARGE_W and the B cases): at most -129.0
+#: for (1_O) and -126.7 for (1t_O) (near_horizon).
 C_O = 0
 #: The most oracle terms of one check (FW section 7): the non-zero pixels of
 #: every used sample's plane and polarization, both oracles together.
@@ -1767,25 +1798,31 @@ def _violations_o(
     shift=None,
     needs=None,
     details=None,
+    original=None,
 ):
-    """Where engine O's per-sample bounds fail (FW section 2.3), per
-    polarization and real component:
+    """Where engine O's per-sample bounds fail (FW section 2.3, as corrected by
+    its erratum E1 of 2026-11-28: review r1 X1 and X2), per polarization and
+    real component:
 
     (1_O) |V - V_or| <= (L_O + 2 pi (6 + kappa) T_w + c_O + kappa) eps
         sum|M/n| + U + 1/2 ulp_out against the long-double oracle V_or: no 2 pi
         T term (u l and v m are reduced exactly), the w phase's error that of
         n - 1 (shared with the reference, kappa near the horizon) and of the
         product w (n - 1);
-    (1t_O) |V - V_kw| <= (L_O + 2 pi T_w + c_O) eps sum|W| + U + 1/2 ulp_out
-        against V_kw, the exact sum of engine O's own weights W = fl(M / n) and
-        n - 1 = fl(n - 1) (``oracles.predict(kernel_weights=True,
-        kernel_n_minus_one=True)``), whose phases differ from engine O's by the
-        rounding of fl(w (n - 1)) only (2 pi T_w): an inexact u or v phase, a
-        wrong orbit or slot fails it at any phase;
-    (2_O) |V - V_or| <= |V_ref - V_or| + (16 + kappa) eps sum|M/n| + U + 1
-        ulp_out: engine O at least as close to the exact sum as the reference,
-        up to the weights' error; checked on these inputs, not a per-sample
-        theorem (as path S's (2));
+    (1t_O) |V - V_sh| <= (L_O + c_O) eps sum|W| + U + 1/2 ulp_out against V_sh,
+        the exact sum with every rounding that engine O shares with the
+        reference, bit for bit: its weights W = fl(M / n), n - 1 = fl(n - 1)
+        and the product t = fl(w (n - 1)) (``oracles.predict(kernel_weights=
+        True, kernel_n_minus_one=True, kernel_w_product=True)``), so that an
+        inexact u, v or w phase, a wrong orbit or slot fails it at any phase
+        (the bound first stated against the long-double w (n - 1) allowed 2 pi
+        T_w more for the rounding of fl(w (n - 1)), which V_sh reproduces);
+    (2'_O) (key ``"bound2_O"``) |V - V_sh| <= |V_ref - V_sh| + (16 + kappa) eps
+        sum|M/n| + U + 1 ulp_out: engine O's own error at most the reference's,
+        up to the weights' (the (2_O) first stated, against V_or, has no term
+        for the roundings that both share, which grow with T_w, and fails on
+        correct output where the reference's own error cancels part of them:
+        ``original`` counts it);
     (c64) complex64 outputs: |V - V_ref| <= 1 ulp32 + (1_O) + |V_ref,128 -
         V_or| where the reference's complex64 result is finite.
 
@@ -1795,30 +1832,32 @@ def _violations_o(
     test_dft_fast's ``_plane_terms`` and ``_ulp``; U = engine O's products and
     quotients per sample (``_o_plane_terms``) x 2^-1074. Only the predicted
     samples count (``keep``); a NaN or infinite output there fails (1_O),
-    (1t_O) and (2_O), and (c64) where the reference's output is finite.
-    ``shift`` is added to V_kw (a perturbed oracle, test 10). ``needs``
+    (1t_O) and (2'_O), and (c64) where the reference's output is finite.
+    ``shift`` is added to V_sh (a perturbed oracle, test 10). ``needs``
     collects, per bound, the largest c_O that a component needs and the
     largest error over its budget; ``details`` receives (1t_O)'s failures and
-    allowances (budget + 1/2 ulp_out) per real part, over the used samples.
+    allowances (budget + 1/2 ulp_out) and (2'_O)'s allowances (|V_ref - V_sh|
+    + budget + 1 ulp_out) per real part, over the used samples; ``original``
+    receives the number of components that (2_O) as first stated fails.
     Returns ``{criterion: number of failing components}``.
     """
     arguments = _oracle_call(call)
     assert _oracle_terms(call) <= ORACLE_TERMS
     exact, norm, _, t_w = oracles.predict(**arguments, return_w_turns=True)
-    kernel, norm_kernel, _, t_w_kernel = oracles.predict(
-        **arguments, kernel_weights=True, kernel_n_minus_one=True, return_w_turns=True
-    )
+    shared, norm_kernel = oracles.predict(
+        **arguments, kernel_weights=True, kernel_n_minus_one=True, kernel_w_product=True
+    )[:2]
     if shift is not None:
-        kernel = kernel + shift
+        shared = shared + shift
     used = np.isfinite(norm) & keep
     kappa = _per_sample(call, _plane_terms(call)[..., 1], norm.shape)[used]
     o_terms = _o_plane_terms(call)
     chain = _per_sample(call, o_terms[..., 0], norm.shape)[used]
     underflow = _per_sample(call, o_terms[..., 1], norm.shape)[used] * 2.0**-1074
-    t_w, t_w_kernel = t_w[used], t_w_kernel[used]
+    t_w = t_w[used]
     scale, scale_kernel = EPS * norm[used], EPS * norm_kernel[used]
     other1 = chain + 2 * np.pi * (6 + kappa) * t_w + kappa
-    other1t = chain + 2 * np.pi * t_w_kernel
+    other1t = chain
     budgets = (
         (other1 + c_o) * scale + underflow,
         (other1t + c_o) * scale_kernel + underflow,
@@ -1827,26 +1866,33 @@ def _violations_o(
     budget1, budget1t, budget2 = (b.astype(oracles.LONG) for b in budgets)
     failed = dict.fromkeys(ACCURATE_O, 0)
     if details is not None:
-        details.update(fail1t=[], allowance1t=[], used=used)
+        details.update(fail1t=[], allowance1t=[], allowance2=[], used=used)
+    if original is not None:
+        original.setdefault("bound2_O", 0)
     for part in (np.real, np.imag):
-        x_or, x_kw = part(exact[used]), part(kernel[used])
+        x_or, x_sh = part(exact[used]), part(shared[used])
         x = part(v[used]).astype(oracles.LONG)
         x_ref = part(v_ref[used]).astype(oracles.LONG)
         dtype = v.real.dtype
         ulp1 = _ulp(np.maximum(np.abs(x_or), np.abs(x)), dtype)
-        ulp1t = _ulp(np.maximum(np.abs(x_kw), np.abs(x)), dtype)
+        ulp1t = _ulp(np.maximum(np.abs(x_sh), np.abs(x)), dtype)
         ulp2 = _ulp(
-            np.maximum(np.maximum(np.abs(x_or), np.abs(x)), np.abs(x_ref)), dtype
+            np.maximum(np.maximum(np.abs(x_sh), np.abs(x)), np.abs(x_ref)), dtype
         )
         # Each bound counts the components it cannot confirm (not error <=
         # budget), so that a NaN, which compares false, fails it.
-        error, error_kw = np.abs(x - x_or), np.abs(x - x_kw)
-        fail1t = ~(error_kw <= budget1t + ulp1t / 2)
+        error, error_sh = np.abs(x - x_or), np.abs(x - x_sh)
+        fail1t = ~(error_sh <= budget1t + ulp1t / 2)
+        allowance2 = np.abs(x_ref - x_sh) + budget2 + ulp2
         failed["bound1_O"] += int(np.sum(~(error <= budget1 + ulp1 / 2)))
         failed["bound1t_O"] += int(np.sum(fail1t))
-        failed["bound2_O"] += int(
-            np.sum(~(error <= np.abs(x_ref - x_or) + budget2 + ulp2))
-        )
+        failed["bound2_O"] += int(np.sum(~(error_sh <= allowance2)))
+        if original is not None:
+            ulp2_or = _ulp(
+                np.maximum(np.maximum(np.abs(x_or), np.abs(x)), np.abs(x_ref)), dtype
+            )
+            first = np.abs(x_ref - x_or) + budget2 + ulp2_or
+            original["bound2_O"] += int(np.sum(~(error <= first)))
         if v.dtype == np.complex64:
             ref128 = np.abs(part(v_ref128[used]).astype(oracles.LONG) - x_or)
             ulp32 = _ulp(np.maximum(np.abs(x), np.abs(x_ref)), np.float32)
@@ -1856,13 +1902,14 @@ def _violations_o(
         if details is not None:
             details["fail1t"].append(fail1t)
             details["allowance1t"].append(budget1t + ulp1t / 2)
+            details["allowance2"].append(allowance2)
         if needs is not None:
             with np.errstate(divide="ignore", invalid="ignore"):
                 for key, err, ulp, other, s, budget in (
                     ("bound1_O", error, ulp1, other1, scale, budget1 + ulp1 / 2),
                     (
                         "bound1t_O",
-                        error_kw,
+                        error_sh,
                         ulp1t,
                         other1t,
                         scale_kernel,
@@ -1877,9 +1924,7 @@ def _violations_o(
                         max(best[0], float(np.max(need, initial=-np.inf))),
                         max(best[1], ratio),
                     )
-                ratio2 = float(
-                    np.max(error / (np.abs(x_ref - x_or) + budget2 + ulp2), initial=0.0)
-                )
+                ratio2 = float(np.max(error_sh / allowance2, initial=0.0))
                 needs["bound2_O"] = max(needs.get("bound2_O", 0.0), ratio2)
     return failed
 
@@ -1901,9 +1946,11 @@ def _strip_call(m_cells, values):
     }
 
 
-def _wide_centred(uv=0.1):
+def _wide_centred(uv=10.0):
     """|l|, |m| up to 0.3 (21 x 21 cells of 0.03, Stokes I): |w (n - 1)| up to
-    about 3 turns (uv = 0.1 m; ``uv``), so that no lane group takes the core."""
+    about 380 turns (uv = 10 m; ``uv``), so that no lane group takes the core
+    (the wide field of FW test 9, again at uv = 10 m since erratum E1: at 0.1
+    m from lane l3b step 4 to the fix round, while (2_O) failed there)."""
     plane = _stokes_i(61, 21, 21)[0, 0]
     case = (plane, np.arange(2), *_lm(21, 21, 0.03))
     return _o_call(case, n_time=1, n_baseline=120, uv=uv)
@@ -2040,9 +2087,10 @@ def _bound_run(name):
 @needs_oracle
 @pytest.mark.parametrize("name", BOUND_CASES)
 def test_engine_o_is_within_the_oracle_bounds(name):
-    """FW test 9: (1_O), (1t_O), (2_O) and (c64) hold on every component (the
-    oracle terms within ORACLE_TERMS). The wide field runs the full function
-    in every lane group; the strips give the expected float32 values."""
+    """FW test 9: (1_O), (1t_O), (2'_O) and (c64) hold on every component (the
+    oracle terms within ORACLE_TERMS). The wide field (|w (n - 1)| up to about
+    380 turns) runs the full function in every lane group; the strips give
+    the expected float32 values."""
     call, v, v_ref, v_ref128 = _bound_run(name)
     if name == "wide_centred":
         assert _core_tests(call) == {False}
@@ -2055,23 +2103,77 @@ def test_engine_o_is_within_the_oracle_bounds(name):
     assert _violations_o(call, v, v_ref, v_ref128) == ACCURATE_O
 
 
-@needs_oracle
-def test_the_shared_w_rounding_can_put_the_reference_closer():
-    """(2_O) is not a per-sample theorem (FW section 2.3), as path S's (2) is
-    not: on the wide centred field at |w (n - 1)| up to about 300 turns (uv = 10
-    m), engine O and the reference share the roundings of n - 1 and of w (n -
-    1) (up to about 2 pi 6 T_w eps per term), and at some samples the
-    reference's own roundings of u l, v m and their sum cancel part of them,
-    so that it is closer to the exact sum than (2_O)'s 16 eps sum|M/n| allow;
-    (1_O), (1t_O), which bound engine O's error, hold there."""
-    call = _wide_centred(uv=10.0)
-    assert _core_tests(call) == {False}
+#: The cases of large |w (n - 1)| of erratum E1 (FW section 2.3): test 9's
+#: wide centred field (T_w up to about 380 turns) and B_CASES' wide field of
+#: T_w up to about 1e6 turns; name -> the call (engine O by the rule).
+LARGE_W = {
+    "wide_centred": _wide_centred,
+    "wide_field_large_w": B_CASES["wide_field_large_w"],
+}
+
+
+def _large_w_run(name):
+    """(call, V_O, V_ref) of a LARGE_W case, engine O by the rule (its full
+    function in every lane group)."""
+    call = LARGE_W[name]()
     assert ext.decide(*_o_args(call, call["vis_data"])) == ("B", ("O",))
+    assert _core_tests(call) == {False}
     path, v = _o_run(call, _engine=None)
     assert path == "B"
-    failed = _violations_o(call, v, _ref_run(call))
-    assert failed["bound2_O"] > 0
-    assert failed == ACCURATE_O | {"bound2_O": failed["bound2_O"]}
+    return call, v, _ref_run(call)
+
+
+@needs_oracle
+@pytest.mark.parametrize("name", LARGE_W)
+def test_the_first_2_o_fails_on_correct_output_where_2_o_prime_holds(name):
+    """FW section 2.3, erratum E1 (review r1 X1): engine O and the reference
+    share the roundings of W = fl(M / n), n - 1 and fl(w (n - 1)) (up to about
+    2 pi (5.75 + kappa / 2) T_w eps sum|M/n|), and where the reference's own
+    roundings of u l, v m and their sum cancel part of them it is closer to
+    the long-double oracle than (2_O) as first stated allows: (2_O) against
+    V_or fails on these correct results, while (2'_O) against V_sh, (1_O) and
+    (1t_O) hold on every component."""
+    call, v, v_ref = _large_w_run(name)
+    original = {}
+    assert _violations_o(call, v, v_ref, original=original) == ACCURATE_O
+    assert original["bound2_O"] > 0
+
+
+@needs_oracle
+@pytest.mark.parametrize("name", LARGE_W)
+def test_an_error_beyond_the_reference_s_own_fails_2_o_prime(name):
+    """Erratum E1's negative control of (2'_O): engine O's result moved, at
+    one component, away from V_sh by twice that component's (2'_O) allowance
+    (|V_ref - V_sh| + (16 + kappa) eps sum|M/n| + U + 1 ulp_out) fails (2'_O)
+    there and nowhere else. On the wide centred field, at the component of
+    the least allowance, (1_O) and (1t_O) pass it (they allow more there:
+    (2'_O) is the tightest); on the wide field of T_w up to 1e6 turns, at
+    the component of the largest |w|, (1_O) passes it too (its 2 pi (6 +
+    kappa) T_w term is far larger), (1t_O) fails it."""
+    call, v, v_ref = _large_w_run(name)
+    details = {}
+    assert _violations_o(call, v, v_ref, details=details) == ACCURATE_O
+    used = details["used"]
+    allowances = np.stack(details["allowance2"])  # (part, used component)
+    if name == "wide_centred":
+        part, k = np.unravel_index(np.argmin(allowances), allowances.shape)
+        expected = {"bound2_O": 1}
+    else:
+        w = np.abs(call["uvw"][..., 2])[:, :, None] * call["frequency_coord"]
+        part, k = 0, int(np.argmax(np.broadcast_to(w[..., None], used.shape)[used]))
+        expected = {"bound2_O": 1, "bound1t_O": 1}
+    shared = oracles.predict(
+        **_oracle_call(call),
+        kernel_weights=True,
+        kernel_n_minus_one=True,
+        kernel_w_product=True,
+    )[0]
+    index = tuple(np.argwhere(used)[k])
+    x, x_sh = ((z.real, z.imag)[part] for z in (v[index], shared[index]))
+    step = 2 * float(allowances[part, k]) * (1.0 if x >= x_sh else -1.0)
+    moved = v.copy()
+    moved[index] += step if part == 0 else 1j * step
+    assert _violations_o(call, moved, v_ref) == ACCURATE_O | expected
 
 
 # ---------------------------------------------------------------- negative controls (FW test 10)
@@ -2114,13 +2216,15 @@ def _o8_slots(call):
 
 
 def _delta_oracle(call, deltas):
-    """The kernel oracle's sum of a model with only the given pixel values
-    {(i, j): value} (the change of a linear sum)."""
+    """V_sh's sum (test 9's shared-rounding oracle) of a model with only the
+    given pixel values {(i, j): value} (the change of a linear sum)."""
     model = np.zeros_like(call["model"])
     for (i, j), value in deltas.items():
         model[0, 0, 0, i, j] = value
     arguments = _oracle_call(dict(call, model=model))
-    return oracles.predict(**arguments, kernel_weights=True, kernel_n_minus_one=True)[0]
+    return oracles.predict(
+        **arguments, kernel_weights=True, kernel_n_minus_one=True, kernel_w_product=True
+    )[0]
 
 
 def _assert_fails_where_moved(moved, details, factor=2.0):
@@ -2190,11 +2294,12 @@ def test_swapped_slots_fail_the_kernel_bound():
     assert (np.asarray(details["fail1t"])[:, ~zero[details["used"]]]).any()
 
 
-def _nu_shift(call, pixels):
-    """The change of the kernel oracle when n - 1 at the given pixels is nu (1 +
-    2^-30) (the reference's nu, formed as direction_n forms it): sum over the
-    pixels of W (e(phase + w nu 2^-30) - e(phase)), in long double, with the
-    oracle's exact phases."""
+def _phase_shift(call, pixels, moved_turns):
+    """The change of V_sh (the shared-rounding oracle of test 9) when the w
+    phase t = fl(w nu) of the given pixels of the call's one model plane moves
+    by moved_turns(t) turns (t in long double, nu the reference's n - 1, formed
+    as direction_n forms it): per polarization, the sum over the pixels of W
+    (e(phase + moved) - e(phase)), in long double at V_sh's phases."""
     long = oracles.LONG
     scale = call["frequency_coord"] / C_LIGHT
     uvw = call["uvw"][:, :, None, :] * scale[None, None, :, None]
@@ -2204,17 +2309,22 @@ def _nu_shift(call, pixels):
         l, m = call["l"][i], call["m"][j]
         r2 = l * l + m * m
         n = np.sqrt(1.0 - r2)
-        nu = -r2 / (1.0 + n)
-        weight = long(call["model"][0, 0, 0, i, j] / n)
-        w_turns = w.astype(long) * long(nu)
+        t = w * (-r2 / (1.0 + n))  # fl(w nu), engine O's and the reference's
         phase = oracles.reduced_turns(u, l) + oracles.reduced_turns(v, m)
-        phase = phase + (w_turns - np.rint(w_turns))
-        moved = phase + w_turns * long(2.0**-30)
+        phase = phase + (t - np.rint(t)).astype(long)
+        moved = phase + moved_turns(t.astype(long))
         change = np.exp(1j * oracles.TWO_PI * moved) - np.exp(
             1j * oracles.TWO_PI * phase
         )
-        shift[..., 0] += weight * change
+        for p, pol in enumerate(call["pol_map"].tolist()):
+            shift[..., p] += long(call["model"][0, 0, pol, i, j] / n) * change
     return shift
+
+
+def _nu_shift(call, pixels):
+    """The change of V_sh when n - 1 at the given pixels is nu (1 + 2^-30):
+    their w phase t moved by t 2^-30 (_phase_shift)."""
+    return _phase_shift(call, pixels, lambda t: t * oracles.LONG(2.0**-30))
 
 
 @needs_oracle
@@ -2230,6 +2340,65 @@ def test_an_oracle_with_a_moved_n_minus_one_fails_the_kernel_bound():
     details = {}
     _violations_o(call, v, v, shift=shift, details=details)
     assert _assert_fails_where_moved(shift, details, factor=64.0) > 0
+    _assert_fails_where_moved(shift, details)
+
+
+def _first_kernel_bound_failures(call, v, shift):
+    """The components of V that (1t_O) as first stated fails (FW section 2.3
+    before erratum E1): against V_kw, the exact sum of engine O's W and n - 1
+    with the long-double w (n - 1) (``kernel_n_minus_one`` without
+    ``kernel_w_product``), with 2 pi T_w eps sum|W| for the rounding of fl(w
+    (n - 1)); ``shift`` is added to V_kw."""
+    kernel, norm, _, t_w = oracles.predict(
+        **_oracle_call(call),
+        kernel_weights=True,
+        kernel_n_minus_one=True,
+        return_w_turns=True,
+    )
+    kernel = kernel + shift
+    used = np.isfinite(norm)
+    o_terms = _o_plane_terms(call)
+    chain = _per_sample(call, o_terms[..., 0], norm.shape)[used]
+    underflow = _per_sample(call, o_terms[..., 1], norm.shape)[used] * 2.0**-1074
+    budget = (chain + 2 * np.pi * t_w[used] + C_O) * EPS * norm[used] + underflow
+    failed = 0
+    for part in (np.real, np.imag):
+        x = part(v[used]).astype(oracles.LONG)
+        x_kw = part(kernel[used])
+        ulp = _ulp(np.maximum(np.abs(x_kw), np.abs(x)), v.real.dtype)
+        failed += int(
+            np.sum(~(np.abs(x - x_kw) <= budget.astype(oracles.LONG) + ulp / 2))
+        )
+    return failed
+
+
+@needs_oracle
+def test_an_error_of_the_w_phase_that_the_first_slack_hid_fails_the_kernel_bound():
+    """Review r1 X2 (FW section 2.3, erratum E1): engine O's correct result on
+    the wide centred field at uv = 3 km (|w (n - 1)| up to about 1e5 turns)
+    against V_sh with the w phase t = fl(w nu) of one pixel (that of the
+    largest |W nu|) moved to t (1 + eps), one relative rounding of engine O's
+    e(w nu), fails (1t_O) wherever that moves V_sh by more than two
+    allowances (at the larger |w|), while (1t_O) as first stated, against
+    V_kw with its 2 pi T_w eps sum|W| for the rounding of fl(w nu), passes
+    every component, also with the move: that slack hid an error of engine
+    O's own w phase."""
+    call = _wide_centred(uv=3e3)
+    assert ext.decide(*_o_args(call, call["vis_data"])) == ("B", ("O",))
+    path, v = _o_run(call, _engine=None)
+    assert path == "B"
+    l, m = call["l"], call["m"]
+    r2 = l[:, None] * l[:, None] + m[None, :] * m[None, :]
+    n = np.sqrt(1.0 - r2)
+    plane = call["model"][0, 0, 0]
+    pixel = np.unravel_index(np.argmax(np.abs(plane / n * (r2 / (1.0 + n)))), n.shape)
+    shift = _phase_shift(call, [pixel], lambda t: t * oracles.LONG(EPS))
+    assert _first_kernel_bound_failures(call, v, 0) == 0
+    assert _first_kernel_bound_failures(call, v, shift) == 0
+    assert _violations_o(call, v, _ref_run(call)) == ACCURATE_O
+    details = {}
+    failed = _violations_o(call, v, v, shift=shift, details=details)
+    assert failed["bound1t_O"] > 0
     _assert_fails_where_moved(shift, details)
 
 
@@ -2259,14 +2428,17 @@ def test_the_bounds_detect_an_error_of_the_chain_length_at_the_largest_w():
     """FW test 10 (d), as path S's perturbed test: at the sample of the largest
     |w| (T_w about 1.3 turns; u and v 20 times w, up to about 2e8 turns, T
     about 7e4 turns there), an error of (L_O + 16) eps sum|W| beyond engine O's
-    own fails (1t_O), which (1_O) and (2_O) cannot see there (their budgets
-    have 2 pi (6 + kappa) T_w, and the reference is farther off)."""
+    own fails (1t_O), which (1_O) and (2'_O) cannot see there ((1_O)'s budget
+    has 2 pi (6 + kappa) T_w, and the reference's own error is larger)."""
     call = _control_call(uv=6e5, w_scale=0.05)
     path, v = _o_run(call, _engine=None)
     v_ref = _ref_run(call)
     assert path == "B" and _violations_o(call, v, v_ref) == ACCURATE_O
     kernel, norm = oracles.predict(
-        **_oracle_call(call), kernel_weights=True, kernel_n_minus_one=True
+        **_oracle_call(call),
+        kernel_weights=True,
+        kernel_n_minus_one=True,
+        kernel_w_product=True,
     )[:2]
     w = np.abs(call["uvw"][..., 2])[:, :, None] * call["frequency_coord"] / C_LIGHT
     k = (*np.unravel_index(np.argmax(w), w.shape), 0)
@@ -2346,11 +2518,6 @@ def _plane_samples(call, shape):
     return np.broadcast_to(index + call["frequency_map"][None, None, :, None], shape)
 
 
-#: B_CASES where (2_O) fails at some samples: the wide field of |w (n - 1)| up
-#: to about 6e5 turns (test_the_shared_w_rounding_can_put_the_reference_closer).
-BOUND2_COUNTEREXAMPLES = {"wide_field_large_w"}
-
-
 @needs_oracle
 @pytest.mark.parametrize("name", B_CASES)
 def test_path_b_s_cases_on_the_default_engine(name):
@@ -2360,10 +2527,9 @@ def test_path_b_s_cases_on_the_default_engine(name):
     skipped rows) is the reference's and every written sample is within test
     9's bounds and within the triangle of (1_O) and engine R's bound around
     the reference's result (only the triangle where the oracle would not
-    fit); and the call has the same bits at 1, 0 and 7 threads. (2_O), not a
-    per-sample theorem, fails on the wide field of |w (n - 1)| up to about 6e5
-    turns, as test_the_shared_w_rounding_can_put_the_reference_closer shows
-    (BOUND2_COUNTEREXAMPLES), where (1_O), (1t_O) and the triangle hold."""
+    fit); and the call has the same bits at 1, 0 and 7 threads. Every case
+    holds every bound, the wide field of |w (n - 1)| up to about 1e6 turns
+    included ((2'_O) and (1t_O) against V_sh: FW section 2.3, erratum E1)."""
     call = B_CASES[name]()
     initial = call["vis_data"]
     path, engines = ext.decide(*_o_args(call, initial))
@@ -2385,9 +2551,6 @@ def test_path_b_s_cases_on_the_default_engine(name):
         written = on_o & ~kept
         if _oracle_terms(call) <= ORACLE_TERMS:
             failed = _violations_o(call, vis, expected, expected128, keep=written)
-            if name in BOUND2_COUNTEREXAMPLES:
-                assert failed["bound2_O"] > 0
-                failed["bound2_O"] = 0
             assert failed == ACCURATE_O
         assert _triangle_violations(call, vis, expected, keep=written) == 0
     for threads in (1, 0, 7):
