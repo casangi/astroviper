@@ -271,11 +271,13 @@ def test_every_gpu_module_takes_the_two_gpu_options():
     """The settings of a ``gpu`` implementation are the keyword options of its
     module's ``bind`` (what ``_switch._bind`` reads), ``None`` by default: the
     floor in the kernel's unit (``GPU_MIN_SIZE_UNITS``) below which a call
-    runs on the CPU, ``DEFAULT_MIN_SIZE`` when ``None``, and the memory limit."""
+    runs on the CPU, ``DEFAULT_MIN_SIZE`` when ``None``, and the memory limit.
+    Test options, ``_``-prefixed (D-D1), may follow."""
     assert set(prewarm.MODULES) == set(_switch.GPU_MIN_SIZE_UNITS)
     for kernel, module in prewarm.MODULES.items():
         assert _switch._REGISTRY[kernel]["gpu"] == module.__name__
-        assert module.bind.__kwdefaults__ == {
+        public = {k: v for k, v in module.bind.__kwdefaults__.items() if k[0] != "_"}
+        assert public == {
             "gpu_min_size": None,
             "gpu_memory_limit": None,
         }
