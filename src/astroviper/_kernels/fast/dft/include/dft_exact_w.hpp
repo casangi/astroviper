@@ -10,6 +10,7 @@
 // and its items. The rule is a function of the plane, l, m and pol_map alone; a D-B2 call takes
 // engine R on every plane, and the call's _engine option can force either engine.
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -169,21 +170,49 @@ struct OScratch {
 // Room in scratch for the items of planes of up to n_components components (orbit_item).
 void reserve(OScratch& scratch, i64 n_components);
 
-// The items of engine O of a plane: kOBlockSamples samples each, the last one partial.
-inline i64 orbit_items(const Plane& plane) {
-    return round_up(plane.n_samples, kOBlockSamples) / kOBlockSamples;
+// The items per worker that engine O's item size aims at (orbit_item_samples). The item size
+// only cuts a plane's samples into items, so it selects no bit (the lanes are independent, and
+// the core and the full function give the same bits). Measured (M, lane l3b fix round 1, HL
+// Tau at 6 and 2 threads, 16 to 4,096 rows): 1 is the fastest or within noise of it at every
+// size, 2 is up to 4 % slower (more passes over the records), and every value gives the same
+// bits; items of a fixed kOBlockSamples (before) made the time a step function of
+// n_samples / (kOBlockSamples x workers), +81 % from 1,536 to 1,792 rows at 6 threads.
+constexpr i64 kOItemsPerWorker = 1;
+
+// The samples of each item of engine O of a plane of n_samples samples in a call of `threads`
+// requested workers (processing_function_threads resolved, before the work caps it): the
+// plane's samples cut into rounds x threads items of equal size, rounded up to a lane group,
+// with rounds = max(kOItemsPerWorker, the rounds of kOBlockSamples-sample items), so that each
+// worker gets at least kOItemsPerWorker items (where the plane has that many lane groups) and
+// every round is full: no item is larger than kOBlockSamples (the scratch's room), and the time
+// of a call grows with its samples per worker, without a step at each multiple of
+// kOBlockSamples x threads.
+inline i64 orbit_item_samples(i64 n_samples, int threads) {
+    const i64 workers = std::max(threads, 1);
+    const i64 full = (n_samples + kOBlockSamples * workers - 1) / (kOBlockSamples * workers);
+    const i64 items = std::max(kOItemsPerWorker, full) * workers;
+    const i64 size = round_up((n_samples + items - 1) / items, kOGroupLanes);
+    return std::clamp<i64>(size, kOGroupLanes, kOBlockSamples);
 }
 
-// Item `item` of a plane packed into packed (its samples first = item x kOBlockSamples, ...):
-// u, v and w = uvw x scale[channel] (as engine R forms them), X = +0 per component and sample;
-// for each tile in order and each lane group of kOGroupLanes samples (the lanes past the
-// item's samples have u = v = w = 0 and go unused), routines.o_tables, then routines.o_tile,
-// with the core where the call's _core is "auto" and fl(max |w| of the group x the tile's max
-// |nu|) <= 1/8; then its samples of vis_data, X combined by the layout's correlations
-// (write_samples, as path S writes them). Allocates nothing once scratch is reserved.
+// The items of engine O of a plane, of item_samples samples each (orbit_item_samples), the
+// last one partial.
+inline i64 orbit_items(const Plane& plane, i64 item_samples) {
+    return round_up(plane.n_samples, item_samples) / item_samples;
+}
+
+// Item `item` of a plane packed into packed (its samples first = item x item_samples, ...;
+// item_samples <= kOBlockSamples): u, v and w = uvw x scale[channel] (as engine R forms them),
+// X = +0 per component and sample; for each tile in order and each lane group of kOGroupLanes
+// samples (the lanes past the item's samples have u = v = w = 0 and go unused),
+// routines.o_tables, then routines.o_tile, with the core where the call's _core is "auto" and
+// fl(max |w| of the group x the tile's max |nu|) <= 1/8; then its samples of vis_data, X
+// combined by the layout's correlations (write_samples, as path S writes them). Allocates
+// nothing once scratch is reserved.
 template <typename VisT>
 void orbit_item(const Call& call, const Samples& samples, const Plane& plane, const double* scale,
-                const OLayout& packed, const Kernels& routines, OScratch& scratch, i64 item);
+                const OLayout& packed, const Kernels& routines, OScratch& scratch,
+                i64 item_samples, i64 item);
 
 // Packs a plane's records (the plane, layout, l and m of count_orbits, and its counts) into
 // packed, reserved for counts: parallel over the tile rows on team, each record at the offset

@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <stdexcept>
 
 #include "dft_exact_w.hpp"
@@ -96,11 +97,15 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
     // the reference resolves it, against the most work of a plane (its items, or for its
     // packing its kept rows (R) or tile rows (O)), as path S does. A call of fewer rows than
     // threads can so have more workers than the reference starts (one per row at most), but
-    // never more than processing_function_threads (for <= 0, the hardware concurrency).
+    // never more than processing_function_threads (for <= 0, the hardware concurrency). Engine
+    // O's items are sized per plane for the threads requested (orbit_item_samples), which selects
+    // no bit.
     bool any_o = false;
     for (std::size_t index = 0; index < n_planes; ++index) any_o = any_o || is_o(index);
     std::vector<Chains> chains(n_planes);               // engine R's planes: their chains
     std::vector<std::vector<i64>> row_start(n_planes);  // and their kept rows' first pixels
+    std::vector<i64> item_samples(n_planes, 0);         // engine O's planes: their item size
+    const int requested = resolve_threads(call.threads, std::numeric_limits<i64>::max());
     OLayout packed;
     i64 max_pixels = 0, max_chains = 0, max_components = 0;
     int workers = 1;
@@ -111,9 +116,11 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
             const OCounts& plane_counts = counts[index];
             packed.reserve(plane_counts);
             max_components = std::max(max_components, plane_counts.n_components);
-            workers = std::max(workers, resolve_threads(call.threads,
-                                                        std::max(orbit_items(plane),
-                                                                 plane_counts.n_tile_rows)));
+            item_samples[index] = orbit_item_samples(plane.n_samples, requested);
+            workers = std::max(
+                workers, resolve_threads(call.threads,
+                                         std::max(orbit_items(plane, item_samples[index]),
+                                                  plane_counts.n_tile_rows)));
             continue;
         }
         any_r = true;
@@ -171,9 +178,10 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
         if (is_o(index)) {
             pack_orbits(values_of(plane), call.n_l, call.n_m, plane.layout, call.l, call.m,
                         counts[index], team, packed);
-            team.run(orbit_items(plane), [&](int worker, i64 item) {
+            const i64 size = item_samples[index];
+            team.run(orbit_items(plane, size), [&](int worker, i64 item) {
                 orbit_item<VisT>(call, samples, plane, scale, packed, routines,
-                                 o_scratch[static_cast<std::size_t>(worker)], item);
+                                 o_scratch[static_cast<std::size_t>(worker)], size, item);
             });
             continue;
         }

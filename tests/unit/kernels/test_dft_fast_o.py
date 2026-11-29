@@ -1441,8 +1441,9 @@ def _ref_run(call, threads=3):
 @ENGINES
 @pytest.mark.parametrize("name", O_GRIDS)
 def test_engine_o_is_bitwise_across_thread_counts(name, engine):
-    """900 samples (4 items of 256, the last partial) at threads 0, -1, 2, 3,
-    7 and 24 give one thread's bits; decide names engine O (forced), or the
+    """900 samples at threads 0, -1, 2, 3, 7 and 24 (items of 232, the last
+    partial, at 1 thread, of 152 at 3, 136 at 7 and 40 at 24 threads: review
+    r1, R1) give one thread's bits; decide names engine O (forced), or the
     rule's engine (by default: O on test 8's O grids)."""
     call = _o_call(name)
     options = {"_engine": engine} if engine else {}
@@ -1586,8 +1587,9 @@ def test_engine_o_is_bitwise_across_splits_of_the_rows_and_channels(engine):
 @ENGINES
 def test_engine_o_is_bitwise_across_sample_counts(engine):
     """Calls of 1, 7, 9, 255, 257 and 263 samples (one channel), from the
-    first row and from the fourth (other lanes, groups and items), give those
-    samples' bits of one call of 270."""
+    first row and from the fourth (other lanes, groups and items), at 3 and
+    24 threads (other item sizes: review r1, R1), give those samples' bits of
+    one call of 270 at 3 threads."""
     call = _o_call("centred_64x64_dense", n_time=1, n_baseline=270, n_chan=1)
     assert _decided(call, engine) == ("O",)
     path, expected = _o_run(call, _engine=engine)
@@ -1600,9 +1602,10 @@ def test_engine_o_is_bitwise_across_sample_counts(engine):
                 uvw=np.ascontiguousarray(call["uvw"][:, rows]),
                 vis_data=np.ascontiguousarray(call["vis_data"][:, rows]),
             )
-            path, vis = _o_run(part, _engine=engine)
-            assert path == "B"
-            assert vis.tobytes() == expected[:, rows].tobytes(), (start, count)
+            for threads in (3, 24):
+                path, vis = _o_run(part, threads=threads, _engine=engine)
+                assert path == "B"
+                assert vis.tobytes() == expected[:, rows].tobytes(), (start, count)
 
 
 @ENGINES

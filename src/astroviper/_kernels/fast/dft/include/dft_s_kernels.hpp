@@ -33,9 +33,9 @@ constexpr int kLanes = 16;
 // Path B's engine O (src/dft_orbits.cpp, dft_exact_w.hpp). Its tiles are kOTileCells x
 // kOTileCells cells of (row-class rank, column-class rank): the tile shape orders the records
 // and cuts the sums, so it is part of the arithmetic (it selects bits), a frozen constant and
-// not a tuning knob. An item is kOBlockSamples samples of a plane, computed in lane groups of
-// kOGroupLanes (2 vectors of 4); kOChunkComponents components are summed at a time (more are
-// processed in chunks of it).
+// not a tuning knob. An item is up to kOBlockSamples samples of a plane (orbit_item_samples, which
+// selects no bit), computed in lane groups of kOGroupLanes (2 vectors of 4); kOChunkComponents
+// components are summed at a time (more are processed in chunks of it).
 constexpr int kOTileCells = 64;
 constexpr int kOGroupLanes = 8;
 constexpr int kOBlockSamples = 256;

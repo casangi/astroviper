@@ -364,12 +364,13 @@ void reserve(OScratch& scratch, i64 n_components) {
 
 template <typename VisT>
 void orbit_item(const Call& call, const Samples& samples, const Plane& plane, const double* scale,
-                const OLayout& packed, const Kernels& routines, OScratch& scratch, i64 item) {
+                const OLayout& packed, const Kernels& routines, OScratch& scratch,
+                i64 item_samples, i64 item) {
     const i64* rows = samples.rows.data() + samples.row_start[plane.a_time];
     const i64* channels = samples.channels.data() + samples.channel_start[plane.a_chan];
     const i64 n_channels = samples.n_channels(plane.a_chan);
-    const i64 first = item * kOBlockSamples;
-    const i64 count = std::min<i64>(kOBlockSamples, plane.n_samples - first);
+    const i64 first = item * item_samples;
+    const i64 count = std::min<i64>(item_samples, plane.n_samples - first);
     const i64 groups = round_up(count, kOGroupLanes) / kOGroupLanes;
     double* u = scratch.u.get(kOBlockSamples);
     double* v = scratch.v.get(kOBlockSamples);
@@ -620,9 +621,9 @@ DFT_ORBITS_INSTANTIATE(std::complex<double>)
 
 template void orbit_item<std::complex<float>>(const Call&, const Samples&, const Plane&,
                                               const double*, const OLayout&, const Kernels&,
-                                              OScratch&, i64);
+                                              OScratch&, i64, i64);
 template void orbit_item<std::complex<double>>(const Call&, const Samples&, const Plane&,
                                                const double*, const OLayout&, const Kernels&,
-                                               OScratch&, i64);
+                                               OScratch&, i64, i64);
 
 }  // namespace dft_fast
