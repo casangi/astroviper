@@ -78,9 +78,10 @@ inline int pass_index(const std::string& name) {
 }
 
 // Per pass, the least grid pixel count from which the pass runs on the device (a grid of fewer pixels runs it on the
-// host), or kHost: the host at any size. The grid of "psf" and "scale_update" is the padded one (padNx x padNy),
-// that of "residual_phase" the scale-0 box's grid (good_fft_size(2 bw - 1) x good_fft_size(2 bh - 1)), that of the others
-// the image (nx x ny).
+// host), or kHost: the host at any size. The grid of "psf", "scale_update" and "padded_convolve" is the padded one
+// (padNx x padNy), that of "residual_phase" the scale-0 box's grid (good_fft_size(2 bw - 1) x good_fft_size(2 bh -
+// 1)), that of "objective" each evaluation's (its cutout grid, or the padded one in its padded branch), that of the
+// others the image (nx x ny).
 struct Placement {
     static constexpr std::int64_t kHost = -1;
     std::array<std::int64_t, kPassCount> least{kHost, kHost, kHost, kHost, kHost, kHost, kHost, kHost};

@@ -979,7 +979,9 @@ private:
         if (fromStep) {
             aspdev::search_extrema(step_, dev_->whole_image(), nx_, maxima[0], posMaxI[0], posMaxJ[0]);
         } else {
-            ensureHost();  // the device holds the residual only after a measure or a step: not reached
+            // the device holds the residual, but peakResidualMasked took no measure since its last write (e.g. after
+            // a device write-back with the significance off): it comes back for the host's scale-0 search
+            ensureHost();
             if (static_cast<int>(rowExtrema_.size()) < 1) rowExtrema_.resize(1);
             find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
                                   posMaxJ[0], nthreads(), rowExtrema_[0]);
