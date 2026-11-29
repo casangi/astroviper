@@ -158,17 +158,12 @@ _B_R = 64
 _CPU_MAC_RATE = 25.8e9
 _MIN_SECONDS = 0.3
 _MIN_N_B = 8
-#: The host's poll of the device's events, in seconds (a blocking
-#: synchronize would spin a core: GD4 §4.4).
-_POLL_S = 0.002
 #: The threads of a block of the kernels, and the edge of the GEMM's tile
 #: (``cuda/dft_separable.cu``'s __launch_bounds__ and kTile).
 _THREADS = 256
 _TILE = 64
 #: The most blocks along a grid's y axis (CUDA's limit).
 _GRID_Y = 65535
-_SPEED_OF_LIGHT = 299792458.0
-_PRELUDE = ("exact_fp.cuh", "dft_phasor.cuh")
 #: The rows of a micro-panel of _pack's P and Q (kTileRows).
 _TILE_ROWS = 6
 #: The GEMM's folded columns per k-step (``cuda/dft_separable.cu``'s kStep).
@@ -178,13 +173,13 @@ _K_STEP = 16
 _ZERO_TILES = True
 #: The "auto" share (GD4 §6.5; timing only, E until G9): path S's
 #: multiply-adds per second on the GPU on 82 multiprocessors (the RTX 3090,
-#: GD4 EJ 0, M), the bounds of the CPU's fraction of the two rates, and the
-#: least seconds of each side at its rate.
+#: GD4 EJ 0, M). The bounds of the CPU's fraction of the two rates, the least
+#: seconds of each side at its rate and the clock of the walls are dft.py's
+#: (``_SHARE_BOUNDS``, ``_SHARE_MIN_S``, ``_clock``), as are the poll of the
+#: device's events (``_wait``), the pool's rounding (``_rounded``), the speed
+#: of light and the preludes (``_PRELUDE``): one value for both paths, which a
+#: patch of dft.py's reaches (:func:`_dft`).
 _GPU_MAC_RATE = 132e9
-_SHARE_BOUNDS = (0.1, 0.9)
-_SHARE_MIN_S = 0.2
-#: The clock of the shares' walls (which calibrate the "auto" share's rates).
-_clock = time.perf_counter
 #: The reasons of a path S call that the CPU runs.
 LAYOUT, FILL, FIT, SHARE = "layout", "fill", "fit", "share"
 #: The trace's ``share_rule``: the option's rule, or why the call was not
@@ -201,10 +196,12 @@ OFF, FORCED, AUTO, UNRATED, TIMES, MEMORY, DECIDE = (
 
 
 def _dft():
-    """:mod:`astroviper._kernels.gpu.dft`, whose rules and helpers ``gpu_s``
-    shares with the path ``"gpu"`` (the variant of a block, the device memory
-    available, the rated FP64 class, the write): imported when first needed,
-    since it imports this module."""
+    """:mod:`astroviper._kernels.gpu.dft`, whose rules, helpers and constants
+    ``gpu_s`` shares with the path ``"gpu"`` (the variant of a block, the
+    device memory available, the rated FP64 class, the write, the share's
+    bounds and clock, the poll, the pool's rounding, the speed of light, the
+    preludes): imported when first needed, since it imports this module, and
+    read at each use, so that a patch of one of them reaches both paths."""
     from astroviper._kernels.gpu import dft
 
     return dft
@@ -293,13 +290,9 @@ def scaled(call, rows_k, chans_k):
     in turns per unit direction cosine, as path S forms them: scale = RN(f /
     299792458.0) per channel, then u = RN(uvw0 scale) and v = RN(uvw1 scale),
     one rounding each (``dft_separable.cpp:149-152``, ``:234``)."""
-    scale = np.divide(call.frequency[chans_k], _SPEED_OF_LIGHT)
+    scale = np.divide(call.frequency[chans_k], _dft()._SPEED_OF_LIGHT)
     uvw = call.uvw.reshape(-1, 3)
     return np.multiply(uvw[rows_k, 0], scale), np.multiply(uvw[rows_k, 1], scale)
-
-
-def _rounded(*sizes):
-    return sum(-(-int(s) // 512) * 512 for s in sizes)
 
 
 def _bands(n_packed):
@@ -327,7 +320,7 @@ def _resident(plane, n_pol):
     flags = ()
     if _ZERO_TILES and F:
         flags = (_bands(plane.n_packed)[1] * _blocks(F, _K_STEP),) * 2
-    return _rounded(
+    return _dft()._rounded(
         *(8 * r_pad * F,) * 2,  # P, Q
         8 * F,  # m_a
         8 * R,  # l_kept
@@ -341,7 +334,7 @@ def _block_bytes(plane, n_b, n_pol):
     if plane.C == 0:
         return 0
     C, F = plane.C, plane.F
-    return _rounded(
+    return _dft()._rounded(
         *(8 * n_b,) * 2,  # u, v
         *(8 * F * n_b,) * 2,  # cos, sin
         *(8 * _B_R * n_b,) * 2,  # T_re, T_im
@@ -409,20 +402,21 @@ def split_rows(share, n_rows, used, mac, rates, factors=(1.0, 1.0)):
     ``share`` ``"off"``: n_rows; the GPU's fraction f in [0, 1]: round(f
     n_rows) (ties to even); ``"auto"``: with the rates ``(R_gpu, R_cpu)``
     (:func:`_rates`) times their calibration ``factors``, the CPU's fraction
-    f_cpu = R_cpu / (R_cpu + R_gpu): above :data:`_SHARE_BOUNDS` None, below
-    them n_rows; within them round((1 - f_cpu) n_rows), if each side then
-    takes at least :data:`_SHARE_MIN_S` seconds at its rate (its used rows'
-    fraction of ``mac``), else n_rows. Timing only: no byte depends on
-    r_s."""
+    f_cpu = R_cpu / (R_cpu + R_gpu): above dft.py's ``_SHARE_BOUNDS`` None,
+    below them n_rows; within them round((1 - f_cpu) n_rows), if each side
+    then takes at least dft.py's ``_SHARE_MIN_S`` seconds at its rate (its
+    used rows' fraction of ``mac``), else n_rows. Timing only: no byte
+    depends on r_s."""
     if share == "off":
         return n_rows
     if share != "auto":
         return round(share * n_rows)
+    dft = _dft()
     r_gpu, r_cpu = rates[0] * factors[0], rates[1] * factors[1]
     if not (r_gpu > 0.0 and r_cpu > 0.0):  # NaN fails too
         return n_rows
     f_cpu = r_cpu / (r_cpu + r_gpu)
-    low, high = _SHARE_BOUNDS
+    low, high = dft._SHARE_BOUNDS
     if f_cpu > high:
         return None
     if not (f_cpu >= low and used.size):
@@ -431,7 +425,7 @@ def split_rows(share, n_rows, used, mac, rates, factors=(1.0, 1.0)):
     gpu_rows = int(np.searchsorted(used, r_s))
     gpu_s = mac * gpu_rows / used.size / r_gpu
     cpu_s = mac * (used.size - gpu_rows) / used.size / r_cpu
-    if min(gpu_s, cpu_s) < _SHARE_MIN_S:
+    if min(gpu_s, cpu_s) < dft._SHARE_MIN_S:
         return n_rows
     return r_s
 
@@ -440,10 +434,11 @@ def _calibrated(rates, gpu_mac, gpu_s, cpu_mac, cpu_s):
     """The calibration factors ``(GPU, CPU)`` of a shared call's walls: each
     side's measured rate (its multiply-adds over its wall) over its estimate
     in ``rates`` (:func:`_rates`); None when a side has no work or a wall is
-    shorter than :data:`_SHARE_MIN_S` (no measure of a rate)."""
+    shorter than dft.py's ``_SHARE_MIN_S`` (no measure of a rate)."""
+    least = _dft()._SHARE_MIN_S
     if not (gpu_mac > 0 and cpu_mac > 0):
         return None
-    if not (gpu_s >= _SHARE_MIN_S and cpu_s >= _SHARE_MIN_S):
+    if not (gpu_s >= least and cpu_s >= least):
         return None
     return gpu_mac / gpu_s / rates[0], cpu_mac / cpu_s / rates[1]
 
@@ -538,13 +533,14 @@ class _Share:
         self.thread = thread
 
     def _run(self):
-        t0 = _clock()
+        clock = _dft()._clock
+        t0 = clock()
         try:
             # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
             self.path = self.fast.dft_predict(*self.args)
         except BaseException as e:  # raised after the GPU's rows
             self.error = e
-        self.seconds = _clock() - t0
+        self.seconds = clock() - t0
 
     def join(self):
         if self.thread is not None:
@@ -738,8 +734,9 @@ def _shared(
         at[:] = [plane.index, 0]
         weights.append(_upload(executor, fast, call, plane, options, stats, tiles))
     blocks = [0] * len(planes)
+    clock = _dft()._clock
     share.start()
-    t0 = _clock()
+    t0 = clock()
     try:
         for k, (plane, n_b, w) in enumerate(zip(planes, sizes, weights, strict=True)):
             at[:] = [plane.index, 0]
@@ -749,7 +746,7 @@ def _shared(
             )
             blocks[k] = at[1]
     finally:
-        gpu_s = _clock() - t0
+        gpu_s = clock() - t0
         share.join()
         stats["cpu_s"] = share.seconds
         if share.error is None and share.path == "S":
@@ -913,13 +910,6 @@ def _launch(kernel, grid, block, args):
     kernel(grid, block, args)
 
 
-def _wait(event):
-    """Wait for ``event`` by polling it, the GIL released between the polls
-    (GD4 §4.4: a blocking synchronize would spin a core)."""
-    while not event.done:
-        time.sleep(_POLL_S)
-
-
 def _blocks(count, per_block):
     return -(-count // per_block)
 
@@ -950,9 +940,10 @@ class _Cuda:
             yield
 
     def _function(self, names, name):
-        key = ("dft_separable", names, False, _PRELUDE)  # Device.module's
+        prelude = _dft()._PRELUDE
+        key = ("dft_separable", names, False, prelude)  # Device.module's
         compiled = key in self.device.compile_s
-        functions = self.device.module("dft_separable", names, prelude=_PRELUDE)
+        functions = self.device.module("dft_separable", names, prelude=prelude)
         if not compiled:
             self.compile_s += self.device.compile_s.get(key, 0.0)
         return functions[name]
@@ -979,7 +970,7 @@ class _Cuda:
         with self._on():
             end = self.cp.cuda.Event()
             end.record(self.stream)
-        _wait(end)
+        _dft()._wait(end)  # by polling (dft.py's: GD4 §4.4)
         self.device_s += self.cp.cuda.get_elapsed_time(self._start, end) / 1e3
         self._start = None
 

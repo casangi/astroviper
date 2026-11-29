@@ -151,6 +151,9 @@ run on it.
     ``"fit"``.
 31. gpu_s allocates no pinned memory and leaves CuPy's pinned pool's free
     blocks alone (L4's R3), with dft=fast's bytes.
+32. The share's bounds and least seconds, its clock, the poll, the pool's
+    rounding, the speed of light and the preludes are dft.py's (no copy in
+    ``_dft_s``), and a patch of dft.py's reaches gpu_s.
 """
 
 import functools
@@ -1295,7 +1298,7 @@ def test_the_kernels_pass_the_ptx_audit(arch):
     """Only ``.rn`` double additions, subtractions and multiplications among
     the float instructions (beside loads, stores and moves), nothing flushed,
     fused, approximate or a sign operation, no conversion."""
-    assert _dft_s._PRELUDE == ptx_audit.DFT_PRELUDES and len(_audited()) == 22
+    assert gpu._PRELUDE == ptx_audit.DFT_PRELUDES and len(_audited()) == 22
     ptx = ptx_audit.module_ptx(
         "dft_separable", _audited(), arch, ptx_audit.DFT_PRELUDES
     )
@@ -1481,7 +1484,7 @@ PINS = {
         ),
         (),
         (
-            "scale = np.divide(call.frequency[chans_k], _SPEED_OF_LIGHT)",
+            "scale = np.divide(call.frequency[chans_k], _dft()._SPEED_OF_LIGHT)",
             "return np.multiply(uvw[rows_k, 0], scale), np.multiply(uvw[rows_k, 1], scale)",
         ),
     ),
@@ -1967,7 +1970,7 @@ def test_a_launch_failure_in_plane_2_of_3(device, monkeypatch, reports, share):
     planes = _plan(args, kwargs)[2]
     assert [(q.index, q.n) for q in planes] == [(0, 48), (1, 48), (2, 48)]
     names = _dft_s._names(1, 0)
-    phasors = device.module("dft_separable", names, prelude=_dft_s._PRELUDE)[names[0]]
+    phasors = device.module("dft_separable", names, prelude=gpu._PRELUDE)[names[0]]
     errors = device.cp.cuda.runtime.CUDARuntimeError
     launch, seen = _dft_s._launch, []
 
@@ -2178,7 +2181,7 @@ def test_two_threads_give_the_serial_bytes(device, reports, monkeypatch):
     for name, make in makes.items():
         assert serial[name] == _fast(make)
     entered, second_done = threading.Event(), threading.Event()
-    wait = _dft_s._wait
+    wait = gpu._wait
 
     def held(event):
         if threading.current_thread().name == "first" and not entered.is_set():
@@ -2186,7 +2189,7 @@ def test_two_threads_give_the_serial_bytes(device, reports, monkeypatch):
             second_done.wait(60)
         wait(event)
 
-    monkeypatch.setattr(_dft_s, "_wait", held)
+    monkeypatch.setattr(gpu, "_wait", held)
     outcomes = {}
 
     def work(name):
@@ -2259,8 +2262,9 @@ def test_the_calibration():
 
 
 class _Walls:
-    """A clock for ``_dft_s._clock``: each reading advances the reading
-    thread's own time, by 1 s in a CPU share's thread and 2 s elsewhere."""
+    """A clock for ``gpu._clock`` (which gpu_s reads): each reading advances
+    the reading thread's own time, by 1 s in a CPU share's thread and 2 s
+    elsewhere."""
 
     def __init__(self):
         self.local = threading.local()
@@ -2284,7 +2288,7 @@ def test_an_auto_share_and_its_calibration_keep_the_bytes(monkeypatch, twin, rep
     (GPU) and 1 s (CPU) calibrate the factors, which move the next call's r_s;
     dft=fast's bytes every time."""
     monkeypatch.setattr(_dft_s, "_calibration", _dft_s._Calibration())
-    monkeypatch.setattr(_dft_s, "_clock", _Walls())
+    monkeypatch.setattr(gpu, "_clock", _Walls())
     make = _s_make("invariance")
     want = _fast(make)
     planes = _plan(*make())[2]
@@ -2565,7 +2569,7 @@ def test_auto_shares_only_on_the_rated_class(monkeypatch, twin, reports):
     there, and measures them. dft=fast's bytes in every call."""
     monkeypatch.setattr(gpu, "_capability", lambda device: "75")
     monkeypatch.setattr(_dft_s, "_calibration", _dft_s._Calibration())
-    monkeypatch.setattr(_dft_s, "_SHARE_MIN_S", 0.0)
+    monkeypatch.setattr(gpu, "_SHARE_MIN_S", 0.0)
     make = _s_make("invariance")
     used = _flat_used(make()[0])
     auto = gpu.bind("dft_predict", gpu_min_size=0)
@@ -2625,3 +2629,43 @@ def test_gpu_s_leaves_cupys_pinned_pool_alone(device, monkeypatch, reports):
     route, outcome = _route(_on_device(_share="off"), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
     assert allocations == [] and pool.n_free_blocks() == free
+
+
+# ==================================================================================================== fix round 1
+# ---------------------------------------------------------------------------------------------- 32. one copy
+#: dft.py's names that gpu_s reads at each use, none of them its own (review r1 H5).
+SHARED_NAMES = (
+    "_wait",
+    "_rounded",
+    "_POLL_S",
+    "_SPEED_OF_LIGHT",
+    "_PRELUDE",
+    "_SHARE_BOUNDS",
+    "_SHARE_MIN_S",
+    "_clock",
+)
+
+
+def test_gpu_s_reads_dft_s_shared_helpers(monkeypatch):
+    """The share's bounds and least seconds, its clock, the poll, the pool's
+    rounding, the speed of light and the preludes are dft.py's, read at each
+    use: gpu_s keeps no copy of them, and a patch of dft.py's reaches it (the
+    clock, the poll and the preludes: tests 23, 24 and 25)."""
+    assert [name for name in SHARED_NAMES if hasattr(_dft_s, name)] == []
+    rates = (6.0e9, 4.0e9)  # f_cpu 0.4: 600 GPU rows of 1000, 0.2 s a side at 2e9
+    assert _auto_split(rates, mac=2.0e9) == 600
+    monkeypatch.setattr(gpu, "_SHARE_MIN_S", 0.25)
+    assert _auto_split(rates, mac=2.0e9) == 1000
+    monkeypatch.setattr(gpu, "_SHARE_BOUNDS", (0.5, 0.9))
+    assert _auto_split(rates) == 1000
+    monkeypatch.setattr(gpu, "_SHARE_BOUNDS", (0.1, 0.3))
+    assert _auto_split(rates) is None
+    call, _, planes = _plan(*_s_make("invariance")())
+    monkeypatch.setattr(gpu, "_POOL_ROUNDING", 1 << 20)
+    assert _dft_s.need(planes[0], 8, 3) % (1 << 20) == 0
+    rows, chans = np.arange(4), np.zeros(4, np.int64)
+    monkeypatch.setattr(gpu, "_SPEED_OF_LIGHT", 1.0)
+    u, v = _dft_s.scaled(call, rows, chans)
+    uvw = call.uvw.reshape(-1, 3)[rows]
+    np.testing.assert_array_equal(u, uvw[:, 0] * call.frequency[0])
+    np.testing.assert_array_equal(v, uvw[:, 1] * call.frequency[0])
