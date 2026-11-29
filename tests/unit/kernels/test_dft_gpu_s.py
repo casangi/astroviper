@@ -124,10 +124,10 @@ run on it.
 24. Two threads at once give the serial calls' bytes, one of them routed
     ``"device_busy"``.
 25. The ``"auto"`` rule (no device): the bounds of the CPU's fraction, the
-    0.2 s sides, the calibration factors; through the twin, an ``"auto"``
-    share, a calibrated one (its r_s moved), the CPU alone (``"share"``) and
-    the GPU alone, and weights that do not fit together (``"memory"``), all
-    with dft=fast's bytes.
+    0.2 s sides, the calibration (dft.py's, L4's rule, by the call's kind);
+    through the twin, an ``"auto"`` share, a calibrated one (its r_s moved),
+    the CPU alone (``"share"``) and the GPU alone, and weights that do not
+    fit together (``"memory"``), all with dft=fast's bytes.
 26. Engine O (L3b): every call with a plane on engine O (the B cases of
     ``fc.DECIDE_CASES`` that ``decide()`` gives one, test_dft_fast_o's O
     grids, its O call and its call of an O and an R plane, a complex64 one)
@@ -146,7 +146,9 @@ run on it.
     "auto" rule's G1, G2, masks 3 and 15 (``"g1"`` forces the variant only,
     ``"g2,emu7"`` both), with dft=fast's bytes.
 29. On an FP64 class without measured rates, ``"auto"`` gives the GPU every
-    row (``"unrated"``) until a (forced) shared call has measured the rates.
+    row (``"unrated"``) until a GPU call of the kind, an unshared one too,
+    has measured the GPU's rate (L4's rule), that first measure taken as it
+    is; a forced share runs on any class.
 30. ``_dft_s._available`` is dft.py's; a fraction below one byte routes
     ``"fit"``.
 31. gpu_s allocates no pinned memory and leaves CuPy's pinned pool's free
@@ -154,6 +156,12 @@ run on it.
 32. The share's bounds and least seconds, its clock, the poll, the pool's
     rounding, the speed of light and the preludes are dft.py's (no copy in
     ``_dft_s``), and a patch of dft.py's reaches gpu_s.
+33. L4's calibration rule (review r1's R1 and R2), through the twin: one
+    slow wall moves a factor by at most 2, so that it cannot leave "auto" on
+    the CPU alone (the review's stub probe: six calls on ``"share"``); a call
+    that compiled or loaded a kernel measures no GPU rate; a forced
+    ``_variant`` measures nothing; an unshared GPU call measures the GPU's
+    rate, keyed by the call's kind. dft=fast's bytes in every call.
 """
 
 import functools
@@ -433,6 +441,16 @@ def reports(monkeypatch):
         gpu, "report_path", lambda kernel, path, **f: seen.append((kernel, path, f))
     )
     return seen
+
+
+@pytest.fixture(autouse=True)
+def calibration(monkeypatch):
+    """A fresh calibration of the "auto" shares (dft.py's, which gpu_s keys
+    by its own kinds) for each test: process state that only the timing
+    reads."""
+    fresh = gpu._Calibration()
+    monkeypatch.setattr(gpu, "_calibration", fresh)
+    return fresh
 
 
 def _sizes(monkeypatch, n_b, b_r):
@@ -1646,7 +1664,7 @@ def _expected_rows(device, share, args, threads):
     planes = _plan(args, {})[2]
     mac = sum(q.mac for q in planes)
     rates = _dft_s._rates(device, threads)
-    factors = _dft_s._calibration.get(device.id)
+    factors = gpu._calibration.get(_dft_s._kind(planes))
     r_s = _dft_s.split_rows(share, n_rows, used, mac, rates, factors)
     if r_s is None:
         return None
@@ -2247,17 +2265,19 @@ def test_the_auto_rule_needs_sides_of_a_fifth_of_a_second():
 
 
 def test_the_calibration():
-    """The factors are each side's measured rate over its estimate, only
-    from walls of at least 0.2 s; they move r_s."""
+    """gpu_s's factors are dft.py's (L4's rule, ``gpu._calibrate_kind``): a
+    part's measured rate over its estimate, only from walls of at least 0.2
+    s, keyed by the call's kind, ``("S", the most components of its
+    planes)``, apart from the path ``"gpu"``'s kinds; they move r_s."""
     rates = (6.0e9, 4.0e9)
-    assert _dft_s._calibrated(rates, 6e9, 1.0, 2e9, 1.0) == (1.0, 0.5)
-    assert _dft_s._calibrated(rates, 6e9, 0.199, 2e9, 1.0) is None
-    assert _dft_s._calibrated(rates, 6e9, 1.0, 2e9, 0.199) is None
-    assert _dft_s._calibrated(rates, 0, 1.0, 2e9, 1.0) is None
-    calibration = _dft_s._Calibration()
-    assert calibration.get(0) == (1.0, 1.0)
-    calibration.set(0, (1.0, 0.5))
-    assert calibration.get(0) == (1.0, 0.5) and calibration.get(1) == (1.0, 1.0)
+    assert gpu._measured(6e9, 1.0, rates[0]) == 1.0
+    assert gpu._measured(2e9, 1.0, rates[1]) == 0.5
+    assert gpu._measured(6e9, 0.199, rates[0]) is None
+    assert gpu._measured(0, 1.0, rates[1]) is None
+    assert not hasattr(_dft_s, "_Calibration") and not hasattr(_dft_s, "_calibrated")
+    planes = _plan(*_s_make("invariance")())[2]
+    assert _dft_s._kind(planes) == ("S", max(q.C for q in planes))
+    assert _dft_s._kind(()) == ("S", 0)
     assert _auto_split(rates) == 600 and _auto_split(rates, factors=(1.0, 0.5)) == 750
 
 
@@ -2275,6 +2295,27 @@ class _Walls:
         return self.local.t
 
 
+class _SetWalls:
+    """A clock for ``gpu._clock``: the readings of the test's thread (the
+    GPU's walls) alternate between 0 and the next of ``gpu_s``, those of any
+    other thread (a CPU share's) between 0 and the next of ``cpu_s``; the
+    last wall of each repeats (L4's ``test_dft_gpu._Walls`` with sequences)."""
+
+    def __init__(self, gpu_s, cpu_s=(1.0,)):
+        self.host = threading.current_thread()
+        self.walls = {True: tuple(gpu_s), False: tuple(cpu_s)}
+        self.calls = {True: 0, False: 0}
+        self.lock = threading.Lock()
+
+    def __call__(self):
+        host = threading.current_thread() is self.host
+        with self.lock:
+            k = self.calls[host]
+            self.calls[host] += 1
+        walls = self.walls[host]
+        return walls[min(k // 2, len(walls) - 1)] * (k % 2)
+
+
 def _auto_rates(monkeypatch, mac, threads, f_cpu):
     """Rates that give the CPU the fraction ``f_cpu`` and each side mac /
     (rate sum) seconds: R_gpu + R_cpu = mac."""
@@ -2282,12 +2323,24 @@ def _auto_rates(monkeypatch, mac, threads, f_cpu):
     monkeypatch.setattr(_dft_s, "_CPU_MAC_RATE", f_cpu * mac / threads)
 
 
-def test_an_auto_share_and_its_calibration_keep_the_bytes(monkeypatch, twin, reports):
+def _auto_call(monkeypatch, f_cpu=0.4):
+    """``(make, planes, dft=fast's outcome)`` of the invariance call (690
+    used flat rows, 3 threads) under rates that give the CPU the fraction
+    ``f_cpu``: at 0.4 the "auto" share gives the GPU 414 rows, and each
+    side's part takes 1 s at its rate."""
+    make = _s_make("invariance")
+    planes = _plan(*make())[2]
+    _auto_rates(monkeypatch, sum(q.mac for q in planes), 3, f_cpu)
+    return make, planes, _fast(make)
+
+
+def test_an_auto_share_and_its_calibration_keep_the_bytes(
+    monkeypatch, twin, reports, calibration
+):
     """The invariance call (690 flat rows, all used; 3 threads) through the
     twin and the CPU: rates of f_cpu 0.4 share it at r_s = 414; walls of 2 s
-    (GPU) and 1 s (CPU) calibrate the factors, which move the next call's r_s;
-    dft=fast's bytes every time."""
-    monkeypatch.setattr(_dft_s, "_calibration", _dft_s._Calibration())
+    (GPU) and 1 s (CPU) calibrate the factors (0.5, 1), within the step of
+    2, which move the next call's r_s; dft=fast's bytes every time."""
     monkeypatch.setattr(gpu, "_clock", _Walls())
     make = _s_make("invariance")
     want = _fast(make)
@@ -2305,7 +2358,9 @@ def test_an_auto_share_and_its_calibration_keep_the_bytes(monkeypatch, twin, rep
     assert fields["cpu_s"] == 1.0
     rates = _dft_s._rates(twin.device, 3)
     factors = (mac * 414 / 690 / 2.0 / rates[0], mac * 276 / 690 / 1.0 / rates[1])
-    np.testing.assert_allclose(_dft_s._calibration.get(0), factors, rtol=1e-15)
+    np.testing.assert_allclose(factors, (0.5, 1.0), rtol=1e-12)
+    got = calibration.get(_dft_s._kind(planes))
+    np.testing.assert_allclose(got, factors, rtol=1e-15)
     r_s = _dft_s.split_rows("auto", 690, np.arange(690), mac, rates, factors)
     assert r_s not in (414, 690)
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
@@ -2317,7 +2372,6 @@ def test_an_auto_share_and_its_calibration_keep_the_bytes(monkeypatch, twin, rep
 def test_the_auto_rule_outside_its_bounds(monkeypatch, twin, reports, f_cpu):
     """f_cpu above 0.9: the CPU runs the whole call (routed, ``"share"``);
     below 0.1: the GPU alone; dft=fast's bytes."""
-    monkeypatch.setattr(_dft_s, "_calibration", _dft_s._Calibration())
     make = _s_make("invariance")
     mac = sum(q.mac for q in _plan(*make())[2])
     _auto_rates(monkeypatch, mac, 3, f_cpu)
@@ -2562,29 +2616,39 @@ def test_the_auto_emu_rule_on_the_device(device, monkeypatch, reports, warps, va
 
 
 # ---------------------------------------------------------------------------------------------- 29. unrated
-def test_auto_shares_only_on_the_rated_class(monkeypatch, twin, reports):
+def test_auto_shares_on_an_unrated_class_once_a_gpu_call_measured_the_rate(
+    monkeypatch, twin, reports, calibration
+):
     """On a device of an FP64 class without measured rates (7.5 here) the
     "auto" share gives the GPU every row (``share_rule`` ``"unrated"``) until
-    a shared call on the device has measured the rates; a forced share runs
-    there, and measures them. dft=fast's bytes in every call."""
+    a GPU call of the kind has measured the GPU's rate there (L4's rule;
+    review r1's R2): that first "auto" call, unshared, measures it from its
+    walls (the factor 1/4, taken as it is: on such a class no estimate bounds
+    it), and the next "auto" call shares by it (188 GPU rows of 690, not
+    414). A forced share runs on any class. dft=fast's bytes in every
+    call."""
     monkeypatch.setattr(gpu, "_capability", lambda device: "75")
-    monkeypatch.setattr(_dft_s, "_calibration", _dft_s._Calibration())
-    monkeypatch.setattr(gpu, "_SHARE_MIN_S", 0.0)
-    make = _s_make("invariance")
+    make, planes, want = _auto_call(monkeypatch)
+    mac = sum(q.mac for q in planes)
+    rates = _dft_s._rates(twin.device, 3)
+    alone = mac / (0.25 * rates[0])  # every row on the GPU at a quarter of its rate
+    monkeypatch.setattr(gpu, "_clock", _SetWalls(gpu_s=(alone / len(planes),)))
     used = _flat_used(make()[0])
     auto = gpu.bind("dft_predict", gpu_min_size=0)
     route, outcome = _route(auto, make, reports)
-    assert route[0] == "gpu_s" and outcome == _fast(make)
+    assert route[0] == "gpu_s" and outcome == want
     assert (route[1]["share_rule"], route[1]["gpu_rows"]) == ("unrated", used.size)
+    route, outcome = _route(auto, make, reports)
+    assert route[0] == "gpu_s" and outcome == want
+    r_s = _dft_s.split_rows("auto", 690, used, mac, rates, (0.25, 1.0))
+    assert (route[1]["share_rule"], route[1]["gpu_rows"], r_s) == ("auto", 188, 188)
+    kind = _dft_s._kind(planes)
+    assert set(calibration.gpu) == {kind} and calibration.measured(kind)
+    monkeypatch.setattr(gpu, "_calibration", gpu._Calibration())
     forced = gpu.bind("dft_predict", gpu_min_size=0, _share=0.5)
     route, outcome = _route(forced, make, reports)
-    assert route[0] == "gpu_s" and outcome == _fast(make)
-    assert route[1]["share_rule"] == "forced" and route[1]["cpu_rows"] > 0
-    assert _dft_s._calibration.measured(twin.device.id)
-    _dft_s._calibration.set(twin.device.id, (1.0, 1.0))  # the twin's walls aside
-    route, outcome = _route(auto, make, reports)
-    assert route[0] == "gpu_s" and outcome == _fast(make)
-    assert route[1]["share_rule"] == "auto"
+    assert route[0] == "gpu_s" and outcome == want
+    assert (route[1]["share_rule"], route[1]["cpu_rows"]) == ("forced", 345)
 
 
 # ---------------------------------------------------------------------------------------------- 30. one available
@@ -2669,3 +2733,108 @@ def test_gpu_s_reads_dft_s_shared_helpers(monkeypatch):
     uvw = call.uvw.reshape(-1, 3)[rows]
     np.testing.assert_array_equal(u, uvw[:, 0] * call.frequency[0])
     np.testing.assert_array_equal(v, uvw[:, 1] * call.frequency[0])
+
+
+# ---------------------------------------------------------------------------------------------- 33. L4's rule
+def test_one_slow_wall_cannot_leave_auto_on_the_cpu_alone(
+    monkeypatch, twin, reports, calibration
+):
+    """Review r1's stub probe (R1): one shared call whose GPU wall is 20 times
+    its estimate measures the GPU factor 0.05; taken as it is, it gives f_cpu
+    0.93, and every later "auto" call ran on the CPU alone (routed
+    ``"share"``, the device unused), so that no call measured again. With
+    L4's rule one wall moves a factor by at most 2 (to 0.5): the next six
+    "auto" calls share on the device (walls of 1 s), each measuring again.
+    dft=fast's bytes in every call."""
+    make, planes, want = _auto_call(monkeypatch)
+    monkeypatch.setattr(gpu, "_clock", _SetWalls(gpu_s=(20.0, 1.0)))
+    auto = gpu.bind("dft_predict", gpu_min_size=0)
+    route, outcome = _route(auto, make, reports)
+    assert route[0] == "gpu_s" and outcome == want
+    assert (route[1]["share_rule"], route[1]["gpu_rows"]) == ("auto", 414)
+    first = dict(calibration.gpu), dict(calibration.cpu)
+    later = [_route(auto, make, reports) for _ in range(6)]
+    assert [route[0] for route, _ in later] == ["gpu_s"] * 6
+    assert [outcome == want for _, outcome in later] == [True] * 6
+    for route, _ in later:
+        assert route[1]["share_rule"] == "auto" and route[1]["cpu_rows"] > 0
+    assert all(executor.blocks for executor in twin.executors)
+    kind = _dft_s._kind(planes)
+    assert first[0] == {kind: 0.5} and first[1] == {kind: pytest.approx(1.0)}
+
+
+class _Cold(Twin):
+    """A twin whose first block in the process compiles its kernels: 0.437 s
+    in its call's ``compile_s`` (review r1's D2, a fresh process)."""
+
+    loaded = False
+
+    def column_phasors(self, v, m_a, n, F, var, emu):
+        if not _Cold.loaded:
+            _Cold.loaded = True
+            self.compile_s += 0.437
+        return super().column_phasors(v, m_a, n, F, var, emu)
+
+
+def test_a_call_that_loaded_a_kernel_measures_no_gpu_rate(
+    monkeypatch, twin, reports, calibration
+):
+    """Review r1's D2 (R1): a process's first shared call holds the load of
+    its kernels in its GPU wall (1 s of work + 0.437 s). L4's rule takes no
+    GPU factor from a call that compiled or loaded a kernel (the CPU's, 1,
+    is measured): the next "auto" call splits by the estimate (414 GPU rows),
+    not by the load (the factor 0.696: 352 rows)."""
+    make, planes, want = _auto_call(monkeypatch)
+    monkeypatch.setattr(_Cold, "loaded", False)
+    twin.kind = _Cold
+    monkeypatch.setattr(gpu, "_clock", _SetWalls(gpu_s=(1.437, 1.0)))
+    auto = gpu.bind("dft_predict", gpu_min_size=0)
+    route, outcome = _route(auto, make, reports)
+    assert route[0] == "gpu_s" and outcome == want
+    assert (route[1]["gpu_rows"], route[1]["compile_s"]) == (414, 0.437)
+    route, outcome = _route(auto, make, reports)
+    assert route[0] == "gpu_s" and outcome == want
+    assert (route[1]["gpu_rows"], route[1]["compile_s"]) == (414, 0.0)
+    rates = _dft_s._rates(twin.device, 3)
+    mac = sum(q.mac for q in planes)
+    loaded = _dft_s.split_rows("auto", 690, np.arange(690), mac, rates, (1 / 1.437, 1))
+    assert loaded == 352
+
+
+def test_a_forced_variant_measures_nothing(monkeypatch, twin, reports, calibration):
+    """A call at a forced ``_variant`` runs at another rate than the "auto"
+    variant's (R1): its walls (the GPU's 20 times its estimate) set no
+    factor, and the next "auto" call shares by the estimates (414 GPU rows)
+    instead of running on the CPU alone. dft=fast's bytes."""
+    make, planes, want = _auto_call(monkeypatch)
+    monkeypatch.setattr(gpu, "_clock", _SetWalls(gpu_s=(20.0, 1.0)))
+    forced = gpu.bind("dft_predict", gpu_min_size=0, _variant="g1")
+    route, outcome = _route(forced, make, reports)
+    assert route[0] == "gpu_s" and route[1]["gpu_rows"] == 414 and outcome == want
+    assert (calibration.gpu, calibration.cpu) == ({}, {})
+    route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
+    assert route[0] == "gpu_s" and route[1]["gpu_rows"] == 414 and outcome == want
+
+
+def test_an_unshared_gpu_call_measures_the_gpu_rate(
+    monkeypatch, twin, reports, calibration
+):
+    """L4's rule (R2): a GPU call without a share (``_share="off"``) measures
+    the GPU's factor from the walls of its planes' blocks too: every row at
+    a fifth of the estimate's rate, kept as 1/2 (one wall moves a factor by
+    at most 2), keyed by the call's kind (``("S", C)``, none of the path
+    ``"gpu"``'s); the next "auto" call shares by it (296 GPU rows of 690, not
+    414). dft=fast's bytes."""
+    make, planes, want = _auto_call(monkeypatch)
+    mac = sum(q.mac for q in planes)
+    rates = _dft_s._rates(twin.device, 3)
+    alone = mac / (0.2 * rates[0])
+    monkeypatch.setattr(gpu, "_clock", _SetWalls(gpu_s=(alone / len(planes),)))
+    off = gpu.bind("dft_predict", gpu_min_size=0, _share="off")
+    route, outcome = _route(off, make, reports)
+    assert route[0] == "gpu_s" and route[1]["cpu_rows"] == 0 and outcome == want
+    route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
+    assert route[0] == "gpu_s" and route[1]["gpu_rows"] == 296 and outcome == want
+    assert _dft_s.split_rows("auto", 690, np.arange(690), mac, rates, (0.5, 1)) == 296
+    kind = _dft_s._kind(planes)
+    assert kind[0] == "S" and set(calibration.gpu) == {kind}

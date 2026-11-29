@@ -80,12 +80,20 @@ only: a forced fraction f gives round(f n_rows) (1 and ``"off"``: no share);
 ``"auto"`` (:func:`split_rows`) compares the two rates, path S's
 multiply-adds per second on the device (:data:`_GPU_MAC_RATE` x its
 multiprocessors / 82) and on the CPU's threads (:data:`_CPU_MAC_RATE` x
-min(threads, cores)), each times the factor that the last shared call on the
-device measured (:class:`_Calibration`). The device's rate is an estimate
-only on the FP64 class that it was measured on (dft.py's ``_RATED_FP64``, the
-RTX 3090's): on another, ``"auto"`` gives the GPU every row (``share_rule``
-``"unrated"``) until a shared call on the device has measured the rates
-(L4's rule). The planes' weights must all fit on
+min(threads, cores)), each times its calibration factor for the call's kind
+(:func:`_kind`: its planes' largest component count). The factors follow
+L4's rule, dft.py's code (``_calibrate_kind``, ``_Calibration``): every GPU
+call at the "auto" variant, shared or not, measures the GPU's factor from
+its wall (that of its blocks, the uploads before them not counted), unless
+it compiled or loaded a kernel; a shared one the CPU's from its share's; a
+wall shorter than 0.2 s measures nothing, and each measure moves a factor
+by at most a factor 2 (dft.py's ``_FACTOR_STEP``). The device's rate is an
+estimate only on the FP64 class that it was measured on (dft.py's
+``_RATED_FP64``, the RTX 3090's): on another, ``"auto"`` gives the GPU every
+row (``share_rule`` ``"unrated"``) until a GPU call of the kind has measured
+the GPU's rate there, that first measure taken as it is (L4's rule). A call
+that ``"auto"`` gives the CPU alone (``"share"``) measures nothing. The
+planes' weights must all fit on
 the device with the block buffers (else ``"memory"``); every plane is packed
 and uploaded before the share starts, so that the host holds no P or Q while
 the CPU computes. Then the GPU computes its rows, plane by plane; the share
@@ -140,6 +148,7 @@ time measured by CUDA events.
 """
 
 import contextlib
+import functools
 import os
 import threading
 import time
@@ -430,43 +439,29 @@ def split_rows(share, n_rows, used, mac, rates, factors=(1.0, 1.0)):
     return r_s
 
 
-def _calibrated(rates, gpu_mac, gpu_s, cpu_mac, cpu_s):
-    """The calibration factors ``(GPU, CPU)`` of a shared call's walls: each
-    side's measured rate (its multiply-adds over its wall) over its estimate
-    in ``rates`` (:func:`_rates`); None when a side has no work or a wall is
-    shorter than dft.py's ``_SHARE_MIN_S`` (no measure of a rate)."""
-    least = _dft()._SHARE_MIN_S
-    if not (gpu_mac > 0 and cpu_mac > 0):
-        return None
-    if not (gpu_s >= least and cpu_s >= least):
-        return None
-    return gpu_mac / gpu_s / rates[0], cpu_mac / cpu_s / rates[1]
+def _kind(planes):
+    """The calibration key of a path S call (its :class:`Plane` s): ``("S",
+    C)``, C the largest component count of its planes; the counterpart of
+    the path ``"gpu"``'s kinds (dft.py's ``_kind``: the largest chain count,
+    complex or not), in keys of its own, since gpu_s's rates and walls count
+    path S's multiply-adds, not kept terms."""
+    return "S", max((q.C for q in planes), default=0)
 
 
-class _Calibration:
-    """The factors of the "auto" share's rates by device id, from the walls
-    of the last shared call on the device: process state under a lock
-    (timing only)."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.factors = {}
-
-    def get(self, key):
-        with self.lock:
-            return self.factors.get(key, (1.0, 1.0))
-
-    def measured(self, key):
-        """Whether a shared call on the device ``key`` has set its factors."""
-        with self.lock:
-            return key in self.factors
-
-    def set(self, key, factors):
-        with self.lock:
-            self.factors[key] = factors
-
-
-_calibration = _Calibration()
+def _calibrate(executor, call, planes, options, gpu_mac, gpu_s, cpu_mac=0, cpu_s=None):
+    """After a call that the GPU ran (``gpu_mac`` of path S's multiply-adds
+    in ``gpu_s`` seconds of its blocks), with a share that wrote path S's
+    bytes (``cpu_mac`` in ``cpu_s`` seconds; None: no share): L4's rule,
+    dft.py's ``_calibrate_kind`` on the call's :func:`_kind` and
+    :func:`_rates` (nothing at a forced ``_variant``; no GPU factor from a
+    call that compiled or loaded a kernel, ``executor.compile_s`` > 0; no
+    factor from a wall below 0.2 s; each moved by at most a factor 2)."""
+    device = executor.device
+    rates = functools.partial(_rates, device, call.threads)
+    loaded = executor.compile_s > 0.0
+    _dft()._calibrate_kind(
+        device, _kind(planes), rates, options, gpu_mac, gpu_s, cpu_mac, cpu_s, loaded
+    )
 
 
 def _split(device, call, planes, used, n_rows, share):
@@ -474,18 +469,19 @@ def _split(device, call, planes, used, n_rows, share):
     [0, r_s) of the GPU (:func:`split_rows`; None: the CPU runs the whole
     call) and the model time t of every used row (None when the call is not
     shared: ``"off"``; ``"unrated"``, an ``"auto"`` share on a device of an
-    FP64 class without measured rates, before a shared call on it has
-    measured them; or ``"times"``, used rows of several model times)."""
+    FP64 class without measured rates, before a GPU call of the kind has
+    measured the GPU's rate there; or ``"times"``, used rows of several model
+    times)."""
     if share == "off":
         return OFF, n_rows, None
-    if share == "auto" and not (
-        _dft()._rated(device) or _calibration.measured(device.id)
-    ):
+    dft = _dft()
+    kind = _kind(planes)
+    if share == "auto" and not (dft._rated(device) or dft._calibration.measured(kind)):
         return UNRATED, n_rows, None
     rule = AUTO if share == "auto" else FORCED
     mac = sum(q.mac for q in planes)
     rates = _rates(device, call.threads)
-    r_s = split_rows(share, n_rows, used, mac, rates, _calibration.get(device.id))
+    r_s = split_rows(share, n_rows, used, mac, rates, dft._calibration.get(kind))
     if r_s is None:
         return rule, None, None
     times = np.unique(np.repeat(call.time_map, call.uvw.shape[1])[used])
@@ -702,10 +698,13 @@ def _compute(
 
 
 def _plane(executor, fast, call, vis3, plane, n_b, options, stats, by_var, tiles, at):
-    """Every sample of ``plane`` (an unshared call). (The device arrays live
-    in this frame only, which ``_runtime.clear_frames`` clears on an
-    error.)"""
+    """Every sample of ``plane`` (an unshared call); returns the wall of its
+    blocks, the upload before them not counted (dft.py's ``_clock``). (The
+    device arrays live in this frame only, which ``_runtime.clear_frames``
+    clears on an error.)"""
     weights = _upload(executor, fast, call, plane, options, stats, tiles)
+    clock = _dft()._clock
+    t0 = clock()
     _compute(
         executor,
         call,
@@ -719,6 +718,7 @@ def _plane(executor, fast, call, vis3, plane, n_b, options, stats, by_var, tiles
         by_var,
         at,
     )
+    return clock() - t0
 
 
 def _shared(
@@ -727,8 +727,9 @@ def _shared(
     """A shared call: every plane uploaded, then the share started, the
     GPU's rows [0, r_s) of every plane computed and the share joined (also
     when the GPU raised); a share that declined has its rows computed by the
-    GPU after its own; one that wrote path S's bytes calibrates the "auto"
-    share's rates. (The device arrays live in this frame only.)"""
+    GPU after its own; the walls of one that wrote path S's bytes calibrate
+    the "auto" share's rates (:func:`_calibrate`). (The device arrays live
+    in this frame only.)"""
     weights = []
     for plane in planes:
         at[:] = [plane.index, 0]
@@ -763,11 +764,10 @@ def _shared(
                 executor, call, vis3, plane, w, rows, n_b, options, stats, by_var, at
             )
         return
-    rates = _rates(executor.device, call.threads)
     gpu_mac = stats["mac"] - share.mac
-    factors = _calibrated(rates, gpu_mac, gpu_s, share.mac, share.seconds)
-    if factors is not None:
-        _calibration.set(executor.device.id, factors)
+    _calibrate(
+        executor, call, planes, options, gpu_mac, gpu_s, share.mac, share.seconds
+    )
 
 
 def run(executor, fast, call, planes, options, stats):
@@ -827,9 +827,10 @@ def run(executor, fast, call, planes, options, stats):
             )
             stats["share_rule"] = refused or rule
         if share is None:
+            gpu_s = 0.0
             for plane, n_b in zip(planes, sizes, strict=True):
                 at[:] = [plane.index, 0]
-                _plane(
+                gpu_s += _plane(
                     executor,
                     fast,
                     call,
@@ -842,6 +843,7 @@ def run(executor, fast, call, planes, options, stats):
                     tiles,
                     at,
                 )
+            _calibrate(executor, call, planes, options, stats["mac"], gpu_s)
         else:
             stats.update(
                 gpu_rows=used.size - share.rows,

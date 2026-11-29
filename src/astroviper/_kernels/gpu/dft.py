@@ -210,8 +210,8 @@ and of their shares measure, each wall moving a factor by at most a factor
 has measured the GPU's rate there; on the path ``"gpu_s"``, in a call whose
 used rows map to one model time, the last flat rows run on the CPU
 meanwhile, by ``dft=fast``'s extension, ``"auto"`` sharing by path S's two
-rates, and on another FP64 class than the 3090's only once a shared call
-on the device has measured them, see ``_dft_s``),
+rates (in its multiply-adds), calibrated by the same rule for kinds of its
+own (its planes' largest component count), see ``_dft_s``),
 ``_cpu_isa`` (``"best"`` or ``"generic"``: the instruction set of the CPU
 routes) and ``_fail_plane`` (k: the GPU's k-th plane with samples, 1 the
 first, fails at its first launch; the path ``"gpu"`` only).
@@ -1511,7 +1511,8 @@ def _stepped(current, measured, free=False):
 class _Calibration:
     """The factors of the "auto" share's rates (measured over estimated) by
     the call's kind (its largest chain count, and whether a chain is
-    complex): process state under a lock (timing only).
+    complex; on the path ``"gpu_s"``, ``_dft_s._kind``'s ``("S", C)``):
+    process state under a lock (timing only).
 
     The GPU's factor is measured by every GPU call at the "auto" variant
     whose GPU wall is at least :data:`_SHARE_MIN_S` (and that loaded no
@@ -1685,12 +1686,35 @@ def _calibrate(
     share of its kind: the GPU's (none when the call ``loaded`` or compiled a
     kernel, whose time its wall holds) and, after a share that took path B
     (``cpu_terms`` in ``cpu_s`` seconds; None: no share), the CPU's."""
+    rates = functools.partial(_rates, device, plan)
+    _calibrate_kind(
+        device,
+        _kind(chains),
+        rates,
+        options,
+        gpu_terms,
+        gpu_s,
+        cpu_terms,
+        cpu_s,
+        loaded,
+    )
+
+
+def _calibrate_kind(
+    device, kind, rates, options, gpu_work, gpu_s, cpu_work, cpu_s, loaded
+):
+    """The rule of :func:`_calibrate`, for a call of the calibration key
+    ``kind`` on either path (``_dft_s``'s gpu_s calls it too): ``rates()``
+    gives the estimates ``(R_gpu, R_cpu)`` in the unit of ``gpu_work`` and
+    ``cpu_work`` (here kept terms; on the path ``"gpu_s"``, path S's
+    multiply-adds), and each measure moves its factor by at most
+    :data:`_FACTOR_STEP` (:class:`_Calibration`)."""
     if options.var is not None or options.emu is not None:
         return
-    r_gpu, r_cpu = _rates(device, plan)
-    gpu = None if loaded else _measured(gpu_terms, gpu_s, r_gpu)
-    cpu = None if cpu_s is None else _measured(cpu_terms, cpu_s, r_cpu)
-    _calibration.measure(_kind(chains), gpu, cpu, _rated(device))
+    r_gpu, r_cpu = rates()
+    gpu = None if loaded else _measured(gpu_work, gpu_s, r_gpu)
+    cpu = None if cpu_s is None else _measured(cpu_work, cpu_s, r_cpu)
+    _calibration.measure(kind, gpu, cpu, _rated(device))
 
 
 # ---------------------------------------------------------------------------------------------- the run
