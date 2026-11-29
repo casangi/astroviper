@@ -214,12 +214,16 @@ def _takes_as_given(call):
 def test_the_subset_rule_lets_both_take_empty_calls(entry):
     """Both designs take a call without rows, channels or polarizations, and
     write nothing: the reference runs it as given, unless it first reads
-    ``delta_lm`` or ``frequency_coord`` past their ends."""
+    ``frequency_coord`` past its end, or refuses a ``delta_lm`` whose shape is
+    not ``(2,)`` (main 3fc0a6e7; before it, it read ``delta_lm`` past its end)."""
     calls = [(n, make) for n, make in gc.corpus_calls(entry) if n.startswith("no_")]
     violations = gc.check_subset(entry, calls, lambda c: True, lambda c: True)
     assert sorted(v.partition(" (")[0] for v in violations) == [
-        f"{name}: {impl} takes a call the reference undefined"
-        for name in ("no_rows_delta_lm_size_1", "no_rows_frequency_coord_short")
+        f"{name}: {impl} takes a call the reference {label}"
+        for name, label in (
+            ("no_rows_delta_lm_size_1", "raises"),
+            ("no_rows_frequency_coord_short", "undefined"),
+        )
         for impl in ("fast", "gpu")
     ]
     assert {n for n, _ in calls} == {
@@ -264,12 +268,12 @@ def test_the_subset_rule_finds_a_fast_that_takes_a_conversion():
     def fast(call):
         return (
             _takes_as_given(call)
-            or getattr(call.values["normalization"], "dtype", None) == np.float32
+            or getattr(call.values["weight"], "dtype", None) == np.float32
         )
 
     violations = gc.check_subset(
         "anti_alias_grid", gc.corpus_calls("anti_alias_grid"), None, fast
     )
     assert [v.partition(" (")[0] for v in violations] == [
-        "normalization_float32: fast takes a call the reference converts"
+        "weight_float32: fast takes a call the reference converts"
     ]

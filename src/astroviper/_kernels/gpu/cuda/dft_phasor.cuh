@@ -13,8 +13,10 @@
 // * the reference's constants (kTwoPi, kRoundMagic, the Cephes coefficients kSin0-5 and kCos0-5, the same decimal
 //   literals) and kQuarterMagic = 1.5 2^50;
 // * mul, add, sub: one IEEE binary64 operation rounded to nearest even;
-// * cos_sin_g1(t, c, s): c = cos(2 pi t), s = sin(2 pi t) by the reference's cos_sin_of_turns, its 47 operations in
-//   source order (G1);
+// * reduce_turns(t): the reference's reduce_turns (main #480), t minus its nearest integer, exactly, for every double:
+//   the shift kRoundMagic below 2^51, +-2^52 from 2^51 to 2^52, 0 from 2^52 on, selected on the exponent bits;
+// * cos_sin_g1(t, c, s): c = cos(2 pi t), s = sin(2 pi t) by the reference's cos_sin_turns (its cos_sin_of_turns with
+//   reduce_turns), its operations in source order (G1); below 2^51 turns that is the default form's 47 operations;
 // * cos_sin_g2(t, c, s): G1's bits for every double in 41 operations (G2): one rounding of t to a multiple of 1/4
 //   replaces the two reductions, and the quarter-turn rotation selects signs on the bits; |t| >= 2^48, inf and NaN
 //   run G1's sequence;
@@ -62,9 +64,25 @@ __device__ __forceinline__ double sub(double a, double b) { return __dsub_rn(a, 
 
 __device__ __forceinline__ double round_to_integer(double x) { return sub(add(x, kRoundMagic), kRoundMagic); }
 
-// G1: the reference's cos_sin_of_turns, operation for operation.
+// 2^52: from 2^51 to 2^52 a double is a multiple of 1/2, from 2^52 on an integer.
+constexpr double kTwoTo52 = 4503599627370496.0;
+
+// The reference's reduce_turns (main #480): shift = kRoundMagic for |t| < 2^51 (round_to_integer's reduction, the same
+// operations), copysign(2^52, t) for 2^51 <= |t| < 2^52, 0 from 2^52 on and for inf and NaN (whose shift the
+// reference's comparisons also make 0), then t - ((t + shift) - shift). The magnitude tests are on the exponent bits
+// (no float comparison, no abs) and the sign is copied on the bits.
+__device__ __forceinline__ double reduce_turns(double turns) {
+    const u64 tb = bits_of(turns);
+    const unsigned exponent = (unsigned)(tb >> 52) & 0x7ffu;
+    const double shift = exponent < 1023u + 51u   ? kRoundMagic
+                         : exponent < 1023u + 52u ? of_bits((tb & 0x8000000000000000ull) | bits_of(kTwoTo52))
+                                                  : 0.0;
+    return sub(turns, sub(add(turns, shift), shift));
+}
+
+// G1: the reference's cos_sin_turns (cos_sin_of_turns with reduce_turns), operation for operation.
 __device__ __forceinline__ void cos_sin_g1(double turns, double& c, double& s) {
-    const double reduced = sub(turns, round_to_integer(turns));
+    const double reduced = reduce_turns(turns);
     const double quarter = round_to_integer(mul(4.0, reduced));
     const double x = mul(kTwoPi, sub(reduced, mul(0.25, quarter)));
     const double z = mul(x, x);

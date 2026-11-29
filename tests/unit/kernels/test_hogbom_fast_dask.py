@@ -1,13 +1,14 @@
 """The fast Hogbom kernel in Dask workers: a 2-worker ToolVIPER ``local_client``
-under ``ASTROVIPER_KERNELS=hogbom=fast`` with the trace, in a subprocess (one
-cluster per process).
+in a subprocess (one cluster per process), given
+``kernels={"selection": "hogbom=fast", "trace": ...}`` with each task.
 
-A ``clean_cube_many_threads`` call through the hooked shim is submitted to each
-worker with cubes made in the driver. Dask deserialises the arrays it ships as
-views of the frames it received, at arbitrary offsets (misaligned), which the
-fast kernel reads through aligned copies; each worker's residual, model and
-results are the driver's reference call's, bit for bit, and every Hogbom call
-of the workers' trace files takes path ``fast``.
+A ``clean_cube_many_threads`` call of the entry that ``resolve`` gives for that
+value is submitted to each worker with cubes made in the driver. Dask
+deserialises the arrays it ships as views of the frames it received, at
+arbitrary offsets (misaligned), which the fast kernel reads through aligned
+copies; each worker's residual, model and results are the driver's reference
+call's, bit for bit, and every Hogbom call of the workers' trace files takes
+path ``fast``.
 """
 
 import json
@@ -21,19 +22,21 @@ pytest.importorskip(
 )
 
 DRIVER = """
-import json, os
+import json, os, sys
 import numpy as np
 from toolviper.dask.client import local_client
 
 from astroviper._kernels import impl
 
+ARGS = json.loads(sys.argv[1])
 
-def clean(arguments):
+
+def clean(arguments, kernels):
     import os
     import numpy as np
-    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+    from astroviper._kernels import resolve
     aligned = bool(arguments["residual_cube"].flags.aligned)
-    result = hogbom.clean_cube_many_threads(**arguments)
+    result = resolve(kernels, "hogbom", "clean_cube_many_threads")(**arguments)
     out = [arguments["residual_cube"].tobytes(), arguments["model_cube"].tobytes()]
     out += [np.asarray(value).tobytes() for value in result.values()]
     return out, aligned, os.getpid()
@@ -63,7 +66,7 @@ result = impl("hogbom", "clean_cube_many_threads", "ref")(**reference)
 expected = [reference["residual_cube"].tobytes(), reference["model_cube"].tobytes()]
 expected += [np.asarray(value).tobytes() for value in result.values()]
 
-work = os.environ["WORK_DIR"]
+work = ARGS["work"]
 client = local_client(
     cores=2, memory_limit="1GiB", dask_local_dir=os.path.join(work, "dask"),
     dashboard_address=None,
@@ -72,7 +75,8 @@ try:
     shipped = []
     for address in sorted(client.scheduler_info()["workers"]):
         future = client.submit(
-            clean, arguments, workers=[address], allow_other_workers=False, pure=False,
+            clean, arguments, ARGS["kernels"], workers=[address],
+            allow_other_workers=False, pure=False,
         )
         out, aligned, pid = future.result()
         shipped.append({"pid": pid, "aligned": aligned, "bitwise": out == expected})
@@ -86,13 +90,9 @@ print("RESULT", json.dumps({"driver": os.getpid(), "shipped": shipped}))
 
 def test_dask_workers_take_the_fast_path(run_python, tmp_path):
     trace = tmp_path / "trace"
-    out = run_python(
-        "-c",
-        DRIVER,
-        ASTROVIPER_KERNELS="hogbom=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        WORK_DIR=str(tmp_path),
-    )
+    kernels = {"selection": "hogbom=fast", "trace": str(trace)}
+    args = {"work": str(tmp_path), "kernels": kernels}
+    out = run_python("-c", DRIVER, json.dumps(args))
     result = json.loads(out.rpartition("RESULT ")[2])
     shipped = result["shipped"]
     assert len({s["pid"] for s in shipped}) == len(shipped) == 2

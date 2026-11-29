@@ -1,4 +1,4 @@
-"""Tests of the fast ``dft_predict`` (``ASTROVIPER_KERNELS=dft=fast``).
+"""Tests of the fast ``dft_predict`` (``kernels="dft=fast"``).
 
 The implementation is called directly (``astroviper._kernels.impl``), so these
 tests run in any session; the path of a call is read from the extension's
@@ -17,8 +17,11 @@ entry, which returns it. Small inputs only.
   result fails the bounds, and a right finite one at the float32 overflow
   edge passes them.
 * Path S is invariant: bitwise across thread counts, splits of the rows into
-  calls, concurrent calls, and the generic and AVX2 routines (two
-  subprocesses), also through the depth-blocked GEMM of wide images.
+  calls, concurrent calls, and the generic and AVX2 routines (``isa="generic"``
+  and ``"best"``, in process), also through the depth-blocked GEMM of wide
+  images; an unknown ``isa`` raises ``ValueError``. The suite's option
+  ``--kernels-isa`` sets the ``isa`` of the fast calls that the other tests
+  compare.
 * Coverage: every dtype pair, 1 to 4 polarizations, permuted and duplicated
   pol_map, several model planes, complex models, NaN outputs, skipped rows,
   misaligned arrays (read through aligned copies), the GIL released, and
@@ -27,28 +30,27 @@ entry, which returns it. Small inputs only.
 * Path B (engine R) is the reference bit for bit, every word it writes or
   keeps: the prototype's 33 cases and an all-zero model (``B_CASES``,
   importable) at every thread count, with the generic and the AVX2 routines
-  (two subprocesses),
+  (the entry's ``isa``, in process),
   misaligned arrays, and the sparse w = 0 model that path S's cost rule
   leaves to it (D-B2).
 * Path B is invariant and behaves as path S: bitwise across splits of the
   rows and of the channels into calls, concurrent calls on disjoint rows of
   one vis_data, the GIL released, misaligned arrays, pickled arrays and
-  keyword calls, and the hooked shim's trace naming it.
+  keyword calls, and the trace of the entry that ``resolve`` gives naming it.
 * The path of a call: w != 0 in a used row (a single 5e-324 included) takes
   path B, -0.0 is 0 and rows that are not used do not count; a scaled |w| of
   2^51, a NaN frequency or a NaN referenced model value declines.
 * Declined calls are the reference's, bit for bit and exception for exception.
   (No test hands the reference a misaligned array: its binding reads one in
   place, which is undefined behaviour that UBSan reports.)
-* Pickled arrays and keyword calls take path S, and the trace of the hooked
-  shim names each call's path.
+* Pickled arrays and keyword calls take path S, and the trace of the entry
+  that ``resolve`` gives names each call's path.
 * ``decide()`` gives the path that the call then takes on every case of this
   file whose path is known (paths S and B, routing and declined), by position
   and by name, with the engine of each model plane, and writes nothing.
 """
 
 import functools
-import hashlib
 import json
 import pickle
 import re
@@ -68,11 +70,15 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
     cos_sin_turns as reference_cos_sin_turns,
 )
 from tests.unit.kernels import oracles
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
 )
-fast = impl("dft", "dft_predict", "fast")
+fast_dft = pytest.importorskip("astroviper._kernels.fast.dft")
+#: The isa of the fast calls that the tests compare (--kernels-isa).
+ISA = OPTIONS["isa"]
+fast = fast_dft.bind("dft_predict", isa=ISA)
 reference = impl("dft", "dft_predict", "ref")
 
 C = 299792458.0
@@ -160,7 +166,10 @@ def _run(function, call, dtype=np.complex128, threads=4, vis=None):
 
 def _path(call, dtype=np.complex128, threads=4, vis=None):
     vis = _vis(call, dtype) if vis is None else vis
-    return ext.dft_predict(*_args(call, vis), processing_function_threads=threads), vis
+    path = ext.dft_predict(
+        *_args(call, vis), processing_function_threads=threads, isa=ISA
+    )
+    return path, vis
 
 
 # ---------------------------------------------------------------- the oracle bounds
@@ -322,10 +331,14 @@ def _assert_accurate(call, dtype=np.complex128, threads=4):
 def _definitions(text):
     constants = dict(re.findall(r"constexpr double (k\w+) = ([^;]+);", text))
     functions = re.findall(
-        r"^inline \w+ (?:round_to_integer|cos_sin_of_turns)\(.*?^\}", text, re.M | re.S
+        r"^(?:template <[^>\n]*>\n)?inline \w+ "
+        r"(?:round_to_integer|reduce_turns|cos_sin_of_turns)\(.*?^\}",
+        text,
+        re.M | re.S,
     )
-    names = [f"kSin{i}" for i in range(6)] + [f"kCos{i}" for i in range(6)]
-    return {k: constants[k] for k in ["kTwoPi", "kRoundMagic", *names]}, functions
+    names = ["kTwoPi", "kRoundMagic", "kTwoTo51", "kTwoTo52"]
+    names += [f"kSin{i}" for i in range(6)] + [f"kCos{i}" for i in range(6)]
+    return {k: constants[k] for k in names}, functions
 
 
 def test_phasors_are_a_verbatim_copy_of_the_reference():
@@ -341,12 +354,15 @@ def test_phasors_are_a_verbatim_copy_of_the_reference():
     ref_constants, ref_functions = _definitions(ref_text)
     fast_constants, fast_functions = _definitions(fast_text)
     assert fast_constants == ref_constants
-    assert len(ref_functions) == 2 and fast_functions == ref_functions
+    assert len(ref_functions) == 3 and fast_functions == ref_functions
 
 
 def test_phasors_are_bitwise_the_reference():
-    """For finite turns (path S's range guard keeps |u l|, |v m| < 2^51; for a
-    NaN or infinite turn both give NaN, with another sign bit or payload)."""
+    """For finite turns below 2^51 in magnitude, the range that path S's guard
+    keeps (|u l|, |v m| < 2^51), as the turns here are; at 2^51 and above the
+    reference's cos_sin_turns reduces the turns otherwise (its
+    cos_sin_of_turns<true>, since #480), and path S declines such calls. For a
+    NaN or infinite turn both give NaN, with another sign bit or payload."""
     rng = np.random.default_rng(1)
     edges = [
         0.0,
@@ -373,7 +389,7 @@ def test_phasors_are_bitwise_the_reference():
         ]
     )
     for got, expected in zip(
-        ext.cos_sin_turns(turns), reference_cos_sin_turns(turns), strict=True
+        ext.cos_sin_turns(turns, isa=ISA), reference_cos_sin_turns(turns), strict=True
     ):
         assert got.tobytes() == expected.tobytes()
 
@@ -408,7 +424,7 @@ def test_staged_phasors_are_bitwise_the_reference():
     assert turns.size == 100_000 and np.isfinite(turns).all()
     calls = [turns] + [turns[:count] for count in range(1, 71)]
     for part in calls:
-        staged = ext.cos_sin_turns_staged(part)
+        staged = ext.cos_sin_turns_staged(part, isa=ISA)
         for got, expected in zip(staged, reference_cos_sin_turns(part), strict=True):
             np.testing.assert_array_equal(got.view(np.uint64), expected.view(np.uint64))
 
@@ -775,56 +791,42 @@ def test_the_gil_is_released_during_path_s():
     assert during and done.is_set()
 
 
-ISA_RUN = """
-import sys
-import numpy as np
-from astroviper._kernels import impl
-from astroviper._kernels.fast.dft import ISA
-names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
-for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
-    arrays = np.load(source)
-    arguments = [arrays[k] for k in names]
-    impl("dft", "dft_predict", "fast")(*arguments, processing_function_threads=3)
-    np.save(target, arguments[1])
-print(ISA)
-"""
-
-
-def test_generic_and_avx2_routines_give_the_same_bits(run_python, tmp_path):
+def test_generic_and_avx2_routines_give_the_same_bits():
     """Also through the GEMM's depth steps of a wide image."""
-    calls = {"invariance": _invariance_call(), "depth_blocked": _depth_blocked_call()}
-    for name, call in calls.items():
-        np.savez(tmp_path / f"{name}.npz", vis_data=_vis(call), **call)
-    results = {}
-    for isa, env in (
-        ("default", {}),
-        ("generic", {"ASTROVIPER_KERNELS_ISA": "generic"}),
-    ):
-        files = []
-        for name in calls:
-            files += [
-                str(tmp_path / f"{name}.npz"),
-                str(tmp_path / f"{name}-{isa}.npy"),
-            ]
-        out = run_python("-c", ISA_RUN, *files, **env)
-        results[out.strip().splitlines()[-1]] = [
-            np.load(tmp_path / f"{name}-{isa}.npy").tobytes() for name in calls
-        ]
-    if "avx2" not in results:
+    if ext.ISA != "avx2":
         pytest.skip("no AVX2 routines on this machine or build")
-    assert set(results) == {"avx2", "generic"}
-    assert results["avx2"] == results["generic"]
+    best, generic = (fast_dft.bind("dft_predict", isa=i) for i in ("best", "generic"))
+    for call in (_invariance_call(), _depth_blocked_call()):
+        expected = _run(best, call, threads=3).tobytes()
+        assert _run(generic, call, threads=3).tobytes() == expected
 
 
-def test_an_unknown_isa_override_fails_the_import(run_python):
-    done = run_python(
-        "-c",
-        "import astroviper._kernels.fast.dft",
-        check=False,
-        ASTROVIPER_KERNELS_ISA="avx512",
-    )
-    assert done.returncode != 0
-    assert "ASTROVIPER_KERNELS_ISA=avx512: expected 'generic'" in done.stderr
+ISA_ERROR = (
+    r"^isa='avx512': expected 'best' \(the best instruction set of the CPU\) "
+    r"or 'generic' \(the baseline routines\)$"
+)
+
+
+def test_an_unknown_isa_is_refused():
+    """By bind() and by the extension's entries, before they look at the call."""
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        fast_dft.bind("dft_predict", isa="avx512")
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        ext.dft_predict(isa="avx512")
+    with pytest.raises(ValueError, match=ISA_ERROR):
+        ext.cos_sin_turns(np.zeros(1), isa="avx512")
+    assert ext.dft_predict(isa="generic") == "declined"  # no arguments
+    assert fast_dft.bind("dft_predict") is fast_dft.dft_predict
+
+
+def test_an_isa_keyword_is_the_references():
+    """``isa`` is not a parameter of the reference: a call of the entry that
+    names it is declined, and the reference raises its own error."""
+    make = _declined(isa=lambda c: "generic")
+    expected = _outcome(reference, make)
+    assert expected[1][0] is TypeError
+    for isa in ("best", "generic"):
+        assert _outcome(fast_dft.bind("dft_predict", isa=isa), make) == expected
 
 
 # ---------------------------------------------------------------- path B
@@ -989,40 +991,20 @@ def test_path_b_is_bitwise_the_reference(name, threads):
     np.testing.assert_array_equal(_words(vis), _words(expected))
 
 
-B_DIGESTS = """
-import hashlib
-import sys
-import numpy as np
-from astroviper._kernels.fast.dft import _dft_fast_ext as ext
-names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
-print(ext.ISA)
-for source in sys.argv[1:]:
-    arrays = np.load(source)
-    arguments = [arrays[k] for k in names]
-    path = ext.dft_predict(*arguments, processing_function_threads=3)
-    print(path, hashlib.sha256(arguments[1].tobytes()).hexdigest())
-"""
-
-
-def test_path_b_gives_the_same_bits_with_either_instruction_set(run_python, tmp_path):
-    """Design test 2: the digests of path B's results on B_CASES in a
-    subprocess with the generic routines, and in one with the default (AVX2)
-    routines, are those of the reference's results."""
-    files, expected = [], []
+def test_path_b_gives_the_same_bits_with_either_instruction_set():
+    """Design test 2: path B's results on B_CASES with the generic routines,
+    and with the best ones the CPU supports (AVX2 where it has it), in
+    process (the entry's isa option), are the reference's, bit for bit."""
     for name, make in B_CASES.items():
         call = make()
-        files.append(str(tmp_path / f"{name}.npz"))
-        np.savez(files[-1], **call)
-        vis = _run(reference, call, threads=3, vis=call["vis_data"].copy())
-        expected.append(f"B {hashlib.sha256(vis.tobytes()).hexdigest()}")
-    results = {}
-    for env in ({}, {"ASTROVIPER_KERNELS_ISA": "generic"}):
-        isa, *lines = run_python("-c", B_DIGESTS, *files, **env).splitlines()
-        results[isa] = lines
-    assert results["generic"] == expected
-    if "avx2" not in results:
-        pytest.skip("no AVX2 routines on this machine or build")
-    assert results["avx2"] == expected
+        expected = _run(reference, call, threads=3, vis=call["vis_data"].copy())
+        for isa in ("generic", "best"):
+            vis = call["vis_data"].copy()
+            path = ext.dft_predict(
+                *_args(call, vis), processing_function_threads=3, isa=isa
+            )
+            assert path == "B", (name, isa)
+            np.testing.assert_array_equal(_words(vis), _words(expected), err_msg=name)
 
 
 # ---------------------------------------------------------------- path B: invariance
@@ -1200,21 +1182,25 @@ def test_pickled_arrays_and_keyword_calls_take_path_b():
 
 
 TRACED_B = """
-import sys
+import json, sys
 import numpy as np
-from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper._kernels import resolve
+
+# the entry that the call sites resolve for this kernels value
+dft_predict = resolve(json.loads(sys.argv[1]), "dft", "dft_predict")
 names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
-for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
+for source, target in zip(sys.argv[2::2], sys.argv[3::2]):
     arrays = np.load(source)
     arguments = [arrays[k] for k in names]
-    shim.dft_predict(*arguments, processing_function_threads=2)
+    dft_predict(*arguments, processing_function_threads=2)
     np.save(target, arguments[1])
 """
 
 
-def test_the_hooked_shim_runs_path_b_with_the_reference_bits(run_python, tmp_path):
-    """Design test 5: with ASTROVIPER_KERNELS=dft=fast, the hooked shim's calls
-    with w != 0 and its D-B2 call (w = 0, a sparse model) each leave a trace
+def test_a_selected_call_runs_path_b_with_the_reference_bits(run_python, tmp_path):
+    """Design test 5: the entry that ``resolve`` gives for
+    ``{"selection": "dft=fast", "trace": ...}`` (a call site's), in a fresh
+    process with the value in its arguments: its calls with w != 0 and its D-B2 call (w = 0, a sparse model) each leave a trace
     line naming path B, and write the reference's bits."""
     calls = {name: B_CASES[name]() for name in ("planes_and_maps", "nan_outputs")}
     calls["d_b2"] = _d_b2_call()
@@ -1224,13 +1210,8 @@ def test_the_hooked_shim_runs_path_b_with_the_reference_bits(run_python, tmp_pat
         np.savez(tmp_path / f"{name}.npz", **call)
         files += [str(tmp_path / f"{name}.npz"), str(tmp_path / f"{name}.npy")]
     trace = tmp_path / "trace"
-    run_python(
-        "-c",
-        TRACED_B,
-        *files,
-        ASTROVIPER_KERNELS="dft=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-    )
+    kernels = {"selection": "dft=fast", "trace": str(trace)}
+    run_python("-c", TRACED_B, json.dumps(kernels), *files)
     (path,) = trace.glob(f"kernels-{socket.gethostname()}-*.jsonl")
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(r["kernel"], r["impl"], r["path"], r["error"]) for r in records] == [
@@ -1386,7 +1367,12 @@ ROUTING = {  # name: (factory, path)
     ),
     "w_only_in_a_skipped_row": (_declined(_w_in_a_skipped_row), "S"),
     "scaled_w_2^51": (_declined(_scaled_w(2.0**51)), "declined"),
-    "scaled_w_below_2^51": (_declined(_scaled_w(np.nextafter(2.0**51, 0.0))), "B"),
+    "scaled_w_below_2^51": (
+        _declined(_scaled_w(np.nextafter(2.0**51, 0.0))),
+        "declined",
+    ),
+    "scaled_uvw_sum_2^50": (_declined(_scaled_w(2.0**50)), "declined"),
+    "scaled_uvw_sum_below_2^50": (_declined(_scaled_w(2.0**50 - 2.0**22)), "B"),
     "nan_frequency": (
         _declined(lambda c: _w_term(c) | {"frequency_coord": np.array([np.nan])}),
         "declined",
@@ -1402,9 +1388,10 @@ def test_the_path_of_a_call(name):
     test_the_cost_rule_sends_a_sparse_model_to_path_b): a w != 0 in a used row,
     a single 5e-324 included, takes path B, which writes the reference's bits
     (nothing, without channels); -0.0 is 0, and a w != 0 in a row that is not
-    used (a NaN u) does not count; a scaled |w| of 2^51 (not one below it), a
-    NaN frequency and a NaN referenced model value decline with nothing
-    written, so that the reference runs."""
+    used (a NaN u) does not count; a scaled |w| of 2^51, a sample whose
+    |u| + |v| + |w| reaches 2^50 turns (the reference's large_phases, main #480;
+    not one below it), a NaN frequency and a NaN referenced model value decline
+    with nothing written, so that the reference runs."""
     make, expected = ROUTING[name]
     args, kwargs = make()
     before = [a.tobytes() for a in args if isinstance(a, np.ndarray)]
@@ -1579,8 +1566,12 @@ def test_the_cost_rule_sends_a_sparse_model_to_path_b():
 
 
 TRACED = """
+import json, sys
 import numpy as np
-from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper._kernels import resolve
+
+# the entry that the call sites resolve for this kernels value
+dft_predict = resolve(json.loads(sys.argv[1]), "dft", "dft_predict")
 
 n = 16
 l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
@@ -1589,11 +1580,11 @@ uvw = np.random.default_rng(0).uniform(-1e3, 1e3, (2, 9, 3))
 uvw[..., 2] = 0.0
 rest = (np.array([1e11]), np.zeros(1, np.int64), np.zeros(2, np.int64))
 vis = np.zeros((2, 9, 1, 2), np.complex128)
-shim.dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
+dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
 uvw[1, 3, 2] = 0.5
-shim.dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
+dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)
 try:
-    shim.dft_predict(model, vis, uvw, *rest, np.array([0, 5]), l, -l)
+    dft_predict(model, vis, uvw, *rest, np.array([0, 5]), l, -l)
 except RuntimeError:
     pass
 """
@@ -1601,9 +1592,8 @@ except RuntimeError:
 
 def test_the_trace_names_each_calls_path(run_python, tmp_path):
     trace = tmp_path / "trace"
-    run_python(
-        "-c", TRACED, ASTROVIPER_KERNELS="dft=fast", ASTROVIPER_KERNELS_TRACE=str(trace)
-    )
+    kernels = {"selection": "dft=fast", "trace": str(trace)}
+    run_python("-c", TRACED, json.dumps(kernels))
     (path,) = trace.glob(f"kernels-{socket.gethostname()}-*.jsonl")
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(r["kernel"], r["impl"], r["path"], r["error"]) for r in records] == [

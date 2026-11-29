@@ -1,4 +1,4 @@
-// Exact Hogbom minor cycle on the GPU, for astroviper._kernels.gpu.hogbom: CuPy raw kernels, shipped as package data
+// Exact Hogbom model update on the GPU, for astroviper._kernels.gpu.hogbom: CuPy raw kernels, shipped as package data
 // and compiled by NVRTC at the first call (no CUDA toolkit at build time).
 //
 // The results are the reference's bit for bit (deconvolvers/hogbom/src/hclean.cpp: clean<T>, which clean_cube runs on

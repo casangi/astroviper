@@ -1,4 +1,4 @@
-# The fast dft_predict (ASTROVIPER_KERNELS=dft=fast), see __init__.py.
+# The fast dft_predict (kernels="dft=fast"), see __init__.py.
 astroviper_add_fast_kernel_module(
     NAME _dft_fast_ext
     PROBE probe.cpp

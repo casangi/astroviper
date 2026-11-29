@@ -96,7 +96,7 @@ template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
                      const double* scale) {
     constexpr int kParts = kComplex<ModelT> ? 2 : 1;
-    const Kernels& routines = kernels();
+    const Kernels& routines = kernels(call.isa);
     const auto* model = static_cast<const ModelT*>(call.model);
     const i64 n_pixels = call.n_l * call.n_m;
     const i64 plane_size = call.m_pol * n_pixels;
