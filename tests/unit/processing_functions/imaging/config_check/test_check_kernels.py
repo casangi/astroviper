@@ -142,7 +142,7 @@ INVALID = [
         {"gpu_min_size": {"dft": 0}},
         ValueError,
         "kernels['gpu_min_size']: kernel 'dft' has no gpu implementation; kernels "
-        "with one: asp, fft, hogbom",
+        "with one: asp, fft, grid, hogbom",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},
