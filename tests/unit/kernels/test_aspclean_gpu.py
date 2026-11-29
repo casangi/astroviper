@@ -128,9 +128,9 @@ REPO = Path(__file__).parents[3]
 TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.py"
 #: The base of T1: the last revision that changed the fast Asp sources (the
 #: base moves with each merge of a lane that changes them: lane U1, asp=fast's
-#: box pass). Its device-only files (the tool's DEVICE_ONLY) are listed, not
-#: compared.
-BASE = "10f46006"
+#: box pass and its fix round 1). Its device-only files (the tool's
+#: DEVICE_ONLY) are listed, not compared.
+BASE = "674d1ca2"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
