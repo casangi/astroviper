@@ -121,8 +121,9 @@ def rebind_shim(trace_dir, recorded=None):
 def rebind_shim_engine_i():
     """Make the shim's two imager entries engine IR of ``dft_image=fast`` in
     this process, whatever the grid's fold: the GPU imager's whole-call route
-    ``_image_part(rows=(0, n_l), write_normalization=True, engine="I")``,
-    and the reference binding for a call it declines (not traced)."""
+    ``_image_part(rows=(0, n_l), write_normalization=True, engine="I")``
+    (``cases.engine_i``), and the reference binding for a call it declines
+    (not traced)."""
     # params: a test helper; no kernels value selects engine IR
     import functools
     import importlib
@@ -135,13 +136,11 @@ def rebind_shim_engine_i():
 
     def engine_i(entry):
         reference = getattr(extension, entry)
+        route = cases.engine_i(fast, entry, on_decline=reference)
 
         @functools.wraps(reference)
         def wrapper(*args, **kwargs):
-            n_l = cases.named(entry, args, kwargs)["image"].shape[3]
-            route = dict(rows=(0, n_l), write_normalization=True, engine="I")
-            if fast._image_part(entry, *args, **route, **kwargs) == fast.DECLINED:
-                reference(*args, **kwargs)
+            route(*args, **kwargs)
 
         wrapper.__module__ = SHIM
         wrapper.__qualname__ = entry

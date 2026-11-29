@@ -33,11 +33,13 @@ exceptions for every call that the shared predicate
   ``test_binary_isa`` fails a build without the module where fast kernels
   are expected, as in the lane gate). The oracle of every bitwise
   comparison below (tests 3, 4, 6 and 7) is the fast imager's engine IR,
-  ``_image(entry, engine="I", isa=...)`` (the call as ``bind(entry,
-  isa=...)`` runs it, with engine IR whatever the grid's fold: ``bind``
-  takes engine XA on folding grids above its sample floor, and the GPU
-  writes IR's bytes on every call, U-I2 (b)) at ``"best"`` and, where that
-  is AVX2, ``"generic"``, both checked equal to
+  the GPU's CPU route ``cases.engine_i`` in its ``_image`` form,
+  ``_image(entry, engine="I", isa=...)`` (the bits of the GPU's own
+  ``_image_part`` form, which C1's test 5 runs; engine IR whatever the
+  grid's fold, as ``bind(entry, isa=...)`` runs the call with engine IR:
+  ``bind`` takes engine XA on folding grids above its sample floor, and the
+  GPU writes IR's bytes on every call, U-I2 (b)) at ``"best"`` and, where
+  that is AVX2, ``"generic"``, both checked equal to
   ``ir_twin(small_angle="P")``; on the shared corpus and every decline
   (test 5; n_m = 0 in a fresh interpreter) ``decide(engine="I")``'s path is
   the path of fast's engine IR (of its own call, for a decline), the public
@@ -319,28 +321,19 @@ def _c1_isas(fast):
     return ("best", "generic") if fast.ISA == "avx2" else ("best",)
 
 
-def _engine_i(fast, entry, isa, paths):
-    """The fast imager's engine IR for ``entry`` at ``isa``,
-    ``_image(entry, engine="I", isa=isa)``: the call as ``bind(entry,
-    isa=isa)`` runs it, with engine IR whatever the grid's fold (``bind``
-    takes engine XA on folding grids; the GPU writes IR's bytes, U-I2 (b)).
-    A function of the call's arguments that appends the path it returns to
-    ``paths`` (``_image`` reports none)."""
-
-    def run(*args, **kwargs):
-        paths.append(fast._image(entry, *args, engine="I", isa=isa, **kwargs))
-
-    return run
-
-
 def _fast_run(call, isa):
     """The image and normalization of ``call`` by the fast imager's engine
-    IR at ``isa`` (:func:`_engine_i`, on copies), and the paths it
+    IR at ``isa`` whatever the grid's fold (``bind`` takes engine XA on
+    folding grids; the GPU writes IR's bytes, U-I2 (b)), the GPU's CPU route
+    in its ``_image`` form (``cases.engine_i(form="image")``, on copies: the
+    same bits as the GPU's own ``_image_part`` form, which the tests that
+    watch the GPU's calls of ``_image_part`` must not see), and the paths it
     returned."""
     fast = _built_fast()
     copies = _copies(call)
     paths = []
-    copies.run(_engine_i(fast, call.entry, isa, paths))
+    route = cases.engine_i(fast, call.entry, isa, report=paths.append, form="image")
+    copies.run(route)
     return copies.values["image"], copies.values["normalization"], paths
 
 
@@ -354,10 +347,10 @@ def _twin(call):
 
 def _expected(call):
     """The oracle of ``call``, on copies: **C1** (GD 8), the image and
-    normalization of the built fast imager's engine IR (:func:`_engine_i`,
-    as ``bind(entry, isa=...)`` runs the call with engine IR), the same
-    bytes at each ISA of :func:`_c1_isas` and the same as
-    ``ir_twin(small_angle="P")``'s (C-I3)."""
+    normalization of the built fast imager's engine IR (:func:`_fast_run`,
+    the GPU's CPU route ``cases.engine_i``), the same bytes at each ISA of
+    :func:`_c1_isas` and the same as ``ir_twin(small_angle="P")``'s
+    (C-I3)."""
     want = _twin(call)
     isas = _c1_isas(_built_fast())
     runs = [_fast_run(call, isa) for isa in isas]
@@ -1409,7 +1402,8 @@ def _same_outcome(got, want):
 def test_c1_gpu_and_fast_take_each_call_alike(request, monkeypatch, name):
     """C1 (GD 8) on the shared corpus and every decline run in process (n_m =
     0 above): ``decide(engine="I")``'s path is the path of the fast imager's
-    engine IR (:func:`_engine_i`) at each ISA for a call it takes, and of its
+    engine IR (the GPU's CPU route, ``cases.engine_i``) at each ISA for a
+    call it takes, and of its
     own call ``bind(entry, isa=...)`` for a decline, ``info["samples"]`` its
     kept samples; the public call ``bind(entry)`` of a call it takes reports
     the routing rule's path (``cases.expected_path``: engine XA on folding
@@ -1434,7 +1428,10 @@ def test_c1_gpu_and_fast_take_each_call_alike(request, monkeypatch, name):
     if taken:  # engine IR (U-I2 (b)); the public call takes the routing rule's path
         returned = []
         outcomes = [
-            _outcome(_c1_call(name), _engine_i(fast, call.entry, isa, returned))
+            _outcome(
+                _c1_call(name),
+                cases.engine_i(fast, call.entry, isa, report=returned.append),
+            )
             for isa in _c1_isas(fast)
         ]
         assert returned == [path] * len(outcomes) and fast_paths == []

@@ -1971,6 +1971,95 @@ def test_the_gpu_imager_sees_a_declined_call_as_declined():
     assert all(_same_bits(a, b) for a, b in zip(_outputs(call), before, strict=True))
 
 
+#: Calls the GPU's CPU route takes: corpus calls of both entries (one by
+#: keyword) and folding cases at engine XA's sample floor (the routing
+#: rule's engine XA, so engine IR's bits differ from the public call's).
+ROUTED = ["planes_2x3", "uv_planes", "keywords", "even_64x64_zero", "uv_f32_mixed"]
+
+
+def _routed_call(name):
+    """A fresh call of :data:`ROUTED`'s or :data:`cases.DECLINES`' ``name``."""
+    if name in cases.DECLINES:
+        return cases.decline(name)[0]
+    if name in cases.CORPUS:
+        return cases.case(name)
+    spec = cases.FOLD_CASES[name]
+    floor = cases.XA_MIN_SAMPLES[spec.get("entry", cases.IMAGE)]
+    return cases.synth(**spec | dict(n_time=1, n_baseline=floor), seed=97)
+
+
+def _bytes(value):
+    return np.asarray(value).dtype, np.asarray(value).tobytes()
+
+
+def _through_the_route(name, isa, form):
+    """Two fresh calls of ``name``: one run by ``cases.engine_i`` in its
+    ``form`` at ``isa`` (``events``: the path it reported, then the
+    arguments of each ``on_decline``), the other by ``_image(engine="I",
+    isa=isa)``. Returns ``(call, path, events, before, other, other_path)``:
+    ``before`` the bytes of the first's outputs before the run,
+    ``other_path`` ``TypeError`` if ``_image`` raised it."""
+    call, other = _routed_call(name), _routed_call(name)
+    before = [_bytes(call.values[k]) for k in cases.WRITTEN]
+    events = []
+    route = cases.engine_i(
+        fast,
+        call.entry,
+        isa,
+        on_decline=lambda *a, **k: events.append((a, k)),
+        report=events.append,
+        form=form,
+    )
+
+    def image(*args, **kwargs):
+        return fast._image(other.entry, *args, engine="I", isa=isa, **kwargs)
+
+    with np.errstate(all="ignore"):
+        path = call.run(route)
+        try:
+            other_path = other.run(image)
+        except TypeError:
+            other_path = TypeError
+    return call, path, events, before, other, other_path
+
+
+@pytest.mark.parametrize("form", ["part", "image"])
+@pytest.mark.parametrize("name", ROUTED + sorted(cases.DECLINES))
+def test_engine_i_is_the_gpus_cpu_route(name, form):
+    """``cases.engine_i``, the tests' one form of the GPU's CPU route
+    (review r1, H4), in its ``_image_part`` form and its ``_image`` form, at
+    each ISA: on a call it takes, path "I", reported once, nothing declined,
+    the bytes of ``_image(engine="I")`` (engine IR whatever the grid's fold;
+    the folding calls at the floor are engine XA's by the routing rule); on
+    every decline of the corpus (n_m = 0 too: the module declines it before
+    anything runs), "declined" reported, then ``on_decline`` with the call's
+    own arguments, nothing written, where ``_image(engine="I")`` declines
+    too or, for a private keyword of its own, raises ``TypeError``."""
+    declined = name in cases.DECLINES
+    if not declined:
+        assert cases.expected_path(_routed_call(name)) == (
+            "X" if name in cases.FOLD_CASES else "I"
+        )
+    for isa in ISAS:
+        call, path, events, before, other, other_path = _through_the_route(
+            name, isa, form
+        )
+        if not declined:
+            assert (path, events, other_path) == ("I", ["I"], "I"), isa
+            for key in cases.WRITTEN:
+                assert _same_bits(call.values[key], other.values[key]), (isa, key)
+            continue
+        private = {"engine", "isa"} & set(other.kwargs)
+        assert other_path == (TypeError if private else fast.DECLINED), isa
+        assert path == fast.DECLINED and len(events) == 2, (isa, events)
+        assert events[0] == fast.DECLINED
+        args, kwargs = events[1]
+        assert len(args) == len(call.args) and kwargs.keys() == call.kwargs.keys()
+        assert all(a is b for a, b in zip(args, call.args, strict=True))
+        assert all(kwargs[k] is call.kwargs[k] for k in kwargs)
+        assert [_bytes(call.values[k]) for k in cases.WRITTEN] == before, isa
+
+
 #: A fresh interpreter's script: every import of a ``cupy*`` package whose
 #: importing frame is AstroVIPER code is recorded and refused (a meta-path
 #: finder for first imports, wrappers of ``__import__`` and ``import_module``

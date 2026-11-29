@@ -36,6 +36,8 @@ One module for the tests of every implementation of the ``dft_image`` kernel
   make an implementation decline beyond it.
 * :func:`check_subset` applies the rule **gpu takes => fast takes => the
   reference runs it as given, inside the domain**.
+* :func:`engine_i` is ``dft_image=fast``'s engine IR in the form of the GPU
+  imager's CPU route, the one form both lanes' tests run it in.
 * :func:`direction_n`, :func:`reference_tiles` and :func:`tile_max` are the
   reference's geometry (``direct_fourier_transform.cpp:165-171, 337-372``),
   which the twin (``dft_image_twin.py``) and the builder share.
@@ -504,6 +506,49 @@ def check_subset(call, fast=None, gpu=None):
         assert not (takes and reason is not None), (
             f"{call.entry}: {name} took a call outside the domain ({reason})"
         )
+
+
+def engine_i(fast, entry, isa="best", on_decline=None, report=None, form="part"):
+    """``dft_image=fast``'s engine IR for ``entry`` whatever the grid's fold,
+    as the GPU imager's CPU route runs it (``gpu/dft_image.py``'s ``_cpu``;
+    U-I2 (b), A P18 (b)), the one form of it in the tests: a function of a
+    call's arguments that returns the path of ``fast._image_part(entry,
+    *args, rows=(0, n_l), write_normalization=True, engine="I", isa=isa,
+    **kwargs)`` (``form="part"``, the GPU's own; ``fast``, the module
+    ``astroviper._kernels.fast.dft_image``; n_l the rows of the image
+    argument, 0 where it is not 5-D: a call the module declines) or of
+    ``fast._image(entry, *args, engine="I", isa=isa, **kwargs)``
+    (``form="image"``: the same bits and declines, for a test that watches
+    the GPU's own calls of ``_image_part``). Both forms decline, nothing
+    written, what the module declines and also what ``_image`` would raise
+    a ``TypeError`` for (arguments that do not bind to the reference's
+    parameters, a private keyword such as ``engine`` or ``isa``), as the GPU
+    imager does. ``report(path)`` (if given) is called once the path is
+    known, then ``on_decline(*args, **kwargs)`` (if given; the reference
+    binding, for a route that runs it) for a declined call."""
+    # params: a test helper; no kernels value selects engine IR
+    if form not in ("part", "image"):
+        raise ValueError(f"form={form!r}: expected 'part' or 'image'")
+
+    def run(*args, **kwargs):
+        try:
+            shape = getattr(named(entry, args, kwargs)["image"], "shape", ())
+        except TypeError:  # not a call of the reference
+            path = fast.DECLINED
+        else:
+            n_l = shape[3] if isinstance(shape, tuple) and len(shape) == 5 else 0
+            route = dict(rows=(0, n_l), write_normalization=True, engine="I", isa=isa)
+            if form == "image":
+                path = fast._image(entry, *args, engine="I", isa=isa, **kwargs)
+            else:
+                path = fast._image_part(entry, *args, **route, **kwargs)
+        if report is not None:
+            report(path)
+        if path == fast.DECLINED and on_decline is not None:
+            on_decline(*args, **kwargs)
+        return path
+
+    return run
 
 
 # ---------------------------------------------------------------- builder

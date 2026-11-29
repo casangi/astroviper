@@ -84,42 +84,34 @@ def _traced(entry, reference, impl, target, trace_dir):
     return wrapper
 
 
-def _engine_i(fast, entry, reference, isa="best"):
-    """The fast imager's engine IR for ``entry`` whatever the grid's fold, as
-    the GPU's CPU routes run it (U-I2 (b)): ``_image_part(rows=(0, n_l),
-    write_normalization=True, engine="I", isa=isa)``, its path reported to
-    the trace, and ``reference`` for a call it declines."""
-    from astroviper._kernels import _switch
-    from tests.unit.kernels import dft_image_cases as cases
-
-    def run(*args, **kwargs):
-        n_l = cases.named(entry, args, kwargs)["image"].shape[3]
-        route = {"rows": (0, n_l), "write_normalization": True, "engine": "I"}
-        path = fast._image_part(entry, *args, **route, isa=isa, **kwargs)
-        _switch.report_path("dft_image", path)
-        if path == fast.DECLINED:
-            reference(*args, **kwargs)
-
-    return run
-
-
 def rebind_shim(impl, options, trace_dir):
     """Make the shim's ``dft_image`` and ``dft_image_uv_sampling``
     ``dft_image=<impl>`` in this process (``bind(entry, **options)`` of the
-    GPU imager; for ``"fast"``, its engine IR with ``options``' ``isa``,
-    :func:`_engine_i`), each call traced to ``trace_dir``; their callers
-    import them from the shim at call time. Returns the process id."""
+    GPU imager; for ``"fast"``, its engine IR with ``options``' ``isa``
+    whatever the grid's fold, as the GPU's CPU routes run it (U-I2 (b),
+    ``cases.engine_i``: ``_image_part(rows=(0, n_l), write_normalization=True,
+    engine="I")``), its path reported to the trace and the reference run
+    for a call it declines), each call traced to ``trace_dir``; their
+    callers import them from the shim at call time. Returns the process
+    id."""
     # params: kernels="dft_image=gpu" (and its options) at R2
+    import functools
     import importlib
     import os
+
+    from astroviper._kernels import _switch
+    from tests.unit.kernels import dft_image_cases as cases
 
     module = importlib.import_module(MODULES[impl])
     shim = importlib.import_module(SHIM)
     extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
+    report = functools.partial(_switch.report_path, "dft_image")
     for entry in ENTRIES:
         reference = getattr(extension, entry)
         if impl == "fast":
-            target = _engine_i(module, entry, reference, **options)
+            target = cases.engine_i(
+                module, entry, on_decline=reference, report=report, **options
+            )
         else:
             target = module.bind(entry, **options)
         setattr(shim, entry, _traced(entry, reference, impl, target, trace_dir))
