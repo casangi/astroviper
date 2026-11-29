@@ -14,10 +14,10 @@ and one of worker processes started by spawn (``dask.config.set``; CUDA does
 not survive a fork). The tasks run one at a time, so that no call finds the
 device busy.
 
-* w != 0: every trace line is ``"gpu"``, and each result is bitwise the
-  driver's in-process reference.
-* w = 0: every trace line is ``"S"`` (``dft=fast``'s path), and each result
-  is bitwise ``dft=fast``'s in the driver.
+* w != 0 (a 5 % sparse model: engine R by L3b's rule): every trace line is
+  ``"gpu"``, and each result is bitwise the driver's in-process reference.
+* w = 0: every trace line is ``"gpu_s"`` (path S on the GPU, L4b), and each
+  result is bitwise ``dft=fast``'s in the driver.
 
 The tests skip without CuPy, a device or distributed.
 """
@@ -89,6 +89,9 @@ def case(seed, w):
         "l": l,
         "m": -l,
     }
+    if w:  # 95 % of the pixels zeroed: engine R by L3b's rule, the path "gpu" (a dense
+        # plane on these centred l, m takes engine O, which dft=gpu leaves to dft=fast)
+        arrays["model"] *= rng.uniform(size=(n, n)) < 0.05
     initial = np.full((3, 40, 2, 2), 0.25 - 0.5j)
     initial[1, 7, 0, 1] = complex(np.nan, 1.0)
     expected = initial.copy()
@@ -170,4 +173,4 @@ def test_dask_workers_run_dft_gpu(device, run_python, tmp_path, request, cluster
             None,
         )
         assert record["pid"] == r["pid"]
-        assert record["path"] == ("gpu" if r["w"] else "S"), record
+        assert record["path"] == ("gpu" if r["w"] else "gpu_s"), record

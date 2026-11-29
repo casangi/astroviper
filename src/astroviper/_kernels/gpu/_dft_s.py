@@ -21,7 +21,7 @@ C3
     * the GEMM: T_re = P cos and T_im = Q sin, each element the sequential
       sum, from +0.0, of the rounded products over the folded columns in
       their order (``dft_s_generic.cpp:15-31``), whatever the tiling and
-      whether a product is formed on the integer pipe (:data:`_GEMM_EMU`:
+      whether a product is formed on the integer pipe (the block's EMU mask:
       ``dmul_emu``, ``__dmul_rn``'s bits); a k-step of 16 columns whose
       weights in a 64-row tile are all +-0 is skipped there
       (:data:`_ZERO_TILES`, GD4 §6.3): its products are +-0 and an element,
@@ -55,9 +55,17 @@ samples: u and v scaled on the host (scale = RN(f / 299792458.0), u =
 RN(uvw0 scale), as ``dft_separable.cpp:149-152`` and ``:234``) and uploaded,
 the column phasors, the GEMM bands of :data:`_B_R` packed rows, each followed
 by its rows' sums, then the correlations; the block is downloaded and written
-before the next one starts. A plane without components (all its referenced
-values +-0) has no device work: its samples get (+0.0, +0.0), as path S
-writes them.
+(by dft.py's ``_write``, the path ``"gpu"``'s) before the next one starts. A
+plane without components (all its referenced values +-0) has no device work:
+its samples get (+0.0, +0.0), as path S writes them.
+
+The variant of a block (speed only): its cos/sin variant (G1 or G2, of the
+column and row phasors) and the EMU mask of its GEMM (bit j set forms the
+products of each thread's column j on the integer pipe) are dft.py's
+``_variant`` of the block's samples, the path ``"gpu"``'s rule and option:
+G1 below 2 warps (32 samples) per multiprocessor, else G2; on a device whose
+FP64 rate is at most 1/32 of its FP32 rate the masks 3 from 6 warps and 15
+from 16 warps, else 0; each part that ``_variant`` gives replaces the rule's.
 
 The share (``_share``, GD4 §6.5). A call whose used rows all map to one model
 time t may give the CPU the flat rows [r_s, n_rows) of the n_time x
@@ -73,7 +81,11 @@ only: a forced fraction f gives round(f n_rows) (1 and ``"off"``: no share);
 multiply-adds per second on the device (:data:`_GPU_MAC_RATE` x its
 multiprocessors / 82) and on the CPU's threads (:data:`_CPU_MAC_RATE` x
 min(threads, cores)), each times the factor that the last shared call on the
-device measured (:class:`_Calibration`). The planes' weights must all fit on
+device measured (:class:`_Calibration`). The device's rate is an estimate
+only on the FP64 class that it was measured on (dft.py's ``_RATED_FP64``, the
+RTX 3090's): on another, ``"auto"`` gives the GPU every row (``share_rule``
+``"unrated"``) until a shared call on the device has measured the rates
+(L4's rule). The planes' weights must all fit on
 the device with the block buffers (else ``"memory"``); every plane is packed
 and uploaded before the share starts, so that the host holds no P or Q while
 the CPU computes. Then the GPU computes its rows, plane by plane; the share
@@ -110,7 +122,8 @@ attributes are ``device`` (the :class:`_runtime.Device`), ``compile_s``
 upload), ``zeros(shape, dtype=float64)`` (zeros), ``get(array)`` (a
 download), ``wait()`` (until the work queued so far is done), ``close()``
 (the call's memory back to the device, at its end), ``column_phasors(v, m_a,
-n, F, var)`` -> (cos, sin), each (F, n); ``tile_flags(A, F, r0, r1,
+n, F, var, emu)`` -> (cos, sin), each (F, n), the first kernel of a block,
+whose variant (``var``, ``emu``) it gives; ``tile_flags(A, F, r0, r1,
 flags)``, in place on the uint8 ``flags`` (tiles, k-steps): 1 where the
 weights A(r, f) of the 64-row tile of [r0, r1) and the k-step of 16 columns
 are all +-0; ``gemm(A, B, r0, r1, n, F, emu, flags=None)`` -> T (r1 - r0,
@@ -145,14 +158,6 @@ _B_R = 64
 _CPU_MAC_RATE = 25.8e9
 _MIN_SECONDS = 0.3
 _MIN_N_B = 8
-#: The samples per multiprocessor from which a block takes the cos/sin
-#: variant G2, the faster there (GD4 §4.4's rule; speed only).
-_G2_PER_SM = 64
-#: The GEMM's EMU mask (speed only; tests patch it): bit j set forms the
-#: products of each thread's column j on the integer pipe (``dmul_emu``,
-#: ``__dmul_rn``'s bits). None: mask 0 (step 4 takes L4's device-ratio rule
-#: and ``_variant``'s masks).
-_GEMM_EMU = None
 #: The host's poll of the device's events, in seconds (a blocking
 #: synchronize would spin a core: GD4 §4.4).
 _POLL_S = 0.002
@@ -184,14 +189,25 @@ _clock = time.perf_counter
 LAYOUT, FILL, FIT, SHARE = "layout", "fill", "fit", "share"
 #: The trace's ``share_rule``: the option's rule, or why the call was not
 #: shared.
-OFF, FORCED, AUTO, TIMES, MEMORY, DECIDE = (
+OFF, FORCED, AUTO, UNRATED, TIMES, MEMORY, DECIDE = (
     "off",
     "forced",
     "auto",
+    "unrated",
     "times",
     "memory",
     "decide",
 )
+
+
+def _dft():
+    """:mod:`astroviper._kernels.gpu.dft`, whose rules and helpers ``gpu_s``
+    shares with the path ``"gpu"`` (the variant of a block, the device memory
+    available, the rated FP64 class, the write): imported when first needed,
+    since it imports this module."""
+    from astroviper._kernels.gpu import dft
+
+    return dft
 
 
 class Plane(NamedTuple):
@@ -342,20 +358,11 @@ def need(plane, n_b, n_pol):
 
 
 def _available(device, limit):
-    """``(bytes, cap)``: the device memory a call can still allocate, within
-    ``cap``, the smaller of CuPy's pool limit and ``limit`` (0: no cap)."""
-    # params: Device.available(limit) at the merge
-    free, total = device.cp.cuda.runtime.memGetInfo()
-    pool = device.pool
-    available = free + pool.free_bytes()
-    cap = pool.get_limit()
-    if limit is not None:
-        kind, value = limit
-        option = value if kind == "bytes" else int(value * total)
-        cap = min(cap, option) if cap else option
-    if cap:
-        available = min(available, cap - pool.used_bytes())
-    return max(available, 0), cap
+    """``(bytes, cap)``: dft.py's ``_available``, the device memory a call
+    can still allocate, within ``cap``, the smaller of CuPy's pool limit and
+    ``limit`` (0: no cap); one function for both paths (tests patch this
+    name)."""
+    return _dft()._available(device, limit)
 
 
 def _block_sizes(device, planes, n_pol, limit):
@@ -454,6 +461,11 @@ class _Calibration:
         with self.lock:
             return self.factors.get(key, (1.0, 1.0))
 
+    def measured(self, key):
+        """Whether a shared call on the device ``key`` has set its factors."""
+        with self.lock:
+            return key in self.factors
+
     def set(self, key, factors):
         with self.lock:
             self.factors[key] = factors
@@ -466,9 +478,15 @@ def _split(device, call, planes, used, n_rows, share):
     """``(rule, r_s, t)``: the share's rule (``share_rule``), the flat rows
     [0, r_s) of the GPU (:func:`split_rows`; None: the CPU runs the whole
     call) and the model time t of every used row (None when the call is not
-    shared: ``"off"``, or ``"times"``, used rows of several model times)."""
+    shared: ``"off"``; ``"unrated"``, an ``"auto"`` share on a device of an
+    FP64 class without measured rates, before a shared call on it has
+    measured them; or ``"times"``, used rows of several model times)."""
     if share == "off":
         return OFF, n_rows, None
+    if share == "auto" and not (
+        _dft()._rated(device) or _calibration.measured(device.id)
+    ):
+        return UNRATED, n_rows, None
     rule = AUTO if share == "auto" else FORCED
     mac = sum(q.mac for q in planes)
     rates = _rates(device, call.threads)
@@ -578,26 +596,12 @@ def _share(fast, call, planes, sizes, available, used, r_s, n_rows, t, n_pol):
     return _Share(fast, args, r_s, n_rows, cpu_rows, samples, mac), None
 
 
-def write_s(vis3, rows, chans, out):
-    """The write of a block of samples (``dft_call.hpp:87-111``): for sample
-    k (flat row ``rows[k]``, channel ``chans[k]``) and each polarization p,
-    ``vis3[row, channel, p]`` = (out[k, p, 0], out[k, p, 1]) narrowed to
-    vis_data's real dtype by ``astype`` (IEEE round to nearest, overflow to
-    inf, gradual underflow: ``static_cast``'s), overflow warnings
-    suppressed, unless the current value has a NaN part, which is kept.
-
-    ``vis3`` is vis_data as (rows, channels, polarizations), written in place
-    (a misaligned one too). (dft.py's ``_write`` of L4's step 2 does the same
-    for the path ``"gpu"``.)"""
-    real = vis3.real.dtype
-    value = np.empty(rows.size, vis3.dtype)
-    with np.errstate(over="ignore"):
-        for p in range(vis3.shape[2]):
-            current = vis3[rows, chans, p]
-            write = ~(np.isnan(current.real) | np.isnan(current.imag))
-            value.real = out[:, p, 0].astype(real)
-            value.imag = out[:, p, 1].astype(real)
-            vis3[rows[write], chans[write], p] = value[write]
+def _write(vis3, rows, chans, out):
+    """The write of a block of samples (path S's, ``dft_call.hpp:87-111``,
+    is the reference's): dft.py's ``_write`` with polarization p's values
+    ``out[:, p]`` (``vis3``: vis_data as (rows, channels, polarizations); the
+    current values with a NaN part kept)."""
+    _dft()._write(vis3, rows, chans, range(vis3.shape[2]), out)
 
 
 class _Weights(NamedTuple):
@@ -669,7 +673,6 @@ def _compute(
     n_chans = plane.chans.size
     n_all = rows.size * n_chans
     C, F = plane.C, plane.F
-    emu = _emu()
     if C:
         d_p, d_q, d_m, d_l, d_corr = weights[:5]
     for s0 in range(0, n_all, n_b):
@@ -679,14 +682,12 @@ def _compute(
         if C == 0:
             out = np.zeros((n, n_pol, 2))
         else:
-            var = options.var
-            if var is None:
-                var = 1 if n < _G2_PER_SM * executor.device.sm_count else 2
-            by_var[var] = by_var.get(var, 0) + n
+            var, emu = _dft()._variant(executor.device, options, n)
+            by_var[var, emu] = by_var.get((var, emu), 0) + n
             u, v = scaled(call, rows_k, chans_k)
             d_u, d_v = executor.put(u), executor.put(v)
             x_re, x_im = executor.zeros((C, n)), executor.zeros((C, n))
-            cos, sin = executor.column_phasors(d_v, d_m, n, F, var)
+            cos, sin = executor.column_phasors(d_v, d_m, n, F, var, emu)
             for r0, r1, o, t in weights.bands:
                 f_p, f_q = (f if f is None else f[o : o + t] for f in weights[6:8])
                 t_re = executor.gemm(d_p, cos, r0, r1, n, F, emu, f_p)
@@ -699,7 +700,7 @@ def _compute(
             out = executor.get(d_out)
             del d_out
             stats["skipped_mac"] += _TILE * _K_STEP * n * weights.skipped
-        write_s(vis3, rows_k, chans_k, out)
+        _write(vis3, rows_k, chans_k, out)
         stats["samples_written"] += n
         at[1] += 1
 
@@ -778,8 +779,9 @@ def run(executor, fast, call, planes, options, stats):
     sample is written, or the reason the CPU runs the call, with nothing
     written: ``"share"`` (the "auto" share's CPU alone) or ``"fit"``. The
     trace's fields go to ``stats``: planes, samples, mac, n_b (the smallest
-    block size), band_rows, var (the cos/sin variant of the most samples),
-    emu, host_s (analysis and packing), device_s (the executor's), init_s,
+    block size), band_rows, var and emu (the cos/sin variant and the GEMM's
+    EMU mask that ran the most samples; None when no block ran on the
+    device), host_s (analysis and packing), device_s (the executor's), init_s,
     compile_s, samples_written, cpu_share, gpu_rows, cpu_rows, cpu_s,
     share_rule, cpu_share_declined, zero_tiles and skipped_mac. The executor
     is closed at the end."""
@@ -794,7 +796,7 @@ def run(executor, fast, call, planes, options, stats):
         n_b=None,
         band_rows=_B_R,
         var=None,
-        emu=_emu(),
+        emu=None,
         host_s=sum(q.analyse_s for q in planes),
         device_s=0.0,
         init_s=device.init_s,
@@ -876,7 +878,7 @@ def run(executor, fast, call, planes, options, stats):
         stats["compile_s"] = executor.compile_s
         stats["device_s"] = executor.device_s
         if by_var:
-            stats["var"] = max(by_var, key=by_var.get)
+            stats["var"], stats["emu"] = max(by_var, key=by_var.get)
         if tiles[1]:
             stats["zero_tiles"] = tiles[0] / tiles[1]
         executor.close()
@@ -885,11 +887,6 @@ def run(executor, fast, call, planes, options, stats):
         error.samples_written = stats["samples_written"]
         raise error from cause
     return None
-
-
-def _emu():
-    """The GEMM's EMU mask (:data:`_GEMM_EMU`, None: 0)."""
-    return 0 if _GEMM_EMU is None else _GEMM_EMU
 
 
 # ---------------------------------------------------------------------------------------------- the device
@@ -940,7 +937,7 @@ class _Cuda:
         self.device, self.cp, self.stream = device, device.cp, device.stream
         self.compile_s = self.device_s = 0.0
         self._start = None
-        self._var = 1  # the cos/sin variant of the block in progress
+        self._var, self._emu = 1, 0  # the variant of the block in progress
 
     @contextlib.contextmanager
     def _on(self, start=True):
@@ -964,8 +961,11 @@ class _Cuda:
         return self._function(_names(var, emu), name)
 
     def put(self, array):
+        host = np.ascontiguousarray(array)
         with self._on():
-            return self.cp.asarray(np.ascontiguousarray(array))
+            d = self.cp.empty(host.shape, host.dtype)
+            d.set(host, stream=self.stream)  # from pageable memory: no pinned staging
+            return d
 
     def zeros(self, shape, dtype=np.float64):
         with self._on():
@@ -985,15 +985,14 @@ class _Cuda:
 
     def close(self):
         self._start = None
-        self.device.pool.free_all_blocks()
-        self.cp.get_default_pinned_memory_pool().free_all_blocks()
+        self.device.pool.free_all_blocks()  # CuPy's pinned pool is not this module's
 
-    def column_phasors(self, v, m_a, n, F, var):
-        self._var = var
+    def column_phasors(self, v, m_a, n, F, var, emu):
+        self._var, self._emu = var, emu
         with self._on():
             cos, sin = self.cp.empty((F, n)), self.cp.empty((F, n))
             if F:
-                kernel = self._kernel(f"s_column_phasors<{var}>", var, _emu())
+                kernel = self._kernel(f"s_column_phasors<{var}>", var, emu)
                 grid = (_blocks(n, _THREADS), min(F, _GRID_Y))
                 args = (v, np.int64(n), m_a, np.int64(F), cos, sin)
                 _launch(kernel, grid, (_THREADS,), args)
@@ -1018,7 +1017,7 @@ class _Cuda:
 
     def accumulate(self, u, l_kept, t_re, t_im, r0, r1, C, x_re, x_im, n, var):
         with self._on():
-            kernel = self._kernel(f"s_accumulate<{var}>", var, _emu())
+            kernel = self._kernel(f"s_accumulate<{var}>", var, self._emu)
             grid = (_blocks(n, _THREADS),)
             args = (u, np.int64(n), l_kept, t_re, t_im, np.int64(r0), np.int64(r1))
             _launch(kernel, grid, (_THREADS,), (*args, np.int64(C), x_re, x_im))
@@ -1027,7 +1026,7 @@ class _Cuda:
         idx, sign = corr
         with self._on():
             out = self.cp.empty((n, n_pol, 2))
-            kernel = self._kernel("s_finalize", self._var, _emu())
+            kernel = self._kernel("s_finalize", self._var, self._emu)
             args = (x_re, x_im, np.int64(n), idx, sign, np.int64(n_pol), out)
             _launch(kernel, (_blocks(n, _THREADS),), (_THREADS,), args)
         return out

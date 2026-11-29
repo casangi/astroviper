@@ -31,9 +31,10 @@ gpu_memory_limit=6442450944)``.
 4. Routes, on every case of ``fc.DECIDE_CASES`` at each CPU ISA with
    ``gpu_min_size=0``. S goes to ``gpu_s`` (the recorder of ``_on_gpu_s``,
    once, with decide()'s S planes; an empty S call is ``"routed"``,
-   ``"empty"``; ``test_dft_gpu_s.py`` tests ``gpu_s`` itself). B within the
-   domain goes to the GPU (the recorder, once), with the plans and chains of
-   some cases pinned. A
+   ``"empty"``; ``test_dft_gpu_s.py`` tests ``gpu_s`` itself). B with a plane
+   on engine O (decide()'s, L3b) runs on dft=fast's own path B (``"B"``;
+   test_dft_gpu_s.py 26 is its C1). B within the domain goes to the GPU (the
+   recorder, once), with the plans and chains of some cases pinned. A
    declined call gives the reference's outcome. B outside the domain is
    ``"routed"`` with its reason. Extra cases: five chains, a value of 1e300, an
    ndarray subclass, the keywords ``isa`` and ``_variant``, a stub ``decide``
@@ -253,6 +254,58 @@ ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
 )
 fastdft = importlib.import_module("astroviper._kernels.fast.dft")
+#: The fast extension and dft=fast as imported (the fixture ``engine_r`` rebinds
+#: ``ext`` and ``fastdft``).
+EXT, FASTDFT = ext, fastdft
+
+
+class _EngineR:
+    """The fast extension with path B by engine R on every plane
+    (``_engine="R"``: the reference's bits, which the GPU's are, C2); path S
+    unchanged. The world that this file's tests of the path ``"gpu"`` were
+    written for: L3b's engine rule (merged at L4b's step 4) gives engine O to
+    most of their dense planes, and dft=gpu leaves a call with an engine-O
+    plane to dft=fast (C1; test_dft_gpu_s.py 26)."""
+
+    DECLINED, ISA, _Decision = EXT.DECLINED, EXT.ISA, EXT._Decision
+    _analyse, _pack = staticmethod(EXT._analyse), staticmethod(EXT._pack)
+
+    def decide(*args, **kwargs):
+        return EXT.decide(*args, _engine="R", **kwargs)
+
+    def dft_predict(*args, **kwargs):
+        return EXT.dft_predict(*args, _engine="R", **kwargs)
+
+
+#: The tests that take the extension's own engine rule: the mirror, and the
+#: routes and C1 over fc.DECIDE_CASES (engine-O cases to dft=fast, the others
+#: to the GPU). Every other test runs in :class:`_EngineR`'s world.
+ENGINE_RULE_TESTS = frozenset(
+    {
+        "test_bind_mirrors_the_fast_binding",
+        "test_bind_declines_a_vis_data_that_overlaps_an_input",
+        "test_routes",
+        "test_the_thread_count_changes_no_route",
+        "test_a_plane_on_another_engine_runs_on_dft_fast",
+        "test_c1_on_every_decide_case",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def engine_r(request, monkeypatch):
+    """Outside :data:`ENGINE_RULE_TESTS`: ``ext`` and dft=gpu's fast extension
+    are :class:`_EngineR`, and dft=fast's bytes (``fastdft.dft_predict``) are
+    those of ``bind("dft_predict", _engine="R")``, the reference's on path B."""
+    if request.node.originalname in ENGINE_RULE_TESTS:
+        return
+    module = sys.modules[__name__]
+    fast_r = FASTDFT.bind("dft_predict", _engine="R")
+    monkeypatch.setattr(module, "ext", _EngineR)
+    monkeypatch.setattr(module, "fastdft", types.SimpleNamespace(dft_predict=fast_r))
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: _EngineR)
+
+
 REFERENCE = (
     "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
     "._direct_fourier_transform_ext"
@@ -318,11 +371,28 @@ EMPTY_CALLS = {
 }
 
 
+def _engine_o(make):
+    """Whether decide() names engine O for a plane of the call ``make`` makes."""
+    args, kwargs = make()
+    return "O" in ext.decide(*args, **kwargs)[1]
+
+
+#: The cases that decide() sends to path B with a plane on engine O (L3b,
+#: merged at L4b's step 4): dft=fast runs them, on its own path B.
+ENGINE_O = frozenset(
+    name
+    for name, (make, path) in fc.DECIDE_CASES.items()
+    if path == "B" and _engine_o(make)
+)
+
+
 def _expected(name, path):
     """The route of case ``name`` (whose decide() path is ``path``) at
     ``gpu_min_size=0``: ``ON_GPU`` or the call's last ``(path, fields)``."""
     if name in EMPTY_CALLS and path in ("B", "S"):
         return ("routed", {"reason": "empty", "cpu_path": path})
+    if name in ENGINE_O:
+        return ("B", {})
     if name in OUTSIDE_THE_DOMAIN:
         return ("routed", {"reason": OUTSIDE_THE_DOMAIN[name], "cpu_path": "B"})
     if path == "S":
@@ -743,7 +813,7 @@ def test_a_plane_on_another_engine_runs_on_dft_fast(monkeypatch, reports, record
 
     def decide(*args, **kwargs):
         decided.append(ext.decide(*args, **kwargs))
-        return "B", ("O", "R")
+        return "B", ("O", "R"), None  # _keep: no decision kept
 
     monkeypatch.setattr(gpu, "_fast_ext", lambda: _fast_with(decide))
     make = fc.DECIDE_CASES["B-xx_eq_yy"][0]
@@ -1092,6 +1162,7 @@ rng = np.random.default_rng(20261122)
 n = 16
 l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
 model = rng.uniform(-1e-3, 1e-3, (1, 1, 2, n, n))
+model *= rng.uniform(size=model.shape) < 0.05  # sparse: engine R, the GPU's (L3b)
 uvw = rng.uniform(-1e3, 1e3, (2, 9, 3))
 vis = np.full((2, 9, 1, 2), 0.25 - 0.5j)
 before = vis.tobytes()
@@ -1130,7 +1201,7 @@ TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
     "B_of_engine_O": (
         fc.DECIDE_CASES["B-xx_eq_yy"][0],
         {"gpu_min_size": 0},
-        lambda *a, **k: ("B", ("O",)),
+        lambda *a, **k: ("B", ("O",), None),
         ("B", None, None),
     ),
     "declined": (
@@ -1775,10 +1846,10 @@ def test_bitwise_grid(
     assert fields["bands"] == 40 and fields["variant"] == f"{variant},emu0"
     if w == "w":
         _check_same(fc._outcome(fastdft.dft_predict, make), want)
-    else:  # with the fast extension: path S, dft=fast's bytes (C1)
+    else:  # with the fast extension: path S on gpu_s (L4b), dft=fast's bytes (C1)
         instances.clear()
         path, fields, got = _ran(function, make, reports)
-        assert (path, fields, instances) == ("S", {}, [])
+        assert (path, fields["planes"], instances) == (gpu.GPU_S, 4, [])
         _check_same(got, fc._outcome(fastdft.dft_predict, make))
 
 
@@ -1869,7 +1940,9 @@ def test_c1_on_every_decide_case(device, reports, name, threads):
         make = _with_threads(make, threads)
     route, fields, got = _ran(_on_device(), make, reports)
     expected = _expected(name, path)
-    assert (route if expected == ON_GPU else (route, fields)) == expected
+    if expected == ON_GPU and path == "S":
+        expected = gpu.GPU_S
+    assert (route if expected in (ON_GPU, gpu.GPU_S) else (route, fields)) == expected
     _check_same(got, fc._outcome(fastdft.dft_predict, make))
 
 
@@ -1925,15 +1998,32 @@ def _save(make, directory):
     return directory
 
 
+def _sparse(build, seed=5):
+    """``build``'s call with 95 % of its image's pixels zeroed (in every plane
+    and polarization): engine R by L3b's rule, the GPU's path also in a
+    process without this file's fixture ``engine_r``."""
+
+    def made():
+        call = build()
+        keep = np.random.default_rng(seed).uniform(size=call["model"].shape[3:]) < 0.05
+        call["model"] = np.ascontiguousarray(call["model"] * keep)
+        return call
+
+    return made
+
+
 def test_host_pack_is_independent_of_numpys_simd(device, run_python, tmp_path, reports):
     from numpy._core._multiarray_umath import __cpu_dispatch__, __cpu_features__
 
     features = [f for f in __cpu_dispatch__ if __cpu_features__.get(f)]
     assert features  # this CPU has dispatched features to disable
     cases = {
-        "w": fc._given(fc.B_CASES["dtype_complex64_complex64"]),
+        "w": fc._given(_sparse(fc.B_CASES["dtype_complex64_complex64"])),
         "w0": fc._given(fc._with_vis(fc._d_b2_call)),
     }
+    assert set(EXT.decide(*cases["w"]()[0])[1]) - {None} == {
+        "R"
+    }  # the child's GPU path
     mine = {}
     for name, make in cases.items():
         args = make()[0]
@@ -2344,7 +2434,7 @@ def _share_decide(change):
 
 
 REFUSED = {  # name: (decide, the share's refusal)
-    "w0_rows_take_s": (ext.decide, "S"),
+    "w0_rows_take_s": (lambda *args, **kwargs: ext.decide(*args, **kwargs), "S"),
     "engine_o": (
         _share_decide(lambda path, engines: (path, tuple(e and "O" for e in engines))),
         "O",
@@ -2884,6 +2974,7 @@ def call(seed):
     n = 16
     l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
     model = rng.uniform(-1e-3, 1e-3, (1, 1, 2, n, n))
+    model *= rng.uniform(size=model.shape) < 0.05  # sparse: engine R, the GPU's (L3b)
     uvw = rng.uniform(-1e3, 1e3, (2, 9, 3))
     vis = np.full((2, 9, 1, 2), 0.25 - 0.5j)
     rest = (np.array([1e11]), np.zeros(1, np.int64), np.zeros(2, np.int64), np.arange(2))
