@@ -425,7 +425,7 @@ def _plan(args, kwargs, threads=None, options=None):
     if threads is not None:
         call = call._replace(threads=threads)
     plan = gpu._plan(call)
-    options = options or gpu._options(0, None, "auto", "auto", "best")
+    options = options or gpu._options(0, None, "auto", "auto", "best", None)
     reason, planes = _dft_s.plan(ext, call, plan, options)
     assert reason is None
     return call, plan, planes
@@ -1544,7 +1544,7 @@ def test_the_share_values_bind(value):
         assert bound is gpu.dft_predict
     else:
         assert bound is not gpu.dft_predict and bound.__wrapped__ is gpu.dft_predict
-    share = gpu._options(None, None, "auto", value, "best").share
+    share = gpu._options(None, None, "auto", value, "best", None).share
     assert share == value and (share in ("auto", "off") or type(share) is float)
 
 
