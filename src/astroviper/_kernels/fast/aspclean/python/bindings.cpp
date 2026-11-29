@@ -1226,17 +1226,34 @@ inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
         const std::string key = item.first.cast<std::string>();
         const py::handle v = item.second;
         const std::string value = py::repr(v).cast<std::string>();
+        // A value outside the C++ type's range (an int beyond a double's or beyond 64 bits) fails pybind11's cast
+        // (py::cast_error, a RuntimeError): it is refused as any other value, with a ValueError naming the key.
         if (key == "radius_scale") {
-            const bool number =
+            bool number =
                 !py::isinstance<py::bool_>(v) && (py::isinstance<py::float_>(v) || py::isinstance<py::int_>(v));
-            const double x = number ? v.cast<double>() : 0.0;
+            double x = 0.0;
+            if (number) {
+                try {
+                    x = v.cast<double>();
+                } catch (const py::cast_error&) {
+                    number = false;
+                }
+            }
             if (!number || !std::isfinite(x) || !(x >= 1.0))
                 throw py::value_error("_force: radius_scale=" + value + ": expected a finite number >= 1");
             f.radius_scale = x;
         } else if (key == "replay_at") {
             const bool integer = !py::isinstance<py::bool_>(v) && py::isinstance<py::int_>(v);
-            const long long k = integer ? v.cast<long long>() : -1;
-            if (k < 0) throw py::value_error("_force: replay_at=" + value + ": expected an int >= 0 (0: off)");
+            long long k = -1;
+            if (integer) {
+                try {
+                    k = v.cast<long long>();
+                } catch (const py::cast_error&) {
+                    k = -1;
+                }
+            }
+            if (k < 0)
+                throw py::value_error("_force: replay_at=" + value + ": expected an int >= 0 and < 2**63 (0: off)");
             f.replay_at = k;
         } else if (key == "snapshot_fails") {
             if (!py::isinstance<py::bool_>(v))

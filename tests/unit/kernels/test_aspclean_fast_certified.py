@@ -548,6 +548,10 @@ def test_wide_radii_with_a_factor_of_one_are_the_references(scale, replays):
         ({"radius_scale": True}, "radius_scale=True"),
         ({"replay_at": -1}, "replay_at=-1: expected an int >= 0"),
         ({"replay_at": 2.0}, "replay_at=2.0"),
+        # beyond the C++ types (pybind11's cast fails): refused alike, naming the key
+        ({"replay_at": 2**70}, f"replay_at={2**70}: expected an int >= 0 and < 2"),
+        ({"replay_at": 2**63}, f"replay_at={2**63}: expected an int >= 0"),
+        ({"radius_scale": 10**400}, "radius_scale=10{400}: expected a finite number"),
         ({"snapshot_fails": 1}, "snapshot_fails=1: expected True or False"),
         ({1: 2}, "keys are knob names"),
     ],
