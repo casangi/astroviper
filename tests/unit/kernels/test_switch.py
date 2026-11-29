@@ -537,12 +537,6 @@ INVALID_VALUES = [
         "its implementations: gpu, ref",
     ),
     (
-        "grid=fast",
-        ValueError,
-        "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
-        "'fast'; its implementations: ref, ref1",
-    ),
-    (
         "weights=gpu",
         ValueError,
         "kernels='weights=gpu', token 'weights=gpu': 'weights' has no implementation "
@@ -683,16 +677,16 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
     "value, selection",
     [
         ("ref", "ref ref ref ref ref ref"),
-        ("fast", "fast fast fast ref ref ref"),
+        ("fast", "fast fast fast ref fast ref"),
         ("gpu", "ref gpu ref gpu ref ref"),
         ("gpu,fft=ref", "ref gpu ref ref ref ref"),
-        ("fast,hogbom=gpu", "fast gpu fast ref ref ref"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref ref"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast ref"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast ref"),
         ("dft=fast", "fast ref ref ref ref ref"),
         ("ref,hogbom=fast", "ref fast ref ref ref ref"),
         ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref"),
         ({}, "ref ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast ref"),
         ("grid=ref1", "ref ref ref ref ref1 ref"),
         ("ref1", "ref ref ref ref ref1 ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref"),
@@ -700,6 +694,8 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
         ("gpu,grid=ref1", "ref gpu ref gpu ref1 ref"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
         ("weights=ref", "ref ref ref ref ref ref"),
+        ("grid=fast", "ref ref ref ref fast ref"),
+        ("fast,grid=ref", "fast fast fast ref ref ref"),
     ],
     ids=str,
 )
