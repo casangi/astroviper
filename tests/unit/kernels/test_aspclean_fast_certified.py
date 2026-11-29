@@ -502,8 +502,8 @@ def test_replays_in_a_cube_are_the_references(dtype):
     assert counts["replays"] == 3 and counts["snapshots"] == 3, counts
 
 
-@pytest.mark.parametrize("scale", [1e4, 1e6, 1e8])
-def test_wide_radii_with_a_factor_of_one_are_the_references(scale):
+@pytest.mark.parametrize("scale, replays", [(1e4, 0), (1e6, 0), (1e8, 1)])
+def test_wide_radii_with_a_factor_of_one_are_the_references(scale, replays):
     """T7u: f = 1 (the divergence test compares the sum with the lowest one
     itself) and radii x scale: decisions certain on wide intervals leave the
     lowest sum inexact, later ones open; the serial sum or a replay decides,
@@ -517,6 +517,10 @@ def test_wide_radii_with_a_factor_of_one_are_the_references(scale):
     }
     _, counts = _check(inputs, force={"radius_scale": scale}, **options)
     assert counts["inexact_decisions"] > 0, counts
+    # 1e8: a decision open on the exact current sum too (the lowest sum known within a
+    # radius): the natural path to a replay, which production never takes (NOTES_u1)
+    assert counts["replays"] == replays, counts
+    assert (counts["resolved"] > 0) == (replays > 0), counts
 
 
 @pytest.mark.parametrize(
@@ -741,15 +745,19 @@ def test_the_snapshots_are_one_per_plane_cleaned_at_once(run_python):
     -1 (one, three, three, one and one planes cleaned at once): the host peak
     with the divergence test on (a snapshot of residual and model per
     certified plane, 2 b N = 16 MiB) exceeds the peak with it off (no
-    snapshot) by the snapshots of the planes cleaned at once, within 10 %."""
+    snapshot) by at least one snapshot and at most one per plane cleaned at
+    once, within 10 %: never more snapshots than running workers."""
     out = json.loads(run_python("-c", MEMORY, timeout=600).rpartition("RESULT ")[2])
     plane = 2 * 8 * 1024 * 1024
     for t, at_once in (("1", 1), ("3", 3), ("6", 3), ("0", 1), ("-1", 1)):
         row = out[t]
         assert row["certified"] == 3 and row["snapshots"] == 3, (t, row)
         assert row["snapshots_off"] == 0, (t, row)
+        # a certified plane holds its snapshot from its start to its end, so the peak
+        # gains at least one snapshot and at most one per plane cleaned at once (the
+        # planes' own peaks need not coincide)
         extra = min(row["on"]) - min(row["off"])
-        assert 0.9 * at_once * plane <= extra <= 1.1 * at_once * plane, (t, row, extra)
+        assert 0.9 * plane <= extra <= 1.1 * at_once * plane, (t, row, extra)
 
 
 # ---------------------------------------------------------------- T1u
