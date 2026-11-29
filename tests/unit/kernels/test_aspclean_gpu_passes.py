@@ -1167,6 +1167,45 @@ def test_t16_the_objective_is_the_hosts(attached, name, place, dtype, record):
     assert differing == 0
 
 
+def _objective_words(r):
+    """(words, differing words) of the device arm's values and gradients against
+    the host arm's, at the same position."""
+    host, device = r["host"], r["device"]
+    assert host["position"] == device["position"]
+    differing = total = 0
+    for key in ("value", "grad0", "grad1"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    return total, differing
+
+
+def _record_words(record, counts):
+    total, differing = (sum(c) for c in zip(*counts, strict=True))
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+def test_t16_the_objective_on_the_device_makes_no_host_padded_spectrum(
+    attached, record
+):
+    """L6b review r1 R3: with psf and objective on the device, the padded
+    branch's evaluations read the psf pass's spectrum on the device and the
+    host makes no psfXfrPad_ (decided before the host's PSF spectrum is taken);
+    with the objective on the host, its padded branch needs the host's copy."""
+    residual, psf, mask, options = _phase_inputs("two_boxes", np.float64)
+    points = _objective_points(min(residual.shape))
+    r = dev._objective_check(["psf", "objective"], residual, psf, mask, options, points)
+    assert r["device"]["padded"].sum() > 0 and r["device"]["passes"][
+        "objective"
+    ] >= len(points)
+    assert not r["device"]["psf_host_copy"], r["device"]
+    counts = [_objective_words(r)]
+    r = dev._objective_check("psf", residual, psf, mask, options, points)
+    assert r["device"]["psf_host_copy"] and "objective" not in r["device"]["passes"]
+    _record_words(record, [*counts, _objective_words(r)])
+
+
 # ---------------------------------------------------------------- _set_device
 def test_set_device_refuses_bad_stage2_entries(table):
     """An unknown pass, a negative threshold and a negative block count are
