@@ -145,12 +145,6 @@ Route decide(const Call& call, std::shared_ptr<const KeptDecision>* kept = nullp
 // returns it.
 const Kernels& kernels(astroviper::fast::Isa isa);
 
-// The instruction set that an entry's isa option names: "best" (best_isa(),
-// which the module's ISA names) or "generic" (the baseline
-// routines). Throws std::invalid_argument for any other value.
-// params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
-astroviper::fast::Isa parse_isa(std::string_view isa);
-
 // The values of the _core and _engine options: "auto" or "full", and "auto",
 // "R" or "O". Throw std::invalid_argument for any other value.
 Core parse_core(std::string_view core);

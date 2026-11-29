@@ -569,15 +569,6 @@ const Kernels& kernels(astroviper::fast::Isa isa) {
     return generic;
 }
 
-// params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
-astroviper::fast::Isa parse_isa(std::string_view isa) {
-    if (isa == "best") return astroviper::fast::best_isa();
-    if (isa == "generic") return astroviper::fast::Isa::generic;
-    throw std::invalid_argument("isa='" + std::string(isa) +
-                                "': expected 'best' (the best instruction set of the CPU) or "
-                                "'generic' (the baseline routines)");
-}
-
 Core parse_core(std::string_view core) {
     if (core == "auto") return Core::automatic;
     if (core == "full") return Core::full;

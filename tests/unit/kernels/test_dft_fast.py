@@ -89,9 +89,7 @@ reference = impl("dft", "dft_predict", "ref")
 #: The fast entry with engine R on every plane of path B (the reference's
 #: bits; by default the engine rule gives dense mirror-symmetric planes
 #: engine O).
-fast_r = pytest.importorskip("astroviper._kernels.fast.dft").bind(
-    "dft_predict", _engine="R"
-)
+fast_r = impl("dft", "dft_predict", "fast", isa=ISA, _engine="R")
 
 C = 299792458.0
 EPS = 2.0**-53

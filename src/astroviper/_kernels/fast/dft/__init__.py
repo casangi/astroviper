@@ -80,7 +80,9 @@ the entry with these options (``dft_predict`` itself for the defaults):
 
 * ``isa``: the routines of paths S and B, ``"best"`` (those that ``ISA``
   names) or ``"generic"`` (the baseline routines); both give the same bits.
-* ``_core`` and ``_engine`` are test and benchmark options only (D-D1).
+* ``_core`` and ``_engine`` are test and benchmark options only (D-D1),
+  reached by ``impl("dft", "dft_predict", "fast", _core=..., _engine=...)``
+  (which calls this ``bind``), never by a ``kernels`` value.
   ``_core`` is engine O's ``e(w (n - 1))``: ``"auto"`` (the core of the
   reference's ``cos_sin_of_turns``, without its reductions, in a tile where
   ``|w (n - 1)| <= 1/8``) or ``"full"`` (the full function everywhere), which
@@ -156,7 +158,7 @@ values.
 import functools
 
 from astroviper._kernels._switch import report_path
-from astroviper._kernels.fast import check_isa
+from astroviper._kernels.fast import ISAS, check_isa
 from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import _analyse as _analyse
 from astroviper._kernels.fast.dft._dft_fast_ext import _pack as _pack
@@ -167,8 +169,8 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
 
 __all__ = ["ISA", "bind", "decide", "dft_predict"]
 
-#: The values of bind's options, the default first.
-_ISAS = ("best", "generic")
+#: The values of bind's _core and _engine options, the default first (those of
+#: isa: the fast package's ISAS).
 _CORES = ("auto", "full")
 _ENGINES = ("auto", "R", "O")
 #: The extension's option keywords, which the reference does not have.
@@ -182,7 +184,7 @@ def dft_predict(*args, **kwargs):
     B, or, when the call declines it, by the reference binding (which also
     raises the reference's exceptions).
     """
-    _predict(_ISAS[0], _CORES[0], _ENGINES[0], args, kwargs)
+    _predict(ISAS[0], _CORES[0], _ENGINES[0], args, kwargs)
 
 
 def bind(entry, *, isa="best", _core="auto", _engine="auto"):
@@ -220,8 +222,8 @@ def bind(entry, *, isa="best", _core="auto", _engine="auto"):
     """
     if entry != "dft_predict":
         raise ValueError(f"{entry!r} is not an entry of {__name__}: dft_predict")
-    options = (_check_isa(isa), _check_core(_core), _check_engine(_engine))
-    if options == (_ISAS[0], _CORES[0], _ENGINES[0]):
+    options = (check_isa(isa), _check_core(_core), _check_engine(_engine))
+    if options == (ISAS[0], _CORES[0], _ENGINES[0]):
         return dft_predict
 
     @functools.wraps(dft_predict)
@@ -229,17 +231,6 @@ def bind(entry, *, isa="best", _core="auto", _engine="auto"):
         _predict(*options, args, kwargs)
 
     return bound
-
-
-# params: astroviper._kernels.fast.check_isa at the merge
-def _check_isa(isa):
-    """``isa`` if it is a value of the ``isa`` option, else ``ValueError``."""
-    if type(isa) is not str or isa not in _ISAS:
-        raise ValueError(
-            f"isa={isa!r}: expected 'best' (the best instruction set of the CPU) "
-            "or 'generic' (the baseline routines)"
-        )
-    return isa
 
 
 def _check_core(core):
