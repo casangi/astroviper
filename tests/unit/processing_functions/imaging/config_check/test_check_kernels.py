@@ -80,13 +80,13 @@ INVALID = [
         "fast,hogbom=gpux",
         ValueError,
         "kernels='fast,hogbom=gpux', token 'hogbom=gpux': unknown implementation "
-        "'gpux'; implementations: fast, gpu, ref",
+        "'gpux'; implementations: fast, gpu, ref, ref1",
     ),
     (
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, fft, hogbom",
+        "kernels: asp, dft, fft, grid, hogbom, weights",
     ),
     (
         "pol=fast",
@@ -101,10 +101,10 @@ INVALID = [
         "its implementations: fast, ref",
     ),
     (
-        "ref1",
+        "grid=fast",
         ValueError,
-        "kernels='ref1', token 'ref1': unknown implementation 'ref1'; "
-        "implementations: fast, gpu, ref",
+        "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
+        "'fast'; its implementations: ref, ref1",
     ),
     (
         "hogbom=gpu,fast",
