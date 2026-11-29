@@ -2,10 +2,10 @@
 
 The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
 ``asp_clean``, ``predict_dft_visibilities_single_field``,
-``ifft_norm_img_xds``, ``fft_norm_img_xds``, ``feather_core``, and the
-gridder's ``add_visibility_grid_single_field``,
-``add_uv_sampling_grid_single_field`` and
-``get_visibility_grid_single_field``) are called
+``ifft_norm_img_xds``, ``fft_norm_img_xds``, ``feather_core``, the gridder's
+``add_visibility_grid_single_field``, ``add_uv_sampling_grid_single_field``
+and ``get_visibility_grid_single_field``, and the imaging-weight wrappers
+``grid_imaging_weights`` and ``degrid_imaging_weights``) are called
 in one fresh interpreter on tiny inputs, first with their defaults, and
 ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
 both modes. Then ``astroviper._kernels`` has not been imported, the shims'
@@ -59,6 +59,10 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
     CASA_GRIDDING_KERNEL_PARAMS,
     make_gridding_kernel,
+)
+from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights import (
+    degrid_imaging_weights,
+    grid_imaging_weights,
 )
 from astroviper.processing_functions.imaging.make_point_spread_function import (
     add_uv_sampling_grid_single_field,
@@ -325,6 +329,36 @@ def gridder_inputs(ms_name):
     return make
 
 
+def weights_inputs(degrid):
+    """The inputs of an imaging-weight site: 4 baselines, 2 channels, a 16 x 16
+    grid of 2 planes (the inputs of the wrappers' own tests)."""
+
+    def make():
+        rng = np.random.default_rng(4)
+        uvw = np.zeros((1, 4, 3))
+        uvw[..., :2] = rng.uniform(-50.0, 50.0, (1, 4, 2))
+        common = {
+            "uvw": uvw,
+            "data_weight": rng.uniform(0.5, 2.0, (1, 4, 2, 1)),
+            "freq_chan": np.linspace(1.0e9, 1.1e9, 2),
+            "n_uv": np.array([16, 16]),
+            "delta_lm": np.array([-1.0e-5, 1.0e-5]),
+        }
+        if degrid:
+            grid = rng.uniform(0.0, 3.0, (2, 1, 16, 16))
+            return {"grid_imaging_weight": grid, "briggs_factors": np.ones((2, 2, 1))} | common
+        return {"grid": np.zeros((2, 1, 16, 16)), "sum_weight": np.zeros((2, 1))} | common
+
+    return make
+
+
+def array_peak(name):
+    def effect(inputs, result):
+        return float(np.abs(inputs[name] if result is None else result).max())
+
+    return effect
+
+
 def clean_effect(inputs, result):
     return int(np.sum(result["iterations_performed"]))
 
@@ -367,6 +401,16 @@ SITES = {
         get_visibility_grid_single_field,
         gridder_inputs("ms_xds"),
         peak("VISIBILITY_MODEL", "ms_xds"),
+    ),
+    "grid_imaging_weights": (
+        grid_imaging_weights,
+        weights_inputs(False),
+        array_peak("sum_weight"),
+    ),
+    "degrid_imaging_weights": (
+        degrid_imaging_weights,
+        weights_inputs(True),
+        array_peak("data_weight"),
     ),
 }
 
@@ -454,6 +498,8 @@ SITES = (
     "add_visibility_grid_single_field",
     "add_uv_sampling_grid_single_field",
     "get_visibility_grid_single_field",
+    "grid_imaging_weights",
+    "degrid_imaging_weights",
 )
 
 
@@ -477,6 +523,8 @@ TRACES = {
     "add_visibility_grid_single_field": _trace("grid", "anti_alias_grid"),
     "add_uv_sampling_grid_single_field": _trace("grid", "anti_alias_grid_uv_sampling"),
     "get_visibility_grid_single_field": _trace("grid", "anti_alias_degrid"),
+    "grid_imaging_weights": _trace("weights", "grid_imaging_weights"),
+    "degrid_imaging_weights": _trace("weights", "degrid_imaging_weights"),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"

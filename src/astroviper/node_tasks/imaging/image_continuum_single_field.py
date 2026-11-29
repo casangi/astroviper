@@ -1429,20 +1429,21 @@ def residual_update_continuum_single_field(
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
-        FFTs (``fft``) and the gridder (``grid``); not the gridding convolution
-        kernel. ``None`` (default) calls the reference kernels, as without this
-        parameter. A string selects implementations: an optional leading
-        ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>`` tokens,
-        such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay
-        ``"ref"``. ``fast`` and ``gpu`` give the reference's results bit for bit
-        except ``dft=fast`` and ``fft=gpu``, which agree to rounding;
-        ``grid=ref1`` is the reference gridder at one thread, whose grids do not
-        change from run to run. A dict holds the string under ``"selection"``
-        with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
-        runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
-        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
-        in the free device memory runs on the CPU) and ``"trace"`` (a directory
-        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
+        the reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1932,6 +1933,7 @@ def grid_imaging_weight_density_continuum_node(
     input_data=None,
     task_id=0,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Grid one visibility partition's contribution to the global weight density.
@@ -2023,6 +2025,24 @@ def grid_imaging_weight_density_continuum_node(
     task_id : int, optional
         Identifier of the parallel chunk being processed.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
+        the reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -2163,6 +2183,7 @@ def grid_imaging_weight_density_continuum_node(
         single_precision_gridding=single_precision_gridding,
         processing_function_threads=processing_function_threads,
         input_checked=True,
+        kernels=kernels,
     )
 
     T_grid_weight_density = time.time() - start
@@ -2250,6 +2271,7 @@ def degrid_imaging_weights_continuum_node(
     input_data=None,
     task_id=0,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Create final imaging weights for one visibility partition.
@@ -2355,6 +2377,24 @@ def degrid_imaging_weights_continuum_node(
     task_id : int, optional
         Identifier of the parallel chunk being processed.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
+        the reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -2492,6 +2532,7 @@ def degrid_imaging_weights_continuum_node(
         overwrite=True,
         processing_function_threads=processing_function_threads,
         input_checked=True,
+        kernels=kernels,
     )
 
     T_degrid_imaging_weights = time.time() - start

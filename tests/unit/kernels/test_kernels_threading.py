@@ -238,6 +238,40 @@ CHAIN = {
         f"{IM}/image_continuum_single_field.py",
         "imaging_preparation_continuum_single_field",
     ): KEYWORD,
+    # the imaging-weight gridder (weights)
+    (
+        f"{DA}/imaging/image_continuum_single_field.py",
+        "prepare_continuum_imaging_weights_global",
+    ): _dict("input_params"),
+    (
+        f"{DA}/imaging/image_continuum_single_field.py",
+        "compute_continuum_imaging_weight_degrid_graph",
+    ): _dict("input_params"),
+    (
+        f"{NT}/imaging/image_continuum_single_field.py",
+        "grid_imaging_weight_density_continuum_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_single_field.py",
+        "degrid_imaging_weights_continuum_node",
+    ): KEYWORD,
+    (
+        f"{IM}/calculate_imaging_weights.py",
+        "grid_imaging_weight_density_continuum",
+    ): KEYWORD,
+    (
+        f"{IM}/calculate_imaging_weights.py",
+        "degrid_imaging_weights_continuum",
+    ): KEYWORD,
+    (f"{IM}/calculate_imaging_weights.py", "calculate_imaging_weights"): KEYWORD,
+    (
+        f"{IM}/imaging_weighting/grid_imaging_weights.py",
+        "grid_imaging_weights",
+    ): KEYWORD,
+    (
+        f"{IM}/imaging_weighting/grid_imaging_weights.py",
+        "degrid_imaging_weights",
+    ): KEYWORD,
 }
 
 #: Keyword functions that have no docstring, so no entry to check.
@@ -284,6 +318,14 @@ ENTRIES = {
     (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_grid"): "grid",
     (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_grid_uv_sampling"): "grid",
     (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_degrid"): "grid",
+    (
+        f"{_SHIMS}.imaging_weighting.grid_imaging_weights_cpp",
+        "grid_imaging_weights",
+    ): "weights",
+    (
+        f"{_SHIMS}.imaging_weighting.grid_imaging_weights_cpp",
+        "degrid_imaging_weights",
+    ): "weights",
 }
 
 #: The one module besides the CHAIN files that may import astroviper._kernels.
