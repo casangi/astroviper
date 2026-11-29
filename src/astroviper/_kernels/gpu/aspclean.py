@@ -74,6 +74,13 @@ at the plane's first entry):
     access to the residual or the model (a fit's objective, a point update on
     the host, the residual-shaped phase, the end of the model update) brings
     its copy back first.
+``"residual_phase"``
+    The box convolutions of the residual-shaped components
+    (residualComponentPhase's boxConvolve: each of its 1-3 box images on the
+    scale-0 box's grid, good_fft_size(2 b - 1) a side, times the PSF cutout's
+    spectrum, which goes up once per phase); every other line of the phase
+    (the components with their tanh, the misfits, the Jacobian's scaling,
+    every sum and the fit) stays the host's.
 
 Each pass is placed per call (:data:`PLACEMENT`, the placement table: per pass
 the least grid pixel count from which it runs on the device, None for the host
@@ -273,7 +280,7 @@ DEFAULT_MIN_PIXELS = 128 * 128
 SOURCE, PRELUDE = "asp_exact", "exact_fp.cuh"
 #: Stage 2's device passes, in the order a plane meets them (DESIGN §6.2: the
 #: setup passes, then the passes on the residual).
-PASSES = ("psf", "masks", "noise", "search", "scale_update")
+PASSES = ("psf", "masks", "noise", "search", "scale_update", "residual_phase")
 #: The placement table: per pass, the least grid pixel count from which a call
 #: places it on the device (the padded grid of "psf" and "scale_update", the
 #: image of the others), or None for the host at any size. Every pass stays on
@@ -448,6 +455,7 @@ def slot_sizes(
     *,
     row_blocks=0,
     shared_bytes=ROW_SHARED_BYTES,
+    box_cols=None,
 ):
     """The device buffers of one slot (DESIGN §10, D1), in bytes, for planes of
     ``ny`` x ``nx`` pixels of ``dtype`` whose scale-0 box has at most
@@ -459,7 +467,8 @@ def slot_sizes(
     spectrum ``psf_xfr``, the scale masks' bytes ``scale_masks`` and the
     ``arena`` of the passes' scratch, with the global rows' work 16 n B for
     ``row_blocks`` resident blocks B; ``shared_bytes`` the shared row layout's
-    limit)."""
+    limit; ``box_rows`` x ``box_cols`` the largest scale-0 box, whose grid the
+    residual phase's box convolutions take, default the plane's)."""
     layout = dev()._DEVICE_LAYOUT
     n = int(ny) * int(nx)
     box_pixels = n if box_pixels is None else int(box_pixels)
@@ -479,6 +488,8 @@ def slot_sizes(
             list(passes),
             int(row_blocks),
             int(shared_bytes),
+            0 if box_rows is None else int(box_rows),
+            0 if box_cols is None else int(box_cols),
         )
         sizes.update(stage2["buffers"])
     return sizes
@@ -944,7 +955,7 @@ def _bind(entry, args, kwargs):
 
 
 def _boxes(call):
-    """``(rows, pixels)`` of the scale-0 search box of each plane that may use
+    """``(rows, pixels, columns)`` of the scale-0 search box of each plane that may
     the device: one with a budget and a box. The box is the bounding box of
     the mask above 0.99 (compared as doubles, as the kernel compares it), the
     whole plane without a mask."""
@@ -954,7 +965,7 @@ def _boxes(call):
         if call.max_iter[p] <= 0:
             continue
         if call.mask is None:
-            boxes.append((ny, ny * nx))
+            boxes.append((ny, ny * nx, nx))
             continue
         search = np.greater(call.mask[p], np.float64(0.99))
         rows = np.flatnonzero(search.any(axis=1))
@@ -962,7 +973,7 @@ def _boxes(call):
             continue
         columns = np.flatnonzero(search.any(axis=0))
         height, width = int(rows[-1] - rows[0] + 1), int(columns[-1] - columns[0] + 1)
-        boxes.append((height, height * width))
+        boxes.append((height, height * width, width))
     return boxes
 
 
@@ -984,19 +995,21 @@ def _sizes(call, boxes, passes=(), stage2=None):
         nx,
         box_pixels=max(b[1] for b in boxes),
         box_rows=max(b[0] for b in boxes),
+        box_cols=max(b[2] for b in boxes),
         passes=passes,
         **rows,
     )
 
 
-def _placed(call, placement):
+def _placed(call, placement, boxes):
     """The passes of ``placement`` whose grid, for the call's planes, the engine
     supports and the placement puts on the device (at least its least pixel
-    count)."""
+    count; the residual phase's grid is that of the largest scale-0 box)."""
     if not placement:
         return ()
     _, ny, nx = call.shape
-    grids = dev()._stage2_sizes(call.dtype, ny, nx)
+    rows, columns = max(b[0] for b in boxes), max(b[2] for b in boxes)
+    grids = dev()._stage2_sizes(call.dtype, ny, nx, box_rows=rows, box_cols=columns)
     return tuple(
         p
         for p in PASSES
@@ -1123,7 +1136,7 @@ def _call(entry, args, kwargs, floor=None, place="auto"):
             k = prepare(
                 device, call.dtype
             )  # before the call's table: the self-test sets its own
-            placed = () if k is None else _placed(call, placement)
+            placed = () if k is None else _placed(call, placement, boxes)
             stage2 = stage2_kernels(device) if placed else None
             init_s = time.perf_counter() - t0
             layout = None if k is None else _layout(device, call, boxes, placed, stage2)
