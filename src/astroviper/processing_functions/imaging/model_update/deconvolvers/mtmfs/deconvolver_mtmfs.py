@@ -32,8 +32,9 @@ class DeconvolverMtmfs(Deconvolver):
         """:meth:`Deconvolver.deconvolve` on the Taylor terms of ``img_xds``.
 
         The MT-MFS model update of
-        :func:`~astroviper.processing_functions.imaging.image_continuum_single_field.model_update_mtmfs_single_field`,
-        by ``_model_update_native_mtmfs`` of that module.
+        :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`,
+        by ``_model_update_native_mtmfs`` of
+        :mod:`~astroviper.processing_functions.imaging.image_continuum_single_field`.
 
         Parameters
         ----------

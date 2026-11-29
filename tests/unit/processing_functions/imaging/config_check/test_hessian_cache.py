@@ -119,7 +119,7 @@ def test_cached_hessians_cannot_hide_invalid_runtime_products(fault):
         check(image, config, cache)
     assert cache == old_cache
 
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.model_update.model_update import (
         model_update_mtmfs_single_field,
     )
 

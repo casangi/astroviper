@@ -11,9 +11,11 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
     accumulate_continuum_model,
     apply_mvc_primary_beam_convention,
     make_mvc_taylor_normal_equation_contributions,
-    model_update_mtmfs_single_field,
     point_spread_function_gaussian_fit_continuum,
     restore_continuum_image,
+)
+from astroviper.processing_functions.imaging.model_update.model_update import (
+    model_update_mtmfs_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,

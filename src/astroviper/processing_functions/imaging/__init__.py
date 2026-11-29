@@ -6,7 +6,6 @@ from astroviper.processing_functions.imaging.find_continuum import (
 )
 from astroviper.processing_functions.imaging.image_continuum_single_field import (
     accumulate_continuum_model,
-    model_update_mtmfs_single_field,
     prepare_model_uv_continuum_single_field,
     residual_update_continuum_single_field,
 )
@@ -18,6 +17,9 @@ from astroviper.processing_functions.imaging.imaging_conclude.primary_beam_corre
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_image,
+)
+from astroviper.processing_functions.imaging.model_update.model_update import (
+    model_update_mtmfs_single_field,
 )
 
 __all__ = [

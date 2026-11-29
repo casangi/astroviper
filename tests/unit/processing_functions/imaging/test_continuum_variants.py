@@ -11,10 +11,12 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
     _convert_mvc_cubes_to_taylor_normal_equations,
     accumulate_continuum_model,
     build_continuum_residual_imaging_dict,
-    model_update_mtmfs_single_field,
     restore_continuum_image,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
+from astroviper.processing_functions.imaging.model_update.model_update import (
+    model_update_mtmfs_single_field,
+)
 from tests.utils.continuum_images import (
     make_continuum_image,
     make_runaway_taylor_image,

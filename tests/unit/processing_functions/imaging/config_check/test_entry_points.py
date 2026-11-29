@@ -267,7 +267,7 @@ def test_model_update_node_checks_once_then_calls_checked_processing(
 
 def test_checked_processing_call_still_rejects_missing_runtime_products():
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.model_update.model_update"
     )
     image = xr.Dataset(
         {"MAX_SIDELOBE_POINT_SPREAD_FUNCTION": (("time", "polarization"), [[0.1]])},

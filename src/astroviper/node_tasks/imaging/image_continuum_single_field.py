@@ -4133,6 +4133,8 @@ def model_update_continuum_single_field(
 
     from astroviper.processing_functions.imaging.image_continuum_single_field import (
         build_continuum_residual_imaging_dict,
+    )
+    from astroviper.processing_functions.imaging.model_update.model_update import (
         model_update_mtmfs_single_field,
     )
     from astroviper.processing_functions.imaging.utils import (

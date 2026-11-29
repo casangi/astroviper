@@ -13,6 +13,7 @@ import astroviper.processing_functions.imaging.image_continuum_single_field as c
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     _create_mfs_visibility_grid_cache_store,
 )
+from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
 from astroviper.utils.clean_mask import install_clean_mask
 from tests.utils.continuum_images import (
@@ -1293,9 +1294,7 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
             )
         return result, pd.DataFrame({"T_mtmfs": [0.25]})
 
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", native_backend
-    )
+    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", native_backend)
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
         {
@@ -1459,9 +1458,7 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
         return result, None
 
     warnings = []
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
     monkeypatch.setattr("toolviper.utils.logger.warning", warnings.append)
     common = {
         "continuum_mode": "mvc",
@@ -1861,7 +1858,7 @@ def test_refreshed_continuum_residual_can_stop_on_entropy(monkeypatch):
         pytest.fail("An entropy-stopped residual must not run a model update")
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", unexpected_update
+        model_update, "model_update_mtmfs_single_field", unexpected_update
     )
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
@@ -1971,7 +1968,7 @@ def test_refreshed_stop_skips_model_update_and_preserves_counters(
         pytest.fail("A confirmed residual stop must not run a model update")
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", unexpected_update
+        model_update, "model_update_mtmfs_single_field", unexpected_update
     )
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
@@ -2390,9 +2387,7 @@ def test_only_conjugate_gradient_writes_back_the_hogbom_residual(
         captured.update(kwargs)
         raise ReachedBackend
 
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
     with pytest.raises(ReachedBackend):
         continuum_node.model_update_continuum_single_field(
             {"image": image},
@@ -2546,9 +2541,7 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
         captured["planes"] = plain_step_planes
         return args[-1], xr.Dataset()
 
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
     monkeypatch.setattr(acceleration, "conjugate_gradient_model_step", step)
     monkeypatch.setattr(acceleration, "nesterov_momentum_model_step", step)
     monkeypatch.setattr(
@@ -2663,9 +2656,7 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
             )
         return result, None
 
-    monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", backend
-    )
+    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
@@ -2786,7 +2777,7 @@ def test_continuum_stopping_and_model_update_share_effective_beam_limit(
         raise BackendReached
 
     monkeypatch.setattr(
-        continuum_processing, "model_update_mtmfs_single_field", inspect_model_update
+        model_update, "model_update_mtmfs_single_field", inspect_model_update
     )
     with pytest.raises(BackendReached):
         continuum_node.model_update_continuum_single_field(

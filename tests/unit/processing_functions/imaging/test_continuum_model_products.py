@@ -9,6 +9,7 @@ import xarray as xr
 from dask import delayed
 
 import astroviper.processing_functions.imaging.image_continuum_single_field as processing
+from astroviper.processing_functions.imaging.model_update import model_update
 from tests.utils.continuum_images import make_runaway_taylor_image
 
 
@@ -55,7 +56,7 @@ def test_invalid_runtime_products_precede_backend_and_mutation(
 
     monkeypatch.setattr(processing, "_model_update_native_mtmfs", unexpected)
     with pytest.raises((TypeError, ValueError), match=message):
-        processing.model_update_mtmfs_single_field(
+        model_update.model_update_mtmfs_single_field(
             image, "mtmfs", controls, input_checked=input_checked
         )
     xr.testing.assert_identical(image, original_image)

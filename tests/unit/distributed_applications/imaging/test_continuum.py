@@ -2828,12 +2828,13 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
     import astroviper.processing_functions.imaging.image_continuum_single_field as processing
+    from astroviper.processing_functions.imaging.model_update import model_update
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,
         IMAGING_MAX_ITER,
     )
 
-    original_update = processing.model_update_mtmfs_single_field
+    original_update = model_update.model_update_mtmfs_single_field
     original_restore = processing.restore_continuum_image
     events = []
 
@@ -2854,7 +2855,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         return original_restore(*args, **kwargs)
 
     monkeypatch.setattr(
-        processing, "model_update_mtmfs_single_field", optimistic_update
+        model_update, "model_update_mtmfs_single_field", optimistic_update
     )
     monkeypatch.setattr(processing, "restore_continuum_image", counted_restore)
     processing_set = open_processing_set(str(tw_hydra_store))
