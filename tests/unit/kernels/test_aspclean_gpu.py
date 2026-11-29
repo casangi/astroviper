@@ -126,9 +126,11 @@ dev = pytest.importorskip(
 
 REPO = Path(__file__).parents[3]
 TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.py"
-#: The last revision whose fast Asp sources have no device block (the base
-#: moves with each merge of a lane that changes them).
-BASE = "8179c08b"
+#: The base of T1: the last revision that changed the fast Asp sources (the
+#: base moves with each merge of a lane that changes them: lane U1, asp=fast's
+#: box pass). Its device-only files (the tool's DEVICE_ONLY) are listed, not
+#: compared.
+BASE = "10f46006"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
@@ -241,9 +243,9 @@ def test_the_device_blocks_strip_to_the_fast_sources():
     lines = report.getvalue().splitlines()
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp", "CMakeLists.txt"):
         assert f"ok {tool.DIRECTORY}/{path}" in lines
-    new = ("include/asp_device.hpp", "include/cuda_driver.hpp", "probe_dev.cpp")
-    for path in (*new, "dev_exports.map"):
-        assert f"new {tool.DIRECTORY}/{path}" in lines
+    for path in tool.DEVICE_ONLY:  # new since a base before asp=gpu, device-only after
+        listed = (f"new {tool.DIRECTORY}/{path}", f"device {tool.DIRECTORY}/{path}")
+        assert any(line in lines for line in listed), path
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
         text = (REPO / tool.DIRECTORY / path).read_text()
         assert "#if ASP_DEVICE" in text
@@ -261,7 +263,7 @@ def test_a_change_outside_the_blocks_fails_the_check():
     _git_base()
     tool = _tool()
     path = f"{tool.DIRECTORY}/src/asp_clean_fast.cpp"
-    base = tool._git(REPO, "show", f"{BASE}:{path}").decode()
+    base = tool.strip(tool._git(REPO, "show", f"{BASE}:{path}").decode())
     text = (REPO / path).read_bytes().decode()
     edited = text.replace("kElemGrain = 32768.0", "kElemGrain = 32769.0", 1)
     assert edited != text
@@ -2804,3 +2806,22 @@ def test_the_prewarm_of_asp_gpu(device, run_python):
     timings = json.loads(out.strip().splitlines()[-1])
     assert timings["kernels"] == ["asp"]
     assert timings["run_s"] > 0 and timings["total_s"] >= timings["run_s"]
+
+
+def test_no_fast_module_source_includes_a_device_only_file():
+    """The tool's DEVICE_ONLY files are not compiled into the fast module: no
+    fast-module source, stripped of its device blocks, includes one of the
+    headers among them."""
+    tool = _tool()
+    root = REPO / tool.DIRECTORY
+    headers = [Path(p).name for p in tool.DEVICE_ONLY if p.endswith((".hpp", ".h"))]
+    assert "asp_device.hpp" in headers and "cuda_driver.hpp" in headers
+    sources = [p for p in root.rglob("*") if p.suffix in tool.SOURCES]
+    sources = [
+        p for p in sources if p.relative_to(root).as_posix() not in tool.DEVICE_ONLY
+    ]
+    assert any(p.name == "asp_clean_fast.cpp" for p in sources)
+    for path in sources:
+        text = tool.strip(path.read_text(), path.name)
+        for header in headers:
+            assert f'#include "{header}"' not in text, (path, header)

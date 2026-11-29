@@ -24,7 +24,10 @@ with a base revision, byte for byte:
 * every other file of the base there is unchanged, but ``CMakeLists.txt``,
   which may only grow (the base text is a prefix: the fast module's call is
   the base's);
-* the files that are new since the base (the device-only sources) are listed.
+* the files that are new since the base are listed, and so are the device-only
+  files of a base past asp=gpu's stage 1 (``DEVICE_ONLY``: compiled into the dev
+  module only, or this tool), which are not compared: their changes are device
+  changes, which this check does not judge (a later lane may change them).
 
 A block that is not well formed fails the check: ``#if ASP_DEVICE`` inside a
 block or inside another conditional, a conditional, ``#elif`` or a second
@@ -53,6 +56,16 @@ DIRECTORY = "src/astroviper/_kernels/fast/aspclean"
 SOURCES = (".cpp", ".hpp", ".h")
 #: The file that may only grow.
 GROWS = "CMakeLists.txt"
+#: The device-only files, relative to DIRECTORY: in the dev module only (or this
+#: tool); none is included by a fast-module source (test_aspclean_gpu.py's T1
+#: checks it). A lane that adds one adds it here.
+DEVICE_ONLY = (
+    "include/asp_device.hpp",
+    "include/cuda_driver.hpp",
+    "probe_dev.cpp",
+    "dev_exports.map",
+    "tools/check_device_blocks.py",
+)
 
 DIRECTIVE = re.compile(r"^\s*#\s*(\w+)")
 OPEN = re.compile(r"^#if ASP_DEVICE[ \t]*\r?\n?$")
@@ -129,6 +142,9 @@ def compare(root, base, show_diff=False, out=sys.stdout):
         raise ValueError(f"{base} has no {DIRECTORY}")
     failures = 0
     for path in based:
+        if path.removeprefix(f"{DIRECTORY}/") in DEVICE_ONLY:
+            print(f"device {path}", file=out)
+            continue
         old = _git(root, "show", f"{base}:{path}").decode()
         current = root / path
         if not current.is_file():
