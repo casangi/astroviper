@@ -333,6 +333,10 @@ void find_max_abs_mask_box(const V* a, const Mat& w, const Box& box, double& max
 //    proved for n <= 2^33: clean_plane_fast's eligibility).
 //    A row is one thread's whatever the thread count, so the extrema, the sum
 //    and its radius are the same bits at any number of threads.
+//  * The mask (U1.2): w's rows, or the same rows as bytes (ByteMask), read as
+//    the literals 1.0 and +0.0 that they stand for: then v = double(a) *
+//    (b ? 1.0 : 0.0) is double(a) * w, the same multiplication of the same
+//    operands, in 9 bytes per pixel instead of 16.
 // ---------------------------------------------------------------------------
 struct BoxPass {
     double maxVal = 0.0, minVal = 0.0;  // peakResidualMasked's (start +0)
@@ -341,10 +345,43 @@ struct BoxPass {
     double sum = 0.0, radius = 0.0;  // the box's sum of squares, and its radius (aspdev::Sum)
 };
 
-template <typename V>
-BoxPass box_pass(const V* a, const Mat& w, const Box& box, std::size_t nthreads, std::vector<RowExtrema>& rows,
-                 std::vector<double>& sums) {
-    const int nx = w.nx, ny = w.ny;
+inline double mask_value(double w) { return w; }
+inline double mask_value(std::uint8_t b) { return b ? 1.0 : 0.0; }
+
+// The box rows of a scale-0 mask as bytes (nx per row): 1 for 1.0, 0 for +0.0.
+struct ByteMask {
+    std::vector<std::uint8_t> b;
+    int j0 = 0, nx = 0;
+    const std::uint8_t* row(int j) const { return b.data() + static_cast<std::size_t>(j - j0) * nx; }
+};
+
+// `out` from w's values in box, if each is the bits of 1.0 or of +0.0 (so the
+// bytes stand for them exactly), else false. With maskThreshold_ > 0 (always:
+// 0.99) setInitScaleMasks writes only those two literals into the scale-0 mask
+// and zeroBox +0.0; the check keeps any other mask on the double rows.
+inline bool byte_mask(const Mat& w, const Box& box, ByteMask& out) {
+    const int nrows = std::max(0, box.j1 - box.j0 + 1);
+    out.j0 = box.j0;
+    out.nx = w.nx;
+    out.b.assign(static_cast<std::size_t>(nrows) * static_cast<std::size_t>(w.nx), 0);
+    constexpr std::uint64_t kOne = 0x3FF0000000000000ull;
+    for (int j = box.j0; j <= box.j1; ++j) {
+        const double* wrow = w.d.data() + static_cast<std::size_t>(j) * w.nx;
+        std::uint8_t* brow = out.b.data() + static_cast<std::size_t>(j - box.j0) * w.nx;
+        for (int i = box.i0; i <= box.i1; ++i) {
+            std::uint64_t bits;
+            std::memcpy(&bits, wrow + i, sizeof bits);
+            if (bits != kOne && bits != 0) return false;
+            brow[i] = bits == kOne;
+        }
+    }
+    return true;
+}
+
+// rowOf(j): row j of the mask (double or byte items), read at the box's columns.
+template <typename V, typename RowOf>
+BoxPass box_pass(const V* a, RowOf rowOf, int nx, int ny, const Box& box, std::size_t nthreads,
+                 std::vector<RowExtrema>& rows, std::vector<double>& sums) {
     const int nrows = std::max(0, box.j1 - box.j0 + 1);
     const int ncols = std::max(0, box.i1 - box.i0 + 1);
     rows.resize(static_cast<std::size_t>(nrows));
@@ -354,11 +391,11 @@ BoxPass box_pass(const V* a, const Mat& w, const Box& box, std::size_t nthreads,
                      for (std::size_t r = b; r < e; ++r) {
                          const int j = box.j0 + static_cast<int>(r);
                          const V* arow = a + static_cast<std::size_t>(j) * nx;
-                         const double* wrow = w.d.data() + static_cast<std::size_t>(j) * nx;
+                         const auto* wrow = rowOf(j);
                          RowExtrema ex;
                          double s = 0.0;
                          for (int i = box.i0; i <= box.i1; ++i) {
-                             const double v = static_cast<double>(arow[i]) * wrow[i];
+                             const double v = static_cast<double>(arow[i]) * mask_value(wrow[i]);
                              s += v * v;
                              if (v > ex.mx) { ex.mx = v; ex.mxI = i; }
                              if (v < ex.mn) { ex.mn = v; ex.mnI = i; }
@@ -377,7 +414,7 @@ BoxPass box_pass(const V* a, const Mat& w, const Box& box, std::size_t nthreads,
     }
     double start = 0.0;
     if (box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1)
-        start = static_cast<double>(a[0]) * w(0, 0);
+        start = static_cast<double>(a[0]) * mask_value(rowOf(0)[0]);
     merge_extrema(rows.data(), box.j0, nrows, start, p.search, p.searchI, p.searchJ);
     p.sum = sum;
     // 4 n u is exact (n < 2^53); its product with the sum rounds once (aspdev::Sum's proof allows for it)
@@ -760,6 +797,8 @@ private:
     double scale0Max_ = 0.0;
     int scale0I_ = 0, scale0J_ = 0;
     std::vector<double> boxRowSums_;
+    ByteMask mask0Bytes_;           // U1.2: the scale-0 mask's box rows as bytes (made at the first box pass)
+    int mask0BytesState_ = 0;       // 0: not made yet; 1: the box pass reads them; -1: it reads the double rows
 #if ASP_DEVICE
     double sumSquaresErr_ = 0.0;      // radius of sumSquares_ (aspdev::Sum); 0: exact
     double bboxSumSquaresErr_ = 0.0;  // radius of bboxSumSquares_; 0: exact
@@ -1810,7 +1849,14 @@ private:
     double boxPassPeak() {
         const Box& box = initScaleMaskBoxes_[0];
         if (rowExtrema_.empty()) rowExtrema_.resize(1);
-        const BoxPass p = box_pass(residual_, initScaleMasks_[0], box, nthreads(), rowExtrema_[0], boxRowSums_);
+        const Mat& w = initScaleMasks_[0];
+        if (mask0BytesState_ == 0) mask0BytesState_ = byte_mask(w, box, mask0Bytes_) ? 1 : -1;
+        const BoxPass p =
+            mask0BytesState_ > 0
+                ? box_pass(residual_, [&](int j) { return mask0Bytes_.row(j); }, nx_, ny_, box, nthreads(),
+                           rowExtrema_[0], boxRowSums_)
+                : box_pass(residual_, [&](int j) { return w.d.data() + static_cast<std::size_t>(j) * nx_; }, nx_,
+                           ny_, box, nthreads(), rowExtrema_[0], boxRowSums_);
         peakSigned_ = std::fabs(p.maxVal) >= std::fabs(p.minVal) ? p.maxVal : p.minVal;
         sumSquares_ = p.sum;
         sumRadius_ = p.radius * radiusScale_;
@@ -2472,16 +2518,24 @@ template void aspclean_cube<double>(double*, double*, Unaligned<double>, Unalign
 
 // Lane U1, tests only (_aspclean_fast_ext._pass_check): the box pass on given values, beside the reference's serial
 // lines on them (peakResidualMasked's loop over the bounding box, then find_max_abs_mask_box's serial scan), so T5u
-// can compare the two bit for bit and check the radius.
+// can compare the two bit for bit and check the radius; with `useBytes`, the box pass reads the mask as
+// bytes (U1.2), which needs a mask of 1.0 and +0.0 in the box.
 template <typename T>
 PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, const int box[4], const int bbox[4],
-                     int threads) {
+                     int threads, bool useBytes) {
     Mat w(nx, ny);
     std::copy(mask0, mask0 + static_cast<std::size_t>(nx) * ny, w.d.begin());
     const Box b{box[0], box[1], box[2], box[3]};
     std::vector<RowExtrema> rows;
     std::vector<double> sums;
-    const BoxPass p = box_pass(residual, w, b, static_cast<std::size_t>(std::max(1, threads)), rows, sums);
+    const std::size_t nt = static_cast<std::size_t>(std::max(1, threads));
+    ByteMask bm;
+    if (useBytes && !byte_mask(w, b, bm))
+        throw std::invalid_argument("_pass_check: byte_mask=True needs a mask of 1.0 and +0.0 in the box");
+    const BoxPass p =
+        useBytes ? box_pass(residual, [&](int j) { return bm.row(j); }, nx, ny, b, nt, rows, sums)
+              : box_pass(residual, [&](int j) { return w.d.data() + static_cast<std::size_t>(j) * nx; }, nx, ny, b, nt,
+                         rows, sums);
     PassCheck out;
     out.peak = std::max(std::fabs(p.maxVal), std::fabs(p.minVal));
     out.peak_signed = std::fabs(p.maxVal) >= std::fabs(p.minVal) ? p.maxVal : p.minVal;
@@ -2517,7 +2571,8 @@ PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, con
     return out;
 }
 
-template PassCheck pass_check<float>(const float*, const double*, int, int, const int[4], const int[4], int);
-template PassCheck pass_check<double>(const double*, const double*, int, int, const int[4], const int[4], int);
+template PassCheck pass_check<float>(const float*, const double*, int, int, const int[4], const int[4], int, bool);
+template PassCheck pass_check<double>(const double*, const double*, int, int, const int[4], const int[4], int,
+                                     bool);
 
 }  // namespace aspclean_fast

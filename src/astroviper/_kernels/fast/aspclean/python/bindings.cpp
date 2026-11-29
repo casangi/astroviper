@@ -1296,7 +1296,7 @@ inline py::tuple with_force(const py::module_& m, const py::dict& force, const s
 
 template <typename T>
 inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, const std::array<int, 4>& box,
-                             const std::array<int, 4>& bbox, int threads) {
+                             const std::array<int, 4>& bbox, int threads, bool byte_mask) {
     const int ny = static_cast<int>(residual.shape(0)), nx = static_cast<int>(residual.shape(1));
     if (!mask0.dtype().equal(py::dtype::of<double>()) || mask0.ndim() != 2 || mask0.shape(0) != ny ||
         mask0.shape(1) != nx || !(mask0.flags() & py::array::c_style))
@@ -1310,7 +1310,7 @@ inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, 
         throw py::value_error("_pass_check: bbox must lie in the plane and box in bbox (or be {nx, ny, -1, -1})");
     const aspclean_fast::PassCheck c =
         aspclean_fast::pass_check<T>(static_cast<const T*>(residual.data()), static_cast<const double*>(mask0.data()),
-                                     nx, ny, box.data(), bbox.data(), threads);
+                                     nx, ny, box.data(), bbox.data(), threads, byte_mask);
     py::dict d;
     d["peak"] = c.peak;
     d["peak_signed"] = c.peak_signed;
@@ -1327,12 +1327,13 @@ inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, 
 }
 
 inline py::dict pass_check(const py::array& residual, const py::array& mask0, const std::array<int, 4>& box,
-                           const std::array<int, 4>& bbox, int threads) {
+                           const std::array<int, 4>& bbox, int threads, bool byte_mask) {
     if (residual.ndim() != 2 || !(residual.flags() & py::array::c_style))
         throw py::value_error("_pass_check: residual must be a C-contiguous 2-D array");
-    if (residual.dtype().equal(py::dtype::of<float>())) return pass_check_t<float>(residual, mask0, box, bbox, threads);
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return pass_check_t<float>(residual, mask0, box, bbox, threads, byte_mask);
     if (residual.dtype().equal(py::dtype::of<double>()))
-        return pass_check_t<double>(residual, mask0, box, bbox, threads);
+        return pass_check_t<double>(residual, mask0, box, bbox, threads, byte_mask);
     throw py::value_error("_pass_check: residual must be float32 or float64");
 }
 
@@ -1368,8 +1369,10 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
     // bind keyword; WAVE2 §2.0).
     m.def("_pass_check", &certified_entries::pass_check,
           "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 over box {i0, j0, i1, j1} (or "
-          "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both.",
-          py::arg("residual"), py::arg("mask0"), py::arg("box"), py::arg("bbox"), py::arg("threads") = 1);
+          "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both. byte_mask: the "
+          "box pass reads mask0 as bytes (U1.2; mask0 must hold only 1.0 and +0.0 in the box).",
+          py::arg("residual"), py::arg("mask0"), py::arg("box"), py::arg("bbox"), py::arg("threads") = 1,
+          py::arg("byte_mask") = false);
 #endif
     // Every fast module reads ASTROVIPER_KERNELS_ISA at its import (an unknown
     // value fails it); this one has the baseline routines only.

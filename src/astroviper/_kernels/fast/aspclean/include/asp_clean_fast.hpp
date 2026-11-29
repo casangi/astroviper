@@ -140,7 +140,8 @@ private:
 };
 
 // The box pass on given values beside the reference's serial lines on them
-// (_aspclean_fast_ext._pass_check, T5u). box and bbox are {i0, j0, i1, j1}.
+// (_aspclean_fast_ext._pass_check, T5u). box and bbox are {i0, j0, i1, j1}; useBytes: the box pass
+// reads the mask as bytes (U1.2).
 struct PassCheck {
     double peak = 0.0, peak_signed = 0.0, search = 0.0;
     int search_i = 0, search_j = 0;
@@ -151,6 +152,6 @@ struct PassCheck {
 
 template <typename T>
 PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, const int box[4], const int bbox[4],
-                     int threads);
+                     int threads, bool useBytes = false);
 
 }  // namespace aspclean_fast

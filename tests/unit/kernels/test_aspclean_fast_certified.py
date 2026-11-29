@@ -263,7 +263,7 @@ def test_the_box_pass_is_the_serial_scans(shape, dtype, kind):
     column, row) are the bits of the reference's serial lines (the fast's
     copy of them and NumPy), the serial sum of squares lies within the radius
     of the box pass's sum, and every output is the same at threads 1, 3, 6, 0
-    and -1."""
+    and -1, with the mask read as doubles or as bytes (U1.2)."""
     rng = np.random.default_rng(
         zlib.crc32(f"{shape} {np.dtype(dtype).name} {kind}".encode())
     )
@@ -273,12 +273,16 @@ def test_the_box_pass_is_the_serial_scans(shape, dtype, kind):
         mask0_box = mask0.copy()
         if name == "whole":
             mask0_box[0, 0] = 1.0
+        # the mask as doubles, and as bytes (U1.2: the mask holds only 1.0 and +0.0)
+        runs = [(t, byte_mask) for byte_mask in (False, True) for t in THREADS]
         outs = [
-            ext._pass_check(residual, mask0_box, list(box), list(bbox), threads=t)
-            for t in THREADS
+            ext._pass_check(
+                residual, mask0_box, list(box), list(bbox), threads=t, byte_mask=b
+            )
+            for t, b in runs
         ]
         first = outs[0]
-        for t, out in zip(THREADS, outs, strict=True):
+        for t, out in zip(runs, outs, strict=True):
             assert json.dumps(out, default=repr) == json.dumps(first, default=repr), (
                 name,
                 t,
@@ -318,6 +322,14 @@ def test_the_pass_check_refuses_bad_boxes():
         ext._pass_check(residual, mask0, [0, 0, 9, 7], [0, 0, 8, 7])
     with pytest.raises(ValueError, match="mask0 must be"):
         ext._pass_check(residual, mask0.astype(np.float32), [0, 0, 8, 7], [0, 0, 8, 7])
+    with pytest.raises(ValueError, match="byte_mask=True needs a mask of 1.0 and"):
+        ext._pass_check(
+            residual, 0.5 * mask0, [0, 0, 8, 7], [0, 0, 8, 7], byte_mask=True
+        )
+    with pytest.raises(ValueError, match="byte_mask=True needs a mask of 1.0 and"):
+        ext._pass_check(
+            residual, -0.0 * mask0, [0, 0, 8, 7], [0, 0, 8, 7], byte_mask=True
+        )
 
 
 # ---------------------------------------------------------------- T6u
