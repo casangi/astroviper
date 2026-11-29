@@ -62,6 +62,10 @@ pytest --cov=astroviper tests # with coverage
   needed). A canonical example/template is `tests/utils/__template__.py`.
 - Data is fetched with `toolviper.utils.data.download(...)`.
 - **Add or update tests for any code you change**, even if not asked.
+- The kernel suite: `pytest tests/unit/kernels` (options `--kernels-isa=generic`,
+  `--kernels-build-dir=DIR`, `--kernels-expect-fast`). A whole suite under a
+  kernel selection: `pytest -p tests.kernels_plugin --kernels=hogbom=fast,...`
+  (see `tests/kernels_plugin.py`).
 
 ### Formatting / pre-commit (required before committing)
 - **Ruff** is the formatter (`ruff format`, black-compatible) and the linter
@@ -207,6 +211,9 @@ subdomain itself (structure, the `sky_components` interface and its analytic
 kinds, uvw and beam conventions, shipped data, legacy fixtures, status) is
 documented in `SIRIUS_PORT_PLAN.md` at the repo root; keep that file current
 when the simulator changes.
+
+### Image quality metrics (port of the CASA pipeline's imaging QA metrics)
+The telescope-neutral metrics of `image_analysis` (pipeline mapping, departures, tolerances) are documented in `IMAGE_QUALITY_METRICS.md` at the repo root; keep it current when a metric changes.
 
 ### Imaging implementation notes
 The imaging primary beam (`ipower=2`, the CASA power-pattern definition) and
@@ -501,6 +508,15 @@ match them in any new kernel:
    place"). The MT-MFS residual is the documented exception: its spatial
    planes must be contiguous, but its outer Taylor-term stride may exceed one
    plane so a polarization slice can still be updated in place.
+   Alignment is independent of contiguity. Compare dtype values with `.equal()`,
+   never descriptor identity or buffer-format strings. External buffers may be
+   unaligned after Dask spilling or process transfer: use the scalar byte-safe
+   loads/stores in `processing_functions/include/scalar_buffer.hpp` rather than
+   dereferencing typed pointers. These fixed-size accesses never allocate an
+   array copy. Imaging-weight kernels retain their separately dispatched aligned
+   fast path. Concurrent gridding retains aligned atomics and uses striped locks
+   for unaligned destinations. FFT inputs that require aligned storage use at
+   most one row of scratch, never an image-sized realignment buffer.
 3. **In-place output.** Accumulators (`grid`, `normalization`) and CLEAN buffers
    (residual/model cubes) are written through `mutable_data()` pointers; they
    are *not* returned. Repeated calls accumulate (e.g. summing over MSes).
@@ -692,6 +708,13 @@ per-variable nodes.
   binding patterns of the existing kernels.
 - Pass `processing_function_threads` through unchanged from distributed applications to processing function kernels —
   the same parameter name is used at every layer.
+- Pass `kernels` the same way: every function on the way from a distributed
+  application to a kernel call site takes it keyword-only (default `None`) and
+  forwards `kernels=kernels` to the next one
+  (`tests/unit/kernels/test_kernels_threading.py` checks this, a new caller
+  included). A call site resolves its entry only inside `if kernels is not None:`
+  with `astroviper._kernels.resolve`, so the default calls the reference entry
+  directly and imports nothing new.
 - Keep the layering: graph code in `distributed_applications/`, I/O in `node_tasks/`,
   science in `processing_functions/`.
 - Write processing functions for the full dimensionality of the XRADIO data

@@ -63,6 +63,8 @@ def simulate_processing_set(
     sky_model_image: str | None = None,
     sky_model_image_predict: dict | None = None,
     io_engine: str = "chunk",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Simulate the visibilities of one time/frequency chunk and write them to disk.
 
@@ -224,6 +226,24 @@ def simulate_processing_set(
     graph_mode : bool
         If ``False`` the simulated chunk dataset is returned instead of being
         written to ``ms_path`` (testing / interactive use).
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
+        the reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -321,6 +341,7 @@ def simulate_processing_set(
         sky_components=components_chunk,
         sky_model_image=model_image,
         sky_model_image_predict=sky_model_image_predict,
+        kernels=kernels,
     )
     if not graph_mode:
         return xds

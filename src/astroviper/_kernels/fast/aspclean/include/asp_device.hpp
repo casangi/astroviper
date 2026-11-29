@@ -17,8 +17,7 @@
 //    sums (radius 0) it is PlaneStopTest<double>, decision for decision;
 //  * Uncertain, NonFinite and DeviceFailure: the three reasons a plane is
 //    replayed on the host from its snapshot (DESIGN P6);
-//  * the test-only overrides ASTROVIPER_KERNELS_TEST_ASP_<KNOB>
-//    (_kernels/_knobs.py: override_name("asp", knob)).
+//  * TestKnobs, the test-only overrides (gpu/aspclean.py's bind(_force=...)).
 //
 // Part 2, the device step (DESIGN §5):
 //  * DeviceTable: what gpu/aspclean.py gives the module for a call
@@ -303,64 +302,26 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Test-only overrides, ASTROVIPER_KERNELS_TEST_ASP_<KNOB> (_knobs.py's scheme).
+// Test-only overrides: gpu/aspclean.py's bind(_force={...}), a dict of these
+// fields, which the module parses (bindings.cpp, parse_test_knobs) into the
+// call's table at _set_device.
 // ---------------------------------------------------------------------------
 //
-//   ..._UNCERTAIN=1   every device sum's radius x 1e12, so that the divergence
-//                     test is uncertain and the plane replays;
-//   ..._NONFINITE=k   the k-th device step of each plane reports a value that
+//   radius_scale=s    every device sum's radius x s (s >= 1; 1e12 makes the
+//                     divergence test uncertain, and the plane replays);
+//   nonfinite_at=k    the k-th device step of each plane reports a value that
 //                     is not finite (k >= 1; 0 is off);
-//   ..._FAIL=k        the k-th device step of each plane fails (DeviceFailure);
-//   ..._POISON=1      the host residual is filled with NaN while the device
+//   fail_at=k         the k-th device step of each plane fails (DeviceFailure);
+//   poison=True       the host residual is filled with NaN while the device
 //                     holds the plane, so that a host read the device sites
 //                     missed (no ensureHost) changes the bits.
-// Unset, empty or 0 is off. Any other value throws std::invalid_argument
-// (ValueError in Python) naming the variable, as _knobs.count does.
+// A missing field is off (the defaults below).
 struct TestKnobs {
     double radius_scale = 1.0;
     std::int64_t nonfinite_at = 0;
     std::int64_t fail_at = 0;
     bool poison = false;
 };
-
-inline constexpr const char* kTestKnobPrefix = "ASTROVIPER_KERNELS_TEST_ASP_";
-
-namespace detail {
-
-// A count of decimal digits only (no sign, space or underscore), at most 18 of
-// them; -1 for anything else.
-inline std::int64_t knob_count(const std::string& value) {
-    if (value.empty() || value.size() > 18) return -1;
-    std::int64_t n = 0;
-    for (const char c : value) {
-        if (c < '0' || c > '9') return -1;
-        n = n * 10 + (c - '0');
-    }
-    return n;
-}
-
-}  // namespace detail
-
-// The knobs from `get` (the variable's value, or null when it is unset; in
-// the module, std::getenv).
-inline TestKnobs parse_test_knobs(const std::function<const char*(const char*)>& get) {
-    TestKnobs knobs;
-    auto read = [&](const char* knob, const char* expected, bool flag) -> std::int64_t {
-        const std::string name = std::string(kTestKnobPrefix) + knob;
-        const char* raw = get(name.c_str());
-        if (raw == nullptr || raw[0] == '\0') return 0;
-        const std::string value(raw);
-        const std::int64_t n = detail::knob_count(value);
-        if (n < 0 || (flag && n > 1))
-            throw std::invalid_argument(name + "='" + value + "': expected " + expected);
-        return n;
-    };
-    if (read("UNCERTAIN", "0 or 1", true) != 0) knobs.radius_scale = 1e12;
-    knobs.nonfinite_at = read("NONFINITE", "a device step count >= 0", false);
-    knobs.fail_at = read("FAIL", "a device step count >= 0", false);
-    knobs.poison = read("POISON", "0 or 1", true) != 0;
-    return knobs;
-}
 
 }  // namespace aspdev
 
@@ -1082,7 +1043,7 @@ public:
     StepResult step(int posI, int posJ, double sf) {
         const TestKnobs& knobs = table_->knobs;
         if (knobs.fail_at > 0 && steps_ + 1 == knobs.fail_at)
-            throw DeviceFailure("asp device: a device failure injected by " + std::string(kTestKnobPrefix) + "FAIL");
+            throw DeviceFailure("asp device: a device failure injected by _force['fail_at']");
         const auto t0 = Clock::now();
         const bool hostValid = !link_->on_device();
         StepResult r = link_->step(posI, posJ, sf);
@@ -1092,9 +1053,8 @@ public:
         ++steps_;
         ++mine_.iterations;
         if (knobs.nonfinite_at > 0 && steps_ == knobs.nonfinite_at)
-            throw NonFinite("asp device: a value that is not finite injected by " + std::string(kTestKnobPrefix) +
-                            "NONFINITE");
-        r.sum.radius *= knobs.radius_scale;  // UNCERTAIN: a radius that leaves the divergence test open
+            throw NonFinite("asp device: a value that is not finite injected by _force['nonfinite_at']");
+        r.sum.radius *= knobs.radius_scale;  // radius_scale: a radius that leaves the divergence test open
         return r;
     }
 
