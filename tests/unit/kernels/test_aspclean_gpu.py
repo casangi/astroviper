@@ -1943,8 +1943,10 @@ def test_misaligned_arrays_on_the_device(gpu, entry):
 
 # ---------------------------------------------------------------- stage 2: the passes at each place
 #: The places of stage 2's passes (bind's _place) and the passes each puts on
-#: the device.
+#: the device; "auto" (the placement table, PLACEMENT) puts those of
+#: :func:`_table_passes`, which depend on the call's grids (None here).
 PLACES = {
+    "auto": None,
     "host": set(),
     "psf": {"psf"},
     "masks": {"masks"},
@@ -2079,17 +2081,51 @@ PLACE_SCENES = {
 LAZY_SCENES = ("lazy_128_edge_box_kernel", "lazy_192_edge_box_production")
 
 
-def _assert_passes(runs, place, exercises=frozenset(gpu_asp.PASSES)):
+def _table_passes(entry, inputs, options):
+    """The passes that the placement table (``_place="auto"``, PLACEMENT) puts
+    on the device for a call of ``entry`` on ``inputs`` with ``options``: those
+    of the table whose grid, for the call's planes, the engine supports and
+    reaches the table's least pixel count (the module's own rule, ``_placed``),
+    as a set."""
+    # the arrays the call writes, writeable copies (as _check_gpu's calls pass them)
+    written = {k: inputs[k].copy() for k in ("residual", "model")}
+    call = gpu_asp._bind(entry, (), inputs | written | options)
+    assert call is not None and call.route is None, call
+    boxes = gpu_asp._boxes(call)
+    placement = gpu_asp._placement("auto")
+    return set(gpu_asp._placed(call, placement, boxes)) if boxes else set()
+
+
+#: The pass whose grid changes within a call (each evaluation's): the table may
+#: place it for a call whose evaluations all stay under its least pixel count.
+PER_EVALUATION = frozenset({"objective"})
+
+
+def _assert_passes(runs, place, exercises=frozenset(gpu_asp.PASSES), table=None):
     """Each call's trace: the passes the place puts on the device that the
     call's planes run (``exercises``: a call without the residual components or
     the significance has no noise, one without a scale component no scale
-    update) ran there, and only they; its path is "gpu" when a pass or a step
+    update) ran there, and only they (at "auto" those of the placement table,
+    ``table``: :func:`_table_passes`, but for an objective whose evaluations
+    stay under the table's size); its path is "gpu" when a pass or a step
     ran; bounding-box sums are made exact from the device's rows only where a
     device search keeps the residual there (after device steps or a device
     scale update)."""
+    if place == "auto":
+        assert table is not None, "auto needs the table's passes"
+        want = set(table) & set(exercises)
+    else:
+        want = PLACES[place] & set(exercises)
     for r in runs:
         passes = r["device_passes"]
-        assert set(passes) == PLACES[place] & set(exercises), (place, r)
+        if place == "auto":
+            assert set(passes) <= want and want - set(passes) <= PER_EVALUATION, (
+                place,
+                want,
+                r,
+            )
+        else:
+            assert set(passes) == want, (place, r)
         assert all(count > 0 for count in passes.values()), r
         ran = bool(passes) or r["device_iterations"] > 0
         assert r["path"] == ("gpu" if ran else "routed"), r
@@ -2108,13 +2144,14 @@ def test_whole_calls_at_each_place(gpu, scene, place):
     stage-2 passes gives the reference's and asp=fast's bytes (the digests of
     the residual, the model and every value of the result), at 1 to 6
     threads; the passes placed that the scene runs ran on the device
-    (device_passes > 0), and only they; none at "host" ({})."""
+    (device_passes > 0), and only they; none at "host" ({}); at "auto" those
+    the placement table puts there for the scene's grids (T17)."""
     build, threads, device_run, exercises = PLACE_SCENES[scene]
     inputs, options = build()
     _, runs = _check_gpu(
         gpu, inputs, threads=threads, device_run=device_run, place=place, **options
     )
-    _assert_passes(runs, place, exercises)
+    _assert_passes(runs, place, exercises, _table_passes("clean", inputs, options))
 
 
 @pytest.mark.parametrize("scene", LAZY_SCENES)
@@ -2167,15 +2204,12 @@ def test_cubes_at_each_place(gpu, broadcast, place):
     """The cubes of T6 (a PSF per plane, one broadcast PSF) at each place:
     every plane's passes on its slot, the reference's bytes."""
     inputs, fused = _point_cube(broadcast=broadcast)
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
     _, runs = _check_gpu(
-        gpu,
-        inputs,
-        threads=(1, 6),
-        entry="clean_cube",
-        place=place,
-        **(KERNEL_CUBE | {"asp_fused_threshold": fused}),
+        gpu, inputs, threads=(1, 6), entry="clean_cube", place=place, **options
     )
-    _assert_passes(runs, place, SCALE)  # measured: cube_passes.py
+    table = _table_passes("clean_cube", inputs, options)
+    _assert_passes(runs, place, SCALE, table)  # measured: cube_passes.py
     for r in runs:
         setup = {p: c for p, c in r["device_passes"].items() if p in ("psf", "masks")}
         assert all(count == 3 for count in setup.values()), r  # once per plane
@@ -2186,15 +2220,12 @@ def test_two_planes_with_slots_at_each_place(gpu, place):
     """T6's two planes holding slots at once, production's options, at each
     place: each plane runs its passes on its own slot."""
     inputs, fused = _point_cube(planes=2, broadcast=True, max_iter=(200,))
+    options = PRODUCTION_CUBE | {"asp_fused_threshold": fused}
     _, runs = _check_gpu(
-        gpu,
-        inputs,
-        threads=(2,),
-        entry="clean_cube",
-        place=place,
-        **(PRODUCTION_CUBE | {"asp_fused_threshold": fused}),
+        gpu, inputs, threads=(2,), entry="clean_cube", place=place, **options
     )
-    _assert_passes(runs, place, SCALE | RESIDUAL)  # measured: cube_passes.py
+    table = _table_passes("clean_cube", inputs, options)
+    _assert_passes(runs, place, SCALE | RESIDUAL, table)  # measured: cube_passes.py
     assert runs[0]["slots"] == 2 and runs[0]["device_planes"] == 2
     setup = {p: c for p, c in runs[0]["device_passes"].items() if p in ("psf", "masks")}
     assert all(count == 2 for count in setup.values())
@@ -2304,6 +2335,7 @@ def _replay_case():
     return inputs, options
 
 
+@pytest.mark.parametrize("place", list(PLACES))
 @pytest.mark.parametrize(
     "knob, value, reason",
     [
@@ -2315,29 +2347,47 @@ def _replay_case():
         ("poison", True, None),
     ],
 )
-def test_forced_replays_are_the_references(gpu, knob, value, reason):
-    """T7: each test knob (``_force``) forces its fallback, and the plane's
-    bits are still the reference's: radius_scale=1e12 (every device sum's
-    radius x 1e12), nonfinite_at=k (the k-th device step reports a value that
-    is not finite), fail_at=k (a device failure at the k-th step) replay the
-    plane from its snapshot; poison (the host residual NaN while the device
-    holds it) needs none, as no device site misses the residual. A failure at
-    the first step leaves no device step done: the call is then "routed"
-    (P5), with its replay."""
+def test_forced_replays_are_the_references(gpu, knob, value, reason, place):
+    """T7, and T17 at every place of the stage-2 passes (``_place``): each
+    test knob (``_force``) forces its fallback, and the plane's bits are still
+    the reference's: radius_scale=1e12 (every device sum's radius x 1e12),
+    nonfinite_at=k (the k-th device step reports a value that is not finite),
+    fail_at=k (a device failure at the k-th step) replay the plane from its
+    snapshot; poison (the host residual NaN while the device holds it) needs
+    none, as no device site misses the residual, wherever the passes hold it.
+    Only passes the place puts on the device ran there. With the scale update
+    on the device, radius_scale may replay the plane at the measure after its
+    first device scale update, before any point step. A failure at the first
+    step leaves no device step done: the call is then "routed" (P5), with its
+    replay, unless a device pass ran before it (path "gpu", D-L6b-2)."""
     inputs, options = _replay_case()
+    placed = (
+        _table_passes("clean", inputs, options) if place == "auto" else PLACES[place]
+    )
     _, runs = _check_gpu(
-        gpu, inputs, threads=(1, 6), device_run=False, force={knob: value}, **options
+        gpu,
+        inputs,
+        threads=(1, 6),
+        device_run=False,
+        force={knob: value},
+        place=place,
+        **options,
     )
     for r in runs:
+        passes = r["device_passes"]
+        assert set(passes) <= placed, (place, r)
         if (knob, value) == ("fail_at", 1):
-            assert (r["path"], r["reason"], r["device_iterations"]) == (
-                "routed",
-                "no_device_run",
-                0,
-            )
-            assert r["device_runs"] == 1
+            assert r["device_iterations"] == 0 and r["device_runs"] == 1, r
+            if passes:
+                assert r["path"] == "gpu" and "reason" not in r, r
+            else:
+                assert (r["path"], r["reason"]) == ("routed", "no_device_run"), r
+        elif knob == "radius_scale" and "scale_update" in passes:
+            # the measure after a device scale update gives a certified sum too (D-L6b-8): its radius x 1e12 may
+            # replay the plane before its first point step
+            assert r["path"] == "gpu", r
         else:
-            assert r["path"] == "gpu" and r["device_iterations"] > 0
+            assert r["path"] == "gpu" and r["device_iterations"] > 0, r
         reasons = r["replay_reasons"]
         if reason is None:
             assert r["replays"] == 0 and set(reasons.values()) == {0}
@@ -2346,12 +2396,20 @@ def test_forced_replays_are_the_references(gpu, knob, value, reason):
             assert sum(reasons.values()) == 1
 
 
-def test_a_device_failure_keeps_the_later_planes_on_the_host(gpu):
-    """T7: after a device failure in a cube's plane, that plane replays and the
-    later planes of the call stay on the host (one worker: in order); a
-    nonfinite_at=k replays each plane at its own k-th step."""
+@pytest.mark.parametrize("place", list(PLACES))
+def test_a_device_failure_keeps_the_later_planes_on_the_host(gpu, place):
+    """T7, and T17 at every place: after a device failure in a cube's plane,
+    that plane replays and the later planes of the call stay on the host (one
+    worker: in order), their passes too (each setup pass once, for the first
+    plane); a nonfinite_at=k replays each plane at its own k-th step, and
+    every plane runs its placed passes."""
     inputs, fused = _point_cube(planes=3)
     options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    placed = (
+        _table_passes("clean_cube", inputs, options)
+        if place == "auto"
+        else PLACES[place]
+    )
     _, (r,) = _check_gpu(
         gpu,
         inputs,
@@ -2359,10 +2417,14 @@ def test_a_device_failure_keeps_the_later_planes_on_the_host(gpu):
         entry="clean_cube",
         device_run=False,
         force={"fail_at": 5},
+        place=place,
         **options,
     )
     assert r["replays"] == 1 and r["replay_reasons"]["device_failure"] == 1
     assert r["device_planes"] == 1 and r["device_iterations"] == 4
+    assert set(r["device_passes"]) <= placed, (place, r)
+    setup = {p: c for p, c in r["device_passes"].items() if p in ("psf", "masks")}
+    assert all(count == 1 for count in setup.values()), r
     _, runs = _check_gpu(
         gpu,
         inputs,
@@ -2370,11 +2432,15 @@ def test_a_device_failure_keeps_the_later_planes_on_the_host(gpu):
         entry="clean_cube",
         device_run=False,
         force={"nonfinite_at": 7},
+        place=place,
         **options,
     )
     for r in runs:
         assert r["replays"] == 3 and r["replay_reasons"]["nonfinite"] == 3
         assert r["device_planes"] == 3 and r["device_iterations"] == 21
+        assert set(r["device_passes"]) <= placed, (place, r)
+        setup = {p: c for p, c in r["device_passes"].items() if p in ("psf", "masks")}
+        assert all(count == 3 for count in setup.values()), r
 
 
 # ---------------------------------------------------------------- T11 and P5: the trace
@@ -2909,8 +2975,11 @@ def test_a_table_that_fails_halfway_leaves_no_block_in_the_pool(
     """The pool refuses the second slot's first buffer (``"no_slot"``) or its
     stream raises a CUDA error (``"device_failed"``): the buffers the table
     had made are freed, not kept in CuPy's pool, and the call has the
-    reference's bits."""
+    reference's bits. Stage 1's D1 slots (every stage-2 pass on the host: the
+    placement table would place the objective's, whose D2 slots hold more
+    buffers, and a refused D2 table tries D1 next)."""
     inputs, fused = _point_cube(planes=2)  # a PSF per plane: 5 buffers per slot
+    function = _entry("clean_cube", place="host")
     options = KERNEL_CUBE | {"asp_fused_threshold": fused}
     expected = fast_suite._call(fast_suite.REFERENCE["clean_cube"], inputs, 2, options)
     cp, pool = device.cp, device.pool
@@ -2940,7 +3009,7 @@ def test_a_table_that_fails_halfway_leaves_no_block_in_the_pool(
         gpu_asp._failure = None  # the gpu fixture restores it
         with monkeypatch.context() as patched:
             patched.setattr(owner, name, failing)
-            got = fast_suite._call(GPU["clean_cube"], inputs, 2, options)
+            got = fast_suite._call(function, inputs, 2, options)
         fast_suite._assert_same(got, expected, reason)
         assert gpu == [{"path": "routed", "reason": reason}], gpu
         assert len(made) == at and pool.total_bytes() == held, (reason, held)
@@ -3318,7 +3387,8 @@ CALLS = {
                        processing_function_threads=2),
 }
 functions = {(e, k): impl("asp", e, k) for e in CALLS for k in ("fast", "ref")}
-functions |= {(e, "gpu"): aspclean.bind(e, gpu_min_size=0) for e in CALLS}
+functions |= {(e, "gpu"): aspclean.bind(e, gpu_min_size=0) for e in CALLS}  # the placement table's passes
+functions |= {(e, "gpu_host"): aspclean.bind(e, gpu_min_size=0, _place="host") for e in CALLS}  # stage 1's
 
 
 def call(entry, kernel, measure=True):
@@ -3345,19 +3415,30 @@ def call(entry, kernel, measure=True):
 out = {"layout": aspclean.dev()._DEVICE_LAYOUT}
 for entry in CALLS:
     reference = call(entry, "ref", measure=False)["digest"]
-    for kernel in ("gpu", "fast"):  # the warm-up
+    for kernel in ("gpu", "gpu_host", "fast"):  # the warm-up
         call(entry, kernel, measure=False)
-    out[entry] = {"reference": reference, "fast": [], "gpu": []}
+    out[entry] = {"reference": reference, "fast": [], "gpu": [], "gpu_host": []}
     for _ in range(2):
-        for kernel in ("fast", "gpu"):
+        for kernel in ("fast", "gpu", "gpu_host"):
             out[entry][kernel].append(call(entry, kernel))
 # The cube with one slot for its two planes (W cut below the planes cleaned at once).
 layouts = aspclean._layouts
 aspclean._layouts = lambda *a: (x._replace(slots=1, shared_psf=False) for x in layouts(*a))
-out["one_slot"] = {"gpu": [call("clean_cube", "gpu") for _ in range(2)]}
+out["one_slot"] = {k: [call("clean_cube", k) for _ in range(2)] for k in ("gpu", "gpu_host")}
 aspclean._layouts = layouts
 print("RESULT", json.dumps(out))
 """
+
+
+def _check_memory(c, reference, entry, slots):
+    """A T12 asp=gpu call: device steps on every slot's plane, one snapshot
+    each, no replay, the reference's bits, in under 10 s."""
+    assert (c["path"], c["reason"], c["replays"]) == ("gpu", None, 0), c
+    assert (c["slots"], c["device_planes"]) == (slots, slots), c
+    assert c["snapshots"] == slots, c
+    assert c["device_iterations"] > 0, c
+    assert c["digest"] == reference, entry
+    assert c["wall"] < 10.0, c
 
 
 def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
@@ -3367,7 +3448,11 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
     once in the cube of one PSF plane); every call ran device steps without a
     replay, with the reference's bits, in under 10 s. The cube also runs with
     one slot for its two planes (W cut below the planes cleaned at once): one
-    snapshot, so one 2 b N, and one D1.
+    snapshot, so one 2 b N, and one D1. D1 is stage 1's slot: the calls with
+    every stage-2 pass on the host (``_place="host"``) have it; the calls at
+    the placement table (the default, whose stage-2 passes on these planes, the
+    residual phase's and the objective's, take D2 slots, DESIGN §10 and
+    ``slot_sizes``) are held to every bound but the pool's.
 
     asp=fast's host memory is per plane, that of ``clean`` at one thread (the
     same within 0.1 MB in every call); the cube's two planes, one thread each,
@@ -3394,15 +3479,12 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
         calls = result[entry]
         fast_added = planes * plane
         pool = slots * d1 - (slots - 1) * 8 * n  # one PSF buffer for every slot
-        for c in calls["gpu"]:
-            assert (c["path"], c["reason"], c["replays"]) == ("gpu", None, 0), c
-            assert (c["slots"], c["device_planes"]) == (slots, slots), c
-            assert c["snapshots"] == slots, c
-            assert c["device_iterations"] > 0, c
-            assert c["digest"] == calls["reference"], entry
-            assert c["wall"] < 10.0, c
-            bound = 1.05 * (fast_added + slots * 2 * b * n)
-            assert c["added"] <= bound, (entry, c["added"], fast_added, bound)
+        for kernel in ("gpu_host", "gpu"):
+            for c in calls[kernel]:
+                _check_memory(c, calls["reference"], entry, slots)
+                bound = 1.05 * (fast_added + slots * 2 * b * n)
+                assert c["added"] <= bound, (entry, c["added"], fast_added, bound)
+        for c in calls["gpu_host"]:
             assert pool <= c["pool_peak"] <= 1.05 * pool, (entry, c["pool_peak"], pool)
         for c in calls.get("fast", []):
             assert c["digest"] == calls["reference"], entry
