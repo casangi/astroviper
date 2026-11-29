@@ -181,8 +181,11 @@ struct Knobs {
     // (fewer when a unit's GEMM rows would pass kXaMaxRows) and tiles of at
     // most kXaMaxTile column classes, narrowed, the larger of the two first,
     // until the planes with samples have at least 2 units per worker (with
-    // shared tables: a plane, bands first, xa_units per worker; bands of at
-    // least 2 classes, tiles of at least 3).
+    // shared tables: a plane, bands first, xa_units per worker); a band is
+    // narrowed only while the largest band of the next split keeps at least
+    // 2 row classes, a tile while the largest tile keeps at least 3 column
+    // classes, and the classes are cut as evenly as integers allow, so a band
+    // can hold a single class and a tile two.
     i64 xa_tile = 0;
     // Engine XA's Z part tables (FD 3.3.7): the production rule (automatic:
     // shared where the units were narrowed for the workers and the plane's C
@@ -192,9 +195,10 @@ struct Knobs {
     XaTables xa_tables = XaTables::automatic;
     // Engine XA's units per worker where its tables are shared: the bands
     // narrowed until a plane has at least xa_units units per worker (1 ..
-    // kXaMaxUnitsPerWorker, bands of at least 2 classes); 0: the production
-    // rule, kXaSharedUnitsPerWorker. Each unit's (class pair) sums are its
-    // own, so this changes no bit.
+    // kXaMaxUnitsPerWorker; a band only while the largest of the next split
+    // keeps at least 2 classes, as for xa_tile); 0: the production rule,
+    // kXaSharedUnitsPerWorker. Each unit's (class pair) sums are its own, so
+    // this changes no bit.
     i64 xa_units = 0;
 };
 

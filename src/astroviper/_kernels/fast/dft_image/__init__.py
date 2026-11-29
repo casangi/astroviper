@@ -393,8 +393,10 @@ def _image(
         (class, polarization, part)) and tiles of at most 64 column classes,
         narrowed, the larger first, until the planes with samples have at
         least 2 units per worker (where the tables are shared: a plane, the
-        bands first, ``units`` per worker; bands of at least 2 classes, tiles
-        of at least 3).
+        bands first, ``units`` per worker); a band is narrowed only while the
+        largest band of the next split keeps at least 2 classes, a tile while
+        the largest tile keeps at least 3, the classes cut as evenly as
+        integers allow (so a band can hold a single class, a tile two).
     core : str
         How the engines evaluate the w term where the reduction-free core
         of ``cos_sin_of_turns`` is the full function bit for bit (|t| <= 1/8
@@ -419,10 +421,10 @@ def _image(
         as many blocks as 1 MiB per worker holds, else each its own.
     units : int
         1 .. 64: where engine XA's tables are shared, its bands are narrowed
-        (to no fewer than 2 classes) until a plane has at least ``units``
-        units per worker, so that the parallel loops, which hand the units
-        to whichever worker is free, balance workers of unequal speed; 0:
-        the production rule, 4.
+        (while the largest band of the next split keeps at least 2 classes)
+        until a plane has at least ``units`` units per worker, so that the
+        parallel loops, which hand the units to whichever worker is free,
+        balance workers of unequal speed; 0: the production rule, 4.
 
     Raises ValueError naming the option for a value outside its range.
     """

@@ -891,8 +891,11 @@ std::vector<i64> xa_cuts(i64 n, i64 parts, i64 size) {
 // worker; with shared tables, xa_units per worker): the larger of a band's
 // and a tile's classes first (bands_first: the bands first, as with shared
 // tables, where a narrower band costs no table and a narrower tile rebuilds
-// every band's A panels once more), bands to no fewer than 2 classes and
-// tiles to no fewer than 3 (one panel of 6 GEMM columns).
+// every band's A panels once more), a band only while the largest band of
+// the next split keeps at least 2 classes and a tile while the largest tile
+// keeps at least 3 (one panel of 6 GEMM columns). xa_cuts then cuts as
+// evenly as integers allow, so the narrowed bands hold at least 1 class
+// each and the narrowed tiles at least 2.
 std::pair<i64, i64> xa_split(i64 row_classes, i64 column_classes, i64 max_band, i64 planes,
                              i64 units, bool bands_first) {
     const auto ceiling = [](i64 a, i64 b) { return (a + b - 1) / b; };
