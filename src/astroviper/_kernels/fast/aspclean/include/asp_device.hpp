@@ -1187,6 +1187,15 @@ struct SetupProbe {
     DeviceStats stats;
 };
 
+// The phase probe of the dev module's _phase_check (tests): residualComponentPhase's status, counts and residual
+// fits after the setup, and the plane's arrays (bytes) after its write-back.
+struct PhaseProbe {
+    int status = 0, iterations = 0, components = 0, evaluations = 0;
+    std::vector<double> fits;
+    std::vector<unsigned char> residual, model;
+    DeviceStats stats;
+};
+
 // The update probe of the dev module's _update_check (tests): per component, peakResidualMasked's values after its
 // scale update and a search of every initial scale; then the exact bounding-box sum and the plane's arrays (bytes).
 struct UpdateProbe {
@@ -1206,6 +1215,9 @@ struct ProbeOptions {
     double minMaskCoverage = 0.995;
     bool scaleSignificance = false;
     int threads = 1;
+    double threshold = 0.0;     // the phase probe's threshold_per_cycle
+    int maxIter = 100;          // and max_iter_per_cycle_updated
+    bool positiveOnly = false;  // asp_residual_component_positive_only
 };
 
 }  // namespace aspdev
@@ -1215,6 +1227,9 @@ namespace aspclean_fast {
 // residual and model: the plane's (the setup reads them only); psf and mask (null: none): nx * ny values.
 template <typename T>
 aspdev::SetupProbe probe_setup(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
+                               const aspdev::ProbeOptions& options, std::shared_ptr<aspdev::DeviceTable> table);
+template <typename T>
+aspdev::PhaseProbe probe_phase(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
                                const aspdev::ProbeOptions& options, std::shared_ptr<aspdev::DeviceTable> table);
 // components: (posI, posJ, scale, factor) each, a scale >= 0.4.
 template <typename T>

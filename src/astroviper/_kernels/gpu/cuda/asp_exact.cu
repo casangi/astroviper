@@ -362,3 +362,41 @@ asp_scale_apply(const double* __restrict__ rows, int padNx, int nx, int ny, doub
     r[t] = v;
     if (!finite_t(m) || !finite_t(v)) atomicOr(flag, 1u);
 }
+
+// ================================================================================ stage 2: the residual phase
+// The kernels of asp=gpu's "residual_phase" pass (residualComponentPhase's boxConvolve on the box grid lx x ly):
+//  * asp_box_pad: the grid rows j < by of lx doubles: the box image's row j (bx values), then +0 (boxConvolve's r2c
+//    load: std::copy then std::fill with 0.0); the rows j >= by are not written (the transform takes the zero-row
+//    spectrum for them); copies move bits.
+//  * asp_spectrum_mul: F = vmul(F, Pp) per element of the half spectrum (boxConvolve's product, a = F, b = Pp).
+//  * asp_box_crop: the columns i < bx of the inverse's rows j < by into the box (std::copy of row, row + bx).
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_box_pad(const R* __restrict__ in, int bx, int by, int lx, R* __restrict__ out) {
+    static_assert(sizeof(R) == sizeof(u64), "the box images are doubles");
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)lx * by) return;
+    const int j = (int)(t / lx), i = (int)(t % lx);
+    reinterpret_cast<u64*>(out)[t] = i < bx ? reinterpret_cast<const u64*>(in)[(i64)j * bx + i] : 0ull;
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_spectrum_mul(R* F, const R* __restrict__ P, long long n) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    R cr, ci;
+    asp_cmul(F[2 * t], F[2 * t + 1], P[2 * t], P[2 * t + 1], cr, ci);
+    F[2 * t] = cr;
+    F[2 * t + 1] = ci;
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_box_crop(const R* __restrict__ rows, int bx, int by, int lx, R* __restrict__ out) {
+    static_assert(sizeof(R) == sizeof(u64), "the box images are doubles");
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)bx * by) return;
+    const int j = (int)(t / bx), i = (int)(t % bx);
+    reinterpret_cast<u64*>(out)[t] = reinterpret_cast<const u64*>(rows)[(i64)j * lx + i];
+}

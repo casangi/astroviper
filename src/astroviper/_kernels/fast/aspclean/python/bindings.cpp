@@ -679,16 +679,20 @@ int plane_side(py::ssize_t n, const char* entry) {
 // global row kernels' resident blocks; shared_bytes: the shared layout's limit), and every pass's grid (rows,
 // columns), whether the engine supports it and why not.
 py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, const std::vector<std::string>& names,
-                      std::int64_t row_blocks, std::size_t shared_bytes) {
+                      std::int64_t row_blocks, std::size_t shared_bytes, py::ssize_t box_rows, py::ssize_t box_cols) {
     const py::dtype dt = py::dtype::from_args(dtype);
     if (!dt.equal(py::dtype::of<float>()) && !dt.equal(py::dtype::of<double>()))
         throw std::invalid_argument("_stage2_sizes: the dtype must be float32 or float64");
     const int iny = plane_side(ny, "_stage2_sizes"), inx = plane_side(nx, "_stage2_sizes");
     const std::vector<aspdev::Pass> passes = passes_of(names, "_stage2_sizes");
     if (row_blocks < 0) throw std::invalid_argument("_stage2_sizes: row_blocks is negative");
+    if (box_rows < 0 || box_cols < 0) throw std::invalid_argument("_stage2_sizes: a box side is negative");
+    // the largest scale-0 box (0: the plane's), the residual phase's grid
+    const int bh = box_rows > 0 ? static_cast<int>(std::min<py::ssize_t>(box_rows, iny)) : iny;
+    const int bw = box_cols > 0 ? static_cast<int>(std::min<py::ssize_t>(box_cols, inx)) : inx;
     const aspdev::Stage2Sizes z = aspdev::stage2_sizes(inx, iny, passes, aspdev::RowLimits{shared_bytes, row_blocks,
                                                                                           row_blocks},
-                                                       static_cast<int>(dt.itemsize()));
+                                                       static_cast<int>(dt.itemsize()), bh, bw);
     py::dict buffers, grids, supported, reasons;
     if (z.model) buffers["model"] = z.model;
     if (z.psfXfr) buffers["psf_xfr"] = z.psfXfr;
@@ -697,10 +701,14 @@ py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, c
     for (std::size_t p = 0; p < aspdev::kPassCount; ++p) {
         const auto pass = static_cast<aspdev::Pass>(p);
         const char* name = aspdev::kPassNames[p];
-        const bool padded = aspdev::padded_pass(pass);
-        grids[name] = py::make_tuple(padded ? aspdev::padded_size(iny) : iny, padded ? aspdev::padded_size(inx) : inx);
+        const bool padded = aspdev::padded_pass(pass), box = pass == aspdev::Pass::kResidualPhase;
+        if (box)
+            grids[name] = py::make_tuple(aspdev::box_grid_size(bh), aspdev::box_grid_size(bw));
+        else
+            grids[name] =
+                py::make_tuple(padded ? aspdev::padded_size(iny) : iny, padded ? aspdev::padded_size(inx) : inx);
         std::string why;
-        supported[name] = aspdev::pass_grid_supported(pass, inx, iny, &why);
+        supported[name] = aspdev::pass_grid_supported(pass, box ? bw : inx, box ? bh : iny, &why);
         reasons[name] = why;
     }
     py::dict r;
@@ -875,6 +883,9 @@ aspdev::ProbeOptions probe_options(const py::object& options) {
         else if (key == "asp_min_mask_coverage") o.minMaskCoverage = py::cast<double>(item.second);
         else if (key == "asp_scale_significance") o.scaleSignificance = py::cast<bool>(item.second);
         else if (key == "processing_function_threads") o.threads = py::cast<int>(item.second);
+        else if (key == "threshold_per_cycle") o.threshold = py::cast<double>(item.second);
+        else if (key == "max_iter_per_cycle_updated") o.maxIter = py::cast<int>(item.second);
+        else if (key == "asp_residual_component_positive_only") o.positiveOnly = py::cast<bool>(item.second);
         else throw std::invalid_argument("_pass_check: no option '" + key + "'");
     }
     aspclean_fast::check_controls(o.psfWidth, o.largestScale, -1, 1, o.minMaskCoverage);
@@ -981,6 +992,70 @@ py::dict update_check(const py::object& passes, const py::array& residual, const
         return update_check_t<float>(placement, residual, psf, mask, o, components);
     if (residual.dtype().equal(py::dtype::of<double>()))
         return update_check_t<double>(placement, residual, psf, mask, o, components);
+    throw std::invalid_argument("residual must be float32 or float64");
+}
+
+py::dict phase_arm(const aspdev::PhaseProbe& p, const py::dtype& dt, py::ssize_t ny, py::ssize_t nx) {
+    py::dict a;
+    a["status"] = p.status;
+    a["iterations"] = p.iterations;
+    a["components"] = p.components;
+    a["evaluations"] = p.evaluations;
+    a["fits"] = doubles(p.fits);
+    py::array residual(dt, {ny, nx}), model(dt, {ny, nx});
+    std::memcpy(residual.mutable_data(), p.residual.data(), p.residual.size());
+    std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
+    a["residual"] = residual;
+    a["model"] = model;
+    a["passes"] = pass_counts(p.stats);
+    a["upload_bytes"] = p.stats.upload_bytes;
+    a["download_bytes"] = p.stats.download_bytes;
+    return a;
+}
+
+template <typename T>
+py::dict phase_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                       const py::object& mask, const aspdev::ProbeOptions& o) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_phase_check"), iny = plane_side(ny, "_phase_check");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::PhaseProbe host =
+        aspclean_fast::probe_phase<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::PhaseProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_phase<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table);
+    }
+    const py::dtype dt = py::dtype::of<T>();
+    py::dict r;
+    r["host"] = phase_arm(host, dt, ny, nx);
+    r["device"] = phase_arm(device, dt, ny, nx);
+    return r;
+}
+
+// The phase probe of one plane on the host and with `passes` on the device (T16: the residual phase).
+py::dict phase_check(const py::object& passes, const py::array& residual, const py::array& psf,
+                     const py::object& mask, const py::object& options) {
+    const aspdev::Placement placement = check_placement(passes, "_phase_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return phase_check_t<float>(placement, residual, psf, mask, o);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return phase_check_t<double>(placement, residual, psf, mask, o);
     throw std::invalid_argument("residual must be float32 or float64");
 }
 
@@ -1840,9 +1915,11 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "planes of ny x nx pixels of `dtype` with `passes` placed on the device (a pass whose grid the engine does "
           "not support takes none), row_blocks the global row kernels' resident blocks and shared_bytes the shared "
           "row layout's limit; and per pass its grid (rows, columns), whether the engine supports it (\"supported\") "
-          "and why not (\"reasons\"). ValueError for an unknown pass or dtype.",
+          "and why not (\"reasons\"); box_rows x box_cols: the largest scale-0 box (0: the plane), whose grid is "
+          "residual_phase's. ValueError for an unknown pass or dtype.",
           py::arg("dtype"), py::arg("ny"), py::arg("nx"), py::arg("passes") = std::vector<std::string>{},
-          py::arg("row_blocks") = 0, py::arg("shared_bytes") = pocketfft_plans::kRowSharedBytes);
+          py::arg("row_blocks") = 0, py::arg("shared_bytes") = pocketfft_plans::kRowSharedBytes,
+          py::arg("box_rows") = 0, py::arg("box_cols") = 0);
     m.def("_exec_check", &device_check::exec_check,
           "Tests: aspfft::rfft2_half (kind \"rfft2_half\", x float64 [ny][nx], skip: None or a flag per row of +0) "
           "or irfft2_half (\"irfft2_half\", x complex128 [ny][nx/2 + 1], the image width nx, rows (r0, r1)) by the "
@@ -1871,5 +1948,13 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "the bytes moved and the lazy sums made.",
           py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
           py::arg("options") = py::none(), py::arg("components") = std::vector<std::array<double, 4>>{});
+    m.def("_phase_check", &device_check::phase_check,
+          "Tests (T16): one fast cleaner's setup and residualComponentPhase (the residual components and "
+          "record_components on; options as _pass_check's and threshold_per_cycle, max_iter_per_cycle_updated, "
+          "asp_residual_component_positive_only) with every pass on the host and with `passes` on the device: a dict "
+          "\"host\" and \"device\" of the phase's status, iterations, components, fit evaluations, residual fits, "
+          "the residual and model after its write-back, the passes run and the bytes moved.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none());
 #endif
 }

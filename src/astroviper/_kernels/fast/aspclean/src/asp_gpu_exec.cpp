@@ -54,6 +54,9 @@ constexpr const char* kGather = "asp_gather<double>";
 constexpr const char* kUpdateProduct = "asp_update_product<double>";
 constexpr const char* kApplyFloat = "asp_scale_apply<float>";
 constexpr const char* kApplyDouble = "asp_scale_apply<double>";
+constexpr const char* kBoxPad = "asp_box_pad<double>";
+constexpr const char* kSpectrumMul = "asp_spectrum_mul<double>";
+constexpr const char* kBoxCrop = "asp_box_crop<double>";
 
 const char* apply_kernel(int elemBytes) { return elemBytes == 4 ? kApplyFloat : kApplyDouble; }
 
@@ -446,6 +449,40 @@ UpdateLayout plan_update(int nx, int ny, int padNx, int padNy, const RowLimits& 
     return u;
 }
 
+// The residual phase's box convolution: the box grid's plans (r2c ly lines, c2r by lines), the cutout spectrum Pp,
+// the grid image (its by rows: the r2c reads no flagged row), the spectrum F (the product in place), the work
+// spectrum, the inverse's rows (by of lx), the flags, the input and output vectors (bx by each). The layout depends
+// only on (bx, by, lx, ly), so Pp's offset is the same for every call of a phase.
+struct BoxLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t psf = 0, image = 0, F = 0, work = 0, out = 0, skip = 0, vin = 0, vout = 0;
+    std::size_t psfBytes = 0;
+};
+
+BoxLayout plan_box(int bx, int by, int lx, int ly, const RowLimits& limits) {
+    BoxLayout b;
+    if (bx < 1 || by < 1 || lx < bx || ly < by) {
+        b.grid.reason = "not a box grid";
+        return b;
+    }
+    b.grid = plan_grid(static_cast<std::size_t>(lx), static_cast<std::size_t>(ly), true, true,
+                       static_cast<std::size_t>(ly), static_cast<std::size_t>(by), limits, b.layout);
+    if (!b.grid.supported) return b;
+    const std::size_t spectrum = 16 * b.grid.hx * b.grid.ny;
+    const std::size_t nb = static_cast<std::size_t>(bx) * static_cast<std::size_t>(by);
+    b.psfBytes = spectrum;
+    b.psf = b.layout.take(spectrum);
+    b.image = b.layout.take(sizeof(double) * static_cast<std::size_t>(lx) * static_cast<std::size_t>(by));
+    b.F = b.layout.take(spectrum);
+    if (uses_work(b.grid)) b.work = b.layout.take(spectrum);
+    b.out = b.layout.take(sizeof(double) * static_cast<std::size_t>(lx) * static_cast<std::size_t>(by));
+    b.skip = b.layout.take(static_cast<std::size_t>(ly));
+    b.vin = b.layout.take(sizeof(double) * nb);
+    b.vout = b.layout.take(sizeof(double) * nb);
+    return b;
+}
+
 // verify_box of asp_clean_fast.cpp on (b0, b1, t0, t1): the box clamped to the plane.
 std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx, int ny) {
     b0 = std::max(0, std::min(b0, nx - 1));
@@ -462,7 +499,8 @@ std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx,
 // ---------------------------------------------------------------------------
 std::vector<std::string> pass_kernel_names() {
     return {kPadPsf,      kScaleProduct,  kScaleThreshold, kScaleBoxes, kWidenFloat,
-            kRowExtrema, kGather,        kUpdateProduct,  kApplyFloat, kApplyDouble};
+            kRowExtrema, kGather,        kUpdateProduct,  kApplyFloat, kApplyDouble,
+            kBoxPad,     kSpectrumMul,   kBoxCrop};
 }
 
 std::size_t noise_samples_bound(std::size_t n) {
@@ -480,22 +518,28 @@ int good_fft_size(int n) {
 
 int padded_size(int n) { return good_fft_size((3 * n + 1) / 2); }
 
+int box_grid_size(int n) { return good_fft_size(2 * n - 1); }
+
 bool pass_grid_supported(Pass pass, int nx, int ny, std::string* reason) {
     const RowLimits any{pp::kRowSharedBytes, 1, 1};
     Layout layout;
     // the padded grid's plans (psf forward, scale_update backward) and the image's (both directions) are each one
     // pair of 1-D plans: a direction is supported where the other is
+    const int gx = pass == Pass::kResidualPhase ? box_grid_size(nx) : nx;
+    const int gy = pass == Pass::kResidualPhase ? box_grid_size(ny) : ny;
     const Grid g = padded_pass(pass)
                        ? plan_grid(static_cast<std::size_t>(padded_size(nx)), static_cast<std::size_t>(padded_size(ny)),
                                    true, false, 1, 0, any, layout)
-                       : plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true, 1, 1, any,
+                       : plan_grid(static_cast<std::size_t>(gx), static_cast<std::size_t>(gy), true, true, 1, 1, any,
                                    layout);
     if (reason != nullptr) *reason = g.reason;
     return g.supported;
 }
 
-Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes) {
+Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes,
+                         int boxRows, int boxCols) {
     Stage2Sizes z;
+    const int bh = boxRows > 0 ? std::min(boxRows, ny) : ny, bw = boxCols > 0 ? std::min(boxCols, nx) : nx;
     const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
     const std::size_t s1 = static_cast<std::size_t>(kMaxScales - 1);
     for (const Pass p : passes) {
@@ -521,6 +565,10 @@ Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const 
             if (!l.grid.supported) continue;
             z.model = static_cast<std::size_t>(elemBytes) * n;
             z.psfXfr = l.xfrBytes;  // the padded PSF spectrum it reads (the host's, uploaded, when psf is not placed)
+            z.arena = std::max(z.arena, l.layout.bytes);
+        } else if (p == Pass::kResidualPhase) {
+            const BoxLayout l = plan_box(bw, bh, box_grid_size(bw), box_grid_size(bh), limits);
+            if (!l.grid.supported) continue;
             z.arena = std::max(z.arena, l.layout.bytes);
         }
     }
@@ -956,6 +1004,69 @@ bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in) {
         e.launch(apply_kernel(in.elemBytes), (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
     }
     e.sync("the scale update pass");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// "residual_phase"
+// ---------------------------------------------------------------------------
+namespace {
+
+bool box_layout(const ExecSlot& slot, int bx, int by, int lx, int ly, BoxLayout& b) {
+    b = plan_box(bx, by, lx, ly, row_limits(*slot.kernels));
+    if (!b.grid.supported || !kernels_present(b.grid, *slot.kernels, {kBoxPad, kSpectrumMul, kBoxCrop})) return false;
+    return slot.buffers.arena != 0 && slot.buffers.arenaBytes >= b.layout.bytes;
+}
+
+}  // namespace
+
+bool box_fit(const ExecSlot& slot, int bx, int by, int lx, int ly) {
+    BoxLayout b;
+    return box_layout(slot, bx, by, lx, ly, b);
+}
+
+bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const std::complex<double>* psfFT,
+                       const double* const* in, double* const* out, int count) {
+    BoxLayout b;
+    if (count < 1 || !box_layout(slot, bx, by, lx, ly, b)) return false;
+    const FftEngine e(slot);
+    e.upload(b.grid);
+    if (psfFT != nullptr) e.up(e.at(b.psf), psfFT, b.psfBytes, "the cutout spectrum");
+    const std::vector<unsigned char> skip = [&] {  // the rows j >= by: boxConvolve's zero-row spectra
+        std::vector<unsigned char> s(static_cast<std::size_t>(ly), 0);
+        std::fill(s.begin() + by, s.end(), 1);
+        return s;
+    }();
+    e.up(e.at(b.skip), skip.data(), skip.size(), "the box grid's zero rows");
+    const std::size_t nb = static_cast<std::size_t>(bx) * static_cast<std::size_t>(by);
+    const std::size_t spectrum = b.grid.hx * b.grid.ny;
+    const CUdeviceptr work = uses_work(b.grid) ? e.at(b.work) : 0;
+    for (int m = 0; m < count; ++m) {
+        e.up(e.at(b.vin), in[m], sizeof(double) * nb, "a box image");
+        {  // the grid rows j < by: the image's row, then +0
+            CUdeviceptr src = e.at(b.vin), dst = e.at(b.image);
+            int ibx = bx, iby = by, ilx = lx;
+            void* params[] = {&src, &ibx, &iby, &ilx, &dst};
+            const std::size_t n = static_cast<std::size_t>(lx) * static_cast<std::size_t>(by);
+            e.launch(kBoxPad, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        }
+        e.rfft2_half(b.grid, e.at(b.image), e.at(b.F), work, e.at(b.skip));
+        {  // F = vmul(F, Pp)
+            CUdeviceptr f = e.at(b.F), p = e.at(b.psf);
+            long long n = static_cast<long long>(spectrum);
+            void* params[] = {&f, &p, &n};
+            e.launch(kSpectrumMul, (spectrum + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        }
+        e.irfft2_half(b.grid, e.at(b.F), e.at(b.out), work, 0, static_cast<std::size_t>(by));
+        {  // the columns i < bx of the rows j < by
+            CUdeviceptr src = e.at(b.out), dst = e.at(b.vout);
+            int ibx = bx, iby = by, ilx = lx;
+            void* params[] = {&src, &ibx, &iby, &ilx, &dst};
+            e.launch(kBoxCrop, (nb + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+        }
+        e.down(out[m], e.at(b.vout), sizeof(double) * nb, "a box convolution");
+    }
+    e.sync("the residual phase's box convolution");
     return true;
 }
 

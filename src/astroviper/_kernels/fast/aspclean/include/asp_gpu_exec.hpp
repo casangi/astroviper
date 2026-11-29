@@ -4,7 +4,7 @@
 // cleaner, compiled only into _aspclean_dev_ext (src/asp_gpu_exec.cpp). asp_device.hpp includes this header after
 // its replay reasons (the executor throws DeviceFailure); nothing else includes it.
 //  * Pass and Placement: the passes that may run on the device (the setup passes "psf" and "masks"; "noise", "search"
-//    and "scale_update"; later ones add residual_phase, padded_convolve, objective) and, per pass, the least grid
+//    and "scale_update"; "residual_phase"; later ones add padded_convolve, objective) and, per pass, the least grid
 //    pixel count from which a call places it on the device, or the host;
 //  * PassKernels: the stage-2 kernels' CUfunction handles by name expression (gpu/cuda/pocketfft_exact.cu's row and
 //    column engines and its zero-row test, gpu/cuda/asp_exact.cu's pass kernels), the global row kernels' resident
@@ -46,9 +46,10 @@ namespace aspdev {
 // ---------------------------------------------------------------------------
 // The passes and their placement.
 // ---------------------------------------------------------------------------
-enum class Pass : int { kPsf = 0, kMasks = 1, kNoise = 2, kSearch = 3, kScaleUpdate = 4 };
-inline constexpr std::size_t kPassCount = 5;
-inline constexpr std::array<const char*, kPassCount> kPassNames{"psf", "masks", "noise", "search", "scale_update"};
+enum class Pass : int { kPsf = 0, kMasks = 1, kNoise = 2, kSearch = 3, kScaleUpdate = 4, kResidualPhase = 5 };
+inline constexpr std::size_t kPassCount = 6;
+inline constexpr std::array<const char*, kPassCount> kPassNames{"psf",    "masks",        "noise",
+                                                                "search", "scale_update", "residual_phase"};
 inline std::size_t pass_slot_index(Pass p) { return static_cast<std::size_t>(p); }
 // Whether a pass runs on the padded grid (padNx x padNy: "psf", "scale_update"); the others run on the image's.
 inline bool padded_pass(Pass p) { return p == Pass::kPsf || p == Pass::kScaleUpdate; }
@@ -62,10 +63,11 @@ inline int pass_index(const std::string& name) {
 
 // Per pass, the least grid pixel count from which the pass runs on the device (a grid of fewer pixels runs it on the
 // host), or kHost: the host at any size. The grid of "psf" and "scale_update" is the padded one (padNx x padNy),
-// that of the others the image (nx x ny).
+// that of "residual_phase" the scale-0 box's grid (good_fft_size(2 bw - 1) x good_fft_size(2 bh - 1)), that of the others
+// the image (nx x ny).
 struct Placement {
     static constexpr std::int64_t kHost = -1;
-    std::array<std::int64_t, kPassCount> least{kHost, kHost, kHost, kHost, kHost};
+    std::array<std::int64_t, kPassCount> least{kHost, kHost, kHost, kHost, kHost, kHost};
 
     bool device(Pass p, double pixels) const {
         const std::int64_t l = least[pass_slot_index(p)];
@@ -158,13 +160,18 @@ int padded_size(int n);
 struct Stage2Sizes {
     std::size_t model = 0, psfXfr = 0, scaleMasks = 0, arena = 0;
 };
-Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes = 8);
+// boxRows x boxCols: the largest scale-0 box of the planes (residual_phase's grid; 0: the plane).
+Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes = 8,
+                         int boxRows = 0, int boxCols = 0);
+// The box grid of a box of bh x bw pixels: good_fft_size(2 bw - 1) x good_fft_size(2 bh - 1) (residualComponentPhase).
+int box_grid_size(int n);
 
 // The noise samples of a plane at most, per scale: estimateScaleNoise's stride max(1, N / 400000) over N pixels.
 std::size_t noise_samples_bound(std::size_t n);
 
 // Whether the engine supports the grid of `pass` for planes of nx x ny pixels (its row and column plans are FFTPACK
 // with factors of at most 11), with the reason when it does not.
+// (residual_phase: the grid of a box of the whole plane)
 bool pass_grid_supported(Pass pass, int nx, int ny, std::string* reason = nullptr);
 
 // ---------------------------------------------------------------------------
@@ -264,6 +271,15 @@ struct UpdateInputs {
 };
 bool scale_update_fit(const ExecSlot& slot, int nx, int ny, int padNx, int padNy, int elemBytes);
 bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in);
+
+// "residual_phase": residualComponentPhase's boxConvolve (adjoint false) of `count` box images in[m] (bx x by,
+// row-major doubles) with the cutout spectrum psfFT ([ly][lx/2 + 1]) on the box grid lx x ly, evaluated on the box,
+// into out[m]: per image the grid rows j < by (the image's row, then +0), rfft2_half with the rows j >= by taking the
+// zero-row spectrum, the product vmul(F, Pp), irfft2_half of the rows j < by and the columns i < bx. psfFT (null:
+// the one the slot's arena holds from the phase's earlier call) goes up to the head of the arena.
+bool box_fit(const ExecSlot& slot, int bx, int by, int lx, int ly);
+bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const std::complex<double>* psfFT,
+                       const double* const* in, double* const* out, int count);
 
 // ---------------------------------------------------------------------------
 // The executor's own check (the dev module's _exec_check): aspfft::rfft2_half and irfft2_half of a grid on a slot,

@@ -1048,6 +1048,53 @@ private:
         bboxSumSquaresErr_ = 0.0;
         if (device) dev_->lazy_sum();
     }
+
+    // asp=gpu stage 2's "residual_phase" pass (step 3, D-L6b-14): residualComponentPhase's box convolutions on the
+    // plane's slot when the call places them for the box grid (lx ly pixels) and the slot's arena holds them; every
+    // other line of the phase (component() with its tanh, r, the Jacobian's scaling, every sum, the fit) stays the
+    // host's. The phase's cutout spectrum goes up at its first box convolution and stays in the arena for the others
+    // (boxPsfReady_, reset at the phase's start: nothing else uses the arena inside the phase).
+    bool boxPsfReady_ = false;
+    bool deviceBoxConvolve(const cpx* psfFT, int bx, int by, int lx, int ly, const double* const* in,
+                           double* const* out, int count) {
+        const double pixels = static_cast<double>(lx) * static_cast<double>(ly);
+        if (!dev_ || !dev_->places(aspdev::Pass::kResidualPhase, pixels)) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kResidualPhase, pixels);
+        if (!slot || !aspdev::box_fit(*slot, bx, by, lx, ly)) return false;
+        static_assert(sizeof(cpx) == sizeof(std::complex<double>), "the cutout spectrum is complex128");
+        const auto* p = boxPsfReady_ ? nullptr : reinterpret_cast<const std::complex<double>*>(psfFT);
+        if (!aspdev::box_convolve_pass(*slot, bx, by, lx, ly, p, in, out, count))
+            throw aspdev::DeviceFailure("asp device: the box convolution did not run on the slot that holds it");
+        boxPsfReady_ = true;
+        dev_->pass_done(aspdev::Pass::kResidualPhase, t0);
+        return true;
+    }
+
+    // The phase probe (the dev module's _phase_check, tests): setup(), then residualComponentPhase(), its values, and
+    // the residual and the model as the host holds them at the end of a model update.
+public:
+    aspdev::PhaseProbe probePhase() {
+        aspdev::PhaseProbe p;
+        setup();
+        if (noClean_) throw std::invalid_argument("_phase_check: the mask leaves nothing to clean");
+        p.status = residualComponentPhase();
+        p.iterations = iteration_;
+        p.components = timing_.n_residual_components;
+        p.evaluations = timing_.n_residual_fit_evaluations;
+        p.fits = timing_.residual_fits;
+        if (dev_ && dev_->on_device()) dev_->leave();
+        ensureHostModel();
+        const std::size_t bytes = sizeof(T) * static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
+        p.residual.resize(bytes);
+        p.model.resize(bytes);
+        std::memcpy(p.residual.data(), residual_, bytes);
+        std::memcpy(p.model.data(), model_, bytes);
+        if (dev_) p.stats = dev_->stats();
+        return p;
+    }
+
+private:
 #endif
     AspResult timing_;
     std::vector<double> components_;
@@ -1173,6 +1220,9 @@ private:
     // -----------------------------------------------------------------------
     void boxConvolve(const cpx* psfFT, int bx, int by, int lx, int ly, const double* const* in, double* const* out,
                      int count) {
+#if ASP_DEVICE
+        if (deviceBoxConvolve(psfFT, bx, by, lx, ly, in, out, count)) return;  // asp=gpu's "residual_phase" pass
+#endif
         const std::size_t hx = static_cast<std::size_t>(lx) / 2 + 1;
         const std::size_t nrows = static_cast<std::size_t>(count) * by;
         const std::size_t nt = nthreads();
@@ -1392,7 +1442,8 @@ private:
     // The residual-shaped component phase (reference residualComponentPhase).
     int residualComponentPhase() {
 #if ASP_DEVICE
-        ensureHost();  // it reads the residual's box on the host
+        ensureHost();          // it reads the residual's box on the host
+        boxPsfReady_ = false;  // a new cutout spectrum for the device's box convolutions
 #endif
         auto clock = std::chrono::steady_clock::now();
         const Box& box = initScaleMaskBoxes_[0];
@@ -2645,6 +2696,32 @@ template aspdev::UpdateProbe probe_update<float>(float*, float*, const float*, c
 template aspdev::UpdateProbe probe_update<double>(double*, double*, const double*, const double*, int, int,
                                                   const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>,
                                                   const std::vector<std::array<double, 4>>&);
+
+// The phase probe of the dev module's _phase_check (tests; asp_device.hpp): a cleaner with the residual components
+// on (record_components too), the given threshold and budget, then Cleaner::probePhase.
+template <typename T>
+aspdev::PhaseProbe probe_phase(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
+                               const aspdev::ProbeOptions& o, std::shared_ptr<aspdev::DeviceTable> table) {
+    AspOptions options;
+    options.asp_min_mask_coverage = o.minMaskCoverage;
+    options.asp_scale_significance = o.scaleSignificance;
+    options.asp_residual_components = true;
+    options.record_components = true;
+    options.asp_residual_component_positive_only = o.positiveOnly;
+    const deconvolvers::DivergenceControl<double> divergence{-1, 1.0, 1.0};
+    const FftThreads threads{std::max(1, o.threads), nullptr};
+    const bool attached = table != nullptr;
+    aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
+    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
+                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, o.threshold,
+                       o.maxIter, 0.0, o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
+    if (attached) cleaner.attach(&device);
+    return cleaner.probePhase();
+}
+template aspdev::PhaseProbe probe_phase<float>(float*, float*, const float*, const float*, int, int,
+                                               const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>);
+template aspdev::PhaseProbe probe_phase<double>(double*, double*, const double*, const double*, int, int,
+                                                const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>);
 #endif
 template bool needs_reference<float>(Unaligned<float>, Unaligned<float>, Unaligned<float>, Unaligned<float>,
                                       std::size_t, std::size_t, int);
