@@ -81,6 +81,19 @@ at the plane's first entry):
     spectrum, which goes up once per phase); every other line of the phase
     (the components with their tanh, the misfits, the Jacobian's scaling,
     every sum and the fit) stays the host's.
+``"padded_convolve"``
+    The residual-shaped phase's write-back (its components' sum on the padded
+    grid times the padded PSF spectrum, the c2r of the image rows, the residual
+    update) on the residual in the slot, whose host copy is then stale; a
+    measure follows, as after a device scale update. The model's write-back
+    stays the host's.
+``"objective"``
+    The transforms of each evaluation of a fit's objective (the products of the
+    Gaussian's 1-D spectra with the PSF spectrum of its grid, the c2r of the
+    rows and columns the sum reads), whose two outputs come down for the
+    host's sum; the cutout spectra (the host's) go up once per grid into the
+    slot's cache (``cutouts``), the padded one is the ``"psf"`` pass's or the
+    host's.
 
 Each pass is placed per call (:data:`PLACEMENT`, the placement table: per pass
 the least grid pixel count from which it runs on the device, None for the host
@@ -280,7 +293,16 @@ DEFAULT_MIN_PIXELS = 128 * 128
 SOURCE, PRELUDE = "asp_exact", "exact_fp.cuh"
 #: Stage 2's device passes, in the order a plane meets them (DESIGN §6.2: the
 #: setup passes, then the passes on the residual).
-PASSES = ("psf", "masks", "noise", "search", "scale_update", "residual_phase")
+PASSES = (
+    "psf",
+    "masks",
+    "noise",
+    "search",
+    "scale_update",
+    "residual_phase",
+    "padded_convolve",
+    "objective",
+)
 #: The placement table: per pass, the least grid pixel count from which a call
 #: places it on the device (the padded grid of "psf" and "scale_update", the
 #: image of the others), or None for the host at any size. Every pass stays on
@@ -497,7 +519,7 @@ def slot_sizes(
 
 #: The stage-2 buffers of a slot (``aspdev::Stage2Buffers``), allocated only
 #: when a size asks for them.
-STAGE2_BUFFERS = ("model", "psf_xfr", "scale_masks", "arena")
+STAGE2_BUFFERS = ("model", "psf_xfr", "scale_masks", "arena", "cutouts")
 
 
 class Table:
