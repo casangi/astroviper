@@ -24,16 +24,21 @@ entry, which returns it. Small inputs only.
   misaligned arrays (read through aligned copies), the GIL released, and
   concurrent calls on disjoint rows of one vis_data (only the samples that
   the reference writes are written).
-* Path B (engine R) is the reference bit for bit, every word it writes or
+* Path B's engine R is the reference bit for bit, every word it writes or
   keeps: the prototype's 33 cases and an all-zero model (``B_CASES``,
-  importable) at every thread count, with the generic and the AVX2 routines
-  (two subprocesses),
-  misaligned arrays, and the sparse w = 0 model that path S's cost rule
-  leaves to it (D-B2).
+  importable) at every thread count with ``_engine="R"`` (the default engine
+  rule gives the dense mirror-symmetric planes of most of them engine O,
+  which test_dft_fast_o.py checks against the oracle bounds), with the
+  generic and the AVX2 routines (two subprocesses; and in process with the
+  default engine, generic against AVX2), misaligned arrays, and the sparse
+  w = 0 model that path S's cost rule leaves to it (D-B2, engine R by
+  default).
 * Path B is invariant and behaves as path S: bitwise across splits of the
   rows and of the channels into calls, concurrent calls on disjoint rows of
   one vis_data, the GIL released, misaligned arrays, pickled arrays and
-  keyword calls, and the hooked shim's trace naming it.
+  keyword calls, and the hooked shim's trace naming it; each with engine R
+  and the reference's bits (forced, or on planes that the rule gives engine
+  R), and with the default engine as an invariance check.
 * The path of a call: w != 0 in a used row (a single 5e-324 included) takes
   path B, -0.0 is 0 and rows that are not used do not count; a scaled |w| of
   2^51, a NaN frequency or a NaN referenced model value declines.
@@ -44,7 +49,8 @@ entry, which returns it. Small inputs only.
   shim names each call's path.
 * ``decide()`` gives the path that the call then takes on every case of this
   file whose path is known (paths S and B, routing and declined), by position
-  and by name, with the engine of each model plane, and writes nothing.
+  and by name, with the engine of each model plane (path B's by the NumPy
+  rule of test_dft_fast_o.py, engine R for D-B2), and writes nothing.
 """
 
 import functools
@@ -74,6 +80,12 @@ ext = pytest.importorskip(
 )
 fast = impl("dft", "dft_predict", "fast")
 reference = impl("dft", "dft_predict", "ref")
+#: The fast entry with engine R on every plane of path B (the reference's
+#: bits; by default the engine rule gives dense mirror-symmetric planes
+#: engine O).
+fast_r = pytest.importorskip("astroviper._kernels.fast.dft").bind(
+    "dft_predict", _engine="R"
+)
 
 C = 299792458.0
 EPS = 2.0**-53
@@ -158,9 +170,11 @@ def _run(function, call, dtype=np.complex128, threads=4, vis=None):
     return vis
 
 
-def _path(call, dtype=np.complex128, threads=4, vis=None):
+def _path(call, dtype=np.complex128, threads=4, vis=None, **options):
+    """(path, vis) of the extension's call; options: isa, _core, _engine."""
     vis = _vis(call, dtype) if vis is None else vis
-    return ext.dft_predict(*_args(call, vis), processing_function_threads=threads), vis
+    args = _args(call, vis)
+    return ext.dft_predict(*args, processing_function_threads=threads, **options), vis
 
 
 # ---------------------------------------------------------------- the oracle bounds
@@ -978,12 +992,13 @@ def _words(vis):
 @pytest.mark.parametrize("threads", [1, 3, 6, 0, -1, 24])
 @pytest.mark.parametrize("name", B_CASES)
 def test_path_b_is_bitwise_the_reference(name, threads):
-    """Design test 1: every word of vis_data after path B, written or kept
-    (NaN outputs, skipped rows), is the reference binding's for the same
-    arguments and initial vis_data, at any thread count (0 and -1: the
-    hardware's)."""
+    """Design test 1: every word of vis_data after path B's engine R
+    (``_engine="R"``), written or kept (NaN outputs, skipped rows), is the
+    reference binding's for the same arguments and initial vis_data, at any
+    thread count (0 and -1: the hardware's). The default engine on these
+    cases: test_dft_fast_o.py."""
     call = B_CASES[name]()
-    path, vis = _path(call, threads=threads, vis=call["vis_data"].copy())
+    path, vis = _path(call, threads=threads, vis=call["vis_data"].copy(), _engine="R")
     expected = _run(reference, call, threads=threads, vis=call["vis_data"].copy())
     assert path == "B"
     np.testing.assert_array_equal(_words(vis), _words(expected))
@@ -999,15 +1014,17 @@ print(ext.ISA)
 for source in sys.argv[1:]:
     arrays = np.load(source)
     arguments = [arrays[k] for k in names]
-    path = ext.dft_predict(*arguments, processing_function_threads=3)
+    path = ext.dft_predict(*arguments, processing_function_threads=3, _engine="R")
     print(path, hashlib.sha256(arguments[1].tobytes()).hexdigest())
 """
 
 
 def test_path_b_gives_the_same_bits_with_either_instruction_set(run_python, tmp_path):
-    """Design test 2: the digests of path B's results on B_CASES in a
+    """Design test 2: the digests of path B's engine R results on B_CASES in a
     subprocess with the generic routines, and in one with the default (AVX2)
-    routines, are those of the reference's results."""
+    routines, are those of the reference's results; and in process, the
+    default engine (engine O where the rule chooses it) gives the same bits
+    with isa='generic' as with isa='best'."""
     files, expected = [], []
     for name, make in B_CASES.items():
         call = make()
@@ -1015,6 +1032,10 @@ def test_path_b_gives_the_same_bits_with_either_instruction_set(run_python, tmp_
         np.savez(files[-1], **call)
         vis = _run(reference, call, threads=3, vis=call["vis_data"].copy())
         expected.append(f"B {hashlib.sha256(vis.tobytes()).hexdigest()}")
+        best = _path(call, threads=3, vis=call["vis_data"].copy(), isa="best")
+        generic = _path(call, threads=3, vis=call["vis_data"].copy(), isa="generic")
+        assert best[0] == generic[0] == "B"
+        assert best[1].tobytes() == generic[1].tobytes(), name
     results = {}
     for env in ({}, {"ASTROVIPER_KERNELS_ISA": "generic"}):
         isa, *lines = run_python("-c", B_DIGESTS, *files, **env).splitlines()
@@ -1043,17 +1064,34 @@ def _b_split_call():
     )
 
 
-def test_path_b_is_bitwise_across_splits_of_the_rows_and_channels():
+def _same_engines(part, whole):
+    """A part's engines are the whole call's on every plane where it has
+    samples (a plane's engine depends on the plane alone)."""
+    return len(part) == len(whole) and all(
+        p is None or p == w for p, w in zip(part, whole, strict=True)
+    )
+
+
+@pytest.mark.parametrize("engine", ["R", None], ids=["engine_R", "default"])
+def test_path_b_is_bitwise_across_splits_of_the_rows_and_channels(engine):
     """Design test 5: a call split into 3 calls by rows, or into 3 by
-    channels, writes the single call's bits, which are the reference's; each
-    part takes path B, as decide() says beforehand. A part whose used rows all
-    have w = 0 takes path S instead, and decide() says so too."""
+    channels, writes the single call's bits, which are the reference's with
+    engine R (``_engine="R"``); each part takes path B, as decide() says
+    beforehand, with the call's engine on each of its planes (also by
+    default, where the rule gives these planes engine O). A part whose used
+    rows all have w = 0 takes path S instead, and decide() says so too."""
     call = _b_split_call()
     initial = call["vis_data"]
-    path, expected = _path(call, threads=3, vis=initial.copy())
+    options = {"_engine": engine} if engine else {}
+    path, expected = _path(call, threads=3, vis=initial.copy(), **options)
     assert path == "B"
-    reference_vis = _run(reference, call, threads=3, vis=initial.copy())
-    np.testing.assert_array_equal(_words(expected), _words(reference_vis))
+    whole = ext.decide(*_args(call, initial), **options)[1]
+    if engine == "R":
+        reference_vis = _run(reference, call, threads=3, vis=initial.copy())
+        np.testing.assert_array_equal(_words(expected), _words(reference_vis))
+        assert set(whole) - {None} == {"R"}
+    else:
+        assert "O" in whole
     by_rows = initial.copy()
     for times, baselines in [
         (slice(0, 1), slice(None)),
@@ -1066,8 +1104,9 @@ def test_path_b_is_bitwise_across_splits_of_the_rows_and_channels():
             time_map=call["time_map"][times],
         )
         vis = np.ascontiguousarray(initial[times, baselines])
-        assert ext.decide(*_args(part, vis))[0] == "B"
-        assert _path(part, threads=2, vis=vis)[0] == "B"
+        decision = ext.decide(*_args(part, vis), **options)
+        assert decision[0] == "B" and _same_engines(decision[1], whole)
+        assert _path(part, threads=2, vis=vis, **options)[0] == "B"
         by_rows[times, baselines] = vis
     assert by_rows.tobytes() == expected.tobytes()
     by_channels = initial.copy()
@@ -1078,8 +1117,9 @@ def test_path_b_is_bitwise_across_splits_of_the_rows_and_channels():
             frequency_map=call["frequency_map"][channels],
         )
         vis = np.ascontiguousarray(initial[:, :, channels])
-        assert ext.decide(*_args(part, vis))[0] == "B"
-        assert _path(part, threads=2, vis=vis)[0] == "B"
+        decision = ext.decide(*_args(part, vis), **options)
+        assert decision[0] == "B" and _same_engines(decision[1], whole)
+        assert _path(part, threads=2, vis=vis, **options)[0] == "B"
         by_channels[:, :, channels] = vis
     assert by_channels.tobytes() == expected.tobytes()
     w_zero = dict(
@@ -1088,7 +1128,7 @@ def test_path_b_is_bitwise_across_splits_of_the_rows_and_channels():
         time_map=call["time_map"][:1],
     )
     assert not w_zero["uvw"][..., 2].any()
-    assert ext.decide(*_args(w_zero, _vis(w_zero)))[0] == "S"
+    assert ext.decide(*_args(w_zero, _vis(w_zero)), **options)[0] == "S"
 
 
 def test_concurrent_path_b_calls_on_disjoint_rows_keep_each_others_samples():
@@ -1151,6 +1191,7 @@ def test_the_gil_is_released_during_path_b():
     assert during and done.is_set() and paths == ["B"]
 
 
+@pytest.mark.parametrize("engine", ["R", None], ids=["engine_R", "default"])
 @pytest.mark.parametrize(
     "name",
     [
@@ -1162,38 +1203,50 @@ def test_the_gil_is_released_during_path_b():
         "skipped_rows",
     ],
 )
-def test_misaligned_arrays_take_path_b_with_the_aligned_bits(name):
+def test_misaligned_arrays_take_path_b_with_the_aligned_bits(name, engine):
     """Design test 5: the model, uvw, vis_data and every other array one byte
     off their alignment (offset-1 buffers) decide as the aligned call does and
-    give its bits, which test 1 compares with the reference's."""
+    give its bits, which test 1 compares with the reference's for engine R
+    (``_engine="R"``); with the default engine (engine O on these planes) the
+    same, as an invariance check."""
     call = B_CASES[name]()
-    path, expected = _path(call, threads=3, vis=call["vis_data"].copy())
+    options = {"_engine": engine} if engine else {}
+    path, expected = _path(call, threads=3, vis=call["vis_data"].copy(), **options)
     assert path == "B"
     misaligned = {k: _misaligned(v) for k, v in call.items()}
     args = [misaligned[k] for k in PARAMETERS]
-    decision = ext.decide(*[call[k] for k in PARAMETERS])
-    assert decision[0] == "B" and ext.decide(*args) == decision
-    assert ext.dft_predict(*args, processing_function_threads=3) == "B"
+    decision = ext.decide(*[call[k] for k in PARAMETERS], **options)
+    assert decision[0] == "B" and ext.decide(*args, **options) == decision
+    assert set(decision[1]) - {None} == ({"R"} if engine else {"O"})
+    assert ext.dft_predict(*args, processing_function_threads=3, **options) == "B"
     assert misaligned["vis_data"].tobytes() == expected.tobytes()
 
 
-def test_pickled_arrays_and_keyword_calls_take_path_b():
-    """Design test 5, as for path S, with the reference's bits."""
+@pytest.mark.parametrize("engine", ["R", None], ids=["engine_R", "default"])
+def test_pickled_arrays_and_keyword_calls_take_path_b(engine):
+    """Design test 5, as for path S: with engine R (``_engine="R"``) the
+    reference's bits; with the default engine (engine O on these planes) the
+    bits of the plain positional call."""
     call = B_CASES["planes_and_maps"]()
     initial = call["vis_data"]
-    expected = _run(reference, call, vis=initial.copy())
+    options = {"_engine": engine} if engine else {}
+    if engine == "R":
+        expected = _run(reference, call, vis=initial.copy())
+    else:
+        expected = _path(call, vis=initial.copy())[1]
+        assert "O" in ext.decide(*_args(call, initial))[1]
     pickled = pickle.loads(pickle.dumps(_args(call, initial.copy())))
-    assert ext.decide(*pickled)[0] == "B"
-    assert ext.dft_predict(*pickled) == "B"
+    assert ext.decide(*pickled, **options)[0] == "B"
+    assert ext.dft_predict(*pickled, **options) == "B"
     assert pickled[1].tobytes() == expected.tobytes()
     arguments = dict(zip(PARAMETERS, _args(call, initial.copy()), strict=True))
     named = dict(reversed(arguments.items())) | {"processing_function_threads": 3}
-    assert ext.decide(**named)[0] == "B"
-    assert ext.dft_predict(**named) == "B"
+    assert ext.decide(**named, **options)[0] == "B"
+    assert ext.dft_predict(**named, **options) == "B"
     assert arguments["vis_data"].tobytes() == expected.tobytes()
     vis = initial.copy()
     mixed = (call["model"], vis, call["uvw"])
-    rest = {k: call[k] for k in PARAMETERS[3:7]}
+    rest = {k: call[k] for k in PARAMETERS[3:7]} | options
     assert ext.decide(*mixed, m=call["m"], l=call["l"], **rest)[0] == "B"
     assert ext.dft_predict(*mixed, m=call["m"], l=call["l"], **rest) == "B"
     assert vis.tobytes() == expected.tobytes()
@@ -1210,17 +1263,29 @@ for source, target in zip(sys.argv[1::2], sys.argv[2::2]):
     shim.dft_predict(*arguments, processing_function_threads=2)
     np.save(target, arguments[1])
 """
+#: The hooked shim's calls (it has no engine option): name -> (factory, the
+#: engines that decide names, whether their bits are the reference's).
+SHIM_CALLS = {
+    "sparse_95": (B_CASES["sparse_95"], {"R"}, True),
+    "sparse_99_9": (B_CASES["sparse_99_9"], {"R"}, True),
+    "d_b2": (lambda: _d_b2_call() | {"vis_data": _vis(_d_b2_call())}, {"R"}, True),
+    "planes_and_maps": (B_CASES["planes_and_maps"], {"O"}, False),
+    "nan_outputs": (B_CASES["nan_outputs"], {"O"}, False),
+}
 
 
 def test_the_hooked_shim_runs_path_b_with_the_reference_bits(run_python, tmp_path):
     """Design test 5: with ASTROVIPER_KERNELS=dft=fast, the hooked shim's calls
     with w != 0 and its D-B2 call (w = 0, a sparse model) each leave a trace
-    line naming path B, and write the reference's bits."""
-    calls = {name: B_CASES[name]() for name in ("planes_and_maps", "nan_outputs")}
-    calls["d_b2"] = _d_b2_call()
-    calls["d_b2"]["vis_data"] = _vis(calls["d_b2"])
+    line naming path B; those whose planes the engine rule gives engine R
+    (sparse models, D-B2) write the reference's bits, and those whose planes
+    it gives engine O write the extension's bits of the same call (an
+    invariance check across processes)."""
+    calls = {name: make() for name, (make, _, _) in SHIM_CALLS.items()}
     files = []
     for name, call in calls.items():
+        engines = set(ext.decide(*_args(call, call["vis_data"].copy()))[1]) - {None}
+        assert engines == SHIM_CALLS[name][1], name
         np.savez(tmp_path / f"{name}.npz", **call)
         files += [str(tmp_path / f"{name}.npz"), str(tmp_path / f"{name}.npy")]
     trace = tmp_path / "trace"
@@ -1237,7 +1302,11 @@ def test_the_hooked_shim_runs_path_b_with_the_reference_bits(run_python, tmp_pat
         ("dft", "fast", "B", None)
     ] * len(calls)
     for name, call in calls.items():
-        expected = _run(reference, call, threads=2, vis=call["vis_data"].copy())
+        initial = call["vis_data"].copy()
+        if SHIM_CALLS[name][2]:
+            expected = _run(reference, call, threads=2, vis=initial)
+        else:
+            expected = _path(call, threads=2, vis=initial)[1]
         assert np.load(tmp_path / f"{name}.npy").tobytes() == expected.tobytes(), name
 
 
@@ -1401,18 +1470,20 @@ def test_the_path_of_a_call(name):
     """Design test 4 (its D-B2 case is
     test_the_cost_rule_sends_a_sparse_model_to_path_b): a w != 0 in a used row,
     a single 5e-324 included, takes path B, which writes the reference's bits
-    (nothing, without channels); -0.0 is 0, and a w != 0 in a row that is not
-    used (a NaN u) does not count; a scaled |w| of 2^51 (not one below it), a
-    NaN frequency and a NaN referenced model value decline with nothing
-    written, so that the reference runs."""
+    with engine R (nothing, without channels; the default engine rule gives
+    this dense centred plane engine O); -0.0 is 0, and a w != 0 in a row
+    that is not used (a NaN u) does not count; a scaled |w| of 2^51 (not one
+    below it), a NaN frequency and a NaN referenced model value decline with
+    nothing written, so that the reference runs."""
     make, expected = ROUTING[name]
     args, kwargs = make()
     before = [a.tobytes() for a in args if isinstance(a, np.ndarray)]
     assert ext.dft_predict(*args, **kwargs) == expected
-    if expected == "declined":
+    if expected == "declined":  # nothing written; the reference's outcome
         assert [a.tobytes() for a in args if isinstance(a, np.ndarray)] == before
-    if expected != "S":  # path B's outcome is the reference's too
         assert _outcome(fast, make) == _outcome(reference, make)
+    if expected != "S":  # path B's engine R gives the reference's outcome too
+        assert _outcome(fast_r, make) == _outcome(reference, make)
 
 
 def test_an_unencodable_keyword_is_the_reference(run_python):
@@ -1513,7 +1584,8 @@ def _misaligned(array):
 def test_misaligned_arrays_take_paths_s_and_b_through_aligned_copies():
     """Every array of the call misaligned: path S reads aligned copies and
     writes vis_data in place, with the bits of the aligned call (NaN values
-    kept); with a w != 0, path B does the same, and the aligned call's bits are
+    kept); with a w != 0, path B does the same, with engine R (``_engine="R"``)
+    and with the default engine, and the aligned call's bits with engine R are
     the reference's. (The reference reads a misaligned array in place, which
     is undefined behaviour: it is called on the aligned arrays only.)"""
     call = _invariance_call()
@@ -1528,12 +1600,15 @@ def test_misaligned_arrays_take_paths_s_and_b_through_aligned_copies():
     )
     assert vis.tobytes() == expected.tobytes()
     call["uvw"][0, 3, 2] = misaligned["uvw"][0, 3, 2] = 0.5
-    path, expected = _path(call, vis=initial.copy())
-    assert path == "B"
-    assert expected.tobytes() == _run(reference, call, vis=initial.copy()).tobytes()
-    vis = _misaligned(initial)
-    assert ext.dft_predict(*_args(misaligned, vis)) == "B"
-    assert vis.tobytes() == expected.tobytes()
+    reference_vis = _run(reference, call, vis=initial.copy())
+    for options in ({"_engine": "R"}, {}):
+        path, expected = _path(call, vis=initial.copy(), **options)
+        assert path == "B"
+        if options:
+            assert expected.tobytes() == reference_vis.tobytes()
+        vis = _misaligned(initial)
+        assert ext.dft_predict(*_args(misaligned, vis), **options) == "B"
+        assert vis.tobytes() == expected.tobytes()
 
 
 def test_w_minus_zero_counts_as_zero():
@@ -1696,18 +1771,23 @@ def _by_name(args, kwargs):
 
 def _engines(arguments, path):
     """The engines of a call (its arguments by name) that takes ``path``: per
-    model plane, a_time * m_chan + a_chan, "S" (path S) or "R" (path B) where
-    the plane has samples (a used row of its model time and a channel of its
-    model channel), else None; () for a declined call."""
+    model plane, a_time * m_chan + a_chan, None where the plane has no samples
+    (no used row of its model time or no channel of its model channel), else
+    "S" (path S) or, for path B, the engine of the NumPy rule of
+    test_dft_fast_o.py (its ``_route``: engine R for every plane of a D-B2
+    call, else the rule's engine of the plane); () for a declined call."""
     if path == "declined":
         return ()
+    if path == "B":
+        from tests.unit.kernels.test_dft_fast_o import _route
+
+        return _route(arguments)
     m_time, m_chan = arguments["model"].shape[:2]
     used = np.isfinite(arguments["uvw"]).all(axis=2).any(axis=1)
     times = set(arguments["time_map"][used].tolist())
     channels = set(arguments["frequency_map"].tolist())
-    engine = {"S": "S", "B": "R"}[path]
     return tuple(
-        engine if t in times and c in channels else None
+        "S" if t in times and c in channels else None
         for t in range(m_time)
         for c in range(m_chan)
     )
@@ -1738,8 +1818,9 @@ def test_decide_gives_the_path_that_the_call_takes(name):
 def test_decide_names_the_engine_of_each_model_plane():
     """engines[a_time * m_chan + a_chan] of a 2 x 3 model: model time 1 has
     only rows that are not used (a NaN u) and model channel 1 no channel, so
-    their planes have no samples (None); the others are path S's, and engine
-    R's once a used row has w != 0. A read-only vis_data declines."""
+    their planes have no samples (None); the others are path S's, and path
+    B's once a used row has w != 0, with the NumPy rule's engine of each
+    (engine R on these small planes). A read-only vis_data declines."""
     call = _call(
         _sky(30, (2, 3, 2, 12, 10)),
         n_time=3,
@@ -1752,8 +1833,10 @@ def test_decide_names_the_engine_of_each_model_plane():
     assert ext.decide(*_args(call, vis)) == ("S", ("S", None, "S", None, None, None))
     call["uvw"][2, 5, 2] = 0.25
     assert ext.decide(*_args(call, vis)) == ("B", ("R", None, "R", None, None, None))
+    assert _engines(call, "B") == ("R", None, "R", None, None, None)
     call["uvw"][1, 0] = [0.0, 0.0, 1.0]  # a used row of model time 1
     assert ext.decide(*_args(call, vis)) == ("B", ("R", None, "R", "R", None, "R"))
+    assert _engines(call, "B") == ("R", None, "R", "R", None, "R")
     assert not vis.any()
     vis.setflags(write=False)
     assert ext.decide(*_args(call, vis)) == ("declined", ())
