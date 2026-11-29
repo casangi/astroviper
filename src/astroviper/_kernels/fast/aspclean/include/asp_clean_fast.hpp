@@ -113,9 +113,10 @@ struct CertifiedStats {
     std::atomic<std::int64_t> snapshots{0};          // replay snapshots taken
     std::atomic<std::int64_t> box_passes{0};         // box passes made
     std::atomic<std::int64_t> cached_searches{0};    // scale-0 searches served by a box pass
-    std::atomic<std::int64_t> restores{0};           // serial loops run again to make the sums exact
+    std::atomic<std::int64_t> restores{0};           // serial loops run again to make the sums exact (all)
     std::atomic<std::int64_t> inexact_decisions{0};  // divergence decisions on a box pass's sum
-    std::atomic<std::int64_t> resolved{0};           // of them, decided on the serial sum instead
+    std::atomic<std::int64_t> resolved{0};           // of them, sent to the serial sum, once it is made (some replay)
+    std::atomic<std::int64_t> resolve_restores{0};   // of the restores, those made for them (one each)
     std::atomic<std::int64_t> replays{0};            // planes run again without the box pass
 };
 

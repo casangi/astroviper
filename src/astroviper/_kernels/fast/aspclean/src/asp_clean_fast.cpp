@@ -1817,11 +1817,12 @@ private:
 
     // Both sums made the reference's again: its serial loop on the residual the box pass read (nothing has written
     // it since: the callers below are the search of the same iteration and the next iteration's divergence test).
-    // The peak and peakSigned_ it sets are the box pass's (Lemma L1).
-    void restoreSums() {
-        if (!sumsPending_) return;
+    // The peak and peakSigned_ it sets are the box pass's (Lemma L1). Returns whether it ran (sums were pending).
+    bool restoreSums() {
+        if (!sumsPending_) return false;
         static_cast<void>(peakResidualMasked());
         count(&CertifiedStats::restores);
+        return true;
     }
 
     // The scale-0 search of searchScales from the box pass of this iteration (one use; Lemma L1 makes it
@@ -1855,8 +1856,9 @@ private:
             } catch (const aspdev::Uncertain&) {
             }
         }
-        restoreSums();
-        count(&CertifiedStats::resolved);
+        // A box pass's sum is pending here (only the serial loop clears sumRadius_), so this makes it the serial sum.
+        if (restoreSums()) count(&CertifiedStats::resolve_restores);
+        if (sumRadius_ == 0.0) count(&CertifiedStats::resolved);
         if (replay) throw aspdev::Uncertain("asp=fast: a replay forced by the test option _force (replay_at)");
         return stopTest_.check_divergence(peak, aspdev::Sum{sumSquares_, 0.0}, divergence_);
     }

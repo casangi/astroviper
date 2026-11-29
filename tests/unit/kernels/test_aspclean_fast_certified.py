@@ -61,6 +61,7 @@ STATS = (
     "restores",
     "inexact_decisions",
     "resolved",
+    "resolve_restores",
     "replays",
 )
 
@@ -449,8 +450,11 @@ def test_misaligned_arrays_are_the_references():
 # ---------------------------------------------------------------- T7u
 def test_every_open_decision_takes_the_serial_sum():
     """T7u: with every radius x 1e12 each decision on a box pass's sum is
-    open; the serial sum of the unchanged residual decides it, so the lowest
-    sum stays exact and no plane replays (production's divergence test)."""
+    open; the serial loop runs again on the unchanged residual (one restore
+    each, counted apart from the restores at run ends) and its sum decides,
+    so the lowest sum stays exact and no plane replays (production's
+    divergence test). A decision that took the box pass's sum as exact would
+    decide alike here, so only the counts show the restore."""
     inputs, fused = _scene(128, "disk", 120, seed=0)
     _, counts = _check(
         inputs,
@@ -458,7 +462,10 @@ def test_every_open_decision_takes_the_serial_sum():
         **(PRODUCTION | {"asp_fused_threshold": fused}),
     )
     assert counts["inexact_decisions"] > 0, counts
-    assert counts["resolved"] == counts["inexact_decisions"], counts
+    assert (
+        counts["resolve_restores"] == counts["resolved"] == counts["inexact_decisions"]
+    ), counts
+    assert counts["restores"] >= counts["resolve_restores"], counts
     assert counts["replays"] == 0, counts
 
 
@@ -472,6 +479,7 @@ def test_a_forced_replay_is_the_references(k):
         inputs, force={"replay_at": k}, **(PRODUCTION | {"asp_fused_threshold": fused})
     )
     assert counts["snapshots"] == 1 and counts["replays"] == 1, counts
+    assert counts["resolve_restores"] == counts["resolved"] == 1, counts
 
 
 def test_a_replay_after_a_run_end_and_with_the_test_off():
@@ -484,9 +492,11 @@ def test_a_replay_after_a_run_end_and_with_the_test_off():
     assert counts["restores"] >= 1 and late > 60, counts
     _, counts = _check(inputs, force={"replay_at": late - 3}, **options)
     assert counts["replays"] == 1, counts
+    assert counts["resolve_restores"] == counts["resolved"] == 1, counts
     off = KERNEL | {"asp_fused_threshold": fused, "max_iter_divergence": -1}
     _, counts = _check(inputs, force={"replay_at": 5}, **off)
     assert counts["snapshots"] == 1 and counts["replays"] == 1, counts
+    assert counts["resolve_restores"] == counts["resolved"] == 1, counts
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64], ids=["float32", "float64"])
@@ -501,6 +511,7 @@ def test_replays_in_a_cube_are_the_references(dtype):
         **(fast_suite.CORAL | {"asp_fused_threshold": fused}),
     )
     assert counts["replays"] == 3 and counts["snapshots"] == 3, counts
+    assert counts["resolve_restores"] == counts["resolved"] == 3, counts
 
 
 @pytest.mark.parametrize("scale, replays", [(1e4, 0), (1e6, 0), (1e8, 1)])
@@ -522,6 +533,7 @@ def test_wide_radii_with_a_factor_of_one_are_the_references(scale, replays):
     # radius): the natural path to a replay, which production never takes (NOTES_u1)
     assert counts["replays"] == replays, counts
     assert (counts["resolved"] > 0) == (replays > 0), counts
+    assert counts["resolve_restores"] == counts["resolved"], counts
 
 
 @pytest.mark.parametrize(
@@ -858,9 +870,13 @@ def test_the_lane_changed_no_device_code():
 
 
 def test_only_the_fast_module_has_the_test_entries():
-    """The private entries are the fast module's; the dev module (asp=gpu's
-    host side, where the box pass never runs) has neither."""
+    """The private entries are the fast module's, and ``_with_force``'s counts
+    are ``STATS``; the dev module (asp=gpu's host side, where the box pass
+    never runs) has neither entry."""
     assert callable(ext._with_force) and callable(ext._pass_check)
+    inputs, _ = _scene(64, "ones", 10)
+    _, stats = _forced({}, "clean", inputs, 1, KERNEL)
+    assert tuple(stats) == STATS, stats
     try:
         from astroviper._kernels.fast.aspclean import _aspclean_dev_ext as dev
     except ImportError:

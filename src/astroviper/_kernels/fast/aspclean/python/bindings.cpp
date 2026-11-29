@@ -1272,6 +1272,7 @@ inline py::tuple with_force(const py::module_& m, const py::dict& force, const s
     stats["restores"] = s.restores.load();
     stats["inexact_decisions"] = s.inexact_decisions.load();
     stats["resolved"] = s.resolved.load();
+    stats["resolve_restores"] = s.resolve_restores.load();
     stats["replays"] = s.replays.load();
     return py::make_tuple(result, stats);
 }
