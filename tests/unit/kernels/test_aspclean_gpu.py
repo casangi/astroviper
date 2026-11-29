@@ -957,6 +957,28 @@ def _d2(ny, nx, passes, blocks, shared, itemsize=8, box=None):
         phase = grid + 2 * _take(16 * hx * ly) + 2 * _take(8 * lx * bh) + _take(ly)
         phase += (_take(16 * hx * ly) if uses_work else 0) + 2 * _take(8 * bh * bw)
         arena = max(arena, phase)
+    if "padded_convolve" in passes or "objective" in passes:
+        px, py = gpu_asp.dev()._stage2_sizes(np.float64, ny, nx)["grids"]["psf"][::-1]
+        hp = px // 2 + 1
+        sizes["psf_xfr"] = 16 * hp * py
+    if "padded_convolve" in passes:
+        # the write-back: the padded grid's both directions, the grid image (ny rows of px), F, the work spectrum,
+        # the inverse's rows (ny of px), the flags, acc (the box's pixels)
+        bh, bw = box or (ny, nx)
+        grid, uses_work = _grid_arena(px, py, True, True, py, blocks, shared)
+        padded = grid + 2 * _take(8 * px * ny) + _take(16 * hp * py) + _take(py)
+        padded += (_take(16 * hp * py) if uses_work else 0) + _take(8 * bh * bw)
+        arena = max(arena, padded)
+    if "objective" in passes:
+        # the padded branch's evaluation, the largest: the backward plans (c2r ny lines), SA and SD, the work
+        # spectrum, the inverse's rows (ny of px), Gx, Hx, Gy, Hy, CA and CD (the image's ny x nx at most); and the
+        # cutout spectra's cache 16 hp py
+        grid, uses_work = _grid_arena(px, py, False, True, ny, blocks, shared)
+        objective = grid + 2 * _take(16 * hp * py) + _take(8 * px * ny)
+        objective += (_take(16 * hp * py) if uses_work else 0) + 2 * _take(16 * hp)
+        objective += 2 * _take(16 * py) + 2 * _take(8 * ny * nx)
+        sizes["cutouts"] = 16 * hp * py
+        arena = max(arena, objective)
     if arena:
         sizes["arena"] = arena
     return sizes
@@ -1889,6 +1911,8 @@ PLACES = {
     "search": {"search"},
     "scale_update": {"scale_update"},
     "residual_phase": {"residual_phase"},
+    "padded_convolve": {"padded_convolve"},
+    "objective": {"objective"},
     "all": set(gpu_asp.PASSES),
 }
 
@@ -1920,16 +1944,16 @@ def _lazy_scene(n, base):
     return inputs, options
 
 
-#: The passes of each kind of scene (measured: dev probe scene_passes.py at
-#: "all"): every plane runs the setup passes and searches of every scale; the
-#: residual components estimate the noise and run the residual-shaped phase's
-#: box convolutions; a call with a
-#: scale component updates on the padded grid.
-SETUP = frozenset({"psf", "masks", "search"})
+#: The passes of each kind of scene (measured: dev probes scene_passes.py and
+#: cube_passes.py at "all"): every plane runs the setup passes, searches of
+#: every scale and the fits' objective; the residual components estimate the
+#: noise, run the residual-shaped phase's box convolutions and its write-back;
+#: a call with a scale component updates on the padded grid.
+SETUP = frozenset({"psf", "masks", "search", "objective"})
 SCALE = SETUP | {"scale_update"}
-#: The residual components (production's and coral's): the noise and the box
-#: convolutions of the residual-shaped phase.
-RESIDUAL = frozenset({"noise", "residual_phase"})
+#: The residual components (production's and coral's): the noise, the box
+#: convolutions of the residual-shaped phase and its write-back.
+RESIDUAL = frozenset({"noise", "residual_phase", "padded_convolve"})
 #: name -> (the call's inputs and options, its thread counts, whether its
 #: planes run device steps, the passes its planes run): L5's T6 scenes (point
 #: skies with long Hogbom runs) and the fast suite's (two boxes, a taper, holes
@@ -2020,7 +2044,7 @@ def _assert_passes(runs, place, exercises=frozenset(gpu_asp.PASSES)):
 @pytest.mark.parametrize("place", list(PLACES))
 @pytest.mark.parametrize("scene", list(PLACE_SCENES))
 def test_whole_calls_at_each_place(gpu, scene, place):
-    """T16-T17 (steps 1 and 2): asp=gpu's whole call at each place of the
+    """T16-T17 (steps 1-4): asp=gpu's whole call at each place of the
     stage-2 passes gives the reference's and asp=fast's bytes (the digests of
     the residual, the model and every value of the result), at 1 to 6
     threads; the passes placed that the scene runs ran on the device

@@ -160,12 +160,13 @@ def test_place_must_be_a_str(value, kind):
 
 
 @pytest.mark.parametrize(
-    "value", ["gpu", "Psf", "", "psf,masks", "objective", " host", "scale-update"]
+    "value", ["gpu", "Psf", "", "psf,masks", "model_sum", " host", "scale-update"]
 )
 def test_place_must_be_known(value):
     message = (
         f"_place={value!r}: expected 'auto' (the placement table), 'host', 'all' "
-        "or a pass: psf, masks, noise, search, scale_update, residual_phase"
+        "or a pass: psf, masks, noise, search, scale_update, residual_phase, "
+        "padded_convolve, objective"
     )
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         gpu_asp.bind("clean_cube", _place=value)
@@ -194,7 +195,7 @@ def test_bind_imports_neither_cupy_nor_the_host_module():
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout.splitlines()[-1]) == [
         ["ValueError", "TypeError", "ValueError"],
-        [True] * 6,
+        [True] * 8,
         [],
     ]
 
@@ -203,7 +204,16 @@ def test_the_placement_table():
     """Every pass stays on the host by the table until the benchmarks set it
     (D-L6b-1); "host" places none, "all" every pass from 0 pixels, a pass only
     that one."""
-    passes = ("psf", "masks", "noise", "search", "scale_update", "residual_phase")
+    passes = gpu_asp.PASSES
+    assert passes[:6] == (
+        "psf",
+        "masks",
+        "noise",
+        "search",
+        "scale_update",
+        "residual_phase",
+    )
+    assert passes[6:] == ("padded_convolve", "objective")
     assert gpu_asp.PASSES == passes
     assert gpu_asp.PLACEMENT == dict.fromkeys(passes)
     assert gpu_asp._placement("auto") == {}
@@ -231,6 +241,10 @@ def test_the_pass_kernels():
         "asp_box_pad<double>",
         "asp_spectrum_mul<double>",
         "asp_box_crop<double>",
+        "asp_box_place<double>",
+        "asp_residual_sub<float>",
+        "asp_residual_sub<double>",
+        "asp_objective_spectra<double>",
     ]
 
 
@@ -248,9 +262,13 @@ def test_the_pass_grids():
         "search": image,
         "scale_update": padded,
         "residual_phase": (4050, 128),  # good_fft_size(4033), good_fft_size(127)
+        "padded_convolve": padded,
+        "objective": padded,  # its largest grid, the padded branch's
     }
     on_image = {"masks": False, "noise": False, "search": False}
-    good = {"psf": True, "scale_update": True, "residual_phase": True}
+    good = dict.fromkeys(
+        ("psf", "scale_update", "residual_phase", "padded_convolve", "objective"), True
+    )
     assert r["supported"] == good | on_image
     for p in on_image:
         assert "column length 2017" in r["reasons"][p]
@@ -264,8 +282,8 @@ def test_the_pass_grids():
 
 
 def test_the_stage2_sizes_refuse_unknown_passes():
-    with pytest.raises(ValueError, match="^_stage2_sizes: no pass 'objective'"):
-        dev._stage2_sizes(np.float64, 8, 8, ["objective"])
+    with pytest.raises(ValueError, match="^_stage2_sizes: no pass 'model_sum'"):
+        dev._stage2_sizes(np.float64, 8, 8, ["model_sum"])
     with pytest.raises(ValueError, match="float32 or float64"):
         dev._stage2_sizes(np.int32, 8, 8, ["psf"])
 
@@ -296,7 +314,8 @@ def test_the_pass_kernels_are_exact(arch):
         gpu_asp.SOURCE, gpu_asp.names(np.float64), arch, prelude=gpu_asp.PRELUDE
     )
     stage2 = ("asp_pad_psf", "asp_scale_", "asp_widen", "asp_row_extrema", "asp_gather")
-    stage2 += ("asp_update_product", "asp_box_", "asp_spectrum_mul")
+    stage2 += ("asp_update_product", "asp_box_", "asp_spectrum_mul", "asp_residual_sub")
+    stage2 += ("asp_objective_spectra",)
     assert not [m for m in _entries(step) if any(s in m for s in stage2)]
     for expression in names:
         name, _, of = expression.partition("<")
@@ -312,7 +331,8 @@ def test_the_pass_kernels_are_exact(arch):
         ops = {".".join(op) for op in ptx_audit.float_ops(text)}
         if name == "asp_scale_threshold":
             assert "div.rn.f64" in ops
-        if name in ("asp_scale_product", "asp_update_product", "asp_spectrum_mul"):
+        products = ("asp_scale_product", "asp_update_product", "asp_spectrum_mul")
+        if name in (*products, "asp_objective_spectra"):
             assert {"mul.rn.f64", "add.rn.f64", "sub.rn.f64"} <= ops
         if name in (
             "asp_pad_psf",
@@ -329,6 +349,12 @@ def test_the_pass_kernels_are_exact(arch):
         if name == "asp_scale_apply":
             assert {"mul.rn.f64", "sub.rn.f64"} <= ops
             assert ("add.rn.f32" if f32 else "add.rn.f64") in ops
+            if f32:
+                assert {op for op in ops if op.startswith("cvt")} == set(cvt)
+        if name == "asp_residual_sub":
+            assert "sub.rn.f64" in ops and not {
+                op for op in ops if op.startswith("mul")
+            }
             if f32:
                 assert {op for op in ops if op.startswith("cvt")} == set(cvt)
 
@@ -675,11 +701,13 @@ def test_t16_a_mask_below_the_search_threshold_has_no_masks(attached):
 
 def test_t16_a_grid_off_the_engine_keeps_masks_on_the_host(attached, record):
     """2017 rows (a prime): the image grid takes Bluestein, so masks stays on
-    the host; the padded grid (3072 x 96) is 11-smooth, so psf runs."""
+    the host; the padded grid (3072 x 96) is 11-smooth, so psf runs, and so
+    does the objective of the setup's fit (its cutout grids are 11-smooth)."""
     residual, psf = _plane_inputs(2017, 64, np.float64, 68)
     r = dev._pass_check("all", residual, psf, None, SCALES[3])
     device = r["device"]
-    assert device["passes"] == {"psf": 1}
+    passes = dict(device["passes"])
+    assert passes.pop("objective") > 0 and passes == {"psf": 1}
     assert device["psf_device"] and not device["masks_device"]
     _check_arms(r, record)
 
@@ -994,6 +1022,107 @@ def test_t16_the_residual_phase_is_the_hosts(attached, name, place, dtype, recor
     assert differing == 0
 
 
+# ---------------------------------------------------------------- T16 "padded_convolve"
+def _phase_inputs(name, dtype):
+    inputs = fast_suite._scene(name)
+    if dtype is np.float32:
+        inputs = fast_suite._float32(inputs)
+    mask = inputs["mask"] if inputs["mask"].size else None
+    options = {
+        "threshold_per_cycle": float(inputs["threshold_per_cycle"]),
+        "max_iter_per_cycle_updated": int(inputs["max_iter_per_cycle_updated"]),
+        "asp_scale_significance": True,
+        "asp_residual_component_positive_only": True,
+    }
+    return inputs["residual"], inputs["psf"], mask, options
+
+
+WRITE_BACK_PLACES = {
+    "padded_convolve": "padded_convolve",
+    "phase_write_back": ["residual_phase", "padded_convolve"],
+    "all": "all",
+}
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize("place", list(WRITE_BACK_PLACES))
+@pytest.mark.parametrize("name", PHASE_SCENES)
+def test_t16_the_write_back_is_the_hosts(attached, name, place, dtype, record):
+    """T16 padded convolve: the residual phase's write-back on the device (its
+    components' sum on the padded grid times the padded PSF spectrum, the c2r
+    of the image rows, the residual update), then the device's measure: the
+    residual and the model, the phase's fits, the peak and signed peak after it
+    are the host's bit for bit, the host's sum of squares lies in the device
+    sum's radius, and the exact bounding-box sum made from the device's rows is
+    the host's."""
+    residual, psf, mask, options = _phase_inputs(name, dtype)
+    r = dev._phase_check(WRITE_BACK_PLACES[place], residual, psf, mask, options)
+    host, device = r["host"], r["device"]
+    for key in ("status", "iterations", "components", "evaluations"):
+        assert host[key] == device[key], key
+    wrote = host["components"] > 0
+    assert device["passes"].get("padded_convolve", 0) == int(wrote), device["passes"]
+    assert device["device_at_end"] == wrote and not host["device_at_end"]
+    if wrote:
+        lo, hi = device["sum"] - device["radius"], device["sum"] + device["radius"]
+        assert lo <= host["sum"] <= hi and host["radius"] == 0.0
+    differing = total = 0
+    for key in ("fits", "residual", "model"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    for key in ("peak", "peak_signed", "bbox_sum"):
+        total += 1
+        differing += int(
+            np.float64(host[key]).tobytes() != np.float64(device[key]).tobytes()
+        )
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
+# ---------------------------------------------------------------- T16 "objective"
+def _objective_points(n):
+    """(amp, scale) points: narrow to wide cutout grids, both signs, a repeated
+    grid (the device's cutout cache), and a scale whose box covers the plane
+    (the padded branch)."""
+    return [
+        (1.0, 0.5),
+        (0.3, 2.0),
+        (-0.7, 4.0),
+        (2.0, 6.0),
+        (1.5, 2.0),
+        (0.5, 0.4 * n),
+        (-1.0, 0.45 * n),
+    ]
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize("place", ["objective", "all"])
+@pytest.mark.parametrize("name", ["two_boxes", "taper", "holes", "no_mask_wide"])
+def test_t16_the_objective_is_the_hosts(attached, name, place, dtype, record):
+    """T16 objective: the setup search's objective at cutout and padded grids,
+    its transforms on the device (the products with the grid's PSF spectrum:
+    the host's cutout spectra in the device's cache, the padded one the psf
+    pass's or the host's; the c2r of the rows and columns the sum reads), the
+    sums on the host: every value and gradient is the host's bit for bit."""
+    residual, psf, mask, options = _phase_inputs(name, dtype)
+    points = _objective_points(min(residual.shape))
+    r = dev._objective_check(place, residual, psf, mask, options, points)
+    host, device = r["host"], r["device"]
+    assert host["position"] == device["position"]
+    assert np.array_equal(host["padded"], device["padded"])
+    assert 0 < int(host["padded"].sum()) < len(points)  # both branches
+    # the points, after the setup fit's own evaluations (on the device too)
+    assert device["passes"]["objective"] >= len(points) and host["passes"] == {}
+    differing = total = 0
+    for key in ("value", "grad0", "grad1"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
 # ---------------------------------------------------------------- _set_device
 def test_set_device_refuses_bad_stage2_entries(table):
     """An unknown pass, a negative threshold and a negative block count are
@@ -1001,9 +1130,10 @@ def test_set_device_refuses_bad_stage2_entries(table):
     good = table.table
     bad = [
         (
-            dict(good, placement={"objective": 0}),
-            "_set_device: no pass 'objective' "
-            "(passes: psf, masks, noise, search, scale_update, residual_phase)",
+            dict(good, placement={"model_sum": 0}),
+            "_set_device: no pass 'model_sum' "
+            "(passes: psf, masks, noise, search, scale_update, residual_phase, "
+            "padded_convolve, objective)",
         ),
         (
             dict(good, placement={"psf": -1}),
