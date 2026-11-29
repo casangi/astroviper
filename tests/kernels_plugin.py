@@ -173,25 +173,14 @@ MANIFEST = {
     "tests/component/test_single_channel_imaging_consistency.py": _DFT | _HOGBOM_CUBE,
 }
 
-_W_TERM = "its calls have w != 0, declined until path B (WP6)"
-
 #: ``{(kernel, impl): {test file: reason}}``: files of ``MANIFEST`` whose calls
-#: all decline that implementation by design (measured under ``dft=fast``):
+#: all decline that implementation by design (measured under that selection):
 #: their calls are parity evidence, so instead of an executed call they need
 #: one call of the implementation that did not raise (on any path, declined
 #: included), which shows that their calls go through the hook. The others
-#: must execute it.
-DECLINED_BY_DESIGN = {
-    ("dft", "fast"): {
-        f"{_DA}/imaging/test_continuum_dft.py": _W_TERM + " (simulated with w)",
-        f"{_DA}/imaging/test_image_cube_single_field_dft.py": _W_TERM
-        + " (simulated with w)",
-        f"{_DA}/simulation/test_simulate_processing_set.py": _W_TERM
-        + " (the simulator's default w_term=True)",
-        f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _W_TERM
-        + " (w_term='large')",
-    },
-}
+#: must execute it. ``dft=fast`` has none: the four files whose w != 0 calls
+#: declined it execute them on path B.
+DECLINED_BY_DESIGN = {}
 
 
 #: Files of ``MANIFEST`` that ``--kernels-path=parameter`` requires: those
@@ -326,14 +315,14 @@ def _records(trace_dir, since):
 
 #: The paths that execute an implementation which reports its path per call
 #: (``astroviper._kernels._switch.report_path``); any other implementation
-#: executes on the path named after it. A ``dft=fast`` call that ``declined``
-#: ran the reference behind the fast entry's checks: parity evidence, not an
-#: execution of the fast kernel (path B joins ``"S"`` here when it lands). A
-#: ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
+#: executes on the path named after it. A ``dft=fast`` call executes it on
+#: path ``"S"`` or ``"B"``; one that ``declined`` ran the reference behind the
+#: fast entry's checks: parity evidence, not an execution of the fast kernel.
+#: A ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
 #: on the CPU. ``grid=ref1`` reports no path: each of its calls executes it, on
 #: path ``"ref1"``.
 EXECUTED_PATHS = {
-    ("dft", "fast"): ("S",),
+    ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
 }

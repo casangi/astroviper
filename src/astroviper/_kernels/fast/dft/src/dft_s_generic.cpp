@@ -1,4 +1,4 @@
-// Path S routines for the baseline instruction set (dft_s_kernels.hpp).
+// Path S and path B routines for the baseline instruction set (dft_s_kernels.hpp).
 
 #include <cmath>
 
@@ -8,6 +8,7 @@
 namespace {
 
 #include "dft_s_kernels.inc"
+#include "dft_b_kernels.inc"
 
 using dft_fast::kTileRows;
 
@@ -33,5 +34,6 @@ void multiply(i64 depth, const double* __restrict a, const double* __restrict b,
 }  // namespace
 
 dft_fast::Kernels dft_fast::generic_kernels() {
-    return {"generic", cos_sin_turns, column_phasors, row_phasors, add_row, multiply};
+    return {"generic", cos_sin_turns, column_phasors, row_phasors, add_row, multiply,
+            b_phasors, b_accumulate_real, b_accumulate_complex, cos_sin_turns_staged};
 }
