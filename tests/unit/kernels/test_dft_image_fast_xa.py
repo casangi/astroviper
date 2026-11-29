@@ -43,8 +43,14 @@ samples, and its N part, w != 0 samples):
   and the production rule, the w term by the core where it may and by the
   full function (``core`` "auto" and "full"), both instruction sets (in
   process), with chains shared or not, and with the Z part's tables shared
-  by the units (``tables="shared"``, one block a round) or each unit's own;
-  and on every centred grid from 1 x 1 to 7 x 9, w zero and mixed.
+  by the units (``tables="shared"``, one block a round) or each unit's own,
+  and their units per worker; and on every centred grid from 1 x 1 to
+  7 x 9, w zero and mixed. A call runs one worker per 2^17 terms (kept
+  samples x pixels), so the folding cases run on 1 or 2 workers whatever
+  the threads; three wide calls at the size rule's top (600 samples on
+  64 x 64 and 48 x 48 pixels) run the same rows at the thread counts 0, -1,
+  1, 3, 6 and 24 on up to 19 workers, which the native threads of their
+  teams confirm.
 * Engine XA meets (1_X) and (1t_X) on every folding case (item 2 on the
   engine: both bounds per pixel, near-horizon pixels, subnormal values, the
   four image dtypes, prior images), and on a plane of 100,000 samples whose
@@ -68,6 +74,9 @@ samples, and its N part, w != 0 samples):
 """
 
 import json
+import os
+import threading
+import time
 import zlib
 from functools import cache
 
@@ -561,17 +570,65 @@ XA_ZERO = sorted(n if _without_w(n) else f"{n}~w0" for n in FOLD)
 #: Its calls with a kept sample with w != 0 (its N part, and its Z part where
 #: a plane also has w = 0 samples): the other folding cases as they are.
 XA_W = sorted(n for n in FOLD if not _without_w(n))
+#: Engine XA's calls at the size rule's top (DESIGN 9: 600 samples, 64 x 64
+#: pixels), so that its parallel loops run on many workers: a call takes one
+#: worker per 2^17 terms (kept samples x pixels, ``call_workers``), which
+#: gives the folding cases 1 or 2 (review r1, H1), these 19, 19 and 11 at as
+#: many threads (:data:`WIDE_THREADS`; seen by
+#: ``test_the_wide_calls_run_many_workers``). Not in ``FOLD_CASES``.
+XA_WIDE = {
+    "wide_c128_64x64_mixed": dict(
+        dtype="complex128",
+        n_l=64,
+        n_m=64,
+        w="mixed",
+        n_time=60,
+        n_baseline=10,
+        prior="random",
+    ),
+    "wide_uv_f32_64x64_mixed": dict(
+        entry=cases.UV,
+        dtype="float32",
+        n_l=64,
+        n_m=64,
+        w="mixed",
+        n_time=60,
+        n_baseline=10,
+        n_pol=2,
+    ),
+    "wide_c64_48x48_zero_2_planes": dict(
+        dtype="complex64",
+        n_l=48,
+        n_m=48,
+        w="zero",
+        n_time=60,
+        n_baseline=10,
+        m_time=2,
+    ),
+}
+#: The thread counts of the wide calls' bitwise rows: 0 and -1 (the hardware
+#: concurrency), 1, and 3, 6 and 24 (3, 6 and 19 or 11 workers).
+WIDE_THREADS = (0, -1, 1, 3, 6, 24)
 #: Every engine XA call of the tests.
-XA_CALLS = sorted(XA_ZERO + XA_W)
+XA_CALLS = sorted(XA_ZERO + XA_W + list(XA_WIDE))
+
+
+def _has_w(name):
+    """Whether the :data:`XA_CALLS` call ``name`` has a kept sample with w != 0."""
+    return name in XA_W or XA_WIDE.get(name, {}).get("w", "zero") != "zero"
+
+
 #: The values of ``core`` for each call: both where the N part runs.
 XA_CORES = [
-    (n, c) for n in XA_CALLS for c in (("auto", "full") if n in XA_W else ("auto",))
+    (n, c) for n in XA_CALLS for c in (("auto", "full") if _has_w(n) else ("auto",))
 ]
 
 
 def _xa_call(name):
     """The call of an :data:`XA_CALLS` name, on fresh arrays (its w zeroed
     for a "~w0" name)."""
+    if name in XA_WIDE:
+        return cases.synth(**XA_WIDE[name], seed=zlib.crc32(name.encode()))
     base, _, zeroed = name.partition("~")
     call = cases.fold_case(base)
     if zeroed:
@@ -658,10 +715,10 @@ def test_engine_xa_is_the_twin_bit_for_bit(fast, name, core, c_tile, isa):
     """DESIGN 9.2 item 1: engine XA (``_image(engine="X")``, on any grid) is
     ``xa_twin`` at every thread count, C tile, w evaluation (the core where
     every lane of a quad may take it, or the full function) and instruction
-    set."""
+    set; the wide calls (:data:`XA_WIDE`) on up to 19 workers."""
     _skip_generic(fast, isa)
     expected = _xa_bits(name)
-    for threads in THREADS:
+    for threads in WIDE_THREADS if name in XA_WIDE else THREADS:
         call = _xa_call(name).replace(processing_function_threads=threads)
         with np.errstate(all="ignore"):
             path = fast._image(
@@ -717,6 +774,22 @@ TABLE_RUNS = (
     (7, 0, "auto", 64),
     (24, 0, "auto", 16),
 )
+#: The same for the wide calls (:data:`XA_WIDE`, up to 19 workers): every
+#: thread count of :data:`WIDE_THREADS` with the production rule, and the
+#: tables and units forced at 1 to 24 threads.
+WIDE_TABLE_RUNS = (
+    (0, 0, "auto", 0),
+    (-1, 0, "auto", 0),
+    (1, 0, "shared", 0),
+    (3, 6, "shared", 3),
+    (6, 0, "shared", 1),
+    (6, 0, "unit", 0),
+    (6, 0, "auto", 7),
+    (24, 0, "auto", 0),
+    (24, 0, "shared", 64),
+    (24, 1, "shared", 0),
+    (24, 0, "unit", 0),
+)
 
 
 @pytest.mark.parametrize("isa", ISAS)
@@ -726,10 +799,11 @@ def test_engine_xa_keeps_its_bits_with_shared_tables(fast, name, isa):
     every class in a first parallel loop, read by the units' GEMMs in a
     second (``tables="shared"``), or each unit's own (``"unit"``), and the
     units per worker of shared tables (``units``) change no bit of engine
-    XA's."""
+    XA's, the wide calls' (:data:`XA_WIDE`) on up to 19 workers."""
     _skip_generic(fast, isa)
     expected = _xa_bits(name)
-    for threads, c_tile, tables, units in TABLE_RUNS:
+    runs = WIDE_TABLE_RUNS if name in XA_WIDE else TABLE_RUNS
+    for threads, c_tile, tables, units in runs:
         call = _xa_call(name).replace(processing_function_threads=threads)
         with np.errstate(all="ignore"):
             path = fast._image(
@@ -744,6 +818,62 @@ def test_engine_xa_keeps_its_bits_with_shared_tables(fast, name, isa):
             )
         assert path == "X"
         _assert_bits(call, expected, (threads, c_tile, tables, units))
+
+
+#: The terms (kept samples x pixels) per worker of engine XA's calls
+#: (``kTermsPerWorker`` of ``src/dft_image.cpp``, restated: the wide calls
+#: are sized by it).
+TERMS_PER_WORKER = 2**17
+
+
+def _team_threads(fast, call, want, seconds=10.0):
+    """The most threads of this process that run at once, beyond those it
+    had before and the Python thread that runs ``call`` by
+    ``_image(engine="X")`` in a loop (the call releases the GIL): the
+    workers of the call's team but the calling one. Sampled from
+    /proc/self/task until ``want`` are seen or ``seconds`` pass."""
+    before = set(os.listdir("/proc/self/task"))
+    started, stop = threading.Event(), threading.Event()
+    caller = []
+
+    def loop():
+        caller.append(str(threading.get_native_id()))
+        started.set()
+        deadline = time.monotonic() + seconds
+        while not stop.is_set() and time.monotonic() < deadline:
+            with np.errstate(all="ignore"):
+                fast._image(call.entry, *call.args, engine="X", **call.kwargs)
+
+    runner = threading.Thread(target=loop)
+    runner.start()
+    started.wait()
+    seen = 0
+    while runner.is_alive():
+        now = set(os.listdir("/proc/self/task")) - before - set(caller)
+        seen = max(seen, len(now))
+        if seen >= want:
+            stop.set()
+    runner.join()
+    return seen
+
+
+@pytest.mark.skipif(
+    not os.path.isdir("/proc/self/task"), reason="no /proc/self/task here"
+)
+@pytest.mark.parametrize("threads", [3, 6, 24])
+@pytest.mark.parametrize("name", sorted(XA_WIDE))
+def test_the_wide_calls_run_many_workers(fast, name, threads):
+    """The wide calls (:data:`XA_WIDE`) of the bitwise rows above run on as
+    many workers as the thread count asks, up to one per 2^17 terms: more
+    than 2 (3, 6 and 19 or 11), the native threads of the call's team seen
+    while it runs (review r1, H1: the folding cases run on 1 or 2)."""
+    call = _xa_call(name).replace(processing_function_threads=threads)
+    v = cases.named(call.entry, call.args, call.kwargs)
+    samples, _ = cases.kept_counts(call.entry, v)
+    pixels = v["image"].shape[3] * v["image"].shape[4]
+    workers = min(threads, -(-samples * pixels // TERMS_PER_WORKER))
+    assert samples <= 600 and pixels <= 64 * 64 and workers > 2
+    assert _team_threads(fast, call, workers - 1) == workers - 1
 
 
 @needs_oracle
@@ -1001,7 +1131,7 @@ def test_engine_ir_gives_its_bits_on_folding_calls(fast, name, isa):
     with np.errstate(all="ignore"):
         assert fast._image_part(call.entry, *call.args, **route, **call.kwargs) == "I"
     _assert_bits(call, expected, "_image_part")
-    if name in XA_W:  # mode P's w term: the reference's bits only at w = 0
+    if _has_w(name):  # mode P's w term: the reference's bits only at w = 0
         return
     reference_call = _xa_call(name)
     with np.errstate(all="ignore"):
