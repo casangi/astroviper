@@ -1,8 +1,10 @@
 """
-GPU ``dft_predict`` with the exact w term, ``dft=gpu``.
+GPU ``dft_predict`` with the exact w term, selected by ``kernels="dft=gpu"``.
 
 The entry takes the reference's arguments (``gridders/direct_fourier_transform_cpp``)
-and its contract, and returns None.
+and its contract, and returns None. Its options are those of :func:`bind`,
+which ``kernels`` gives it: ``kernels["gpu_min_size"]["dft"]`` and
+``kernels["gpu_memory_limit"]``.
 
 C1
     ``dft=gpu`` leaves ``vis_data`` byte for byte as ``dft=fast`` leaves it
@@ -118,7 +120,9 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
 ``"declined"``
     The reference ran it, its conversions, results and exceptions the
     reference's; ``reason`` is the mirror's (``"arguments"``, ``"types"``,
-    ``"shapes"``, ``"overlap"``, ``"maps"``, ``"lm"``), ``"fast"`` when the
+    ``"shapes"``, ``"overlap"``, ``"maps"``, ``"lm"``; ``"arguments"`` also
+    for a keyword named as an option of the fast extension, such as ``isa``,
+    which ``dft=fast`` declines too), ``"fast"`` when the
     fast extension declined a call that the mirror takes (its values),
     ``"resources"`` when it declined at run time a call that it had decided
     to take, and without the extension ``"range"``, ``"values"`` or
@@ -135,7 +139,8 @@ Options (:func:`bind`)
 ``gpu_memory_limit``
     The most device memory a call may use, counting what CuPy's memory pool
     of the process already holds: a byte count > 0 or ``"<p>%"`` (0 < p <=
-    100) of the device's memory; a call that does not fit runs on the CPU
+    100) of the device's memory, as ``kernels["gpu_memory_limit"]`` takes it
+    (``_runtime.Device.available``); a call that does not fit runs on the CPU
     (``"fit"``). ``None``: no limit beyond CuPy's pool limit.
 
 Private options, for tests and benchmarks only (no byte depends on them):
@@ -160,9 +165,10 @@ and of their shares measure, each wall moving a factor by at most a factor
 2; on a device of another FP64 class than the 3090's (compute capability
 8.6), the GPU computes every row of a kind until a GPU call of that kind
 has measured the GPU's rate there),
-``_cpu_isa`` (``"best"`` or ``"generic"``: the instruction set of the CPU
-routes) and ``_fail_plane`` (k: the GPU's k-th plane with samples, 1 the
-first, fails at its first launch).
+``_cpu_isa`` (``"best"`` or ``"generic"``: the ``isa`` that every call of
+the fast extension is given, its decisions, the CPU routes and the share, all
+of which give the same bits at both) and ``_fail_plane`` (k: the GPU's k-th
+plane with samples, 1 the first, fails at its first launch).
 
 Errors are not retried on the CPU. ``RuntimeError`` when CuPy or a usable
 device is missing, the process was forked after its parent opened the
@@ -274,6 +280,13 @@ _REFERENCE = (
     "._direct_fourier_transform_ext"
 )
 _FAST_EXT = "astroviper._kernels.fast.dft._dft_fast_ext"
+#: The fast extension's option keywords, which the reference does not have
+#: (``isa``; and L3b's ``_core``, ``_engine``, ``_keep``, ``_decision``):
+#: ``dft=fast`` declines a call with one (``fast/dft/__init__.py``'s
+#: ``_predict``; the extension does not know L3b's names here), and so does
+#: this module, before any call of the extension, which would take it as its
+#: own option.
+_FAST_OPTIONS = frozenset({"isa", "_core", "_engine", "_keep", "_decision"})
 _PRELUDE = ("exact_fp.cuh", "dft_phasor.cuh")
 #: Values per chunk of a pass over the model or the rows.
 _CHUNK = 1 << 20
@@ -364,29 +377,6 @@ class _Options(NamedTuple):
     fail_plane: int | None
 
 
-def _limit(value):
-    """The device memory limit that ``gpu_memory_limit`` sets: ``None``,
-    ``("bytes", n)`` or ``("fraction", f)``."""
-    if value is None:
-        return None
-    if type(value) is bool or not isinstance(value, int | str):
-        raise TypeError(
-            f"gpu_memory_limit must be None, an int or a str, not {type(value).__name__}"
-        )
-    if isinstance(value, int):
-        if value > 0:
-            return ("bytes", int(value))
-    elif (
-        re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?%", value)
-        and 0.0 < float(value[:-1]) <= 100.0
-    ):
-        return ("fraction", float(value[:-1]) / 100.0)
-    raise ValueError(
-        f"gpu_memory_limit={value!r}: expected a byte count > 0 (such as 6442450944) "
-        "or a percentage of the device memory (such as '25%')"
-    )
-
-
 def _count(name, value, minimum, what):
     """``value``, an int >= ``minimum`` (bool refused), or ``None``."""
     if value is None:
@@ -417,9 +407,10 @@ def _share_option(share):
 
 
 def _options(gpu_min_size, gpu_memory_limit, variant, share, cpu_isa, fail_plane):
-    # params: _runtime.bind_options(...) with unit="term count" (D-D4) and _switch.memory_limit at the merge
-    min_size = _count("gpu_min_size", gpu_min_size, 0, "a term count >= 0")
-    limit = _limit(gpu_memory_limit)
+    """The options of :func:`bind`, validated in its order of parameters (the
+    two GPU options as every GPU module validates them,
+    ``_runtime.bind_options``)."""
+    min_size, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
     match = _VARIANT.fullmatch(variant) if isinstance(variant, str) else None
     auto = isinstance(variant, str) and variant == "auto"
     if not auto and match is None:
@@ -483,8 +474,8 @@ def bind(
         ``DEFAULT_MIN_SIZE``.
     gpu_memory_limit : int, str or None
         The most device memory a call may use (a byte count > 0 or ``"<p>%"``
-        of the device's memory); a call that does not fit runs on the CPU.
-        None: no limit but CuPy's.
+        of the device's memory, as ``kernels["gpu_memory_limit"]`` takes it);
+        a call that does not fit runs on the CPU. None: no limit but CuPy's.
     _variant, _share, _cpu_isa, _fail_plane
         Private options for tests and benchmarks (see the module docstring).
 
@@ -505,15 +496,6 @@ def bind(
     options = _options(
         gpu_min_size, gpu_memory_limit, _variant, _share, _cpu_isa, _fail_plane
     )
-    if options.cpu_isa == "generic":
-        # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict and decide at the merge (WAVE2 §1.5 #4) and drop this check
-        fast = _fast_ext()
-        if fast is not None and fast.ISA != "generic":
-            raise ValueError(
-                "_cpu_isa='generic': this build's dft=fast selects its instruction "
-                f"set at its import ({fast.ISA!r} here); per call it is selected "
-                "with the kernels parameter"
-            )
     if options == _DEFAULT:
         return dft_predict
 
@@ -554,9 +536,9 @@ def available():
 
 
 def check_environment():
-    """The checks that touch no device (``_runtime.check_environment``):
-    ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), and CuPy with NVRTC and the
-    CUDA headers (``RuntimeError``)."""
+    """The checks of ``python -m astroviper._kernels --check``, which touch no
+    device (``_runtime.check_environment``): that CuPy is installed and can
+    find NVRTC and the CUDA headers (``RuntimeError``)."""
     _runtime.check_environment()
 
 
@@ -879,14 +861,16 @@ def _call(options, args, kwargs):
     fast = _fast_ext()
     if fast is None:
         return _call_without_fast(options, args, kwargs)
+    if _FAST_OPTIONS.intersection(kwargs):
+        # Not the reference's parameters (dft=fast declines them too): it raises its TypeError.
+        return _declined("arguments", args, kwargs)
     if options.min_size:
         bound = _shape_bound(args, kwargs)
         if bound is not None and bound < options.min_size:
             return _cpu(fast, FLOOR, options, args, kwargs)
-    # params: pass isa=options.cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
-    path, engines = fast.decide(*args, **kwargs)
+    path, engines = fast.decide(*args, isa=options.cpu_isa, **kwargs)
     if path == fast.DECLINED:
-        # A keyword isa or _variant lands here: the reference raises its TypeError.
+        # A keyword such as _variant lands here: the reference raises its TypeError.
         call, reason = _bind(args, kwargs)
         return _declined(FAST if call is not None else reason, args, kwargs)
     if path != "B" or any(e not in ("R", None) for e in engines):
@@ -926,11 +910,10 @@ def _call_without_fast(options, args, kwargs):
 
 def _cpu(fast, reason, options, args, kwargs):
     """The call run on the CPU by the fast extension, whose bytes the GPU
-    writes (by the reference when it declines it, or without it), at the
-    instruction set of ``options.cpu_isa`` once the merge passes it."""
+    writes (by the reference when it declines it, or without it), with the
+    routines of ``options.cpu_isa``."""
     if fast is not None:
-        # params: pass isa=options.cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
-        path = fast.dft_predict(*args, **kwargs)
+        path = fast.dft_predict(*args, isa=options.cpu_isa, **kwargs)
         report_path(KERNEL, ROUTED, reason=reason, cpu_path=path)
         if path != fast.DECLINED:
             return None
@@ -947,10 +930,9 @@ def _declined(reason, args, kwargs):
 
 def _fast(fast, options, args, kwargs):
     """The call run by dft=fast on its own path (the reference when it
-    declines it at run time, for lack of resources), at the instruction set
-    of ``options.cpu_isa`` once the merge passes it."""
-    # params: pass isa=options.cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
-    path = fast.dft_predict(*args, **kwargs)
+    declines it at run time, for lack of resources), with the routines of
+    ``options.cpu_isa``."""
+    path = fast.dft_predict(*args, isa=options.cpu_isa, **kwargs)
     if path == fast.DECLINED:
         return _declined(RESOURCES, args, kwargs)
     report_path(KERNEL, path)
@@ -1256,33 +1238,15 @@ def _need(call, plan, chains, bands):
     return _footprint(call, plan, chains, bands)[0]
 
 
-def _available(device, limit):
-    """``(bytes, cap)``: the device memory a call can still allocate (the
-    device's free memory and the pool's free blocks), within ``cap``, the
-    smaller of CuPy's pool limit and ``limit`` (``gpu_memory_limit``'s; 0:
-    no cap), less what the pool already holds."""
-    # params: Device.available(limit) at the merge
-    free, total = device.cp.cuda.runtime.memGetInfo()
-    pool = device.pool
-    available = free + pool.free_bytes()
-    cap = pool.get_limit()
-    if limit is not None:
-        kind, value = limit
-        option = value if kind == "bytes" else max(1, int(value * total))
-        cap = min(cap, option) if cap else option
-    if cap:
-        available = min(available, cap - pool.used_bytes())
-    return max(available, 0), cap
-
-
 def _fits(device, limit, need):
-    """Whether ``need`` bytes fit the device memory a call may use; when they
-    do not at first, after the device's caches are dropped
+    """Whether ``need`` bytes fit the device memory a call may use
+    (``Device.available(limit)``, ``limit`` the call's ``gpu_memory_limit``);
+    when they do not at first, after the device's caches are dropped
     (``Device.reclaim``)."""
-    if need <= _available(device, limit)[0]:
+    if need <= device.available(limit)[0]:
         return True
     device.reclaim()
-    return need <= _available(device, limit)[0]
+    return need <= device.available(limit)[0]
 
 
 # ---------------------------------------------------------------------------------------------- sharing (P1)
@@ -1492,7 +1456,7 @@ class _Share:
 
     def __init__(self, fast, split, end, kwargs, options):
         self.fast, self.split, self.end, self.kwargs = fast, split, end, kwargs
-        self.options = options  # the call's (its cpu_isa at the merge)
+        self.options = options  # the call's (its cpu_isa)
         self.thread = None
         self.path = self.error = None
         self.seconds = 0.0
@@ -1505,8 +1469,7 @@ class _Share:
     def _run(self):
         t0 = _clock()
         try:
-            # params: pass isa=self.options.cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
-            self.path = self.fast.dft_predict(**self.kwargs)
+            self.path = self.fast.dft_predict(isa=self.options.cpu_isa, **self.kwargs)
         except BaseException as e:  # raised after the GPU's part
             self.error = e
         self.seconds = _clock() - t0
@@ -1542,8 +1505,7 @@ def _share(fast, device, call, plan, chains, options, stats, terms):
         stats["share_reason"] = reason
         return None
     kwargs = _share_arguments(call, unit, g)
-    # params: pass isa=options.cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
-    path, engines = fast.decide(**kwargs)
+    path, engines = fast.decide(isa=options.cpu_isa, **kwargs)
     refused = path
     if path == "B":
         refused = next((e for e in engines if e not in ("R", None)), None)
@@ -1889,18 +1851,23 @@ def _cos_sin_turns(turns, variant="g2"):
     return host[:, 0].reshape(np.shape(turns)), host[:, 1].reshape(np.shape(turns))
 
 
-def prewarm_call():
-    """Compile and run the GPU path once (GPU-module prewarm): a 64 x 64 call
-    of two model times and two polarizations with w != 0 through
-    ``bind("dft_predict", gpu_min_size=0)``, at the variants G1 and G2 and,
+def prewarm_call(limit=None):
+    """Compile and run the GPU path once (``gpu/prewarm.py``'s ``dft``
+    branch): a 64 x 64 call of two model times and two polarizations with
+    w != 0 on the GPU (no floor, no share), within ``limit`` (the prewarm's
+    ``gpu_memory_limit`` as ``_runtime.Device.available`` takes it: None,
+    ``("bytes", n)`` or ``("fraction", f)``), at the variants G1 and G2 and,
     on a device where the "auto" rule can choose them (whose FP64 rate is at
     most 1/32 of its FP32 rate), G2 with the masks 3 and 15, for a float64
     model whose polarizations are equal (one real chain) and a complex128 one
     (two complex chains). It compiles ``dft_direct<1, false, VAR, false,
     EMU>`` and ``dft_direct<2, true, VAR, false, EMU>`` for (VAR, EMU) (1, 0),
-    (2, 0) and there (2, 3), (2, 15), and writes only its own arrays."""
+    (2, 0) and there (2, 3), (2, 15), and writes only its own arrays.
+    ``RuntimeError`` when a call does not run on the GPU (it does not fit
+    within ``limit``, or another call holds the device)."""
+    device = _runtime.require_device()
     variants = ["g1,emu0", "g2,emu0"]
-    if _capability(_runtime.require_device()) not in _FULL_RATE_FP64:
+    if _capability(device) not in _FULL_RATE_FP64:
         variants += ["g2,emu3", "g2,emu15"]
     rng = np.random.default_rng(0)
     n, rows = 64, 64
@@ -1914,8 +1881,18 @@ def prewarm_call():
         rng.uniform(-1e-3, 1e-3, shape) + 1j * rng.uniform(-1e-4, 1e-4, shape),
     )
     maps = (np.zeros(1, np.int64), np.arange(2, dtype=np.int64))
+    fast = _fast_ext()
     for variant in variants:
-        function = bind("dft_predict", gpu_min_size=0, _variant=variant)
+        options = _options(0, None, variant, "off", "best", None)._replace(limit=limit)
         for model in models:
             vis = np.zeros((2, rows, 1, 2), np.complex128)
-            function(model, vis, uvw, np.array([1.0e9]), *maps, maps[1], l, m)
+            args = (model, vis, uvw, np.array([1.0e9]), *maps, maps[1], l, m)
+            call, _ = _bind(args, {})
+            plan = _plan(call)
+            _, chains = _domain(call, plan)
+            reason = _on_gpu(fast, call, plan, chains, options, args, {})
+            if reason is not None:
+                raise RuntimeError(
+                    f"dft=gpu: the prewarm's call at {variant!r} did not run on the "
+                    f"GPU ({reason})"
+                )
