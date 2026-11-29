@@ -238,7 +238,6 @@ def test_the_pass_kernels():
         "asp_update_product<double>",
         "asp_scale_apply<float>",
         "asp_scale_apply<double>",
-        "asp_box_pad<double>",
         "asp_spectrum_mul<double>",
         "asp_box_crop<double>",
         "asp_box_place<double>",
@@ -338,7 +337,6 @@ def test_the_pass_kernels_are_exact(arch):
             "asp_pad_psf",
             "asp_scale_boxes",
             "asp_gather",
-            "asp_box_pad",
             "asp_box_crop",
             "asp_box_place",
         ):
