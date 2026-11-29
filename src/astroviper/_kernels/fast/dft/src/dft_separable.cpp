@@ -225,7 +225,10 @@ Decision decide_call(const Call& call) {
     // (2) u, v and w in turns, as the reference scales them, finite and in
     // range, for both paths: path S's phases need |u|, |v| < kMaxTurns, and
     // path B, which performs the reference's operations at any finite turns,
-    // keeps the same rule for w, so that a call has one range on every path.
+    // keeps the same rule for w, so that a call has one range on every path;
+    // and no sample whose phases the reference reduces from 2^51 turns on
+    // (|u| + |v| + |w| >= kLargePhases, its large_phases), whose bits neither
+    // path gives.
     std::vector<double>& scale = decision.scale;
     scale.resize(static_cast<std::size_t>(call.n_vis_chan));
     for (i64 c = 0; c < call.n_vis_chan; ++c) scale[c] = call.frequency[c] / kSpeedOfLight;
@@ -238,6 +241,7 @@ Decision decide_call(const Call& call) {
             const double w = uvw[2] * scale[c];
             if (!(std::abs(u) < kMaxTurns && std::abs(v) < kMaxTurns && std::abs(w) < kMaxTurns))
                 return decision;
+            if (!(std::abs(u) + std::abs(v) + std::abs(w) < kLargePhases)) return decision;
         }
     }
     // (3) Every referenced value of the planes with samples finite and bounded,
