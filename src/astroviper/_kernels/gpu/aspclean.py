@@ -109,8 +109,9 @@ each valid or stale; a copy moves only to a side whose copy is stale.
 
 :func:`bind` gives the entries with test options (``_place``, the placement of
 a call: ``"auto"`` the table, ``"host"`` every pass on the host, ``"all"``
-every pass on the device, or one pass on the device); the module's own entries
-are ``bind``'s defaults.
+every pass on the device, or one pass on the device; ``_table_failures``, the
+tables a call tries that fail as an exhausted pool fails); the module's own
+entries are ``bind``'s defaults.
 
 A call holds the device for its whole run (``_runtime.claim``: a call made
 while another holds it runs on the CPU, ``reason="device_busy"``). It gives
@@ -172,7 +173,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
         The first-call self-test of the dtype failed (logged once).
     ``"no_slot"``
         Not one slot fits in the device memory that is free and allowed, even
-        after ``_runtime.Device.reclaim`` (logged once).
+        after ``_runtime.Device.reclaim``, or CuPy's pool cannot hold the table
+        of any layout the call tries (each pass set in its order, down to D1;
+        logged once, with the size of the last slot tried).
 ``"declined"``
     The reference ran it, by the fast module's decline rule (a value that is
     not finite or of magnitude 2^64 or more in the PSF, the model or the
@@ -731,7 +734,7 @@ _ENTRIES = {"clean": clean, "clean_cube": clean_cube}
 
 
 # params: gpu_min_size, gpu_memory_limit and _force join this bind at the conversion (WAVE2 §1.5 #1, §2.4 step 5)
-def bind(entry, *, _place="auto"):
+def bind(entry, *, _place="auto", _table_failures=0):
     """The entry ``entry`` (``"clean"`` or ``"clean_cube"``) with its options:
     at the defaults the module's own entry, else a wrapper of it.
 
@@ -739,9 +742,13 @@ def bind(entry, *, _place="auto"):
     ``"auto"`` by the placement table (:data:`PLACEMENT`), ``"host"`` every pass
     on the host, ``"all"`` every pass on the device from any size, or the name
     of one pass (:data:`PASSES`) on the device, the others on the host. The
-    bits are the same at every place. ``ValueError`` for another entry or an
-    unknown place, ``TypeError`` for a place that is not a str; validating
-    imports neither CuPy nor the host module."""
+    bits are the same at every place. ``_table_failures`` (a test option): the
+    first that many device tables each call tries fail as CuPy's pool does
+    when it cannot hold one (``OutOfMemoryError``), so that the call tries its
+    next layout (a smaller pass set, then D1) before ``"no_slot"``.
+    ``ValueError`` for another entry, an unknown place or a negative count,
+    ``TypeError`` for a place that is not a str or a count that is not an int;
+    validating imports neither CuPy nor the host module."""
     if entry not in tuple(_ENTRIES):
         raise ValueError(
             f"asp=gpu has no entry {entry!r}: its entries are 'clean' and 'clean_cube'"
@@ -753,13 +760,21 @@ def bind(entry, *, _place="auto"):
             f"_place={_place!r}: expected 'auto' (the placement table), 'host', 'all' "
             f"or a pass: {', '.join(PASSES)}"
         )
+    if isinstance(_table_failures, bool) or not isinstance(_table_failures, int):
+        raise TypeError(
+            f"_table_failures must be an int, not {type(_table_failures).__name__}"
+        )
+    if _table_failures < 0:
+        raise ValueError(f"_table_failures={_table_failures}: expected 0 or more")
     function = _ENTRIES[entry]
-    if _place == "auto":
+    if _place == "auto" and _table_failures == 0:
         return function
 
     @functools.wraps(function)
     def bound(*args, **kwargs):
-        return _call(entry, args, kwargs, place=_place)
+        return _call(
+            entry, args, kwargs, place=_place, table_failures=_table_failures
+        )
 
     return bound
 
@@ -1161,11 +1176,13 @@ def _routed(entry, args, kwargs, reason):
     return impl("asp", entry, "fast")(*args, **kwargs)
 
 
-def _call(entry, args, kwargs, floor=None, place="auto"):
+def _call(entry, args, kwargs, floor=None, place="auto", table_failures=0):
     """The call by the routes of the module docstring, in their order; the
     floor ``floor`` (None: :func:`min_pixels`), the stage-2 passes placed by
-    ``place`` (:func:`bind`'s ``_place``). Stage 2's kernels are compiled only
-    when the placement puts a pass of the call's grids on the device."""
+    ``place`` (:func:`bind`'s ``_place``); the first ``table_failures`` tables
+    the call tries fail as the pool does when it cannot hold them (:func:`bind`'s
+    ``_table_failures``). Stage 2's kernels are compiled only when the
+    placement puts a pass of the call's grids on the device."""
     floor = min_pixels() if floor is None else floor
     placement = _placement(place)
     call = _bind(entry, args, kwargs)
@@ -1195,50 +1212,62 @@ def _call(entry, args, kwargs, floor=None, place="auto"):
             placed = () if k is None else _placed(call, placement, boxes)
             stage2 = stage2_kernels(device) if placed else None
             init_s = time.perf_counter() - t0
-            layout = None if k is None else _layout(device, call, boxes, placed, stage2)
             if k is None:
                 reason = SELF_TEST
-            elif layout is None:
-                reason = _no_slot(device, call, boxes)
             else:
-                t1 = time.perf_counter()
-                try:
-                    table = Table(
-                        device,
-                        [k],
-                        [layout.sizes] * layout.slots,
-                        floor,
-                        layout.shared_psf,
-                        stage2 if layout.passes else None,
-                        {p: placement[p] for p in layout.passes},
-                    )
-                except device.cp.cuda.memory.OutOfMemoryError as e:
-                    _runtime.clear_frames(e)  # Table's frame holds the buffers it made
-                    _free_blocks(device)
-                    reason = _no_slot(device, call, boxes)
-                except device.errors as e:  # the device cannot hold a table
-                    _runtime.clear_frames(e)
-                    _fail(f"{type(e).__name__}: {e}")
-                    _free_blocks(device)
-                    reason = DEVICE_FAILED
-                else:
-                    setup_s = time.perf_counter() - t1
-                    return _run(
-                        device, table, layout, init_s, setup_s, entry, args, kwargs
-                    )
+                # the layouts in their order (R8); when the pool cannot hold a table that the estimate admitted
+                # (fragmentation), the next one (not-confirmed #2 of L6b's review r1), then "no_slot"
+                reason, tried = None, None
+                for layout in _layouts(device, call, boxes, placed, stage2):
+                    tried = layout
+                    t1 = time.perf_counter()
+                    try:
+                        if table_failures > 0:  # bind's _table_failures (a test option)
+                            table_failures -= 1
+                            raise device.cp.cuda.memory.OutOfMemoryError(
+                                layout.slots * sum(layout.sizes.values()), 0, 0
+                            )
+                        table = Table(
+                            device,
+                            [k],
+                            [layout.sizes] * layout.slots,
+                            floor,
+                            layout.shared_psf,
+                            stage2 if layout.passes else None,
+                            {p: placement[p] for p in layout.passes},
+                        )
+                    except device.cp.cuda.memory.OutOfMemoryError as e:
+                        _runtime.clear_frames(e)  # Table's frame holds the buffers it made
+                        _free_blocks(device)
+                    except device.errors as e:  # the device cannot hold a table
+                        _runtime.clear_frames(e)
+                        _fail(f"{type(e).__name__}: {e}")
+                        _free_blocks(device)
+                        reason = DEVICE_FAILED
+                        break
+                    else:
+                        setup_s = time.perf_counter() - t1
+                        return _run(
+                            device, table, layout, init_s, setup_s, entry, args, kwargs
+                        )
+                if reason is None:
+                    reason = _no_slot(device, call, boxes, tried)
     return _routed(entry, args, kwargs, reason)
 
 
-def _no_slot(device, call, boxes):
+def _no_slot(device, call, boxes, tried=None):
     """``"no_slot"``, with a warning once per process: not one slot of the call
-    fits in the device memory that is free and allowed."""
+    fits in the device memory that is free and allowed, or the pool could not
+    hold the table of the last layout the call ``tried`` (its slot's size is
+    the one the warning quotes; without one, D1's)."""
     available, limit = device.available()
+    size = sum((tried.sizes if tried is not None else _sizes(call, boxes)).values())
     _warn_once(
         NO_SLOT,
         "asp=gpu: a device slot of %d bytes does not fit in the %d bytes of device "
         "memory that are free and allowed (%s=%s), even after a reclaim: such calls "
         "run on the CPU (bit for bit the same)",
-        sum(_sizes(call, boxes).values()),
+        size,
         available,
         _runtime.LIMIT_ENV,
         limit or "none",
