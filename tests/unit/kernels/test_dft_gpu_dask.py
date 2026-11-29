@@ -1,8 +1,9 @@
-"""``dft=gpu`` in Dask workers (GD4 §9's ``test_dft_gpu_dask.py``), in the
-interim form (``test_dft_fast_dask.py``'s pattern): each worker task calls
-``astroviper._kernels.gpu.dft.bind("dft_predict", gpu_min_size=0,
-gpu_memory_limit=<limit>)`` through ``_switch._call_traced`` (a trace
-directory of its own), with keyword arguments, on arrays made in the driver
+"""``dft=gpu`` in Dask workers (GD4 §9's ``test_dft_gpu_dask.py``), through the
+kernels parameter (``test_dft_fast_dask.py``'s pattern): each worker task
+calls the entry that ``resolve(kernels, "dft", "dft_predict")`` gives for
+``kernels = {"selection": "dft=gpu", "gpu_min_size": {"dft": 0},
+"gpu_memory_limit": <limit>, "trace": <a directory of its own>}``, a value
+shipped with the task, with keyword arguments, on arrays made in the driver
 (a worker process receives them pickled, at whatever offsets Dask's frames
 give them: misaligned ones are read through aligned copies).
 
@@ -56,18 +57,17 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_c
 trace, limit, kind, local = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 
 
-def predict(arrays, initial, limit, trace):
+def predict(arrays, initial, kernels):
     import os
 
     import numpy as np
 
-    from astroviper._kernels import _switch
-    from astroviper._kernels.gpu import dft as gpu
+    from astroviper._kernels import resolve
 
     vis = np.array(initial)  # a writable vis_data of the worker's
-    kwargs = dict(arrays, vis_data=vis, processing_function_threads=2)
-    function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=limit)
-    _switch._call_traced(trace, "dft", "dft_predict", "gpu", function, (), kwargs)
+    resolve(kernels, "dft", "dft_predict")(
+        **arrays, vis_data=vis, processing_function_threads=2
+    )
     aligned = all(a.flags.aligned for a in arrays.values())
     return vis, aligned, os.getpid()
 
@@ -115,8 +115,14 @@ try:
     tasks = [(w, address) for w in (True, False) for address in workers]
     for index, (w, address) in enumerate(tasks):
         arrays, initial, expected = cases[w]
+        kernels = {
+            "selection": "dft=gpu",
+            "gpu_min_size": {"dft": 0},
+            "gpu_memory_limit": limit,
+            "trace": os.path.join(trace, str(index)),
+        }
         future = client.submit(
-            predict, arrays, initial, limit, os.path.join(trace, str(index)),
+            predict, arrays, initial, kernels,
             workers=[address], allow_other_workers=False, pure=False,
         )
         vis, aligned, pid = future.result()
