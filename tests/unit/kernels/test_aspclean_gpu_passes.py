@@ -1079,6 +1079,31 @@ def test_t16_the_write_back_is_the_hosts(attached, name, place, dtype, record):
     assert differing == 0
 
 
+@pytest.mark.parametrize(
+    "place", [["noise", "padded_convolve"], "all"], ids=["noise_write_back", "all"]
+)
+@pytest.mark.parametrize("name", ["two_boxes", "taper"])
+def test_t16_the_write_back_keeps_the_residual_the_device_holds(
+    attached, name, place, record
+):
+    """L6b review r1 R1: the residual goes up once (the setup's noise pass),
+    not again at the residual phase's write-back, whose device copy is still
+    the residual's (the phase writes only its own box state before it); the
+    residual and the model after it are the host's."""
+    residual, psf, mask, options = _phase_inputs(name, np.float64)
+    r = dev._phase_check(place, residual, psf, mask, options)
+    host, device = r["host"], r["device"]
+    assert host["components"] > 0 and device["passes"]["padded_convolve"] == 1
+    assert device["residual_uploads"] == 1 and host["residual_uploads"] == 0, device
+    differing = total = 0
+    for key in ("residual", "model"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
 # ---------------------------------------------------------------- T16 "objective"
 def _objective_points(n):
     """(amp, scale) points: narrow to wide cutout grids, both signs, a repeated
