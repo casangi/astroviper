@@ -365,21 +365,11 @@ asp_scale_apply(const double* __restrict__ rows, int padNx, int nx, int ny, doub
 
 // ================================================================================ stage 2: the residual phase
 // The kernels of asp=gpu's "residual_phase" pass (residualComponentPhase's boxConvolve on the box grid lx x ly):
-//  * asp_box_pad: the grid rows j < by of lx doubles: the box image's row j (bx values), then +0 (boxConvolve's r2c
-//    load: std::copy then std::fill with 0.0); the rows j >= by are not written (the transform takes the zero-row
-//    spectrum for them); copies move bits.
+//  * the box image's load is asp_box_place (below) at (i0, j0) = (0, 0) on a grid of lx columns: the grid rows j < by
+//    get the image's row j (bx values), then +0 (boxConvolve's r2c load: std::copy then std::fill with 0.0); the rows
+//    j >= by are not written (the transform takes the zero-row spectrum for them); copies move bits.
 //  * asp_spectrum_mul: F = vmul(F, Pp) per element of the half spectrum (boxConvolve's product, a = F, b = Pp).
 //  * asp_box_crop: the columns i < bx of the inverse's rows j < by into the box (std::copy of row, row + bx).
-template <typename R>
-__global__ void __launch_bounds__(256)
-asp_box_pad(const R* __restrict__ in, int bx, int by, int lx, R* __restrict__ out) {
-    static_assert(sizeof(R) == sizeof(u64), "the box images are doubles");
-    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= (i64)lx * by) return;
-    const int j = (int)(t / lx), i = (int)(t % lx);
-    reinterpret_cast<u64*>(out)[t] = i < bx ? reinterpret_cast<const u64*>(in)[(i64)j * bx + i] : 0ull;
-}
-
 template <typename R>
 __global__ void __launch_bounds__(256)
 asp_spectrum_mul(R* F, const R* __restrict__ P, long long n) {
@@ -402,8 +392,9 @@ asp_box_crop(const R* __restrict__ rows, int bx, int by, int lx, R* __restrict__
 }
 
 // ==================================================================== stage 2: the padded convolve and the objective
-//  * asp_box_place: the padded grid's rows [j0, j0 + by) of padNx doubles: acc's row j - j0 at the columns [i0, i0 +
-//    bx), +0 elsewhere (paddedConvolve's load in the residual phase's write-back: std::fill_n then std::copy).
+//  * asp_box_place: a grid's rows [j0, j0 + by) of padNx doubles: acc's row j - j0 at the columns [i0, i0 + bx), +0
+//    elsewhere (paddedConvolve's load in the residual phase's write-back: std::fill_n then std::copy; at (0, 0) on the
+//    box grid, boxConvolve's load of a box image).
 //  * asp_residual_sub: the write-back's row consumer, residual(i, j) = T(double(residual(i, j)) - row_j[i]) for i < nx,
 //    j < ny (dirtySet(i, j, dirtyAt(i, j) - row[i])); a value made that is not finite sets the flag word.
 //  * asp_objective_spectra: FastObjective's products on the [ly][hx] half spectrum, with gg = vmul(Gx[kx], Gy[ky]):

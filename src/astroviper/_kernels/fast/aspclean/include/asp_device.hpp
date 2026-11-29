@@ -708,8 +708,7 @@ public:
         sync("the residual's rows' download");
     }
 
-    // Whether the device's copy of the residual (of the model) is valid; the host's copy of the model.
-    bool residual_on_device() const { return residualDevice_; }
+    // Whether the host's copy of the model is valid.
     bool model_on_host() const { return modelHost_; }
 
 private:

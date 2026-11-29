@@ -54,7 +54,6 @@ constexpr const char* kGather = "asp_gather<double>";
 constexpr const char* kUpdateProduct = "asp_update_product<double>";
 constexpr const char* kApplyFloat = "asp_scale_apply<float>";
 constexpr const char* kApplyDouble = "asp_scale_apply<double>";
-constexpr const char* kBoxPad = "asp_box_pad<double>";
 constexpr const char* kSpectrumMul = "asp_spectrum_mul<double>";
 constexpr const char* kBoxCrop = "asp_box_crop<double>";
 constexpr const char* kBoxPlace = "asp_box_place<double>";
@@ -565,10 +564,10 @@ std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx,
 // Public helpers.
 // ---------------------------------------------------------------------------
 std::vector<std::string> pass_kernel_names() {
-    return {kPadPsf,      kScaleProduct,  kScaleThreshold, kScaleBoxes, kWidenFloat,
-            kRowExtrema, kGather,        kUpdateProduct,  kApplyFloat, kApplyDouble,
-            kBoxPad,     kSpectrumMul,   kBoxCrop,        kBoxPlace,   kResidualSubFloat,
-            kResidualSubDouble,          kObjectiveSpectra};
+    return {kPadPsf,      kScaleProduct, kScaleThreshold,   kScaleBoxes,       kWidenFloat,
+            kRowExtrema,  kGather,       kUpdateProduct,    kApplyFloat,       kApplyDouble,
+            kSpectrumMul, kBoxCrop,      kBoxPlace,         kResidualSubFloat, kResidualSubDouble,
+            kObjectiveSpectra};
 }
 
 std::size_t noise_samples_bound(std::size_t n) {
@@ -1096,7 +1095,7 @@ namespace {
 
 bool box_layout(const ExecSlot& slot, int bx, int by, int lx, int ly, BoxLayout& b) {
     b = plan_box(bx, by, lx, ly, row_limits(*slot.kernels));
-    if (!b.grid.supported || !kernels_present(b.grid, *slot.kernels, {kBoxPad, kSpectrumMul, kBoxCrop})) return false;
+    if (!b.grid.supported || !kernels_present(b.grid, *slot.kernels, {kBoxPlace, kSpectrumMul, kBoxCrop})) return false;
     return slot.buffers.arena != 0 && slot.buffers.arenaBytes >= b.layout.bytes;
 }
 
@@ -1125,12 +1124,12 @@ bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, con
     const CUdeviceptr work = uses_work(b.grid) ? e.at(b.work) : 0;
     for (int m = 0; m < count; ++m) {
         e.up(e.at(b.vin), in[m], sizeof(double) * nb, "a box image");
-        {  // the grid rows j < by: the image's row, then +0
+        {  // the grid rows j < by: the image's row, then +0 (asp_box_place at (0, 0) on the box grid)
             CUdeviceptr src = e.at(b.vin), dst = e.at(b.image);
-            int ibx = bx, iby = by, ilx = lx;
-            void* params[] = {&src, &ibx, &iby, &ilx, &dst};
+            int ibx = bx, iby = by, ii0 = 0, ij0 = 0, ilx = lx;
+            void* params[] = {&src, &ibx, &iby, &ii0, &ij0, &ilx, &dst};
             const std::size_t n = static_cast<std::size_t>(lx) * static_cast<std::size_t>(by);
-            e.launch(kBoxPad, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+            e.launch(kBoxPlace, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
         }
         e.rfft2_half(b.grid, e.at(b.image), e.at(b.F), work, e.at(b.skip));
         {  // F = vmul(F, Pp)
