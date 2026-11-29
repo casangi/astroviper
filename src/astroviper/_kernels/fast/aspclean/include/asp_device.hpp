@@ -684,6 +684,17 @@ public:
         return true;
     }
 
+    // A Hogbom run's entry that moves nothing (R6): true, the step result cleared, when the plane entered before and
+    // the residual's device copy is valid (a pass or an earlier run left it there, with no host write since); false,
+    // having changed nothing, otherwise (the plane stays eligible).
+    bool reenter() {
+        if (!eligible_ || !planeReady_ || !residualDevice_) return false;
+        const StepWords zero{};
+        copy_up(slot_.result, &zero, kResultBytes, "the step result");
+        sync("the step result");
+        return true;
+    }
+
     // The point update of the component at (posI, posJ) with the factor sf
     // (the host's iterationGain * strengthOptimum_) on the device, and the
     // box's extrema and sum of squares after it (DESIGN §5, one iteration,
@@ -949,7 +960,8 @@ private:
 //    (exec_slot).
 //  * host_writes(): the host is about to write the residual or the model (the
 //    device's copy is then stale, DeviceLink::host_wrote).
-//  * enter(): HOST -> DEVICE, at a Hogbom run's second point update, on the
+//  * enter(): HOST -> DEVICE, at a Hogbom run's second point update (or its
+//    first, with a pass placed, when the device's copy is valid: R6), on the
 //    plane's slot; a plane that the slot or its box mask cannot take stays on
 //    the host for good and returns its slot (DeviceLink::enter).
 //  * step(), leave(): the device step and DEVICE -> HOST (the cleaner's
@@ -1020,9 +1032,21 @@ public:
 
     // HOST -> DEVICE (DeviceLink::enter, psfKey its shared-PSF key) on the
     // plane's slot (taken by before_write); false when the plane stays on the
-    // host, having changed nothing.
-    bool enter(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey) {
+    // host, having changed nothing. residentOnly (a run's first point update
+    // with a pass placed, R6): only when the device's copy of the residual is
+    // valid (DeviceLink::reenter: nothing moves); false otherwise, the plane
+    // still eligible.
+    bool enter(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey, bool residentOnly = false) {
         if (!snapped_ || !active()) return false;
+        if (residentOnly) {
+            if (!link_) return false;
+            const auto t0 = Clock::now();
+            const bool entered = link_->reenter();
+            timed(mine_.upload_s, t0);
+            if (!entered) return false;
+            if (mine_.runs++ == 0) mine_.planes = 1;
+            return true;
+        }
         if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
         const auto t0 = Clock::now();
         const std::int64_t uploads = link_->residual_uploads();
@@ -1130,6 +1154,8 @@ public:
 
     // Whether the table places `pass` on the device for a grid of `pixels` pixels and the plane may still use it.
     bool places(Pass pass, double pixels) const { return active() && table_->placement.device(pass, pixels); }
+    // Whether the table places any pass on the device (stage 2) and the plane may still use it.
+    bool places_any() const { return active() && table_->placement.any(); }
 
     // The slot a device pass runs on (places() and acquire(), the context made current on this thread), or nothing:
     // the pass stays on the host.

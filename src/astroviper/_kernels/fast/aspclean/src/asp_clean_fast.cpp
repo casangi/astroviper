@@ -754,15 +754,19 @@ private:
     // A Hogbom-mode point update on the device, from a run's second point update on (hogbomPasses_ >= 1): HOST
     // -> DEVICE when the plane is on the host, then the host's modelAdd and the device step, in the reference's
     // order. False, with nothing done, when the plane stays on the host: the host update then runs. A run whose
-    // residual a stage-2 pass left on the device enters it too (counted as a run; nothing goes up).
+    // residual a stage-2 pass left on the device enters it too (counted as a run; nothing goes up). With a pass
+    // placed (stage 2), a run's first point update is the device's too when the device's copy of the residual is
+    // valid (it enters without an upload, R6); with none (stage 1), the host's.
     bool runEntered_ = false;  // the current Hogbom run has entered the device (reset by switchedToHogbom)
     bool devicePointUpdate(double scaleFactor) {
-        if (!dev_ || !switchedToHogbom_ || hogbomPasses_ < 1) return false;
+        if (!dev_ || !switchedToHogbom_) return false;
+        const bool first = hogbomPasses_ < 1;
+        if (first && !dev_->places_any()) return false;
         beforeWrite();
         if (!dev_->on_device() || !runEntered_) {
             const Box& b = initScaleMaskBoxes_[0];
             if (!dev_->enter(psfd_.data(), initScaleMasks_[0].d.data(), aspdev::BoxIndex{b.i0, b.j0, b.i1, b.j1},
-                             psf_.bytes))
+                             psf_.bytes, first))
                 return false;
             runEntered_ = true;
         }
