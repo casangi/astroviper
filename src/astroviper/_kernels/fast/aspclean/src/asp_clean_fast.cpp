@@ -1751,8 +1751,9 @@ private:
         if (dev_ && dev_->on_device()) return devicePeakResidualMasked();
 #endif
         // The reference's serial loop. Its two running sums are kept in locals and stored at the end: the same
-        // additions in the same order, but held in registers (as members they may alias the residual's items
-        // when T is double, and each addition would go through memory).
+        // additions in the same order, but held in registers (as double members they may alias the double mask
+        // rows read here, and for T = double the residual's items too, so each addition would go through memory;
+        // measured 3x slower for either T, NOTES_u1 "Aliasing check").
         double minVal = 0.0;
         double maxVal = 0.0;
         double sumSquares = 0.0;
