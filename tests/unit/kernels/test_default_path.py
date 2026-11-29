@@ -1,0 +1,489 @@
+"""With ``kernels=None`` the kernel call sites run the reference and nothing more.
+
+The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
+``asp_clean``, ``predict_dft_visibilities_single_field``,
+``ifft_norm_img_xds``, ``fft_norm_img_xds`` and ``feather_core``) are called
+in one fresh interpreter on tiny inputs, first with their defaults, and
+``check_config`` validates a configuration whose ``kernels`` is ``None`` in
+both modes. Then ``astroviper._kernels`` has not been imported, the shims'
+entries are the extension objects, the FFT functions are the module's own and
+feather's names are the same objects. Each default result (the outputs and
+the inputs the call changes in place, apart from the write dates of data
+groups) is byte-equal to the same call with ``kernels`` selecting the
+reference of every kernel with a trace: ``resolve`` then returns the
+reference entry wrapped by its trace, whose lines show that each site called
+the entries it should. A malformed value is refused at each site before the
+site changes its inputs.
+"""
+
+import json
+
+import pytest
+
+from tests.unit.kernels.conftest import ALL_REF, SELF_HOOKED, SHIMS
+
+SCRIPT = r'''
+import hashlib, json, sys, types
+from importlib import import_module
+from pathlib import Path
+
+import numpy as np
+import xarray as xr
+
+from astroviper.processing_functions.imaging import deconvolution, feather
+from astroviper.processing_functions.imaging import (
+    fft_normalize_anti_alias_gridder as fft,
+)
+from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
+    CUBE_SINGLE_FIELD,
+    check_config,
+)
+from astroviper.processing_functions.imaging.direct_fourier_transform import (
+    predict_dft_visibilities_single_field,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+    CASA_GRIDDING_KERNEL_PARAMS,
+    make_gridding_kernel,
+)
+from astroviper.utils.data_group_tools import modify_data_groups_xds
+
+ARGS = json.loads(sys.argv[1])
+
+
+def undated(attrs):
+    """``attrs`` without the ``"date"`` stamps that data groups get when written."""
+    if isinstance(attrs, dict):
+        return {k: undated(v) for k, v in attrs.items() if k != "date"}
+    return attrs
+
+
+def digest(value):
+    """sha256 of the bytes, dtypes and shapes of every array in ``value``."""
+    h = hashlib.sha256()
+
+    def add(v):
+        if isinstance(v, xr.Dataset):
+            add(json.dumps(undated(v.attrs), sort_keys=True, default=repr))
+            for name in sorted(v.variables):
+                add(str(name))
+                add(list(v[name].dims))
+                add(v[name].values)
+        elif isinstance(v, np.ndarray):
+            if v.dtype == object:
+                add(repr(v.tolist()))
+                return
+            a = np.ascontiguousarray(v)
+            h.update(f"{a.dtype.str}{a.shape}".encode())
+            h.update(a.tobytes())
+        elif isinstance(v, dict):
+            for k in sorted(v, key=str):
+                add(str(k))
+                add(v[k])
+        elif isinstance(v, (list, tuple)):
+            h.update(f"{type(v).__name__}{len(v)}".encode())
+            for x in v:
+                add(x)
+        elif isinstance(v, (str, int, float, complex, type(None), np.generic)):
+            h.update(repr(v).encode())
+        else:  # an object the calls only read (the gridding kernel)
+            h.update(type(v).__qualname__.encode())
+
+    add(value)
+    return h.hexdigest()
+
+
+def gaussian_cube(n=16, npol=2):
+    rng = np.random.default_rng(0)
+    yy, xx = np.mgrid[0:n, 0:n]
+    psf = np.exp(-((yy - n // 2) ** 2 + (xx - n // 2) ** 2) / (2 * 1.5**2))
+    psf = np.broadcast_to(psf, (1, 1, npol, n, n)).copy()
+    residual = 0.01 * rng.standard_normal((1, 1, npol, n, n))
+    for y, x, flux in ((5, 6, 3.0), (10, 9, 2.0)):
+        residual += flux * np.roll(psf, (y - n // 2, x - n // 2), axis=(3, 4))
+    return residual, psf
+
+
+def hogbom_inputs():
+    residual, psf = gaussian_cube()
+    return {
+        "residual_cube": residual,
+        "psf_cube": psf,
+        "model_cube": np.zeros_like(residual),
+        "deconvolve_params": {"gain": 0.2, "max_iter": 25, "threshold": 0.0},
+    }
+
+
+def asp_inputs():
+    residual = np.zeros((1, 1, 1, 32, 32), dtype=np.float32)
+    residual[0, 0, 0, 16, 16] = 5.0
+    residual[0, 0, 0, 9, 20] = 2.0
+    psf = np.zeros_like(residual)
+    psf[0, 0, 0, 16, 16] = 1.0
+    return {
+        "residual_cube": residual,
+        "psf_cube": psf,
+        "model_cube": np.zeros_like(residual),
+        "deconvolve_params": {
+            "gain": 0.5,
+            "max_iter": 20,
+            "threshold": 0.01,
+            "asp_fused_threshold": 0.5,
+            "asp_psf_width": 1.0,
+        },
+    }
+
+
+def dft_inputs():
+    rng = np.random.default_rng(1)
+    n, polarization = 8, ["XX", "YY"]
+    l = (np.arange(n) - n // 2) * 1e-4
+    sky = np.zeros((1, 1, 2, n, n))
+    sky[0, 0, :, 5, 2] = [1.0, 0.5]
+    sky[0, 0, :, 1, 6] = [0.25, 0.75]
+    img_xds = xr.Dataset(
+        {"SKY": (("time", "frequency", "polarization", "l", "m"), sky)},
+        coords={
+            "time": [0],
+            "frequency": [1e9],
+            "polarization": polarization,
+            "l": l,
+            "m": l,
+        },
+        attrs={"type": "image_dataset", "data_groups": {"model": {"sky": "SKY"}}},
+    )
+    uvw = rng.normal(size=(2, 5, 3)) * np.array([300.0, 300.0, 30.0])
+    ms_xds = xr.Dataset(
+        {
+            "VISIBILITY": (
+                ("time", "baseline_id", "frequency", "polarization"),
+                np.zeros((2, 5, 2, 2), np.complex128),
+            ),
+            "UVW": (("time", "baseline_id", "uvw_label"), uvw),
+        },
+        coords={
+            "time": np.arange(2),
+            "baseline_id": np.arange(5),
+            "frequency": [0.99e9, 1.01e9],
+            "polarization": polarization,
+            "uvw_label": ["u", "v", "w"],
+        },
+    )
+    ms_xds.attrs["data_groups"] = {}
+    modify_data_groups_xds(
+        ms_xds,
+        data_group_out_name="base",
+        data_group_out={"correlated_data": "VISIBILITY", "uvw": "UVW"},
+        description="Prediction samples.",
+    )
+    return {"ms_xds": ms_xds, "img_xds": img_xds}
+
+
+def ifft_inputs():
+    rng = np.random.default_rng(2)
+    shape = (1, 1, 2, 20, 20)
+    grid = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    img_xds = xr.Dataset(
+        {
+            "VISIBILITY": (("time", "frequency", "polarization", "u", "v"), grid),
+            "VISIBILITY_NORMALIZATION": (
+                ("time", "frequency", "polarization"),
+                np.full((1, 1, 2), 2.0),
+            ),
+            "UV_SAMPLING": (
+                ("time", "frequency", "polarization", "u", "v"),
+                grid.copy(),
+            ),
+            "UV_SAMPLING_NORMALIZATION": (
+                ("time", "frequency", "polarization"),
+                np.full((1, 1, 2), 2.0),
+            ),
+        },
+        coords={"polarization": ["XX", "YY"]},
+        attrs={
+            "type": "image_dataset",
+            "data_groups": {
+                "residual": {
+                    "visibility": "VISIBILITY",
+                    "visibility_normalization": "VISIBILITY_NORMALIZATION",
+                    "uv_sampling": "UV_SAMPLING",
+                    "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
+                }
+            },
+        },
+    )
+    return {
+        "img_xds": img_xds,
+        "image_params": {"image_size": [16, 16]},
+        "image_data_group_in_name": "residual",
+        "image_data_group_out_name": "residual",
+        "image_data_group_out_modified": {
+            "sky": "SKY_RESIDUAL",
+            "point_spread_function": "POINT_SPREAD_FUNCTION",
+        },
+        "fft_backend": "scipy",
+        "gridding_kernel": make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
+    }
+
+
+def fft_inputs():
+    rng = np.random.default_rng(3)
+    img_xds = xr.Dataset(
+        {
+            "SKY_MODEL": (
+                ("time", "frequency", "polarization", "l", "m"),
+                rng.normal(size=(1, 1, 2, 8, 8)),
+            )
+        },
+        coords={
+            "time": [0],
+            "frequency": [1.5e9],
+            "polarization": ["XX", "YY"],
+            "l": np.arange(8),
+            "m": np.arange(8),
+        },
+        attrs={"type": "image_dataset", "data_groups": {"model": {"sky": "SKY_MODEL"}}},
+    )
+    return {
+        "img_xds": img_xds,
+        "image_params": {"image_size": [8, 8], "fft_padding": 1.2},
+        "fft_backend": "scipy",
+        "gridding_kernel": make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
+    }
+
+
+def feather_image(beam):
+    cell = 1.0e-3
+    l = (np.arange(32) - 16) * cell
+    ll, mm = np.meshgrid(l, l, indexing="ij")
+    sky = np.exp(-(ll**2 + mm**2) / (2.0 * (5 * cell) ** 2))
+    xds = xr.Dataset(
+        {
+            "SKY": (
+                ["time", "frequency", "polarization", "l", "m"],
+                sky[None, None, None].astype(np.float32),
+            ),
+            "BEAM_FIT_PARAMS_SKY": (
+                ["time", "frequency", "polarization", "beam_params_label"],
+                np.array(beam, dtype=np.float64)[None, None, None],
+            ),
+        },
+        coords={
+            "time": [0.0],
+            "frequency": [1.0e9],
+            "polarization": ["I"],
+            "l": l,
+            "m": l,
+            "beam_params_label": ["major", "minor", "pa"],
+        },
+    )
+    xds["BEAM_FIT_PARAMS_SKY"].attrs["units"] = "rad"
+    return xds
+
+
+def feather_inputs():
+    return {
+        "sd_xds": feather_image((0.04, 0.04, 0.0)),
+        "int_xds": feather_image((0.01, 0.01, 0.0)),
+    }
+
+
+def clean_effect(inputs, result):
+    return int(np.sum(result["iterations_performed"]))
+
+
+def peak(name, of_inputs=None):
+    def effect(inputs, result):
+        xds = inputs[of_inputs] if of_inputs else result
+        return float(np.abs(xds[name].values).max())
+
+    return effect
+
+
+SITES = {
+    "hogbom_clean": (deconvolution.hogbom_clean, hogbom_inputs, clean_effect),
+    "hogbom_clean_many_threads": (
+        deconvolution.hogbom_clean_many_threads,
+        hogbom_inputs,
+        clean_effect,
+    ),
+    "asp_clean": (deconvolution.asp_clean, asp_inputs, clean_effect),
+    "predict_dft_visibilities_single_field": (
+        predict_dft_visibilities_single_field,
+        dft_inputs,
+        peak("VISIBILITY_MODEL", "ms_xds"),
+    ),
+    "ifft_norm_img_xds": (fft.ifft_norm_img_xds, ifft_inputs, peak("SKY_RESIDUAL")),
+    "fft_norm_img_xds": (fft.fft_norm_img_xds, fft_inputs, peak("VISIBILITY_MODEL")),
+    "feather_core": (feather.feather_core, feather_inputs, peak("SKY")),
+}
+
+
+def run(name, **kernels):
+    """The digest of the call's result and of its inputs after the call."""
+    function, make, effect = SITES[name]
+    inputs = make()
+    result = function(**inputs, **kernels)
+    return digest([inputs, result]), effect(inputs, result)
+
+
+def identity():
+    out = {}
+    for kernel, (shim, ext, entries) in ARGS["shims"].items():
+        module = import_module(shim)
+        extension = import_module(f"{shim}.{ext}")
+        out[kernel] = all(getattr(module, e) is getattr(extension, e) for e in entries)
+    for kernel, (name, entries, callers) in ARGS["self_hooked"].items():
+        module = import_module(name)
+        functions = [getattr(module, e) for e in entries]
+        own = all(
+            type(f) is types.FunctionType
+            and (f.__module__, f.__code__.co_filename) == (name, module.__file__)
+            and not hasattr(f, "__wrapped__")
+            for f in functions
+        )
+        shared = all(
+            getattr(import_module(c), e) is f
+            for c in callers
+            for e, f in zip(entries, functions)
+        )
+        out[kernel] = own and shared
+    return out
+
+
+out = {"default": {}, "effect": {}}
+for name in SITES:
+    out["default"][name], out["effect"][name] = run(name)
+for mode in (CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD):
+    check_config({"kernels": None}, mode=mode)
+out["modules"] = sorted(
+    m for m in sys.modules if m.split(".")[:2] == ["astroviper", "_kernels"]
+)
+out["identity_default"] = identity()
+
+out["ref"], out["traces"] = {}, {}
+for name in SITES:
+    trace = Path(ARGS["trace"]) / name
+    kernels = {"selection": ARGS["all_ref"], "trace": str(trace)}
+    out["ref"][name], _ = run(name, kernels=kernels)
+    out["traces"][name] = sorted(
+        [r["kernel"], r["entry"], r["impl"], r["error"]]
+        for f in sorted(trace.glob("kernels-*.jsonl"))
+        for r in map(json.loads, f.read_text().splitlines())
+    )
+out["identity_ref"] = identity()
+
+out["refused"] = {}
+for name, value in [(name, "Fast") for name in SITES] + [
+    ("hogbom_clean", 3),
+    ("hogbom_clean", {"trce": "x"}),
+]:
+    function, make, _ = SITES[name]
+    inputs = make()
+    before = digest(inputs)
+    try:
+        function(**inputs, kernels=value)
+        outcome = None
+    except Exception as e:
+        outcome = [type(e).__name__, str(e), digest(inputs) == before]
+    out["refused"][f"{name} {value!r}"] = outcome
+print(json.dumps(out))
+'''
+
+#: Every site called once with its defaults, in the order of the script.
+SITES = (
+    "hogbom_clean",
+    "hogbom_clean_many_threads",
+    "asp_clean",
+    "predict_dft_visibilities_single_field",
+    "ifft_norm_img_xds",
+    "fft_norm_img_xds",
+    "feather_core",
+)
+
+
+def _trace(kernel, entry, count=1):
+    return [[kernel, entry, "ref", None]] * count
+
+
+#: The trace lines of each site under the all-reference selection: one per
+#: entry call (the FFT sites transform one plane per call: two variables of
+#: two polarizations, one variable of two; feather transforms whole cubes).
+TRACES = {
+    "hogbom_clean": _trace("hogbom", "clean_cube"),
+    "hogbom_clean_many_threads": _trace("hogbom", "clean_cube_many_threads"),
+    "asp_clean": _trace("asp", "clean_cube"),
+    "predict_dft_visibilities_single_field": _trace("dft", "dft_predict"),
+    "ifft_norm_img_xds": _trace("fft", "ifft_uv_to_lm", 4),
+    "fft_norm_img_xds": _trace("fft", "fft_lm_to_uv", 2),
+    "feather_core": sorted(
+        _trace("fft", "fft_lm_to_uv", 2) + _trace("fft", "ifft_uv_to_lm")
+    ),
+}
+
+SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"
+
+#: What each site raises for a malformed value, with the inputs unchanged.
+REFUSED = {
+    f"{site} 'Fast'": ["ValueError", f"kernels='Fast', token 'Fast': {SYNTAX}", True]
+    for site in SITES
+} | {
+    "hogbom_clean 3": [
+        "TypeError",
+        "kernels must be None, a str or a dict, not int",
+        True,
+    ],
+    "hogbom_clean {'trce': 'x'}": [
+        "ValueError",
+        "kernels: unknown key 'trce'; keys: gpu_memory_limit, gpu_min_size, "
+        "selection, trace",
+        True,
+    ],
+}
+
+#: The script's output, computed once per session (by the first test).
+_OUTCOME = {}
+
+
+@pytest.fixture
+def outcome(run_python, tmp_path_factory):
+    if not _OUTCOME:
+        trace = tmp_path_factory.mktemp("default_path") / "trace"
+        args = {
+            "shims": SHIMS,
+            "self_hooked": SELF_HOOKED,
+            "all_ref": ALL_REF,
+            "trace": str(trace),
+        }
+        out = run_python("-c", SCRIPT, json.dumps(args))
+        _OUTCOME.update(json.loads(out.strip().splitlines()[-1]))
+    return _OUTCOME
+
+
+def test_default_calls_import_nothing_from_the_kernels_package(outcome):
+    assert outcome["modules"] == []
+
+
+def test_default_calls_leave_the_reference_entries_in_place(outcome):
+    kernels = SHIMS.keys() | SELF_HOOKED.keys()
+    assert outcome["identity_default"] == {k: True for k in kernels}
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_default_results_equal_the_reference_entries(outcome, site):
+    assert outcome["effect"][site] > 0  # each call did some work
+    assert outcome["default"][site] == outcome["ref"][site]
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_selected_calls_go_through_the_selection(outcome, site):
+    assert outcome["traces"][site] == TRACES[site]
+
+
+def test_resolving_rebinds_no_entry(outcome):
+    kernels = SHIMS.keys() | SELF_HOOKED.keys()
+    assert outcome["identity_ref"] == {k: True for k in kernels}
+
+
+def test_a_malformed_value_is_refused_before_the_inputs_change(outcome):
+    assert outcome["refused"] == REFUSED

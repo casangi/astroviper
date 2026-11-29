@@ -1,5 +1,5 @@
 """
-GPU uv <-> lm transforms, selected by ``ASTROVIPER_KERNELS=fft=gpu``.
+GPU uv <-> lm transforms, selected by ``kernels="fft=gpu"``.
 
 ``ifft_uv_to_lm`` and ``fft_lm_to_uv`` take the arguments of the reference
 functions (``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``)
@@ -35,7 +35,8 @@ values, not necessarily in the same places. The GPU's results are
 deterministic: the same call gives the same bits. One plane is on the device
 at a time; each call ends by freeing the cached blocks of CuPy's memory pool,
 and the cuFFT plans of the last ``PLAN_CACHE`` plane shapes are kept with
-their work areas (about one plane each), for all threads. A call of
+their work areas (none for most powers of two, up to about four planes for
+sizes with a large prime factor), for all threads. A call of
 ``fft=gpu`` or ``hogbom=gpu`` that would not fit in device memory drops them
 first (``_runtime.Device.reclaim``).
 
@@ -52,12 +53,15 @@ Each call takes one path, reported to the kernel switch for its trace line:
     plan), and ``versions``, those of the CUDA driver, runtime and NVRTC.
 ``"routed"``
     The reference ran it, as given, because the GPU would not win or cannot
-    hold it: its planes have fewer than ``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``
-    pixels (default ``DEFAULT_MIN_PIXELS``), an axis of one pixel or more
-    pixels than a cuFFT plan takes (2**31 - 1), or its device buffers and cuFFT
-    plan do not fit in the device memory that is free and that
-    ``CUPY_GPU_MEMORY_LIMIT`` allows, once the kept plans are dropped (a plan
-    that cuFFT cannot allocate, ``CUFFT_ALLOC_FAILED``, does not fit; logged
+    hold it: its planes have fewer than ``gpu_min_size`` pixels (the option
+    of :func:`bind`, ``kernels["gpu_min_size"]["fft"]``; default
+    ``DEFAULT_MIN_SIZE``), an axis of one pixel or more pixels
+    than a cuFFT plan takes (2**31 - 1), or its device buffers and the work
+    area of its cuFFT plan (cuFFT's size of it, found before the plan is
+    made; a kept plan of the call's shape already holds its own) do not fit
+    in the device memory that is free and that its ``gpu_memory_limit`` (and
+    CuPy's pool limit) allows, once the kept plans are dropped (a plan that
+    cuFFT cannot allocate, ``CUFFT_ALLOC_FAILED``, does not fit; logged
     once). The trace line has ``reason``.
 ``"declined"``
     The reference ran it, as given, because the GPU entries do not take its
@@ -75,10 +79,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
 The kernels plugin (``tests/kernels_plugin.py``) sets the pixel floor to 0 for
 an ``fft=gpu`` session, so that the GPU runs the tests' planes. Errors are not
 retried on the CPU: without CuPy, a CUDA device or cuFFT the first call that
-needs the GPU raises ``RuntimeError`` (an invalid ``CUPY_GPU_MEMORY_LIMIT``
-raises ``ValueError``), and so does a failing CUDA or cuFFT call, after which
-an input given with ``overwrite_input`` may hold some planes of the result
-(those before the failing one, in C order).
+needs the GPU raises ``RuntimeError``, and so does a failing CUDA or cuFFT
+call, after which an input given with ``overwrite_input`` may hold some planes
+of the result (those before the failing one, in C order).
 """
 
 import collections
@@ -86,7 +89,6 @@ import functools
 import inspect
 import logging
 import operator
-import os
 import time
 from typing import NamedTuple
 
@@ -98,11 +100,11 @@ from astroviper._kernels.gpu import _runtime
 __all__ = [
     "ACCURACY",
     "DECLINED",
-    "DEFAULT_MIN_PIXELS",
+    "DEFAULT_MIN_SIZE",
     "GPU",
-    "MIN_PIXELS_ENV",
     "PLAN_CACHE",
     "ROUTED",
+    "bind",
     "check_environment",
     "fft_lm_to_uv",
     "ifft_uv_to_lm",
@@ -110,9 +112,9 @@ __all__ = [
 
 #: The paths of a call (see the module docstring).
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
-#: Calls whose planes have fewer pixels run on the CPU.
-MIN_PIXELS_ENV = "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS"
-DEFAULT_MIN_PIXELS = 128 * 128
+#: The default of ``gpu_min_size``, in pixels per plane: calls whose planes
+#: have fewer run on the CPU.
+DEFAULT_MIN_SIZE = 128 * 128
 #: The constant of the accuracy bound (see the module docstring).
 ACCURACY = 4.0
 #: The plane shapes whose cuFFT plans are kept.
@@ -162,37 +164,64 @@ def ifft_uv_to_lm(*args, **kwargs):
     """``ifft_uv_to_lm`` of the reference, with the same arguments and results
     (to an FFT's rounding), on the GPU or on the CPU (see the module docstring),
     which also raises the reference's exceptions."""
-    return _call("ifft_uv_to_lm", args, kwargs)
+    return _call("ifft_uv_to_lm", None, None, args, kwargs)
 
 
 def fft_lm_to_uv(*args, **kwargs):
     """``fft_lm_to_uv`` of the reference, with the same arguments and results;
     see :func:`ifft_uv_to_lm`."""
-    return _call("fft_lm_to_uv", args, kwargs)
+    return _call("fft_lm_to_uv", None, None, args, kwargs)
 
 
-def min_pixels():
-    """``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS``: calls whose planes have fewer
-    pixels run on the CPU (default ``DEFAULT_MIN_PIXELS``; 0 runs every call
-    on the GPU that it can hold)."""
-    value = os.environ.get(MIN_PIXELS_ENV)
-    if value is None:
-        return DEFAULT_MIN_PIXELS
-    try:
-        pixels = int(value)
-    except ValueError:
-        pixels = -1
-    if pixels < 0:
-        raise ValueError(f"{MIN_PIXELS_ENV}={value!r}: expected a pixel count >= 0")
-    return pixels
+def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
+    """Entry ``entry`` of this module with its options.
+
+    Parameters
+    ----------
+    entry : str
+        ``"ifft_uv_to_lm"`` or ``"fft_lm_to_uv"``.
+    gpu_min_size : int or None
+        The calls whose planes have fewer pixels run on the CPU (the
+        reference); 0 runs on the GPU every call it can hold. None:
+        ``DEFAULT_MIN_SIZE``.
+    gpu_memory_limit : int, str or None
+        The most device memory a call may use, as
+        ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
+        ``"<p>%"`` of the device's memory); a call whose buffers and cuFFT
+        plan (its work area) do not fit runs on the CPU. None: no limit but
+        CuPy's.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and results (the module's
+        own entry when both options are None).
+
+    Raises
+    ------
+    TypeError, ValueError
+        For another entry (``ValueError``) or an invalid option.
+    """
+    function = {"ifft_uv_to_lm": ifft_uv_to_lm, "fft_lm_to_uv": fft_lm_to_uv}.get(entry)
+    if function is None:
+        raise ValueError(
+            f"{entry!r} is not an entry of {__name__}: ifft_uv_to_lm, fft_lm_to_uv"
+        )
+    floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
+    if floor is None and limit is None:
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _call(entry, floor, limit, args, kwargs)
+
+    return bound
 
 
 def check_environment():
     """The checks of ``python -m astroviper._kernels --check``, which touch no
-    device: the pixel floor and ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), and
-    that CuPy is installed and can find NVRTC, the CUDA headers and cuFFT
-    (``RuntimeError``)."""
-    min_pixels()
+    device: that CuPy is installed and can find NVRTC, the CUDA headers and
+    cuFFT (``RuntimeError``)."""
     _runtime.check_environment()
     _runtime.check_cufft()
 
@@ -212,8 +241,10 @@ def _evict_plans():
 _runtime.register_cache("fft", _evict_plans)
 
 
-def _call(entry, args, kwargs):
-    floor = min_pixels()
+def _call(entry, floor, limit, args, kwargs):
+    """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
+    device memory limit of :func:`bind`."""
+    floor = DEFAULT_MIN_SIZE if floor is None else floor
     reference = impl("fft", entry, "ref")
     call = _bind(entry, reference, args, kwargs)
     if call is None:
@@ -223,7 +254,7 @@ def _call(entry, args, kwargs):
     if reason is None:
         stats = {}
         try:
-            result = _run(call, stats)
+            result = _run(call, stats, limit)
             report_path(
                 "fft",
                 GPU,
@@ -341,7 +372,7 @@ def _routing(call, floor):
     n0, n1 = call.array.shape[-2:]
     pixels = n0 * n1
     if pixels < floor:
-        return f"planes of {pixels} pixels, below {MIN_PIXELS_ENV}={floor}"
+        return f"planes of {pixels} pixels, below gpu_min_size={floor}"
     if min(n0, n1) < 2:
         return f"planes of {n0} x {n1} pixels: an axis of one pixel"
     if pixels > _INT_MAX:
@@ -350,24 +381,27 @@ def _routing(call, floor):
 
 
 # ---------------------------------------------------------------------------------------------- the GPU
-def _run(call, stats=None):
+def _run(call, stats=None, limit=None):
     """Transform the call's planes on the GPU and return the result.
 
     Raises ``_DoesNotFit`` before it writes anything when the device buffers
-    or the plan do not fit. ``stats``, a dict, receives the timings."""
+    or the plan do not fit. ``stats``, a dict, receives the timings.
+    ``limit`` is the call's device memory limit, as
+    ``_runtime.Device.available`` takes it."""
     stats = {} if stats is None else stats
     t0 = time.perf_counter()
     device = _runtime.require_device()
     stats.update(init_s=time.perf_counter() - t0, versions=device.versions)
     with device.lock, device.cp.cuda.Device(device.id), device.stream:
-        return _Transform(device, call, stats).run()
+        return _Transform(device, call, stats, limit).run()
 
 
 class _Transform:
     """One call on the GPU: its device buffers and plan, and its planes in order."""
 
-    def __init__(self, device, call, stats):
+    def __init__(self, device, call, stats, limit=None):
         self.device, self.cp, self.call, self.stats = device, device.cp, call, stats
+        self.limit = limit  # the call's device memory limit (Device.available)
         self.n0, self.n1 = call.array.shape[-2:]
         self.even = self.n0 % 2 == 0 and self.n1 % 2 == 0
         self.inverse = call.entry == "ifft_uv_to_lm"
@@ -408,29 +442,43 @@ class _Transform:
 
     def _allocate(self):
         """The call's device buffers (one plane, two when it rolls) and its
-        cuFFT plan, from the cache, or ``_DoesNotFit``."""
+        cuFFT plan, from the cache, or ``_DoesNotFit``.
+
+        The call needs its buffers and its plan's work area (cuFFT's size,
+        ``Device.fft_work_size``; none for most powers of two), counted once:
+        a kept plan of the call's shape is already in the pool's used bytes,
+        which ``Device.available`` subtracts, so only a new plan's work area
+        is added to the buffers."""
         cp, call, device = self.cp, self.call, self.device
-        shape = (self.n0, self.n1)
+        shape, key = (self.n0, self.n1), (self.n0, self.n1, call.dtype)
         count = 1 if self.even else 2
-        needed = count * self.n0 * self.n1 * call.dtype.itemsize
+        planes = count * _runtime.pool_bytes(self.n0 * self.n1 * call.dtype.itemsize)
+        work = None
         for attempt in (0, 1):
-            available, limit = device.available()
-            if needed <= available:
-                try:
+            available, cap = device.available(self.limit)
+            try:
+                work = 0 if key in _plans else device.fft_work_size(*key)
+                if planes + work <= available:
                     buffers = [cp.empty(shape, call.dtype) for _ in range(count)]
                     return buffers, self._plan(buffers[0])
-                except Exception as e:
-                    if not self._out_of_memory(e):
-                        raise
-                    buffers = None
+            except Exception as e:
+                if not self._out_of_memory(e):
+                    raise
+                buffers = None
             # Drop the kept plans (their work areas), then try again.
             if attempt == 0 and device.reclaim():
                 continue
             break
+        needed = f"more than {planes}" if work is None else planes + work
+        area = (
+            "a work area that cuFFT could not size"
+            if work is None
+            else f"{work} for the plan's work area"
+        )
         raise _DoesNotFit(
             f"a call on planes of {self.n0} x {self.n1} {call.dtype} needs {needed} "
-            f"bytes of device memory and a cuFFT plan, {available} bytes are "
-            f"available ({_runtime.LIMIT_ENV}: {limit or 'unset'})"
+            f"bytes of device memory and a cuFFT plan ({planes} for its planes, "
+            f"{area}), {available} bytes are available ({_runtime.limit_text(cap)})"
         )
 
     def _out_of_memory(self, error):

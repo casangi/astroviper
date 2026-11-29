@@ -311,12 +311,18 @@ def add_uv_sampling_grid_single_field(
 
     if chan_mode == "cube":
         from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+            get_frequency_boundaries,
             map_visibility_frequencies_to_image,
         )
 
         n_imag_chan = img_xds.sizes["frequency"]
         frequency_map = map_visibility_frequencies_to_image(
-            ms_xdt.frequency.values, img_xds.frequency.values
+            ms_xdt.frequency.values,
+            img_xds.frequency.values,
+            full_image_frequencies=img_xds.frequency.attrs.get(
+                "full_image_frequencies"
+            ),
+            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
         )
     else:  # continuum
         n_imag_chan = 1  # Making only one continuum image.
@@ -406,6 +412,8 @@ def make_point_spread_function_single_field(
     processing_function_threads=1,
     fft_backend="pyfftw",
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Build the point spread function for a single-field image chunk.
 
@@ -529,6 +537,22 @@ def make_point_spread_function_single_field(
     complex_dtype : numpy.dtype, optional
         Complex precision of the gridded data.  Defaults to
         ``numpy.complex128``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
+        size below which a ``gpu`` call runs on the CPU),
+        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
+        the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -621,6 +645,7 @@ def make_point_spread_function_single_field(
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
         gridding_kernel=cgk_1D,
+        kernels=kernels,
     )
     T_fft_norm = time.time() - T_start_fft_norm
 
@@ -647,6 +672,8 @@ def make_subtraction_point_spread_function_single_field(
     processing_function_threads=1,
     fft_backend="pyfftw",
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Build the PSF of twice the image size that exact PSF subtraction uses.
 
@@ -761,6 +788,22 @@ def make_subtraction_point_spread_function_single_field(
     complex_dtype : numpy.dtype, optional
         Complex precision of the gridded data: ``complex64`` gives a float32
         PSF, ``complex128`` (the default) a float64 one.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
+        size below which a ``gpu`` call runs on the CPU),
+        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
+        the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -795,6 +838,7 @@ def make_subtraction_point_spread_function_single_field(
         time_coords=image_params["time_coords"],
         do_sky_coords=False,
     )
+    psf_xds.frequency.attrs.update(img_xds.frequency.attrs)
     psf_xds.attrs["type"] = "image_dataset"
     psf_xds = psf_xds.xr_img.add_data_group(
         new_data_group_name="residual",
@@ -811,6 +855,7 @@ def make_subtraction_point_spread_function_single_field(
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
+        kernels=kernels,
     )
     point_spread_function = psf_xds["POINT_SPREAD_FUNCTION"].values
     if made_once:

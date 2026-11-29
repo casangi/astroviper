@@ -24,6 +24,7 @@ def residual_cycle_continuum_single_field(
     last_residual_cycle=False,
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Grid residual products for one continuum visibility partition.
@@ -201,6 +202,22 @@ def residual_cycle_continuum_single_field(
         number. Its ``VISIBILITY_NORMALIZATION`` and
         ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
         gridders' that sum times the kernel's stencil sums.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
+        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
+        (default) calls the reference kernels, as without this parameter. A
+        string selects implementations: an optional leading ``<impl>`` for
+        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
+        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
+        size below which a ``gpu`` call runs on the CPU),
+        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
+        the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -303,6 +320,7 @@ def residual_cycle_continuum_single_field(
                     },
                     image_data_group_in_name=image_data_group_in_name,
                     processing_function_threads=processing_function_threads,
+                    kernels=kernels,
                     input_checked=True,
                 )
             else:
@@ -372,6 +390,7 @@ def residual_cycle_continuum_single_field(
                 image_data_group_in_name=image_data_group_in_name,
                 image_data_group_out_name=image_data_group_in_name,
                 gridding_kernel_params=gridding_kernel_params,
+                kernels=kernels,
                 input_checked=True,
             )
 

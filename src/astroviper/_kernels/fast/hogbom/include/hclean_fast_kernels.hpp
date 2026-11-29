@@ -1,6 +1,6 @@
 #pragma once
 
-// The routines of the fast Hogbom minor cycle that are built once per
+// The routines of the fast Hogbom model update that are built once per
 // instruction set: the fused pass over the searched pixels, the deferred
 // subtraction from the other pixels (hclean_fast.hpp explains the split) and
 // the direct pass over a small plane.

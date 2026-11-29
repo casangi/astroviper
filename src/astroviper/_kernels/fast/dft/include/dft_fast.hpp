@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "dft_s_kernels.hpp"
+#include "isa.hpp"
 
 namespace dft_fast {
 
@@ -67,6 +68,7 @@ struct Call {
     i64 n_time, n_baseline, n_vis_chan, n_pol;
     Element model_type, vis_type;
     int threads;  // processing_function_threads
+    astroviper::fast::Isa isa;  // the routines of path S (the entry's isa option)
 };
 
 // Decides the path of a call and, for path S, writes its visibilities: the
@@ -76,11 +78,10 @@ struct Call {
 // declines with vis untouched.
 Path predict(const Call& call);
 
-// The routines of the instruction set chosen for this process
-// (astroviper::fast::select_isa of fast/common/isa.hpp), read once, at the
-// first call (the module's import). Throws std::invalid_argument for an
-// invalid ASTROVIPER_KERNELS_ISA.
-const Kernels& kernels();
+// The routines of instruction set isa (fast/common/isa.hpp), which a call
+// chooses (parse_isa of its isa option). isa is avx2 only where best_isa()
+// returns it.
+const Kernels& kernels(astroviper::fast::Isa isa);
 
 // Path S's view of one model plane: one time and channel of the model, with
 // all of its referenced polarizations (so a polarization's bits may depend on
