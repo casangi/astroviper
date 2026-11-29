@@ -744,6 +744,33 @@ def test_t16_a_buffer_too_small_keeps_its_pass_on_the_host(
     _check_search(r, record)
 
 
+def test_t16_a_short_noise_idx_keeps_noise_on_the_host(device, stage2, record):
+    """L6b review r1 R4: the noise samples' indices live in the slot's noise_idx
+    buffer (kept per plane; D2 sizes it for the bound); a buffer of one index,
+    short of the plane's samples, keeps the noise pass on the host with the
+    same bits."""
+    shape = (128, 128)
+    sizes = _sizes(stage2, shape, ("noise",))
+    # 4 scales of N samples (the stride is 1 below 400000 pixels), 8 bytes each
+    assert sizes["noise_idx"] == 8 * 4 * shape[0] * shape[1]
+    k = gpu_asp.kernels(device, np.float64)
+    residual, psf = _plane_inputs(*shape, np.float64, 78)
+    mask = np.ascontiguousarray(_disk_mask(shape[0]), np.float64)
+    options = SCALES[5] | {"asp_scale_significance": True}
+    for indices, ran in ((sizes["noise_idx"], {"noise": 1}), (8, {})):
+        made = gpu_asp.Table(
+            device, [k], [dict(sizes, noise_idx=indices)], stage2=stage2
+        )
+        try:
+            with made:
+                r = dev._pass_check("noise", residual, psf, mask, options)
+        finally:
+            made.close()
+        assert r["device"]["passes"] == ran, (indices, r["device"]["passes"])
+        assert r["device"]["index_uploads"] == len(ran)
+    _check_noise(r, record)
+
+
 # ---------------------------------------------------------------- T16 "noise" and "search"
 def _check_search(r, record):
     """The device arm's search of the setup (every initial scale's extreme and

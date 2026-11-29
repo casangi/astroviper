@@ -908,9 +908,9 @@ def _d2(ny, nx, passes, blocks, shared, itemsize=8, box=None):
             continue
         # the residual's convolutions with the scales: double(residual) for float32 (8 N), F and P, the work
         # spectrum, the inverse's rows (8 N), the 1-D spectra of 4 scales; the search's row extrema (48 bytes for
-        # each of the 4 scales' ny rows: it reads the scale masks, 4 N bytes, too), the noise's sample indices and
-        # values (8 + 8 bytes for each of 4 scales' samples, at most ceil(N / stride) with estimateScaleNoise's
-        # stride max(1, N // 400000))
+        # each of the 4 scales' ny rows: it reads the scale masks, 4 N bytes, too), the noise's sample values (8
+        # bytes for each of 4 scales' samples, at most ceil(N / stride) with estimateScaleNoise's stride max(1, N //
+        # 400000)) and their indices in the slot's noise_idx buffer (8 bytes each, kept per plane: R4)
         hx = nx // 2 + 1
         grid, uses_work = _grid_arena(nx, ny, True, True, ny, blocks, shared)
         scales = grid + (_take(8 * n) if itemsize == 4 else 0) + 2 * _take(16 * hx * ny)
@@ -921,7 +921,8 @@ def _d2(ny, nx, passes, blocks, shared, itemsize=8, box=None):
             sizes["scale_masks"] = 4 * n
         else:
             samples = 4 * -(-n // max(1, n // 400000))
-            scales += _take(8 * samples) + _take(8 * samples)
+            scales += _take(8 * samples)
+            sizes["noise_idx"] = 8 * samples
         arena = max(arena, scales)
     if "scale_update" in passes:
         # the padded grid's backward (the rows j < ny): P, the work spectrum, the inverse's rows (8 px ny), the
