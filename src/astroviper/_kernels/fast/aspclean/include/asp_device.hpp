@@ -1248,6 +1248,7 @@ struct ObjectiveProbe {
     std::vector<double> value, grad0, grad1;
     std::vector<unsigned char> padded;
     int posI = 0, posJ = 0;
+    bool psfHostCopy = false;  // the host made psfXfrPad_ from the device's (for a host consumer, R3)
     DeviceStats stats;
 };
 

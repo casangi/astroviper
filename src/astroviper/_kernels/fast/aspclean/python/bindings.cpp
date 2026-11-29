@@ -1082,6 +1082,7 @@ py::dict objective_arm(const aspdev::ObjectiveProbe& p) {
     for (std::size_t k = 0; k < p.padded.size(); ++k) padded.mutable_at(static_cast<py::ssize_t>(k)) = p.padded[k];
     a["padded"] = padded;
     a["position"] = py::make_tuple(p.posI, p.posJ);
+    a["psf_host_copy"] = p.psfHostCopy;
     stats_fields(a, p.stats);
     return a;
 }

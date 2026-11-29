@@ -388,8 +388,11 @@ struct FastObjective {
 #if ASP_DEVICE
     // asp=gpu: makes the host's psfXfrPad when the device holds it (empty: the host has it), before its padded branch.
     std::function<void()> needPsfXfrPad;
-    // asp=gpu's "objective" pass (empty: none): an evaluation's transforms on the device, CA and CD made there;
-    // false: the host's lines run.
+    // asp=gpu's "objective" pass (empty: none): whether the device takes an evaluation on the grid lx x ly (padded:
+    // the padded branch) with nr x nc rows and columns to sum, decided before the host's PSF spectrum is taken (a
+    // padded evaluation on the device needs no host psfXfrPad, R3); then its transforms on the device, CA and CD made
+    // there (true; it throws DeviceFailure when it cannot run after deviceTakes said it would).
+    std::function<bool(int, int, bool, int, int)> deviceTakes;
     std::function<bool(const aspdev::ObjectiveGrid&, Buf<double>&, Buf<double>&)> deviceSpectra;
 #endif
 
@@ -415,7 +418,11 @@ struct FastObjective {
             lx = padNx; ly = padNy; ox = 0; oy = 0; px = minI; py = minJ;
         }
 #if ASP_DEVICE
-        if (padded && needPsfXfrPad) needPsfXfrPad();
+        // asp=gpu: whether the "objective" pass takes this evaluation, before the PSF spectrum is taken (R3)
+        const int deviceNr = maxJ > minJ ? maxJ - minJ : 0, deviceNc = maxI > minI ? maxI - minI : 0;
+        const bool onDevice =
+            deviceNr > 0 && deviceNc > 0 && deviceTakes && deviceTakes(lx, ly, padded, deviceNr, deviceNc);
+        if (padded && needPsfXfrPad && !onDevice) needPsfXfrPad();
 #endif
         const cpx* psfFT = padded ? psfXfrPad.data() : psfCutouts.get(lx, ly);
         const int hx = lx / 2 + 1;
@@ -448,7 +455,7 @@ struct FastObjective {
         const int c0 = minI + ox, nc = maxI > minI ? maxI - minI : 0;
         const std::size_t nthreads = threads.get();
 #if ASP_DEVICE
-        if (nr > 0 && nc > 0 && deviceSpectra &&
+        if (onDevice &&
             deviceSpectra(aspdev::ObjectiveGrid{lx, ly, padded, psfFT, &Gx, &Hx, &Gy, &Hy, norm, dnorm, r0, nr, c0, nc},
                           ws.CA, ws.CD)) {
         } else  // asp=gpu's "objective" pass made CA and CD
@@ -1125,6 +1132,10 @@ public:
             obj.deviceSpectra = [this](const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
                 return deviceObjective(g, CA, CD);
             };
+        if (dev_)
+            obj.deviceTakes = [this](int lx, int ly, bool padded, int nr, int nc) {
+                return deviceObjectiveTakes(lx, ly, padded, nr, nc);
+            };
         for (const std::array<double, 2>& x : points) {
             std::vector<double> grad(2);
             p.value.push_back(obj({x[0], x[1]}, grad));
@@ -1144,6 +1155,7 @@ public:
         }
         p.posI = posOptI_;
         p.posJ = posOptJ_;
+        p.psfHostCopy = psfXfrHost_;
         if (dev_) p.stats = dev_->stats();
         return p;
     }
@@ -1216,21 +1228,32 @@ private:
         return b.cutouts + at;
     }
 
-    // An objective evaluation's transforms on the device ("objective"); false: the host's lines run.
+    // Whether the "objective" pass takes an evaluation on the grid lx x ly (padded: the padded branch) with nr x nc
+    // rows and columns to sum (FastObjective's deviceTakes, asked before the host's PSF spectrum is taken, R3): the
+    // call places it for the grid, and the plane's slot holds its layout and the grid's PSF spectrum (the padded one:
+    // the psf pass's, or the host's uploaded now; a cutout's: the cache can hold it).
+    bool deviceObjectiveTakes(int lx, int ly, bool padded, int nr, int nc) {
+        const double pixels = static_cast<double>(lx) * static_cast<double>(ly);
+        if (!dev_ || !dev_->places(aspdev::Pass::kObjective, pixels)) return false;
+        const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kObjective, pixels);
+        if (!slot || !aspdev::objective_fit(*slot, lx, ly, nr, nc)) return false;
+        if (padded) return devicePsfXfr(*slot);
+        const std::size_t bytes = 16 * (static_cast<std::size_t>(lx) / 2 + 1) * static_cast<std::size_t>(ly);
+        return slot->buffers.cutouts != 0 && bytes <= slot->buffers.cutoutsBytes;
+    }
+
+    // An objective evaluation's transforms on the device ("objective"), which deviceObjectiveTakes took: a pass that
+    // then cannot run throws DeviceFailure (the plane replays; a padded evaluation has no host psfXfrPad then, R3).
     bool deviceObjective(const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
         const double pixels = static_cast<double>(g.lx) * static_cast<double>(g.ly);
-        if (!dev_ || !dev_->places(aspdev::Pass::kObjective, pixels)) return false;
         const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kObjective, pixels);
-        if (!slot || !aspdev::objective_fit(*slot, g.lx, g.ly, g.nr, g.nc)) return false;
         cudadrv::CUdeviceptr psf = 0;
-        if (g.padded) {
-            if (!devicePsfXfr(*slot)) return false;
-            psf = slot->buffers.psfXfr;
-        } else {
-            psf = deviceCutout(*slot, g.lx, g.ly, g.psfFT);
+        if (slot && aspdev::objective_fit(*slot, g.lx, g.ly, g.nr, g.nc)) {
+            if (!g.padded) psf = deviceCutout(*slot, g.lx, g.ly, g.psfFT);
+            else if (devicePsfXfr(*slot)) psf = slot->buffers.psfXfr;
         }
-        if (psf == 0) return false;
+        if (psf == 0) throw aspdev::DeviceFailure("asp device: the objective did not run on the slot that took it");
         const std::size_t n = static_cast<std::size_t>(g.nr) * static_cast<std::size_t>(g.nc);
         CA.resize(n);
         CD.resize(n);
@@ -2207,6 +2230,10 @@ private:
         if (dev_)      // asp=gpu's "objective" pass: the evaluations' transforms on the device
             obj.deviceSpectra = [this](const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
                 return deviceObjective(g, CA, CD);
+            };
+        if (dev_)
+            obj.deviceTakes = [this](int lx, int ly, bool padded, int nr, int nc) {
+                return deviceObjectiveTakes(lx, ly, padded, nr, nc);
             };
 #endif
         std::vector<double> x = {strengthOptimum / rescale, initScaleSizes_[optimumScale]};
