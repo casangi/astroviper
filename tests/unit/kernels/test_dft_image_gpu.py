@@ -44,8 +44,12 @@ exceptions for every call that the shared predicate
   call ``bind(entry)`` takes the routing rule's path (``"I"`` or ``"X"``,
   ``cases.expected_path``), the GPU's call has engine IR's outcome (bytes,
   or the reference's exception), and the subset rule holds (gpu takes =>
-  fast takes => the reference runs the call as given). The interface as L9
-  S1 built it: ``info["samples"]``, ``_pack``'s arrays (the twin's
+  fast takes => the reference runs the call as given). Either side of the
+  fast imager's sample floor (``XA_MIN_SAMPLES``; K_min - 1 and K_min kept
+  samples on a folding grid, both entries): the GPU's call writes engine
+  IR's bytes; below the floor they are the public fast call's (engine IR),
+  at the floor the public call takes engine XA (``xa_twin``'s bytes). The
+  interface as L9 S1 built it: ``info["samples"]``, ``_pack``'s arrays (the twin's
   ``collect_samples``, bit for bit) and None for a declined call, IR's
   ``RATES`` taken over by the route.
 * **Bitwise grid** (on a device): every case of the shared corpus
@@ -369,7 +373,7 @@ def _expected(call):
 def _check(call, **options):
     """Run ``call`` by ``bind(entry, gpu_min_size=0, **options)`` (an option
     ``gpu_min_size`` replaces the 0) and compare both outputs' bytes with the
-    fast imager's own call at each ISA (C1), which are the twin's (mode P)."""
+    fast imager's engine IR at each ISA (C1), which are the twin's (mode P)."""
     image, normalization = _expected(call)
     call.run(gpu.bind(call.entry, **({"gpu_min_size": 0} | options)))
     differ = (
@@ -1181,7 +1185,7 @@ def _outputs(call):
 
 
 def _ir(call):
-    """IR's outputs of ``call`` (the fast imager's own call, which are the
+    """IR's outputs of ``call`` (the fast imager's engine IR, which are the
     twin's in mode P), on copies."""
     return _expected(call)
 
@@ -1449,6 +1453,69 @@ def test_c1_gpu_and_fast_take_each_call_alike(request, monkeypatch, name):
     assert gpu_paths == [gpu.GPU if taken else gpu.DECLINED]
     assert _same_outcome(got, outcomes[0])
     cases.check_subset(call, fast=path, gpu=gpu_paths[0])
+
+
+def _floor_call(entry, samples):
+    """A call of ``entry`` on a centred 16 x 16 grid (it folds: F = 256 / 81)
+    with ``samples`` kept samples on one plane (a time a sample), w mixed."""
+    return cases.synth(
+        entry=entry,
+        dtype="complex128" if entry == cases.IMAGE else "float64",
+        n_l=16,
+        n_m=16,
+        n_time=samples,
+        n_baseline=1,
+        w="mixed",
+        seed=4000 + samples,
+    )
+
+
+@pytest.mark.parametrize("side", ("below", "at"))
+@pytest.mark.parametrize("entry", cases.ENTRIES)
+def test_c1_on_either_side_of_the_fast_imagers_sample_floor(
+    device, monkeypatch, entry, side
+):
+    """C1 at the fast imager's sample floor (``XA_MIN_SAMPLES``: 128 kept
+    samples per plane for ``dft_image``, 256 for the uv sampling), on a
+    folding grid: K_min - 1 samples (the routing rule's engine IR) and K_min
+    (engine XA). On both sides the GPU's call ``bind(entry, gpu_min_size=0)``
+    writes the bytes of the fast imager's engine IR at each ISA (C1's
+    oracle, which are ``ir_twin``'s in mode P). Below the floor they are
+    also the bytes of the public fast call ``bind(entry, isa=...)`` at each
+    ISA, which reports "I". At the floor the public call reports "X" and
+    writes engine XA's bytes (``xa_twin``'s), which the GPU's are not: the
+    GPU imager writes IR's bytes on every call (U-I2 (b))."""
+    fast = _built_fast()
+    samples = fast.XA_MIN_SAMPLES[entry] - (side == "below")
+    routed = "I" if side == "below" else "X"
+    call = _floor_call(entry, samples)
+    v = cases.named(call.entry, call.args, call.kwargs)
+    assert cases.kept_counts(entry, v) == (samples, 1)
+    assert cases.fold_factor(v["l"], v["m"]) >= cases.FOLD_MIN
+    assert cases.expected_path(call) == routed
+    path, info = fast.decide(entry, *call.args, **call.kwargs)
+    assert (path, info["samples"]) == (routed, samples)
+    ir_image, ir_normalization = _expected(_floor_call(entry, samples))
+    gpu_paths = _reports(monkeypatch, gpu)
+    on_gpu = _floor_call(entry, samples)
+    with np.errstate(all="ignore"):
+        on_gpu.run(gpu.bind(entry, gpu_min_size=0))
+    assert gpu_paths == [gpu.GPU]
+    assert _differing(on_gpu.values["image"], ir_image) == 0
+    assert _differing(on_gpu.values["normalization"], ir_normalization) == 0
+    if side == "at":
+        xa = _floor_call(entry, samples)
+        with np.errstate(all="ignore"):
+            xa.run(lambda *a, **k: twin.xa_twin(entry, *a, **k))
+    fast_paths = _reports(monkeypatch, fast)
+    for isa in _c1_isas(fast):
+        public = _floor_call(entry, samples)
+        with np.errstate(all="ignore"):
+            public.run(fast.bind(entry, isa=isa))
+        want = on_gpu if side == "below" else xa
+        for part in ("image", "normalization"):
+            assert _differing(public.values[part], want.values[part]) == 0, (isa, part)
+    assert fast_paths == [routed] * len(_c1_isas(fast))
 
 
 @pytest.mark.parametrize("name", ("weights_nan_zero", "planes_2x3", "uv_planes"))
