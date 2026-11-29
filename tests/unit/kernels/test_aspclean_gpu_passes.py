@@ -1021,6 +1021,26 @@ def test_t16_the_residual_phase_is_the_hosts(attached, name, place, dtype, recor
     assert differing == 0
 
 
+def test_t16_pass_seconds_leave_out_their_nested_transfers(attached):
+    """L6b review r1 R2: a device pass's seconds (pass_s) leave out the
+    uploads, measures and downloads inside it, which upload_s, step_s and
+    download_s count (pass_nested_s says how many): the trace's device_s, their
+    sum, counts each second once. A device scale update makes the residual
+    resident (an upload) and measures the box inside its window."""
+    residual, psf = _plane_inputs(128, 128, np.float64, 77)
+    components = [(64, 64, 4.0, 0.1), (60, 70, 2.0, 0.1), (70, 60, 8.0, -0.05)]
+    for passes in ("scale_update", ["scale_update", "search"]):
+        r = dev._update_check(passes, residual, psf, None, SCALES[5], components)
+        d = r["device"]
+        nested, timed = (
+            d["pass_nested_s"],
+            d["upload_s"] + d["step_s"] + d["download_s"],
+        )
+        assert d["pass_s"] > 0.0 and 0.0 < nested <= timed * (1 + 1e-9), d
+        h = r["host"]
+        assert h["pass_s"] == h["pass_nested_s"] == 0.0
+
+
 # ---------------------------------------------------------------- T16 "padded_convolve"
 def _phase_inputs(name, dtype):
     inputs = fast_suite._scene(name)
