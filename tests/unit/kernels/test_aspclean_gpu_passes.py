@@ -941,11 +941,12 @@ def test_t16_the_scale_update_is_the_hosts(attached, name, place, dtype, record)
 
 def test_t16_scale_updates_keep_the_residual_and_model_on_the_device(attached):
     """Residency: consecutive device scale updates with a device search between
-    them move the residual and the model up once each (b N), with the PSF
-    (8 N) and the box mask at the plane's first entry; nothing more but the
-    1-D inputs, the tables, the masks' bytes and the measures' 64 bytes go up,
-    and only the search's row extrema, the measures, the lazy sum's rows and
-    the arrays at the end come down."""
+    them move the residual and the model up once each (b N), and the box mask
+    at the first measure (R5: the PSF, 8 N, only at a first device step, which
+    a scale update is not); nothing more but the 1-D inputs, the tables, the
+    masks' bytes and the measures' 64 bytes go up, and only the search's row
+    extrema, the measures, the lazy sum's rows and the arrays at the end come
+    down."""
     ny = nx = 128
     residual, psf = _plane_inputs(ny, nx, np.float64, 74)
     components = [(64, 64, 4.0, 0.1), (60, 70, 2.0, 0.1), (70, 60, 8.0, -0.05)]
@@ -970,12 +971,59 @@ def test_t16_scale_updates_keep_the_residual_and_model_on_the_device(attached):
     # their own small inputs only (well under one plane's b N)
     assert three["upload_bytes"] - one["upload_bytes"] < 8 * n
     assert three["download_bytes"] - one["download_bytes"] < 8 * n
-    assert (
-        one["upload_bytes"] >= 8 * n + 8 * n + 8 * n
-    )  # the residual, the model, the PSF
+    assert one["upload_bytes"] >= 8 * n + 8 * n  # the residual, the model
+    assert (one["residual_uploads"], one["psf_uploads"], one["mask_uploads"]) == (
+        1,
+        0,
+        1,
+    )
+    assert (three["residual_uploads"], three["psf_uploads"], three["mask_uploads"]) == (
+        1,
+        0,
+        1,
+    )
     assert (
         one["download_bytes"] >= 8 * n + 8 * n
     )  # the residual and the model at the end
+
+
+def test_t16_passes_on_the_residual_move_no_psf(attached, record):
+    """L6b review r1 R5: the PSF (8 N) and the box mask go up at the first
+    device step that reads them: noise and search on the device move neither
+    (the residual once), a device scale update the box mask only (its
+    measure), and a device step both."""
+    residual, psf = _plane_inputs(128, 128, np.float64, 75)
+    options = SCALES[5] | {"asp_scale_significance": True}
+    r = dev._pass_check(["noise", "search"], residual, psf, None, options)
+    device = r["device"]
+    assert device["passes"] == {"noise": 1, "search": 1}, device["passes"]
+    assert (
+        device["residual_uploads"],
+        device["psf_uploads"],
+        device["mask_uploads"],
+    ) == (1, 0, 0)
+    _check_noise(r, record)
+    _check_search(r, record)
+    u = dev._update_check(
+        "scale_update", residual, psf, None, SCALES[5], [(64, 64, 4.0, 0.1)]
+    )
+    device = u["device"]
+    assert (
+        device["residual_uploads"],
+        device["psf_uploads"],
+        device["mask_uploads"],
+    ) == (1, 0, 1)
+    n = 64
+    plane = np.zeros((n, n))
+    step = dev._device_step_check(
+        plane,
+        fast_suite._psf(n, n),
+        np.ones((n, n)),
+        (0, 0, n - 1, n - 1),
+        [[32, 32]],
+        [0.1],
+    )
+    assert step["steps"] == 1 and (step["psf_uploads"], step["mask_uploads"]) == (1, 1)
 
 
 # ---------------------------------------------------------------- T16 "residual_phase"
