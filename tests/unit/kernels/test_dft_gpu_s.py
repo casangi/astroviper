@@ -267,7 +267,7 @@ _COS = (
 
 
 def _round(x):
-    """round_to_integer (``dft_s_kernels.inc:40-42``)."""
+    """``dft_s_kernels.inc``'s ``round_to_integer``."""
     return np.subtract(np.add(x, _ROUND_MAGIC), _ROUND_MAGIC)
 
 
@@ -280,7 +280,7 @@ def _horner(z, coefficients):
 
 
 def cos_sin(turns):
-    """cos_sin_of_turns (``dft_s_kernels.inc:50-65``), one ufunc per
+    """``dft_s_kernels.inc``'s ``cos_sin_of_turns``, one ufunc per
     operation in its order."""
     reduced = np.subtract(turns, _round(turns))
     quarter = _round(np.multiply(4.0, reduced))
@@ -301,7 +301,7 @@ def cos_sin(turns):
 
 
 def _split(x):
-    """Veltkamp's split (``dft_s_kernels.inc:90-94``)."""
+    """Veltkamp's split (``dft_s_kernels.inc``'s ``split``)."""
     t = np.multiply(_SPLITTER, x)
     hi = np.subtract(t, np.subtract(t, x))
     return hi, np.subtract(x, hi)
@@ -309,7 +309,7 @@ def _split(x):
 
 def reduced_turns(a, b):
     """The turns a b reduced exactly before one rounding
-    (``dft_s_kernels.inc:102-107``)."""
+    (``dft_s_kernels.inc``'s ``reduced_turns``)."""
     a_hi, a_lo = _split(a)
     b_hi, b_lo = _split(b)
     p = np.multiply(a, b)
@@ -405,8 +405,8 @@ class Twin:
             x_im[c] = np.add(x_im[c], np.add(np.multiply(cs, ti), np.multiply(sn, tr)))
 
     def finalize(self, x_re, x_im, corr, n, C, n_pol):
-        """The values (n, n_pol, 2): write_samples' arithmetic
-        (``dft_call.hpp:97-108``); ``corr`` = (components, signs)."""
+        """The values (n, n_pol, 2): the arithmetic of ``dft_call.hpp``'s
+        ``write_samples``; ``corr`` = (components, signs)."""
         idx, sign = corr
         assert idx.dtype == np.int64 and idx.shape == sign.shape == (n_pol, 2)
         out = np.empty((n, n_pol, 2))

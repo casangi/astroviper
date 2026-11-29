@@ -5,9 +5,10 @@
 C3
     Every sample that ``gpu_s`` writes has path S's bytes: those that
     ``dft=fast``'s extension writes for the same call
-    (``fast/dft/src/dft_separable.cpp:127-205``, the operations of
-    ``dft_s_kernels.inc``, the write of ``dft_call.hpp:73-113``), whatever
-    the threads, the block size, the bands and the cos/sin variant. A plane's
+    (``fast/dft/src/dft_separable.cpp``'s ``compute_block``, the operations
+    of ``dft_s_kernels.inc``, the write of ``dft_call.hpp``'s
+    ``write_samples``), whatever the threads, the block size, the bands and
+    the cos/sin variant. A plane's
     layout and packed weights are ``dft=fast``'s own, computed on the host by
     its private entries ``_analyse`` and ``_pack`` (the C++ functions that its
     ``decide`` and ``dft_predict`` run); the device performs path S's
@@ -17,20 +18,22 @@ C3
 
     * the column phasors: per folded column f and sample k, the cosine and
       sine of the turns v_k m_f, reduced exactly before their one rounding
-      (Veltkamp's split and ``reduced_turns``, ``dft_s_kernels.inc:86-135``);
+      (``dft_s_kernels.inc``'s ``column_phasors``: Veltkamp's ``split`` and
+      ``reduced_turns``);
     * the GEMM: T_re = P cos and T_im = Q sin, each element the sequential
       sum, from +0.0, of the rounded products over the folded columns in
-      their order (``dft_s_generic.cpp:15-31``), whatever the tiling and
-      whether a product is formed on the integer pipe (the block's EMU mask:
-      ``dmul_emu``, ``__dmul_rn``'s bits); a k-step of 16 columns whose
+      their order (``dft_s_generic.cpp``'s ``multiply``), whatever the tiling
+      and whether a product is formed on the integer pipe (the block's EMU
+      mask: ``dmul_emu``, ``__dmul_rn``'s bits); a k-step of 16 columns whose
       weights in a 64-row tile are all +-0 is skipped there
       (:data:`_ZERO_TILES`, GD4 §6.3): its products are +-0 and an element,
       from +0.0, is never -0, so adding them changes no bit;
     * the sums over the kept image rows in their order: per sample, the row
       phasor of u_k l_i, then x_re += c t_re - s t_im and x_im += c t_im +
-      s t_re per component (``dft_s_kernels.inc:137-157``);
+      s t_re per component (``dft_s_kernels.inc``'s ``row_phasors`` and
+      ``add_row``);
     * per visibility polarization, its correlation of the components with
-      their signs (``dft_call.hpp:97-108``); then the write, narrowed to
+      their signs (``write_samples``'); then the write, narrowed to
       vis_data's dtype, of every value that has no NaN part.
 
     A sample's values depend only on its u, v and its model plane: a GEMM
@@ -43,17 +46,19 @@ The order of the work. The planes are those with samples of a call that
 ``decide()`` sends to path S, in its order (index a_time m_chan + a_chan),
 each with its used rows and its channels, both increasing; sample s of a
 plane is (rows[s // n_chans], chans[s % n_chans]), path S's order
-(``dft_call.hpp:30-60``). Before the first write, the block size n_b of each
-plane is fixed: it halves from :data:`_N_B` (not below 8) until the plane's
-device buffers (:func:`need`, at the block's size) fit the device memory that
-the call may use, after one ``Device.reclaim()`` if they do not fit at once; a
-plane that does not fit with blocks of 8 samples makes the call return
-``"fit"`` with nothing written (the CPU then runs it). Then per plane:
+(``dft_call.hpp``'s ``Samples``). Before the first write, the block size n_b
+of each plane is fixed: it halves from :data:`_N_B` (not below 8) until the
+plane's device buffers (:func:`need`, at the block's size) fit the device
+memory that the call may use, after one ``Device.reclaim()`` if they do not
+fit at once; a plane that does not fit with blocks of 8 samples makes the
+call return ``"fit"`` with nothing written (the CPU then runs it). Then per
+plane:
 ``_pack`` on the host, P and Q uploaded and the host copies dropped, and
 (:data:`_ZERO_TILES`) the flags of their zero tiles per band; per block of n_b
 samples: u and v scaled on the host (scale = RN(f / 299792458.0), u =
-RN(uvw0 scale), as ``dft_separable.cpp:149-152`` and ``:234``) and uploaded,
-the column phasors, the GEMM bands of :data:`_B_R` packed rows, each followed
+RN(uvw0 scale), as ``dft_separable.cpp``'s ``decide_path`` and
+``compute_block`` form them) and uploaded, the column phasors, the GEMM
+bands of :data:`_B_R` packed rows, each followed
 by its rows' sums, then the correlations; the block is downloaded and written
 (by dft.py's ``_write``, the path ``"gpu"``'s) before the next one starts. A
 plane without components (all its referenced values +-0) has no device work:
@@ -73,8 +78,9 @@ n_baseline axis: ``dft=fast``'s extension computes them meanwhile, in a
 thread (it releases the GIL), from views of vis_data and uvw from flat row
 r_s on as one time of model time t, the call's other arguments and threads.
 Its bytes are path S's: a sample's do not depend on how the rows are split
-between calls that take path S (``dft_separable.cpp:16-26``), and the share
-runs only when ``decide()`` sends it to path S on the call's planes (else
+between calls that take path S (``dft_separable.cpp``'s opening comment),
+and the share runs only when ``decide()`` sends it to path S on the call's
+planes (else
 ``share_rule`` ``"decide"``, and the GPU computes every row). r_s is timing
 only: a forced fraction f gives round(f n_rows) (1 and ``"off"``: no share);
 ``"auto"`` (:func:`split_rows`) compares the two rates, path S's
@@ -326,7 +332,8 @@ def scaled(call, rows_k, chans_k):
     """``(u, v)`` of the samples (flat rows ``rows_k``, channels ``chans_k``)
     in turns per unit direction cosine, as path S forms them: scale = RN(f /
     299792458.0) per channel, then u = RN(uvw0 scale) and v = RN(uvw1 scale),
-    one rounding each (``dft_separable.cpp:149-152``, ``:234``)."""
+    one rounding each (``dft_separable.cpp``: the scale of ``decide_path``,
+    u and v of ``compute_block``)."""
     scale = np.divide(call.frequency[chans_k], _dft()._SPEED_OF_LIGHT)
     uvw = call.uvw.reshape(-1, 3)
     return np.multiply(uvw[rows_k, 0], scale), np.multiply(uvw[rows_k, 1], scale)
@@ -617,8 +624,9 @@ def _share(fast, call, planes, sizes, available, used, r_s, n_rows, t, n_pol):
 
 
 def _write(vis3, rows, chans, out):
-    """The write of a block of samples (path S's, ``dft_call.hpp:87-111``,
-    is the reference's): dft.py's ``_write`` with polarization p's values
+    """The write of a block of samples (path S's, ``dft_call.hpp``'s
+    ``write_samples``, is the reference's): dft.py's ``_write`` with
+    polarization p's values
     ``out[:, p]`` (``vis3``: vis_data as (rows, channels, polarizations); the
     current values with a NaN part kept)."""
     _dft()._write(vis3, rows, chans, range(vis3.shape[2]), out)

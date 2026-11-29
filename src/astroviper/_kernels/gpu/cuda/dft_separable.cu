@@ -11,10 +11,10 @@
 // through the prelude's bits_of and of_bits.
 //
 // * s_column_phasors<VAR>: per folded column f and sample k, cos and sin of the turns v_k m_f reduced exactly before
-//   their one rounding (split, reduced_turns: dft_s_kernels.inc:86-107, the column phasors of :110-135, a = v, b = m),
+//   their one rounding (dft_s_kernels.inc's split and reduced_turns, in its column_phasors, a = v, b = m),
 //   stored at [f n + k].
 // * s_gemm<EMU>: T(r, k) for the packed rows r of [r0, r1) = the sequential sum over the folded columns f in order,
-//   from +0.0, of the products A(r, f) B(f, k) (dft_s_generic.cpp:15-31), A read in _pack's micro-panel order
+//   from +0.0, of the products A(r, f) B(f, k) (dft_s_generic.cpp's multiply), A read in _pack's micro-panel order
 //   [((r / 6) F + f) 6 + r % 6]. A 64 x 64 tile of T per block of 256 threads, 4 x 4 elements per thread, through
 //   shared memory in k-steps of 16 columns; the sum of each element runs over every column in order (a k-step adds
 //   only its columns < F), so the tiling changes no bit. The thread's column j of its 4 x 4 forms its products with
@@ -26,9 +26,9 @@
 //   columns, 1 when every weight there is +-0, else 0: integer operations on the bits (nonzero_t), no float operation.
 // * s_accumulate<VAR>: per sample k, for the packed rows r of [r0, r1) in order (kept row i = r / C, component c =
 //   r % C): the row phasor of u_k l_i (a = u, b = l), computed once per kept row, then x_re += c t_re - s t_im and
-//   x_im += c t_im + s t_re of component c (dft_s_kernels.inc:137-157). X lives in device memory across the bands.
+//   x_im += c t_im + s t_re of component c (dft_s_kernels.inc's row_phasors and add_row). X lives in device memory across the bands.
 // * s_finalize: per sample k and visibility polarization p, its correlation of the components with their signs, from
-//   +0.0 (dft_call.hpp:97-108), stored at [(k n_pol + p) 2 + 0 or 1].
+//   +0.0 (dft_call.hpp's write_samples), stored at [(k n_pol + p) 2 + 0 or 1].
 
 namespace dft_s {
 
@@ -48,14 +48,14 @@ __device__ __forceinline__ long long idiv(long long a, long long b) { return a /
 // The k-steps of F folded columns: ceil(F / kStep).
 __device__ __forceinline__ long long k_steps(long long F) { return (F + kStep - 1) >> 4; }
 
-// x = hi + lo exactly (Veltkamp's split, dft_s_kernels.inc:90-94).
+// x = hi + lo exactly (Veltkamp's split, dft_s_kernels.inc's split).
 __device__ __forceinline__ void split(double x, double& hi, double& lo) {
     const double t = mul(kSplitter, x);
     hi = sub(t, sub(t, x));
     lo = sub(x, hi);
 }
 
-// The turns a b reduced by whole turns before their one rounding (dft_s_kernels.inc:102-107), in its tree.
+// The turns a b reduced by whole turns before their one rounding (dft_s_kernels.inc's reduced_turns), in its tree.
 __device__ __forceinline__ double reduced_turns(double a, double a_hi, double a_lo, double b, double b_hi,
                                                 double b_lo) {
     const double p = mul(a, b);
