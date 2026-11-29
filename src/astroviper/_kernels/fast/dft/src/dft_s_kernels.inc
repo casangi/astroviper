@@ -1,19 +1,26 @@
 // The code of path S shared by every ISA build (dft_s_kernels.hpp). Included
 // inside an anonymous namespace by dft_s_generic.cpp and dft_s_avx2.cpp, after
-// <cmath> and dft_s_kernels.hpp; plain functions only (no inline or template
-// code from a header is instantiated, so the AVX2 unit defines no weak symbol).
+// <cmath> and dft_s_kernels.hpp; only its own functions, all internal to the
+// unit, among them the function template cos_sin_of_turns (no inline or
+// template code from a header is instantiated, so the AVX2 unit defines no weak
+// symbol).
 
 using dft_fast::i64;
 using dft_fast::kTileSamples;
 
 // The phasors are those of the reference prediction, of exact phases: the
-// constants, round_to_integer and cos_sin_of_turns below are verbatim copies
-// of the reference's (processing_functions/imaging/gridders/
+// constants, round_to_integer, reduce_turns and cos_sin_of_turns below are
+// verbatim copies of the reference's (processing_functions/imaging/gridders/
 // direct_fourier_transform_cpp/src/direct_fourier_transform.cpp, where they are
-// internal to that unit), built with the same -ffp-contract=off, and the turns
-// they are given are formed without the reference's roundings of u l and v m
-// (reduced_turns). The tests compare the text with the reference source and
-// the values bit for bit with its cos_sin_turns.
+// internal to that unit; its kTwoTo50 and large_phases, which only its
+// transforms use, are left out), built with the same -ffp-contract=off, and
+// the turns they are given are formed without the reference's roundings of
+// u l and v m (reduced_turns). Path S calls cos_sin_of_turns in its default
+// form, whose first reduction is round_to_integer's: path S's range guard keeps
+// |u l| and |v m| below 2^51, where that reduction is exact and bitwise the
+// reference's AnyTurns one (reduce_turns). The tests compare the text with the
+// reference source and the values bit for bit with its cos_sin_turns, which
+// reduces with AnyTurns, below 2^51.
 
 constexpr double kTwoPi = 6.28318530717958647692528676655900577;
 
@@ -22,6 +29,11 @@ constexpr double kTwoPi = 6.28318530717958647692528676655900577;
 // compiler vectorises (no library call). -ffp-contract=off and the absence
 // of -ffast-math keep the two additions as written.
 constexpr double kRoundMagic = 6755399441055744.0;
+
+// 2^51 and 2^52: from 2^51 to 2^52 a double is a multiple of 1/2, from 2^52
+// on an integer.
+constexpr double kTwoTo51 = 2251799813685248.0;
+constexpr double kTwoTo52 = 4503599627370496.0;
 
 // Cephes sin.c coefficients of sin(x) and cos(x) for |x| <= pi / 4.
 constexpr double kSin0 = 1.58962301576546568060E-10;
@@ -41,14 +53,31 @@ inline double round_to_integer(double x) {
     return (x + kRoundMagic) - kRoundMagic;
 }
 
+// turns minus the integer nearest to it (ties to even), exactly, for every
+// finite turns: (turns + shift) - shift is that integer with shift =
+// kRoundMagic below 2^51 (round_to_integer), 2^52 with the sign of turns from
+// 2^51 to 2^52 (where kRoundMagic would round to an even integer) and 0 from
+// 2^52 on (turns is an integer). An infinite or NaN turns gives NaN. Only the
+// shift is selected, so that the loops around stay vectorised.
+inline double reduce_turns(double turns) {
+    const double magnitude = std::abs(turns);
+    const double shift = magnitude < kTwoTo51   ? kRoundMagic
+                         : magnitude < kTwoTo52 ? std::copysign(kTwoTo52, turns)
+                                                : 0.0;
+    return turns - ((turns + shift) - shift);
+}
+
 // cos(2 pi t) and sin(2 pi t). The reduction to [-1/2, 1/2] turns and then
 // to [-1/8, 1/8] turns around a multiple q of a quarter turn is exact, so the
 // only errors are the rounding of 2 pi times the reduced angle and that of
 // the polynomials (about one unit in the last place each). The quarter turn
 // rotation, with cos(q pi / 2) = 1 - |q| and sin(q pi / 2) = q (2 - |q|) for
-// q in -2 .. 2, multiplies by -1, 0 or 1 only, which is exact.
+// q in -2 .. 2, multiplies by -1, 0 or 1 only, which is exact. The first
+// reduction is round_to_integer's, exact for |t| < 2^51, or with AnyTurns
+// reduce_turns', exact for every finite t and bitwise the same below 2^51.
+template <bool AnyTurns = false>
 inline void cos_sin_of_turns(double turns, double& cos_value, double& sin_value) {
-    const double reduced = turns - round_to_integer(turns);
+    const double reduced = AnyTurns ? reduce_turns(turns) : turns - round_to_integer(turns);
     const double quarter = round_to_integer(4.0 * reduced);
     const double x = kTwoPi * (reduced - 0.25 * quarter);
     const double z = x * x;
