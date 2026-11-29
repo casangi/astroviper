@@ -104,6 +104,7 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
 struct CertifiedForce {
     double radius_scale = 1.0;   // every box pass's radius times this (>= 1)
     std::int64_t replay_at = 0;  // the k-th decision on a box pass's sum replays the plane (0: never)
+    bool snapshot_fails = false; // a plane's replay snapshot is not allocated (as when memory runs out)
 };
 
 struct CertifiedStats {

@@ -1218,7 +1218,7 @@ namespace certified_entries {
 
 inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
     aspclean_fast::CertifiedForce f;
-    const std::string takes = " (asp=fast takes radius_scale and replay_at)";
+    const std::string takes = " (asp=fast takes radius_scale, replay_at and snapshot_fails)";
     for (const auto& item : force) {
         if (!py::isinstance<py::str>(item.first))
             throw py::value_error("_force: keys are knob names" + takes + ", not " +
@@ -1238,6 +1238,10 @@ inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
             const long long k = integer ? v.cast<long long>() : -1;
             if (k < 0) throw py::value_error("_force: replay_at=" + value + ": expected an int >= 0 (0: off)");
             f.replay_at = k;
+        } else if (key == "snapshot_fails") {
+            if (!py::isinstance<py::bool_>(v))
+                throw py::value_error("_force: snapshot_fails=" + value + ": expected True or False");
+            f.snapshot_fails = v.cast<bool>();
         } else if (key == "nonfinite_at" || key == "fail_at" || key == "poison") {
             throw py::value_error("_force: " + key + " is a device knob of asp=gpu" + takes);
         } else {
@@ -1335,8 +1339,9 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
             return certified_entries::with_force(m, force, entry, args, kwargs);
         },
         "Tests (lane U1): run clean or clean_cube (entry) with the test knobs force, a dict of radius_scale (a "
-        "number >= 1 that multiplies every box pass's radius) and replay_at (the k-th divergence decision on a "
-        "box pass's sum replays the plane; 0 off); returns (the entry's result, the call's counts).",
+        "number >= 1 that multiplies every box pass's radius), replay_at (the k-th divergence decision on a "
+        "box pass's sum replays the plane; 0 off) and snapshot_fails (True: every replay snapshot's allocation "
+        "fails); returns (the entry's result, the call's counts).",
         py::arg("force"), py::arg("entry"));
     m.def("_pass_check", &certified_entries::pass_check,
           "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 over box {i0, j0, i1, j1} (or "

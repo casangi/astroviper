@@ -24,7 +24,8 @@ pass. The outputs stay the reference's bits at every thread count.
   the refused knobs.
 * T8u: planes that keep the serial bookkeeping (the history, the stop after a
   Hogbom run, no Hogbom runs, the model as the residual, no budget, another
-  floating-point state) and the divergence test off (no snapshot).
+  floating-point state, a snapshot that cannot be allocated) and the
+  divergence test off (no snapshot).
 * T12u: the snapshot's memory, one per plane cleaned at once.
 * T1u: the lane changed no device code (the ``#if ASP_DEVICE`` branches and
   the device-only files are L5's).
@@ -535,6 +536,7 @@ def test_wide_radii_with_a_factor_of_one_are_the_references(scale, replays):
         ({"radius_scale": True}, "radius_scale=True"),
         ({"replay_at": -1}, "replay_at=-1: expected an int >= 0"),
         ({"replay_at": 2.0}, "replay_at=2.0"),
+        ({"snapshot_fails": 1}, "snapshot_fails=1: expected True or False"),
         ({1: 2}, "keys are knob names"),
     ],
 )
@@ -600,6 +602,35 @@ def test_the_divergence_test_off_takes_no_snapshot():
     )
     assert counts["certified_planes"] == 1 and counts["box_passes"] > 0, counts
     assert counts["snapshots"] == 0, counts
+
+
+def test_a_failed_snapshot_runs_the_plane_off_the_box_pass():
+    """T8u: a plane whose replay snapshot cannot be allocated (``_force``'s
+    ``snapshot_fails``, as when memory runs out; nothing large is allocated)
+    runs today's code, without raising: not certified, no box pass and no
+    replay (a forced one included), the reference's bits; so does each plane
+    of a cube. With the divergence test off no snapshot is needed, and the
+    plane is certified."""
+    inputs, fused = _scene(128, "disk", 120, seed=0)
+    options = PRODUCTION | {"asp_fused_threshold": fused}
+    for force in ({"snapshot_fails": True}, {"snapshot_fails": True, "replay_at": 3}):
+        _, counts = _check(inputs, force=force, **options)
+        assert counts["planes"] == 1 and counts["certified_planes"] == 0, counts
+        assert counts["snapshots"] == counts["box_passes"] == 0, counts
+        assert counts["inexact_decisions"] == counts["replays"] == 0, counts
+    off = options | {"max_iter_divergence": -1}
+    _, counts = _check(inputs, force={"snapshot_fails": True}, **off)
+    assert counts["certified_planes"] == 1 and counts["box_passes"] > 0, counts
+    assert counts["snapshots"] == 0, counts
+    cube, fused = _cube()
+    _, counts = _check(
+        cube,
+        "clean_cube",
+        force={"snapshot_fails": True},
+        **(fast_suite.CORAL | {"asp_fused_threshold": fused}),
+    )
+    assert counts["planes"] == 3 and counts["certified_planes"] == 0, counts
+    assert counts["snapshots"] == counts["box_passes"] == 0, counts
 
 
 FP_STATE = """

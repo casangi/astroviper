@@ -47,6 +47,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <stdexcept>
@@ -2156,9 +2157,10 @@ private:
 // from the snapshot taken here and a cleaner without the box pass runs it
 // again: today's asp=fast, whose bits are the reference's. The snapshot
 // (2 b N bytes) is taken only when a decision can read a sum
-// (max_iter_divergence >= 0, or a test's replay_at), and freed before the
-// replay or when the plane ends; a failed allocation keeps the plane off the
-// box pass.
+// (max_iter_divergence >= 0, or a test's replay_at), by a threaded copy into
+// uninitialized storage, and freed before the replay or when the plane ends;
+// a failed allocation (nothrow, before any write) runs the plane as an
+// ineligible one.
 // ---------------------------------------------------------------------------
 template <typename T>
 AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
@@ -2184,21 +2186,21 @@ AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T>
                           !(asp_fused_threshold < 0) && max_iter_per_cycle_updated > 0 && region &&
                           static_cast<double>(n) <= 0x1p33 && default_fp_state();
     if (!eligible) return run(false);
-    std::vector<T> snapshot;
+    std::unique_ptr<T[]> snapshot;
     if (divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0)) {
-        try {
-            snapshot.resize(2 * n);
-        } catch (const std::bad_alloc&) {
-            return run(false);
-        }
+        // Uninitialized (the threaded copy below is the first touch of its pages) and nothrow: taken before the
+        // plane's first write, so a failed allocation (or a test's snapshot_fails) runs today's code instead.
+        if (!(call && call->force.snapshot_fails)) snapshot.reset(new (std::nothrow) T[2 * n]);
+        if (!snapshot) return run(false);
         constexpr std::size_t kChunk = std::size_t(1) << 20;
         const std::size_t chunks = (n + kChunk - 1) / kChunk;
+        T* const copy = snapshot.get();
         parallel_for(threads_for(fft_threads.get(), double(2 * n), 8 * kElemGrain), chunks,
                      [&](std::size_t b, std::size_t e) {
                          for (std::size_t c = b; c < e; ++c) {
                              const std::size_t k0 = c * kChunk, m = std::min(kChunk, n - k0);
-                             std::memcpy(snapshot.data() + k0, residual + k0, m * sizeof(T));
-                             std::memcpy(snapshot.data() + n + k0, model + k0, m * sizeof(T));
+                             std::memcpy(copy + k0, residual + k0, m * sizeof(T));
+                             std::memcpy(copy + n + k0, model + k0, m * sizeof(T));
                          }
                      });
         if (call) call->stats.snapshots.fetch_add(1, std::memory_order_relaxed);
@@ -2207,10 +2209,10 @@ AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T>
     try {
         return run(true);
     } catch (const aspdev::Uncertain&) {
-        if (snapshot.empty()) throw;  // not reached: without a snapshot no decision is left open
-        std::memcpy(residual, snapshot.data(), n * sizeof(T));
-        std::memcpy(model, snapshot.data() + n, n * sizeof(T));
-        std::vector<T>().swap(snapshot);
+        if (!snapshot) throw;  // not reached: without a snapshot no decision is left open
+        std::memcpy(residual, snapshot.get(), n * sizeof(T));
+        std::memcpy(model, snapshot.get() + n, n * sizeof(T));
+        snapshot.reset();
         if (call) call->stats.replays.fetch_add(1, std::memory_order_relaxed);
         return run(false);
     }
