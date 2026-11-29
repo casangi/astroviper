@@ -340,6 +340,7 @@ def test_the_pass_kernels_are_exact(arch):
             "asp_gather",
             "asp_box_pad",
             "asp_box_crop",
+            "asp_box_place",
         ):
             assert not {op for op in ops if not op.startswith(("ld.", "st.", "mov."))}
         if name == "asp_widen":
