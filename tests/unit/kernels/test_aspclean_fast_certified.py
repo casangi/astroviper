@@ -139,6 +139,9 @@ KERNEL = fast_suite.KERNEL | {"record_components": True}
 def _forced(force, entry, inputs, threads, options):
     """``entry`` through ``_with_force`` on fresh copies of the residual and
     the model: ``((residual, model, result) or (exception, message), stats)``."""
+    # params: at the conversion (WAVE2 §1.5 #1) a test that needs only the result
+    # calls fast.aspclean.bind(entry, _force=force); the counts stay on the private
+    # _with_force, which this helper and the direct calls below keep using.
     arguments = inputs | {k: inputs[k].copy() for k in ("residual", "model")}
     try:
         result, stats = ext._with_force(

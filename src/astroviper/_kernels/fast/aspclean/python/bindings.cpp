@@ -1351,6 +1351,9 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
         "Fast Asp model update: clean and clean_cube of the reference "
         "(deconvolvers.aspclean), with its arguments and results, bit for bit.";
     // Lane U1, tests only: private entries of this module (asp_clean_fast.hpp's CertifiedCall, PassCheck).
+    // params: _force joins fast.aspclean.bind(entry, *, isa="best", _force=None) at the conversion (WAVE2 §1.5 #1),
+    // which then returns a wrapper of _with_force (the result only); _with_force stays a private attribute of this
+    // module (the tests' counts), never an impl() entry (WAVE2 §2.0).
     m.def(
         "_with_force",
         [m](const py::dict& force, const std::string& entry, const py::args& args, const py::kwargs& kwargs) {
@@ -1361,6 +1364,8 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
         "box pass's sum replays the plane; 0 off) and snapshot_fails (True: every replay snapshot's allocation "
         "fails); returns (the entry's result, the call's counts).",
         py::arg("force"), py::arg("entry"));
+    // params: _pass_check stays a private attribute of this module at the conversion (never an impl() entry or a
+    // bind keyword; WAVE2 §2.0).
     m.def("_pass_check", &certified_entries::pass_check,
           "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 over box {i0, j0, i1, j1} (or "
           "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both.",

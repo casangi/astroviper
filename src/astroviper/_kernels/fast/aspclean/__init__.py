@@ -64,4 +64,8 @@ The module is built for the baseline instruction set only (``ISA`` is
 
 from astroviper._kernels.fast.aspclean._aspclean_fast_ext import ISA, clean, clean_cube
 
+# params: at the conversion (WAVE2 §1.5 #1) this module gains
+# bind(entry, *, isa="best", _force=None); with a _force (tests only, lane U1)
+# bind returns a wrapper of _aspclean_fast_ext._with_force, which stays private.
+
 __all__ = ["ISA", "clean", "clean_cube"]
