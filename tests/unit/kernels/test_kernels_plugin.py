@@ -381,6 +381,12 @@ def test_bare_defaults_are_refused(value):
         # grid=ref1 is not a gpu implementation: no floor
         ("grid=ref1,hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
         ("grid=ref1", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
+        ("grid=gpu", {}, {"gpu_min_size": {"grid": 0}}),
+        (
+            "grid=gpu,hogbom=gpu",
+            {"gpu_min_size": 4096},
+            {"gpu_min_size": {"grid": 4096, "hogbom": 4096}},
+        ),
     ],
 )
 def test_the_session_value(text, options, expected):

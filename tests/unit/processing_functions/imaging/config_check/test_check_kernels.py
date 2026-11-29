@@ -101,12 +101,6 @@ INVALID = [
         "its implementations: fast, ref",
     ),
     (
-        "grid=fast",
-        ValueError,
-        "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
-        "'fast'; its implementations: ref, ref1",
-    ),
-    (
         "hogbom=gpu,fast",
         ValueError,
         "kernels='hogbom=gpu,fast', token 'fast': a bare implementation must be "
@@ -148,7 +142,7 @@ INVALID = [
         {"gpu_min_size": {"asp": 0}},
         ValueError,
         "kernels['gpu_min_size']: kernel 'asp' has no gpu implementation; kernels "
-        "with one: fft, hogbom",
+        "with one: fft, grid, hogbom",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},

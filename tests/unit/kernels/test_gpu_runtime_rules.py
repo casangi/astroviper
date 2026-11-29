@@ -341,15 +341,15 @@ def test_bind_options_names_the_option_it_refuses(floor, limit, error, message):
 
 def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation():
     """``kernels["gpu_min_size"]`` takes the kernels that have ``gpu``; the
-    gridder's, the DFT's and Asp's floors come with their ``gpu`` modules."""
+    DFT's and Asp's floors come with their ``gpu`` modules."""
     choice = parse_kernels({"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 0}})
     assert dict(choice.gpu_min_size) == {"hogbom": 0}
-    for kernel in ("grid", "dft", "asp"):
+    for kernel in ("dft", "asp"):
         with pytest.raises(ValueError) as raised:
             parse_kernels({"gpu_min_size": {kernel: 0}})
         assert str(raised.value) == (
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: fft, hogbom"
+            "kernels with one: fft, grid, hogbom"
         )
 
 

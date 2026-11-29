@@ -87,6 +87,7 @@ _REGISTRY = {
 GPU_MIN_SIZE_UNITS = {
     "hogbom": "pixels a plane searches",
     "fft": "pixels per plane",
+    "grid": "stencil updates",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")

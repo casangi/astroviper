@@ -529,12 +529,6 @@ INVALID_VALUES = [
         "its implementations: gpu, ref",
     ),
     (
-        "grid=fast",
-        ValueError,
-        "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
-        "'fast'; its implementations: ref, ref1",
-    ),
-    (
         "weights=gpu",
         ValueError,
         "kernels='weights=gpu', token 'weights=gpu': 'weights' has no implementation "
@@ -590,7 +584,7 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: fft, hogbom",
+            "kernels with one: fft, grid, hogbom",
         )
         for kernel in ("asp", "dft", "hogbum")
     ],
@@ -676,8 +670,8 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
     [
         ("ref", "ref ref ref ref ref ref"),
         ("fast", "fast fast fast ref ref ref"),
-        ("gpu", "ref gpu ref gpu ref ref"),
-        ("gpu,fft=ref", "ref gpu ref ref ref ref"),
+        ("gpu", "ref gpu ref gpu gpu ref"),
+        ("gpu,fft=ref", "ref gpu ref ref gpu ref"),
         ("fast,hogbom=gpu", "fast gpu fast ref ref ref"),
         ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref ref"),
         ("dft=fast", "fast ref ref ref ref ref"),
@@ -692,6 +686,8 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
         ("gpu,grid=ref1", "ref gpu ref gpu ref1 ref"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
         ("weights=ref", "ref ref ref ref ref ref"),
+        ("grid=gpu", "ref ref ref ref gpu ref"),
+        ("gpu,grid=ref", "ref gpu ref gpu ref ref"),
     ],
     ids=str,
 )
@@ -867,7 +863,11 @@ def test_impl_options(fake_impl):
 def test_the_real_gpu_modules_take_their_options(fresh):
     """``gpu_min_size`` and ``gpu_memory_limit``, checked when bound; without
     options the module's own entry (importing them needs no CuPy)."""
-    for kernel, entries in (("hogbom", ("clean_cube",)), ("fft", ("ifft_uv_to_lm",))):
+    for kernel, entries in (
+        ("hogbom", ("clean_cube",)),
+        ("fft", ("ifft_uv_to_lm",)),
+        ("grid", ("anti_alias_grid",)),
+    ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:
             assert impl(kernel, entry, "gpu") is getattr(module, entry)

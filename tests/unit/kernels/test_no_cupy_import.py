@@ -8,9 +8,10 @@ finder for first imports, and wrappers of ``builtins.__import__`` and
 refuses an import of a ``cupy*`` package whose importing frame is AstroVIPER
 code. A process given a ``kernels`` value (in its arguments) then checks it
 (``python -m astroviper._kernels --check``), imports every shim and the
-production modules that call them, and calls a Hogbom and the FFT entries
-through ``resolve`` with that value, as the call sites do. A positive
-control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
+production modules that call them, and calls a Hogbom, the FFT and the
+gridder entries through ``resolve`` with that value, as the call sites do. A
+positive control, an AstroVIPER-path ``import cupy`` made after zarr's, must be
+caught.
 The FFT module defines its own entries: it is imported with the shims, and
 feather.py, which imports them by name, with the callers. The prewarm module
 imports where ``click`` is missing too (only its Dask preload hook needs it).
@@ -201,9 +202,9 @@ def test_a_selecting_process_never_imports_cupy(run_python, selection):
         assert result["cached"] is True, "the control was not a cached import"
 
 
-@pytest.mark.parametrize("kernel", ["hogbom", "fft"])
+@pytest.mark.parametrize("kernel", ["hogbom", "fft", "grid"])
 def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
-    """The same process with its Hogbom or FFT calls on the GPU (a
+    """The same process with its Hogbom, FFT or gridder calls on the GPU (a
     ``gpu_min_size`` of 0): the one AstroVIPER import of CuPy is the GPU
     runtime's, at that call, which then raises RuntimeError (here because the
     import is refused)."""
