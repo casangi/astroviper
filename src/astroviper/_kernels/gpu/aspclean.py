@@ -177,14 +177,16 @@ Each call takes one path, reported to the kernel switch for its trace line:
 
 The trace line of a call that had a table also has ``init_s`` (the first use
 of CUDA, the kernels' compile or load and their self-test; about 0 later),
-``device_s`` (the table's buffers, the uploads, device steps and downloads,
-the steps summed over the planes), ``versions``, ``slots`` (W),
+``device_s`` (the table's buffers, the uploads, device steps, downloads and
+device passes, summed over the planes, each second once), ``versions``, ``slots`` (W),
 ``device_planes``, ``device_runs`` (entries), ``device_iterations``,
 ``snapshots`` (the planes that took a slot and their replay snapshot),
 ``replays`` and ``replay_reasons`` (``uncertain``, ``nonfinite``,
 ``device_failure``), and ``upload_s``, ``step_s``, ``download_s``; and stage
 2's ``device_passes`` (the passes run on the device, by pass, counted over the
-planes; ``{}`` for none), ``pass_s`` (their seconds), ``upload_bytes``,
+planes; ``{}`` for none), ``pass_s`` (their seconds, but for the uploads,
+measures and downloads inside them, which ``upload_s``, ``step_s`` and
+``download_s`` count), ``upload_bytes``,
 ``download_bytes`` (every copy to and from the device) and ``lazy_sums`` (the
 bounding-box sums made exact from the device's rows).
 
@@ -1248,6 +1250,7 @@ def _run(device, table, layout, init_s, setup_s, entry, args, kwargs):
         _free_blocks(device)
         free_s = time.perf_counter() - t0
         if stats is not None and not stats["declined"]:
+            # each second once: pass_s excludes the transfers and measures inside the passes (R2)
             moved = stats["upload_s"] + stats["step_s"] + stats["download_s"]
             moved += stats["pass_s"]
             fields = {
