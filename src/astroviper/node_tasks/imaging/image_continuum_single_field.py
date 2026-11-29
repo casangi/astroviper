@@ -3511,7 +3511,7 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
     if observed_grid_xds is None:
         raise KeyError("The cached observed-data MFS visibility grid is missing.")
 
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
         form_mfs_residual_grid_from_cache,
     )
 

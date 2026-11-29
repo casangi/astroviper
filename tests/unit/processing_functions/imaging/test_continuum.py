@@ -26,8 +26,6 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
     finalize_mvc_taylor_normal_equations,
     fit_mfs_primary_beam_taylor,
     fit_mvc_primary_beam_taylor,
-    form_mfs_residual_grid_from_cache,
-    form_residual_grid_from_cache,
     make_auto_mask_continuum,
     make_mvc_taylor_normal_equation_contributions,
     prepare_model_uv_continuum_single_field,
@@ -45,6 +43,10 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
 )
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+    form_mfs_residual_grid_from_cache,
+    form_residual_grid_from_cache,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_continuum_single_field,
@@ -2593,7 +2595,7 @@ def test_residual_cycle_times_prediction_stages_once(
         fake_grid,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.image_continuum_single_field."
+        "astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid."
         "form_residual_grid_from_cache",
         lambda observed, current, **kwargs: current,
     )

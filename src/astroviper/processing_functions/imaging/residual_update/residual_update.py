@@ -902,7 +902,7 @@ def residual_update_grid_continuum_single_field(
                     "Cached-grid MVC cycles require a task-local observed "
                     "visibility grid."
                 )
-            from astroviper.processing_functions.imaging.image_continuum_single_field import (
+            from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
                 form_residual_grid_from_cache,
             )
 
