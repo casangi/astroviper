@@ -125,9 +125,10 @@ D2 = D1 + the placed passes' buffers too (:func:`slot_sizes`: the model b N,
 the padded PSF spectrum 16 hp py, the scale masks' bytes, the noise samples'
 indices (8 bytes each), the cutout spectra, and an arena for the passes' image
 and spectrum buffers, their inputs and outputs, tables and the global rows'
-work 16 n B), cut first by D2 and, when no D2 slot fits, by D1
-with every pass on the host. A plane takes
-a free slot at its first device pass or its first write (with its replay
+work 16 n B), cut first by D2 and, when not one D2 slot fits, by the D2 of
+the placed passes but those of the largest arenas, dropped one at a time (the
+residual phase's first at a whole-plane box), down to D1 with every pass on
+the host. A plane takes a free slot at its first device pass or its first write (with its replay
 snapshot, 2 b N bytes of host memory, at its first write) and returns it at
 its end; a plane that finds none stays on the host, with no snapshot. The call
 frees its buffers and the pool's cached blocks at its end.
@@ -1057,15 +1058,36 @@ class _Layout(NamedTuple):
     passes: tuple = ()
 
 
-def _layout(device, call, boxes, passes=(), stage2=None):
-    """The call's :class:`_Layout`: W = min(the planes cleaned at once, the
-    planes that may use the device) slots of D2 bytes (:func:`slot_sizes`, for
-    the largest box, with the placed ``passes``), cut to what the device memory
-    holds (after :meth:`_runtime.Device.reclaim` when it does not hold them
-    all); when not one D2 slot fits, D1 slots with every pass on the host,
-    likewise; None when not one fits."""
+def _pass_sets(call, boxes, passes=(), stage2=None):
+    """The pass sets whose slots a call tries, in order (R8): every placed pass,
+    then without the passes of the largest arenas, one at a time (each pass's
+    own D2 arena, :func:`slot_sizes` with it alone, for the call's largest
+    box: the residual phase's first at a whole-plane box), down to none (D1,
+    every pass on the host). The arenas are sized only when the first set is
+    passed over."""
+    passes = tuple(passes)
+    yield passes
+    if not passes:
+        return
+    arena = {p: _sizes(call, boxes, (p,), stage2).get("arena", 0) for p in passes}
+    kept = list(passes)
+    for p in sorted(passes, key=lambda q: (-arena[q], PASSES.index(q))):
+        kept.remove(p)
+        yield tuple(kept)
+
+
+def _layouts(device, call, boxes, passes=(), stage2=None):
+    """The call's :class:`_Layout` candidates, in the order it tries them: for
+    each set of :func:`_pass_sets`, W = min(the planes cleaned at once, the
+    planes that may use the device) slots of its D2 bytes (:func:`slot_sizes`,
+    for the largest box), cut to what the device memory holds (after one
+    :meth:`_runtime.Device.reclaim` in the call, when it does not hold them
+    all); a set of which not one slot fits is passed over. :func:`_call` tries
+    the next one when the pool cannot hold a table (not-confirmed #2 of L6b's
+    review r1)."""
     wanted = min(call.workers, len(boxes))
-    for placed in (tuple(passes), ()) if passes else ((),):
+    reclaimed = False
+    for placed in _pass_sets(call, boxes, passes, stage2):
         sizes = _sizes(call, boxes, placed, stage2 if placed else None)
         total = sum(sizes.values())
 
@@ -1074,15 +1096,21 @@ def _layout(device, call, boxes, passes=(), stage2=None):
             return w * total - (w - 1) * sizes["psf"] if shared else w * total
 
         available, _ = device.available()
-        if needed(wanted) > available:
+        if needed(wanted) > available and not reclaimed:
             device.reclaim()
+            reclaimed = True
             available, _ = device.available()
         w = wanted
         while w > 0 and needed(w) > available:
             w -= 1
         if w > 0:
-            return _Layout(w, sizes, call.one_psf and w > 1, placed)
-    return None
+            yield _Layout(w, sizes, call.one_psf and w > 1, placed)
+
+
+def _layout(device, call, boxes, passes=(), stage2=None):
+    """The call's first :class:`_Layout` (:func:`_layouts`), or None when not
+    one slot fits."""
+    return next(_layouts(device, call, boxes, passes, stage2), None)
 
 
 def _report(path, **fields):
