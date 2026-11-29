@@ -2395,10 +2395,11 @@ def test_the_slots_are_d1_and_cut_to_the_memory():
     boxes = gpu_asp._boxes(call)
     assert call.workers == 4 and call.one_psf
 
-    def box(mask):  # (rows, pixels) of the bounding box of mask > 0.99
+    def box(mask):  # (rows, pixels, columns) of the bounding box of mask > 0.99
         rows, columns = np.nonzero(mask > 0.99)
         height = rows.max() - rows.min() + 1
-        return int(height), int(height * (columns.max() - columns.min() + 1))
+        width = columns.max() - columns.min() + 1
+        return int(height), int(height * width), int(width)
 
     masks = inputs["mask"][0, 0]
     assert boxes == [
