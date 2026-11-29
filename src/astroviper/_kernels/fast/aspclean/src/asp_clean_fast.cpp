@@ -328,7 +328,8 @@ void find_max_abs_mask_box(const V* a, const Mat& w, const Box& box, double& max
 //  * The sum: each row's v * v added from +0 in column order, the rows' sums
 //    added in row order on the calling thread. Every term passes through at
 //    most n - 1 additions, so the reference's serial sum of the same n terms
-//    lies within 4 n u of this sum (aspdev::Sum, whose comment has the bound).
+//    lies within 4 n u of this sum (aspdev::Sum, whose comment has the bound,
+//    proved for n <= 2^33: clean_plane_fast's eligibility).
 //    A row is one thread's whatever the thread count, so the extrema, the sum
 //    and its radius are the same bits at any number of threads.
 // ---------------------------------------------------------------------------
@@ -2147,15 +2148,17 @@ private:
 // box pass (Cleaner::certify): no iteration history and no stop after a
 // Hogbom run (both read the sums of squares otherwise), Hogbom runs possible
 // (asp_fused_threshold >= 0), a model that is not the residual, a budget, a
-// search region, and the calling thread in the default floating-point state
-// (the radius's proof). When a divergence decision is still open on the
-// serial sum (the lowest sum so far is known only within a radius:
-// checkDivergence), its residual and model are restored from the snapshot
-// taken here and a cleaner without the box pass runs it again: today's
-// asp=fast, whose bits are the reference's. The snapshot (2 b N bytes) is
-// taken only when a decision can read a sum (max_iter_divergence >= 0, or a
-// test's replay_at), and freed before the replay or when the plane ends; a
-// failed allocation keeps the plane off the box pass.
+// search region, at most 2^33 pixels (aspdev::Sum's bound is proved for
+// n u <= 2^-20; nx ny bounds the box's n) and the calling thread in the
+// default floating-point state (the radius's proof). When a divergence
+// decision is still open on the serial sum (the lowest sum so far is known
+// only within a radius: checkDivergence), its residual and model are restored
+// from the snapshot taken here and a cleaner without the box pass runs it
+// again: today's asp=fast, whose bits are the reference's. The snapshot
+// (2 b N bytes) is taken only when a decision can read a sum
+// (max_iter_divergence >= 0, or a test's replay_at), and freed before the
+// replay or when the plane ends; a failed allocation keeps the plane off the
+// box pass.
 // ---------------------------------------------------------------------------
 template <typename T>
 AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
@@ -2179,7 +2182,7 @@ AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T>
     for (std::size_t k = 0; !region && k < n; ++k) region = static_cast<double>(mask[k]) >= kMaskThreshold;
     const bool eligible = model != residual && !asp_stop_after_hogbom_run && !options.record_iteration_history &&
                           !(asp_fused_threshold < 0) && max_iter_per_cycle_updated > 0 && region &&
-                          default_fp_state();
+                          static_cast<double>(n) <= 0x1p33 && default_fp_state();
     if (!eligible) return run(false);
     std::vector<T> snapshot;
     if (divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0)) {
