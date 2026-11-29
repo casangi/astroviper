@@ -797,7 +797,7 @@ private:
         if (!dev_ || !dev_->places(aspdev::Pass::kPsf, pixels) ||
             !aspdev::pass_grid_supported(aspdev::Pass::kPsf, nx_, ny_))
             return false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kPsf, pixels);
         if (!slot || !aspdev::psf_pass(*slot, psfd_.data(), nx_, ny_, padNx_, padNy_)) return false;
         dev_->pass_done(aspdev::Pass::kPsf, t0);
@@ -824,7 +824,7 @@ private:
     }
     // The "masks" pass: the scale masks s >= 1 with their borders and boxes (setInitScaleMasks' lines for s >= 1).
     void deviceScaleMasks(const std::vector<double>& scaleSums, const std::vector<double>& leasts) {
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         std::vector<int> borders(static_cast<std::size_t>(nInitScales_), 0);
         for (int s = 0; s < nInitScales_; ++s) borders[static_cast<std::size_t>(s)] = compiled_int(initScaleSizes_[s] * 1.5);
         aspdev::MaskInputs in;
@@ -916,7 +916,7 @@ private:
         std::size_t samples = 0;
         for (int s = 1; s < ns; ++s)
             if (re[s] > rb[s]) samples += noiseIdx_[s].size();
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kNoise, pixels);
         if (!slot || !aspdev::noise_fit(*slot, nx_, ny_, ns, samples, kElemBytes) || !deviceResident()) return false;
         if (!aspdev::noise_pass(dev_->exec_slot(), scaleRows(ns, rb, re), noiseIdx_, vals))
@@ -939,7 +939,7 @@ private:
         }
         const double pixels = static_cast<double>(nx_) * static_cast<double>(ny_);
         std::optional<aspdev::ExecSlot> slot;
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         if (nInitScales_ > 1 && nInitScales_ <= aspdev::kMaxScales && dev_->places(aspdev::Pass::kSearch, pixels) &&
             aspdev::pass_grid_supported(aspdev::Pass::kSearch, nx_, ny_))
             slot = dev_->pass_slot(aspdev::Pass::kSearch, pixels);
@@ -1005,7 +1005,7 @@ private:
         if (!dev_ || !dev_->places(aspdev::Pass::kScaleUpdate, pixels) ||
             !aspdev::pass_grid_supported(aspdev::Pass::kScaleUpdate, nx_, ny_))
             return false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kScaleUpdate, pixels);
         if (!slot || !aspdev::scale_update_fit(*slot, nx_, ny_, padNx_, padNy_, kElemBytes)) return false;
         beforeWrite();  // the replay snapshot, at the plane's first write (the host copies are valid then)
@@ -1068,7 +1068,7 @@ private:
                            double* const* out, int count) {
         const double pixels = static_cast<double>(lx) * static_cast<double>(ly);
         if (!dev_ || !dev_->places(aspdev::Pass::kResidualPhase, pixels)) return false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kResidualPhase, pixels);
         if (!slot || !aspdev::box_fit(*slot, bx, by, lx, ly)) return false;
         static_assert(sizeof(cpx) == sizeof(std::complex<double>), "the cutout spectrum is complex128");
@@ -1165,7 +1165,7 @@ private:
         if (!dev_ || !dev_->places(aspdev::Pass::kPaddedConvolve, pixels) ||
             !aspdev::pass_grid_supported(aspdev::Pass::kPaddedConvolve, nx_, ny_))
             return false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kPaddedConvolve, pixels);
         aspdev::PaddedInputs in;
         in.nx = nx_;
@@ -1220,7 +1220,7 @@ private:
     bool deviceObjective(const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
         const double pixels = static_cast<double>(g.lx) * static_cast<double>(g.ly);
         if (!dev_ || !dev_->places(aspdev::Pass::kObjective, pixels)) return false;
-        const auto t0 = std::chrono::steady_clock::now();
+        const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kObjective, pixels);
         if (!slot || !aspdev::objective_fit(*slot, g.lx, g.ly, g.nr, g.nc)) return false;
         cudadrv::CUdeviceptr psf = 0;

@@ -396,6 +396,7 @@ py::object take_device_stats() {
         if (s.passes[p] > 0) passes[aspdev::kPassNames[p]] = s.passes[p];
     r["passes"] = passes;
     r["pass_s"] = s.pass_s;
+    r["pass_nested_s"] = s.pass_nested_s;
     r["upload_bytes"] = s.upload_bytes;
     r["download_bytes"] = s.download_bytes;
     r["lazy_sums"] = s.lazy_sums;
@@ -840,6 +841,11 @@ void stats_fields(py::dict& a, const aspdev::DeviceStats& s) {
     a["download_bytes"] = s.download_bytes;
     a["lazy_sums"] = s.lazy_sums;
     a["residual_uploads"] = s.residual_uploads;
+    a["upload_s"] = s.upload_s;
+    a["step_s"] = s.step_s;
+    a["download_s"] = s.download_s;
+    a["pass_s"] = s.pass_s;
+    a["pass_nested_s"] = s.pass_nested_s;
 }
 
 py::dict probe_arm(const aspdev::SetupProbe& p, py::ssize_t ny, py::ssize_t nx) {

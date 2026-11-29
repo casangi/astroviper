@@ -486,7 +486,9 @@ struct DeviceStats {
     std::string failure;          // the first DeviceFailure's message (empty: none)
     double upload_s = 0.0, step_s = 0.0, download_s = 0.0;
     std::array<std::int64_t, kPassCount> passes{};  // stage 2: the device passes run, by pass
-    double pass_s = 0.0;                            // their seconds, transfers included
+    double pass_s = 0.0;                            // their seconds, but for the nested ones (pass_nested_s)
+    double pass_nested_s = 0.0;  // the passes' nested seconds: their link's uploads, measures and downloads, which
+                                 // upload_s, step_s and download_s count (so pass_s excludes them, R2)
     std::int64_t upload_bytes = 0, download_bytes = 0;  // every copy to and from the device
     std::int64_t lazy_sums = 0;  // the bounding-box sums of squares made exact at their readers (DESIGN §6.2)
     std::int64_t residual_uploads = 0;  // the residual's uploads (its device copy was stale)
@@ -501,7 +503,8 @@ struct DeviceStats {
         if (failure.empty()) failure = o.failure;
         upload_s += o.upload_s; step_s += o.step_s; download_s += o.download_s;
         for (std::size_t p = 0; p < kPassCount; ++p) passes[p] += o.passes[p];
-        pass_s += o.pass_s; upload_bytes += o.upload_bytes; download_bytes += o.download_bytes;
+        pass_s += o.pass_s; pass_nested_s += o.pass_nested_s;
+        upload_bytes += o.upload_bytes; download_bytes += o.download_bytes;
     }
 };
 
@@ -915,6 +918,12 @@ private:
 //    whenever its copy becomes stale, at a device step after a valid one).
 //  * replay(): the snapshot back into the residual and the model, the reason
 //    counted; a DeviceFailure ends the device for the call.
+// A device pass's clock (PlaneDevice::pass_clock): its start, and the plane's nested seconds then.
+struct PassClock {
+    std::chrono::steady_clock::time_point t0;
+    double nested0 = 0.0;
+};
+
 template <typename T>
 class PlaneDevice {
 public:
@@ -979,7 +988,7 @@ public:
         const std::int64_t uploads = link_->residual_uploads();
         const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
         mine_.residual_uploads += link_->residual_uploads() - uploads;
-        mine_.upload_s += seconds(t0);
+        timed(mine_.upload_s, t0);
         if (!entered) {
             eligible_ = false;
             release();
@@ -998,7 +1007,7 @@ public:
         StepResult r = link_->step(posI, posJ, sf);
         if (knobs.poison && hostValid)  // the host copy is now stale: a host read the device sites missed shows
             std::fill_n(residual_, n_, std::numeric_limits<T>::quiet_NaN());
-        mine_.step_s += seconds(t0);
+        timed(mine_.step_s, t0);
         ++steps_;
         ++mine_.iterations;
         if (knobs.nonfinite_at > 0 && steps_ == knobs.nonfinite_at)
@@ -1012,7 +1021,7 @@ public:
     void leave() {
         const auto t0 = Clock::now();
         link_->leave(residual_);
-        mine_.download_s += seconds(t0);
+        timed(mine_.download_s, t0);
     }
 
     bool on_device() const { return link_ && link_->on_device(); }
@@ -1035,7 +1044,7 @@ public:
         const std::int64_t uploads = link_->residual_uploads();
         const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
         mine_.residual_uploads += link_->residual_uploads() - uploads;
-        mine_.upload_s += seconds(t0);
+        timed(mine_.upload_s, t0);
         if (!entered) {
             eligible_ = false;
             release();
@@ -1048,7 +1057,7 @@ public:
     StepResult measure() {
         const auto t0 = Clock::now();
         StepResult r = link_->measure();
-        mine_.step_s += seconds(t0);
+        timed(mine_.step_s, t0);
         r.sum.radius *= table_->knobs.radius_scale;
         return r;
     }
@@ -1092,10 +1101,16 @@ public:
         return exec_slot();
     }
 
-    // A device pass ran (from t0): counted, and its data now in the slot keep the slot with the plane to its end.
-    void pass_done(Pass pass, std::chrono::steady_clock::time_point t0) {
+    // A device pass's clock (R2): pass_done counts the seconds since pass_clock() in pass_s but for the nested ones
+    // (the link's uploads, measures and downloads in the window, which upload_s, step_s and download_s count), and
+    // those in pass_nested_s, so that the trace's device_s counts each second once.
+    PassClock pass_clock() const { return PassClock{Clock::now(), nested_}; }
+    // A device pass ran (since `clock`): counted, and its data now in the slot keep the slot with the plane to its end.
+    void pass_done(Pass pass, const PassClock& clock) {
         ++mine_.passes[pass_slot_index(pass)];
-        mine_.pass_s += seconds(t0);
+        const double nested = nested_ - clock.nested0;
+        mine_.pass_s += std::max(0.0, seconds(clock.t0) - nested);
+        mine_.pass_nested_s += nested;
         holdsData_ = true;
     }
 
@@ -1145,6 +1160,12 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
     static double seconds(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
+    // The seconds since t0 into `field` (upload_s, step_s or download_s) and into the nested total (pass_clock).
+    void timed(double& field, Clock::time_point t0) {
+        const double s = seconds(t0);
+        field += s;
+        nested_ += s;
+    }
 
     // The link goes; the slot goes back to the table at the plane's end (`end`), or now when no pass left data in it.
     void release(bool end = false) {
@@ -1168,6 +1189,7 @@ private:
     DeviceStats mine_;
     Transfers transfers_;     // the bytes moved by the plane's link and passes
     bool holdsData_ = false;  // a device pass left data in the slot
+    double nested_ = 0.0;     // the seconds timed() counted (pass_clock)
 };
 
 // ===========================================================================
