@@ -210,6 +210,10 @@ Tests from 41 on (review round 1):
     for the next call, and not kept above ``_PINNED_KEEP``. Test 32 runs at
     ``_share="off"`` and at the default ``"auto"`` (sharing half the rows)
     and counts the pinned buffers against 2 x 8 (3 + c NC) B f.
+47. The "auto" rule's seconds and the calibration count kept terms (a
+    sample x a kept pixel of its plane: the rates' unit), not samples x
+    n_l n_m: a half-empty call is "short" where n_l n_m would share it, and
+    an unshared call's wall measures its kept terms' rate.
 """
 
 import ast
@@ -2126,7 +2130,9 @@ def test_trace_of_a_gpu_call(device, tmp_path):
     if gpu._capability(device) in getattr(gpu, "_RATED_FP64", ()):
         units = gpu._unit(call, plan)[0]
         rates = gpu._rates(device, plan)
-        reason = gpu._split("auto", units, plan.terms, rates)[1]
+        chains = gpu._domain(call, plan)[1]
+        terms = gpu._footprint(call, plan, chains, ((0, call.l.size),))[2]
+        reason = gpu._split("auto", units, terms, rates)[1]
         assert reason is not None  # too small to share
     else:
         reason = "unrated"
@@ -2650,6 +2656,49 @@ def test_auto_share_on_an_unrated_device_waits_for_a_measured_rate(
     _check_same(got, want)
 
 
+def _half_empty():
+    """``many_rows_96x2ch`` (96 rows, 2 channels, one model plane of 24 x 20
+    pixels) with about half its pixels zero in every polarization."""
+    return fc._b_call(
+        zlib.crc32(b"half_empty"), n_time=2, n_baseline=48, n_chan=2, sparsity=0.5
+    )
+
+
+def test_the_auto_share_counts_the_kept_pixels(
+    device, reports, monkeypatch, calibration
+):
+    """The rates are in kept terms (a sample x a kept pixel: J's and L3's
+    measures), so the "auto" rule's seconds and the calibration count the
+    kept pixels' terms, not samples x n_l n_m: at the rates (2e5, 2e5) the
+    half-empty call's parts take 0.12 s (no share, ``"short"``), where
+    samples x n_l n_m would give 0.23 s; an unshared call whose wall is its
+    kept terms over 1.5e5 measures the GPU factor 1.5 at the rate 1e5 (from
+    samples x n_l n_m, 3.0, which the step bound would cut to 2)."""
+    make = fc._given(_half_empty)
+    call, plan, chains, (units, _, _) = _share_plan(make)
+    kind = gpu._kind(chains)
+    kept = int(np.count_nonzero(call.model[0, 0, 0]))
+    terms = plan.total * kept
+    assert 0.3 < kept / (call.l.size * call.m.size) < 0.7
+    assert gpu._footprint(call, plan, chains, ((0, call.l.size),))[2] == terms
+    _rated(monkeypatch, device)
+    _warm(make)
+    want = fc._outcome(reference, make)
+    monkeypatch.setattr(gpu, "_rates", lambda device, plan: (2e5, 2e5))
+    assert gpu._split("auto", units, plan.terms, (2e5, 2e5)) == (48, None)
+    path, fields, got = _ran(_on_device(), make, reports)
+    assert (
+        path == "gpu" and fields["cpu_rows"] == 0 and fields["share_reason"] == "short"
+    )
+    _check_same(got, want)
+    monkeypatch.setattr(gpu, "_rates", lambda device, plan: (1e5, 1e5))
+    monkeypatch.setattr(gpu, "_clock", _Walls(gpu_s=terms / 1.5e5, cpu_s=1.0))
+    path, fields, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and fields["pixels"] == kept
+    assert calibration.get(kind) == (pytest.approx(1.5), 1.0)
+    _check_same(got, want)
+
+
 # ---------------------------------------------------------------------------------------------- 28. a share that fails
 def _vis_rows(vis):
     """vis_data's words by flat row (n_time n_baseline, n_chan, n_pol)."""
@@ -2891,7 +2940,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
         available = iter([(0, 0), (1 << 40, 0)])
         monkeypatch.setattr(gpu, "_available", lambda device, limit: next(available))
     else:
-        monkeypatch.setattr(gpu, "_footprint", lambda *args: (1 << 62, 1))
+        monkeypatch.setattr(gpu, "_footprint", lambda *args: (1 << 62, 1, 1))
     make = fc._given(fc.B_CASES["planes_and_maps"])
     path, fields, got = _ran(_on_device(), make, reports)
     assert reclaimed == [True]
