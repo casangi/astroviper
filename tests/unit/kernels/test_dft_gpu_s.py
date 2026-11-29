@@ -178,6 +178,9 @@ run on it.
     ``KeyboardInterrupt`` in the GPU's blocks is raised as it is, with
     ``samples_written`` and the executor closed, in a shared call once the
     share is joined and counted.
+37. The real rule (no engine-R world): fc.DECIDE_CASES keep calls of the
+    path ``"gpu"`` (engine R by L3b's rule, w != 0); B-sparse_95 on the
+    device, shared with the CPU and at the EMU mask 15, dft=fast's bytes.
 """
 
 import functools
@@ -3088,3 +3091,58 @@ def test_an_interrupt_joins_the_share_and_counts_it(monkeypatch, twin, reports):
     np.testing.assert_array_equal(got[:256, c0], ref[:256, c0])  # the GPU's
     np.testing.assert_array_equal(got[256:345, c0], prior[256:345, c0])
     np.testing.assert_array_equal(got[:345, c1], prior[:345, c1])
+
+
+# ---------------------------------------------------------------------------------------------- 37. the real rule
+def _r_by_the_rule(make):
+    """Whether L3b's own rule sends a call to path B with engine R on every
+    plane with samples, w != 0 in a used row and a non-zero model: a call of
+    the path ``"gpu"`` in production."""
+    args, kwargs = make()
+    path, engines = ext.decide(*args, **kwargs)
+    uvw = args[2][np.isfinite(args[2]).all(axis=2)]
+    return (
+        path == "B"
+        and all(e in ("R", None) for e in engines)
+        and bool(np.any(uvw[:, 2] != 0))
+        and bool(np.any(args[0] != 0))
+    )
+
+
+#: fc.DECIDE_CASES' calls of the path "gpu" under the real rule.
+R_BY_THE_RULE = tuple(
+    name
+    for name, (make, path) in fc.DECIDE_CASES.items()
+    if path == "B" and _r_by_the_rule(make)
+)
+
+
+def test_the_real_rule_leaves_calls_to_the_gpu():
+    """Review r1's H2: under L3b's engine rule (no engine-R world, which only
+    test_dft_gpu.py has) some of fc.DECIDE_CASES are the path ``"gpu"``'s,
+    B-sparse_95 (test 37's) among them. A rule change that gave every such
+    call engine O would leave the path untested under the real rule, and
+    fails here first."""
+    assert "B-sparse_95" in R_BY_THE_RULE and len(R_BY_THE_RULE) >= 2, R_BY_THE_RULE
+
+
+@pytest.mark.parametrize(
+    "options",
+    ({"_share": 0.3}, {"_share": "off", "_variant": "g2,emu15"}),
+    ids=("shared", "emu15"),
+)
+def test_the_path_gpu_under_the_real_rule(device, reports, options):
+    """B-sparse_95 (engine R by L3b's rule, w != 0) on the device under the
+    real rule: shared with the CPU (``_share=0.3``: its share decided path B,
+    engine R) and at the EMU mask 15, on the path ``"gpu"`` with dft=fast's
+    bytes (engine R's: the reference's)."""
+    make = fc.DECIDE_CASES["B-sparse_95"][0]
+    assert _r_by_the_rule(make)
+    route, outcome = _route(_on_device(**options), make, reports)
+    assert route[0] == "gpu" and outcome == _fast(make)
+    fields = route[1]
+    if options["_share"] == "off":
+        assert (fields["variant"], fields["cpu_rows"]) == ("g2,emu15", 0)
+    else:
+        assert fields["cpu_rows"] > 0 and fields["share_refused"] is None
+        assert fields["cpu_path"] == "B"
