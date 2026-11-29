@@ -199,7 +199,10 @@ call's largest band, allocated outside CuPy's pinned memory pool and kept
 between calls, each as large as the largest that a call of the process has
 needed, at most 2^19 x 88 bytes (:data:`_PINNED_KEEP`: 92 MB for both; a
 call that needs more, with image rows wider than 2^19 pixels, has buffers of
-its own, freed at its end); and, while a CPU share runs, dft=fast's own
+its own, freed at its end), until the GPU kernels' caches are released
+(``_runtime.Device.reclaim``, for a call of any GPU kernel that would not fit
+otherwise, frees them: they are this module's ``_runtime.register_cache``
+entry); and, while a CPU share runs, dft=fast's own
 peak memory for the share's rows (its decision and path B, C++ allocations,
 which tracemalloc does not see).
 """
@@ -1125,8 +1128,9 @@ class _Pinned:
     between the calls of the process (a call uses them under the device
     lock) and allocated outside CuPy's pinned memory pool, whose blocks are
     other code's: each as large as the largest that a call has needed, up to
-    :data:`_PINNED_KEEP` bytes; a call that needs more has a buffer of its
-    own, freed once it is dropped."""
+    :data:`_PINNED_KEEP` bytes, until ``Device.reclaim`` frees them
+    (:func:`_evict_pinned`); a call that needs more has a buffer of its own,
+    freed once it is dropped."""
 
     def __init__(self):
         self.kept = [None, None]
@@ -1154,11 +1158,26 @@ class _Pinned:
 
     def drop(self):
         """Free the kept buffers (after a call whose copies may not have
-        finished)."""
+        finished, or at :func:`_evict_pinned`)."""
         self.kept = [None, None]
 
 
 _pinned = _Pinned()
+
+
+def _evict_pinned():
+    """Free the pinned upload buffers that the process keeps between calls:
+    the GPU kernels' cache-release path (``_runtime.register_cache``), which
+    ``Device.reclaim`` runs, under the device lock, for a call of any GPU
+    kernel that would not fit otherwise (no call of this module then uses
+    them, and none left a copy from them running: a call that raised waited
+    for its stream, :func:`_settle`). They are host memory, so that their
+    release frees no device memory: it returns False."""
+    _pinned.drop()
+    return False
+
+
+_runtime.register_cache(KERNEL, _evict_pinned)
 
 
 def _settle(device):

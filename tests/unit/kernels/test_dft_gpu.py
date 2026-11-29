@@ -225,6 +225,10 @@ Tests from 48 on (the conversion to the kernels parameter):
 
 48. A forced share's ``decide`` and ``dft_predict`` take the call's
     ``_cpu_isa`` as their ``isa`` (test 2's spy), at both values.
+49. ``Device.reclaim`` (the GPU kernels' cache-release path) frees the kept
+    pinned upload buffers (this module's ``_runtime.register_cache`` entry,
+    which reports no device memory freed); the next call allocates them
+    again, with the same bytes.
 """
 
 import ast
@@ -3604,3 +3608,31 @@ def test_the_share_takes_the_cpu_isa(device, reports, monkeypatch, cpu_isa):
     assert path == "gpu" and fields["cpu_rows"] > 0 and fields["cpu_path"] == "B"
     assert calls == [("decide", cpu_isa)] * 2 + [("dft_predict", cpu_isa)]
     _check_same(got, fc._outcome(reference, make))
+
+
+# ---------------------------------------------------------------------------------------------- 49. pinned release
+def test_reclaim_frees_the_kept_pinned_buffers(device, reports, monkeypatch):
+    """The kept pinned upload buffers (test 46) are this module's entry of the
+    GPU kernels' cache-release path (``_runtime.register_cache``):
+    ``Device.reclaim``, which a call of any GPU kernel that would not fit
+    otherwise runs under the device lock, frees them, and the entry reports
+    no device memory freed (they are host memory); the next call allocates
+    them again and writes the same bytes."""
+    assert _runtime._caches[gpu.KERNEL] is gpu._evict_pinned
+    monkeypatch.setattr(gpu, "_pinned", gpu._Pinned())
+    make = fc._given(fc.B_CASES["planes_and_maps"])
+    want = fc._outcome(reference, make)
+    path, _, got = _ran(_on_device(_share="off"), make, reports)
+    kept = gpu._pinned.nbytes()
+    assert path == "gpu" and kept > 0
+    _check_same(got, want)
+    assert gpu._evict_pinned() is False and gpu._pinned.nbytes() == 0
+    path, _, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and gpu._pinned.nbytes() == kept
+    _check_same(got, want)
+    with device.lock:
+        device.reclaim()
+    assert gpu._pinned.nbytes() == 0
+    path, _, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and gpu._pinned.nbytes() == kept
+    _check_same(got, want)
