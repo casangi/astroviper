@@ -803,14 +803,22 @@ def test_the_parameter_path_runs_the_selection_through_the_drivers_default(
 
 
 def test_the_gridder_rows_were_measured_under_grid_ref():
-    """The 29 files whose calls ran the gridder entries in the sharded
-    ``grid=ref`` run of the unit suite, each with the entries
-    it called."""
+    """The 31 files whose calls ran the gridder entries in the sharded
+    ``grid=ref,weights=ref`` run of the unit suite (main 3c2b3ec0), each with the
+    entries it called."""
     rows = {path: k["grid"] for path, k in MANIFEST.items() if "grid" in k}
-    assert len(rows) == 29
+    assert len(rows) == 31
     entries = {e for listed in rows.values() for e in listed}
     assert entries == {
         "anti_alias_grid",
         "anti_alias_grid_uv_sampling",
         "anti_alias_degrid",
     }
+
+
+def test_the_weights_rows_were_measured_under_weights_ref():
+    """The 12 files whose calls ran both imaging-weight entries in the same
+    sharded run."""
+    rows = {path: k["weights"] for path, k in MANIFEST.items() if "weights" in k}
+    assert len(rows) == 12
+    assert set(rows.values()) == {("grid_imaging_weights", "degrid_imaging_weights")}

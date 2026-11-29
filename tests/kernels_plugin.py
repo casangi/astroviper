@@ -99,13 +99,15 @@ _GRID = {
 }
 _GRID_UV = {"grid": ("anti_alias_grid_uv_sampling",)}
 _GRID_DEGRID = {"grid": ("anti_alias_degrid",)}
+_WEIGHTS = {"weights": ("grid_imaging_weights", "degrid_imaging_weights")}
 
 #: ``{test file: {kernel: entries}}``: the files whose calls (in process or in
 #: Dask workers) execute these hooked entries, measured on the sharded
 #: ``tests/unit`` run with every kernel switched to ``ref`` (and the component
 #: file that the DFT's verification switches; for ``fft``, the files that test
-#: the FFT module and feather, measured under ``fft=gpu``; for ``grid``, the
-#: sharded run with ``grid=ref``). A switched session
+#: the FFT module and feather, measured under ``fft=gpu``; for ``grid`` and
+#: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
+#: 3c2b3ec0). A switched session
 #: fails when a collected file listed here executes none of the selected
 #: implementation of one of its entries for an explicitly selected kernel (or,
 #: for the files of ``DECLINED_BY_DESIGN``, reaches none). Other files are
@@ -113,17 +115,20 @@ _GRID_DEGRID = {"grid": ("anti_alias_degrid",)}
 MANIFEST = {
     f"{_DA}/imaging/test_config_preflight.py": {
         "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling")
-    },
-    f"{_DA}/imaging/test_continuum.py": _GRID | _HOGBOM_CUBE,
+    }
+    | _WEIGHTS,
+    f"{_DA}/imaging/test_continuum.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
     f"{_DA}/imaging/test_continuum_cube_agreement.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
     f"{_DA}/imaging/test_continuum_dft.py": _DFT | _GRID | _HOGBOM_CUBE,
     f"{_DA}/imaging/test_continuum_gridding_kernel.py": _GRID | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_continuum_polarization.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_continuum_polarization.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
     f"{_DA}/imaging/test_early_imaging_capabilities.py": _GRID,
     f"{_DA}/imaging/test_feather.py": _FFT,
     f"{_DA}/imaging/test_image_cube_cycle_control_record.py": _GRID | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field.py": _GRID | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field_delphi.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_image_cube_single_field.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
+    f"{_DA}/imaging/test_image_cube_single_field_delphi.py": _GRID
+    | _HOGBOM_CUBE
+    | _WEIGHTS,
     f"{_DA}/imaging/test_image_cube_single_field_dft.py": _DFT | _GRID | _HOGBOM_CUBE,
     f"{_DA}/imaging/test_image_cube_single_field_report.py": _GRID | _HOGBOM_CUBE,
     f"{_DA}/imaging/test_point_spread_function_cube_single_field.py": _GRID_UV,
@@ -138,14 +143,18 @@ MANIFEST = {
         "grid": ("anti_alias_grid", "anti_alias_degrid")
     },
     f"{_PF}/imaging/gridders/test_anti_alias_grid_uv_sampling_cpp.py": _GRID_UV,
+    f"{_PF}/imaging/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
     f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _DFT,
     f"{_PF}/imaging/test_aspclean.py": {"asp": ("clean", "clean_cube")},
+    f"{_PF}/imaging/test_continuum.py": {"grid": ("anti_alias_grid",)},
     f"{_PF}/imaging/test_continuum_dft.py": _DFT,
     f"{_PF}/imaging/test_continuum_variants.py": _ASP_CUBE | _HOGBOM_CUBE,
     f"{_PF}/imaging/test_deconvolution.py": _ASP_CUBE | _HOGBOM_BOTH,
     f"{_PF}/imaging/test_degrid_visibility_grid.py": _GRID_DEGRID,
     f"{_PF}/imaging/test_direct_fourier_transform.py": _DFT | _GRID,
-    f"{_PF}/imaging/test_exact_psf_subtraction.py": _GRID | _HOGBOM_BOTH,
+    f"{_PF}/imaging/test_exact_psf_subtraction.py": _GRID | _HOGBOM_BOTH | _WEIGHTS,
     f"{_PF}/imaging/test_feather.py": _FFT,
     f"{_PF}/imaging/test_fft_ifft.py": _FFT,
     f"{_PF}/imaging/test_fft_plane_dimensions.py": _FFT,
@@ -153,11 +162,14 @@ MANIFEST = {
     f"{_PF}/imaging/test_hogbom_clean.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/test_hogbom_many_threads.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/test_hogbom_stop_tests.py": _HOGBOM_BOTH,
+    f"{_PF}/imaging/test_imaging_weights.py": _WEIGHTS,
     f"{_PF}/imaging/test_iteration_history.py": _ASP_CUBE | _HOGBOM_BOTH,
     f"{_PF}/imaging/test_max_cycles_auto.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
     f"{_PF}/imaging/test_residual_update.py": _GRID,
+    f"{_PF}/imaging/test_weighting_frequency_policy.py": _WEIGHTS,
     f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
     f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT | _GRID_DEGRID,
+    f"{_PF}/test_serialized_buffers.py": _GRID | _WEIGHTS,
     "tests/component/test_single_channel_imaging_consistency.py": _DFT | _HOGBOM_CUBE,
 }
 
