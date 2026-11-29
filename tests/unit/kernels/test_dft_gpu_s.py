@@ -19,10 +19,12 @@ run on the device (``_runtime.require_device()``, or they skip), the entry
 bound as ``gpu.bind("dft_predict", gpu_min_size=0,
 gpu_memory_limit=6442450944)``; 14-16 need no device. Tests 17-25 are the
 shares of path S's rows with ``dft=fast`` (``_share``) and the zero-tile skip:
-17 and 25 need no device (25 uses the twin), 18-24 run on it. Tests 26-30 are
+17 and 25 need no device (25 uses the twin), 18-24 run on it. Tests 26-31 are
 step 4's, after the merges of L3b (engine O) and L4 (the path ``"gpu"``):
-26, 27, 29 and the first of 30 need no device; 28, the second of 30 and 31
-run on it.
+26, 27, 29 and the first of 30 need no device (29 uses the twin), nor the
+first of 28 (the twin); the second of 28, the second of 30 and 31 run on
+it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
+and the second of 35 use the twin); the second of 37 runs on it.
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -210,7 +212,7 @@ ext = pytest.importorskip(
 fastdft = importlib.import_module("astroviper._kernels.fast.dft")
 
 #: The device kernels' source, as installed, and the worktree's CPU sources
-#: of path S that they mirror (test 16).
+#: of path S that they mirror (test 15).
 CU = importlib.resources.files("astroviper._kernels.gpu").joinpath(
     "cuda", "dft_separable.cu"
 )

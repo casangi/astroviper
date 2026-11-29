@@ -63,7 +63,7 @@ The variant of a block (speed only): its cos/sin variant (G1 or G2, of the
 column and row phasors) and the EMU mask of its GEMM (bit j set forms the
 products of each thread's column j on the integer pipe) are dft.py's
 ``_variant`` of the block's samples, the path ``"gpu"``'s rule and option:
-G1 below 2 warps (32 samples) per multiprocessor, else G2; on a device whose
+G1 below 2 warps (of 32 samples) per multiprocessor, else G2; on a device whose
 FP64 rate is at most 1/32 of its FP32 rate the masks 3 from 6 warps and 15
 from 16 warps, else 0; each part that ``_variant`` gives replaces the rule's.
 
@@ -964,9 +964,14 @@ class _Cuda:
     docstring): CuPy arrays on ``device.stream``, in its memory pool; the
     kernels of ``cuda/dft_separable.cu`` (one module per cos/sin variant and
     EMU mask, and one of the zero-tile flags, each compiled at its first use
-    in the process; the seconds in ``compile_s``); ``device_s`` the time
-    between CUDA events recorded before
-    a block's first operation and after its last (:meth:`wait`)."""
+    in the process; the seconds in ``compile_s``). ``device_s`` sums the
+    times on the stream between a start event, recorded before the first
+    operation queued since the last :meth:`wait` (a download does not
+    record one), and the end event of the next :meth:`wait`: a block's
+    work, and for a plane's first block also everything queued since its
+    plane's first upload (P, Q, the layout, the zero-tile flags and their
+    download; in a shared call, every plane's, before the first block),
+    idle gaps included. Informational, as is ``host_s``."""
 
     def __init__(self, device):
         self.device, self.cp, self.stream = device, device.cp, device.stream
