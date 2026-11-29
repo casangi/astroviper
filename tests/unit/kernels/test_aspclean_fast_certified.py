@@ -807,7 +807,9 @@ def test_the_floating_point_control_bits_are_the_device_routes():
     fast = (DIRECTORY / "src/asp_clean_fast.cpp").read_text()
     device = (DIRECTORY / "include/asp_device.hpp").read_text()
     ours = re.findall(r"constexpr unsigned int kFpControlBits = (0x[0-9A-F]+)u;", fast)
-    theirs = re.findall(r"constexpr unsigned int kFpStateBits = (0x[0-9A-F]+)u;", device)
+    theirs = re.findall(
+        r"constexpr unsigned int kFpStateBits = (0x[0-9A-F]+)u;", device
+    )
     assert len(ours) == len(theirs) == 1, (ours, theirs)
     assert int(ours[0], 16) == int(theirs[0], 16) == 0xE040
 
