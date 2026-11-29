@@ -1672,6 +1672,67 @@ def test_engine_xa_takes_its_w_term_from_the_one_tree():
     assert flat.count("reduced_turns_lanes(") == 3  # its definition, rows, columns
 
 
+def _body(code, signature):
+    """The body of the function whose definition begins with ``signature``
+    in ``code`` (comments stripped), from its opening brace to its closing
+    one."""
+    begin = code.index("{", code.index(signature))
+    depth = 0
+    for at in range(begin, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[at], 0)
+        if depth == 0:
+            return code[begin : at + 1]
+    raise AssertionError(f"no body for {signature!r}")
+
+
+def _in_try(body, needle):
+    """For each occurrence of ``needle`` in ``body`` (a function's body,
+    comments stripped), whether it lies inside a ``try`` block."""
+    marks, blocks = [], []
+    for match in re.finditer(r"[{}]|" + re.escape(needle), body):
+        if match.group() == "{":
+            blocks.append(bool(re.search(r"\btry\s*$", body[: match.start()])))
+        elif match.group() == "}":
+            blocks.pop()
+        else:
+            marks.append(any(blocks))
+    return marks
+
+
+def test_no_write_of_a_taken_call_runs_where_an_exception_declines():
+    """FD 2.1: a failure declines with both outputs untouched, so every
+    allocation and the team's start come before the first write, and none
+    of the code from the first write on runs inside the ``try`` blocks whose
+    ``catch`` clauses return "declined" (an exception there propagates, the
+    binding's error, rather than declining a call already written, which the
+    wrapper would then run again by the reference). In ``run_call``, engine
+    XA's call (``run_xa``) and engine IR's write of the normalization, its
+    loop and its writes; in ``run_xa``, the normalization written back,
+    every loop of the team and the writes, are outside every ``try`` (review
+    r1, C2: ``run_xa`` ran inside ``run_call``'s)."""
+    code = _code(MODULE / "src/dft_image.cpp")
+    after_first_write = {
+        "Path run_call(": (
+            "return run_xa(",
+            "std::memcpy(call.normalization,",
+            "team->run(",
+            "write(call, g,",
+        ),
+        "Path run_xa(": (
+            "std::memcpy(call.normalization,",
+            "team->run(",
+            "xa_write_typed<",
+        ),
+    }
+    for signature, needles in after_first_write.items():
+        assert code.count(signature) == 1, signature
+        body = _body(code, signature)
+        assert "try {" in body and "return Path::declined;" in body
+        for needle in needles:
+            marks = _in_try(body, needle)
+            assert marks and not any(marks), (signature, needle, marks)
+
+
 #: Every form of a read or write of the environment: the mapping of ``os``,
 #: with or without its module name (as after a from-import) and its bytes
 #: form, and the get, secure get, set, unset and put functions of C and of

@@ -1459,12 +1459,23 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     std::unique_ptr<dft_fast::Team> team;
     Tiling tiles{};
     i64 band = 4, max_vectors = 0, max_tiles = 0;
+    Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
     try {
         plane_start.resize(static_cast<std::size_t>(planes + 1));
-        const Decision d =
-            decide_call(call, engine, plane_start.data(), routines, &formed, false, false);
-        if (d.path == Path::declined) return Path::declined;  // n_l n_m = 0 among them
-        if (d.path == Path::xa) return run_xa(call, part, knobs, routines, d, plane_start, formed);
+        d = decide_call(call, engine, plane_start.data(), routines, &formed, false, false);
+    } catch (const std::bad_alloc&) {
+        return Path::declined;
+    } catch (const std::system_error&) {
+        return Path::declined;
+    }
+    if (d.path == Path::declined) return Path::declined;  // n_l n_m = 0 among them
+    // Engine XA after the catch clauses, as engine IR's code from its first
+    // write on: run_xa declines its own allocation failures before it writes,
+    // and an exception after its first write propagates (the binding's error)
+    // instead of declining a call already written, which the wrapper would
+    // then run again by the reference.
+    if (d.path == Path::xa) return run_xa(call, part, knobs, routines, d, plane_start, formed);
+    try {
         tiles = tiling(call.n_l, call.n_m);
         u = u_buffer.get(d.n_samples);
         v = v_buffer.get(d.n_samples);
