@@ -110,10 +110,12 @@ run on it.
 22. Zero tiles: ``s_tile_flags`` is the twin's (+-0 tiles flagged, one
     non-zero or subnormal value not) and ``s_gemm`` with the flags is the
     twin's sums, with and without them; calls with whole zero 64 x 16 tiles
-    of P and Q (+0.0 and -0.0 ones, and one of a single non-zero value),
+    of P and Q (+0.0 and -0.0 ones, and one of a single non-zero value), a
+    4 x 4 plane symmetric in m (Q zero: half its multiply-adds skipped),
     sparse_crop_40x40 and a dense call give the same bytes with the skip on
     and off, dft=fast's, ``zero_tiles`` and ``skipped_mac`` as NumPy counts
-    them from ``_pack``'s P and Q.
+    them from ``_pack``'s P and Q, element by element (never above
+    ``mac``).
 23. Errors and memory: a launch failure in plane 2 of 3, shared and
     unshared (RuntimeError, ``samples_written`` with the share's samples,
     plane 1 with dft=fast's bytes, the later planes' GPU rows untouched, the
@@ -1915,16 +1917,44 @@ def _zero_tile_sky():
     return call | {"vis_data": fc._vis(call)}
 
 
+def _symmetric_4x4():
+    """One real polarization of 4 x 4 pixels, symmetric in m on mirror pairs
+    only (m = (-1.5, -0.5, 0.5, 1.5) cells, no unpaired column): its two
+    folded columns have Q = W_a - W_b = +0.0, one tile-step of 4 rows x 2
+    columns that skips half of the plane's multiply-adds (review r1's C1:
+    counted as 64 x 16 a tile-step, it was 64 times the plane's mac)."""
+    sky = fc._sky(46, (1, 1, 1, 4, 4))
+    plane = sky[0, 0, 0]
+    plane[:, 2:] = plane[:, 1::-1]
+    call = fc._call(sky, n_baseline=30, m_offset=0.5, pol_map=[0])
+    return call | {"vis_data": fc._vis(call)}
+
+
 ZERO_TILE_CASES = {
     "zero_tiles": _zero_tile_sky,
+    "symmetric_4x4": _symmetric_4x4,
     "sparse_crop_40x40": fc.S_CASES["sparse_crop_40x40"],
     "dense": fc.S_CASES["dtype_float64_complex128"],
 }
 
 
+def _skipped_products(flags, n_packed, F):
+    """The products of a P (or Q) of ``n_packed`` rows and F columns that its
+    flags skip, element by element: (n_packed, F), True where the element's
+    row tile of its band and its k-step are flagged."""
+    skip = np.zeros((n_packed, F), bool)
+    for r0, r1, o, _ in _dft_s._bands(n_packed)[0]:
+        for r in range(r0, r1):
+            skip[r] = np.repeat(flags[o + (r - r0) // 64], 16)[:F] != 0
+    return skip
+
+
 def _zero_tile_counts(args):
     """``(skipped, steps, skipped_mac)`` of a call's planes, counted in NumPy
-    from ``_pack``'s P and Q (every sample on the GPU)."""
+    from ``_pack``'s P and Q (every sample on the GPU): the flagged
+    tile-steps, all of them, and the multiply-adds that the flagged ones
+    skip, element by element (a band's last row tile and the last k-step may
+    hold fewer than 64 x 16)."""
     call, _, planes = _plan(args, {})
     skipped = steps = mac = 0
     for q in planes:
@@ -1933,7 +1963,9 @@ def _zero_tile_counts(args):
             flags = _flags(A, q.n_packed, q.F)
             skipped += int(flags.sum())
             steps += flags.size
-            mac += 64 * 16 * q.n * int(flags.sum())
+            mac += q.n * int(
+                np.count_nonzero(_skipped_products(flags, q.n_packed, q.F))
+            )
     return skipped, steps, mac
 
 
@@ -1948,6 +1980,13 @@ def test_the_zero_tile_skip_changes_no_byte(device, monkeypatch, reports, name, 
         (q,) = _plan(*make())[2]
         assert (q.C, q.R, q.F) == (1, 200, 80)  # the folded columns are the image's
         assert skipped == {64: 8, 128: 8}[b_r] and steps == {64: 40, 128: 40}[b_r]
+        # per P and Q: three tile-steps of 64 x 16 and one of the last 8 rows
+        assert skipped_mac == 2 * (3 * 64 * 16 + 8 * 16) * q.n
+    if name == "symmetric_4x4":
+        (q,) = _plan(*make())[2]
+        assert (q.C, q.R, q.F, skipped, steps) == (1, 4, 2, 1, 2)  # Q's one tile-step
+        assert skipped_mac == 4 * 2 * q.n == q.mac // 2
+        assert 64 * 16 * q.n * skipped > q.mac  # the old count
     if name == "dense":
         assert skipped == 0
     outcomes = {}
@@ -1956,6 +1995,7 @@ def test_the_zero_tile_skip_changes_no_byte(device, monkeypatch, reports, name, 
         route, outcomes[skip] = _route(_on_device(_share="off"), make, reports)
         fields = route[1]
         assert route[0] == "gpu_s"
+        assert fields["skipped_mac"] <= fields["mac"]
         if skip:
             assert fields["zero_tiles"] == (skipped / steps if steps else 0.0)
             assert fields["skipped_mac"] == skipped_mac

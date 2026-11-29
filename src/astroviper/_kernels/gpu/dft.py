@@ -115,7 +115,8 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     ``"auto"``, or why the call was not shared: ``"unrated"``, ``"times"``,
     ``"memory"``, ``"decide"``), ``cpu_share_declined``, ``zero_tiles`` (the
     fraction of the GEMM's tile-steps skipped as all +-0) and
-    ``skipped_mac``.
+    ``skipped_mac`` (the multiply-adds they skip: each skipped tile-step's
+    rows x columns, at most 64 x 16, times the samples).
 ``"B"``
     ``dft=fast`` ran it on its own path B, as ``dft=fast`` would: a call
     with a plane on engine O. (A path S call is never reported as ``"S"``.)

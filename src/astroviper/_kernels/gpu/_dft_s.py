@@ -599,7 +599,9 @@ def _write(vis3, rows, chans, out):
 class _Weights(NamedTuple):
     """A plane's uploads: P, Q, m_a, the kept rows' l, the correlations, the
     GEMM's bands (:func:`_bands`), the zero-tile flags of P and Q (or None)
-    and the tile-steps skipped of the two."""
+    and the multiply-adds that a sample skips in their flagged tile-steps
+    (each one's rows x columns: a band's last row tile and the last k-step
+    may hold fewer than 64 x 16)."""
 
     p: object
     q: object
@@ -649,8 +651,18 @@ def _upload(executor, fast, call, plane, options, stats, tiles):
         for A, plane_flags in zip((d_p, d_q), flags, strict=True):
             for r0, r1, o, t in bands:
                 executor.tile_flags(A, F, r0, r1, plane_flags[o : o + t])
-        skipped = sum(int(np.count_nonzero(executor.get(f))) for f in flags)
-        tiles[0] += skipped
+        # each row tile's rows (in the flags' order) and each k-step's columns
+        rows = np.concatenate(
+            [
+                np.minimum(_TILE, r1 - r0 - _TILE * np.arange(t))
+                for r0, r1, _, t in bands
+            ]
+        )
+        depth = np.minimum(_K_STEP, F - _K_STEP * np.arange(n_k))
+        for f in flags:
+            flagged = executor.get(f) != 0
+            tiles[0] += int(np.count_nonzero(flagged))
+            skipped += int(rows @ flagged @ depth)
         tiles[1] += 2 * n_tiles * n_k
     return _Weights(d_p, d_q, d_m, d_l, d_corr, bands, *flags, skipped)
 
@@ -691,7 +703,7 @@ def _compute(
             executor.wait()
             out = executor.get(d_out)
             del d_out
-            stats["skipped_mac"] += _TILE * _K_STEP * n * weights.skipped
+            stats["skipped_mac"] += n * weights.skipped
         _write(vis3, rows_k, chans_k, out)
         stats["samples_written"] += n
         at[1] += 1
