@@ -11,7 +11,7 @@ import pytest
 import xarray as xr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
-import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
+import astroviper.processing_functions.imaging.imaging_conclude.restore as continuum_processing
 from tests.unit.node_tasks.imaging.test_channel_loop import (
     _fake_processing_set,
     _FakeScience,

@@ -2407,7 +2407,7 @@ def test_the_restore_takes_the_application_fft_backend(
     tmp_path, wideband_store, monkeypatch, fft_backend
 ):
     """The continuum application hands its fft_backend to the final restore."""
-    import astroviper.processing_functions.imaging.image_continuum_single_field as processing
+    import astroviper.processing_functions.imaging.imaging_conclude.restore as processing
 
     received = []
     original_restore = processing.restore_continuum_image
@@ -2827,7 +2827,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     expected_updates,
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
-    import astroviper.processing_functions.imaging.image_continuum_single_field as processing
+    import astroviper.processing_functions.imaging.imaging_conclude.restore as processing
     from astroviper.processing_functions.imaging.model_update import model_update
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,

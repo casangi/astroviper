@@ -6,11 +6,9 @@ import pytest
 import xarray as xr
 from dask import delayed
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    restore_continuum_image,
-)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     resolve_restoration_product,
+    restore_continuum_image,
     restore_image,
 )
 from tests.unit.processing_functions.imaging.imaging_conclude.test_restore import (

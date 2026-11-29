@@ -79,7 +79,7 @@ def test_direct_accumulator_rejects_mode_before_accessing_products():
 
 
 def test_direct_restoration_rejects_cutoff_before_accessing_products():
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         restore_continuum_image,
     )
 

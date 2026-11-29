@@ -371,7 +371,7 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target the restored beam, kept although the default list does not have
     it, is the PSF beam of Stokes I, which the restore applies to Stokes Q
     too."""
-    import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
+    import astroviper.processing_functions.imaging.imaging_conclude.restore as continuum_processing
 
     reference = _image_continuum(processing_set, tmp_path / "none.img.zarr")
     psf_beam = reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values

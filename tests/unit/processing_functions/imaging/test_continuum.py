@@ -20,7 +20,6 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
 )
 from astroviper.processing_functions.imaging.image_continuum_single_field import (
     _convert_mvc_cubes_to_taylor_normal_equations,
-    _restored_spectral_products,
     accumulate_continuum_model,
     apply_mvc_primary_beam_convention,
     finalize_mvc_taylor_normal_equations,
@@ -31,11 +30,12 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
     prepare_model_uv_continuum_single_field,
     prepare_model_uv_mvc_single_field,
     residual_update_continuum_single_field,
-    restore_continuum_image,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     NO_FIT_BEAM,
     _divide_taylor_polynomials,
+    _restored_spectral_products,
+    restore_continuum_image,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     _convert_primary_beam_to_reference_frequency,

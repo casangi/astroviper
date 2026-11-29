@@ -13,6 +13,7 @@ import astroviper.processing_functions.imaging.image_continuum_single_field as c
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     _create_mfs_visibility_grid_cache_store,
 )
+from astroviper.processing_functions.imaging.imaging_conclude import restore
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
 from astroviper.utils.clean_mask import install_clean_mask
@@ -2079,7 +2080,7 @@ def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
         image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
         return image, pd.DataFrame({"T_restore": [0.0]})
 
-    monkeypatch.setattr(continuum_processing, "restore_continuum_image", fake_restore)
+    monkeypatch.setattr(restore, "restore_continuum_image", fake_restore)
     continuum_node.continuum_finalize_node(
         {"image": image, "residual_converged": True},
         {
@@ -2106,7 +2107,7 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
         image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
         return image, pd.DataFrame({"T_restore": [0.0]})
 
-    monkeypatch.setattr(continuum_processing, "restore_continuum_image", fake_restore)
+    monkeypatch.setattr(restore, "restore_continuum_image", fake_restore)
     params = {
         "prepared_continuum_image": True,
         "static_xds": xr.Dataset(),

@@ -3956,7 +3956,7 @@ def continuum_finalize_node(
 
     # restore
     if input_params.get("restore", False):
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             restore_continuum_image,
         )
 
