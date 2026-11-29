@@ -29,7 +29,7 @@ from tests.unit.processing_functions.imaging.degrid_test_datasets import (
 # The pure-Python reference degridder (de-jitted copy of the retired numba
 # kernel) lives next to the C++ gridder tests; that directory is not a package,
 # so put it on sys.path explicitly.
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "gridders"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "gridders"))
 from reference_gridders import anti_alias_degrid_reference
 
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
