@@ -388,10 +388,13 @@ BoxPass box_pass(const V* a, const Mat& w, const Box& box, std::size_t nthreads,
 // Whether the calling thread's floating-point state is the default one, the
 // only one under which the radius of a box pass's sum is proved (rounding to
 // nearest, no flush to zero, no denormals-are-zero; x86-64 MXCSR). Elsewhere
-// the box pass is not used.
+// the box pass is not used. kFpControlBits (FTZ 0x8000, RC 0x6000, DAZ 0x0040)
+// is aspdev::kFpStateBits of asp_device.hpp, the dev module's device route,
+// which this module cannot include (a test pins the two equal).
+constexpr unsigned int kFpControlBits = 0xE040u;
 inline bool default_fp_state() {
 #if defined(__x86_64__) || defined(_M_X64)
-    return (aspfft2::fp_state() & 0xE040u) == 0;
+    return (aspfft2::fp_state() & kFpControlBits) == 0;
 #else
     return false;
 #endif

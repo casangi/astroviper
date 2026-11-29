@@ -23,9 +23,9 @@ pass. The outputs stay the reference's bits at every thread count.
 * T7u: the forced fallbacks (``_force``: ``radius_scale``, ``replay_at``) and
   the refused knobs.
 * T8u: planes that keep the serial bookkeeping (the history, the stop after a
-  Hogbom run, no Hogbom runs, the model as the residual, no budget, another
-  floating-point state, a snapshot that cannot be allocated) and the
-  divergence test off (no snapshot).
+  Hogbom run, no Hogbom runs, the model as the residual, no budget, no search
+  region, another floating-point state, a snapshot that cannot be allocated)
+  and the divergence test off (no snapshot).
 * T12u: the snapshot's memory, one per plane cleaned at once.
 * T1u: the lane changed no device code (the ``#if ASP_DEVICE`` branches and
   the device-only files are L5's).
@@ -34,6 +34,7 @@ Small planes (at most 384^2), but T12u's 1024^2.
 """
 
 import json
+import re
 import shutil
 import subprocess
 import zlib
@@ -210,7 +211,14 @@ def _values(kind, shape, dtype, rng):
     return np.ascontiguousarray(r, dtype)
 
 
-def _oracle(residual, mask0, box, bbox):
+def _serial_squares(values):
+    """The sum of the squares of ``values`` (float64) in row-major order, left
+    to right from +0: the reference's serial loop."""
+    flat = values.astype(np.float64).ravel()
+    return np.add.accumulate(flat * flat)[-1] if flat.size else 0.0
+
+
+def _oracle(residual, mask0, box):
     """The reference's serial lines in NumPy: (peak, signed peak, (maxAbs, i,
     j) of the search, the box's serial sum of squares)."""
     ny, nx = residual.shape
@@ -222,7 +230,7 @@ def _oracle(residual, mask0, box, bbox):
         * mask0[j0 : j1 + 1, i0 : i1 + 1]
     )
     flat = v.ravel()
-    serial = np.add.accumulate(flat * flat)[-1]  # left to right, from +0
+    serial = _serial_squares(v)
     top, low = flat.max(), flat.min()
     max_val = top if top > 0.0 else 0.0  # strict, from +0
     min_val = low if low < 0.0 else 0.0
@@ -288,13 +296,17 @@ def test_the_box_pass_is_the_serial_scans(shape, dtype, kind):
         assert first["terms"] == max(0, box[2] - box[0] + 1) * max(
             0, box[3] - box[1] + 1
         )
-        peak, signed, search, serial = _oracle(residual, mask0_box, box, bbox)
+        peak, signed, search, serial = _oracle(residual, mask0_box, box)
         assert _bits(first["serial_peak"]) == _bits(peak), where
         assert _bits(first["serial_peak_signed"]) == _bits(signed), where
         assert (_bits(s_value), s_i, s_j) == (_bits(search[0]), search[1], search[2]), (
             where
         )
         assert _bits(first["serial_sum"]) == _bits(serial), where
+        # the serial loop's other sum (U1.0 keeps it in a local): the bounding box's
+        bi0, bj0, bi1, bj1 = bbox
+        in_bbox = _serial_squares(residual[bj0 : bj1 + 1, bi0 : bi1 + 1])
+        assert _bits(first["serial_bbox_sum"]) == _bits(in_bbox), where
         if first["sum"] == 0.0:
             assert first["radius"] == 0.0 and first["serial_sum"] == 0.0, where
 
@@ -431,6 +443,37 @@ def test_cubes_are_the_references(base, dtype, np_psf):
     }
     _, counts = _check(inputs, "clean_cube", **options)
     assert counts["planes"] == counts["certified_planes"] == 3, counts
+    assert counts["box_passes"] > 0 and counts["replays"] == 0, counts
+
+
+@pytest.mark.parametrize("np_psf", [1, 3])
+@pytest.mark.parametrize("base", ["kernel", "production"])
+def test_a_cube_with_a_plane_without_budget_is_the_references(base, np_psf):
+    """T6u: a cube whose middle plane has no budget (that plane keeps the
+    serial bookkeeping, the two others take the box pass), at threads 1, 3,
+    6, 0 and -1: the reference's bits."""
+    inputs, fused = _cube(np_psf=np_psf)
+    inputs = inputs | {
+        "max_iter_per_cycle_updated": np.array([[[120, 0, 120]]], np.intc)
+    }
+    options = (fast_suite.KERNEL if base == "kernel" else fast_suite.CORAL) | {
+        "asp_fused_threshold": fused
+    }
+    _, counts = _check(inputs, "clean_cube", **options)
+    assert counts["planes"] == 3 and counts["certified_planes"] == 2, counts
+    assert counts["box_passes"] > 0 and counts["replays"] == 0, counts
+
+
+@pytest.mark.parametrize("base", ["kernel", "production"])
+def test_a_cube_of_one_plane_is_the_references(base):
+    """T6u: a cube of one plane (one worker), at threads 1, 3, 6, 0 and -1:
+    certified, on the box pass, the reference's bits."""
+    inputs, fused = _cube(planes=1)
+    options = (fast_suite.KERNEL if base == "kernel" else fast_suite.CORAL) | {
+        "asp_fused_threshold": fused
+    }
+    _, counts = _check(inputs, "clean_cube", **options)
+    assert counts["planes"] == counts["certified_planes"] == 1, counts
     assert counts["box_passes"] > 0 and counts["replays"] == 0, counts
 
 
@@ -575,13 +618,15 @@ def test_the_knobs_are_checked(force, message):
         "stop_after_hogbom",
         "fused_below_zero",
         "no_budget",
+        "no_region",
         "model_is_residual",
     ],
 )
 def test_planes_off_the_box_pass_are_the_references(change):
     """T8u: the history and the stop after a Hogbom run (which read the sums
     of squares otherwise), a negative fused threshold (no Hogbom run), no
-    budget and a model that is the residual keep the serial bookkeeping."""
+    budget, no search region (the mask below 0.99 everywhere) and a model
+    that is the residual keep the serial bookkeeping."""
     inputs, fused = _scene(128, "disk", 120, seed=1)
     options = PRODUCTION | {"asp_fused_threshold": fused}
     if change == "history":
@@ -592,6 +637,8 @@ def test_planes_off_the_box_pass_are_the_references(change):
         options |= {"asp_fused_threshold": -1.0}
     elif change == "no_budget":
         inputs = inputs | {"max_iter_per_cycle_updated": 0}
+    elif change == "no_region":
+        inputs = inputs | {"mask": 0.5 * inputs["mask"]}
     if change == "model_is_residual":
         for n in THREADS:
             residual = inputs["residual"].copy()
@@ -722,6 +769,19 @@ def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
         assert r[f"{state} fast 1"][1] == r[f"{state} fast 4"][1] == 0, state
         assert r[f"{state} fast 1"][0] == r[f"{state} fast 4"][0], state
     assert r["ftz_daz fast 1"][0] == r["ftz_daz ref 1"][0]
+
+
+def test_the_floating_point_control_bits_are_the_device_routes():
+    """The control bits that must be clear for the box pass (asp_clean_fast.cpp's
+    kFpControlBits: flush-to-zero, rounding, denormals-are-zero) are asp=gpu's
+    aspdev::kFpStateBits (asp_device.hpp, which the fast module cannot
+    include): one definition of the default state for the two modules."""
+    fast = (DIRECTORY / "src/asp_clean_fast.cpp").read_text()
+    device = (DIRECTORY / "include/asp_device.hpp").read_text()
+    ours = re.findall(r"constexpr unsigned int kFpControlBits = (0x[0-9A-F]+)u;", fast)
+    theirs = re.findall(r"constexpr unsigned int kFpStateBits = (0x[0-9A-F]+)u;", device)
+    assert len(ours) == len(theirs) == 1, (ours, theirs)
+    assert int(ours[0], 16) == int(theirs[0], 16) == 0xE040
 
 
 # ---------------------------------------------------------------- T12u
