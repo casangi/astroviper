@@ -57,8 +57,13 @@ constexpr const char* kApplyDouble = "asp_scale_apply<double>";
 constexpr const char* kBoxPad = "asp_box_pad<double>";
 constexpr const char* kSpectrumMul = "asp_spectrum_mul<double>";
 constexpr const char* kBoxCrop = "asp_box_crop<double>";
+constexpr const char* kBoxPlace = "asp_box_place<double>";
+constexpr const char* kResidualSubFloat = "asp_residual_sub<float>";
+constexpr const char* kResidualSubDouble = "asp_residual_sub<double>";
+constexpr const char* kObjectiveSpectra = "asp_objective_spectra<double>";
 
 const char* apply_kernel(int elemBytes) { return elemBytes == 4 ? kApplyFloat : kApplyDouble; }
+const char* residual_sub_kernel(int elemBytes) { return elemBytes == 4 ? kResidualSubFloat : kResidualSubDouble; }
 
 // The schedule's code `scale` of a launch with the factor fct: whether it multiplies (the header's fct != 1.).
 int scale_flag(int scale, double fct) {
@@ -483,6 +488,68 @@ BoxLayout plan_box(int bx, int by, int lx, int ly, const RowLimits& limits) {
     return b;
 }
 
+
+// The write-back's padded convolution: the padded grid's plans (r2c padNy lines, c2r ny lines), the grid image (rows
+// < ny of padNx: the r2c reads rows [j0, j0 + by) only), F, the work spectrum, the inverse's rows (ny of padNx), the
+// flags, acc.
+struct PaddedLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t image = 0, F = 0, work = 0, out = 0, skip = 0, acc = 0;
+    std::size_t xfrBytes = 0;
+};
+
+PaddedLayout plan_padded(int nx, int ny, int padNx, int padNy, std::size_t nb, const RowLimits& limits) {
+    PaddedLayout p;
+    p.grid = plan_grid(static_cast<std::size_t>(padNx), static_cast<std::size_t>(padNy), true, true,
+                       static_cast<std::size_t>(padNy), static_cast<std::size_t>(std::max(ny, 1)), limits, p.layout);
+    if (!p.grid.supported) return p;
+    const std::size_t spectrum = 16 * p.grid.hx * p.grid.ny;
+    const std::size_t rows = sizeof(double) * static_cast<std::size_t>(padNx) * static_cast<std::size_t>(ny);
+    p.xfrBytes = spectrum;
+    p.image = p.layout.take(rows);
+    p.F = p.layout.take(spectrum);
+    if (uses_work(p.grid)) p.work = p.layout.take(spectrum);
+    p.out = p.layout.take(rows);
+    p.skip = p.layout.take(static_cast<std::size_t>(padNy));
+    p.acc = p.layout.take(sizeof(double) * std::max<std::size_t>(nb, 1));
+    return p;
+}
+
+
+// An objective evaluation's transforms: the grid's backward plans (c2r nr lines), SA and SD, the work spectrum, the
+// inverse's rows (nr of lx, one spectrum at a time), the 1-D spectra Gx, Hx (lx/2 + 1) and Gy, Hy (ly), CA and CD.
+struct ObjectiveLayout {
+    Layout layout;
+    Grid grid;
+    std::size_t SA = 0, SD = 0, work = 0, out = 0, Gx = 0, Hx = 0, Gy = 0, Hy = 0, CA = 0, CD = 0;
+};
+
+ObjectiveLayout plan_objective(int lx, int ly, int nr, int nc, const RowLimits& limits) {
+    ObjectiveLayout o;
+    if (lx < 1 || ly < 1 || nr < 1 || nc < 1 || nr > ly || nc > lx) {
+        o.grid.reason = "not an objective grid";
+        return o;
+    }
+    o.grid = plan_grid(static_cast<std::size_t>(lx), static_cast<std::size_t>(ly), false, true, 0,
+                       static_cast<std::size_t>(nr), limits, o.layout);
+    if (!o.grid.supported) return o;
+    const std::size_t spectrum = 16 * o.grid.hx * o.grid.ny;
+    o.SA = o.layout.take(spectrum);
+    o.SD = o.layout.take(spectrum);
+    if (uses_work(o.grid)) o.work = o.layout.take(spectrum);
+    o.out = o.layout.take(sizeof(double) * static_cast<std::size_t>(lx) * static_cast<std::size_t>(nr));
+    o.Gx = o.layout.take(16 * o.grid.hx);
+    o.Hx = o.layout.take(16 * o.grid.hx);
+    o.Gy = o.layout.take(16 * o.grid.ny);
+    o.Hy = o.layout.take(16 * o.grid.ny);
+    const std::size_t box = sizeof(double) * static_cast<std::size_t>(nr) * static_cast<std::size_t>(nc);
+    o.CA = o.layout.take(box);
+    o.CD = o.layout.take(box);
+    return o;
+}
+
+
 // verify_box of asp_clean_fast.cpp on (b0, b1, t0, t1): the box clamped to the plane.
 std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx, int ny) {
     b0 = std::max(0, std::min(b0, nx - 1));
@@ -500,7 +567,8 @@ std::array<std::int32_t, 4> verified_box(int b0, int b1, int t0, int t1, int nx,
 std::vector<std::string> pass_kernel_names() {
     return {kPadPsf,      kScaleProduct,  kScaleThreshold, kScaleBoxes, kWidenFloat,
             kRowExtrema, kGather,        kUpdateProduct,  kApplyFloat, kApplyDouble,
-            kBoxPad,     kSpectrumMul,   kBoxCrop};
+            kBoxPad,     kSpectrumMul,   kBoxCrop,        kBoxPlace,   kResidualSubFloat,
+            kResidualSubDouble,          kObjectiveSpectra};
 }
 
 std::size_t noise_samples_bound(std::size_t n) {
@@ -569,6 +637,20 @@ Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const 
         } else if (p == Pass::kResidualPhase) {
             const BoxLayout l = plan_box(bw, bh, box_grid_size(bw), box_grid_size(bh), limits);
             if (!l.grid.supported) continue;
+            z.arena = std::max(z.arena, l.layout.bytes);
+        } else if (p == Pass::kPaddedConvolve) {
+            const std::size_t nb = static_cast<std::size_t>(bw) * static_cast<std::size_t>(bh);
+            const PaddedLayout l = plan_padded(nx, ny, padded_size(nx), padded_size(ny), nb, limits);
+            if (!l.grid.supported) continue;
+            z.psfXfr = l.xfrBytes;  // the padded PSF spectrum it reads (the host's, uploaded, when psf is not placed)
+            z.arena = std::max(z.arena, l.layout.bytes);
+        } else if (p == Pass::kObjective) {
+            // the largest grid of an evaluation: the padded branch's (the rows and columns it reads lie on the image)
+            const int px = padded_size(nx), py = padded_size(ny);
+            const ObjectiveLayout l = plan_objective(px, py, ny, nx, limits);
+            if (!l.grid.supported) continue;
+            z.psfXfr = 16 * l.grid.hx * l.grid.ny;  // the padded branch's spectrum
+            z.cutouts = 16 * l.grid.hx * l.grid.ny;  // the cutout spectra's cache (DESIGN §10: capped at 16 hp py)
             z.arena = std::max(z.arena, l.layout.bytes);
         }
     }
@@ -1068,6 +1150,131 @@ bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, con
     }
     e.sync("the residual phase's box convolution");
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// "padded_convolve"
+// ---------------------------------------------------------------------------
+namespace {
+bool padded_layout(const ExecSlot& slot, const PaddedInputs& in, PaddedLayout& p) {
+    const std::size_t nb = static_cast<std::size_t>(in.bx) * static_cast<std::size_t>(in.by);
+    if (in.nx < 1 || in.ny < 1 || in.padNx < in.nx || in.padNy < in.ny || in.bx < 1 || in.by < 1 || in.i0 < 0 ||
+        in.j0 < 0 || in.i0 + in.bx > in.nx || in.j0 + in.by > in.ny || !residual_fits(slot, in.nx, in.ny, in.elemBytes) ||
+        slot.result == 0)
+        return false;
+    p = plan_padded(in.nx, in.ny, in.padNx, in.padNy, nb, row_limits(*slot.kernels));
+    if (!p.grid.supported ||
+        !kernels_present(p.grid, *slot.kernels, {kBoxPlace, kSpectrumMul, residual_sub_kernel(in.elemBytes)}))
+        return false;
+    const Stage2Buffers& b = slot.buffers;
+    return b.psfXfr != 0 && b.psfXfrBytes >= p.xfrBytes && b.arena != 0 && b.arenaBytes >= p.layout.bytes;
+}
+
+}  // namespace
+
+bool padded_fit(const ExecSlot& slot, const PaddedInputs& in) {
+    PaddedLayout p;
+    return padded_layout(slot, in, p);
+}
+
+bool padded_convolve_pass(const ExecSlot& slot, const PaddedInputs& in) {
+    PaddedLayout p;
+    if (!padded_layout(slot, in, p)) return false;
+    const FftEngine e(slot);
+    e.upload(p.grid);
+    const std::size_t nb = static_cast<std::size_t>(in.bx) * static_cast<std::size_t>(in.by);
+    e.up(e.at(p.acc), in.acc, sizeof(double) * nb, "the residual phase's accumulated components");
+    std::vector<unsigned char> skip(static_cast<std::size_t>(in.padNy), 1);  // the rows outside [j0, j0 + by)
+    std::fill(skip.begin() + in.j0, skip.begin() + in.j0 + in.by, 0);
+    e.up(e.at(p.skip), skip.data(), skip.size(), "the padded grid's zero rows");
+    {  // the rows [j0, j0 + by) of padNx: +0, then acc's row at the columns [i0, i0 + bx)
+        CUdeviceptr src = e.at(p.acc), dst = e.at(p.image);
+        int ibx = in.bx, iby = in.by, ii0 = in.i0, ij0 = in.j0, ipx = in.padNx;
+        void* params[] = {&src, &ibx, &iby, &ii0, &ij0, &ipx, &dst};
+        const std::size_t n = static_cast<std::size_t>(in.padNx) * static_cast<std::size_t>(in.by);
+        e.launch(kBoxPlace, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    const CUdeviceptr work = uses_work(p.grid) ? e.at(p.work) : 0;
+    e.rfft2_half(p.grid, e.at(p.image), e.at(p.F), work, e.at(p.skip));
+    {  // F = vmul(F, psfXfrPad)
+        CUdeviceptr f = e.at(p.F), psf = slot.buffers.psfXfr;
+        long long n = static_cast<long long>(p.grid.hx * p.grid.ny);
+        void* params[] = {&f, &psf, &n};
+        e.launch(kSpectrumMul, (static_cast<std::size_t>(n) + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0,
+                 params);
+    }
+    e.irfft2_half(p.grid, e.at(p.F), e.at(p.out), work, 0, static_cast<std::size_t>(in.ny));
+    {  // residual(i, j) = T(double(residual(i, j)) - row_j[i]), i < nx, j < ny
+        CUdeviceptr rows = e.at(p.out), r = slot.residual, flag = slot.result + kStepFlagWordOffset;
+        int ipx = in.padNx, inx = in.nx, iny = in.ny;
+        void* params[] = {&rows, &ipx, &inx, &iny, &r, &flag};
+        const std::size_t n = static_cast<std::size_t>(in.nx) * static_cast<std::size_t>(in.ny);
+        e.launch(residual_sub_kernel(in.elemBytes), (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    e.sync("the padded convolution");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// "objective"
+// ---------------------------------------------------------------------------
+namespace {
+bool objective_layout(const ExecSlot& slot, int lx, int ly, int nr, int nc, ObjectiveLayout& o) {
+    o = plan_objective(lx, ly, nr, nc, row_limits(*slot.kernels));
+    if (!o.grid.supported || !kernels_present(o.grid, *slot.kernels, {kObjectiveSpectra, kBoxCrop})) return false;
+    return slot.buffers.arena != 0 && slot.buffers.arenaBytes >= o.layout.bytes;
+}
+
+}  // namespace
+
+bool objective_fit(const ExecSlot& slot, int lx, int ly, int nr, int nc) {
+    ObjectiveLayout o;
+    return objective_layout(slot, lx, ly, nr, nc, o);
+}
+
+bool objective_pass(const ExecSlot& slot, const ObjectiveInputs& in, double* CA, double* CD) {
+    ObjectiveLayout o;
+    if (in.psf == 0 || in.r0 < 0 || in.c0 < 0 || in.r0 + in.nr > in.ly || in.c0 + in.nc > in.lx ||
+        !objective_layout(slot, in.lx, in.ly, in.nr, in.nc, o))
+        return false;
+    const std::size_t hx = o.grid.hx, ly = o.grid.ny;
+    if (in.Gx->size() != hx || in.Hx->size() != hx || in.Gy->size() != ly || in.Hy->size() != ly) return false;
+    const FftEngine e(slot);
+    e.upload(o.grid);
+    e.up(e.at(o.Gx), in.Gx->data(), 16 * hx, "the objective's Gx");
+    e.up(e.at(o.Hx), in.Hx->data(), 16 * hx, "the objective's Hx");
+    e.up(e.at(o.Gy), in.Gy->data(), 16 * ly, "the objective's Gy");
+    e.up(e.at(o.Hy), in.Hy->data(), 16 * ly, "the objective's Hy");
+    {  // SA, SD: FastObjective's products
+        CUdeviceptr psf = in.psf, gx = e.at(o.Gx), hxv = e.at(o.Hx), gy = e.at(o.Gy), hy = e.at(o.Hy);
+        CUdeviceptr sa = e.at(o.SA), sd = e.at(o.SD);
+        double norm = in.norm, dnorm = in.dnorm;
+        int ihx = static_cast<int>(hx), ily = static_cast<int>(ly);
+        void* params[] = {&psf, &gx, &hxv, &gy, &hy, &norm, &dnorm, &sa, &sd, &ihx, &ily};
+        e.launch(kObjectiveSpectra, (hx * ly + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    const CUdeviceptr work = uses_work(o.grid) ? e.at(o.work) : 0;
+    const CUdeviceptr spectra[2] = {e.at(o.SA), e.at(o.SD)}, boxes[2] = {e.at(o.CA), e.at(o.CD)};
+    for (int k = 0; k < 2; ++k) {
+        e.irfft2_half(o.grid, spectra[k], e.at(o.out), work, static_cast<std::size_t>(in.r0),
+                      static_cast<std::size_t>(in.r0 + in.nr));
+        CUdeviceptr src = e.at(o.out) + sizeof(double) * static_cast<std::size_t>(in.c0), dst = boxes[k];
+        int ibx = in.nc, iby = in.nr, ilx = in.lx;
+        void* params[] = {&src, &ibx, &iby, &ilx, &dst};
+        const std::size_t n = static_cast<std::size_t>(in.nr) * static_cast<std::size_t>(in.nc);
+        e.launch(kBoxCrop, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+    }
+    const std::size_t box = sizeof(double) * static_cast<std::size_t>(in.nr) * static_cast<std::size_t>(in.nc);
+    e.down(CA, e.at(o.CA), box, "the objective's CA");
+    e.down(CD, e.at(o.CD), box, "the objective's CD");
+    e.sync("the objective's transforms");
+    return true;
+}
+
+void spectrum_upload(const ExecSlot& slot, CUdeviceptr dst, const void* host, std::size_t bytes) {
+    const FftEngine e(slot);
+    e.up(dst, host, bytes, "a PSF spectrum");
+    e.sync("a PSF spectrum's upload");
 }
 
 // ---------------------------------------------------------------------------

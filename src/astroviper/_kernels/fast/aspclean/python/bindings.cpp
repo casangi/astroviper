@@ -307,6 +307,7 @@ void stage2_slot(const py::dict& d, aspdev::Slot& slot) {
     buffer("psf_xfr", b.psfXfr, b.psfXfrBytes);
     buffer("scale_masks", b.scaleMasks, b.scaleMasksBytes);
     buffer("arena", b.arena, b.arenaBytes);
+    buffer("cutouts", b.cutouts, b.cutoutsBytes);
 }
 
 // The table of the calling thread, from gpu/aspclean.py's dict (or None to
@@ -698,6 +699,7 @@ py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, c
     if (z.psfXfr) buffers["psf_xfr"] = z.psfXfr;
     if (z.scaleMasks) buffers["scale_masks"] = z.scaleMasks;
     if (z.arena) buffers["arena"] = z.arena;
+    if (z.cutouts) buffers["cutouts"] = z.cutouts;
     for (std::size_t p = 0; p < aspdev::kPassCount; ++p) {
         const auto pass = static_cast<aspdev::Pass>(p);
         const char* name = aspdev::kPassNames[p];
@@ -1002,6 +1004,12 @@ py::dict phase_arm(const aspdev::PhaseProbe& p, const py::dtype& dt, py::ssize_t
     a["components"] = p.components;
     a["evaluations"] = p.evaluations;
     a["fits"] = doubles(p.fits);
+    a["peak"] = p.peak;
+    a["peak_signed"] = p.peakSigned;
+    a["sum"] = p.sum;
+    a["radius"] = p.radius;
+    a["bbox_sum"] = p.bboxSum;
+    a["device_at_end"] = p.deviceAtEnd;
     py::array residual(dt, {ny, nx}), model(dt, {ny, nx});
     std::memcpy(residual.mutable_data(), p.residual.data(), p.residual.size());
     std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
@@ -1056,6 +1064,73 @@ py::dict phase_check(const py::object& passes, const py::array& residual, const 
         return phase_check_t<float>(placement, residual, psf, mask, o);
     if (residual.dtype().equal(py::dtype::of<double>()))
         return phase_check_t<double>(placement, residual, psf, mask, o);
+    throw std::invalid_argument("residual must be float32 or float64");
+}
+
+py::dict objective_arm(const aspdev::ObjectiveProbe& p) {
+    py::dict a;
+    a["value"] = doubles(p.value);
+    a["grad0"] = doubles(p.grad0);
+    a["grad1"] = doubles(p.grad1);
+    py::array_t<std::uint8_t> padded(static_cast<py::ssize_t>(p.padded.size()));
+    for (std::size_t k = 0; k < p.padded.size(); ++k) padded.mutable_at(static_cast<py::ssize_t>(k)) = p.padded[k];
+    a["padded"] = padded;
+    a["position"] = py::make_tuple(p.posI, p.posJ);
+    a["passes"] = pass_counts(p.stats);
+    a["upload_bytes"] = p.stats.upload_bytes;
+    a["download_bytes"] = p.stats.download_bytes;
+    return a;
+}
+
+template <typename T>
+py::dict objective_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                           const py::object& mask, const aspdev::ProbeOptions& o,
+                           const std::vector<std::array<double, 2>>& points) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_objective_check"), iny = plane_side(ny, "_objective_check");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::ObjectiveProbe host =
+        aspclean_fast::probe_objective<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr, points);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::ObjectiveProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_objective<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table,
+                                                   points);
+    }
+    py::dict r;
+    r["host"] = objective_arm(host);
+    r["device"] = objective_arm(device);
+    return r;
+}
+
+// The objective probe of one plane on the host and with `passes` on the device (T16: the objective and its cutout
+// cache); points: (amp, scale) rows.
+py::dict objective_check(const py::object& passes, const py::array& residual, const py::array& psf,
+                         const py::object& mask, const py::object& options,
+                         const std::vector<std::array<double, 2>>& points) {
+    const aspdev::Placement placement = check_placement(passes, "_objective_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    for (const std::array<double, 2>& x : points)
+        if (!std::isfinite(x[0]) || !std::isfinite(x[1]))
+            throw std::invalid_argument("_objective_check: a point is (amp, scale), both finite");
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return objective_check_t<float>(placement, residual, psf, mask, o, points);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return objective_check_t<double>(placement, residual, psf, mask, o, points);
     throw std::invalid_argument("residual must be float32 or float64");
 }
 
@@ -1956,5 +2031,12 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "the residual and model after its write-back, the passes run and the bytes moved.",
           py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
           py::arg("options") = py::none());
+    m.def("_objective_check", &device_check::objective_check,
+          "Tests (T16): one fast cleaner's setup, then the setup search's objective (its position, rescale 1) at "
+          "each point (amp, scale), with every pass on the host and with `passes` on the device: a dict \"host\" and "
+          "\"device\" of the values, the gradients, whether each evaluation took the padded branch, the position, the "
+          "passes run and the bytes moved.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none(), py::arg("points") = std::vector<std::array<double, 2>>{});
 #endif
 }

@@ -388,6 +388,9 @@ struct FastObjective {
 #if ASP_DEVICE
     // asp=gpu: makes the host's psfXfrPad when the device holds it (empty: the host has it), before its padded branch.
     std::function<void()> needPsfXfrPad;
+    // asp=gpu's "objective" pass (empty: none): an evaluation's transforms on the device, CA and CD made there;
+    // false: the host's lines run.
+    std::function<bool(const aspdev::ObjectiveGrid&, Buf<double>&, Buf<double>&)> deviceSpectra;
 #endif
 
     double operator()(const std::vector<double>& x, std::vector<double>& grad) const {
@@ -444,6 +447,12 @@ struct FastObjective {
         const int r0 = minJ + oy, nr = maxJ > minJ ? maxJ - minJ : 0;
         const int c0 = minI + ox, nc = maxI > minI ? maxI - minI : 0;
         const std::size_t nthreads = threads.get();
+#if ASP_DEVICE
+        if (nr > 0 && nc > 0 && deviceSpectra &&
+            deviceSpectra(aspdev::ObjectiveGrid{lx, ly, padded, psfFT, &Gx, &Hx, &Gy, &Hy, norm, dnorm, r0, nr, c0, nc},
+                          ws.CA, ws.CD)) {
+        } else  // asp=gpu's "objective" pass made CA and CD
+#endif
         if (nr > 0 && nc > 0) {
             ws.UA.resize(static_cast<std::size_t>(nr) * hx);
             ws.UD.resize(static_cast<std::size_t>(nr) * hx);
@@ -1083,6 +1092,13 @@ public:
         p.components = timing_.n_residual_components;
         p.evaluations = timing_.n_residual_fit_evaluations;
         p.fits = timing_.residual_fits;
+        p.peak = peakResidualMasked();
+        p.peakSigned = peakSigned_;
+        p.sum = sumSquares_;
+        p.radius = sumSquaresErr_;
+        p.deviceAtEnd = dev_ && dev_->on_device();
+        exactBboxSumSquares();
+        p.bboxSum = bboxSumSquares_;
         if (dev_ && dev_->on_device()) dev_->leave();
         ensureHostModel();
         const std::size_t bytes = sizeof(T) * static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
@@ -1094,7 +1110,149 @@ public:
         return p;
     }
 
+    // The objective probe (the dev module's _objective_check, tests): setup(), then the setup search's objective
+    // (its position, rescale 1) at each point (amp, scale): its value and gradient, and whether the evaluation took
+    // the padded branch (FastObjective's own test, repeated here).
+    aspdev::ObjectiveProbe probeObjective(const std::vector<std::array<double, 2>>& points) {
+        aspdev::ObjectiveProbe p;
+        setup();
+        if (noClean_) throw std::invalid_argument("_objective_check: the mask leaves nothing to clean");
+        ensureHost();
+        FastObjective<T> obj{residual_, psfCutouts_, psfXfrPad_, padNx_, padNy_, nx_, ny_,
+                             posOptI_, posOptJ_, 1.0, fftThreads_, objWork_};
+        if (psfXfrDevice_ && !psfXfrHost_) obj.needPsfXfrPad = [this] { ensureHostPsfXfrPad(); };
+        if (dev_)
+            obj.deviceSpectra = [this](const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
+                return deviceObjective(g, CA, CD);
+            };
+        for (const std::array<double, 2>& x : points) {
+            std::vector<double> grad(2);
+            p.value.push_back(obj({x[0], x[1]}, grad));
+            p.grad0.push_back(grad[0]);
+            p.grad1.push_back(grad[1]);
+            double asc = std::fabs(x[1]);
+            if (!std::isfinite(x[0]) || asc < 1e-3) asc = 1e-3;
+            const double sigma5 = 5.0 * asc / 2.0;
+            const int minI = std::max(0, compiled_int(posOptI_ - sigma5));
+            const int maxI = std::min(nx_ - 1, compiled_int(posOptI_ + sigma5));
+            const int minJ = std::max(0, compiled_int(posOptJ_ - sigma5));
+            const int maxJ = std::min(ny_ - 1, compiled_int(posOptJ_ + sigma5));
+            const int bx = wrapped(static_cast<long long>(maxI) - minI + 1);
+            const int by = wrapped(static_cast<long long>(maxJ) - minJ + 1);
+            const int lx = good_fft_size(wrapped(2LL * bx - 1)), ly = good_fft_size(wrapped(2LL * by - 1));
+            p.padded.push_back(static_cast<double>(lx) * ly >= static_cast<double>(padNx_) * padNy_ ? 1 : 0);
+        }
+        p.posI = posOptI_;
+        p.posJ = posOptJ_;
+        if (dev_) p.stats = dev_->stats();
+        return p;
+    }
+
 private:
+    // asp=gpu stage 2's "padded_convolve" and "objective" passes (step 4). The padded PSF spectrum on the slot: the
+    // psf pass's, or the host's uploaded once (D-L6b-11); false when the slot's buffer cannot hold it.
+    bool devicePsfXfr(const aspdev::ExecSlot& slot) {
+        if (psfXfrDevice_ || psfXfrUploaded_) return true;
+        if (!aspdev::psf_upload(slot, padNx_, padNy_, psfXfrPad_.data())) return false;
+        psfXfrUploaded_ = true;
+        return true;
+    }
+
+    // The residual phase's write-back convolution on the device ("padded_convolve"), then the measure that the next
+    // peakResidualMasked takes; false: the host's paddedConvolve runs.
+    bool devicePaddedConvolve(const Box& box, int bx, int by, const std::vector<double>& acc) {
+        const double pixels = static_cast<double>(padNx_) * static_cast<double>(padNy_);
+        if (!dev_ || !dev_->places(aspdev::Pass::kPaddedConvolve, pixels) ||
+            !aspdev::pass_grid_supported(aspdev::Pass::kPaddedConvolve, nx_, ny_))
+            return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kPaddedConvolve, pixels);
+        aspdev::PaddedInputs in;
+        in.nx = nx_;
+        in.ny = ny_;
+        in.padNx = padNx_;
+        in.padNy = padNy_;
+        in.elemBytes = kElemBytes;
+        in.i0 = box.i0;
+        in.j0 = box.j0;
+        in.bx = bx;
+        in.by = by;
+        in.acc = acc.data();
+        if (!slot || !aspdev::padded_fit(*slot, in) || !deviceResident()) return false;
+        if (!devicePsfXfr(*slot))
+            throw aspdev::DeviceFailure("asp device: the PSF spectrum does not fit the slot that holds the write-back");
+        if (!aspdev::padded_convolve_pass(dev_->exec_slot(), in))
+            throw aspdev::DeviceFailure("asp device: the write-back did not run on the slot that holds it");
+        dev_->device_wrote(true, false);
+        step_ = dev_->measure();  // the box's extrema and sum after the write-back (and the pass's flag word)
+        ++stepGen_;
+        dev_->pass_done(aspdev::Pass::kPaddedConvolve, t0);
+        return true;
+    }
+
+    // The objective's cutout spectra on the device (the "objective" pass's cache): the host's spectrum of each grid
+    // (CutoutSpectra::get, the fast's) uploaded once into the slot's cutouts buffer and kept while it fits (when the
+    // next one does not, the cache starts again from the buffer's head); 0 when it cannot hold the grid's.
+    struct CutoutEntry {
+        int lx, ly;
+        std::size_t offset;
+    };
+    std::vector<CutoutEntry> cutoutCache_;
+    std::size_t cutoutEnd_ = 0;
+    cudadrv::CUdeviceptr deviceCutout(const aspdev::ExecSlot& slot, int lx, int ly, const void* host) {
+        const std::size_t bytes = 16 * (static_cast<std::size_t>(lx) / 2 + 1) * static_cast<std::size_t>(ly);
+        const aspdev::Stage2Buffers& b = slot.buffers;
+        for (const CutoutEntry& c : cutoutCache_)
+            if (c.lx == lx && c.ly == ly) return b.cutouts + c.offset;
+        if (b.cutouts == 0 || bytes > b.cutoutsBytes || host == nullptr) return 0;
+        if (cutoutEnd_ + bytes > b.cutoutsBytes) {
+            cutoutCache_.clear();
+            cutoutEnd_ = 0;
+        }
+        const std::size_t at = cutoutEnd_;
+        aspdev::spectrum_upload(slot, b.cutouts + at, host, bytes);
+        cutoutCache_.push_back(CutoutEntry{lx, ly, at});
+        cutoutEnd_ += (bytes + 255) / 256 * 256;
+        return b.cutouts + at;
+    }
+
+    // An objective evaluation's transforms on the device ("objective"); false: the host's lines run.
+    bool deviceObjective(const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
+        const double pixels = static_cast<double>(g.lx) * static_cast<double>(g.ly);
+        if (!dev_ || !dev_->places(aspdev::Pass::kObjective, pixels)) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kObjective, pixels);
+        if (!slot || !aspdev::objective_fit(*slot, g.lx, g.ly, g.nr, g.nc)) return false;
+        cudadrv::CUdeviceptr psf = 0;
+        if (g.padded) {
+            if (!devicePsfXfr(*slot)) return false;
+            psf = slot->buffers.psfXfr;
+        } else {
+            psf = deviceCutout(*slot, g.lx, g.ly, g.psfFT);
+        }
+        if (psf == 0) return false;
+        const std::size_t n = static_cast<std::size_t>(g.nr) * static_cast<std::size_t>(g.nc);
+        CA.resize(n);
+        CD.resize(n);
+        aspdev::ObjectiveInputs in;
+        in.lx = g.lx;
+        in.ly = g.ly;
+        in.Gx = g.Gx;
+        in.Hx = g.Hx;
+        in.Gy = g.Gy;
+        in.Hy = g.Hy;
+        in.norm = g.norm;
+        in.dnorm = g.dnorm;
+        in.r0 = g.r0;
+        in.nr = g.nr;
+        in.c0 = g.c0;
+        in.nc = g.nc;
+        in.psf = psf;
+        if (!aspdev::objective_pass(dev_->exec_slot(), in, CA.data(), CD.data()))
+            throw aspdev::DeviceFailure("asp device: the objective did not run on the slot that holds it");
+        dev_->pass_done(aspdev::Pass::kObjective, t0);
+        return true;
+    }
 #endif
     AspResult timing_;
     std::vector<double> components_;
@@ -1645,6 +1803,9 @@ private:
                                  for (int i = 0; i < bx; ++i)
                                      modelAdd(box.i0 + i, box.j0 + static_cast<int>(j), acc[j * bx + i]);
                          });
+#if ASP_DEVICE
+            if (!devicePaddedConvolve(box, bx, by, acc))  // asp=gpu's "padded_convolve" pass, else the host's
+#endif
             paddedConvolve(
                 box.j0, by,
                 [&](int pj, double* dst) {
@@ -2042,6 +2203,10 @@ private:
 #if ASP_DEVICE
         if (psfXfrDevice_ && !psfXfrHost_) obj.needPsfXfrPad = [this] { ensureHostPsfXfrPad(); };
         ensureHost();  // the fit's objective (and dirtyAt below) read the residual on the host
+        if (dev_)      // asp=gpu's "objective" pass: the evaluations' transforms on the device
+            obj.deviceSpectra = [this](const aspdev::ObjectiveGrid& g, Buf<double>& CA, Buf<double>& CD) {
+                return deviceObjective(g, CA, CD);
+            };
 #endif
         std::vector<double> x = {strengthOptimum / rescale, initScaleSizes_[optimumScale]};
         std::vector<double> sc = {std::fabs(strengthOptimum) / rescale, initScaleSizes_[optimumScale]};
@@ -2167,6 +2332,10 @@ private:
         auto rmsResidual = [&]() { return bboxSumSquares_ / num; };
         initRMSResidual = rmsResidual();
 #if ASP_DEVICE
+        if (bboxSumSquaresErr_ != 0.0) {  // a device measure (after a device write-back) left it inexact: the lazy sum
+            exactBboxSumSquares();
+            initRMSResidual = rmsResidual();
+        }
         const double initRMSRadius = bboxSumSquaresErr_;  // the radius of the sum each RMS is taken from
 #endif
 
@@ -2722,6 +2891,34 @@ template aspdev::PhaseProbe probe_phase<float>(float*, float*, const float*, con
                                                const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>);
 template aspdev::PhaseProbe probe_phase<double>(double*, double*, const double*, const double*, int, int,
                                                 const aspdev::ProbeOptions&, std::shared_ptr<aspdev::DeviceTable>);
+
+// The objective probe of the dev module's _objective_check (tests; asp_device.hpp): probe_setup's cleaner, then
+// Cleaner::probeObjective on `points` ((amp, scale) each).
+template <typename T>
+aspdev::ObjectiveProbe probe_objective(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
+                                       const aspdev::ProbeOptions& o, std::shared_ptr<aspdev::DeviceTable> table,
+                                       const std::vector<std::array<double, 2>>& points) {
+    AspOptions options;
+    options.asp_min_mask_coverage = o.minMaskCoverage;
+    options.asp_scale_significance = o.scaleSignificance;
+    const deconvolvers::DivergenceControl<double> divergence{-1, 1.0, 1.0};
+    const FftThreads threads{std::max(1, o.threads), nullptr};
+    const bool attached = table != nullptr;
+    aspdev::PlaneDevice<T> device(std::move(table), residual, model, nx, ny, true);
+    Cleaner<T> cleaner(residual, model, Unaligned<T>{reinterpret_cast<const unsigned char*>(psf)},
+                       Unaligned<T>{reinterpret_cast<const unsigned char*>(mask)}, nx, ny, 0.1, o.threshold,
+                       o.maxIter, 0.0, o.psfWidth, o.largestScale, -1, 1, false, false, divergence, threads, options);
+    if (attached) cleaner.attach(&device);
+    return cleaner.probeObjective(points);
+}
+template aspdev::ObjectiveProbe probe_objective<float>(float*, float*, const float*, const float*, int, int,
+                                                       const aspdev::ProbeOptions&,
+                                                       std::shared_ptr<aspdev::DeviceTable>,
+                                                       const std::vector<std::array<double, 2>>&);
+template aspdev::ObjectiveProbe probe_objective<double>(double*, double*, const double*, const double*, int, int,
+                                                        const aspdev::ProbeOptions&,
+                                                        std::shared_ptr<aspdev::DeviceTable>,
+                                                        const std::vector<std::array<double, 2>>&);
 #endif
 template bool needs_reference<float>(Unaligned<float>, Unaligned<float>, Unaligned<float>, Unaligned<float>,
                                       std::size_t, std::size_t, int);

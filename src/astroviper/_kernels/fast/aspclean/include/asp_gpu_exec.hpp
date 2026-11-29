@@ -4,7 +4,7 @@
 // cleaner, compiled only into _aspclean_dev_ext (src/asp_gpu_exec.cpp). asp_device.hpp includes this header after
 // its replay reasons (the executor throws DeviceFailure); nothing else includes it.
 //  * Pass and Placement: the passes that may run on the device (the setup passes "psf" and "masks"; "noise", "search"
-//    and "scale_update"; "residual_phase"; later ones add padded_convolve, objective) and, per pass, the least grid
+//    and "scale_update"; "residual_phase"; "padded_convolve" and "objective") and, per pass, the least grid
 //    pixel count from which a call places it on the device, or the host;
 //  * PassKernels: the stage-2 kernels' CUfunction handles by name expression (gpu/cuda/pocketfft_exact.cu's row and
 //    column engines and its zero-row test, gpu/cuda/asp_exact.cu's pass kernels), the global row kernels' resident
@@ -46,13 +46,26 @@ namespace aspdev {
 // ---------------------------------------------------------------------------
 // The passes and their placement.
 // ---------------------------------------------------------------------------
-enum class Pass : int { kPsf = 0, kMasks = 1, kNoise = 2, kSearch = 3, kScaleUpdate = 4, kResidualPhase = 5 };
-inline constexpr std::size_t kPassCount = 6;
+enum class Pass : int {
+    kPsf = 0,
+    kMasks = 1,
+    kNoise = 2,
+    kSearch = 3,
+    kScaleUpdate = 4,
+    kResidualPhase = 5,
+    kPaddedConvolve = 6,
+    kObjective = 7
+};
+inline constexpr std::size_t kPassCount = 8;
 inline constexpr std::array<const char*, kPassCount> kPassNames{"psf",    "masks",        "noise",
-                                                                "search", "scale_update", "residual_phase"};
+                                                                "search", "scale_update", "residual_phase",
+                                                                "padded_convolve", "objective"};
 inline std::size_t pass_slot_index(Pass p) { return static_cast<std::size_t>(p); }
-// Whether a pass runs on the padded grid (padNx x padNy: "psf", "scale_update"); the others run on the image's.
-inline bool padded_pass(Pass p) { return p == Pass::kPsf || p == Pass::kScaleUpdate; }
+// Whether a pass runs on the padded grid (padNx x padNy: "psf", "scale_update", "padded_convolve"; "objective" at
+// most: its cutout grids are smaller); the others run on the image's (residual_phase: the box's).
+inline bool padded_pass(Pass p) {
+    return p == Pass::kPsf || p == Pass::kScaleUpdate || p == Pass::kPaddedConvolve || p == Pass::kObjective;
+}
 
 // The pass of a name, or -1.
 inline int pass_index(const std::string& name) {
@@ -67,7 +80,7 @@ inline int pass_index(const std::string& name) {
 // the image (nx x ny).
 struct Placement {
     static constexpr std::int64_t kHost = -1;
-    std::array<std::int64_t, kPassCount> least{kHost, kHost, kHost, kHost, kHost, kHost};
+    std::array<std::int64_t, kPassCount> least{kHost, kHost, kHost, kHost, kHost, kHost, kHost, kHost};
 
     bool device(Pass p, double pixels) const {
         const std::int64_t l = least[pass_slot_index(p)];
@@ -112,8 +125,8 @@ std::vector<std::string> pass_kernel_names();
 // A slot's stage-2 buffers, the bytes moved, and what a pass runs on.
 // ---------------------------------------------------------------------------
 struct Stage2Buffers {
-    cudadrv::CUdeviceptr model = 0, psfXfr = 0, scaleMasks = 0, arena = 0;  // 0: absent
-    std::size_t modelBytes = 0, psfXfrBytes = 0, scaleMasksBytes = 0, arenaBytes = 0;
+    cudadrv::CUdeviceptr model = 0, psfXfr = 0, scaleMasks = 0, arena = 0, cutouts = 0;  // 0: absent
+    std::size_t modelBytes = 0, psfXfrBytes = 0, scaleMasksBytes = 0, arenaBytes = 0, cutoutsBytes = 0;
 };
 
 struct Transfers {
@@ -158,7 +171,7 @@ int padded_size(int n);
 // buffers, the tables, the zero-row spectra, the passes' inputs and outputs and the global rows' work 16 n B with
 // B = min(lines, resident)).
 struct Stage2Sizes {
-    std::size_t model = 0, psfXfr = 0, scaleMasks = 0, arena = 0;
+    std::size_t model = 0, psfXfr = 0, scaleMasks = 0, arena = 0, cutouts = 0;  // cutouts: objective's PSF cache
 };
 // boxRows x boxCols: the largest scale-0 box of the planes (residual_phase's grid; 0: the plane).
 Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes = 8,
@@ -280,6 +293,38 @@ bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in);
 bool box_fit(const ExecSlot& slot, int bx, int by, int lx, int ly);
 bool box_convolve_pass(const ExecSlot& slot, int bx, int by, int lx, int ly, const std::complex<double>* psfFT,
                        const double* const* in, double* const* out, int count);
+
+// "padded_convolve": the residual phase's write-back on the slot's residual: paddedConvolve of acc (bx x by doubles,
+// placed at the columns [i0, i0 + bx) of the padded grid's rows [j0, j0 + by); the other rows take the zero-row
+// spectrum) with the slot's padded PSF spectrum (psf_xfr), the rows j < ny, then residual(i, j) = T(double(residual(i,
+// j)) - row_j[i]) for i < nx, with the flag word set when a value made is not finite.
+struct PaddedInputs {
+    int nx = 0, ny = 0, padNx = 0, padNy = 0;
+    int elemBytes = 8;
+    int i0 = 0, j0 = 0, bx = 0, by = 0;
+    const double* acc = nullptr;
+};
+bool padded_fit(const ExecSlot& slot, const PaddedInputs& in);
+bool padded_convolve_pass(const ExecSlot& slot, const PaddedInputs& in);
+
+// "objective": FastObjective's transforms of one evaluation on its grid lx x ly with the grid's PSF spectrum psf (a
+// device address: the slot's psf_xfr in the padded branch, a cutout spectrum of the slot's cutouts cache otherwise):
+// SA and SD from Gx, Hx (lx/2 + 1), Gy, Hy (ly), norm and dnorm, the backward columns and the c2r of the rows [r0, r0
+// + nr), the columns [c0, c0 + nc) into CA and CD (nr nc doubles each, row-major).
+struct ObjectiveInputs {
+    int lx = 0, ly = 0;
+    const std::vector<std::complex<double>>* Gx = nullptr;
+    const std::vector<std::complex<double>>* Hx = nullptr;
+    const std::vector<std::complex<double>>* Gy = nullptr;
+    const std::vector<std::complex<double>>* Hy = nullptr;
+    double norm = 0.0, dnorm = 0.0;
+    int r0 = 0, nr = 0, c0 = 0, nc = 0;
+    cudadrv::CUdeviceptr psf = 0;
+};
+bool objective_fit(const ExecSlot& slot, int lx, int ly, int nr, int nc);
+bool objective_pass(const ExecSlot& slot, const ObjectiveInputs& in, double* CA, double* CD);
+// A host spectrum (bytes) into the device address dst on the slot's stream (the objective's cutout cache).
+void spectrum_upload(const ExecSlot& slot, cudadrv::CUdeviceptr dst, const void* host, std::size_t bytes);
 
 // ---------------------------------------------------------------------------
 // The executor's own check (the dev module's _exec_check): aspfft::rfft2_half and irfft2_half of a grid on a slot,

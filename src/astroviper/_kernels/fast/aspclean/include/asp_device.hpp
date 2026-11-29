@@ -1192,7 +1192,35 @@ struct SetupProbe {
 struct PhaseProbe {
     int status = 0, iterations = 0, components = 0, evaluations = 0;
     std::vector<double> fits;
+    // after the write-back: peakResidualMasked's peak, signed peak, sum and radius, the exact bounding-box sum, and
+    // whether the device held the residual (its host copy stale)
+    double peak = 0.0, peakSigned = 0.0, sum = 0.0, radius = 0.0, bboxSum = 0.0;
+    bool deviceAtEnd = false;
     std::vector<unsigned char> residual, model;
+    DeviceStats stats;
+};
+
+// An objective evaluation's grid and inputs for the device (FastObjective's deviceSpectra hook, asp_clean_fast.cpp):
+// the grid lx x ly, the padded branch or a cutout's, the host's PSF spectrum of the grid (psfFT: its cutout spectrum,
+// [ly][lx/2 + 1] complex128), the 1-D spectra, the norms, and the rows and columns the sum reads.
+struct ObjectiveGrid {
+    int lx, ly;
+    bool padded;
+    const void* psfFT;
+    const std::vector<std::complex<double>>* Gx;
+    const std::vector<std::complex<double>>* Hx;
+    const std::vector<std::complex<double>>* Gy;
+    const std::vector<std::complex<double>>* Hy;
+    double norm, dnorm;
+    int r0, nr, c0, nc;
+};
+
+// The objective probe of the dev module's _objective_check (tests): per point, the value and the gradient of the
+// setup search's FastObjective (its position and rescale), whether the evaluation took the padded branch.
+struct ObjectiveProbe {
+    std::vector<double> value, grad0, grad1;
+    std::vector<unsigned char> padded;
+    int posI = 0, posJ = 0;
     DeviceStats stats;
 };
 
@@ -1231,6 +1259,11 @@ aspdev::SetupProbe probe_setup(T* residual, T* model, const T* psf, const T* mas
 template <typename T>
 aspdev::PhaseProbe probe_phase(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
                                const aspdev::ProbeOptions& options, std::shared_ptr<aspdev::DeviceTable> table);
+// points: (amp, scale) each, the objective's argument x at the setup's search position.
+template <typename T>
+aspdev::ObjectiveProbe probe_objective(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,
+                                       const aspdev::ProbeOptions& options, std::shared_ptr<aspdev::DeviceTable> table,
+                                       const std::vector<std::array<double, 2>>& points);
 // components: (posI, posJ, scale, factor) each, a scale >= 0.4.
 template <typename T>
 aspdev::UpdateProbe probe_update(T* residual, T* model, const T* psf, const T* mask, int nx, int ny,

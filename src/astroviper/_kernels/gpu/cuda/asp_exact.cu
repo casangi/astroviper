@@ -400,3 +400,58 @@ asp_box_crop(const R* __restrict__ rows, int bx, int by, int lx, R* __restrict__
     const int j = (int)(t / bx), i = (int)(t % bx);
     reinterpret_cast<u64*>(out)[t] = reinterpret_cast<const u64*>(rows)[(i64)j * lx + i];
 }
+
+// ==================================================================== stage 2: the padded convolve and the objective
+//  * asp_box_place: the padded grid's rows [j0, j0 + by) of padNx doubles: acc's row j - j0 at the columns [i0, i0 +
+//    bx), +0 elsewhere (paddedConvolve's load in the residual phase's write-back: std::fill_n then std::copy).
+//  * asp_residual_sub: the write-back's row consumer, residual(i, j) = T(double(residual(i, j)) - row_j[i]) for i < nx,
+//    j < ny (dirtySet(i, j, dirtyAt(i, j) - row[i])); a value made that is not finite sets the flag word.
+//  * asp_objective_spectra: FastObjective's products on the [ly][hx] half spectrum, with gg = vmul(Gx[kx], Gy[ky]):
+//    SA = vscale(vmul(gg, p), norm), SD = vscale(vmul(vsub(vadd(vmul(Hx[kx], Gy[ky]), vmul(Gx[kx], Hy[ky])), gg), p),
+//    dnorm) (aspfft2's vmul, vadd, vsub, vscale in their operand order, each operation rounded once).
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_box_place(const R* __restrict__ acc, int bx, int by, int i0, int j0, int padNx, R* __restrict__ image) {
+    static_assert(sizeof(R) == sizeof(u64), "the padded grid holds doubles");
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)padNx * by) return;
+    const int j = (int)(t / padNx), q = (int)(t % padNx);
+    const u64 v = (q >= i0 && q < i0 + bx) ? reinterpret_cast<const u64*>(acc)[(i64)j * bx + (q - i0)] : 0ull;
+    reinterpret_cast<u64*>(image)[(i64)(j0 + j) * padNx + q] = v;
+}
+
+template <typename T>
+__global__ void __launch_bounds__(256)
+asp_residual_sub(const double* __restrict__ rows, int padNx, int nx, int ny, T* __restrict__ r,
+                 unsigned int* __restrict__ flag) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)nx * ny) return;
+    const int j = (int)(t / nx), i = (int)(t % nx);
+    const T v = from_f64<T>(__dsub_rn(to_f64(r[t]), rows[(i64)j * padNx + i]));
+    r[t] = v;
+    if (!finite_t(v)) atomicOr(flag, 1u);
+}
+
+template <typename R>
+__global__ void __launch_bounds__(256)
+asp_objective_spectra(const R* __restrict__ psf, const R* __restrict__ Gx, const R* __restrict__ Hx,
+                      const R* __restrict__ Gy, const R* __restrict__ Hy, R norm, R dnorm, R* __restrict__ SA,
+                      R* __restrict__ SD, int hx, int ly) {
+    const i64 t = (i64)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= (i64)hx * ly) return;
+    const int ky = (int)(t / hx), kx = (int)(t % hx);
+    const R gxr = Gx[2 * kx], gxi = Gx[2 * kx + 1], hxr = Hx[2 * kx], hxi = Hx[2 * kx + 1];
+    const R gyr = Gy[2 * ky], gyi = Gy[2 * ky + 1], hyr = Hy[2 * ky], hyi = Hy[2 * ky + 1];
+    const R pr = psf[2 * t], pi = psf[2 * t + 1];
+    R ggr, ggi, ar, ai, br, bi, cr, ci;
+    asp_cmul(gxr, gxi, gyr, gyi, ggr, ggi);  // gg = vmul(gxk, gyk)
+    asp_cmul(ggr, ggi, pr, pi, ar, ai);      // vmul(gg, p)
+    SA[2 * t] = __dmul_rn(ar, norm);
+    SA[2 * t + 1] = __dmul_rn(ai, norm);
+    asp_cmul(hxr, hxi, gyr, gyi, ar, ai);  // vmul(hxk, gyk)
+    asp_cmul(gxr, gxi, hyr, hyi, br, bi);  // vmul(gxk, hyk)
+    const R sr = __dsub_rn(__dadd_rn(ar, br), ggr), si = __dsub_rn(__dadd_rn(ai, bi), ggi);  // vsub(vadd(.), gg)
+    asp_cmul(sr, si, pr, pi, cr, ci);                                                      // vmul(., p)
+    SD[2 * t] = __dmul_rn(cr, dnorm);
+    SD[2 * t + 1] = __dmul_rn(ci, dnorm);
+}
