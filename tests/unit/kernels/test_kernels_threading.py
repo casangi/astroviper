@@ -185,6 +185,59 @@ CHAIN = {
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
+    # the gridder (grid): the call-site functions and their callers
+    (f"{IM}/add_visibility_grid.py", "add_visibility_grid_single_field"): KEYWORD,
+    (
+        f"{IM}/add_visibility_grid_continuum.py",
+        "add_visibility_grid_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/add_visibility_grid_continuum_mvc.py",
+        "add_visibility_grid_mvc_single_field",
+    ): KEYWORD,
+    (f"{IM}/degrid_visibility_grid.py", "degrid_visibility_grid_single_field"): KEYWORD,
+    (f"{IM}/get_visibility_grid.py", "get_visibility_grid_single_field"): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function.py",
+        "add_uv_sampling_grid_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function_continuum_single_field.py",
+        "add_uv_sampling_grid_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function_continuum_single_field.py",
+        "make_point_spread_function_mvc_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function_continuum_single_field.py",
+        "make_point_spread_function_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_undeconvolved_image.py",
+        "make_undeconvolved_image_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_undeconvolved_image_continuum.py",
+        "make_undeconvolved_image_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_undeconvolved_image_continuum_mvc.py",
+        "make_undeconvolved_image_mvc_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_cycle_continuum_single_field.py",
+        "make_visibility_model_continuum_single_field",
+    ): KEYWORD,
+    (f"{IM}/residual_update.py", "make_visibility_model_single_field"): KEYWORD,
+    (
+        f"{IM}/imaging_setup_continuum_single_field.py",
+        "imaging_setup_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/image_continuum_single_field.py",
+        "imaging_preparation_continuum_single_field",
+    ): KEYWORD,
 }
 
 #: Keyword functions that have no docstring, so no entry to check.
@@ -228,6 +281,9 @@ ENTRIES = {
     (f"{_SHIMS}.deconvolvers.aspclean", "clean_cube"): "asp",
     (f"{_SHIMS}.fft_normalize_anti_alias_gridder", "ifft_uv_to_lm"): "fft",
     (f"{_SHIMS}.fft_normalize_anti_alias_gridder", "fft_lm_to_uv"): "fft",
+    (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_grid"): "grid",
+    (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_grid_uv_sampling"): "grid",
+    (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_degrid"): "grid",
 }
 
 #: The one module besides the CHAIN files that may import astroviper._kernels.

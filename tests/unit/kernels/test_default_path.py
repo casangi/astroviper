@@ -2,7 +2,10 @@
 
 The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
 ``asp_clean``, ``predict_dft_visibilities_single_field``,
-``ifft_norm_img_xds``, ``fft_norm_img_xds`` and ``feather_core``) are called
+``ifft_norm_img_xds``, ``fft_norm_img_xds``, ``feather_core``, and the
+gridder's ``add_visibility_grid_single_field``,
+``add_uv_sampling_grid_single_field`` and
+``get_visibility_grid_single_field``) are called
 in one fresh interpreter on tiny inputs, first with their defaults, and
 ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
 both modes. Then ``astroviper._kernels`` has not been imported, the shims'
@@ -12,8 +15,10 @@ the inputs the call changes in place, apart from the write dates of data
 groups) is byte-equal to the same call with ``kernels`` selecting the
 reference of every kernel with a trace: ``resolve`` then returns the
 reference entry wrapped by its trace, whose lines show that each site called
-the entries it should. A malformed value is refused at each site before the
-site changes its inputs.
+the entries it should. A malformed value is refused at each site, before the
+site changes its inputs except at the gridder's sites, which resolve their
+entry where the reference imports it, after they have added their output
+variables (the drivers check ``kernels`` before any call).
 """
 
 import json
@@ -39,14 +44,31 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
     check_config,
 )
+from astroviper.processing_functions.imaging.add_visibility_grid import (
+    add_visibility_grid_single_field,
+)
 from astroviper.processing_functions.imaging.direct_fourier_transform import (
     predict_dft_visibilities_single_field,
+)
+from astroviper.processing_functions.imaging.get_visibility_grid import (
+    get_visibility_grid_single_field,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_prolate_spheroidal import (
+    create_prolate_spheroidal_kernel_1D,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
     CASA_GRIDDING_KERNEL_PARAMS,
     make_gridding_kernel,
 )
+from astroviper.processing_functions.imaging.make_point_spread_function import (
+    add_uv_sampling_grid_single_field,
+)
 from astroviper.utils.data_group_tools import modify_data_groups_xds
+from tests.unit.processing_functions.imaging.degrid_test_datasets import (
+    OVERSAMPLING,
+    SUPPORT,
+    build_datasets,
+)
 
 ARGS = json.loads(sys.argv[1])
 
@@ -288,6 +310,21 @@ def feather_inputs():
     }
 
 
+def gridder_inputs(ms_name):
+    """The inputs of a gridder site: two channels, two polarizations, 16
+    baselines (the degridder's test datasets), the prolate spheroidal kernel."""
+
+    def make():
+        ms_xds, img_xds, _ = build_datasets(n_chan=2)
+        ms_xds["VISIBILITY"].values[...] = 1.0 + 0.5j
+        # add_visibility_grid / add_uv_sampling_grid read the "residual" group
+        img_xds.attrs["data_groups"]["residual"] = {}
+        kernel = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+        return {ms_name: ms_xds, "cgk_1D": kernel, "img_xds": img_xds}
+
+    return make
+
+
 def clean_effect(inputs, result):
     return int(np.sum(result["iterations_performed"]))
 
@@ -316,6 +353,21 @@ SITES = {
     "ifft_norm_img_xds": (fft.ifft_norm_img_xds, ifft_inputs, peak("SKY_RESIDUAL")),
     "fft_norm_img_xds": (fft.fft_norm_img_xds, fft_inputs, peak("VISIBILITY_MODEL")),
     "feather_core": (feather.feather_core, feather_inputs, peak("SKY")),
+    "add_visibility_grid_single_field": (
+        add_visibility_grid_single_field,
+        gridder_inputs("ms_xds"),
+        peak("VISIBILITY_NORMALIZATION", "img_xds"),
+    ),
+    "add_uv_sampling_grid_single_field": (
+        add_uv_sampling_grid_single_field,
+        gridder_inputs("ms_xdt"),
+        peak("UV_SAMPLING_NORMALIZATION", "img_xds"),
+    ),
+    "get_visibility_grid_single_field": (
+        get_visibility_grid_single_field,
+        gridder_inputs("ms_xds"),
+        peak("VISIBILITY_MODEL", "ms_xds"),
+    ),
 }
 
 
@@ -399,6 +451,9 @@ SITES = (
     "ifft_norm_img_xds",
     "fft_norm_img_xds",
     "feather_core",
+    "add_visibility_grid_single_field",
+    "add_uv_sampling_grid_single_field",
+    "get_visibility_grid_single_field",
 )
 
 
@@ -419,11 +474,23 @@ TRACES = {
     "feather_core": sorted(
         _trace("fft", "fft_lm_to_uv", 2) + _trace("fft", "ifft_uv_to_lm")
     ),
+    "add_visibility_grid_single_field": _trace("grid", "anti_alias_grid"),
+    "add_uv_sampling_grid_single_field": _trace("grid", "anti_alias_grid_uv_sampling"),
+    "get_visibility_grid_single_field": _trace("grid", "anti_alias_degrid"),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"
 
-#: What each site raises for a malformed value, with the inputs unchanged.
+#: The gridder sites, which refuse a malformed value after they have added
+#: their output variables (see the module docstring).
+LATE_CHECK = (
+    "add_visibility_grid_single_field",
+    "add_uv_sampling_grid_single_field",
+    "get_visibility_grid_single_field",
+)
+
+#: What each site raises for a malformed value, with the inputs unchanged
+#: (for the sites of LATE_CHECK, the error only).
 REFUSED = {
     f"{site} 'Fast'": ["ValueError", f"kernels='Fast', token 'Fast': {SYNTAX}", True]
     for site in SITES
@@ -485,5 +552,10 @@ def test_resolving_rebinds_no_entry(outcome):
     assert outcome["identity_ref"] == {k: True for k in kernels}
 
 
+def _refusal(key, outcome):
+    return outcome[:2] if key.split()[0] in LATE_CHECK else outcome
+
+
 def test_a_malformed_value_is_refused_before_the_inputs_change(outcome):
-    assert outcome["refused"] == REFUSED
+    got = {k: _refusal(k, v) for k, v in outcome["refused"].items()}
+    assert got == {k: _refusal(k, v) for k, v in REFUSED.items()}

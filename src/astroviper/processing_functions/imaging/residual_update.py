@@ -177,20 +177,21 @@ def imaging_setup_single_field(
         not azimuthally symmetric and depend on the parallactic angle.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
-        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
-        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
-        (default) calls the reference kernels, as without this parameter. A
-        string selects implementations: an optional leading ``<impl>`` for
-        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
-        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
-        ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
-        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
-        size below which a ``gpu`` call runs on the CPU),
-        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
-        the device memory; a ``gpu`` call that does not fit in it or in the
-        free device memory runs on the CPU) and ``"trace"`` (a directory for
-        one JSON line per kernel call); see :mod:`astroviper._kernels`.
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``) and the gridder (``grid``); not the gridding convolution
+        kernel. ``None`` (default) calls the reference kernels, as without this
+        parameter. A string selects implementations: an optional leading
+        ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>`` tokens,
+        such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay
+        ``"ref"``. ``fast`` and ``gpu`` give the reference's results bit for bit
+        except ``dft=fast`` and ``fft=gpu``, which agree to rounding;
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do not
+        change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
+        runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -499,20 +500,21 @@ def residual_update_cube_single_field(
         gridders' that sum times the kernel's stencil sums.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
-        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
-        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
-        (default) calls the reference kernels, as without this parameter. A
-        string selects implementations: an optional leading ``<impl>`` for
-        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
-        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
-        ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
-        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
-        size below which a ``gpu`` call runs on the CPU),
-        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
-        the device memory; a ``gpu`` call that does not fit in it or in the
-        free device memory runs on the CPU) and ``"trace"`` (a directory for
-        one JSON line per kernel call); see :mod:`astroviper._kernels`.
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``) and the gridder (``grid``); not the gridding convolution
+        kernel. ``None`` (default) calls the reference kernels, as without this
+        parameter. A string selects implementations: an optional leading
+        ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>`` tokens,
+        such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay
+        ``"ref"``. ``fast`` and ``gpu`` give the reference's results bit for bit
+        except ``dft=fast`` and ``fft=gpu``, which agree to rounding;
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do not
+        change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
+        runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -667,6 +669,7 @@ def residual_update_cube_single_field(
                 image_data_group_in_name=image_data_group_in_name,
                 processing_function_threads=processing_function_threads,
                 fft_padding=image_params["fft_padding"],
+                kernels=kernels,
             )
             T_degrid += time.time() - start
 
@@ -742,6 +745,7 @@ def residual_update_cube_single_field(
                 image_data_group_out_name=image_data_group_out_name,
                 processing_function_threads=processing_function_threads,
                 complex_dtype=complex_dtype,
+                kernels=kernels,
             )
         )
         T_grid = time.time() - T_start_grid
@@ -812,6 +816,8 @@ def make_visibility_model_single_field(
     image_data_group_in_name="model",
     processing_function_threads=1,
     fft_padding=1.2,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Degrid the model image into model visibilities for every measurement set.
 
@@ -849,6 +855,9 @@ def make_visibility_model_single_field(
         Threads handed to the degridder kernel.  Default ``1``.
     fft_padding : float, optional
         Padding factor used during degridding.  Default ``1.2``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {
@@ -867,6 +876,7 @@ def make_visibility_model_single_field(
             chan_mode="cube",
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
 
 
