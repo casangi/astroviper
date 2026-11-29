@@ -122,9 +122,10 @@ search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
 (:func:`slot_sizes`; one PSF buffer for all when the planes share one PSF
 plane), cut to what fits, a stream each; with passes placed, each slot has
 D2 = D1 + the placed passes' buffers too (:func:`slot_sizes`: the model b N,
-the padded PSF spectrum 16 hp py, the scale masks' bytes, and an arena for the
-passes' image and spectrum buffers, their inputs and outputs, tables and the
-global rows' work 16 n B), cut first by D2 and, when no D2 slot fits, by D1
+the padded PSF spectrum 16 hp py, the scale masks' bytes, the noise samples'
+indices (8 bytes each), the cutout spectra, and an arena for the passes' image
+and spectrum buffers, their inputs and outputs, tables and the global rows'
+work 16 n B), cut first by D2 and, when no D2 slot fits, by D1
 with every pass on the host. A plane takes
 a free slot at its first device pass or its first write (with its replay
 snapshot, 2 b N bytes of host memory, at its first write) and returns it at
@@ -490,8 +491,9 @@ def slot_sizes(
     as bytes, the row partials and the step result; with ``passes`` placed on
     the device, D2: those passes' buffers too (``_stage2_sizes``: the model
     ``model`` (scale_update), the padded PSF
-    spectrum ``psf_xfr``, the scale masks' bytes ``scale_masks`` and the
-    ``arena`` of the passes' scratch, with the global rows' work 16 n B for
+    spectrum ``psf_xfr``, the scale masks' bytes ``scale_masks``, the noise
+    samples' indices ``noise_idx``, the objective's cutout spectra ``cutouts``
+    and the ``arena`` of the passes' scratch, with the global rows' work 16 n B for
     ``row_blocks`` resident blocks B; ``shared_bytes`` the shared row layout's
     limit; ``box_rows`` x ``box_cols`` the largest scale-0 box, whose grid the
     residual phase's box convolutions take, default the plane's)."""
@@ -523,7 +525,7 @@ def slot_sizes(
 
 #: The stage-2 buffers of a slot (``aspdev::Stage2Buffers``), allocated only
 #: when a size asks for them.
-STAGE2_BUFFERS = ("model", "psf_xfr", "scale_masks", "arena", "cutouts")
+STAGE2_BUFFERS = ("model", "psf_xfr", "scale_masks", "arena", "cutouts", "noise_idx")
 
 
 class Table:
