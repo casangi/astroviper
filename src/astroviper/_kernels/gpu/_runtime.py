@@ -1,5 +1,5 @@
 """
-The CUDA side of the GPU kernels: CuPy, the device, its memory limit and the
+The CUDA side of the GPU kernels: CuPy, the device, its memory and the
 modules compiled from ``cuda/*.cu``.
 
 CuPy is imported here only, by :func:`require_device` at the first call that
@@ -9,12 +9,12 @@ CUDA does not survive a fork: in a process forked after its parent opened the
 device, the first GPU call raises ``RuntimeError`` (start worker processes
 with the ``spawn`` or ``forkserver`` method instead).
 
-``CUPY_GPU_MEMORY_LIMIT``
-    The device memory that CuPy's memory pool may hold in this process: a byte
-    count (such as ``6442450944``) or a percentage of the device's memory
-    (such as ``25%``), the two forms CuPy reads; ``0`` and ``0%`` set no
-    limit, as in CuPy. Any other value, such as ``4GiB``, raises
-    ``ValueError`` at the first call that runs on the GPU.
+The device memory a call may use is the ``gpu_memory_limit`` option of its
+``kernels`` value (:meth:`Device.available`), within the limit of CuPy's
+memory pool when CuPy's own configuration sets one; this module only reads
+the pool's limit and never sets it. Two settings of CuPy and CUDA, not of
+AstroVIPER, matter here:
+
 ``CUPY_CACHE_DIR``
     Where CuPy keeps the compiled kernels (keyed by their source, the compile
     options and the NVRTC version). It defaults to the home directory; a
@@ -35,8 +35,10 @@ kernel that would not fit frees it first (:meth:`Device.reclaim`).
 
 The device lock. One GPU kernel call at a time runs per process: it holds
 :attr:`Device.lock` while it uses the device. A kernel whose CPU path gives
-exactly the GPU's bits (:data:`ROUTE_WHEN_BUSY`: ``grid``, ``asp``, and
-``dft`` under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes) does
+exactly the GPU's bits (:data:`ROUTE_WHEN_BUSY`: ``grid``, ``asp``, ``dft``
+under its contract that ``dft=gpu`` writes ``dft=fast``'s bytes, and
+``dft_image`` under its contract that ``dft_image=gpu`` writes the bytes of
+``dft_image=fast``'s engine IR, which its CPU path runs) does
 not wait for a lock that another call holds: it takes it with :func:`claim`
 and, when that yields ``False``, runs the call on its CPU path and reports
 ``report_path(kernel, "routed", reason=DEVICE_BUSY)``, so that the threads of
@@ -47,11 +49,16 @@ GPU's bits.
 Kernel sources. :meth:`Device.module` compiles ``cuda/<name>.cu``, after the
 header ``cuda/exact_fp.cuh`` when it is given ``prelude="exact_fp.cuh"``: the
 exact IEEE helpers (PTX ``.rn`` arithmetic, conversions without ``.ftz``, the
-tests of a number's bits) that every exact kernel uses, in one copy.
-:func:`module_source` is the text it compiles.
+tests of a number's bits) that every exact kernel uses, in one copy. Given a
+tuple of headers, such as ``prelude=("exact_fp.cuh", "dft_phasor.cuh")``, it
+compiles the source after each of them in order: ``cuda/dft_phasor.cuh``
+holds the cosines and sines (and the integer-pipe product) of the exact direct
+Fourier transforms, ``dft`` and ``dft_image``, and uses the helpers of
+``cuda/exact_fp.cuh``. :func:`module_source` is the text it compiles.
 """
 
 import contextlib
+import ctypes
 import importlib.resources
 import importlib.util
 import logging
@@ -61,8 +68,8 @@ import time
 import traceback
 from pathlib import Path
 
-#: The memory limit of CuPy's pool, in bytes or as a percentage.
-LIMIT_ENV = "CUPY_GPU_MEMORY_LIMIT"
+from astroviper._kernels._switch import memory_limit
+
 #: CuPy's kernel cache, which should not default to the home directory.
 CACHE_ENV = "CUPY_CACHE_DIR"
 #: The CUDA root of the NVIDIA wheels (CUDA 13) in a site-packages directory.
@@ -74,12 +81,15 @@ OPTIONS = ("--std=c++17", "--fmad=false")
 #: cuFFT's library in the NVIDIA wheels (CUDA 13).
 _CUFFT_LIBRARY = "libcufft.so.12"
 #: The headers in ``cuda/`` that :meth:`Device.module` can put before a source.
-PRELUDES = ("exact_fp.cuh",)
+PRELUDES = ("exact_fp.cuh", "dft_phasor.cuh")
 #: The kernels that run a call on their CPU path when another call holds the
 #: device (see the module docstring and :func:`claim`).
-ROUTE_WHEN_BUSY = frozenset({"asp", "dft", "grid"})
+ROUTE_WHEN_BUSY = frozenset({"asp", "dft", "dft_image", "grid"})
 #: The trace reason of a call routed to its CPU path by a busy device.
 DEVICE_BUSY = "device_busy"
+#: The unit in which CuPy's memory pool allocates (cupy.cuda.memory).
+POOL_UNIT = 512
+_WORK_SIZES_MAX = 256  # plan shapes whose work-area size a Device keeps
 
 _logger = logging.getLogger("astroviper.kernels")
 _lock = threading.Lock()
@@ -100,29 +110,38 @@ def _after_fork_in_child():
 os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-def parse_memory_limit(value):
-    """The limit a ``CUPY_GPU_MEMORY_LIMIT`` value sets, as CuPy reads it.
+def bind_options(gpu_min_size, gpu_memory_limit):
+    """``(floor, limit)``: the options of a GPU module's ``bind``, validated.
 
-    Returns ``{"size": bytes}`` or ``{"fraction": f}`` (``0 <= f <= 1``), the
-    arguments of CuPy's ``MemoryPool.set_limit``, for exactly the values CuPy
-    accepts (a value that ends with ``%`` is a percentage, any other is read
-    by ``int``). Raises ``ValueError`` naming the two forms for anything else.
-    """
-    try:
-        if value.endswith("%"):
-            percent = float(value[:-1])
-            if 0.0 <= percent <= 100.0:
-                return {"fraction": percent / 100.0}
-        else:
-            size = int(value)
-            if size >= 0:
-                return {"size": size}
-    except ValueError:
-        pass
-    raise ValueError(
-        f"{LIMIT_ENV}={value!r}: expected a byte count (such as 6442450944) "
-        "or a percentage of the device memory (such as 25%)"
+    ``gpu_min_size`` is ``None`` (the module's default) or an integer ``>= 0``
+    in the kernel's unit (``TypeError`` for another type, ``ValueError`` for
+    a negative one). ``gpu_memory_limit`` is ``None`` or a limit as
+    ``kernels["gpu_memory_limit"]`` takes it; ``limit`` is what it sets, as
+    :meth:`Device.available` takes it."""
+    if gpu_min_size is not None:
+        expected = f"gpu_min_size={gpu_min_size!r}: expected an integer >= 0"
+        if type(gpu_min_size) is bool or not isinstance(gpu_min_size, int):
+            raise TypeError(f"{expected}, not {type(gpu_min_size).__name__}")
+        if gpu_min_size < 0:
+            raise ValueError(expected)
+        gpu_min_size = int(gpu_min_size)
+    return gpu_min_size, memory_limit(gpu_memory_limit, "gpu_memory_limit")
+
+
+def limit_text(cap):
+    """The words of a fit message for the cap of :meth:`Device.available`
+    (the option is named as both ``kernels`` and :func:`bind_options` take it)."""
+    if cap is None:
+        return "no limit set by gpu_memory_limit or CuPy's pool"
+    return (
+        f"a limit of {cap} bytes, the smaller of gpu_memory_limit and CuPy's pool limit"
     )
+
+
+def pool_bytes(nbytes):
+    """The device memory that CuPy's pool takes for an allocation of
+    ``nbytes``: rounded up to :data:`POOL_UNIT`."""
+    return -(-int(nbytes) // POOL_UNIT) * POOL_UNIT
 
 
 def register_cache(name, evict):
@@ -136,19 +155,20 @@ def register_cache(name, evict):
 
 def module_source(name, prelude=None):
     """The text that :meth:`Device.module` compiles for ``cuda/<name>.cu``:
-    the source, or with ``prelude`` (one of :data:`PRELUDES`) that header's
-    text, then a ``#line 1 "<name>.cu"`` directive (NVRTC's messages then
-    number the source's own lines), then the source. ``OSError`` when a file
-    cannot be read, ``ValueError`` for another prelude."""
+    the source, or with ``prelude`` (one of :data:`PRELUDES`, or a tuple of
+    them) that header's text (each header's in turn), then a
+    ``#line 1 "<name>.cu"`` directive (NVRTC's messages then number the
+    source's own lines), then the source. ``OSError`` when a file cannot be
+    read, ``ValueError`` for another prelude or an empty tuple."""
     files = importlib.resources.files(__package__).joinpath("cuda")
     source = files.joinpath(f"{name}.cu").read_text(encoding="utf-8")
     if prelude is None:
         return source
-    if prelude not in PRELUDES:
-        raise ValueError(
-            f"no CUDA prelude {prelude!r}; preludes: {', '.join(PRELUDES)}"
-        )
-    header = files.joinpath(prelude).read_text(encoding="utf-8")
+    headers = prelude if isinstance(prelude, tuple) else (prelude,)
+    for h in headers or (prelude,):
+        if h not in PRELUDES:
+            raise ValueError(f"no CUDA prelude {h!r}; preludes: {', '.join(PRELUDES)}")
+    header = "".join(files.joinpath(h).read_text(encoding="utf-8") for h in headers)
     return f'{header}#line 1 "{name}.cu"\n{source}'
 
 
@@ -197,7 +217,7 @@ class Device:
     """The CUDA device of this process, ready for the GPU kernels.
 
     Attributes: ``cp`` (the CuPy module), ``id``, ``name``, ``sm_count``,
-    ``pool`` (CuPy's default memory pool, with the limit applied), ``stream``
+    ``pool`` (CuPy's default memory pool, whose limit is CuPy's), ``stream``
     (a non-blocking stream for the kernels' work), ``lock`` (held by a call
     while it uses the device: one GPU kernel call at a time per process),
     ``errors`` (the CUDA exception types), ``fft_errors`` (cuFFT's, once
@@ -226,15 +246,19 @@ class Device:
         self.compile_s = {}
         self._modules = {}
         self._max_blocks = {}
+        self._work_sizes = {}  # (n0, n1, dtype) -> bytes: see fft_work_size()
+        self._get_size_many = None  # cuFFT's cufftGetSizeMany and its handles
 
     def module(self, name, name_expressions, cooperative=False, prelude=None):
         """The kernels ``name_expressions`` of ``cuda/<name>.cu``: a dict of
         the module's functions by name expression, compiled by NVRTC (or loaded
         from CuPy's cache) once per process. A ``cooperative`` module's kernels
         are launched cooperatively (all their blocks resident at once). With
-        ``prelude`` (``"exact_fp.cuh"``) the source is compiled after that
-        header (:func:`module_source`), and the module is kept under the key
-        ``(name, name_expressions, cooperative, prelude)``; without, under
+        ``prelude`` (``"exact_fp.cuh"``, or a tuple of headers such as
+        ``("exact_fp.cuh", "dft_phasor.cuh")``) the source is compiled after
+        that header (after each of them, in order: :func:`module_source`), and
+        the module is kept under the key ``(name, name_expressions,
+        cooperative, prelude)``, the string or the tuple; without, under
         ``(name, name_expressions, cooperative)``."""
         key = (name, tuple(name_expressions), cooperative)
         if prelude is not None:
@@ -265,17 +289,29 @@ class Device:
         self._modules[key] = functions
         return functions
 
-    def available(self):
-        """``(bytes, limit)``: the device memory a call can still allocate
-        (the device's free memory and the pool's free blocks, within the
-        pool's limit, never negative) and the pool's limit (0: none)."""
-        free, _ = self.cp.cuda.runtime.memGetInfo()
+    def available(self, limit=None):
+        """``(bytes, cap)``: the device memory a call can still allocate and
+        the most the pool may hold for it (None: no cap).
+
+        ``bytes`` is the device's free memory and the pool's free blocks,
+        within ``cap`` less what the pool already holds, never negative.
+        ``cap`` is the smaller of the pool's own limit and ``limit``, the
+        call's (``None``, ``("bytes", n)`` or ``("fraction", f)`` of the
+        device's memory, at least one byte: see
+        ``kernels["gpu_memory_limit"]``), ignoring those that are unset (the
+        pool's limit 0 is CuPy's "no limit"). The pool's limit is only read,
+        never set."""
+        free, total = self.cp.cuda.runtime.memGetInfo()
         pool = self.pool
         available = free + pool.free_bytes()
-        limit = pool.get_limit()
-        if limit:
-            available = min(available, limit - pool.used_bytes())
-        return max(available, 0), limit
+        cap = pool.get_limit() or None
+        if limit is not None:
+            kind, value = limit
+            option = value if kind == "bytes" else max(1, int(value * total))
+            cap = option if cap is None else min(cap, option)
+        if cap is not None:
+            available = min(available, cap - pool.used_bytes())
+        return max(available, 0), cap
 
     def reclaim(self):
         """Drop what the GPU kernels keep on the device between their calls
@@ -288,17 +324,14 @@ class Device:
         self.pool.free_all_blocks()
         return held
 
-    def fft_plan(self, array):
-        """A cuFFT plan of the complex 2-D transform of ``array``, a C-ordered
-        CuPy array of two axes, with its work area from the memory pool. CuPy's
-        cuFFT is loaded at the first plan: ``RuntimeError`` (as
+    def _cufft(self):
+        """CuPy's cuFFT module, loaded at the first use: ``RuntimeError`` (as
         :func:`check_cufft` raises it) when cuda.pathfinder cannot find it."""
         try:
             from cupy.cuda import cufft
-            from cupyx.scipy.fft import get_fft_plan
 
             self.fft_errors = (cufft.CuFFTError,)
-            return get_fft_plan(array, axes=(0, 1))
+            return cufft
         except (ImportError, RuntimeError) as e:
             # cuda.pathfinder's DynamicLibNotFoundError (a RuntimeError), which
             # CuPy's lazy import of cupy.cuda.cufft re-raises as an ImportError.
@@ -307,6 +340,77 @@ class Device:
             if pathfinder and isinstance(missing, pathfinder.DynamicLibNotFoundError):
                 raise _no_cufft(self.cp.__file__, missing) from e
             raise
+
+    def fft_plan(self, array):
+        """A cuFFT plan of the complex 2-D transform of ``array``, a C-ordered
+        CuPy array of two axes, with its work area from the memory pool. CuPy's
+        cuFFT is loaded at the first plan: ``RuntimeError`` (as
+        :func:`check_cufft` raises it) when cuda.pathfinder cannot find it."""
+        self._cufft()
+        from cupyx.scipy.fft import get_fft_plan
+
+        return get_fft_plan(array, axes=(0, 1))
+
+    def fft_work_size(self, n0, n1, dtype):
+        """The device memory that the work area of :meth:`fft_plan`'s plan of an
+        ``(n0, n1)`` plane of ``dtype`` (complex64 or complex128) takes from
+        the pool, in bytes (0 for most powers of two), found without making
+        the plan: cuFFT's ``cufftGetSizeMany`` with the layout of CuPy's plan
+        (a C-ordered plane, one batch), rounded up to :data:`POOL_UNIT`. Kept
+        per shape. A cuFFT error raises CuPy's ``CuFFTError``; cuFFT is
+        loaded as :meth:`fft_plan` loads it. Under :attr:`lock`."""
+        key = (int(n0), int(n1), str(dtype))
+        size = self._work_sizes.get(key)
+        if size is not None:
+            return size
+        cufft = self._cufft()
+        get_size, create, destroy = self._get_size_many or self._bind_get_size()
+        kind = cufft.CUFFT_C2C if key[2] == "complex64" else cufft.CUFFT_Z2Z
+        handle, work = ctypes.c_int(), ctypes.c_size_t(0)
+        cufft.check_result(create(ctypes.byref(handle)))
+        try:
+            n = (ctypes.c_int * 2)(key[0], key[1])
+            result = get_size(
+                handle, 2, n, n, 1, 1, n, 1, 1, kind, 1, ctypes.byref(work)
+            )
+        finally:
+            destroy(handle)
+        cufft.check_result(result)
+        if len(self._work_sizes) >= _WORK_SIZES_MAX:
+            self._work_sizes.clear()
+        size = self._work_sizes[key] = pool_bytes(work.value)
+        return size
+
+    def _bind_get_size(self):
+        """``(cufftGetSizeMany, cufftCreate, cufftDestroy)`` of the cuFFT that
+        CuPy loaded (cuda.pathfinder's, else the library's soname)."""
+        pathfinder = _pathfinder()
+        path = (
+            pathfinder.load_nvidia_dynamic_lib("cufft").abs_path
+            if pathfinder
+            else _CUFFT_LIBRARY
+        )
+        try:
+            library = ctypes.CDLL(path)
+            get_size, create = library.cufftGetSizeMany, library.cufftCreate
+            destroy = library.cufftDestroy
+        except (OSError, AttributeError) as e:
+            raise RuntimeError(f"cannot load cuFFT's cufftGetSizeMany: {e}") from e
+        ints = ctypes.POINTER(ctypes.c_int)
+        get_size.argtypes = [ctypes.c_int, ctypes.c_int, ints, ints, ctypes.c_int]
+        get_size.argtypes += [ctypes.c_int, ints, ctypes.c_int, ctypes.c_int]
+        get_size.argtypes += [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        create.argtypes, destroy.argtypes = (
+            [ctypes.POINTER(ctypes.c_int)],
+            [ctypes.c_int],
+        )
+        get_size.restype = create.restype = destroy.restype = ctypes.c_int
+        self._get_size_many = (get_size, create, destroy)
+        return self._get_size_many
 
     def max_blocks(self, kernel, threads):
         """The most blocks of ``threads`` threads of ``kernel`` that the device
@@ -334,13 +438,10 @@ _NO_CUPY = (
 
 def check_environment():
     """What the GPU kernels need that can be checked without importing CuPy or
-    touching the device: a valid ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``),
-    an installed CuPy, and NVRTC and the CUDA headers where CuPy's
-    ``cuda.pathfinder`` looks for them at the first compile (``RuntimeError``;
-    a CuPy without ``cuda.pathfinder`` finds them its own way)."""
-    value = os.environ.get(LIMIT_ENV)
-    if value is not None:
-        parse_memory_limit(value)
+    touching the device: an installed CuPy, and NVRTC and the CUDA headers
+    where CuPy's ``cuda.pathfinder`` looks for them at the first compile
+    (``RuntimeError``; a CuPy without ``cuda.pathfinder`` finds them its own
+    way)."""
     spec = importlib.util.find_spec("cupy")
     if spec is None:
         raise RuntimeError(_NO_CUPY + "no module named 'cupy'")
@@ -385,11 +486,10 @@ def _pathfinder():
 def require_device():
     """The :class:`Device` of this process, set up at the first call.
 
-    Validates ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), imports CuPy, creates
-    the CUDA context on the current device and applies the limit to CuPy's
-    memory pool. Raises ``RuntimeError`` when CuPy is not installed, no CUDA
-    device can be used or the process was forked after its parent had opened
-    the device. Thread-safe; later calls return the same device.
+    Imports CuPy and creates the CUDA context on the current device. Raises
+    ``RuntimeError`` when CuPy is not installed, no CUDA device can be used or
+    the process was forked after its parent had opened the device.
+    Thread-safe; later calls return the same device.
     """
     global _device
     device = _device
@@ -444,8 +544,6 @@ def _no_cufft(cupy_init, error):
 
 def _open():
     t0 = time.perf_counter()
-    value = os.environ.get(LIMIT_ENV)
-    limit = None if value is None else parse_memory_limit(value)
     try:
         import cupy as cp
     except (ImportError, OSError) as e:
@@ -466,8 +564,6 @@ def _open():
         raise _no_toolkit(cp.__file__, e) from e
     try:
         with cp.cuda.Device():
-            if limit is not None:
-                cp.get_default_memory_pool().set_limit(**limit)
             device = Device(cp, time.perf_counter() - t0, nvrtc)
     except errors as e:
         raise RuntimeError(f"no usable CUDA device: {e}") from e

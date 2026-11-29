@@ -1,10 +1,10 @@
 """
-GPU kernels (CuPy raw kernels) selected by ``ASTROVIPER_KERNELS=<kernel>=gpu``.
+GPU kernels (CuPy raw kernels) selected by ``kernels="<kernel>=gpu"``.
 
 They are alternatives to the reference extensions, which stay untouched, beside
 the fast CPU kernels (``astroviper._kernels.fast``). Layout::
 
-    gpu/_runtime.py     CuPy, the device, CUPY_GPU_MEMORY_LIMIT, the NVRTC modules
+    gpu/_runtime.py     CuPy, the device, its free memory, the NVRTC modules
     gpu/hogbom.py       hogbom=gpu: clean_cube, clean_cube_many_threads
     gpu/fft.py          fft=gpu: ifft_uv_to_lm, fft_lm_to_uv (CuPy's cuFFT)
     gpu/grid.py         grid=gpu: anti_alias_grid, anti_alias_grid_uv_sampling,
@@ -24,5 +24,5 @@ package. Install CuPy with the ``gpu`` extra, ``pip install 'astroviper[gpu]'``
 CuPy can find its CUDA libraries (installed with it, or under ``CUDA_PATH``),
 every process that imports zarr, which imports CuPy, maps some of them, about
 160 MB of host memory per process (Dask workers included) whatever
-``ASTROVIPER_KERNELS`` selects.
+``kernels`` selects.
 """

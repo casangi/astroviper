@@ -1,4 +1,4 @@
-// The fast Hogbom minor cycle (hclean_fast.hpp): the plans of the planes, the
+// The fast Hogbom model update (hclean_fast.hpp): the plans of the planes, the
 // threads of a call and the iterations of each plane. The passes themselves
 // are in hclean_fast_kernels.inc, built once per instruction set.
 
@@ -1283,7 +1283,7 @@ bool clean_cube(const Cube<T>& c) {
     if (nplanes <= 0) return true;
     const size_t plane_size = plane_pixels(c);
     const size_t psf_plane_size = static_cast<size_t>(c.psf_ny) * static_cast<size_t>(c.psf_nx);
-    const Kernels& kernels = hclean_fast::kernels();
+    const Kernels& kernels = hclean_fast::kernels(c.isa);
     const bool unsplit = unsplit_planes(c);  // the direct pass cleans the planes
 
     // Everything that can fail to allocate, before the first write.
@@ -1559,18 +1559,18 @@ bool clean_cube(const Cube<T>& c) {
     return true;
 }
 
-const Kernels& kernels() {
-    static const Kernels selected = [] {
-        const bool avx2 = astroviper::fast::select_isa() == astroviper::fast::Isa::avx2;
+const Kernels& kernels(astroviper::fast::Isa isa) {
 #if defined(HCLEAN_FAST_AVX2)
-        if (avx2) return avx2_kernels();
+    if (isa == astroviper::fast::Isa::avx2) {
+        static const Kernels avx2 = avx2_kernels();  // made by the first AVX2 call only
+        return avx2;
+    }
 #endif
-        static_cast<void>(avx2);  // read in a build with the AVX2 routines only
-        // The baseline routines: a CPU without AVX2, the generic override, or
-        // a build without the AVX2 routines.
-        return generic_kernels();
-    }();
-    return selected;
+    static_cast<void>(isa);  // read in a build with the AVX2 routines only
+    // The baseline routines: a CPU without AVX2, isa "generic", or a build
+    // without the AVX2 routines.
+    static const Kernels generic = generic_kernels();
+    return generic;
 }
 
 template bool clean_cube<float>(const Cube<float>&);

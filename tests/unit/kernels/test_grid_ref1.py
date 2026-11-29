@@ -8,8 +8,9 @@ keyword or not at all, as an integer or as a number that the binding converts
 by ``int()``, for every grid and visibility dtype the binding takes.
 A spy shows the arguments the reference receives. Calls that the reference
 refuses raise its own exception, type and message, and write nothing. Through
-the hooked shim (a subprocess with ``ASTROVIPER_KERNELS=grid=ref1``) the calls
-give the same bytes and are traced on path ``"ref1"``.
+the switch (the entries that ``resolve`` gives for ``"grid=ref1"`` with a
+trace, in a subprocess that takes the value from its arguments) the calls give
+the same bytes and are traced on path ``"ref1"``.
 """
 
 import inspect
@@ -256,39 +257,36 @@ def test_imports_no_fast_extension(run_python):
     ]
 
 
-HOOKED = (
+SELECTED = (
     inspect.getsource(_same)
     + inspect.getsource(gridder_arguments)
     + f"""
 import json
+import sys
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.gridders import anti_alias_grid_cpp as shim
+from astroviper._kernels import resolve
 from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as ext,
 )
 
+kernels = json.loads(sys.argv[1])
 same = {{}}
 for entry in {ENTRIES!r}:
-    assert getattr(shim, entry).__wrapped__ is getattr(ext, entry)
     expected, given = gridder_arguments(entry), gridder_arguments(entry)
     getattr(ext, entry)(*expected, 1)
-    getattr(shim, entry)(*given, 6)
+    resolve(kernels, "grid", entry)(*given, 6)
     same[entry] = _same(given, expected)
 print(json.dumps(same))
 """
 )
 
 
-def test_hooked_shim_runs_ref1_on_its_path(run_python, tmp_path):
+def test_a_selected_call_runs_ref1_on_its_path(run_python, tmp_path):
     trace = tmp_path / "trace"
-    out = run_python(
-        "-c",
-        HOOKED,
-        ASTROVIPER_KERNELS="grid=ref1",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-    )
+    kernels = {"selection": "grid=ref1", "trace": str(trace)}
+    out = run_python("-c", SELECTED, json.dumps(kernels))
     assert json.loads(out.strip().splitlines()[-1]) == dict.fromkeys(ENTRIES, True)
     (path,) = trace.iterdir()
     records = [json.loads(line) for line in path.read_text().splitlines()]
