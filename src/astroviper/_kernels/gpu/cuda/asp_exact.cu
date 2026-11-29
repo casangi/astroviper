@@ -1,0 +1,156 @@
+// The device step of asp=gpu (astroviper._kernels.gpu.aspclean): one Hogbom-mode iteration of the fast Asp model update
+// on a plane whose residual the GPU holds. Compiled by NVRTC after the prelude cuda/exact_fp.cuh
+// (Device.module(..., prelude="exact_fp.cuh")) and launched from C++ (_aspclean_dev_ext, include/asp_device.hpp) through
+// the CUDA driver: asp_point_step<T> then asp_point_finish, then a copy of the 64-byte result.
+//
+// What one step computes, as the fast kernel's host loops do (asp_clean_fast.cpp; the reference's asp_clean.cpp):
+//  * the point update over the overlap [i0, i1) x [j0, j1) of the component's shifted PSF:
+//      r(i, j) = T(double(r(i, j)) - sf * psf(i + di, j + dj)),
+//    a rounded multiply and then a rounded subtract (__dmul_rn, __dsub_rn: never fused), with the PSF as doubles (the
+//    fast's psfd_) and, for float32, the conversions of the prelude (PTX cvt without .ftz: CuPy compiles with
+//    -ftz=true, under which a C cast would flush a subnormal);
+//  * over the scale-0 mask box [bi0, bi1] x [bj0, bj1] (inclusive), after the update: v = double(r) * m with m the
+//    mask byte as 1.0 or 0.0 (the host checked that the mask is exactly those doubles), x = v * v, the sum of the x,
+//    and the largest and the smallest v, each with the lowest linear index j * nx + i at which it is reached;
+//  * v at (0, 0) when the box holds it (the search's start when the box is the whole image);
+//  * a flag when an updated pixel or an x is not finite: the host then replays the plane (a NaN made on the GPU is
+//    the GPU's default NaN, not SSE2's).
+// The extrema are exact: "the larger value, and of equal values (-0 = +0) the lower index" is associative and
+// commutative, so any tree of it returns the value and the lowest index of the maximum, which the host turns into
+// the serial scans' results with their start rules (DESIGN §4 P3, Lemma L1). The sum is a tree sum (a thread's
+// columns in order, then fixed trees), not the reference's serial order: only the certified divergence test reads
+// it, with the radius of include/asp_device.hpp (Sum).
+//
+// asp_point_step<T>: one block of STEP_THREADS threads per row in [r0, r0 + gridDim.x), the rows from the first
+// that the overlap or the box covers to the last (a row between them, in neither, does nothing). Thread t takes the
+// row's columns t, t + STEP_THREADS, ... in order: each pixel's update and its box terms are in one thread. A fixed
+// tree reduces the block to the row's partials (48 bytes, box rows only).
+// asp_point_finish: one block of FINISH_THREADS threads; each takes its rows in increasing order, then a fixed tree;
+// it writes the result and resets the flag word for the next step.
+
+typedef long long i64;
+
+#define STEP_THREADS 256
+#define FINISH_THREADS 1024
+
+// The partials of one row of the box (include/asp_device.hpp: kRowBytes).
+struct RowPartial {
+    double mx, mn, s;
+    i64 kmx, kmn;  // -1: no candidate
+    i64 pad;
+};
+// The result of a step, copied to the host (include/asp_device.hpp: StepWords).
+struct StepOut {
+    double mx, mn, s, v00;
+    i64 kmx, kmn;
+    unsigned int flag;  // a value that is not finite was made: the step's acc, copied by the finish
+    unsigned int acc;   // set by asp_point_step, reset by asp_point_finish
+    i64 pad;
+};
+static_assert(sizeof(RowPartial) == 48, "RowPartial is 48 bytes");
+static_assert(sizeof(StepOut) == 64, "StepOut is 64 bytes");
+
+__device__ __forceinline__ double minus_inf() { return of_bits(0xfff0000000000000ull); }
+__device__ __forceinline__ double plus_inf() { return of_bits(0x7ff0000000000000ull); }
+
+// (m, k) becomes the better of itself and (v, vk): a candidate (index >= 0) beats none, then the larger (smaller)
+// value wins, and of equal values the lower index.
+__device__ __forceinline__ void take_max(double& m, i64& k, double v, i64 vk) {
+    if (vk >= 0 && (k < 0 || v > m || (v == m && vk < k))) { m = v; k = vk; }
+}
+__device__ __forceinline__ void take_min(double& m, i64& k, double v, i64 vk) {
+    if (vk >= 0 && (k < 0 || v < m || (v == m && vk < k))) { m = v; k = vk; }
+}
+
+template <typename T>
+__global__ void __launch_bounds__(STEP_THREADS)
+asp_point_step(T* __restrict__ r, const double* __restrict__ psf, const unsigned char* __restrict__ mask, int nx,
+               int i0, int i1, int j0, int j1, int di, int dj, double sf, int bi0, int bi1, int bj0, int bj1, int r0,
+               RowPartial* __restrict__ rows, StepOut* __restrict__ out) {
+    const int j = r0 + (int)blockIdx.x;
+    const bool overlapRow = j >= j0 && j < j1 && i1 > i0;
+    const bool boxRow = j >= bj0 && j <= bj1;
+    if (!overlapRow && !boxRow) return;  // a row between the overlap's and the box's: the whole block leaves
+    int c0 = 0x7fffffff, c1 = 0;
+    if (overlapRow) { c0 = i0; c1 = i1; }
+    if (boxRow) { c0 = min(c0, bi0); c1 = max(c1, bi1 + 1); }
+    const i64 bw = (i64)bi1 - bi0 + 1;
+    T* rrow = r + (i64)j * nx;
+    double mx = minus_inf(), mn = plus_inf(), s = 0.0;
+    i64 kmx = -1, kmn = -1;
+    bool bad = false;
+    for (int i = c0 + (int)threadIdx.x; i < c1; i += STEP_THREADS) {
+        const bool inOverlap = overlapRow && i >= i0 && i < i1;
+        const bool inBox = boxRow && i >= bi0 && i <= bi1;
+        if (!inOverlap && !inBox) continue;  // a gap between the overlap's columns and the box's
+        T t = rrow[i];
+        if (inOverlap) {
+            const double p = psf[(i64)(j + dj) * nx + (i + di)];
+            t = from_f64<T>(__dsub_rn(to_f64(t), __dmul_rn(sf, p)));
+            rrow[i] = t;
+            bad = bad || !finite_t(t);
+        }
+        if (inBox) {
+            const double m = mask[(i64)(j - bj0) * bw + (i - bi0)] != 0 ? 1.0 : 0.0;
+            const double v = __dmul_rn(to_f64(t), m);
+            const double x = __dmul_rn(v, v);
+            bad = bad || !finite_t(x);
+            s = __dadd_rn(s, x);
+            const i64 k = (i64)j * nx + i;
+            if (v > mx) { mx = v; kmx = k; }  // this thread's columns increase: its first strict extreme
+            if (v < mn) { mn = v; kmn = k; }
+            if (k == 0) out->v00 = v;
+        }
+    }
+    if (bad) atomicOr(&out->acc, 1u);
+    if (!boxRow) return;  // a block is one row: the whole block leaves
+    __shared__ double smx[STEP_THREADS], smn[STEP_THREADS], ss[STEP_THREADS];
+    __shared__ i64 skx[STEP_THREADS], skn[STEP_THREADS];
+    const int t = (int)threadIdx.x;
+    smx[t] = mx; smn[t] = mn; ss[t] = s; skx[t] = kmx; skn[t] = kmn;
+    __syncthreads();
+    for (int w = STEP_THREADS / 2; w > 0; w >>= 1) {
+        if (t < w) {
+            take_max(smx[t], skx[t], smx[t + w], skx[t + w]);
+            take_min(smn[t], skn[t], smn[t + w], skn[t + w]);
+            ss[t] = __dadd_rn(ss[t], ss[t + w]);
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        RowPartial p;
+        p.mx = smx[0]; p.mn = smn[0]; p.s = ss[0]; p.kmx = skx[0]; p.kmn = skn[0]; p.pad = 0;
+        rows[j - bj0] = p;
+    }
+}
+
+__global__ void __launch_bounds__(FINISH_THREADS)
+asp_point_finish(const RowPartial* __restrict__ rows, int nrows, StepOut* __restrict__ out) {
+    double mx = minus_inf(), mn = plus_inf(), s = 0.0;
+    i64 kmx = -1, kmn = -1;
+    for (int q = (int)threadIdx.x; q < nrows; q += FINISH_THREADS) {  // this thread's rows, in order
+        const RowPartial p = rows[q];
+        take_max(mx, kmx, p.mx, p.kmx);
+        take_min(mn, kmn, p.mn, p.kmn);
+        s = __dadd_rn(s, p.s);
+    }
+    __shared__ double smx[FINISH_THREADS], smn[FINISH_THREADS], ss[FINISH_THREADS];
+    __shared__ i64 skx[FINISH_THREADS], skn[FINISH_THREADS];
+    const int t = (int)threadIdx.x;
+    smx[t] = mx; smn[t] = mn; ss[t] = s; skx[t] = kmx; skn[t] = kmn;
+    __syncthreads();
+    for (int w = FINISH_THREADS / 2; w > 0; w >>= 1) {
+        if (t < w) {
+            take_max(smx[t], skx[t], smx[t + w], skx[t + w]);
+            take_min(smn[t], skn[t], smn[t + w], skn[t + w]);
+            ss[t] = __dadd_rn(ss[t], ss[t + w]);
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        out->mx = smx[0]; out->mn = smn[0]; out->s = ss[0];
+        out->kmx = skx[0]; out->kmn = skn[0];
+        out->flag = out->acc;
+        out->acc = 0u;
+    }
+}

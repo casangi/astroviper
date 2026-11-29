@@ -13,7 +13,9 @@
   inline asm into the PTX); comments are not code.
 * A kernel that calls every helper of ``cuda/exact_fp.cuh`` after the prelude
   has exact PTX on every architecture, with only the two conversions it asks
-  for. (Without CuPy or NVRTC the compiling tests skip.)
+  for; one that calls every routine of ``cuda/dft_phasor.cuh`` (G1, G2,
+  ``dmul_emu``) after both preludes has exact PTX on every architecture, with
+  no conversion. (Without CuPy or NVRTC the compiling tests skip.)
 """
 
 import pytest
@@ -127,3 +129,21 @@ def test_the_prelude_helpers_compile_exactly(arch):
     ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
     assert {"add.rn.f32", "mul.rn.f32", "sub.rn.f32"} <= ops
     assert ptx_audit.violations(ptx, cvt=ptx_audit.PRELUDE_PROBE_CVT) == []
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_dft_phasor_routines_compile_exactly(arch):
+    """G1, G2 and ``dmul_emu`` of ``cuda/dft_phasor.cuh``, after both preludes:
+    only ``.rn`` double additions, subtractions and multiplications among the
+    float instructions, no sign operation, no conversion, nothing in single
+    precision."""
+    source = ptx_audit.with_prelude(
+        ptx_audit.DFT_PHASOR_PROBE, "dft_phasor_probe.cu", ptx_audit.DFT_PRELUDES
+    )
+    ptx = ptx_audit.compile_ptx(
+        source, "dft_phasor_probe.cu", ("dft_phasor_probe",), arch
+    )
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "sub.rn.f64", "mul.rn.f64"} <= ops
+    assert not any(op.endswith((".f32", ".f16")) for op in ops), ops
+    assert ptx_audit.violations(ptx, cvt=()) == []

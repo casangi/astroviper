@@ -80,12 +80,14 @@ WRITTEN = {
 }
 _FLOAT, _INT = np.dtype(np.float64), np.dtype(np.int64)
 #: How the binding takes each argument: ``"array"`` (``py::array``, never
-#: converted), ``(dtype, False)`` (``array_t<T, c_style>``: a safe cast or a
-#: C-contiguous copy when needed), ``(dtype, True)`` (``c_style | forcecast``:
-#: any cast) or ``"int"`` (its ``int`` caster).
+#: converted), ``"float64_array"`` (``py::array`` that must be native float64,
+#: ``require_dtype<double>``: never converted, refused otherwise; main #460),
+#: ``(dtype, False)`` (``array_t<T, c_style>``: a safe cast or a C-contiguous
+#: copy when needed), ``(dtype, True)`` (``c_style | forcecast``: any cast) or
+#: ``"int"`` (its ``int`` caster).
 _TYPES = {
     "grid": "array",
-    "normalization": (_FLOAT, False),
+    "normalization": "float64_array",
     "uvw": (_FLOAT, False),
     "frequency_coord": (_FLOAT, False),
     "frequency_map": (_INT, False),
@@ -972,7 +974,7 @@ def bound(call):
             values[name] = number
             if label != RUNS:
                 labels[name] = label
-        elif kind == "array":
+        elif kind in ("array", "float64_array"):
             if not isinstance(value, np.ndarray):
                 raise TypeError(
                     f"incompatible function arguments: {name} is not an array"
@@ -1013,10 +1015,18 @@ def bound(call):
 
 
 def _binding_error(entry, v):
-    """The binding's own checks, in its order (``bindings.cpp:62-122, 167-219,
-    273-321``): the reason it raises, or None."""
+    """The binding's own checks, in its order (main 3c2b3ec0's
+    ``bindings.cpp:62-130, 172-216, 278-325``): the reason it raises, or None.
+    Since main #460 the normalization is a native float64 array that is never
+    converted, and ``delta_lm`` must have shape ``(2,)``."""
     grid, uvw, dlm = v["grid"], v["uvw"], v["delta_lm"]
     vis = v.get("vis_data")
+    if entry in GRID_ENTRIES:
+        norm = v["normalization"]
+        if norm.dtype != _FLOAT or not norm.dtype.isnative:
+            return "normalization is not native float64 (require_dtype<double>)"
+        if entry == "anti_alias_grid" and not norm.flags.writeable:
+            return "normalization must be writeable (modified in place)"
     if grid.ndim != 5:
         return "grid must be 5-D"
     if entry in GRID_ENTRIES and v["normalization"].ndim != 3:
@@ -1027,6 +1037,8 @@ def _binding_error(entry, v):
         return "uvw must be 3-D (n_time, n_baseline, 3)"
     if not grid.flags.c_contiguous:
         return "grid must be C-contiguous"
+    if entry in GRID_ENTRIES and not v["normalization"].flags.c_contiguous:
+        return "normalization must be C-contiguous"
     if entry == "anti_alias_degrid" and not vis.flags.c_contiguous:
         return "vis_data must be C-contiguous"
     if entry in GRID_ENTRIES and not grid.flags.writeable:
@@ -1041,9 +1053,12 @@ def _binding_error(entry, v):
     for name in ("frequency_map", "pol_map"):
         if v[name].ndim < 1:
             return f"{name} has no axis 0"
-    if dlm.ndim != 1:
-        return "delta_lm: array has incorrect number of dimensions"
-    if entry in GRID_ENTRIES and not v["normalization"].flags.writeable:
+    if dlm.ndim != 1 or dlm.shape[0] != 2:
+        return "delta_lm must have shape (2,)"
+    if (
+        entry == "anti_alias_grid_uv_sampling"
+        and not v["normalization"].flags.writeable
+    ):
         return "normalization: array is not writeable"
     return None
 
@@ -1581,22 +1596,22 @@ def _corpus():
         # normalization
         Row(
             "normalization_float32",
-            _grid_entries(CONVERTS),
+            _grid_entries(RAISES),
             _set(normalization=lambda n: n.astype(np.float32)),
         ),
         Row(
             "normalization_big_endian",
-            _grid_entries(CONVERTS),
+            _grid_entries(RAISES),
             _set(normalization=lambda n: n.astype(">f8")),
         ),
         Row(
             "normalization_strided",
-            _grid_entries(CONVERTS),
+            _grid_entries(RAISES),
             _set(normalization=_strided),
         ),
         Row(
             "normalization_list",
-            _grid_entries(CONVERTS),
+            _grid_entries(RAISES),
             _set(normalization=lambda n: n.tolist()),
         ),
         Row(
@@ -1847,14 +1862,13 @@ def _corpus():
             _set(delta_lm=lambda d: d.astype(np.float32)),
         ),
         Row("delta_lm_list", _all(CASTS), _set(delta_lm=lambda d: d.tolist())),
-        Row("delta_lm_3", _all(RUNS), _set(delta_lm=lambda d: np.append(d, 1.0))),
+        Row("delta_lm_3", _all(RAISES), _set(delta_lm=lambda d: np.append(d, 1.0))),
         Row("delta_lm_2d", _all(RAISES), _set(delta_lm=lambda d: d.reshape(1, 2))),
         Row(
             "delta_lm_size_1",
-            _all(UNDEFINED),
+            _all(RAISES),
             _set(delta_lm=_short("delta_lm", 1, (-1 / 32, -1 / 64))),
-            "delta_lm[1] read past its end",
-            pads=True,
+            "refused before it is read (main 3fc0a6e7; it was read past its end)",
         ),
         # empty calls
         Row("no_rows", _all(RUNS), _empty_rows),
@@ -1872,11 +1886,9 @@ def _corpus():
         ),
         Row(
             "no_rows_delta_lm_size_1",
-            _all(UNDEFINED),
+            _all(RAISES),
             _no_rows_and("delta_lm", _short("delta_lm", 1, (-1 / 32, -1 / 64))),
-            "the binding reads delta_lm[1]; nothing is written",
-            run=False,
-            pads=True,
+            "refused before it is read (main 3fc0a6e7); nothing is written",
         ),
     ]
     names = [row.name for row in rows]

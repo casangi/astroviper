@@ -1,5 +1,5 @@
 """
-Fast ``dft_predict``, selected by ``ASTROVIPER_KERNELS=dft=fast``.
+Fast ``dft_predict``, selected by ``kernels="dft=fast"``.
 
 It computes the reference's exact direct sum (``direct_fourier_transform_cpp``)
 
@@ -64,14 +64,16 @@ w) before anything is written:
     or reject and a call that cannot allocate its buffers or start its
     threads: the reference binding runs with the same arguments, so the
     result is the reference's, bit for bit, and so is any exception.
+    A call declines, too, when one of its samples has ``|u| + |v| + |w|`` of
+    2^50 turns or more (the reference's ``large_phases``): the reference
+    reduces the phases of such a sample exactly from 2^51 turns on (main
+    #480), which neither path does.
 
 Misaligned inputs (such as Dask's deserialised arrays) are read through
 aligned copies, and a misaligned ``vis_data`` is written in place. The path
 is reported to the kernel switch, so that each trace line
-names it. ``ISA`` is the instruction set of paths S and B that
-``dft_predict`` runs (``isa="best"``): ``"avx2"`` when the CPU has it, or
-``"generic"`` (set ``ASTROVIPER_KERNELS_ISA=generic`` before the import to
-force it, for tests).
+names it. ``ISA`` is the instruction set of paths S and B that ``dft_predict``
+runs (``isa="best"``): ``"avx2"`` when the CPU has it, or ``"generic"``.
 
 ``bind("dft_predict", *, isa="best", _core="auto", _engine="auto")`` returns
 the entry with these options (``dft_predict`` itself for the defaults):
@@ -154,6 +156,7 @@ values.
 import functools
 
 from astroviper._kernels._switch import report_path
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import _analyse as _analyse
 from astroviper._kernels.fast.dft._dft_fast_ext import _pack as _pack

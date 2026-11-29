@@ -406,19 +406,22 @@ py::tuple decide(const py::args& args, const std::string& isa, const std::string
     return py::make_tuple(name_of(route.path), engines, kept_object);
 }
 
-py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
+py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
+                        const std::string& isa) {
+    const dft_fast::Kernels& routines = dft_fast::kernels(astroviper::fast::parse_isa(isa));
     py::array_t<double> cos_values(turns.size());
     py::array_t<double> sin_values(turns.size());
-    dft_fast::kernels().cos_sin_turns(turns.data(), static_cast<i64>(turns.size()),
-                                      cos_values.mutable_data(), sin_values.mutable_data());
+    routines.cos_sin_turns(turns.data(), static_cast<i64>(turns.size()),
+                           cos_values.mutable_data(), sin_values.mutable_data());
     return py::make_tuple(cos_values, sin_values);
 }
 
 py::tuple cos_sin_turns_staged(
-    py::array_t<double, py::array::c_style | py::array::forcecast> turns) {
+    py::array_t<double, py::array::c_style | py::array::forcecast> turns, const std::string& isa) {
+    const dft_fast::Kernels& routines = dft_fast::kernels(astroviper::fast::parse_isa(isa));
     py::array_t<double> cos_values(turns.size());
     py::array_t<double> sin_values(turns.size());
-    dft_fast::kernels().cos_sin_turns_staged(turns.data(), static_cast<i64>(turns.size()),
+    routines.cos_sin_turns_staged(turns.data(), static_cast<i64>(turns.size()),
                                              cos_values.mutable_data(),
                                              sin_values.mutable_data());
     return py::make_tuple(cos_values, sin_values);
@@ -864,7 +867,8 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
         "arithmetic, vectorised (the reference's bits), or engine O, the exact sum over the "
         "orbits of the axes' mirror symmetries (within an oracle bound, as path S), plane by "
         "plane as the engine rule chooses; declining every other call to the reference";
-    module.attr("ISA") = dft_fast::kernels().isa;  // chosen once, at this import
+    // The routines that isa="best" selects in this process.
+    module.attr("ISA") = dft_fast::kernels(astroviper::fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     py::class_<KeptDecisionObject>(
         module, "_Decision",
@@ -906,17 +910,21 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                py::arg("_keep").noconvert() = false);
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
-               "phasors (the reference's cos_sin_of_turns, with the selected instruction set, "
-               "which path S evaluates at its exact reduced phases): bitwise the reference's "
-               "cos_sin_turns for finite turns (for NaN or infinite turns both give NaN, not "
-               "always with the same sign bit or payload).",
-               py::arg("turns"));
+               "phasors (the reference's cos_sin_of_turns in its default form, with the routines "
+               "of isa, as for dft_predict, which path S evaluates at its exact reduced phases, "
+               "all below 2^51 turns): bitwise the reference's cos_sin_turns for finite turns "
+               "below 2^51 in magnitude. From 2^51 turns on the reference reduces exactly "
+               "(reduce_turns) and this function does not. For NaN or infinite turns both give "
+               "NaN, not always with the same sign bit or payload.",
+               py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
     module.def("cos_sin_turns_staged", &cos_sin_turns_staged,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the staged evaluation of "
-               "path B's phasors (the reference's cos_sin_of_turns node by node across lanes "
-               "and pixels, with the selected instruction set, through each chain count that "
-               "they stage): bitwise the reference's cos_sin_turns for finite turns.",
-               py::arg("turns"));
+               "path B's phasors (the reference's cos_sin_of_turns in its default form, node by "
+               "node across lanes and pixels, with the routines of isa, through each chain "
+               "count that they stage): bitwise the reference's cos_sin_turns for finite turns "
+               "below 2^51 in magnitude (path B declines the calls whose phases can reach 2^51 "
+               "turns).",
+               py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
     module.def("cos_sin_turns_core", &cos_sin_turns_core,
                "cos_sin_turns_core(turns, *, isa='best'): cos(2 pi t) and sin(2 pi t) of angles "
                "t in turns with |t| <= 1/8, by engine O's core of the reference's "

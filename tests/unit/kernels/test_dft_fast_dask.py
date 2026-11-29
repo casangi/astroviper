@@ -1,25 +1,26 @@
-"""Paths S and B in Dask workers: a 2-worker ToolVIPER ``local_client`` under
-``ASTROVIPER_KERNELS=dft=fast`` with the trace, in a subprocess (one cluster
-per process).
+"""Paths S and B in Dask workers: a 2-worker ToolVIPER ``local_client`` in a
+subprocess (one cluster per process), with
+``kernels={"selection": "dft=fast", "trace": ...}`` in its arguments.
 
-* A predict submitted to each worker with a 128 x 128 model made in the
-  driver: Dask deserialises the arrays it ships as views of the frames it
+* A predict submitted to each worker, with that value and a 128 x 128 model
+  made in the driver, calls the entry that ``resolve`` gives: Dask deserialises the arrays it ships as views of the frames it
   received, at arbitrary offsets (misaligned), which path S reads through
   aligned copies; each worker's result is the driver's, bit for bit.
-* A 64 x 64 sky-image simulate with ``uvw_params={"w_term": False}``: its DFT
-  calls run in the workers on the image they load.
+* A 64 x 64 sky-image simulate with ``uvw_params={"w_term": False}`` and the
+  value as its ``kernels``: its DFT calls run in the workers on the image they
+  load.
 
 Every DFT call of the workers' trace files takes path S, none declines.
 
 The ``w_term=True`` variant runs the same driver with w != 0 in the shipped
-predicts and ``uvw_params={"w_term": True}`` in the simulate, once under
-``dft=fast`` and once with ``ASTROVIPER_KERNELS`` unset (the reference arm):
-every DFT call of the workers takes path B. The driver's ``decide()`` names
-engine O for the shipped predict's dense centred model (the engine rule's),
-whose worker results are bitwise the driver's (engine O invariant across
-processes and misaligned frames); against the reference arm the shipped
-predict is within the triangle of (1_O) and engine R's bound, computed in
-NumPy (test_dft_fast_o.py's ``_triangle_violations``). The simulated
+predicts and ``uvw_params={"w_term": True}`` in the simulate, once with the
+value and once with ``kernels=None`` (the reference arm): every DFT call of
+the workers takes path B. The driver's ``decide()`` names engine O for the
+shipped predict's dense centred model (the engine rule's), whose worker
+results are bitwise the driver's (engine O invariant across processes and
+misaligned frames); against the reference arm the shipped predict is within
+the triangle of (1_O) and engine R's bound, computed in NumPy
+(test_dft_fast_o.py's ``_triangle_violations``). The simulated
 ``VISIBILITY`` (complex128) is within the same triangle per sample, its
 sum|M/n| bounded above from the sky image (the simulate's model is the sky
 times the power beam, at most 1, in RR = LL), and more than half of its words
@@ -42,7 +43,7 @@ pytest.importorskip(
 )
 
 DRIVER = """
-import hashlib, json, os
+import hashlib, json, os, sys
 import numpy as np
 from astropy.coordinates import SkyCoord
 from toolviper.dask.client import local_client
@@ -50,24 +51,28 @@ from xradio.image import make_empty_sky_image, write_image
 from xradio.measurement_set import open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
+from astroviper._kernels import impl
 from astroviper._kernels.fast.dft import _dft_fast_ext as fast_ext
 from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
 
 
-def predict(model, uvw, frequency, maps, l, m):
+def predict(model, uvw, frequency, maps, l, m, kernels):
     import os
     import numpy as np
+    from astroviper._kernels import resolve
     from astroviper.processing_functions.imaging.gridders import (
         direct_fourier_transform_cpp as shim,
     )
     vis = np.zeros(uvw.shape[:2] + (frequency.size, maps[2].size), np.complex128)
-    shim.dft_predict(model, vis, uvw, frequency, *maps, l, m)
+    entry = shim.dft_predict if kernels is None else resolve(kernels, "dft", "dft_predict")
+    entry(model, vis, uvw, frequency, *maps, l, m)
     return vis, bool(model.flags.aligned), os.getpid()
 
 
-w_term = os.environ["W_TERM"] == "1"
+ARGS = json.loads(sys.argv[1])
+w_term, kernels = ARGS["w_term"], ARGS["kernels"]
 rng = np.random.default_rng(0)
 n = 128
 l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
@@ -79,7 +84,8 @@ if not w_term:
 frequency = np.array([1e11])
 maps = (np.zeros(1, np.int64), np.zeros(3, np.int64), np.arange(2, dtype=np.int64))
 expected = np.zeros((3, 40, 1, 2), np.complex128)
-shim.dft_predict(model, expected, uvw, frequency, *maps, l, m)
+entry = shim.dft_predict if kernels is None else impl("dft", "dft_predict", "fast")
+entry(model, expected, uvw, frequency, *maps, l, m)
 path, engines = fast_ext.decide(model, expected, uvw, frequency, *maps, l, m)
 
 center = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
@@ -93,7 +99,7 @@ image = make_empty_sky_image(
 sky = np.zeros((1, 1, 1, 64, 64))
 sky[0, 0, 0, 24:40, 20:44] = rng.uniform(0, 1e-3, (16, 24))
 image["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
-work = os.environ["WORK_DIR"]
+work = ARGS["work"]
 np.savez(
     os.path.join(work, "shipped.npz"), model=model, uvw=uvw, frequency_coord=frequency,
     frequency_map=maps[0], time_map=maps[1], pol_map=maps[2], l=l, m=m, vis=expected,
@@ -108,7 +114,7 @@ try:
     shipped = []
     for address in sorted(client.scheduler_info()["workers"]):
         future = client.submit(
-            predict, model, uvw, frequency, maps, l, m,
+            predict, model, uvw, frequency, maps, l, m, kernels,
             workers=[address], allow_other_workers=False, pure=False,
         )
         vis, aligned, pid = future.result()
@@ -133,6 +139,7 @@ try:
         uvw_params={"w_term": w_term},
         noise_params=None,
         overwrite=True,
+        kernels=kernels,
     )
 finally:
     cluster = client.cluster
@@ -167,13 +174,13 @@ def _worker_calls(trace, result):
     return [record for worker in workers.values() for record in worker]
 
 
-def _run(run_python, work, w_term, **kernels):
-    """The driver's RESULT, run in ``work`` with ``W_TERM`` and ``kernels``;
-    each shipped predict ran in its own worker and gave the driver's bits."""
+def _run(run_python, work, w_term, kernels):
+    """The driver's RESULT, run in ``work`` with ``w_term`` and ``kernels`` in its
+    arguments; each shipped predict ran in its own worker and gave the driver's
+    bits."""
     work.mkdir(exist_ok=True)
-    out = run_python(
-        "-c", DRIVER, WORK_DIR=str(work), W_TERM=str(int(w_term)), **kernels
-    )
+    args = {"work": str(work), "w_term": w_term, "kernels": kernels}
+    out = run_python("-c", DRIVER, json.dumps(args))
     result = json.loads(out.rpartition("RESULT ")[2])
     shipped = result["shipped"]
     assert len({s["pid"] for s in shipped}) == len(shipped) == 2
@@ -183,13 +190,8 @@ def _run(run_python, work, w_term, **kernels):
 
 def test_dask_workers_take_path_s(run_python, tmp_path):
     trace = tmp_path / "trace"
-    result = _run(
-        run_python,
-        tmp_path,
-        False,
-        ASTROVIPER_KERNELS="dft=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-    )
+    kernels = {"selection": "dft=fast", "trace": str(trace)}
+    result = _run(run_python, tmp_path, False, kernels)
     calls = _worker_calls(trace, result)
     assert result["decide"] == ["S", ["S"]]
     assert {(r["impl"], r["path"], r["error"]) for r in calls} == {("fast", "S", None)}
@@ -242,14 +244,9 @@ def test_dask_workers_take_path_b_within_the_bounds_of_the_reference_arm(
     than half of its words differing from the reference arm's (engine O
     ran: engine R's are the reference's bits)."""
     trace = tmp_path / "trace"
-    fast = _run(
-        run_python,
-        tmp_path / "fast",
-        True,
-        ASTROVIPER_KERNELS="dft=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-    )
-    ref = _run(run_python, tmp_path / "ref", True)  # ASTROVIPER_KERNELS unset
+    kernels = {"selection": "dft=fast", "trace": str(trace)}
+    fast = _run(run_python, tmp_path / "fast", True, kernels)
+    ref = _run(run_python, tmp_path / "ref", True, None)  # the reference arm
     assert fast["max_abs_w"] > 0 and ref["max_abs_w"] == fast["max_abs_w"]
     assert fast["decide"] == ref["decide"] == ["B", ["O"]]
     calls = _worker_calls(trace, fast)

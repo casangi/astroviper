@@ -2575,6 +2575,7 @@ def image_continuum_single_field(
     cycle_acceleration: str = "none",
     momentum_coefficient: float = 0.5,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ) -> dict:
     """Run distributed MFS or MVC continuum imaging.
@@ -3361,6 +3362,24 @@ def image_continuum_single_field(
         updates, caps of 0.7 and 0.9 needed 18 imaging cycles, 0.5 needed 22
         and ``"none"`` 33; the paper found models oscillating with constant
         coefficients of 0.7 to 0.9.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
+        the reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -3627,6 +3646,12 @@ def image_continuum_single_field(
     )
 
     # Make Parallel Coords
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_frequency_boundaries,
+    )
+
+    frequency_boundaries = calculate_frequency_boundaries(img_xds.frequency.values)
+
     parallel_coords = {}
     parallel_coords["frequency"] = make_parallel_coord(
         coord=img_xds.frequency, n_chunks=n_frequency_chunks
@@ -3642,9 +3667,32 @@ def image_continuum_single_field(
     # Build the graph selection with the same nearest-channel coordinate mapping
     # used by cube imaging, then validate it before writing the image store.
     start = time.time()
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_observation_frequency_boundaries,
+    )
+
+    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
+        img_xds.frequency.values, ps_xdt
+    )
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
         parallel_coords, ps_xdt
     )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        select_frequency_boundaries,
+    )
+
+    for task in node_task_data_mapping.values():
+        coordinate = task["task_coords"]["frequency"]
+        coordinate["frequency_boundaries"] = select_frequency_boundaries(
+            frequency_boundaries, coordinate["data"]
+        )
+        if observation_frequency_boundaries:
+            coordinate["observation_frequency_boundaries"] = {
+                name: observation_frequency_boundaries[name]
+                for name, selection in task["data_selection"].items()
+                if selection is not None
+            }
+
     timing_distributed_application["T_interpolate_data_coords"] = time.time() - start
 
     from astroviper.node_tasks.imaging.config_check import preflight_imaging_inputs
@@ -3715,6 +3763,7 @@ def image_continuum_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["make_primary_beam_taylor"] = bool(restore)
     input_params["io_engine"] = io_engine
@@ -3896,6 +3945,7 @@ def image_continuum_single_field(
             "image_store": image_store,
             "data_group": input_params["data_group"],
             "io_engine": io_engine,
+            "kernels": kernels,
         }
 
         if weighting in ("natural", "briggs", "briggs_abs", "uniform"):
@@ -4090,6 +4140,7 @@ def image_continuum_single_field(
                 "restoring_beam": input_params["restoring_beam"],
                 "cycle_acceleration": cycle_acceleration,
                 "momentum_coefficient": momentum_coefficient,
+                "kernels": kernels,
             }
 
             check_configuration_consistency(validated_stage_config, cycle_input_params)
@@ -4381,6 +4432,7 @@ def image_continuum_single_field(
                 "restoring_beam": input_params["restoring_beam"],
                 "primary_beam_limit": primary_beam_limit,
                 "processing_function_threads": processing_function_threads,
+                "kernels": kernels,
             }
             finalized, final_timings = compute_continuum_finalization_graph(
                 final_payload, final_params

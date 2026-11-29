@@ -1,13 +1,14 @@
-"""The fast Asp in Dask workers: a 2-worker ``LocalCluster`` (processes)
-started under ``ASTROVIPER_KERNELS=asp=fast`` with the trace, in a subprocess
-(one cluster per process).
+"""The fast Asp in Dask workers: a 2-worker ``LocalCluster`` (processes) in a
+subprocess (one cluster per process), given
+``kernels={"selection": "asp=fast", "trace": ...}`` with each task.
 
 A two-channel 128 x 128 cube made in the driver goes to each worker, which
-cleans it with the hooked ``clean_cube``: Dask rebuilds the arrays it ships as
-views of the frames it received, at any byte offset, so the PSF and the mask
-may arrive misaligned (they are read in place). Each worker's residual, model
-and result are the bits of the reference run in the driver, and every Asp
-record of the workers' trace files took the fast path.
+cleans it with the ``clean_cube`` that ``resolve`` gives for that value: Dask
+rebuilds the arrays it ships as views of the frames it received, at any byte
+offset, so the PSF and the mask may arrive misaligned (they are read in
+place). Each worker's residual, model and result are the bits of the
+reference run in the driver, and every Asp record of the workers' trace files
+took the fast path.
 """
 
 import json
@@ -21,27 +22,29 @@ pytest.importorskip(
 )
 
 DRIVER = """
-import json, os
+import json, os, sys
 import numpy as np
 from distributed import Client, LocalCluster
 
 from astroviper._kernels import impl
 
+ARGS = json.loads(sys.argv[1])
 OPTIONS = {"gain": 0.3, "processing_function_threads": 2, "asp_residual_components": True,
            "asp_scale_significance": True, "record_iteration_history": True}
 
 
-def in_worker(residual, psf, model, mask, threshold, limit):
+def in_worker(residual, psf, model, mask, threshold, limit, kernels):
     import os
     import numpy as np
-    from astroviper.processing_functions.imaging.deconvolvers import aspclean
+    from astroviper._kernels import resolve
 
     aligned = {name: bool(a.flags.aligned) for name, a in
                (("residual", residual), ("psf", psf), ("model", model), ("mask", mask))}
     residual, model = np.array(residual), np.array(model)  # writeable
-    result = aspclean.clean_cube(residual=residual, psf=psf, model=model, mask=mask,
-                                 threshold_per_cycle=threshold,
-                                 max_iter_per_cycle_updated=limit, **OPTIONS)
+    clean_cube = resolve(kernels, "asp", "clean_cube")
+    result = clean_cube(residual=residual, psf=psf, model=model, mask=mask,
+                        threshold_per_cycle=threshold,
+                        max_iter_per_cycle_updated=limit, **OPTIONS)
     return residual, model, result, aligned, os.getpid()
 
 
@@ -77,7 +80,7 @@ expected = impl("asp", "clean_cube", "ref")(
     residual=expected_residual, psf=cube_psf, model=expected_model, mask=mask,
     threshold_per_cycle=threshold, max_iter_per_cycle_updated=limit, **OPTIONS)
 
-work = os.environ["WORK_DIR"]
+work = ARGS["work"]
 cluster = LocalCluster(n_workers=2, threads_per_worker=1, processes=True,
                        dashboard_address=None, local_directory=os.path.join(work, "dask"),
                        memory_limit="2GiB")
@@ -86,7 +89,8 @@ try:
     shipped = []
     for address in sorted(client.scheduler_info()["workers"]):
         future = client.submit(in_worker, residual, cube_psf, model, mask, threshold, limit,
-                               workers=[address], allow_other_workers=False, pure=False)
+                               ARGS["kernels"], workers=[address], allow_other_workers=False,
+                               pure=False)
         got_residual, got_model, got, aligned, pid = future.result()
         bitwise = (got_residual.tobytes() == expected_residual.tobytes()
                    and got_model.tobytes() == expected_model.tobytes() and same(got, expected))
@@ -101,13 +105,9 @@ print("RESULT", json.dumps({"driver": os.getpid(), "shipped": shipped, "iteratio
 
 def test_dask_workers_run_the_fast_kernel(run_python, tmp_path):
     trace = tmp_path / "trace"
-    out = run_python(
-        "-c",
-        DRIVER,
-        ASTROVIPER_KERNELS="asp=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        WORK_DIR=str(tmp_path),
-    )
+    kernels = {"selection": "asp=fast", "trace": str(trace)}
+    args = {"work": str(tmp_path), "kernels": kernels}
+    out = run_python("-c", DRIVER, json.dumps(args))
     result = json.loads(out.rpartition("RESULT ")[2])
     shipped = result["shipped"]
     assert len({s["pid"] for s in shipped}) == len(shipped) == 2

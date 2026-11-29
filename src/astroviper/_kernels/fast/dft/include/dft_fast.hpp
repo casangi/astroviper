@@ -140,19 +140,13 @@ struct Route {
 // there (*kept = nullptr for a declined one), for predict(call, kept).
 Route decide(const Call& call, std::shared_ptr<const KeptDecision>* kept = nullptr);
 
-// The routines of the instruction set chosen for this process
-// (astroviper::fast::select_isa of fast/common/isa.hpp), read once, at the
-// first call (the module's import). Throws std::invalid_argument for an
-// invalid ASTROVIPER_KERNELS_ISA.
-const Kernels& kernels();
-
 // The routines of instruction set isa (fast/common/isa.hpp), which a call
 // chooses (parse_isa of its isa option). isa is avx2 only where best_isa()
 // returns it.
 const Kernels& kernels(astroviper::fast::Isa isa);
 
-// The instruction set that an entry's isa option names: "best" (that of
-// kernels(), which the module's ISA names) or "generic" (the baseline
+// The instruction set that an entry's isa option names: "best" (best_isa(),
+// which the module's ISA names) or "generic" (the baseline
 // routines). Throws std::invalid_argument for any other value.
 // params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
 astroviper::fast::Isa parse_isa(std::string_view isa);
