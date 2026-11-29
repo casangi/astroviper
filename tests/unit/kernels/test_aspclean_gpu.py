@@ -2073,6 +2073,34 @@ def test_lazy_sums_in_whole_calls(gpu, scene):
             assert (r["lazy_sums"] > 0) == lazy, (place, r)
 
 
+def test_a_runs_first_point_update_is_a_device_step_with_a_pass_placed(gpu):
+    """L6b review r1 R6: with a pass placed (the search, which leaves a valid
+    copy of the residual on the device), a Hogbom run's first point update
+    (that of the switch's iteration, when the Asp search's optimum there is
+    scale 0: here one run, measured) is a device step too when that copy is
+    valid: more device iterations than with no pass placed, at most one more
+    per run; with no pass placed ("host" and the placement table, "auto":
+    stage 1's rule) the runs, iterations and bytes moved are the same. Every
+    call has the reference's bytes."""
+    build, _, _, _ = PLACE_SCENES["lazy_128_edge_box_kernel"]
+    inputs, options = build()
+    counts = {}
+    for place in ("auto", "host", "search"):
+        _, (r,) = _check_gpu(gpu, inputs, threads=(1,), place=place, **options)
+        counts[place] = tuple(
+            r[k]
+            for k in (
+                "device_runs",
+                "device_iterations",
+                "upload_bytes",
+                "download_bytes",
+            )
+        )
+    assert counts["auto"] == counts["host"], counts
+    runs, iterations = counts["search"][:2]
+    assert counts["host"][1] < iterations <= counts["host"][1] + runs, counts
+
+
 @pytest.mark.parametrize("place", list(PLACES))
 @pytest.mark.parametrize("broadcast", [False, True], ids=["np_img_psfs", "np_psf_1"])
 def test_cubes_at_each_place(gpu, broadcast, place):
