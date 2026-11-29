@@ -1193,7 +1193,9 @@ def test_the_public_entries_write_engine_xas_bits(fast, isa):
 #: functions of the entry's floor K_min (DESIGN 2.4 (3)): K_min - 1 samples
 #: take engine IR and K_min engine XA; a plane without a kept sample does
 #: not count; on two planes the mean decides, however the samples split; a
-#: grid that does not fold takes engine IR whatever its samples.
+#: grid that does not fold takes engine IR whatever its samples; a call
+#: without a kept sample takes the engine of its grid (P_s = 0: engine XA
+#: on a folding grid) and writes nothing.
 FLOOR_ROWS = (
     lambda k: ((k - 1,), True, "I"),
     lambda k: ((k,), True, "X"),
@@ -1203,28 +1205,44 @@ FLOOR_ROWS = (
     lambda k: ((k, k), True, "X"),
     lambda k: ((1, 2 * k - 1), True, "X"),
     lambda k: ((2 * k,), False, "I"),
+    lambda k: ((0,), True, "X"),
 )
 
 
 def _floor_call(entry, per_plane, folds, w, threads):
     """A call of ``entry`` on a centred 16 x 16 grid (F = 256 / 81; with
     ``folds`` false, l shifted by 0.3 pixels: F = 16 / 9) whose image planes
-    hold ``per_plane`` kept samples, a time a sample."""
+    hold ``per_plane`` kept samples, a time a sample; a call without a kept
+    sample has 3 times whose every weight is NaN or 0 and a prior image of
+    -0 in both parts (which any write, even of +0, would change)."""
     per_plane = np.asarray(per_plane, np.int64)
-    return cases.synth(
+    rows = dict(
+        n_time=int(per_plane.sum()),
+        time_map=np.repeat(np.arange(per_plane.size), per_plane),
+    )
+    if not per_plane.any():
+        rows = dict(
+            n_time=3, time_map=np.zeros(3, np.int64), edits=("no_valid_sample",)
+        )
+    call = cases.synth(
         entry=entry,
         dtype="complex128" if entry == cases.IMAGE else "float64",
         n_l=16,
         n_m=16,
         l_shift=0.0 if folds else 0.3,
-        n_time=int(per_plane.sum()),
         n_baseline=1,
         m_time=per_plane.size,
-        time_map=np.repeat(np.arange(per_plane.size), per_plane),
         w=w,
         threads=threads,
         seed=zlib.crc32(f"{entry} {per_plane.tolist()} {folds} {w}".encode()),
+        **rows,
     )
+    if not per_plane.any():
+        image = call.values["image"]
+        image.real[...] = -0.0
+        if image.dtype.kind == "c":
+            image.imag[...] = -0.0
+    return call
 
 
 @pytest.mark.parametrize("w", ["zero", "mixed"])
@@ -1234,7 +1252,8 @@ def test_the_sample_floor_takes_engine_xa_from_its_value(fast, entry, row, w):
     """The routing rule's sample floor (DESIGN 2.4 (3)) at its boundary: the
     restated rule, ``decide()`` at 1 and 7 threads and the entry agree on
     :data:`FLOOR_ROWS`' path, and the entry writes that engine's bits
-    (``_image`` with the engine named)."""
+    (``_image`` with the engine named): nothing, image or normalization, for
+    a call without a kept sample (review r1, H5)."""
     per_plane, folds, expected = FLOOR_ROWS[row](fast.XA_MIN_SAMPLES[entry])
     call = _floor_call(entry, per_plane, folds, w, 1)
     v = cases.named(call.entry, call.args, call.kwargs)
@@ -1258,6 +1277,9 @@ def test_the_sample_floor_takes_engine_xa_from_its_value(fast, entry, row, w):
         )
         assert call.run(lambda *a, **k: getattr(fast._ext, entry)(*a, **k)) == expected
     _assert_bits(call, _outputs(twin_call), (entry, per_plane, folds, w))
+    if not any(per_plane):  # nothing written: the prior's bytes
+        prior = _floor_call(entry, per_plane, folds, w, 1)
+        _assert_bits(call, _outputs(prior), (entry, per_plane, "nothing written"))
 
 
 @pytest.mark.parametrize("name", ["c64_zero", "odd_33x33_true"])
