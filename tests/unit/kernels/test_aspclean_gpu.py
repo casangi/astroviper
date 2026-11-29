@@ -117,6 +117,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
@@ -2551,6 +2552,39 @@ def test_the_slots_are_d1_and_cut_to_the_memory():
     assert (
         gpu_asp._bind("clean_cube", (), _point_cube(n=n)[0]) is None
     )  # read-only residual
+
+
+def test_d2_drops_the_passes_of_the_largest_arenas_before_d1():
+    """L6b review r1 R8, from the sizes alone (no device memory: a stand-in device
+    with 6 GiB free): at 6000^2 float32 with every pass placed, a slot needs
+    the review's 7,316,364,608 bytes (6,977 MiB; the residual phase's arena
+    5,263,788,544 the largest) and the noise indices' 12,800,000 (R4), above 6
+    GiB; without the residual phase it needs the review's 5,064,696,896 (4,830
+    MiB; the objective's arena 3,012,120,832 the largest then) and the indices':
+    the call keeps the other seven passes on the device. The sets drop the
+    passes by their own arena, D1 last."""
+    call = types.SimpleNamespace(
+        dtype=np.dtype(np.float32), shape=(1, 6000, 6000), workers=1, one_psf=False
+    )
+    boxes = [(6000, 6000 * 6000, 6000)]
+    blocks = {"pocketfft_row_r2c<false>": 410, "pocketfft_row_c2r<false>": 328}
+    stage2 = gpu_asp.Stage2({}, blocks, 101376)
+    passes = gpu_asp.PASSES
+    indices = 8 * 4 * 400000  # 4 scales of ceil(36e6 / 90) samples
+    full = gpu_asp._sizes(call, boxes, passes, stage2)
+    assert full["noise_idx"] == indices and full["arena"] == 5263788544
+    assert sum(full.values()) - indices == 7316364608 > (6 << 30) - indices
+    sets = list(gpu_asp._pass_sets(call, boxes, passes, stage2))
+    assert sets[0] == passes and sets[-1] == () and len(sets) == len(passes) + 1
+    dropped = [
+        next(p for p in a if p not in b) for a, b in zip(sets, sets[1:], strict=False)
+    ]
+    assert dropped[:3] == ["residual_phase", "objective", "padded_convolve"], dropped
+    assert dropped[-1] == "masks"
+    layout = gpu_asp._layout(_FakeDevice(6 << 30), call, boxes, passes, stage2)
+    assert layout.passes == tuple(p for p in passes if p != "residual_phase")
+    assert layout.slots == 1 and layout.sizes["arena"] == 3012120832
+    assert sum(layout.sizes.values()) - indices == 5064696896
 
 
 # ---------------------------------------------------------------- T8: routes, declines, errors
