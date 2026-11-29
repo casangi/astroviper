@@ -171,6 +171,11 @@ run on it.
     the bound, the route of the rule on the analysed planes, with no
     analysis where the bound is below the fill bound; a fill-routed call
     through ``gpu.bind`` analyses no plane.
+36. Every exit keeps the count: an error in the share's rule is gpu_s's
+    ``RuntimeError`` (``samples_written`` 0, the executor closed); a
+    ``KeyboardInterrupt`` in the GPU's blocks is raised as it is, with
+    ``samples_written`` and the executor closed, in a shared call once the
+    share is joined and counted.
 """
 
 import functools
@@ -2986,3 +2991,86 @@ def test_a_fill_routed_call_analyses_no_plane(monkeypatch, twin, reports):
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=1), make, reports)
     assert route == _routed("fill") and outcome == _fast(make) and seen == []
     assert twin.executors == []
+
+
+# ---------------------------------------------------------------------------------------------- 36. every exit
+def test_an_error_in_the_share_rule_is_gpu_s_error(monkeypatch, twin, reports):
+    """Review r1's not-confirmed 2: an exception in the share's rule (before
+    any block; here the device's compute capability) is raised as every
+    gpu_s error is, ``RuntimeError`` from it with ``samples_written`` 0, the
+    executor closed and nothing written."""
+
+    def capability(device):
+        raise RuntimeError("no capability")
+
+    monkeypatch.setattr(gpu, "_capability", capability)
+    make = _s_make("invariance")
+    args, kwargs = make()
+    before = args[1].copy()
+    with pytest.raises(RuntimeError) as e:
+        gpu.bind("dft_predict", gpu_min_size=0)(*args, **kwargs)
+    assert str(e.value) == "dft=gpu: gpu_s failed at plane 0 block 0: no capability"
+    assert str(e.value.__cause__) == "no capability"
+    assert e.value.samples_written == 0 and twin.executors[0].closed
+    assert reports[-1][1] == "gpu_s" and reports[-1][2]["samples_written"] == 0
+    assert args[1].tobytes() == before.tobytes()
+
+
+class _Interrupted(Twin):
+    """A twin whose column phasors raise ``KeyboardInterrupt`` at the block
+    ``at`` of its call (counted from 0)."""
+
+    at = None
+
+    def column_phasors(self, v, m_a, n, F, var, emu):
+        if len(self.blocks) == self.at:
+            raise KeyboardInterrupt
+        return super().column_phasors(v, m_a, n, F, var, emu)
+
+
+def test_an_interrupt_keeps_the_count(monkeypatch, twin, reports):
+    """Review r1's not-confirmed 4: a ``KeyboardInterrupt`` in the GPU's
+    blocks (the 8th of 8 samples, plane 1's 3rd) is raised as it
+    is, with ``samples_written`` (56) and the executor closed; the samples
+    written have dft=fast's bytes, the others are untouched."""
+    _sizes(monkeypatch, 8, 6)
+    monkeypatch.setattr(_Interrupted, "at", 7)
+    twin.kind = _Interrupted
+    make = fc._given(functools.partial(_two_planes, False))
+    args, kwargs = make()
+    planes = _plan(args, kwargs)[2]
+    with pytest.raises(KeyboardInterrupt) as e:
+        gpu.bind("dft_predict", gpu_min_size=0)(*args, **kwargs)
+    assert e.value.samples_written == 56 and twin.executors[0].closed
+    assert reports[-1][1] == "gpu_s" and reports[-1][2]["samples_written"] == 56
+    _assert_written(make, args[1], planes, 56)
+
+
+def test_an_interrupt_joins_the_share_and_counts_it(monkeypatch, twin, reports):
+    """An interrupt in the GPU's rows of a shared call (the invariance call,
+    flat rows 345 to 689 on the CPU; plane 0's 2nd block, of 256 samples):
+    the share is joined and its 690 samples count, with the GPU's 256
+    (``samples_written`` 946); the share's rows and the GPU's written
+    samples have dft=fast's bytes, the rest is untouched."""
+    _sizes(monkeypatch, 256, 64)
+    monkeypatch.setattr(_Interrupted, "at", 1)
+    twin.kind = _Interrupted
+    make = _s_make("invariance")
+    args, kwargs = make()
+    vis, initial = args[1], args[1].copy()
+    planes = _plan(args, kwargs)[2]
+    threads = threading.active_count()
+    with pytest.raises(KeyboardInterrupt) as e:
+        gpu.bind("dft_predict", gpu_min_size=0, _share=0.5)(*args, **kwargs)
+    assert e.value.samples_written == 256 + 690 and twin.executors[0].closed
+    assert threading.active_count() == threads
+    want = make()[0]
+    fastdft.dft_predict(*want)
+    got, ref, prior = (
+        fc._words(x).reshape(690, 2, -1) for x in (vis, want[1], initial)
+    )
+    (c0,), (c1,) = planes[0].chans, planes[1].chans
+    np.testing.assert_array_equal(got[345:], ref[345:])  # the share's rows
+    np.testing.assert_array_equal(got[:256, c0], ref[:256, c0])  # the GPU's
+    np.testing.assert_array_equal(got[256:345, c0], prior[256:345, c0])
+    np.testing.assert_array_equal(got[:345, c1], prior[:345, c1])

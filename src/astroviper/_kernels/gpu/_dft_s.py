@@ -115,13 +115,17 @@ channels holds 160 kB of them, where a copy per plane held 10.2 MB, M) and
 a block's samples (O(n_b n_pol)); a CPU share uses ``dft=fast``'s own
 memory.
 
-Errors. Any exception of the device or of the executor is raised as
+Errors. Any exception of the device or of the executor once the device is
+held (the share's rule included) is raised as
 ``RuntimeError("dft=gpu: gpu_s failed at plane <index> block <b>: ...")``
 from it (b counts the blocks that the GPU computed of the plane from 0), with
 the attribute ``samples_written``, its frames cleared: the blocks written
 before it keep path S's bytes and the later ones are untouched (GD4 §4.7).
 No CPU retry. A CPU share is joined first, and its samples count once it
-has written them. A share that raised is raised after the GPU's rows, as
+has written them. An interrupt (a ``BaseException`` that is no
+``Exception``, such as ``KeyboardInterrupt``) is raised as it is, after the
+same steps and with the same ``samples_written``. The executor is closed in
+every case. A share that raised is raised after the GPU's rows, as
 ``RuntimeError("dft=gpu: gpu_s's CPU share (flat rows a to b) raised ...")``
 from its exception, with ``samples_written`` (the GPU's).
 
@@ -817,7 +821,8 @@ def run(executor, fast, call, planes, options, stats):
     device), host_s (analysis and packing), device_s (the executor's), init_s,
     compile_s, samples_written, cpu_share, gpu_rows, cpu_rows, cpu_s,
     share_rule, cpu_share_declined, zero_tiles and skipped_mac. The executor
-    is closed at the end."""
+    is closed at the end, also when the call raises (see the module
+    docstring's errors)."""
     device = executor.device
     n_pol = call.vis.shape[3]
     n_rows = call.uvw.shape[0] * call.uvw.shape[1]
@@ -844,14 +849,13 @@ def run(executor, fast, call, planes, options, stats):
         zero_tiles=0.0,
         skipped_mac=0,
     )
-    rule, r_s, t = _split(device, call, planes, used, n_rows, options.share)
-    if r_s is None:
-        executor.close()
-        return SHARE
-    stats["share_rule"] = rule
     by_var, tiles, share = {}, [0, 0], None
     at = [planes[0].index if planes else -1, 0]
     try:
+        rule, r_s, t = _split(device, call, planes, used, n_rows, options.share)
+        if r_s is None:
+            return SHARE
+        stats["share_rule"] = rule
         sizes, available = _block_sizes(device, planes, n_pol, options.limit)
         if sizes is None:
             return FIT
@@ -900,10 +904,13 @@ def run(executor, fast, call, planes, options, stats):
                 tiles,
                 at,
             )
-    except Exception as e:  # the device's or the executor's: raised, never retried
+    except BaseException as e:  # never retried; an interrupt is raised as it is
         if share is not None:
             share.join()  # (joined already, unless the GPU failed before it started)
         _runtime.clear_frames(e)
+        if not isinstance(e, Exception):  # KeyboardInterrupt, SystemExit: as they are
+            e.samples_written = stats["samples_written"]
+            raise
         error = RuntimeError(
             f"dft=gpu: gpu_s failed at plane {at[0]} block {at[1]}: {e}"
         )
