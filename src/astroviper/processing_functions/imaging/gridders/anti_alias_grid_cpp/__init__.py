@@ -19,9 +19,3 @@ __all__ = [
     "anti_alias_grid_uv_sampling",
     "anti_alias_degrid",
 ]
-if __import__("os").environ.get("ASTROVIPER_KERNELS"):
-    from astroviper._kernels import dispatch as _dispatch
-
-    anti_alias_grid = _dispatch("grid", anti_alias_grid)
-    anti_alias_grid_uv_sampling = _dispatch("grid", anti_alias_grid_uv_sampling)
-    anti_alias_degrid = _dispatch("grid", anti_alias_degrid)
