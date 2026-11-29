@@ -65,12 +65,13 @@ field ``small_angle``:
     * every element is within n (L_X + c_X + 2 pi (6 + kappa) T_w + kappa)
       eps A_p of the exact sum, plus the output's rounding
       (``tests/unit/kernels/oracles_image.py``'s ``xa_bound``, (1_X):
-      L_X = 256 + ceil(K_Z / 256) + 128 + ceil(K_N / 128) + 6 for a plane of
-      K_Z kept samples with w = 0 and K_N with w != 0, c_X its constant,
-      T_w the largest |w (n - 1)| in turns over the plane's samples at the
-      pixel, kappa = r^2 / (1 - r^2) at the pixel, A_p the sum of
-      |re| + |im| of the plane's values of polarization p, eps = 2**-53),
-      within the reference's own error.
+      L_X = 256 + ceil(K_Z / 256) + g (128 + ceil(K_N / 128)) + 6 for a
+      plane of K_Z kept samples with w = 0 and K_N with w != 0, where
+      g = min(1 + 2 pi T_w, sqrt(2)) is the growth of the w != 0 samples'
+      rotated values, c_X its constant, T_w the largest |w (n - 1)| in
+      turns over the plane's samples at the pixel, kappa = r^2 / (1 - r^2)
+      at the pixel, A_p the sum of |re| + |im| of the plane's values of
+      polarization p, eps = 2**-53), within the reference's own error.
 
     An element's bits do not depend on the threads, the instruction set, the
     units of classes, the evaluation of the w term by the core or the full

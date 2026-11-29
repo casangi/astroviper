@@ -47,7 +47,10 @@ samples, and its N part, w != 0 samples):
   and on every centred grid from 1 x 1 to 7 x 9, w zero and mixed.
 * Engine XA meets (1_X) and (1t_X) on every folding case (item 2 on the
   engine: both bounds per pixel, near-horizon pixels, subnormal values, the
-  four image dtypes, prior images).
+  four image dtypes, prior images), and on a plane of 100,000 samples whose
+  N part's terms the w rotation makes as large as it can (sqrt(2) times
+  their values: DESIGN 2.3's erratum E1), where the bounds also cover the
+  first-order worst case of the N part's sums.
 * Routing (DESIGN 9.2 item 4): ``decide()`` and the entry give engine XA
   where the grid folds (F >= 3) and the call has at least its entry's sample
   floor (``XA_MIN_SAMPLES``: 128 kept samples per plane with one for
@@ -146,8 +149,16 @@ def _excess(name, image, kernel_n_minus_one):
     ``kernel_n_minus_one``, (1t_X) (> 1: it fails). Elements the call does
     not write must keep the prior image."""
     call = cases.fold_case(name)
+    return _excess_of(
+        call, image, _oracle(name, kernel_n_minus_one), kernel_n_minus_one
+    )
+
+
+def _excess_of(call, image, oracle, kernel_n_minus_one):
+    """:func:`_excess` of a call before it runs (its prior image) and its
+    result ``image``, with ``oracle`` (``oracles_image.image`` of the call,
+    with the same ``kernel_n_minus_one``)."""
     prior, pol_map = call.values["image"], call.values["pol_map"]
-    oracle = _oracle(name, kernel_n_minus_one)
     want = oracles_image.expected(oracle, prior, pol_map)
     bound = oracles_image.xa_bound(
         oracle, prior, pol_map, prior.dtype, _counts(call), kernel_n_minus_one
@@ -746,6 +757,152 @@ def test_engine_xa_meets_both_bounds(fast, name, kernel_n_minus_one):
     with np.errstate(all="ignore"):
         assert fast._image(call.entry, *call.args, engine="X", **call.kwargs) == "X"
     excess = _excess(name, call.values["image"], kernel_n_minus_one)
+    assert excess <= 1.0, f"{excess:.3g} of the bound"
+
+
+# ------------------------------------ the bounds under the w rotation (C1)
+#: The kept samples, all with w != 0, of :func:`_rotated_call`'s one plane:
+#: past about 70,000 the bounds as they were before DESIGN 2.3's erratum E1
+#: (the N part's summation length not multiplied by g) no longer covered
+#: the N part's sums where the w rotation makes its terms largest (review r1,
+#: C1). Above DESIGN 9's 600 samples by the coordinator's decision (fix
+#: round 1); 9 x 9 pixels keep the oracle at 8.1e6 terms, the arrays at a few
+#: MB.
+ROTATED_SAMPLES = 100_000
+
+
+def _rotated_call(entry):
+    """A call of ``entry`` whose N part's terms are as large as the w
+    rotation makes them (DESIGN 2.3, erratum E1): :data:`ROTATED_SAMPLES`
+    kept samples on one plane of a centred 9 x 9 grid (F = 81 / 25), one
+    polarization, every sample with the same uvw and its value on the real
+    axis (x = Re V w, y = +0; the uv sampling's weights), where u l = v m =
+    1/8 turn and w (n - 1) = -1/8 turn at the pixel (2 cells, 2 cells) and
+    its mirrors: there |zx| + |zy| = sqrt(2) |x| and every sum of two P
+    products is 1, so each part's slot terms sum to sqrt(2) A_p. T_w reaches
+    1/2 turn at the corners."""
+    image_entry = entry == cases.IMAGE
+    call = cases.synth(
+        entry=entry,
+        dtype="complex128" if image_entry else "float64",
+        n_l=9,
+        n_m=9,
+        n_time=1,
+        n_baseline=ROTATED_SAMPLES,
+        n_pol=1,
+        w="zero",
+        seed=zlib.crc32(f"{entry} rotated".encode()),
+    )
+    v = call.values
+    l, m = v["l"], v["m"]
+    _, n_minus_one = cases.direction_n(l, m)
+    scale = v["frequency_coord"][0] / cases.C  # wavelengths per metre
+    v["uvw"][...] = np.array([0.125 / l[2], 0.125 / m[6], -0.125 / n_minus_one[2, 6]])
+    v["uvw"][...] /= scale
+    if image_entry:
+        v["vis_data"].imag[...] = 0.0
+    return call
+
+
+@cache
+def _rotated_oracle(entry, kernel_n_minus_one):
+    call = _rotated_call(entry)
+    return oracles_image.image(
+        entry, *call.args, kernel_n_minus_one=kernel_n_minus_one, **call.kwargs
+    )
+
+
+def _slot_magnitudes(call):
+    """``(totals, rows, columns)``: per part (Re, then Im) and pair of
+    representatives (row class, column class), the sum over the call's kept
+    samples (one plane, one polarization, all with w != 0) of the
+    magnitudes of the terms that engine XA's N part adds into the part's
+    four slots (DESIGN 3.3.4), in the twin's arithmetic: |zx| (|P1| + |P2|) +
+    |zy| (|P3| + |P4|) for Re, |zy| (|P1| + |P2|) + |zx| (|P3| + |P4|) for Im
+    (the uv sampling: Re alone, zx = W cos e, zy = -(W sin e))."""
+    v = cases.named(call.entry, call.args, call.kwargs)
+    samples = _samples(call)
+    l, m = np.asarray(v["l"], np.float64), np.asarray(v["m"], np.float64)
+    rows, columns = cases.axis_classes(l)[0], cases.axis_classes(m)[0]
+    _, n_minus_one = cases.direction_n(l, m)
+    nu = n_minus_one[np.ix_(rows, columns)]
+    totals = np.zeros((2, rows.size, columns.size))
+    for begin in range(0, samples.u.size, 8192):
+        ks = slice(begin, begin + 8192)
+        cos_a, sin_a = twin.cos_sin_of_turns(
+            twin.reduced_turns(samples.u[ks, None], l[rows][None, :])
+        )
+        cos_b, sin_b = twin.cos_sin_of_turns(
+            twin.reduced_turns(samples.v[ks, None], m[columns][None, :])
+        )
+        cos_a, sin_a = cos_a[:, :, None], sin_a[:, :, None]
+        cos_b, sin_b = cos_b[:, None, :], sin_b[:, None, :]
+        cos_e, sin_e = twin.cos_sin_of_turns(samples.w[ks, None, None] * nu[None])
+        even = np.abs(cos_a * cos_b) + np.abs(sin_a * sin_b)  # |P1| + |P2|
+        odd = np.abs(sin_a * cos_b) + np.abs(cos_a * sin_b)  # |P3| + |P4|
+        x = samples.values[ks, 0, 0][:, None, None]
+        if call.entry == cases.IMAGE:
+            y = samples.values[ks, 0, 1][:, None, None]
+            zx, zy = x * cos_e + y * sin_e, y * cos_e - x * sin_e
+        else:
+            zx, zy = x * cos_e, -(x * sin_e)
+        totals[0] += np.sum(np.abs(zx) * even + np.abs(zy) * odd, axis=0)
+        totals[1] += np.sum(np.abs(zy) * even + np.abs(zx) * odd, axis=0)
+    return totals, rows, columns
+
+
+@needs_oracle
+@pytest.mark.parametrize("kernel_n_minus_one", [False, True])
+@pytest.mark.parametrize("entry", cases.ENTRIES)
+def test_the_bounds_cover_the_n_parts_rotated_terms(entry, kernel_n_minus_one):
+    """C1 (review r1; DESIGN 2.3, erratum E1): on :func:`_rotated_call`, the
+    first-order worst case of engine XA's N-part sums, (K_BN - 1 +
+    ceil(K_N / K_BN)) eps n times the magnitudes its slots sum
+    (:func:`_slot_magnitudes`), is within (1_X) and (1t_X) at every pixel
+    and part. Those magnitudes reach sqrt(2) A_p there (values on an axis
+    rotated by 1/8 turn, every P sum 1), which the bounds normalized by A_p
+    alone, as before E1, did not cover past about 70,000 samples a plane."""
+    call = _rotated_call(entry)
+    k_z, k_n = _counts(call)
+    assert (k_z.sum(), k_n.sum()) == (0, ROTATED_SAMPLES)
+    assert ROTATED_SAMPLES * 81 <= 1e7  # oracle terms
+    oracle = _rotated_oracle(entry, kernel_n_minus_one)
+    assert oracle.T_w[0].max() > 0.07
+    prior, pol_map = call.values["image"], call.values["pol_map"]
+    bound = oracles_image.xa_bound(
+        oracle, prior, pol_map, prior.dtype, (k_z, k_n), kernel_n_minus_one
+    )
+    totals, rows, columns = _slot_magnitudes(call)
+    assert totals.max() >= np.sqrt(2.0) * (1 - 1e-9) * oracle.A[0, 0]  # the growth
+    length = twin.K_BN - 1 + -(-ROTATED_SAMPLES // twin.K_BN)
+    n = oracle.n[np.ix_(rows, columns)]
+    parts = 2 if entry == cases.IMAGE else 1
+    for part, limit in enumerate(bound[:parts]):
+        need = length * oracles_image.EPS * n * totals[part]
+        have = limit[0, 0, 0][np.ix_(rows, columns)]
+        assert np.all(need <= have), (
+            f"part {part}: {(need / have).max():.4g} of the bound"
+        )
+
+
+@needs_oracle
+@pytest.mark.parametrize("kernel_n_minus_one", [False, True])
+@pytest.mark.parametrize("entry", cases.ENTRIES)
+def test_engine_xa_meets_both_bounds_on_a_rotated_plane(
+    fast, entry, kernel_n_minus_one
+):
+    """(1_X) and (1t_X) per pixel on :func:`_rotated_call` (C1's regime:
+    100,000 kept samples with w != 0 on a plane, T_w up to 1/2 turn), which
+    the routing rule gives engine XA (the grid folds, F = 81 / 25 >= 3, and
+    the plane is above the floor)."""
+    call = _rotated_call(entry)
+    assert cases.expected_path(call) == "X"
+    with np.errstate(all="ignore"):
+        assert call.run(lambda *a, **k: getattr(fast._ext, entry)(*a, **k)) == "X"
+    oracle = _rotated_oracle(entry, kernel_n_minus_one)
+    excess = _excess_of(
+        _rotated_call(entry), call.values["image"], oracle, kernel_n_minus_one
+    )
     assert excess <= 1.0, f"{excess:.3g} of the bound"
 
 

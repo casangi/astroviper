@@ -198,7 +198,8 @@ def xa_counts(entry, *args, **kwargs):
 #: DESIGN 2.3): on every folding case engine XA's and ``xa_twin``'s
 #: elements need c_X <= -387 (L_X alone covers them; the largest error is
 #: 0.051 of the bound at c_X = 0, M: eval/phase4/impl/l9b/
-#: xa_calibration_s2_3_1.json), so the constant is 0.
+#: xa_calibration_s2_3_1.json), so the constant is 0. That was measured with
+#: L_X before DESIGN 2.3's erratum E1, which only enlarges it (g >= 1).
 XA_CONSTANT = 0.0
 
 
@@ -222,13 +223,16 @@ def xa_bound(
     and (1t_X) (``kernel_n_minus_one=True``) against the oracle with the
     kernel's n and n - 1, (L_X + c_X + 2 pi T_w) in place of the bracket's
     first factor: the only w-dependent slack left is the one rounding of
-    fl(w (n - 1)). L_X = K_B + ceil(K_Z / K_B) + K_BN + ceil(K_N / K_BN) + 6
-    for the plane's ``counts = (K_Z, K_N)`` (:func:`xa_counts`; K_B = 256,
-    K_BN = 128, the block sizes), c_X = ``constant``, T_w = max |w (n - 1)|
-    in turns over the plane's samples at the pixel, U = (16 L + 16) 2^-1074
-    for the plane's L kept samples (at most 16 products in the path of each
-    sample's term to a part, and the write's), the rest as in
-    :func:`ir_bound`."""
+    fl(w (n - 1)). L_X = K_B + ceil(K_Z / K_B) + g (K_BN + ceil(K_N / K_BN))
+    + 6 for the plane's ``counts = (K_Z, K_N)`` (:func:`xa_counts`;
+    K_B = 256, K_BN = 128, the block sizes), with g = min(1 + 2 pi T_w,
+    sqrt(2)) at the pixel (DESIGN 2.3, erratum E1: the N part sums the
+    rotated values zx = x cos e + y sin e and zy = y cos e - x sin e, whose
+    |zx| + |zy| reaches g (|x| + |y|), so its slots' terms sum to at most
+    g A_p, not A_p), c_X = ``constant``, T_w = max |w (n - 1)| in turns over
+    the plane's samples at the pixel, U = (16 L + 16) 2^-1074 for the plane's
+    L kept samples (at most 16 products in the path of each sample's term to
+    a part, and the write's), the rest as in :func:`ir_bound`."""
     part = np.dtype(dtype).type(0).real.dtype
     eps_out, tiny_out = np.finfo(part).eps / 2, float(np.finfo(part).smallest_subnormal)
     prior_re, prior_im = (np.abs(x).astype(np.float64) for x in _parts(prior))
@@ -239,14 +243,16 @@ def xa_bound(
     k_z, k_n = (np.asarray(c, np.int64) for c in counts)
     for plane in np.flatnonzero(oracle.L):
         a_time, a_chan = divmod(int(plane), m_chan)
+        t_w = oracle.T_w[plane]
+        # the N part's growth under the w rotation (erratum E1); fl(sqrt 2)
+        # is above sqrt 2
+        g = np.minimum(1 + 2 * np.pi * t_w, np.sqrt(2.0))
         l_x = (
             twin.K_B
             + -(-k_z[plane] // twin.K_B)
-            + twin.K_BN
-            + -(-k_n[plane] // twin.K_BN)
+            + g * (twin.K_BN + -(-k_n[plane] // twin.K_BN))
             + 6
         )
-        t_w = oracle.T_w[plane]
         if kernel_n_minus_one:
             slack = l_x + constant + 2 * np.pi * t_w
         else:
