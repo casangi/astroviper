@@ -55,8 +55,9 @@ the rows in [0, 1]: the last rows, in whole 4-row tiles, run on the CPU
 meanwhile, by IR with the whole call's tiling; ``"auto"`` shares when the
 CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
 [0.2, 0.9] and each part takes at least 0.2 s, the rates being the GPU's
-estimate and the fast imager's ``RATES`` per core, both scaled by the walls
-of the last shared call), ``_fail_plane`` (k: the k-th plane with samples, 1 the first,
+estimate and the fast imager's one-thread ``RATES`` times min(T, the
+process's logical CPUs), both scaled by the walls of the last shared call),
+``_fail_plane`` (k: the k-th plane with samples, 1 the first,
 fails at its first launch), ``_cpu_isa`` (``"best"`` or ``"generic"``: the
 instruction set of the CPU routes and share), ``_block`` (samples per launch)
 and ``_band_rows`` (image rows per pixel band, a multiple of 4).
@@ -65,9 +66,12 @@ Paths (the trace line of each call, ``report_path("dft_image", path, ...)``)
 -------------------------------------------------------------------------
 ``"gpu"``
     The GPU ran the call (with ``mode``, ``variant``, ``samples``, ``pixels``,
-    ``planes``, ``chains``, ``bands``, ``launches``, ``init_s``,
-    ``device_s``, ``host_s``, ``cpu_rows``, ``cpu_s``, ``cpu_path``: the
-    path of its CPU band, or None without one, and ``device_bytes``).
+    ``planes``, ``chains``, ``bands``, ``launches``, ``init_s``: the seconds
+    the call spent on first use, opening the device (CuPy's import and the
+    CUDA context, the process's first GPU call) and compiling or loading its
+    kernels, about 0 for a later call, ``device_s``, ``host_s``,
+    ``cpu_rows``, ``cpu_s``, ``cpu_path``: the path of its CPU band, or None
+    without one, and ``device_bytes``).
 ``"routed"``
     IR ran it on the CPU, ``reason`` ``"floor"``, ``"fill"``, ``"fit"``,
     ``"device_busy"`` (another call held the device: ``_runtime.claim``) or
@@ -82,7 +86,8 @@ Paths (the trace line of each call, ``report_path("dft_image", path, ...)``)
     overflow a sum), and its conversions, results and exceptions are the
     reference's.
 
-Memory. Host: the plane's sums (16 bytes a chain and pixel), the geometry
+Memory. Host: the plane's sums (8 bytes a chain and pixel per part: 16 for a
+complex image, 8 for a real one and the uv sampling), the geometry
 (n and n - 1, 16 bytes a pixel, formed with 24 at most), the fast imager's
 stored samples, and per pixel band its pixel list and the write's
 temporaries (12 bytes a band pixel). Device (``_Run.need``, checked before
@@ -510,8 +515,9 @@ def _shape_bound(entry, args, kwargs):
 
 
 class _Call:
-    """A call that the fast imager takes: its arguments by name, and the
-    reference's geometry of its image (:func:`_geometry`, formed once)."""
+    """A call that the fast imager takes: its arguments by name, the
+    reference's geometry of its image (:func:`_geometry`) and its dominant w
+    path (:func:`_dominant_code`), each formed once."""
 
     def __init__(self, entry, values):
         self.entry, self.values = entry, values
@@ -529,13 +535,19 @@ class _Call:
 
     @property
     def threads(self):
+        """The call's thread count; T <= 0 (the reference's
+        ``hardware_concurrency()``) counts as :func:`_cpus`."""
         value = self.values["processing_function_threads"]
         threads = int(value) if isinstance(value, bool) else int(_index(value))
-        return threads if threads > 0 else max(os.cpu_count() or 1, 1)
+        return threads if threads > 0 else _cpus()
 
     @functools.cached_property
     def geometry(self):
         return _geometry(self.values["l"], self.values["m"])
+
+    @functools.cached_property
+    def code(self):
+        return _dominant_code(self, self.geometry[2])
 
 
 def _index(value):
@@ -585,7 +597,7 @@ def _dominant_code(call, tile_max):
     frequency = np.asarray(call["frequency_coord"])
     scale = float(np.max(np.abs(frequency), initial=0.0)) / _SPEED_OF_LIGHT
     largest = float(np.max(tile_max, initial=0.0))
-    with np.errstate(invalid="ignore", over="ignore"):
+    with np.errstate(all="ignore"):  # the caller's error state is not IR's
         small = np.abs(_TWO_PI * w * scale) * largest <= _TILE_TEST
     return 1 if 2 * int(np.count_nonzero(small & (w != 0.0))) >= w.size - zero else 2
 
@@ -598,9 +610,18 @@ def _positive(value):
     return value if math.isfinite(value) and value > 0.0 else None
 
 
+def _cpus():
+    """The logical CPUs this process may run on: its CPU affinity set (a Dask
+    worker's or a container's CPU set, not the machine's), at least 1."""
+    try:
+        return max(len(os.sched_getaffinity(0)), 1)
+    except (AttributeError, OSError):  # a platform without affinity sets
+        return max(os.cpu_count() or 1, 1)
+
+
 def _cpu_rates(fast, entry):
-    """IR's rates per core (terms/s) of ``entry`` by path (0, 1, 2): the fast
-    imager's ``RATES["I"][entry]`` where it has a finite value > 0, else
+    """IR's rates of one thread (terms/s) of ``entry`` by path (0, 1, 2): the
+    fast imager's ``RATES["I"][entry]`` where it has a finite value > 0, else
     :data:`_CPU_RATE`'s, value by value."""
     rates = getattr(fast, "RATES", None)
     rates = rates.get(_IR) if isinstance(rates, dict) else None
@@ -613,9 +634,11 @@ def _cpu_rates(fast, entry):
 
 def _rates(fast, call, code):
     """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimated rate on the call's
-    pixels and dominant path, and IR's at the call's threads (min(T, cores))."""
+    pixels and dominant path, and IR's one-thread rate times min(T, the
+    process's logical CPUs, :func:`_cpus`): a linear model, whose bias at
+    many threads (they scale less than T) :data:`_FILL_FACTOR` absorbs."""
     pixels = call.shape[3] * call.shape[4]
-    threads = min(call.threads, os.cpu_count() or 1)
+    threads = min(call.threads, _cpus())
     return (
         _gpu_rate(call.entry, code, pixels),
         _cpu_rates(fast, call.entry)[code] * threads,
@@ -642,8 +665,7 @@ def _route(fast, call, info, options):
     if max(n_l, n_m) > _INT_MAX:
         return FIT
     if options.min_size:
-        code = _dominant_code(call, call.geometry[2])
-        gpu, cpu = _seconds(call, samples, _rates(fast, call, code))
+        gpu, cpu = _seconds(call, samples, _rates(fast, call, call.code))
         if gpu > _FILL_FACTOR * cpu:
             return FILL
     return None
@@ -752,13 +774,24 @@ def _call(entry, options, args, kwargs):
     call = _named(entry, args, kwargs)
     reason = _route(fast, call, info, options)
     if reason is None:
+        t0 = time.perf_counter()
         device = _runtime.require_device()
-        with _runtime.claim(device, KERNEL) as held:
-            reason = (
-                _gpu(device, fast, call, info, options, args, kwargs)
-                if held
-                else _runtime.DEVICE_BUSY
-            )
+        open_s = time.perf_counter() - t0  # the process's first call opens it
+        try:
+            with _runtime.claim(device, KERNEL) as held:
+                reason = (
+                    _gpu(device, fast, call, info, options, args, kwargs, open_s)
+                    if held
+                    else _runtime.DEVICE_BUSY
+                )
+        except BaseException as e:
+            # A kept exception must not keep the call's buffers: the frames
+            # below this one, _gpu's included (its run, with the device's l
+            # and m, the stored samples and the CPU band), which _gpu cannot
+            # clear while it runs, and this frame's call (its geometry).
+            _runtime.clear_frames(e)
+            call = None
+            raise
     if reason is not None:
         return _cpu(fast, entry, options, reason, args, kwargs)
     return None
@@ -794,16 +827,19 @@ def _geometry(l, m):
     """``(n, n - 1, tile_max)`` as the reference forms them: per pixel
     r2 = l l + m m, n = sqrt(1 - r2), n - 1 = -r2 / (1 + n) (``direction_n``),
     and per reference tile (4 rows x ceil(n_m / ceil(n_m / 64)) columns, in
-    row-tile, column-tile order) the max |n - 1| (exact in any order)."""
+    row-tile, column-tile order) the max |n - 1| (exact in any order). Under
+    no NumPy error state but its own (IEEE's results, as IR's C++ forms
+    them, whatever the caller's ``np.errstate``)."""
     l = np.array(l, np.float64)
     m = np.array(m, np.float64)
-    r2 = (l * l)[:, None] + (m * m)[None, :]
-    n = np.subtract(1.0, r2)
-    np.sqrt(n, out=n)
-    one_plus_n = np.add(1.0, n)
-    nm1 = np.negative(r2, out=r2)  # in place: three arrays of 8 bytes a pixel at most
-    np.divide(nm1, one_plus_n, out=nm1)
-    del one_plus_n
+    with np.errstate(all="ignore"):
+        r2 = (l * l)[:, None] + (m * m)[None, :]
+        n = np.subtract(1.0, r2)
+        np.sqrt(n, out=n)
+        one_plus_n = np.add(1.0, n)
+        nm1 = np.negative(r2, out=r2)  # in place: 3 arrays of 8 bytes a pixel at most
+        np.divide(nm1, one_plus_n, out=nm1)
+        del one_plus_n
     n_ct, tc = _column_tiles(m.size)
     n_rt = -(-l.size // 4)
     padded = np.zeros((4 * n_rt, n_ct * tc))
@@ -885,19 +921,27 @@ def _capability(device):
     return str(device.cp.cuda.Device(device.id).compute_capability)
 
 
-def _variant(device, call, options, code, band_pixels):
-    """``(VAR, EMU)``: forced by ``_variant``, else G2 (G1 below two warps a
-    multiprocessor) and the EMU mask of the dominant path on devices whose FP64
-    rate is a small fraction of their FP32 rate (:data:`_AUTO_EMU`)."""
-    var = options.var
-    if var is None:
-        var = 1 if band_pixels < 64 * device.sm_count else 2
-    emu = options.emu
-    if emu is None:
-        emu = 0
-        if not call.uv and _capability(device) not in _FULL_RATE_FP64:
-            emu = _AUTO_EMU[code][band_pixels >= 1 << 16]
+def _auto_variant(device, uv, code, band_pixels):
+    """The ``(VAR, EMU)`` of the "auto" variant for a call of the uv sampling
+    (``uv``) or an image whose dominant path is ``code`` and whose bands have
+    ``band_pixels`` pixels: G2 (G1 below two warps a multiprocessor) and the
+    EMU mask of the dominant path on devices whose FP64 rate is a small
+    fraction of their FP32 rate (:data:`_AUTO_EMU`)."""
+    var = 1 if band_pixels < 64 * device.sm_count else 2
+    emu = 0
+    if not uv and _capability(device) not in _FULL_RATE_FP64:
+        emu = _AUTO_EMU[code][band_pixels >= 1 << 16]
     return var, emu
+
+
+def _variant(device, call, options, code, band_pixels):
+    """``(VAR, EMU)``: each forced by ``_variant``, else "auto"'s
+    (:func:`_auto_variant`)."""
+    var, emu = _auto_variant(device, call.uv, code, band_pixels)
+    return (
+        var if options.var is None else options.var,
+        emu if options.emu is None else options.emu,
+    )
 
 
 class _DoesNotFit(Exception):
@@ -933,10 +977,11 @@ class _Run:
         self.stats = stats
         m_time, m_chan, self.m_pol, self.n_l, self.n_m = call.shape
         self.cplx, self.ncomp = _kinds(call)
+        self.parts = 2 if self.cplx else 1  # the sums' parts: (re, im), or re
         self.samples = int(info["samples"])
         self.n_pol = call["weight"].shape[3]
         self.n, self.nm1, self.tile_max = call.geometry
-        self.code = _dominant_code(call, self.tile_max)
+        self.code = call.code
         self.rates = _rates(fast, call, self.code)  # the estimates, uncalibrated
         self.r_gpu = _share_rows(
             options.share,
@@ -967,7 +1012,7 @@ class _Run:
             chains=[],
             bands=len(self.bands),
             launches=0,
-            init_s=device.init_s,
+            init_s=0.0,  # _gpu's: the call's own first use of the device
             device_s=0.0,
             host_s=0.0,
             cpu_rows=self.n_l - self.r_gpu,
@@ -988,20 +1033,29 @@ class _Run:
         return max(1, min(_BLOCK_MAX, target, phasors))
 
     def need(self):
-        """The device bytes of the call's largest band (pixel list, sums of
-        every chain, its tiles), the sample chunk and the block phasors."""
+        """The device bytes of the call: the most that one of its bands
+        holds (:meth:`_band_need`; a band's buffers are released before the
+        next band's). Each band has its own launch block (:meth:`_block`:
+        the fewer its pixels, the more samples), so a short last band can
+        hold more than the largest band."""
         if not self.bands:
             return 0
-        r0, r1 = max(self.bands, key=lambda b: b[1] - b[0])
+        sizes = {r1 - r0: (r0, r1) for r0, r1 in self.bands}  # every band size once
+        return max(self._band_need(r0, r1) for r0, r1 in sizes.values())
+
+    def _band_need(self, r0, r1):
+        """The device bytes while the band of rows [r0, r1) runs: its pixel
+        list, the sums of every chain and its tiles, ``l`` and ``m``, the
+        sample chunk and the phasors and path bytes of the band's block."""
         pixels, rows = (r1 - r0) * self.n_m, r1 - r0
         tiles = -(-rows // 4) * _column_tiles(self.n_m)[0]
         chunk = min(self.samples, _CHUNK)
         block = min(self._block(r0, r1), chunk) or 1
-        chains = self.n_pol
+        chains, part_bytes = self.n_pol, 8 * self.parts  # a chain's sums: per pixel
         return _rounded(
             *(4 * pixels,) * 3,
             8 * pixels,
-            *(16 * min(chains - g, 4) * pixels for g in range(0, chains, 4)),
+            *(part_bytes * min(chains - g, 4) * pixels for g in range(0, chains, 4)),
             8 * tiles,
             8 * self.n_l,
             8 * self.n_m,
@@ -1058,7 +1112,10 @@ class _Run:
             if self.bands:  # else the CPU band has every row
                 sums = None
                 if chains:
-                    sums = self._plane(position, smp[k0:k1], values[k0:k1][:, chains])
+                    plane_values = values[k0:k1]  # a view of the stored values
+                    if chains != list(range(self.n_pol)):
+                        plane_values = plane_values[:, chains]  # the chains' only
+                    sums = self._plane(position, smp[k0:k1], plane_values)
                 t0 = time.perf_counter()
                 a_time, a_chan = divmod(plane, m_chan)
                 _write(
@@ -1074,7 +1131,8 @@ class _Run:
             self.stats["planes"] = position
 
     def _plane(self, position, smp, values):
-        """The sums (n_chains, 2, r_gpu, n_m) of one plane on the device.
+        """The sums (n_chains, parts, r_gpu, n_m) of one plane on the device:
+        (re, im) for a complex image, re for a real one and the uv sampling.
 
         A band's buffers are released before the next band's are allocated,
         and an upload chunk's before the next chunk's, so that the pool holds
@@ -1083,7 +1141,7 @@ class _Run:
         cp, f = self.cp, self.functions
         n_chains, n_s = values.shape[1], smp.shape[0]
         groups = [list(range(g, min(g + 4, n_chains))) for g in range(0, n_chains, 4)]
-        sums = np.zeros((n_chains, 2, self.r_gpu, self.n_m))
+        sums = np.zeros((n_chains, self.parts, self.r_gpu, self.n_m))
         axis, paths = f[f"dft_image_axis<{self.var}>"], f["dft_image_paths"]
         image_names = _image_names(self.cplx, self.ncomp, self.var, self.emu)
         n_ct = _column_tiles(self.n_m)[0]
@@ -1099,7 +1157,7 @@ class _Run:
             d_tiles = cp.asarray(
                 np.ascontiguousarray(self.tile_max[r0 // 4 : -(-r1 // 4)])
             )
-            accs = [cp.zeros((n_px, len(g), 2)) for g in groups]
+            accs = [cp.zeros((n_px, len(g), self.parts)) for g in groups]
             # no launch has more samples than an upload chunk of the plane
             block = min(self._block(r0, r1), n_s, _CHUNK)
             d_ru = cp.empty((block, n_lb, 2))
@@ -1152,9 +1210,9 @@ class _Run:
             while not done.done:
                 time.sleep(0.002)  # a blocking synchronize would spin a core
             for g, acc in zip(groups, accs, strict=True):
-                host = acc.get()  # (n_px, len(g), 2)
+                host = acc.get()  # (n_px, len(g), parts)
                 for h, chain in enumerate(g):
-                    for part in (0, 1):
+                    for part in range(self.parts):
                         sums[chain, part, pix[0], pix[1]] = host[:, h, part]
                 del host
             # every reference to the band's buffers, the loop variables included
@@ -1178,9 +1236,10 @@ def _write(target, pol_map, chain_of, sums, n, band_rows):
     arithmetic with the pixel first; acc = +0 for a polarization without a
     chain (n +0 = +0). Band by band of ``band_rows`` rows, so that its
     temporaries are 12 bytes a band pixel; each pixel still takes the
-    polarizations in order."""
+    polarizations in order. Under no NumPy error state but its own (IR's C++
+    reads none: the caller's ``np.errstate`` raises nothing here)."""
     rows = n.shape[0]
-    with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(all="ignore"):
         for r0 in range(0, rows, band_rows):
             r1 = min(rows, r0 + band_rows)
             for p, q in enumerate(pol_map):
@@ -1195,12 +1254,15 @@ def _write(target, pol_map, chain_of, sums, n, band_rows):
                         part += term.astype(part.dtype, copy=False)
 
 
-def _gpu(device, fast, call, info, options, args, kwargs):
+def _gpu(device, fast, call, info, options, args, kwargs, open_s=0.0):
     """Run the call on the GPU, holding the device: None, or the reason the
     CPU runs it, nothing written: ``"fit"`` when it does not fit the device
     memory it may use, ``"resources"`` when the fast imager declines to store
     its samples (``_pack`` returns None: an allocation failed after
-    ``decide`` took the call)."""
+    ``decide`` took the call). ``open_s``: the seconds the call took to open
+    the device (:func:`_runtime.require_device`; about 0 but for the
+    process's first GPU call), its trace's ``init_s`` with its kernels'
+    compile or load."""
     stats = {}
     cp = device.cp
     run = None
@@ -1242,7 +1304,7 @@ def _gpu(device, fast, call, info, options, args, kwargs):
     finally:
         device.pool.free_all_blocks()
         if report:
-            stats["init_s"] = stats.get("init_s", 0.0) + stats.pop("module_s", 0.0)
+            stats["init_s"] = open_s + stats.pop("module_s", 0.0)
             report_path(KERNEL, GPU, **stats)
     return None
 
@@ -1391,10 +1453,20 @@ def _paths(entry, *args, **kwargs):
         return out.get()[: w.size]
 
 
+#: The band pixels of the calls whose kernels :func:`prewarm_call` compiles
+#: without running one: the memo's 160 x 160 cell (one band).
+_PREWARM_PIXELS = 160 * 160
+
+
 def prewarm_call():
     """Compile and run the GPU path once (GPU-module prewarm): a 64 x 64,
     two-plane, true-w call of each entry, for every image dtype, through the
-    entries with ``gpu_min_size=0``. Needs the fast imager."""
+    entries with ``gpu_min_size=0``; then compile, without running them, the
+    kernels that "auto" chooses (:func:`_auto_variant`) for a call of the
+    memo's size (``_PREWARM_PIXELS``) of each image kind (complex, real, the
+    uv sampling) and dominant path (w = 0, small-angle, full phase), which the
+    64 x 64 calls (G1 below two warps a multiprocessor) do not ask for. Needs
+    the fast imager."""
     fast = _fast()
     _check_mode(fast)
     rng = np.random.default_rng(0)
@@ -1432,3 +1504,11 @@ def prewarm_call():
             if entry != "dft_image":
                 del values["vis_data"]
             function(**values)
+    device = _runtime.require_device()
+    with device.lock, device.cp.cuda.Device(device.id):
+        for cplx, ncomp in ((True, 2), (False, 2), (False, 1)):
+            for code in (0, 1, 2):
+                var, emu = _auto_variant(device, ncomp == 1, code, _PREWARM_PIXELS)
+                device.module(
+                    "dft_image", _names(cplx, ncomp, var, emu), prelude=_PRELUDE
+                )

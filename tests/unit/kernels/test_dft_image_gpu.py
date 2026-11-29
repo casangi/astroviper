@@ -24,13 +24,20 @@ exceptions for every call that the shared predicate
   files; ``--fmad=false``. The PTX of every kernel the module compiles
   passes the audit at compute_75, 86, 100 and 120, and so does every
   instance that ``prewarm_call()`` asks of the device.
-* **C1** (GD 8, required: these tests fail, not skip, without the built fast
-  imager). The oracle of every bitwise comparison below (tests 3, 4, 6 and
-  7) is the fast imager's engine IR, ``_image(entry, engine="I",
-  isa=...)`` (the call as ``bind(entry, isa=...)`` runs it, with engine IR
-  whatever the grid's fold: ``bind`` takes engine XA on folding grids, and
-  the GPU writes IR's bytes on every call, U-I2 (b)) at ``"best"`` and,
-  where that is AVX2, ``"generic"``, both checked equal to
+* **C1** (GD 8, required where the fast imager is built: a build without
+  it, where ``dft_image=gpu`` cannot run at all (P22, the subprocess test
+  below), skips these tests as #461's tests skip a module that is not built
+  (a ``ModuleNotFoundError`` naming its extension, which the package raises
+  since L9's ``f149eb43``; a fresh interpreter that blocks the extension
+  checks the skip and the stand-in); any other import error fails them, and
+  ``test_binary_isa`` fails a build without the module where fast kernels
+  are expected, as in the lane gate). The oracle of every bitwise
+  comparison below (tests 3, 4, 6 and 7) is the fast imager's engine IR,
+  ``_image(entry, engine="I", isa=...)`` (the call as ``bind(entry,
+  isa=...)`` runs it, with engine IR whatever the grid's fold: ``bind``
+  takes engine XA on folding grids above its sample floor, and the GPU
+  writes IR's bytes on every call, U-I2 (b)) at ``"best"`` and, where that
+  is AVX2, ``"generic"``, both checked equal to
   ``ir_twin(small_angle="P")``; on the shared corpus and every decline
   (test 5; n_m = 0 in a fresh interpreter) ``decide(engine="I")``'s path is
   the path of fast's engine IR (of its own call, for a decline), the public
@@ -62,7 +69,8 @@ exceptions for every call that the shared predicate
   reference survives (the 13 of its ``test_binding_validation`` among them)
   is traced ``declined`` with the predicate's reason and gives the
   reference's exception (type and message) or bytes, without a device claim
-  or ``_pack``; n_m = 0 (the reference's SIGFPE) only in a fresh interpreter
+  or ``_pack``; n_m = 0 (the reference dies of SIGFPE on it before main's
+  #479, the fix of #473) only in a fresh interpreter
   with the reference replaced by a recorder.
 * **Routes** (GD 6): the thread counts {1, 3, 0, -1, True, numpy 3} change
   no byte; the floors of the shape bound and of the terms and the fill rule
@@ -72,9 +80,10 @@ exceptions for every call that the shared predicate
   the reference when IR declines too); a stub ``decide`` that declines runs
   the reference and never touches the device. Each routed call has IR's
   bytes; there is no ``cpu_engine`` route.
-* **Rates and sharing** (GD 7, v1.1): IR's rates per core are the fast
-  imager's ``RATES`` value by value (else the module's table), at the call's
-  threads, in the fill rule and the share; forced GPU fractions {one tile,
+* **Rates and sharing** (GD 7, v1.1): IR's one-thread rates are the fast
+  imager's ``RATES`` value by value (else the module's table), times the
+  call's threads (at most the logical CPUs of the process's affinity set),
+  in the fill rule and the share; forced GPU fractions {one tile,
   0, 0.3, 0.5, all but the last tile, 1} on four cases (33 rows, a
   non-injective map, planes, 13 rows: a band of only the last row) run the
   CPU band through ``_image_part(rows=(r_s, n_l), write_normalization=False,
@@ -103,11 +112,14 @@ The ``fast`` fixture is the built ``astroviper._kernels.fast.dft_image``
 :class:`TwinFast` stands in for it (its ``decide`` the shared predicate, its
 ``_pack`` the twin's ``collect_samples``, its ``_image_part`` the twin in
 mode P; the fresh interpreters register it under the module's name), and
-every C1 comparison fails; two tests of the stand-in's own call records run
-only then.
+every C1 comparison skips; two tests of the stand-in's own call records run
+only then, against the twin's bytes (C-I3). A fresh interpreter whose finder
+blocks the extension runs those two, a C1 test and a Dask test, and checks
+that the first pass and the others skip.
 """
 
 import contextlib
+import gc
 import importlib
 import importlib.resources
 import inspect
@@ -121,6 +133,7 @@ import threading
 import time
 import tracemalloc
 import types
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -205,10 +218,27 @@ class TwinFast:
         return "I"
 
 
+def _not_built(error):
+    """Whether ``error``, raised by importing the fast imager, says that it is
+    not built: a ``ModuleNotFoundError`` naming its extension (which the
+    package's import raises since L9's ``f149eb43``) or the package itself.
+    Any other import error, a dependency's of a built package included, is a
+    failure."""
+    return isinstance(error, ModuleNotFoundError) and error.name in (
+        gpu._FAST,
+        gpu._FAST_EXT,
+    )
+
+
 def _real_fast():
+    """The built fast imager, or None where it is not built (:func:`_not_built`)."""
+    # params: fail instead of None under --kernels-expect-fast
+    # (conftest.OPTIONS["expect_fast"]) at the merge
     try:
         return importlib.import_module(gpu._FAST)
-    except ImportError:
+    except ModuleNotFoundError as e:
+        if not _not_built(e):
+            raise
         return None
 
 
@@ -258,10 +288,25 @@ def _copies(call):
     )
 
 
+#: The skip of C1 in a build without the fast imager.
+NOT_BUILT = f"C1 needs the fast DFT imager, {gpu._FAST_EXT}: not built"
+
+
 def _built_fast():
-    """The built fast imager, which C1 needs: its ``ImportError`` fails the
-    test (no skip) when the module is missing."""
-    return importlib.import_module(gpu._FAST)
+    """The built fast imager, which C1 needs. A build without it (no fast
+    kernels: ``dft_image=gpu`` cannot run there, P22) skips the test, as
+    #461's tests skip a module that is not built (a ``ModuleNotFoundError``
+    naming it, :func:`_not_built`); any other import error fails it, and
+    ``test_binary_isa`` fails a build that lacks the module where fast
+    kernels are expected (the lane gate's ``ASTROVIPER_EXPECT_FAST_KERNELS``).
+    ``test_without_the_fast_imager_c1_skips_and_the_stand_in_runs`` checks the
+    skip."""
+    # params: fail instead of skip under --kernels-expect-fast
+    # (conftest.OPTIONS["expect_fast"]) at the merge
+    fast = _real_fast()
+    if fast is None:
+        pytest.skip(NOT_BUILT)
+    return fast
 
 
 def _c1_isas(fast):
@@ -295,15 +340,21 @@ def _fast_run(call, isa):
     return copies.values["image"], copies.values["normalization"], paths
 
 
+def _twin(call):
+    """The image and normalization of ``call`` by ``ir_twin(small_angle="P")``,
+    on copies: IR's bytes (C-I3), the oracle of the stand-in's tests."""
+    copies = _copies(call)
+    copies.run(lambda *a, **k: twin.ir_twin(call.entry, *a, small_angle="P", **k))
+    return copies.values["image"], copies.values["normalization"]
+
+
 def _expected(call):
     """The oracle of ``call``, on copies: **C1** (GD 8), the image and
     normalization of the built fast imager's engine IR (:func:`_engine_i`,
     as ``bind(entry, isa=...)`` runs the call with engine IR), the same
     bytes at each ISA of :func:`_c1_isas` and the same as
     ``ir_twin(small_angle="P")``'s (C-I3)."""
-    copies = _copies(call)
-    copies.run(lambda *a, **k: twin.ir_twin(call.entry, *a, small_angle="P", **k))
-    want = copies.values["image"], copies.values["normalization"]
+    want = _twin(call)
     isas = _c1_isas(_built_fast())
     runs = [_fast_run(call, isa) for isa in isas]
     for isa, (image, normalization, paths) in zip(isas, runs, strict=True):
@@ -544,8 +595,29 @@ def test_the_kernel_source_keeps_the_rules_of_the_exact_kernels():
     assert gpu._PRELUDE == ptx_audit.DFT_PRELUDES
 
 
+#: PP §2.4 rule 1's reads of the environment in any spelling: the os
+#: module's mapping by any name (its attribute, or the bare name that
+#: ``from os import`` binds, with ``.get`` or ``[...]``), its bytes twin, and
+#: the get, set (monkeypatch's included), unset and put functions; the
+#: pattern is split so that this file names none of them.
+BANNED = re.compile(
+    r"\b" + "env" + r"ironb?\b|" + "get" + "env|" + "set" + "env|put" + "env"
+)
+
+
 def test_no_environment_read_in_the_new_files():
-    banned = ("os." + "environ", "get" + "env", "set" + "env", "put" + "env")
+    forms = ("os.", "from os import ", "", "monkeypatch.set", "os.get", "os.put")
+    names = (
+        "env" + "iron",
+        "env" + "iron",
+        "env" + "iron.get('X')",
+        "env",
+        "env",
+        "env",
+    )
+    for form, name in zip(forms, names, strict=True):
+        assert BANNED.search(form + name), form + name
+    assert not BANNED.search("check_environment(), no environment read")
     files = [
         Path(gpu.__file__),
         Path(str(CUDA.joinpath("dft_image.cu"))),
@@ -554,8 +626,7 @@ def test_no_environment_read_in_the_new_files():
     ]
     for path in files:
         text = path.read_text(encoding="utf-8")
-        for name in banned:
-            assert name not in text, (path.name, name)
+        assert BANNED.findall(text) == [], path.name
 
 
 def _audited():
@@ -584,6 +655,7 @@ def test_the_kernels_pass_the_ptx_audit(arch):
 def prewarm_instances(device):
     """Every ``(source, kernels, prelude)`` that ``prewarm_call()`` asks of
     the device (through the built fast imager, as a process prewarms)."""
+    _built_fast()
     asked = []
     module = type(device).module
 
@@ -611,6 +683,62 @@ def test_every_prewarm_call_instance_passes_the_ptx_audit(prewarm_instances, arc
     assert set(names) <= set(_audited())
     ptx = ptx_audit.module_ptx("dft_image", tuple(names), arch, ptx_audit.DFT_PRELUDES)
     assert ptx_audit.violations(ptx, cvt=()) == []
+
+
+#: Calls of the memo's size (160 x 160 pixels, one band) of each image kind
+#: and dominant path: ``name -> (entry, dtype, w kind)``.
+MEMO_SIZE = {
+    f"{kind}_{w}": (entry, dtype, w)
+    for kind, entry, dtype in (
+        ("complex64", "dft_image", "complex64"),
+        ("float32", "dft_image", "float32"),
+        ("uv_float32", "dft_image_uv_sampling", "float32"),
+    )
+    for w in ("zero", "small", "large")
+}
+
+
+@pytest.mark.parametrize("name", list(MEMO_SIZE))
+def test_prewarm_compiled_the_kernels_of_a_memo_size_call(
+    device, fast, prewarm_instances, monkeypatch, name
+):
+    """A 160 x 160 call (the memo's cell: G2 where its band has two warps a
+    multiprocessor, and "auto"'s EMU mask of its dominant path) of each
+    image kind and dominant path asks the device for no kernel that
+    ``prewarm_call()`` did not compile (review round 2, R3: it compiled the
+    64 x 64 calls' kernels only, G1 there)."""
+    entry, dtype, w = MEMO_SIZE[name]
+    call = cases.synth(
+        entry=entry,
+        dtype=dtype,
+        n_l=160,
+        n_m=160,
+        cell=1.0e-5,
+        n_time=2,
+        n_baseline=5,
+        n_pol=1,
+        w=w,
+        seed=20261128,
+    )
+    prewarmed = {e for _, expressions, _ in prewarm_instances for e in expressions}
+    asked, runs = [], []
+    module, prepare = type(device).module, gpu._Run.prepare
+
+    def recorded(self, source, expressions, *args, **kwargs):
+        asked.extend(expressions)
+        return module(self, source, expressions, *args, **kwargs)
+
+    def keep(self):
+        runs.append(self)
+        return prepare(self)
+
+    monkeypatch.setattr(type(device), "module", recorded)
+    monkeypatch.setattr(gpu._Run, "prepare", keep)
+    call.run(gpu.bind(entry, gpu_min_size=0))
+    (run,) = runs
+    assert run.code == {"zero": 0, "small": 1, "large": 2}[w]
+    assert run.bands == [(0, 160)]
+    assert asked and set(asked) <= prewarmed, sorted(set(asked) - prewarmed)
 
 
 # ---------------------------------------------------------------------------------------------- bitwise
@@ -681,6 +809,87 @@ def test_a_memo_shaped_call_is_ir_bit_for_bit(device, fast):
     assert (paths[1:] > 0).all()  # small-angle and full-phase terms
 
 
+# ---------------------------------------------------------------------------------------------- host arithmetic (NumPy)
+def _write_inputs(dtype):
+    """A target of 3 polarizations x 6 x 5 pixels of ``dtype`` with special
+    priors, a non-injective map with a polarization without a chain, and
+    sums whose n acc overflows, underflows and is subnormal in float32."""
+    rng = np.random.default_rng(20261122)
+    target = rng.standard_normal((3, 6, 5)).astype(dtype)
+    if target.dtype.kind == "c":
+        target += 1j * rng.standard_normal((3, 6, 5)).astype(dtype)
+    flat = target.reshape(-1)
+    flat[:6] = [np.nan, np.inf, -np.inf, -0.0, 1e-40, 3e38]
+    sums = rng.standard_normal((2, 2, 6, 5))
+    sums[0, 0, 0] = [1e300, -1e300, 1e-300, 5e-324, -0.0]
+    sums[1, 1, 1] = [3.5e38, 1e-46, -1e-45, 1e-39, 1e-310]
+    n = np.sqrt(1.0 - rng.uniform(0.0, 0.5, (6, 5)))
+    return target, [0, 2, 0, 1], [0, 1, -1, 0], sums, n
+
+
+def _host_inputs():
+    """Inputs of the GPU path's host part that raise under
+    ``np.errstate(all="raise")``: ``_geometry``'s subnormal squares,
+    ``_dominant_code``'s subnormal products and, at every image dtype,
+    ``_write``'s overflow, underflow and subnormals of the narrowing."""
+    l = np.array([1e-170, 0.25, -0.5, 5e-324])
+    m = np.array([-1e-170, 0.125, 0.0])
+    uvw = np.zeros((2, 3, 3))
+    uvw[..., 2] = 5e-324
+    call = gpu._Call("dft_image", {"uvw": uvw, "frequency_coord": np.array([1e9])})
+    writes = [
+        _write_inputs(t) for t in (np.complex64, np.complex128, np.float32, np.float64)
+    ]
+    return l, m, call, writes
+
+
+def _host_parts(inputs):
+    """The host part's results on :func:`_host_inputs` (copies of the targets)."""
+    l, m, call, writes = inputs
+    geometry = gpu._geometry(l, m)
+    code = gpu._dominant_code(call, geometry[2])
+    written = []
+    for target, pol_map, chain_of, sums, n in writes:
+        target = target.copy()
+        gpu._write(target, pol_map, chain_of, sums, n, 4)
+        written.append(target)
+    return (*geometry, np.array(code), *written)
+
+
+def test_the_host_part_ignores_the_callers_numpy_error_state():
+    """IR's C++ reads no NumPy error state, so neither does the GPU's host
+    part: under the caller's ``np.errstate(all="raise")`` it raises nothing
+    and gives the bytes it gives under ``all="ignore"``."""
+    inputs = _host_inputs()
+    with np.errstate(all="ignore"):
+        want = _host_parts(inputs)
+    with np.errstate(all="raise"):
+        got = _host_parts(inputs)
+    assert len(got) == len(want) == 8
+    for g, w in zip(got, want, strict=True):
+        assert g.dtype == w.dtype and np.array_equal(_bits(g), _bits(w))
+
+
+@pytest.mark.parametrize("gpu_min_size", (0, 1))
+def test_a_call_under_the_callers_errstate_raise_is_ir(
+    device, fast, monkeypatch, gpu_min_size
+):
+    """The corpus's subnormal values (whose terms underflow) under
+    ``np.errstate(all="raise")``: on the GPU (``gpu_min_size=0``, and 1, the
+    fill rule's estimates first, with no fill route) the call raises nothing
+    and has IR's bytes, IR's run outside the error state."""
+    call = cases.case("values_subnormal")
+    image, normalization = _expected(call)
+    if gpu_min_size:
+        _no_fill(monkeypatch)
+    reports = _traced(monkeypatch)
+    with np.errstate(all="raise"):
+        call.run(gpu.bind(call.entry, gpu_min_size=gpu_min_size))
+    assert [path for path, _ in reports] == ["gpu"]
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+
+
 # ---------------------------------------------------------------------------------------------- without fast
 NO_FAST = r"""
 import importlib.abc
@@ -744,6 +953,94 @@ def test_without_the_fast_imager_nothing_runs():
     ]
 
 
+#: Run in a fresh interpreter whose finder blocks the fast imager's extension
+#: as a build without it lacks it (``test_hogbom_fast``'s ``NotBuilt``):
+#: argv[1] the repository, argv[2] the source of :class:`TwinFast`, argv[3]
+#: :data:`FAST_SETUP`, argv[4] a scratch directory, argv[5:] pytest node ids
+#: of this file and the Dask file, run by ``pytest.main`` in the interpreter.
+WITHOUT_FAST = r"""
+import importlib.abc
+import json
+import sys
+
+import pytest
+
+EXT = "astroviper._kernels.fast.dft_image._dft_image_fast_ext"
+
+
+class NotBuilt(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == EXT:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+class Outcomes:
+    def __init__(self):
+        self.reports = {}
+
+    def pytest_runtest_logreport(self, report):
+        name = report.nodeid.rpartition("::")[2]
+        self.reports.setdefault(name, []).append([report.when, report.outcome])
+
+
+sys.meta_path.insert(0, NotBuilt())
+repository, twin_source, setup, scratch, *nodes = sys.argv[1:]
+outcomes = Outcomes()
+code = pytest.main(
+    ["-p", "no:cacheprovider", "-q", f"--basetemp={scratch}", "--rootdir", repository, *nodes],
+    plugins=[outcomes],
+)
+sys.argv = [sys.argv[0], repository, twin_source]
+namespace = {}
+exec(setup, namespace)
+result = {"code": int(code), "reports": outcomes.reports, "setup": namespace["FAST"]}
+print("RESULT", json.dumps(result))
+"""
+
+#: The tests that :data:`WITHOUT_FAST` runs, and their outcomes there: the
+#: stand-in's two call-record tests run, C1 and the Dask tests skip.
+WITHOUT_FAST_TESTS = {
+    "test_a_call_below_the_shape_bound_runs_ir_without_decide": "passed",
+    "test_a_call_below_the_floor_by_its_kept_samples_runs_ir": "passed",
+    "test_c1_gpu_and_fast_take_each_call_alike[complex64_mixed]": "skipped",
+    "test_the_fast_imagers_interface_as_built[planes_2x3]": "skipped",
+    "test_two_workers_of_two_threads_start_with_the_references_entries[threads]": (
+        "skipped"
+    ),
+}
+
+
+def test_without_the_fast_imager_c1_skips_and_the_stand_in_runs(run_python, tmp_path):
+    """A build without the fast imager (H1 of review round 2): in a fresh
+    interpreter whose finder blocks its extension, ``_built_fast()`` skips
+    C1 (and the Dask file's fixture its tests) and the ``fast`` fixture falls
+    back to :class:`TwinFast`, whose two call-record tests run and pass;
+    :data:`FAST_SETUP` registers the stand-in. Before L9's ``f149eb43`` the
+    package raised a plain ``ImportError`` there, and these tests errored."""
+    here = Path(__file__)
+    dask = here.with_name("test_dft_image_gpu_dask.py")
+    nodes = [f"{dask if 'workers' in t else here}::{t}" for t in WITHOUT_FAST_TESTS]
+    out = run_python(
+        "-W",
+        "ignore::DeprecationWarning",
+        "-c",
+        WITHOUT_FAST,
+        str(REPO),
+        inspect.getsource(TwinFast),
+        FAST_SETUP,
+        str(tmp_path / "inner"),
+        *nodes,
+    )
+    result = json.loads(out.rpartition("RESULT ")[2])
+    outcomes = {}
+    for name, reports in result["reports"].items():
+        bad = [outcome for _, outcome in reports if outcome != "passed"]
+        outcomes[name] = bad[0] if bad else "passed"
+    assert outcomes == WITHOUT_FAST_TESTS, result
+    assert result["code"] == 0 and result["setup"] == "stand-in"
+
+
 # ---------------------------------------------------------------------------------------------- options and routes
 @pytest.mark.parametrize(
     "options, error, text",
@@ -798,7 +1095,7 @@ def test_a_call_below_the_shape_bound_runs_ir_without_decide(fast, monkeypatch):
         pytest.skip("checks the calls of the stand-in")
     reports = _traced(monkeypatch)
     call = cases.case("complex128_mixed")
-    image, normalization = _expected(call)
+    image, normalization = _twin(call)  # the stand-in runs only without fast
     bound = 5 * 8 * 1 * 12 * 10  # n_time n_baseline n_chan n_l n_m
     call.run(gpu.bind(call.entry, gpu_min_size=bound + 1))
     assert [c[0] for c in fast.calls] == ["_image_part"]
@@ -900,7 +1197,8 @@ def _same(call, expected):
 
 # ---------------------------------------------------------------------------------------------- declines (GD 5)
 ERRORS = {"RuntimeError": RuntimeError, "TypeError": TypeError}
-#: The declines run in process (n_m = 0 kills the process in the reference).
+#: The declines run in process (n_m = 0, which kills the reference before main's #479,
+#: runs in a fresh interpreter).
 RUN_DECLINES = sorted(k for k, d in cases.DECLINES.items() if d.label != cases.CRASHES)
 #: The imager calls of the reference's ``test_binding_validation``
 #: (``test_direct_fourier_transform_cpp.py:427-470``), in its order.
@@ -971,6 +1269,7 @@ FAST_SETUP = r"""
 import importlib
 import sys
 import types
+import weakref
 
 sys.path.insert(0, sys.argv[1])
 import numpy as np
@@ -979,10 +1278,12 @@ from astroviper._kernels.gpu import dft_image as gpu
 from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import dft_image_twin as twin
 
-try:
+try:  # params: fail instead of the stand-in under --kernels-expect-fast at the merge
     importlib.import_module(gpu._FAST)
     FAST = "built"
-except ImportError:
+except ModuleNotFoundError as e:  # not built (another import error fails the test)
+    if e.name not in (gpu._FAST, gpu._FAST_EXT):
+        raise
     namespace = {"cases": cases, "twin": twin, "np": np}
     exec(sys.argv[2], namespace)
     standin = namespace["TwinFast"]()
@@ -1001,7 +1302,7 @@ import json
 called = []
 
 
-class Recorder:  # in place of the reference, which dies of SIGFPE on n_m = 0
+class Recorder:  # in place of the reference (SIGFPE on n_m = 0 before main's #479)
     def __getattr__(self, entry):
         return lambda *args, **kwargs: called.append(entry)
 
@@ -1066,14 +1367,15 @@ def test_n_m_zero_is_declined_and_the_reference_never_runs(run_python):
         ["dft_image"],
         0,
     ]
+    cases.check_subset(cases.decline("n_m_zero")[0], fast="declined", gpu="declined")
     # C1: the fast imager declines it too, by decide and by its own call
-    assert result["fast"] == "built", "C1 needs the built fast imager"
+    if result["fast"] != "built":
+        pytest.skip(NOT_BUILT)
     assert result["decide"] == ["declined", "empty", None]
     assert result["fast_calls"] and all(
         calls == [["declined"], ["dft_image"]]
         for calls in result["fast_calls"].values()
     )
-    cases.check_subset(cases.decline("n_m_zero")[0], fast="declined", gpu="declined")
 
 
 # ---------------------------------------------------------------------------------------------- C1 (GD 8)
@@ -1385,6 +1687,52 @@ def test_a_call_whose_pack_declines_runs_on_the_cpu(
     assert _same(call, expected)  # the normalization written once
 
 
+#: Each CPU route: its case, the bind options that take it, whether it needs
+#: the device, and a setup (monkeypatch, fast, call) of the route.
+CPU_ROUTES = {
+    "floor_shape": ("complex128_mixed", {"gpu_min_size": 5 * 8 * 12 * 10 + 1}, False),
+    "floor_terms": ("weights_nan_zero", {"gpu_min_size": "terms"}, False),
+    "fill": ("complex64_mixed", {"gpu_min_size": 1}, False),
+    "fit": ("planes_2x3", {"gpu_memory_limit": 1}, True),
+    "device_busy": ("pol6_repeated", {}, True),
+    "resources": ("planes_2x3", {}, True),
+}
+
+
+@pytest.mark.parametrize("isa", ("generic", "best"))
+@pytest.mark.parametrize("route", list(CPU_ROUTES))
+def test_every_cpu_route_runs_at_the_cpu_isa(request, fast, monkeypatch, route, isa):
+    """PP §2.2: ``_cpu_isa`` is the instruction set of the CPU routes as of
+    the share: each route's ``_image_part`` takes it, and the call has IR's
+    bytes (both ISAs give the same bits, so only the argument can tell)."""
+    name, options, needs_device = CPU_ROUTES[route]
+    call = cases.case(name)
+    if options.get("gpu_min_size") == "terms":
+        options = {"gpu_min_size": _kept(call) * 12 * 10 + 1}
+    held = contextlib.nullcontext()
+    if needs_device:
+        device = request.getfixturevalue("device")
+        held = _Held(device) if route == "device_busy" else held
+    expected = _expected(call)
+    if route == "resources":
+        monkeypatch.setattr(fast, "_pack", lambda *a, **k: None)
+    isas = []
+    image_part = fast._image_part
+
+    def spy(*args, **kwargs):
+        isas.append(kwargs.get("isa"))
+        return image_part(*args, **kwargs)
+
+    monkeypatch.setattr(fast, "_image_part", spy)
+    reports = _traced(monkeypatch)
+    with held:
+        call.run(gpu.bind(call.entry, **({"gpu_min_size": 0} | options), _cpu_isa=isa))
+    reason = {"floor_shape": "floor", "floor_terms": "floor"}.get(route, route)
+    assert reports == [("routed", {"reason": reason, "cpu_path": "I"})]
+    assert isas == [isa]
+    assert _same(call, expected)
+
+
 def test_the_routes_are_the_designs():
     """U-I2 (b): the CPU routes and the decision run engine IR; there is no
     ``cpu_engine`` route."""
@@ -1422,20 +1770,29 @@ _IR_RATE = gpu._CPU_RATE["dft_image"]
     ],
 )
 def test_irs_rates_are_the_fast_imagers_where_it_has_them(rates, want):
-    """``RATES = {"I": {entry: (path 0, path 1, path 2)}}`` in terms/s per
-    core, value by value; the module's table for every missing or invalid one."""
+    """``RATES = {"I": {entry: (path 0, path 1, path 2)}}`` in terms/s of one
+    thread, value by value; the module's table for every missing or invalid one."""
     fast = object() if rates is None else _Rated(rates)
     got = gpu._cpu_rates(fast, "dft_image")
     assert got == want and all(type(r) is float for r in got)
 
 
-@pytest.mark.parametrize("threads", (1, 2, 0))
-def test_the_estimates_take_irs_rates_at_the_calls_threads(threads):
+#: (T, the threads of IR's estimate) in a process whose CPU affinity set has 4
+#: of the machine's 24 logical CPUs (a Dask worker's or a container's set).
+AFFINITY_THREADS = ((1, 1), (2, 2), (4, 4), (6, 4), (24, 4), (0, 4), (-1, 4))
+
+
+@pytest.mark.parametrize("threads, used", AFFINITY_THREADS)
+def test_the_estimates_take_irs_rates_at_the_calls_threads(monkeypatch, threads, used):
+    """IR's one-thread rates times min(T, the process's logical CPUs), its CPU
+    affinity set (T <= 0: all of them), not ``os.cpu_count()`` (review round
+    2, R2)."""
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 5, 6, 11})
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
     fast = _Rated({"I": {"dft_image": (4.0e9, 2.0e9, 1.0e9)}})
     case = cases.case("planes_2x3").replace(processing_function_threads=threads)
     call = gpu._named(case.entry, case.args, case.kwargs)
-    cores = os.cpu_count() or 1
-    used = min(threads if threads > 0 else cores, cores)
+    assert gpu._cpus() == 4
     for code in (0, 1, 2):
         assert gpu._rates(fast, call, code) == (
             gpu._gpu_rate("dft_image", code, 12 * 10),
@@ -1449,9 +1806,19 @@ def test_the_estimates_take_irs_rates_at_the_calls_threads(threads):
     )
 
 
+def test_without_affinity_sets_the_cpus_are_the_machines(monkeypatch):
+    """A platform without ``os.sched_getaffinity``: ``os.cpu_count()``, at
+    least 1."""
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    assert gpu._cpus() == 6
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    assert gpu._cpus() == 1
+
+
 def test_the_fill_rule_reads_the_fast_imagers_rates(device, fast, monkeypatch):
     """The tiny call that the estimates route ``fill`` (above) runs on the GPU
-    when IR's rates per core are 1 term/s."""
+    when IR's one-thread rates are 1 term/s."""
     rates = {"I": {e: (1.0, 1.0, 1.0) for e in gpu._PARAMETERS}}
     monkeypatch.setattr(fast, "RATES", rates, raising=False)
     reports = _traced(monkeypatch)
@@ -1724,7 +2091,7 @@ def test_a_shared_call_at_any_thread_count(device, fast, monkeypatch, threads):
 
 
 def _rated(monkeypatch, fast, gpu_rate, cpu_rate):
-    """IR's rate per core (every entry and path) in the fast imager's
+    """IR's one-thread rate (every entry and path) in the fast imager's
     ``RATES``, and the GPU's estimate, for the "auto" share."""
     rates = {"I": {e: (cpu_rate,) * 3 for e in gpu._PARAMETERS}}
     monkeypatch.setattr(fast, "RATES", rates, raising=False)
@@ -1965,6 +2332,39 @@ def test_a_launch_failure_in_plane_2_of_3(device, fast, monkeypatch, share):
     assert path == "gpu" and fields["planes"] == 1 and fields["cpu_rows"] == 12 - rows
 
 
+def test_a_kept_exception_keeps_no_buffer_of_the_call(device, fast, monkeypatch):
+    """After a GPU call fails (a launch failure in plane 2), its exception,
+    kept (pytest's ``excinfo``, or a Dask worker's failed task), holds neither
+    the run (its device ``l`` and ``m``), the stored samples nor the call's
+    geometry: they are collected, and the pool's blocks in use are those
+    before the call (review round 2, R6)."""
+    refs = {}
+    init, pack = gpu._Run.__init__, fast._pack
+
+    def keep_run(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        refs["run"], refs["geometry"] = weakref.ref(self), weakref.ref(self.n)
+
+    def keep_pack(*args, **kwargs):
+        packed = pack(*args, **kwargs)
+        refs["samples"] = weakref.ref(packed[4])
+        return packed
+
+    monkeypatch.setattr(gpu._Run, "__init__", keep_run)
+    monkeypatch.setattr(fast, "_pack", keep_pack)
+    call = _three_planes()
+    gc.collect()
+    used = device.pool.used_bytes()
+    with pytest.raises(RuntimeError, match="injected launch failure") as kept:
+        call.run(gpu.bind(call.entry, gpu_min_size=0, _fail_plane=2, _share="off"))
+    gc.collect()
+    assert kept.value.planes_written == 1 and len(refs) == 3
+    assert {name: ref() is None for name, ref in refs.items()} == dict.fromkeys(
+        refs, True
+    )
+    assert device.pool.used_bytes() == used
+
+
 FORKED = (
     FAST_SETUP
     + r"""
@@ -2189,6 +2589,139 @@ def test_the_memory_of_a_call_is_within_the_design(
     assert host_peak <= host_bound + 512, measured
 
 
+def _measured(call, function, monkeypatch):
+    """Run ``call`` by ``function`` under :func:`_high_water`: its
+    :class:`_Run` and the pool's high-water mark."""
+    runs = []
+    prepare = gpu._Run.prepare
+
+    def keep(self):
+        runs.append(self)
+        return prepare(self)
+
+    monkeypatch.setattr(gpu._Run, "prepare", keep)
+    hook = _high_water()
+    with hook:
+        call.run(function)
+    (run,) = runs
+    return run, hook.high
+
+
+#: The default launch plan (no ``_block``: each band its own block) with the
+#: upload chunk and the band shrunk (review round 2, H6): ``(_CHUNK,
+#: _BAND_PIXELS)``, so that a plane takes several chunks and an image several
+#: bands of 4 rows or more (e.g. 33 x 17 pixels: 8 of 4 rows and one of 1; of
+#: 12, 12 and 9 rows; 7 x 131: 4 and 3 rows).
+SHRUNK = {"chunk_7,band_64": (7, 64), "chunk_7,band_256": (7, 256)}
+SHRUNK_CASES = (
+    "shape_33x17",
+    "shape_7x131",
+    "uv_shape_7x131",
+    "planes_2x3",
+    "uv_planes",
+    "pol6_repeated",
+    "float32_mixed",
+)
+
+
+@pytest.mark.parametrize("plan", list(SHRUNK))
+@pytest.mark.parametrize("name", SHRUNK_CASES)
+def test_shrunk_chunks_and_bands_are_ir_bit_for_bit(
+    request, device, fast, monkeypatch, name, plan
+):
+    """Planes of several upload chunks (``_CHUNK`` 7: the transitions
+    between chunks) in several bands, the last one short, by the default
+    rule's blocks: IR's bytes, and the pool's high-water mark within
+    ``_Run.need()``, the trace's ``device_bytes``."""
+    chunk, band = SHRUNK[plan]
+    call = cases.case(name)
+    image, normalization = _expected(call)
+    monkeypatch.setattr(gpu, "_CHUNK", chunk)
+    monkeypatch.setattr(gpu, "_BAND_PIXELS", band)
+    reports = _traced(monkeypatch)
+    run, high = _measured(call, gpu.bind(call.entry, gpu_min_size=0), monkeypatch)
+    request.node.user_properties += [("bands", run.bands), ("high", high)]
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+    ((path, fields),) = reports
+    assert path == "gpu" and fields["bands"] == len(run.bands)
+    assert max(np.diff(_plane_start(call))) > chunk  # a plane of several chunks
+    assert 0 < high <= run.need() == fields["device_bytes"]
+
+
+@pytest.mark.parametrize("entry", ("dft_image", "dft_image_uv_sampling"))
+def test_a_short_last_band_with_a_longer_block_is_within_need(
+    request, device, fast, monkeypatch, entry
+):
+    """R1 of review round 2: each band has its own launch block (about
+    ``TARGET_MS`` of work: the fewer its pixels, the more samples), so a short
+    last band can hold more device memory than the largest band, which
+    ``need()`` counted alone. 68 x 16 pixels in bands of 64 and 4 rows
+    (``_BAND_PIXELS`` 1024), one polarization, 700 samples in chunks of 300,
+    and ``TARGET_MS`` such that the long band's block is 16 samples and the
+    short band's 256: the pool's high-water mark is within ``need()``, the
+    short band holds more than the long one, and the bytes are IR's."""
+    dtype = "complex128" if entry == "dft_image" else "float64"
+    call = cases.synth(
+        entry=entry,
+        dtype=dtype,
+        n_l=68,
+        n_m=16,
+        n_time=35,
+        n_baseline=20,
+        n_pol=1,
+        w="zero",
+        seed=20261128,
+    )
+    image, normalization = _expected(call)
+    monkeypatch.setattr(gpu, "_BAND_PIXELS", 1024)
+    monkeypatch.setattr(gpu, "_CHUNK", 300)
+    target = 16.0 * 1024 / (1.0e-3 * gpu._gpu_rate(entry, 0, 1024))
+    monkeypatch.setattr(gpu, "TARGET_MS", target)
+    run, high = _measured(call, gpu.bind(entry, gpu_min_size=0), monkeypatch)
+    request.node.user_properties += [("high", high), ("need", run.need())]
+    assert 0 < high <= run.need(), (high, run.need())
+    assert run.bands == [(0, 64), (64, 68)] and run.samples == 700 and run.code == 0
+    assert (run._block(0, 64), run._block(64, 68)) == (16, 256)
+    assert run._band_need(64, 68) > run._band_need(0, 64)
+    assert run.need() == run._band_need(64, 68)
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+
+
+@pytest.mark.parametrize(
+    "name, parts",
+    [
+        ("complex64_mixed", 2),
+        ("float32_mixed", 1),
+        ("uv_float64_mixed", 1),
+        ("pol3", 2),
+    ],
+)
+def test_real_images_and_the_uv_sampling_hold_one_part_of_the_sums(
+    device, fast, monkeypatch, name, parts
+):
+    """A real image and the uv sampling have no imaginary sums: the host's
+    plane sums and the device's (``need()``) hold one part of a chain and
+    pixel, a complex image two (review round 2, R4); IR's bytes, and the
+    pool's high-water mark within ``need()``."""
+    shapes, plane = [], gpu._Run._plane
+
+    def keep(self, *args):
+        sums = plane(self, *args)
+        shapes.append(sums.shape[1])
+        return sums
+
+    monkeypatch.setattr(gpu._Run, "_plane", keep)
+    call = cases.case(name)
+    image, normalization = _expected(call)
+    run, high = _measured(call, gpu.bind(call.entry, gpu_min_size=0), monkeypatch)
+    assert shapes and set(shapes) == {parts} and run.parts == parts
+    assert 0 < high <= run.need()
+    assert _differing(call.values["image"], image) == 0
+    assert _differing(call.values["normalization"], normalization) == 0
+
+
 # ---------------------------------------------------------------------------------------------- concurrency (GD 12)
 def test_two_threads_at_once_give_the_serial_bytes(device, fast, monkeypatch):
     names = ("planes_2x3", "pol6_repeated")
@@ -2276,6 +2809,53 @@ def test_the_gil_is_released_while_the_host_waits(device, fast, monkeypatch):
     assert errors == [] and seen > 0
 
 
+def test_a_gpu_call_forms_its_dominant_path_once(device, fast, monkeypatch):
+    """The fill rule's estimate (above the floor) and the run share the
+    call's dominant path: one pass over uvw a call (review round 2, R5)."""
+    passes = []
+    dominant = gpu._dominant_code
+
+    def counted(call, tile_max):
+        passes.append(call.entry)
+        return dominant(call, tile_max)
+
+    monkeypatch.setattr(gpu, "_dominant_code", counted)
+    _no_fill(monkeypatch)
+    reports = _traced(monkeypatch)
+    _check(cases.case("complex64_mixed"), gpu_min_size=1)
+    assert [path for path, _ in reports] == ["gpu"]
+    assert passes == ["dft_image"]
+
+
+@pytest.mark.parametrize(
+    "name, chains, view",
+    [("complex128_mixed", 4, True), ("chains_stokes_i", 1, False), ("pol2", 2, True)],
+)
+def test_a_plane_whose_polarizations_are_its_chains_is_not_copied(
+    device, fast, monkeypatch, name, chains, view
+):
+    """When every polarization is its own chain, in order, the plane's values
+    reach the device from the stored samples without a copy of the plane
+    (each upload chunk is still one); otherwise the chains' values are taken
+    first (review round 2, R5). The bytes are IR's either way."""
+    stored, planes = [], []
+    pack, plane = fast._pack, gpu._Run._plane
+
+    def keep_pack(*args, **kwargs):
+        packed = pack(*args, **kwargs)
+        stored.append(packed[4])
+        return packed
+
+    def keep_plane(self, position, smp, values):
+        planes.append((values.shape[1], np.shares_memory(values, stored[0])))
+        return plane(self, position, smp, values)
+
+    monkeypatch.setattr(fast, "_pack", keep_pack)
+    monkeypatch.setattr(gpu._Run, "_plane", keep_plane)
+    _check(cases.case(name))
+    assert planes == [(chains, view)]
+
+
 # ---------------------------------------------------------------------------------------------- trace (GD 13)
 #: GD §7.6's fields of a "gpu" line as amended (``mode`` for ``w1``, step 1's list).
 GPU_FIELDS = {
@@ -2358,3 +2938,25 @@ def test_the_trace_line_of_each_path(request, fast, monkeypatch, tmp_path, kind)
         assert record["path"] == "routed" and record["reason"] == kind
         assert record["cpu_path"] == "I"
         assert not (GPU_FIELDS - {"cpu_path"}) & set(record)
+
+
+def test_init_s_is_the_calls_own_first_use(device, fast, monkeypatch):
+    """A "gpu" line's ``init_s`` is the seconds the call itself spent on first
+    use, opening the device and its kernels' compile or load, as hogbom=gpu
+    and fft=gpu report it, not the process's CUDA start on every line (review
+    round 2, H3): the device's ``init_s`` (set to 1e6 s here) is in no line,
+    and a slow open is in its call's."""
+    monkeypatch.setattr(device, "init_s", 1.0e6)
+    reports = _traced(monkeypatch)
+    cases.case("complex64_mixed").run(gpu.bind("dft_image", gpu_min_size=0))
+    opened = _runtime.require_device
+
+    def slow():
+        time.sleep(0.05)
+        return opened()
+
+    monkeypatch.setattr(_runtime, "require_device", slow)
+    cases.case("complex64_mixed").run(gpu.bind("dft_image", gpu_min_size=0))
+    first, second = (fields["init_s"] for path, fields in reports)
+    assert [path for path, _ in reports] == ["gpu", "gpu"]
+    assert 0.0 <= first < 1.0e6 and 0.05 <= second < 1.0e6

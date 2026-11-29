@@ -97,8 +97,11 @@ isa="generic")`` runs the baseline routines, with the same bits.
 
 import functools
 
+# The extension by its module path: when it is not built, the import raises
+# ModuleNotFoundError naming it (``from <package> import <module>`` would
+# raise a plain ImportError, which ``pytest.importorskip`` does not skip).
+import astroviper._kernels.fast.dft_image._dft_image_fast_ext as _ext
 from astroviper._kernels._switch import report_path
-from astroviper._kernels.fast.dft_image import _dft_image_fast_ext as _ext
 from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     DECLINED,
     ISA,

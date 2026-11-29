@@ -38,10 +38,13 @@ test 12 of the unit file):
 Every trace line of the workers says ``"gpu"`` (no route, no decline, no
 error), and every product and shipped output is the driver's in-process IR,
 bit for bit (``dft_image=gpu`` writes IR's bytes, C1); the misaligned image
-and normalization of a shipped call are written in place. Cap: 4 GiB
-(guarded, as the other kernel tests).
+and normalization of a shipped call are written in place. The tests skip
+without CuPy, a CUDA device or the built fast imager (GD §8; a driver that
+fails fails every test of its cluster, run once). Cap: 4 GiB (guarded, as
+the other kernel tests).
 """
 
+import importlib
 import json
 from pathlib import Path
 
@@ -376,7 +379,8 @@ finally:
 print("RESULT", json.dumps(out))
 """
 
-#: The script's output and the trace records, per cluster, once per session.
+#: The script's output and the trace records (or its failure), per cluster,
+#: once per session.
 _OUTCOMES = {}
 
 
@@ -388,8 +392,31 @@ def _records(trace):
     ]
 
 
+@pytest.fixture(scope="module")
+def device():
+    """The GPU tests skip without CuPy or a device (GD §8), and without the
+    fast imager, whose IR is the driver's oracle and which the GPU imager
+    needs (P22): its package's import raises ``ModuleNotFoundError`` naming
+    the extension (L9's ``f149eb43``); a fast imager that is built but does
+    not import (any other import error) fails."""
+    # params: fail instead of skip under --kernels-expect-fast
+    # (conftest.OPTIONS["expect_fast"]) at the merge
+    try:
+        importlib.import_module(MODULES["fast"])
+    except ModuleNotFoundError as e:
+        if e.name not in (MODULES["fast"], f"{MODULES['fast']}._dft_image_fast_ext"):
+            raise
+        pytest.skip("the fast DFT imager (_dft_image_fast_ext) is not built")
+    from astroviper._kernels.gpu import _runtime
+
+    try:
+        return _runtime.require_device()
+    except RuntimeError as e:
+        pytest.skip(f"no GPU: {e}")
+
+
 @pytest.fixture(params=CLUSTERS)
-def outcome(request, run_python, tmp_path_factory):
+def outcome(request, device, run_python, tmp_path_factory):
     cluster = request.param
     if cluster not in _OUTCOMES:
         base = tmp_path_factory.mktemp(f"dft_image_gpu_dask_{cluster}")
@@ -401,12 +428,19 @@ def outcome(request, run_python, tmp_path_factory):
             "trace_ir": str(base / "trace_ir"),
             "options": OPTIONS,
         }
-        out = run_python("-c", SCRIPT, json.dumps(args), timeout=900)
-        result = json.loads(out.rpartition("RESULT ")[2])
-        result["cluster"] = cluster
-        result["records"] = _records(args["trace"])
-        result["records_ir"] = _records(args["trace_ir"])
-        _OUTCOMES[cluster] = result
+        done = run_python("-c", SCRIPT, json.dumps(args), check=False, timeout=900)
+        if done.returncode != 0:  # kept: the other tests fail without a re-run
+            _OUTCOMES[cluster] = (
+                f"the {cluster} driver exited with {done.returncode}:\n{done.stderr}"
+            )
+        else:
+            result = json.loads(done.stdout.rpartition("RESULT ")[2])
+            result["cluster"] = cluster
+            result["records"] = _records(args["trace"])
+            result["records_ir"] = _records(args["trace_ir"])
+            _OUTCOMES[cluster] = result
+    if isinstance(_OUTCOMES[cluster], str):
+        pytest.fail(_OUTCOMES[cluster])
     return _OUTCOMES[cluster]
 
 

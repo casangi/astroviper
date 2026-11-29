@@ -142,8 +142,9 @@ __global__ void dft_image_paths(const double* __restrict__ smp, i64 n_s, const d
 }
 
 // One launch over a block of n_s samples: one thread per pixel of the band's pixel list (tile-major: the band's
-// reference tiles in the reference's order, each tile's pixels row by row), whose NC chains of two parts are loaded
-// from acc[q][NC][2], take the block's samples in stored order (four straight-line terms a step, so that the next
+// reference tiles in the reference's order, each tile's pixels row by row), whose NC chains are loaded from
+// acc[q][NC][P] (P = 2 parts, re and im, for a complex image; P = 1, re, for a real image and the uv sampling, which
+// have no imaginary sums), take the block's samples in stored order (four straight-line terms a step, so that the next
 // samples' loads issue early; each chain still adds in stored order) and are stored back. pix_i, pix_j: the pixel's
 // image row and column; pix_t: its tile in the band; r0: the band's first row (ru holds its n_lb rows).
 template <int NC, bool CPLX, int NCOMP, int VAR, int EMU>
@@ -157,11 +158,12 @@ __global__ void __launch_bounds__(64)
     if (q >= n_px) return;
     const int i = pix_i[q], j = pix_j[q], tile = pix_t[q], il = i - r0;
     const double li = l[i], mj = m[j], nm1 = nm1_px[q];
+    constexpr int P = CPLX ? 2 : 1;
     double are[NC], aim[NC];
 #pragma unroll
     for (int h = 0; h < NC; ++h) {
-        are[h] = acc[(q * NC + h) * 2];
-        aim[h] = acc[(q * NC + h) * 2 + 1];
+        are[h] = acc[(q * NC + h) * P];
+        aim[h] = CPLX ? acc[(q * NC + h) * P + 1] : 0.0;  // unused without CPLX
     }
     i64 k = 0;
     for (; k + 4 <= n_s; k += 4) {
@@ -175,8 +177,8 @@ __global__ void __launch_bounds__(64)
                                                          ru, rv, are, aim);
 #pragma unroll
     for (int h = 0; h < NC; ++h) {
-        acc[(q * NC + h) * 2] = are[h];
-        acc[(q * NC + h) * 2 + 1] = aim[h];
+        acc[(q * NC + h) * P] = are[h];
+        if (CPLX) acc[(q * NC + h) * P + 1] = aim[h];
     }
 }
 
