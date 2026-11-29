@@ -1,7 +1,8 @@
 """Tests of ``dft=gpu`` (``astroviper._kernels.gpu.dft``).
 
 The module is reached through ``gpu.bind("dft_predict", ...)`` and its entry
-only. The reference is the extension ``_direct_fourier_transform_ext`` (never
+only (the kernel switch's rows of ``dft=gpu``: ``test_switch`` and
+``test_no_cupy_import``; its Dask workers: ``test_dft_gpu_dask``). The reference is the extension ``_direct_fourier_transform_ext`` (never
 the shim), and ``dft=fast``'s bytes are those of
 ``astroviper._kernels.fast.dft.dft_predict``. The calls are the builders of
 ``test_dft_fast`` (``fc``), used read only. Results are compared as bytes, of
@@ -14,7 +15,7 @@ Tests 1-10 check the host side without a device: the GPU route,
 the device path (``cuda/dft_direct.cu`` after the preludes ``exact_fp.cuh``
 and ``dft_phasor.cuh``); they skip without CuPy or a device (the PTX audit
 without NVRTC). Their calls go through ``bind("dft_predict", gpu_min_size=0,
-gpu_memory_limit=6442450944)``.
+gpu_memory_limit=6442450944, _cpu_isa=<the session's --kernels-isa>)``.
 
 1. Options. Each invalid value of each option raises its exception type and
    message from ``bind`` (the two GPU options' those of ``_runtime.bind_options``;
@@ -112,7 +113,8 @@ gpu_memory_limit=6442450944)``.
 23. ``prewarm_call()`` compiles its four instances (eight on a device whose
     FP64 rate is at most 1/32 of its FP32 rate: G2 with the masks 3 and 15,
     which the "auto" rule can choose there), all of them audited, and writes
-    only its own arrays.
+    only its own arrays; within a ``limit`` that its call does not fit it
+    raises ``RuntimeError``.
 
 Tests 24-35 check the CPU+GPU sharing of engine-R calls (INTEGRATION P1),
 the errors (GD4 §4.7), the fit route and the memory bounds (GD4 §8) and the
@@ -2323,6 +2325,12 @@ def test_prewarm_call(device, monkeypatch, reports):
     ]
     compiled = {e for key in device._modules if key[0] == "dft_direct" for e in key[1]}
     assert set(expected) <= compiled <= set(_audited())
+    # within the prewarm's gpu_memory_limit: a call that does not fit fails the prewarm
+    with pytest.raises(RuntimeError) as raised:
+        gpu.prewarm_call(limit=("bytes", 4096))
+    assert str(raised.value) == (
+        "dft=gpu: the prewarm's call at 'g1,emu0' did not run on the GPU (fit)"
+    )
     # its writes: two planes into each of its vis_data (two a variant), all of them
     targets = list({id(w.base): w.base for w in writes}.values())
     assert len(writes) == 4 * len(variants) and len(targets) == 2 * len(variants)
