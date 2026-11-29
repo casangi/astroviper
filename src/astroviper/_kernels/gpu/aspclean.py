@@ -19,10 +19,10 @@ again with their device sites (``_kernels/fast/aspclean``, ``ASP_DEVICE``), so
 that the fast kernel's own control flow drives every iteration. While a plane
 is in a Hogbom run, from the run's second point update on (from its first,
 with a stage-2 pass placed, when the GPU already holds a valid copy of the
-residual), its residual stays on the GPU: each iteration's point update, the masked extrema of the scale-0
-box and its sum of squares are one device step (``cuda/asp_exact.cu``,
-launched from C++ through the CUDA driver that CuPy has loaded), and only 64
-bytes come back. The extrema are exact; the sum is a tree sum with a
+residual), its residual stays on the GPU: each iteration's point update, the
+masked extrema of the scale-0 box and its sum of squares are one device step
+(``cuda/asp_exact.cu``, launched from C++ through the CUDA driver that CuPy
+has loaded), and only 64 bytes come back. The extrema are exact; the sum is a tree sum with a
 certified radius, read only by the divergence test, which decides as the
 reference does or replays the plane on the host from a copy of its residual
 and model taken at its first write (see ``include/asp_device.hpp``). Any
@@ -60,9 +60,10 @@ plane whose passes only read the residual moves neither):
     The search of the scales s >= 1 (``searchScales``: each convolution's rows
     on its box, with each row's extrema on its scale mask, merged by the host
     in row order); the scale masks are the ``"masks"`` pass's, or the host's
-    uploaded once. The scale-0 search is the host's, or, when the device holds
-    the residual, the device's last measure (the same values: the box's
-    extrema).
+    uploaded once. The scale-0 search is the device's last measure or step
+    (the same values: the box's extrema) when the device holds the residual and
+    peakResidualMasked took that measure; else the host's, the residual brought
+    back first.
 ``"scale_update"``
     A scale component's update (``scaleUpdate``: its spectrum times the padded
     PSF spectrum, the c2r of the image rows, then the residual and model
@@ -313,8 +314,10 @@ PASSES = (
     "objective",
 )
 #: The placement table: per pass, the least grid pixel count from which a call
-#: places it on the device (the padded grid of "psf" and "scale_update", the
-#: image of the others), or None for the host at any size. Every pass stays on
+#: places it on the device (the padded grid of "psf", "scale_update" and
+#: "padded_convolve", the scale-0 box's grid of "residual_phase", each
+#: evaluation's grid of "objective", the image of the others), or None for the
+#: host at any size. Every pass stays on
 #: the host until the stage-2 benchmarks (B4) set it (D-L6b-1).
 PLACEMENT = dict.fromkeys(PASSES)
 #: The exact pocketfft port (stage 2's engine), its zero-row test, and the
