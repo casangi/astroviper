@@ -17,8 +17,9 @@ those of an environment that cannot run a call on the GPU (see Errors).
 The host side is ``_aspclean_dev_ext``: the fast module's C++ sources compiled
 again with their device sites (``_kernels/fast/aspclean``, ``ASP_DEVICE``), so
 that the fast kernel's own control flow drives every iteration. While a plane
-is in a Hogbom run, from the run's second point update on, its residual stays
-on the GPU: each iteration's point update, the masked extrema of the scale-0
+is in a Hogbom run, from the run's second point update on (from its first,
+with a stage-2 pass placed, when the GPU already holds a valid copy of the
+residual), its residual stays on the GPU: each iteration's point update, the masked extrema of the scale-0
 box and its sum of squares are one device step (``cuda/asp_exact.cu``,
 launched from C++ through the CUDA driver that CuPy has loaded), and only 64
 bytes come back. The extrema are exact; the sum is a tree sum with a
