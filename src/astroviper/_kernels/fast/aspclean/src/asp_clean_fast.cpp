@@ -387,14 +387,19 @@ BoxPass box_pass(const V* a, const Mat& w, const Box& box, std::size_t nthreads,
 
 // Whether the calling thread's floating-point state is the default one, the
 // only one under which the radius of a box pass's sum is proved (rounding to
-// nearest, no flush to zero, no denormals-are-zero; x86-64 MXCSR). Elsewhere
-// the box pass is not used. kFpControlBits (FTZ 0x8000, RC 0x6000, DAZ 0x0040)
-// is aspdev::kFpStateBits of asp_device.hpp, the dev module's device route,
-// which this module cannot include (a test pins the two equal).
+// nearest, no flush to zero, no denormals-are-zero; x86-64 MXCSR) and every
+// exception is masked (the box pass's own arithmetic, the radius and the
+// interval ends, then never traps where the reference's serial bookkeeping
+// would not). Elsewhere the box pass is not used. kFpControlBits (FTZ 0x8000,
+// RC 0x6000, DAZ 0x0040) is aspdev::kFpStateBits of asp_device.hpp, the dev
+// module's device route, which this module cannot include (a test pins the two
+// equal); kFpExceptionMasks are PM, UM, OM, ZM, DM and IM (0x1000 to 0x0080).
 constexpr unsigned int kFpControlBits = 0xE040u;
+constexpr unsigned int kFpExceptionMasks = 0x1F80u;
 inline bool default_fp_state() {
 #if defined(__x86_64__) || defined(_M_X64)
-    return (aspfft2::fp_state() & kFpControlBits) == 0;
+    const unsigned int csr = aspfft2::fp_state();
+    return (csr & kFpControlBits) == 0 && (csr & kFpExceptionMasks) == kFpExceptionMasks;
 #else
     return false;
 #endif
@@ -2157,7 +2162,8 @@ private:
 // (asp_fused_threshold >= 0), a model that is not the residual, a budget, a
 // search region, at most 2^33 pixels (aspdev::Sum's bound is proved for
 // n u <= 2^-20; nx ny bounds the box's n) and the calling thread in the
-// default floating-point state (the radius's proof). When a divergence
+// default floating-point state (default_fp_state: the radius's proof, and no
+// unmasked exception). When a divergence
 // decision is still open on the serial sum (the lowest sum so far is known
 // only within a radius: checkDivergence), its residual and model are restored
 // from the snapshot taken here and a cleaner without the box pass runs it
