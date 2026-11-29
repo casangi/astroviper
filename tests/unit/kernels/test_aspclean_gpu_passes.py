@@ -516,6 +516,37 @@ def test_t15_global_rows_take_the_resident_blocks(attached, stage2, record):
     assert differing == 0
 
 
+def test_t15_global_row_blocks_loop_over_several_lines(device, stage2, record):
+    """L6b review r1 H4 (d): a table whose global row kernels hold 3 blocks at
+    once, so that each block of the C++ executor's row launches loops over 16
+    of the 48 lines (the row kernels' between-lines barrier): the forward with
+    the zero-row flags and the inverse of every row give the header's bits."""
+    ny, nx, blocks = 48, 6534, 3
+    few = gpu_asp.Stage2(
+        stage2.functions, dict.fromkeys(stage2.row_blocks, blocks), stage2.shared_bytes
+    )
+    sizes = _sizes(few, (ny, nx), ("masks",))
+    k = gpu_asp.kernels(device, np.float64)
+    made = gpu_asp.Table(device, [k], [sizes], stage2=few)
+    try:
+        x = image(np.random.default_rng(65), ny, nx)
+        want = dev._pocketfft_rfft2_half(x)
+        back = dev._pocketfft_irfft2_half(want, nx, ny)
+        with made:
+            r = dev._exec_check("rfft2_half", x, skip=zero_row_flags(x))
+            b = dev._exec_check("irfft2_half", want, nx=nx, rows=(0, ny))
+    finally:
+        made.close()
+    for info in (r, b):
+        assert info["path"] == "launches" and info["row_layout"] == "global", info
+        assert info["resident"] == blocks and info["row_blocks"] == blocks, info
+        assert info["row_work_bytes"] == 16 * nx * blocks
+    differing = differing_words(r["result"], want) + differing_words(b["result"], back)
+    record("words", words(want).size + words(back).size)
+    record("differing_words", differing)
+    assert differing == 0
+
+
 @pytest.mark.parametrize(
     "shape, reason",
     [
@@ -918,6 +949,76 @@ def test_t16_noise_and_search_on_soft_masks(attached, dtype, record):
     _check_noise(r, record)
     _check_search(r, record)
     _check_arms(r, record)
+
+
+def _row_extrema(rows, mask, i0, i1, r0):
+    """The serial row_extrema of each row (the fast's): over the columns [i0,
+    i1], v = row[i] * m (m 1.0 or 0.0 from the mask's byte), the first strict
+    largest and smallest v (of equal values, -0 == +0, the lowest column) with
+    their columns, and v at i0."""
+    out = []
+    for r, row in enumerate(rows):
+        m = np.where(mask[r0 + r, i0 : i1 + 1] != 0, 1.0, 0.0)
+        v = row[i0 : i1 + 1] * m
+        kx, kn = int(np.argmax(v)), int(np.argmin(v))
+        out.append((v[kx], v[kn], v[0], i0 + kx, i0 + kn))
+    return out
+
+
+def test_t16_the_search_row_extrema_keep_the_first_of_equal_values(
+    device, stage2, record
+):
+    """L6b review r1 H4 (a): the search's asp_row_extrema<double> (launched
+    through CuPy) on rows with equal maxima and minima in one thread's columns
+    (i and i + 256) and across threads, -0 before +0 and +0 before -0 at the
+    extremes, a mask of zeros (v = row[i] * 0.0: signed zeros) and a constant
+    row: per row the first strict extreme of each sign, its column and v at
+    i0, bit for bit the serial scan's (Lemma L1; it kills L6b review r1's
+    mutant M2, which keeps each thread's last equal extreme)."""
+    cp = device.cp
+    nx, i0, i1, r0 = 1100, 3, 1050, 2
+    rng = np.random.default_rng(66)
+    rows = rng.standard_normal((8, nx))
+    rows[0, [10, 266, 522]] = 9.0  # one thread's columns (t = 7)
+    rows[0, [20, 30, 276]] = -9.0  # threads 17 and 27, and 17 again
+    rows[1] = -np.abs(rows[1])
+    rows[1, 5], rows[1, 261] = -0.0, 0.0  # the largest, 0: -0 first (thread 2)
+    rows[2] = np.abs(rows[2])
+    rows[2, 7], rows[2, 263] = 0.0, -0.0  # the smallest, 0: +0 first (thread 4)
+    rows[3] = 1.5  # every column equal
+    rows[4, [100, 600, 356]] = 4.0  # 100 and 356: thread 97; 600: thread 85
+    rows[5, [i0, i1]] = 7.0, -7.0  # at the ends of the columns
+    mask = np.ones((r0 + len(rows), nx), np.uint8)
+    mask[r0 + 6] = 0  # every v a signed zero
+    mask[r0 + 7] = rng.integers(0, 2, nx)
+    out = cp.zeros((len(rows), 6), cp.int64)  # RowExtremaOut: mx, mn, v0, mxI, mnI, pad
+    f = stage2.functions["asp_row_extrema<double>"]
+    with cp.cuda.Device(device.id):
+        rows_d, mask_d = cp.asarray(rows), cp.asarray(mask)
+        args = (
+            rows_d,
+            np.int32(nx),
+            np.int32(i0),
+            np.int32(i1),
+            mask_d,
+            np.int32(r0),
+            out,
+        )
+        f((len(rows),), (256,), args)
+        got = out.get()
+    want = _row_extrema(rows, mask, i0, i1, r0)
+    total = differing = 0
+    for r, (mx, mn, v0, kx, kn) in enumerate(want):
+        values = np.array([mx, mn, v0], np.float64).view(np.int64)
+        total += 5
+        differing += (
+            int((got[r, :3] != values).sum())
+            + int(got[r, 3] != kx)
+            + int(got[r, 4] != kn)
+        )
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0, (got, want)
 
 
 # ---------------------------------------------------------------- T16 "scale_update"
@@ -1356,3 +1457,50 @@ def test_set_device_refuses_bad_stage2_entries(table):
         assert r["path"] == "host" and "kernel" in r["reason"]
     finally:
         dev._set_device(None)
+
+
+def _cutout_bytes(ny, nx, position, scale):
+    """The cutout spectrum's bytes of FastObjective's grid at a scale (16 (lx/2 +
+    1) ly; lx = good_fft_size(2 bx - 1) from the box of +-5 scale / 2 around the
+    position, clamped to the plane, compiled_int truncating)."""
+    cx, cy = position
+    s5 = 5.0 * abs(scale) / 2.0
+    bx = min(nx - 1, int(cx + s5)) - max(0, int(cx - s5)) + 1
+    by = min(ny - 1, int(cy + s5)) - max(0, int(cy - s5)) + 1
+    ly, lx = dev._stage2_sizes(np.float64, ny, nx, box_rows=by, box_cols=bx)["grids"][
+        "residual_phase"
+    ]
+    return 16 * (lx // 2 + 1) * ly
+
+
+def test_t16_the_objective_cutout_cache_starts_again_when_full(
+    device, stage2, attached, record
+):
+    """L6b review r1 H4 (c): a slot whose cutouts buffer holds the largest of
+    three cutout grids only, points cycling through them (any two of them do
+    not fit together): every new grid starts the cache again from the
+    buffer's head (more uploads than with the module table's cache, which
+    holds them all), and every value and gradient is the host's."""
+    residual, psf, mask, options = _phase_inputs("two_boxes", np.float64)
+    ny, nx = residual.shape
+    points = [(1.0, 4.0), (0.5, 5.0), (0.8, 6.0)] * 2
+    big = dev._objective_check("objective", residual, psf, mask, options, points)
+    grids = [_cutout_bytes(ny, nx, big["host"]["position"], s) for _, s in points[:3]]
+    aligned = [-(-g // 256) * 256 for g in grids]
+    assert len(set(grids)) == 3, grids
+    assert all(
+        a + b > max(grids) for i, a in enumerate(aligned) for b in aligned[i + 1 :]
+    ), grids
+    sizes = dict(_sizes(stage2), cutouts=max(grids))
+    k = gpu_asp.kernels(device, np.float64)
+    made = gpu_asp.Table(device, [k], [sizes], stage2=stage2)
+    try:
+        with made:
+            small = dev._objective_check(
+                "objective", residual, psf, mask, options, points
+            )
+    finally:
+        made.close()
+    assert not small["device"]["padded"].any()
+    assert small["device"]["upload_bytes"] > big["device"]["upload_bytes"], (small, big)
+    _record_words(record, [_objective_words(big), _objective_words(small)])

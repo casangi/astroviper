@@ -1940,6 +1940,11 @@ def _t6_scene(n, mask, base, long_runs, dtype, max_iter):
     return inputs, options
 
 
+def _without_significance(scene):
+    inputs, options = scene
+    return inputs, options | {"asp_scale_significance": False}
+
+
 def _lazy_scene(n, base):
     inputs, _ = _scene(n, "edge_box", 150, seed=1)
     options = (KERNEL if base == "kernel" else PRODUCTION) | {
@@ -1972,6 +1977,17 @@ PLACE_SCENES = {
     ),
     "t6_256_disk_production_f32": (
         lambda: _t6_scene(256, "disk", "production", "fused", np.float32, 120),
+        (1, 6),
+        True,
+        SCALE | RESIDUAL,
+    ),
+    # the residual components without the significance (L6b review r1 H4 (b)): after the write-back on the device
+    # nothing re-estimates the noise, so the search finds the residual on the device with no measure taken since
+    # (deviceSearch's device-held fallback: the residual comes back for the host's scale-0 search)
+    "t6_160_none_residual_no_significance": (
+        lambda: _without_significance(
+            _t6_scene(160, "none", "production", "no_change", np.float64, 120)
+        ),
         (1, 6),
         True,
         SCALE | RESIDUAL,
