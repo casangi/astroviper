@@ -775,9 +775,7 @@ def bind(entry, *, _place="auto", _table_failures=0):
 
     @functools.wraps(function)
     def bound(*args, **kwargs):
-        return _call(
-            entry, args, kwargs, place=_place, table_failures=_table_failures
-        )
+        return _call(entry, args, kwargs, place=_place, table_failures=_table_failures)
 
     return bound
 
@@ -1240,7 +1238,8 @@ def _call(entry, args, kwargs, floor=None, place="auto", table_failures=0):
                             {p: placement[p] for p in layout.passes},
                         )
                     except device.cp.cuda.memory.OutOfMemoryError as e:
-                        _runtime.clear_frames(e)  # Table's frame holds the buffers it made
+                        # Table's frame holds the buffers it made
+                        _runtime.clear_frames(e)
                         _free_blocks(device)
                     except device.errors as e:  # the device cannot hold a table
                         _runtime.clear_frames(e)
