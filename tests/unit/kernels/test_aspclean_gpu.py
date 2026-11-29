@@ -2975,7 +2975,9 @@ def test_a_table_the_pool_cannot_hold_is_retried_with_the_next_layout(
     with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
         for failures in (1, len(sets) - 1, len(sets)):
             gpu.clear()
-            entry = gpu_asp.bind("clean", _place="all", _table_failures=failures)
+            entry = gpu_asp.bind(
+                "clean", gpu_min_size=0, _place="all", _table_failures=failures
+            )
             got = fast_suite._call(entry, inputs, 1, options)
             fast_suite._assert_same(got, expected, f"{failures} failed tables")
             (r,) = gpu

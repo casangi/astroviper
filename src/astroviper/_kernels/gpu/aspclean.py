@@ -728,7 +728,15 @@ def clean_cube(*args, **kwargs):
     return _call("clean_cube", None, None, None, args, kwargs)
 
 
-def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None, _force=None):
+def bind(
+    entry,
+    *,
+    gpu_min_size=None,
+    gpu_memory_limit=None,
+    _force=None,
+    _place="auto",
+    _table_failures=0,
+):
     """Entry ``entry`` of this module with its options.
 
     Parameters
@@ -752,12 +760,23 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None, _force=None):
         (a device step count >= 0, 0 off: that step of each plane reports a
         value that is not finite, or fails), ``poison`` (a bool: the host
         residual is NaN while the device holds the plane). None: none.
+    _place : str
+        Tests and benchmarks only (T16-T17, B4): where the call's stage-2
+        passes run: ``"auto"`` by the placement table (:data:`PLACEMENT`),
+        ``"host"`` every pass on the host, ``"all"`` every pass on the device
+        from any size, or the name of one pass (:data:`PASSES`) on the device,
+        the others on the host. The bits are the same at every place.
+    _table_failures : int
+        Tests only: the first that many device tables each call tries fail as
+        CuPy's pool does when it cannot hold one (``OutOfMemoryError``), so
+        that the call tries its next layout (a smaller pass set, then D1)
+        before ``"no_slot"``. 0: none.
 
     Returns
     -------
     callable
         The entry, with the reference's arguments and results (the module's
-        own entry when every option is None).
+        own entry when every option is at its default).
 
     Raises
     ------
@@ -769,14 +788,28 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None, _force=None):
     function = {"clean": clean, "clean_cube": clean_cube}.get(entry)
     if function is None:
         raise ValueError(f"{entry!r} is not an entry of {__name__}: clean, clean_cube")
+    if not isinstance(_place, str):
+        raise TypeError(f"_place must be a str, not {type(_place).__name__}")
+    if _place not in _PLACES:
+        raise ValueError(
+            f"_place={_place!r}: expected 'auto' (the placement table), 'host', 'all' "
+            f"or a pass: {', '.join(PASSES)}"
+        )
+    if isinstance(_table_failures, bool) or not isinstance(_table_failures, int):
+        raise TypeError(
+            f"_table_failures must be an int, not {type(_table_failures).__name__}"
+        )
+    if _table_failures < 0:
+        raise ValueError(f"_table_failures={_table_failures}: expected 0 or more")
     floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
     knobs = None if _force is None else dev()._parse_test_knobs(_force)
-    if floor is None and limit is None and knobs is None:
+    defaults = (_place, _table_failures) == ("auto", 0)
+    if floor is None and limit is None and knobs is None and defaults:
         return function
 
     @functools.wraps(function)
     def bound(*args, **kwargs):
-        return _call(entry, floor, limit, knobs, args, kwargs)
+        return _call(entry, floor, limit, knobs, args, kwargs, _place, _table_failures)
 
     return bound
 

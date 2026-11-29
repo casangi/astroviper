@@ -143,9 +143,7 @@ def test_bind_wraps_the_entry_at_another_place(entry, place):
 
 @pytest.mark.parametrize("entry", ["Clean", "dft_predict", "", "clean "])
 def test_bind_refuses_another_entry(entry):
-    message = (
-        f"asp=gpu has no entry {entry!r}: its entries are 'clean' and 'clean_cube'"
-    )
+    message = f"{entry!r} is not an entry of {gpu_asp.__name__}: clean, clean_cube"
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         gpu_asp.bind(entry)
 
