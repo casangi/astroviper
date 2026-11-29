@@ -865,6 +865,47 @@ def test_t16_the_search_is_the_hosts(attached, name, scales, passes, record):
     _check_arms(r, record)
 
 
+#: The placements of R7's test (the search after the noise pass takes its residual spectrum; a scale update, on the
+#: device or the host, makes the next search transform the new residual).
+SPECTRUM_PLACES = {
+    "noise_search": ["noise", "search"],
+    "noise_search_update": ["noise", "search", "scale_update"],
+    "all": "all",
+}
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize("place", list(SPECTRUM_PLACES))
+def test_t16_the_search_takes_the_noise_spectrum_of_the_same_residual_only(
+    attached, place, dtype, record
+):
+    """L6b review r1 R7: the setup's search takes the residual spectrum that its
+    noise pass left in the arena (one reuse); after each scale update (the
+    residual's device copy renewed, on the device or by an upload after the
+    host's update) the search transforms the new residual: no stale spectrum
+    is taken (one reuse in all), and every search, the residual and the model
+    are the host's bit for bit."""
+    ny = nx = 128
+    residual, psf = _plane_inputs(ny, nx, dtype, 76)
+    mask = np.ascontiguousarray(_disk_mask(ny), dtype)
+    options = SCALES[5] | {"asp_scale_significance": True}
+    components = [(64, 64, 4.0, 0.1), (60, 70, 2.0, 0.1), (70, 60, 8.0, -0.05)]
+    r = dev._update_check(
+        SPECTRUM_PLACES[place], residual, psf, mask, options, components
+    )
+    host, device = r["host"], r["device"]
+    assert device["passes"]["search"] == len(components) + 1, device["passes"]
+    assert device["passes"]["noise"] == 1 and device["spectra_reused"] == 1, device
+    assert host["spectra_reused"] == 0
+    differing = total = 0
+    for key in ("maxima", "pos_i", "pos_j", "residual", "model"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
+
+
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
 def test_t16_noise_and_search_on_soft_masks(attached, dtype, record):
     """Every setup pass on the device at once (psf, masks, noise, search) on

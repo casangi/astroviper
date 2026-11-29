@@ -2159,6 +2159,77 @@ def test_a_plane_without_a_budget_runs_no_pass(gpu):
         assert set(passes) == SCALE and (passes["psf"], passes["masks"]) == (2, 2), r
 
 
+# ---------------------------------------------------------------- stage 2: L6b review r1's fixes in whole calls
+@pytest.fixture
+def raw_stats(monkeypatch):
+    """The host module's counts of each asp=gpu call (_take_device_stats, with
+    the counts that the trace leaves out), last call last."""
+    taken, ext = [], gpu_asp.dev()
+    real = ext._take_device_stats
+
+    def take():
+        stats = real()
+        if stats is not None:
+            taken.append(stats)
+        return stats
+
+    monkeypatch.setattr(ext, "_take_device_stats", take)
+    return taken
+
+
+def test_the_executor_keeps_each_planes_data_once_in_whole_calls(gpu, raw_stats):
+    """L6b review r1 R4, R5, R7 in a whole call (the coral options: the noise at
+    the setup and after the residual phase): the noise indices go up once per
+    plane and slot, the searches take the spectra of the noise passes just
+    before them, and the PSF and the box mask go up only for a device step (a
+    measure for the box mask); the reference's bytes."""
+    build, _, _, _ = PLACE_SCENES["fast_two_boxes_coral"]
+    inputs, options = build()
+    for place in ("noise", "all"):
+        raw_stats.clear()
+        _, (r,) = _check_gpu(
+            gpu, inputs, threads=(1,), device_run=False, place=place, **options
+        )
+        s = raw_stats[-1]
+        assert s["passes"]["noise"] == 2 and s["index_uploads"] == 1, s
+        assert (
+            (s["spectra_reused"] >= 2) if place == "all" else (s["spectra_reused"] == 0)
+        ), s
+        stepped = s["iterations"] > 0
+        assert s["psf_uploads"] == int(stepped), s
+        measured = (
+            stepped or "scale_update" in s["passes"] or "padded_convolve" in s["passes"]
+        )
+        assert s["mask_uploads"] == int(measured), s
+
+
+@pytest.mark.parametrize("place", ["noise", "all"])
+def test_planes_on_one_slot_take_no_other_planes_cached_data(gpu, raw_stats, place):
+    """L6b review r1 R4 and R7: three planes (each with its mask, so its own
+    noise indices) cleaned one after the other on one slot (one worker),
+    production's options: each plane uploads its own indices (no other
+    plane's taken from the slot's cache), and a search takes only its own
+    residual's spectrum; every plane has the reference's bytes."""
+    # each mask has noise samples off it
+    inputs, fused = _point_cube(planes=3, masks=("disk", "edge_box", "disk"))
+    raw_stats.clear()
+    _, (r,) = _check_gpu(
+        gpu,
+        inputs,
+        threads=(1,),
+        entry="clean_cube",
+        place=place,
+        **(PRODUCTION_CUBE | {"asp_fused_threshold": fused}),
+    )
+    s = raw_stats[-1]
+    # each plane's noise: at the setup and after its phase
+    assert r["slots"] == 1 and s["passes"]["noise"] == 6, s
+    assert s["index_uploads"] == 3, s
+    assert (
+        (s["spectra_reused"] >= 3) if place == "all" else (s["spectra_reused"] == 0)
+    ), s
+
+
 # ---------------------------------------------------------------- T7: forced replays
 def _knob(monkeypatch, knob, value):
     monkeypatch.setenv(_knobs.override_name("asp", knob), value)
