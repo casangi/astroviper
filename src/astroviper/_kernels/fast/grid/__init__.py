@@ -1,5 +1,5 @@
 """
-Fast anti-aliasing gridder and degridder, selected by ``ASTROVIPER_KERNELS=grid=fast``.
+Fast anti-aliasing gridder and degridder, selected by ``kernels="grid=fast"``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
 take the arguments of the reference entries (``gridders/anti_alias_grid_cpp``).
@@ -80,13 +80,13 @@ Each call takes one of two paths:
        ``processing_function_threads`` as its int conversion takes them; the
        complex64 ``vis_data`` above excepted;
     3. the reference binding's own checks pass: the dimensions,
-       C-contiguity, writable outputs, a 1-D ``delta_lm``;
+       C-contiguity, writable outputs, a ``delta_lm`` of shape ``(2,)``;
     4. the reference would run the call with defined behaviour, and the fast
        path can: every extent, size and index within ``int``; the shapes the
        reference never checks (the normalization against the grid,
        ``vis_data`` and ``weight`` against ``uvw`` and the maps, the maps
-       and ``frequency_coord`` 1-D of their lengths, ``delta_lm`` of at
-       least 2 values); map values inside the grid; ``support`` 1 to 128,
+       and ``frequency_coord`` 1-D of their lengths); map values inside the
+       grid; ``support`` 1 to 128,
        ``oversampling`` 1 to 2^20, and a kernel table that every offset
        reads inside of; and every floating-point exception masked on the
        calling thread, as NumPy leaves them (on x86 the six mask bits of
@@ -214,21 +214,24 @@ It gains little in these cases:
 
 The generic instruction set was not timed.
 
-``ISA`` is the instruction set of this process: ``"avx2"`` when the CPU has
-it, or ``"generic"`` (set ``ASTROVIPER_KERNELS_ISA=generic`` before the
-import to force it, for tests); both give the same bits. The extension's
-private entries ``_grid_blocked`` (the same rules and drivers with a given
-block length, bands per thread, thread cap and injected faults; it returns
-the path and the stats, with the rule that a declined call breaks) and
-``_exceeds_int`` (the rule on ``int`` ranges, on shapes only) are for the
-tests.
+``ISA`` is the instruction set that the entries run (``isa="best"``):
+``"avx2"`` when the CPU has it, or ``"generic"``; ``bind(entry,
+isa="generic")`` runs the baseline routines instead. Both give the same bits.
+The extension's private entries ``_grid_blocked`` (the same rules and drivers
+with a given block length, bands per thread, thread cap, injected faults and
+``isa``; it returns the path and the stats, with the rule that a declined call
+breaks) and ``_exceeds_int`` (the rule on ``int`` ranges, on shapes only) are
+for the tests.
 """
+
+import functools
 
 # The extension by its module path: when it is not built, the import raises
 # ModuleNotFoundError naming it (``from <package> import <module>`` would
 # raise a plain ImportError, which ``pytest.importorskip`` does not skip).
 import astroviper._kernels.fast.grid._grid_fast_ext as _fast
 from astroviper._kernels._switch import report_path
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.grid._grid_fast_ext import DECLINED, ISA
 from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as _reference,
@@ -240,6 +243,7 @@ __all__ = [
     "anti_alias_degrid",
     "anti_alias_grid",
     "anti_alias_grid_uv_sampling",
+    "bind",
 ]
 
 
@@ -250,25 +254,67 @@ def anti_alias_grid(*args, **kwargs):
     when the call declines it, by the reference binding (which also raises the
     reference's exceptions).
     """
-    if _fast.anti_alias_grid(*args, **kwargs) == DECLINED:
-        report_path("grid", DECLINED)
-        return _reference.anti_alias_grid(*args, **kwargs)
-    return None
+    return _run("anti_alias_grid", "best", args, kwargs)
 
 
 def anti_alias_grid_uv_sampling(*args, **kwargs):
     """``anti_alias_grid_uv_sampling`` of the reference, with the same arguments
     and results; see :func:`anti_alias_grid`."""
-    if _fast.anti_alias_grid_uv_sampling(*args, **kwargs) == DECLINED:
-        report_path("grid", DECLINED)
-        return _reference.anti_alias_grid_uv_sampling(*args, **kwargs)
-    return None
+    return _run("anti_alias_grid_uv_sampling", "best", args, kwargs)
 
 
 def anti_alias_degrid(*args, **kwargs):
     """``anti_alias_degrid`` of the reference, with the same arguments and
     results: writes ``vis_data`` in place; see :func:`anti_alias_grid`."""
-    if _fast.anti_alias_degrid(*args, **kwargs) == DECLINED:
+    return _run("anti_alias_degrid", "best", args, kwargs)
+
+
+def bind(entry, *, isa="best"):
+    """Entry ``entry`` of this module with the routines that ``isa`` names.
+
+    Parameters
+    ----------
+    entry : str
+        ``"anti_alias_grid"``, ``"anti_alias_grid_uv_sampling"`` or
+        ``"anti_alias_degrid"``.
+    isa : str
+        ``"best"`` (the default: the module's entry itself, with the routines
+        ``ISA`` names) or ``"generic"`` (the baseline routines). Both give the
+        same bits.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and results.
+
+    Raises
+    ------
+    ValueError
+        For another entry or another ``isa``.
+    """
+    function = {
+        "anti_alias_grid": anti_alias_grid,
+        "anti_alias_grid_uv_sampling": anti_alias_grid_uv_sampling,
+        "anti_alias_degrid": anti_alias_degrid,
+    }.get(entry)
+    if function is None:
+        raise ValueError(
+            f"{entry!r} is not an entry of {__name__}: anti_alias_grid, "
+            "anti_alias_grid_uv_sampling, anti_alias_degrid"
+        )
+    if check_isa(isa) == "best":
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _run(entry, isa, args, kwargs)
+
+    return bound
+
+
+def _run(entry, isa, args, kwargs):
+    # A keyword named isa is not one of the reference's, which refuses it.
+    if "isa" in kwargs or getattr(_fast, entry)(*args, isa=isa, **kwargs) == DECLINED:
         report_path("grid", DECLINED)
-        return _reference.anti_alias_degrid(*args, **kwargs)
+        return getattr(_reference, entry)(*args, **kwargs)
     return None

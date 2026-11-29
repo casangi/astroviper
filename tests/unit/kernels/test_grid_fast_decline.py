@@ -13,8 +13,8 @@ against ``grid_cases.classify``), and gives, for each entry:
   call leaves every array, and every padded parent, as it was);
 * the rule that declines it, from the private entry ``_grid_blocked``
   (``stats["reason"]``), or none;
-* the trace line of the call through the switch's hooked entry with
-  ``ASTROVIPER_KERNELS=grid=fast`` (path ``"declined"`` or ``"fast"``), and
+* the trace line of the call through the entry that ``resolve`` gives for
+  ``grid=fast`` with a trace (path ``"declined"`` or ``"fast"``), and
   its outcome: for a declined call the reference's result or exception, for
   an accepted one the bits of the reference at one thread (NaN-aware), on
   aligned copies of a misaligned call's arrays.
@@ -37,6 +37,7 @@ with an 8 MB kernel table (``oversampling_2pow20_plus_1``) is replaced by a
 lane row with two table values that the reference reads only inside of.
 """
 
+import functools
 import json
 import os
 import platform
@@ -48,16 +49,32 @@ import numpy as np
 import pytest
 
 from tests.unit.kernels import grid_cases as gc
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.grid._grid_fast_ext",
     reason="fast gridder module not built",
 )
 
-from astroviper._kernels import _switch  # noqa: E402
+from astroviper._kernels import resolve  # noqa: E402
 from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (  # noqa: E402
     _anti_alias_grid_ext as reference,
 )
+
+#: The routines that the extension's entries run here: the session's
+#: ``--kernels-isa``.
+ISA = OPTIONS["isa"]
+
+
+def run_blocked(entry, *args, **kwargs):
+    """``_grid_blocked`` of the extension, with the routines of ``ISA``."""
+    return ext._grid_blocked(entry, *args, isa=ISA, **kwargs)
+
+
+def fast_entry(entry):
+    """The extension's public entry ``entry``, with the routines of ``ISA``."""
+    return functools.partial(getattr(ext, entry), isa=ISA)
+
 
 GRID, UV, DEGRID = gc.ENTRIES
 REFERENCE = {entry: getattr(reference, entry) for entry in gc.ENTRIES}
@@ -178,14 +195,14 @@ CORPUS_EXPECTED = {
     "n_uv_string": CAST,
     "delta_lm_float32": FAST,
     "delta_lm_list": FAST,
-    "delta_lm_3": FAST,
+    "delta_lm_3": DIMENSIONS,
     "delta_lm_2d": DIMENSIONS,
-    "delta_lm_size_1": SHAPES,
+    "delta_lm_size_1": DIMENSIONS,
     "no_rows": FAST,
     "no_polarizations": FAST,
     "no_channels": FAST,
     "no_rows_frequency_coord_short": SHAPES,
-    "no_rows_delta_lm_size_1": SHAPES,
+    "no_rows_delta_lm_size_1": DIMENSIONS,
 }
 #: Corpus rows not run here: its arrays are not tiny (an 8 MB kernel table);
 #: ``oversampling_2pow20_plus_1_two_values`` is the same rule on two values.
@@ -421,14 +438,13 @@ def test_each_lane_row_is_labelled_as_classify_says(row, entry):
 
 # --------------------------------------------------------------- helpers
 @pytest.fixture
-def switched(monkeypatch, tmp_path):
+def switched(tmp_path):
     """``switched(call)``: ``(path, error, arrays)`` of ``call`` run through
-    the switch's hooked entry with ``ASTROVIPER_KERNELS=grid=fast`` and a
-    trace directory: its trace line's path, and the exception (type name and
+    the entry that ``resolve`` gives for ``grid=fast`` with a trace
+    directory: its trace line's path, and the exception (type name and
     message) and the arrays afterwards (:func:`grid_cases.outcome`)."""
-    monkeypatch.setenv(_switch.ENV, "grid=fast")
-    monkeypatch.setenv(_switch.TRACE_ENV, str(tmp_path))
-    hooked = {entry: _switch.dispatch("grid", REFERENCE[entry]) for entry in gc.ENTRIES}
+    kernels = {"selection": "grid=fast", "trace": str(tmp_path)}
+    hooked = {entry: resolve(kernels, "grid", entry) for entry in gc.ENTRIES}
 
     def run(call):
         with np.errstate(all="ignore"):
@@ -483,12 +499,12 @@ def test_each_row(row, entry, rule, switched):
     call = row.call(entry)
     before = {k: v.copy() for k, v in call.arrays().items()}
     with np.errstate(all="ignore"):
-        assert getattr(ext, entry)(*call.args, **call.kwargs) == path
+        assert fast_entry(entry)(*call.args, **call.kwargs) == path
     if rule is not None:
         assert _untouched(call, before) == []
     blocked = row.call(entry)
     with np.errstate(all="ignore"):
-        blocked_path, stats = ext._grid_blocked(entry, *blocked.args, **blocked.kwargs)
+        blocked_path, stats = run_blocked(entry, *blocked.args, **blocked.kwargs)
     assert (blocked_path, stats["reason"]) == (path, rule)
     if rule is not None and not row.run:
         return  # never run on the reference as given (see the row's note)
@@ -511,7 +527,7 @@ def test_the_subset_rule_holds(entry):
 
     def fast_takes(call):
         with np.errstate(all="ignore"):
-            return getattr(ext, entry)(*call.args, **call.kwargs) == "fast"
+            return fast_entry(entry)(*call.args, **call.kwargs) == "fast"
 
     calls = [
         (row.name, lambda row=row: row.call(entry))
@@ -653,7 +669,7 @@ def test_rule_6_faults(entry, fault):
     call = gc.base_call(entry, threads=TEAM)
     before = {k: v.copy() for k, v in call.arrays().items()}
     threads = _process_threads()
-    path, stats = ext._grid_blocked(
+    path, stats = run_blocked(
         entry, *call.args, work_cap=False, **dict([fault]), **call.kwargs
     )
     assert _threads_settled(threads) == threads
@@ -661,9 +677,7 @@ def test_rule_6_faults(entry, fault):
     assert (path, stats["reason"]) == ("declined", rule)
     assert _untouched(call, before) == []
     control = gc.base_call(entry, threads=TEAM)
-    path, stats = ext._grid_blocked(
-        entry, *control.args, work_cap=False, **control.kwargs
-    )
+    path, stats = run_blocked(entry, *control.args, work_cap=False, **control.kwargs)
     assert (path, stats["reason"], stats["threads"]) == ("fast", None, TEAM)
     assert _untouched(control, before) != []
 
@@ -678,17 +692,15 @@ def test_rule_5_cgk_copy_fault(entry):
     call = gc.base_call(entry)
     call.values["cgk_1D"] = gc.misaligned(call.values["cgk_1D"], 3)
     before = {k: v.copy() for k, v in call.arrays().items()}
-    path, stats = ext._grid_blocked(
-        entry, *call.args, fail_cgk_copy=True, **call.kwargs
-    )
+    path, stats = run_blocked(entry, *call.args, fail_cgk_copy=True, **call.kwargs)
     assert (path, stats["reason"]) == ("declined", CGK_COPY)
     assert _untouched(call, before) == []
-    path, stats = ext._grid_blocked(entry, *call.args, **call.kwargs)
+    path, stats = run_blocked(entry, *call.args, **call.kwargs)
     assert (path, stats["reason"]) == ("fast", None)
     assert _untouched(call, before) != []
     aligned = gc.base_call(entry)
     assert aligned.values["cgk_1D"].flags.aligned
-    path, stats = ext._grid_blocked(
+    path, stats = run_blocked(
         entry, *aligned.args, fail_cgk_copy=True, **aligned.kwargs
     )
     assert (path, stats["reason"]) == ("fast", None)
@@ -741,7 +753,7 @@ def test_nearest_table_bound(entry, support, oversampling):
         fast_call = with_table(case.call(entry), last)
         with np.errstate(all="ignore"):
             ref_call.run(REFERENCE[entry])
-            path, stats = ext._grid_blocked(entry, *fast_call.args, **fast_call.kwargs)
+            path, stats = run_blocked(entry, *fast_call.args, **fast_call.kwargs)
         assert (path, stats["reason"]) == ("fast", None), last
         for name in gc.WRITTEN[entry]:
             assert gc.same_bits(
@@ -758,8 +770,8 @@ def test_nearest_table_bound(entry, support, oversampling):
     short = with_table(case.call(entry), size=length - 1)
     before = {k: v.copy() for k, v in short.arrays().items()}
     with np.errstate(all="ignore"):
-        path, stats = ext._grid_blocked(entry, *short.args, **short.kwargs)
-        assert getattr(ext, entry)(*short.args, **short.kwargs) == "declined"
+        path, stats = run_blocked(entry, *short.args, **short.kwargs)
+        assert fast_entry(entry)(*short.args, **short.kwargs) == "declined"
     assert (path, stats["reason"]) == ("declined", TABLE)
     assert _untouched(short, before) == []
 

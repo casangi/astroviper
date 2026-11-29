@@ -609,7 +609,7 @@ Path run_gridder(const GridCall& call, Source source, const Tuning& tuning, Stat
     st.scratch_bytes = scratch.bytes;
     uv_scales(call.frequency_coord, call.n_chan, call.delta_l, call.delta_m, call.m_u, call.m_v,
               scratch.uv_scale_u, scratch.uv_scale_v);
-    const Kernels& k = kernels();
+    const Kernels& k = kernels(call.isa);
     const bool single = call.grid_type == Element::complex64;
     bool ran = false;
     switch (source) {
@@ -863,7 +863,7 @@ Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noe
     st.scratch_bytes = slots.bytes;
     uv_scales(call.frequency_coord, call.n_chan, call.delta_l, call.delta_m, call.m_u, call.m_v,
               slots.uv_scale_u, slots.uv_scale_v);
-    const Kernels& k = kernels();
+    const Kernels& k = kernels(call.isa);
     const bool grid_single = call.grid_type == Element::complex64;
     const bool ran =
         call.vis_type == Element::complex64
@@ -878,18 +878,18 @@ Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noe
     return Path::fast;
 }
 
-const Kernels& kernels() {
-    static const Kernels selected = [] {
-        const bool avx2 = astroviper::fast::select_isa() == astroviper::fast::Isa::avx2;
+const Kernels& kernels(astroviper::fast::Isa isa) {
 #if defined(GRID_FAST_AVX2)
-        if (avx2) return avx2_kernels();
+    if (isa == astroviper::fast::Isa::avx2) {
+        static const Kernels avx2 = avx2_kernels();  // made by the first AVX2 call only
+        return avx2;
+    }
 #endif
-        static_cast<void>(avx2);  // read in a build with the AVX2 routines only
-        // The baseline routines: a CPU without AVX2, the generic override, or
-        // a build without the AVX2 routines.
-        return generic_kernels();
-    }();
-    return selected;
+    static_cast<void>(isa);  // read in a build with the AVX2 routines only
+    // The baseline routines: a CPU without AVX2, isa "generic", or a build
+    // without the AVX2 routines.
+    static const Kernels generic = generic_kernels();
+    return generic;
 }
 
 }  // namespace grid_fast

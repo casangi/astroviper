@@ -6,7 +6,8 @@ NaN-aware bitwise (the contract's NaN rule): the same NaN elements (parts), and
 every other element equal as unsigned integers; every input array is
 compared byte for byte (neither writes one).
 
-The three entries run through the extension's private test entry
+The three entries run, with the routines of the session's ``--kernels-isa``
+(``conftest.OPTIONS``), through the extension's private test entry
 ``_grid_blocked`` (the public entries' rules and drivers), which takes the
 block length R of the gridders' records (0: the design's formula), so that
 one call spans many blocks, or, where said, through the public entries; the
@@ -69,9 +70,10 @@ rules are tested in ``test_grid_fast_decline.py``.
 * ``test_normalization_nan_inf``: NaN and infinite normalizations (a zero
   table with infinite weights, a NaN table entry, weights of +-inf) exactly
   where the reference has them, for both gridder entries;
-* ``test_isa_invariance``: the same calls in subprocesses with the default
-  instruction set and with ``ASTROVIPER_KERNELS_ISA=generic`` give the same
-  bits, and ``ISA`` names the instruction set;
+* ``test_isa_invariance``: the same calls with ``isa="best"`` and with
+  ``isa="generic"``, in this process, give the same bits; each runs the
+  routines it names, ``ISA`` names those of ``"best"``, and another ``isa``
+  raises ``ValueError``;
 * ``test_floating_point_state_of_the_calling_thread``: flush-to-zero and
   denormals-are-zero, or rounding toward zero, set on the calling thread:
   the fast path on 1 and on 4 threads gives the reference's bits at one
@@ -79,6 +81,8 @@ rules are tested in ``test_grid_fast_decline.py``.
 """
 
 import ctypes
+import functools
+import hashlib
 import json
 import mmap
 import os
@@ -91,15 +95,31 @@ import numpy as np
 import pytest
 
 from tests.unit.kernels import grid_cases as gc
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.grid._grid_fast_ext",
     reason="fast gridder module not built",
 )
 
+from astroviper._kernels.fast import grid as fast_grid  # noqa: E402
 from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (  # noqa: E402
     _anti_alias_grid_ext as reference,
 )
+
+#: The routines that the fast calls here run: the session's ``--kernels-isa``.
+ISA = OPTIONS["isa"]
+
+
+def run_blocked(entry, *args, **kwargs):
+    """``_grid_blocked`` of the extension, with the routines of ``ISA``."""
+    return ext._grid_blocked(entry, *args, isa=ISA, **kwargs)
+
+
+def fast_entry(entry):
+    """The extension's public entry ``entry``, with the routines of ``ISA``."""
+    return functools.partial(getattr(ext, entry), isa=ISA)
+
 
 GRID, UV, DEGRID = gc.ENTRIES
 DTYPES = {"c64": np.complex64, "c128": np.complex128}
@@ -176,9 +196,7 @@ def run_calls(ref_call, fast_call, block=0):
     entry = ref_call.entry
     with np.errstate(all="ignore"):
         ref_call.run(getattr(reference, entry))
-    path, stats = ext._grid_blocked(
-        entry, *fast_call.args, block=block, **fast_call.kwargs
-    )
+    path, stats = run_blocked(entry, *fast_call.args, block=block, **fast_call.kwargs)
     return ref_call, fast_call, path, stats
 
 
@@ -263,7 +281,7 @@ def test_bitwise_cases(spec, variant):
         ref_call, fast_call = case.call(entry, *dtypes), case.call(entry, *dtypes)
         with np.errstate(all="ignore"):
             ref_call.run(getattr(reference, entry))
-            assert fast_call.run(getattr(ext, entry)) == "fast"
+            assert fast_call.run(fast_entry(entry)) == "fast"
         assert_same(ref_call, fast_call)
         return
     ref_call, fast_call, path, stats = run_both(
@@ -314,7 +332,7 @@ def test_threads_bitwise(spec, variant):
     threads = expected_threads(requested)
     for block in (0,) if entry == DEGRID else THREAD_BLOCKS:
         fast_call = case.call(entry, *dtypes, threads=requested)
-        path, stats = ext._grid_blocked(
+        path, stats = run_blocked(
             entry, *fast_call.args, block=block, work_cap=False, **fast_call.kwargs
         )
         assert path == "fast", block
@@ -364,7 +382,7 @@ def test_wide_stencils(stencil, entry, grid, vis, requested):
     fast_call = case.call(entry, *dtypes, threads=requested)
     with np.errstate(all="ignore"):
         ref_call.run(getattr(reference, entry))
-    path, stats = ext._grid_blocked(
+    path, stats = run_blocked(
         entry, *fast_call.args, block=64, work_cap=False, **fast_call.kwargs
     )
     assert (path, stats["threads"]) == ("fast", expected_threads(requested))
@@ -437,7 +455,7 @@ def test_threads_and_cap(entry, requested):
         with np.errstate(all="ignore"):
             ref_call.run(getattr(reference, entry))
         before = _process_threads()
-        path, stats = ext._grid_blocked(entry, *fast_call.args, **fast_call.kwargs)
+        path, stats = run_blocked(entry, *fast_call.args, **fast_call.kwargs)
         assert _threads_settled(before) == before
         assert path == "fast"
         assert stats["threads"] == expected_threads(requested, updates), cap
@@ -530,7 +548,7 @@ def test_pages(entry, requested):
     with np.errstate(all="ignore"):
         ref_call.run(getattr(reference, entry))
     ref_pages = _resident(ref_call.values["grid"])
-    path, stats = ext._grid_blocked(
+    path, stats = run_blocked(
         entry, *fast_call.args, work_cap=False, **fast_call.kwargs
     )
     fast_pages = _resident(fast_call.values["grid"])
@@ -598,7 +616,7 @@ def test_scratch_formula(entry, plane, requested):
     for k in (2,) if entry == DEGRID else (1, 2, 4):
         for block in (0,) if entry == DEGRID else (0, 64):
             fast_call = case.call(entry, grid_dtype, threads=requested)
-            path, stats = ext._grid_blocked(
+            path, stats = run_blocked(
                 entry,
                 *fast_call.args,
                 block=block,
@@ -664,7 +682,7 @@ for entry, call in calls.items():
     libc.malloc_trim(0)  # the heaps' free pages given back: not resident
     rss, scratch = [rss_anon_kb()], []
     for _ in range(4):
-        path, stats = ext._grid_blocked(entry, *call.args, **call.kwargs)
+        path, stats = ext._grid_blocked(entry, *call.args, isa=sys.argv[2], **call.kwargs)
         assert path == "fast", path
         scratch.append(stats["scratch_bytes"])
         rss.append(rss_anon_kb())
@@ -688,11 +706,8 @@ def test_scratch_is_not_kept_between_calls(run_python):
     scratch's size (plus 256 kB) above where it was, and the next three leave
     it within 256 kB of where the first left it: nothing accumulates from one
     call to the next."""
-    isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
     root = str(Path(__file__).parents[3])
-    result = json.loads(
-        run_python("-c", HEAP_RUN, root, **isa).rpartition("RESULT ")[2]
-    )
+    result = json.loads(run_python("-c", HEAP_RUN, root, ISA).rpartition("RESULT ")[2])
     for entry, run in result.items():
         rss, scratch = run["rss_kb"], max(run["scratch"])
         assert min(run["scratch"]) > 2**20, entry
@@ -825,7 +840,7 @@ def test_misaligned_inputs(variant, offset):
             assert not fast_call.values[name].flags.aligned, name
     with np.errstate(all="ignore"):
         ref_call.run(getattr(reference, entry))
-        assert fast_call.run(getattr(ext, entry)) == "fast"
+        assert fast_call.run(fast_entry(entry)) == "fast"
     assert_same(ref_call, fast_call)
 
 
@@ -858,7 +873,7 @@ def test_degrid_groups(requested, kind, n_pol, pair):
     fast_call = case.call(DEGRID, *dtypes, threads=requested)
     with np.errstate(all="ignore"):
         ref_call.run(reference.anti_alias_degrid)
-    path, stats = ext._grid_blocked(
+    path, stats = run_blocked(
         DEGRID, *fast_call.args, work_cap=False, **fast_call.kwargs
     )
     assert path == "fast"
@@ -1082,37 +1097,44 @@ def test_normalization_nan_inf(entry, name, grid_dtype, block):
 
 
 # ---------------------------------------------------------------- invariance
-ISA_RUN = """
-import hashlib, json, sys
-import numpy as np
-sys.path.insert(0, sys.argv[1])
-from tests.unit.kernels import grid_cases as gc
-from astroviper._kernels.fast.grid import _grid_fast_ext as ext
-from astroviper._kernels.fast.grid import ISA
-assert ISA == ext.ISA
+#: The entry and dtype pairs of ``test_bitwise_cases``: (entry, grid, vis).
+ISA_VARIANTS = [
+    (GRID, g, v) for g in (np.complex64, np.complex128) for v in DTYPES.values()
+]
+ISA_VARIANTS += [(UV, g, np.complex128) for g in (np.complex64, np.complex128)]
+ISA_VARIANTS += [
+    (DEGRID, g, v) for g in (np.complex64, np.complex128) for v in DTYPES.values()
+]
 
-def digest(a):
+
+def _digest(a):
+    """The bits of ``a`` (of its parts), NaN elements as 0, hashed."""
     parts = np.ascontiguousarray(a)
     parts = parts.view(parts.real.dtype) if parts.dtype.kind == "c" else parts
     bits = gc.bits(parts).copy()
     bits[np.isnan(parts)] = 0
     return hashlib.sha256(bits.tobytes()).hexdigest()
 
-c64, c128 = np.complex64, np.complex128
-variants = [(gc.ENTRIES[0], g, v) for g in (c64, c128) for v in (c128, c64)]
-variants += [(gc.ENTRIES[1], g, c128) for g in (c64, c128)]
-variants += [(gc.ENTRIES[2], g, v) for g in (c64, c128) for v in (c64, c128)]
-out = {}
-for spec in json.loads(sys.argv[2]):
-    case = gc.fast_edge_case(*spec[1:]) if spec[0] == "suite" else gc.edge_case(spec[1])
-    for entry, grid_dtype, vis_dtype in variants:
-        call = case.call(entry, grid_dtype, vis_dtype)
-        path, _ = ext._grid_blocked(entry, *call.args, block=100, **call.kwargs)
-        assert path == "fast"
-        key = "/".join(map(str, [*spec, entry, np.dtype(grid_dtype).name, np.dtype(vis_dtype).name]))
-        out[key] = [digest(call.values[name]) for name in gc.WRITTEN[entry]]
-print(json.dumps({"isa": ISA, "digests": out}))
-"""
+
+def _isa_digests(isa):
+    """Every suite case and named edge case at R = 100 through every pair of
+    ``ISA_VARIANTS``, with the routines of ``isa``: the digests of the written
+    arrays by call, and the instruction sets the calls' routines named."""
+    out, names = {}, set()
+    for spec in (p.values[0] for p in CASES):
+        case = _case(spec)
+        for entry, grid_dtype, vis_dtype in ISA_VARIANTS:
+            call = case.call(entry, grid_dtype, vis_dtype)
+            with np.errstate(all="ignore"):
+                path, stats = ext._grid_blocked(
+                    entry, *call.args, block=100, isa=isa, **call.kwargs
+                )
+            assert path == "fast"
+            names.add(stats["isa"])
+            dtypes = (np.dtype(grid_dtype).name, np.dtype(vis_dtype).name)
+            key = "/".join(map(str, [*spec, entry, *dtypes]))
+            out[key] = [_digest(call.values[name]) for name in gc.WRITTEN[entry]]
+    return out, names
 
 
 def _has_avx2():
@@ -1124,25 +1146,56 @@ def _has_avx2():
     return platform.machine().lower() in ("x86_64", "amd64") and " avx2" in flags
 
 
-def test_isa_invariance(run_python):
+def test_isa_invariance():
     """Every suite case and named edge case at R = 100, through every entry
-    and dtype of ``test_bitwise_cases``: the bits (NaN-aware) of the default
-    instruction set equal those of ``ASTROVIPER_KERNELS_ISA=generic``, each in
-    its own process, and ``ISA`` is ``"avx2"`` where the CPU has it
-    (``"generic"`` else) and ``"generic"`` under the override."""
-    specs = [list(spec) for spec in (p.values[0] for p in CASES)]
-    root = str(Path(__file__).parents[3])
-    results = {}
-    for name, env in (
-        ("default", {}),
-        ("generic", {"ASTROVIPER_KERNELS_ISA": "generic"}),
-    ):
-        out = run_python("-c", ISA_RUN, root, json.dumps(specs), **env)
-        results[name] = json.loads(out.strip().splitlines()[-1])
-    assert results["generic"]["isa"] == "generic"
-    assert results["default"]["isa"] == ("avx2" if _has_avx2() else "generic")
-    assert len(results["default"]["digests"]) == 10 * len(specs)
-    assert results["default"]["digests"] == results["generic"]["digests"]
+    and dtype of ``test_bitwise_cases``: the bits (NaN-aware) of
+    ``isa="best"`` equal those of ``isa="generic"``, in this process; the
+    calls run the routines their ``isa`` names (``"generic"``, and ``ISA``,
+    which is ``"avx2"`` where the CPU has it and ``"generic"`` else)."""
+    best, best_names = _isa_digests("best")
+    generic, generic_names = _isa_digests("generic")
+    assert ext.ISA == fast_grid.ISA == ("avx2" if _has_avx2() else "generic")
+    assert best_names == {ext.ISA}
+    assert generic_names == {"generic"}
+    assert len(best) == 10 * len(CASES)
+    assert best == generic
+
+
+def test_the_isa_option():
+    """``bind(entry)`` and ``bind(entry, isa="best")`` are the module's
+    entries; another ``isa`` raises ``ValueError``, there and in the
+    extension's entries; a call with an ``isa`` keyword, which the reference
+    does not take, runs the reference and raises its error."""
+    for entry in gc.ENTRIES:
+        assert fast_grid.bind(entry) is fast_grid.bind(entry, isa="best")
+        assert fast_grid.bind(entry) is getattr(fast_grid, entry)
+    message = (
+        r"^isa='avx512': expected 'best' \(the best instruction set of the CPU\) "
+        r"or 'generic' \(the baseline routines\)$"
+    )
+    with pytest.raises(ValueError, match=message):
+        fast_grid.bind(GRID, isa="avx512")
+    with pytest.raises(ValueError, match=message):
+        ext.anti_alias_grid(isa="avx512")
+    with pytest.raises(ValueError, match=message):
+        ext._grid_blocked(GRID, isa="avx512")
+    with pytest.raises(ValueError, match="is not an entry of"):
+        fast_grid.bind("dft_predict")
+    assert ext.anti_alias_grid(isa="generic") == "declined"  # no arguments
+    case = _case(CASES[0].values[0])
+    for entry in gc.ENTRIES:
+        for isa in ("best", "generic"):
+            ref_call, fast_call = case.call(entry), case.call(entry)
+            error, arrays = gc.outcome(
+                functools.partial(getattr(reference, entry), isa=isa), ref_call
+            )
+            assert error is not None and error[0] == "TypeError"
+            fast = functools.partial(fast_grid.bind(entry, isa=isa), isa=isa)
+            fast_error, fast_arrays = gc.outcome(fast, fast_call)
+            assert fast_error == error
+            assert fast_arrays.keys() == arrays.keys()
+            for name, array in arrays.items():
+                assert gc.same_bits(fast_arrays[name], array), (entry, isa, name)
 
 
 FP_STATE_RUN = """
@@ -1207,7 +1260,9 @@ with np.errstate(all="ignore"):
                     fast = case.call(entry, grid_dtype, vis_dtype, threads=threads)
                     path, stats = in_state(
                         state,
-                        lambda c: ext._grid_blocked(entry, *c.args, work_cap=False, **c.kwargs),
+                        lambda c: ext._grid_blocked(
+                            entry, *c.args, work_cap=False, isa=sys.argv[2], **c.kwargs
+                        ),
                         fast,
                     )
                     rows += 1
@@ -1232,9 +1287,8 @@ def test_floating_point_state_of_the_calling_thread(run_python):
     at one thread in the same state, for the three entries on data with
     subnormal weights and grid cells; and each state changes the reference's
     bits somewhere (the test sees it)."""
-    isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
     root = str(Path(__file__).parents[3])
-    out = run_python("-c", FP_STATE_RUN, root, **isa)
+    out = run_python("-c", FP_STATE_RUN, root, ISA)
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["rows"] == 3 * 5 * 3 * 2
     assert result["mismatches"] == []

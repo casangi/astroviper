@@ -1,14 +1,17 @@
 // Python entries of the fast anti-aliasing gridder and degridder.
 //
-// anti_alias_grid(*args, **kwargs), anti_alias_grid_uv_sampling(...) and
-// anti_alias_degrid(...) take the reference's arguments and return the path
-// they took: "fast" (the outputs are written) or "declined" (nothing was
-// written, and the caller runs the reference binding with the same
-// arguments). They never raise. They decline every call that the reference
-// binding would not run exactly as given, with defined behaviour, or that the
-// fast path cannot run, so that pybind11's conversions, the defaults and
-// every error message stay the reference's. The rules (DESIGN section 5) are
-// checked here with the GIL held, in this order, before anything is written:
+// anti_alias_grid(*args, isa="best", **kwargs),
+// anti_alias_grid_uv_sampling(...) and anti_alias_degrid(...) take the
+// reference's arguments and return the path they took: "fast" (the outputs
+// are written) or "declined" (nothing was written, and the caller runs the
+// reference binding with the same arguments). isa names the routines of the
+// call (fast/common/isa.hpp): "best" or "generic", which give the same bits;
+// any other value raises ValueError. They never raise for the reference's
+// arguments: they decline every call that the reference binding would not
+// run exactly as given, with defined behaviour, or that the fast path cannot
+// run, so that pybind11's conversions, the defaults and every error message
+// stay the reference's. The rules (DESIGN section 5) are checked here with
+// the GIL held, in this order, before anything is written:
 //
 // 1. binding: at most 16, 15 or 14 positional arguments (anti_alias_grid,
 //    anti_alias_grid_uv_sampling, anti_alias_degrid), keyword names compared
@@ -16,24 +19,26 @@
 //    unknown or given twice, and every parameter without a default given;
 // 2. types the reference takes without a conversion: grid (and the degrid's
 //    vis_data) an ndarray whose dtype is NumPy's native complex64 or
-//    complex128 (the reference's .is() test); anti_alias_grid's vis_data
-//    complex128 or, by user decision U3, complex64 (read in place and
-//    widened exactly, the bits of the reference's own complex128 copy); the
-//    other arrays of the reference's element type, native and C-contiguous
-//    (pybind11's own test, check_); n_uv and delta_lm as the reference's
-//    forcecast caster makes them; support, oversampling, interpolation and
+//    complex128 by identity (the reference's test before main #460, which
+//    compares by equality: an equal copy of the descriptor declines here and
+//    runs on the reference); anti_alias_grid's vis_data complex128 or, by
+//    user decision U3, complex64 (read in place and widened exactly, the bits
+//    of the reference's own complex128 copy); the other arrays of the
+//    reference's element type, native and C-contiguous (pybind11's own test,
+//    check_); n_uv and delta_lm as the reference's forcecast caster makes
+//    them; support, oversampling, interpolation and
 //    processing_function_threads as its int caster takes them;
 // 3. the reference binding's checks: the dimensions, C-contiguity, a
 //    writable grid and normalization (grid entries) or vis_data (degrid), a
-//    1-D delta_lm;
+//    delta_lm of shape (2,);
 // 4. what the reference would run as undefined behaviour: an extent, a size
 //    or an index beyond int (exceeds_int); the shapes it never checks
 //    (normalization against the grid, vis_data and weight against uvw and
-//    the maps, the maps and frequency_coord 1-D of their lengths, delta_lm of
-//    at least 2 values); map values outside the grid; and the fast path's
-//    limits: support 1 to 128, oversampling 1 to 2^20, a kernel table that
-//    every offset reads inside of, and every floating-point exception masked
-//    on the calling thread (fp_exceptions_masked);
+//    the maps, the maps and frequency_coord 1-D of their lengths); map values
+//    outside the grid; and the fast path's limits: support 1 to 128,
+//    oversampling 1 to 2^20, a kernel table that every offset reads inside
+//    of, and every floating-point exception masked on the calling thread
+//    (fp_exceptions_masked);
 // 5. memory: the grid entries' grid and normalization aligned (the reference
 //    adds to them with atomic compare-exchange); no written array sharing
 //    memory with another array argument;
@@ -52,15 +57,17 @@
 //
 // Test entries (private): _grid_blocked(entry, *args, block=0,
 // bands_per_thread=2, work_cap=True, fail_alloc=False, fail_thread_start=0,
-// fail_cgk_copy=False, **kwargs) runs one call of `entry` ("anti_alias_grid",
-// "anti_alias_grid_uv_sampling" or "anti_alias_degrid") through the same
+// fail_cgk_copy=False, isa="best", **kwargs) runs one call of `entry`
+// ("anti_alias_grid", "anti_alias_grid_uv_sampling" or "anti_alias_degrid")
+// with the routines of isa through the same
 // rules and drivers, the gridders with block length `block` (0: the formula
 // of DESIGN section 4.1) and bands_per_thread bands per thread, the thread
 // count capped by the work unless work_cap is false, and with faults injected
 // (rule 6: a failing scratch allocation, the start of worker
 // fail_thread_start failing; rule 5: the aligned copy of a misaligned cgk_1D
 // failing), and returns (path, stats), stats["reason"] naming the rule a
-// declined call breaks (None when it runs);
+// declined call breaks (None when it runs) and stats["isa"] the instruction
+// set of the routines (Kernels::isa);
 // _exceeds_int(grid_shape, vis_shape, uvw_shape) is rule 4's int predicate,
 // on shapes only.
 
@@ -205,8 +212,8 @@ std::optional<py::array> typed(py::handle object) {
 
 // The element type of an argument the reference takes as an untyped py::array
 // and dispatches on (grid, and the degrid's vis_data): complex64 or
-// complex128 when its dtype is NumPy's native one (the reference's .is()
-// test), else none.
+// complex128 when its dtype is NumPy's native one, by identity (see rule 2
+// above), else none.
 std::optional<Element> complex_type(const py::array& array) {
     if (array.dtype().is(py::dtype::of<std::complex<float>>())) return Element::complex64;
     if (array.dtype().is(py::dtype::of<std::complex<double>>())) return Element::complex128;
@@ -316,11 +323,12 @@ struct Accepted {
 };
 
 // The rules of DESIGN section 5, in order: nullptr when the fast path runs
-// the call (`out` then holds it), else the reason it declines. Nothing is
-// written. fail_copy (the test entry's injected fault): the aligned copy of a
-// misaligned cgk_1D fails, as when NumPy cannot allocate it.
-const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Accepted& out,
-                   bool fail_copy = false) {
+// the call (`out` then holds it, with the routines of isa), else the reason it
+// declines. Nothing is written. fail_copy (the test entry's injected fault):
+// the aligned copy of a misaligned cgk_1D fails, as when NumPy cannot
+// allocate it.
+const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
+                   const py::dict& kwargs, Accepted& out, bool fail_copy = false) {
     // 1. binding
     const Layout at = layout_of(entry);
     std::array<py::handle, kMaxParameters> bound{};
@@ -383,7 +391,7 @@ const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Ac
 
     // 3. the reference binding's checks, as predicates
     if (grid.ndim() != 5 || (gridder && normalization->ndim() != 3) || (vis && vis->ndim() != 4) ||
-        uvw->ndim() != 3 || uvw->shape(2) != 3 || delta_lm.ndim() != 1)
+        uvw->ndim() != 3 || uvw->shape(2) != 3 || delta_lm.ndim() != 1 || delta_lm.shape(0) != 2)
         return kDimensions;
     if (!has_flag(grid, py::array::c_style) || (vis && !has_flag(*vis, py::array::c_style)))
         return kContiguous;
@@ -405,7 +413,7 @@ const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Ac
     if (exceeds_int(grid_shape, rows_shape, uvw_shape)) return kIntRange;
     if ((gridder && !has_shape(*normalization, grid_shape, 3)) ||
         (vis && !has_shape(*vis, rows_shape, 4)) || (weight && !has_shape(*weight, rows_shape, 4)) ||
-        frequency_coord->shape(0) != n_chan || time_map->shape(0) != n_time || delta_lm.size() < 2)
+        frequency_coord->shape(0) != n_chan || time_map->shape(0) != n_time)
         return kShape;
     const auto [m_time, m_chan, m_pol, m_u, m_v] = grid_shape;
     if (!valid_map(*frequency_map, m_chan) || !valid_map(*time_map, m_time) ||
@@ -475,6 +483,7 @@ const char* accept(Entry entry, const py::args& args, const py::dict& kwargs, Ac
         call.oversampling = oversampling;
         call.interpolation = interpolation;
         call.threads = threads;
+        call.isa = isa;
     };
     if (gridder) {
         grid_fast::GridCall& call = out.grid;
@@ -514,13 +523,15 @@ const char* path_name(grid_fast::Path path) {
     return path == grid_fast::Path::fast ? kFast : kDeclined;
 }
 
-// A public entry: the rules, then the driver; never raises (a call that the
-// rules cannot judge is left to the reference).
+// A public entry: the rules, then the driver with the routines of isa; never
+// raises for the reference's arguments (a call that the rules cannot judge is
+// left to the reference); ValueError for another isa.
 template <Entry kEntry>
-py::str run(const py::args& args, const py::kwargs& kwargs) {
+py::str run(const py::args& args, const std::string& isa, const py::kwargs& kwargs) {
+    const astroviper::fast::Isa routines = astroviper::fast::parse_isa(isa);
     Accepted accepted;
     try {
-        if (accept(kEntry, args, kwargs, accepted) != nullptr) return kDeclined;
+        if (accept(kEntry, routines, args, kwargs, accepted) != nullptr) return kDeclined;
     } catch (...) {
         return kDeclined;
     }
@@ -544,10 +555,13 @@ py::dict stats_dict(const grid_fast::Stats& stats, const char* reason) {
 py::tuple grid_blocked(const py::str& entry_name, const py::args& args, const py::kwargs& kwargs) {
     grid_fast::Tuning tuning;
     bool fail_copy = false;
+    astroviper::fast::Isa isa = astroviper::fast::best_isa();
     py::dict rest;
     for (const auto& [key, value] : kwargs) {
         if (py::isinstance<py::str>(key) && key.cast<std::string>() == "fail_cgk_copy") {
             fail_copy = value.cast<bool>();
+        } else if (py::isinstance<py::str>(key) && key.cast<std::string>() == "isa") {
+            isa = astroviper::fast::parse_isa(value.cast<std::string>());
         } else if (py::isinstance<py::str>(key) && key.cast<std::string>() == "block") {
             tuning.block = value.cast<i64>();
         } else if (py::isinstance<py::str>(key) && key.cast<std::string>() == "bands_per_thread") {
@@ -581,7 +595,7 @@ py::tuple grid_blocked(const py::str& entry_name, const py::args& args, const py
     }
     Accepted accepted;
     grid_fast::Stats stats;
-    const char* reason = accept(entry, args, rest, accepted, fail_copy);
+    const char* reason = accept(entry, isa, args, rest, accepted, fail_copy);
     grid_fast::Path path = grid_fast::Path::declined;
     if (reason == nullptr) {
         path = execute(accepted, tuning, &stats);
@@ -589,7 +603,9 @@ py::tuple grid_blocked(const py::str& entry_name, const py::args& args, const py
             reason = stats.decline == grid_fast::Decline::thread_start ? kThreadStart : kScratch;
         }
     }
-    return py::make_tuple(path_name(path), stats_dict(stats, reason));
+    py::dict out = stats_dict(stats, reason);
+    out["isa"] = grid_fast::kernels(isa).isa;
+    return py::make_tuple(path_name(path), out);
 }
 
 // The extents of `shape` (a sequence of n non-negative ints).
@@ -617,32 +633,39 @@ PYBIND11_MODULE(_grid_fast_ext, module) {
     module.doc() =
         "Fast anti-aliasing gridder and degridder: the reference's bits at "
         "processing_function_threads=1, declining every other call to the reference";
-    module.attr("ISA") = grid_fast::kernels().isa;  // chosen once, at this import
+    // The routines that isa="best" selects in this process.
+    module.attr("ISA") = grid_fast::kernels(astroviper::fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     module.def("anti_alias_grid", &run<Entry::grid>,
-               "anti_alias_grid(*args, **kwargs) with the reference's arguments: adds to grid "
-               "and normalization and returns 'fast', or writes nothing and returns 'declined' "
-               "(the caller then runs the reference).");
+               "anti_alias_grid(*args, isa='best', **kwargs) with the reference's arguments: adds "
+               "to grid and normalization and returns 'fast', or writes nothing and returns "
+               "'declined' (the caller then runs the reference). isa: the routines of the call, "
+               "'best' (those of ISA) or 'generic', which give the same bits.",
+               py::arg("isa") = "best");
     module.def("anti_alias_grid_uv_sampling", &run<Entry::uv>,
-               "anti_alias_grid_uv_sampling(*args, **kwargs) with the reference's arguments: "
-               "adds to grid and normalization and returns 'fast', or writes nothing and returns "
-               "'declined' (the caller then runs the reference).");
+               "anti_alias_grid_uv_sampling(*args, isa='best', **kwargs) with the reference's "
+               "arguments: adds to grid and normalization and returns 'fast', or writes nothing "
+               "and returns 'declined' (the caller then runs the reference); isa as for "
+               "anti_alias_grid.",
+               py::arg("isa") = "best");
     module.def("anti_alias_degrid", &run<Entry::degrid>,
-               "anti_alias_degrid(*args, **kwargs) with the reference's arguments: writes "
-               "vis_data and returns 'fast', or writes nothing and returns 'declined' (the "
-               "caller then runs the reference).");
+               "anti_alias_degrid(*args, isa='best', **kwargs) with the reference's arguments: "
+               "writes vis_data and returns 'fast', or writes nothing and returns 'declined' (the "
+               "caller then runs the reference); isa as for anti_alias_grid.",
+               py::arg("isa") = "best");
     module.def("_grid_blocked", &grid_blocked,
                "Test entry: _grid_blocked(entry, *args, block=0, bands_per_thread=2, "
                "work_cap=True, fail_alloc=False, fail_thread_start=0, fail_cgk_copy=False, "
-               "**kwargs) runs a call of "
+               "isa='best', **kwargs) runs a call of "
                "entry ('anti_alias_grid', 'anti_alias_grid_uv_sampling' or 'anti_alias_degrid') "
+               "with the routines of isa "
                "through the decline rules and the fast driver, the gridders with block length "
                "`block` (0: the design's formula) and bands_per_thread bands per thread, the "
                "thread count capped by the work unless work_cap is false, a failing scratch "
                "allocation (fail_alloc), start of worker fail_thread_start or aligned copy of a "
                "misaligned cgk_1D (fail_cgk_copy) injected, and "
                "returns (path, stats); stats['reason'] names the rule a declined call breaks "
-               "(None when it runs).",
+               "(None when it runs), stats['isa'] the instruction set of the routines.",
                py::arg("entry"));
     module.def("_exceeds_int", &exceeds_int_entry,
                "Test entry: _exceeds_int(grid_shape, vis_shape, uvw_shape) is the decline rule "

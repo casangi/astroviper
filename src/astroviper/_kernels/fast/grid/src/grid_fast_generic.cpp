@@ -1,8 +1,8 @@
 // The fast gridder's routines for the baseline instruction set
 // (grid_fast_kernels.hpp): the vector-extension code of grid_fast_kernels.inc,
 // which the compiler splits into SSE2 halves (or scalar code off x86-64). It is
-// the only build on platforms other than x86-64 and the
-// ASTROVIPER_KERNELS_ISA=generic override, and gives the AVX2 routines' bits
+// the only build on platforms other than x86-64 and what a call with
+// isa="generic" runs, and gives the AVX2 routines' bits
 // (NaN payloads aside).
 
 #include <cstdint>

@@ -1,4 +1,4 @@
-# The fast anti-aliasing gridder and degridder (ASTROVIPER_KERNELS=grid=fast), see __init__.py.
+# The fast anti-aliasing gridder and degridder (kernels="grid=fast"), see __init__.py.
 # The reference's kernel_lookup.hpp is included (read only) by src/grid_fast.cpp, a generic unit.
 astroviper_add_fast_kernel_module(
     NAME _grid_fast_ext

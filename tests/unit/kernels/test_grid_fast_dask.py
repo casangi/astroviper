@@ -1,6 +1,7 @@
 """The fast gridder and degridder in Dask workers: a 2-worker ToolVIPER
-``local_client`` under ``ASTROVIPER_KERNELS=grid=fast`` with the trace, in a
-subprocess (one cluster per process).
+``local_client``, each task given ``kernels={"selection": "grid=fast",
+"trace": ...}`` (in the subprocess's arguments), in a subprocess (one
+cluster per process).
 
 The driver makes the calls of one random case (2,000 samples of 2
 polarizations on 64 x 64 planes, support 7, NaN, infinite and zero data
@@ -22,19 +23,18 @@ on the inputs as they arrived and on copies of them at odd byte offsets of
 buffers (the test prints the inputs that each call read misaligned).
 
 A worker makes the grids and its outputs as a task does, with NumPy's own
-dtype descriptors: unpickling copies a descriptor, and the reference binding
-tests a grid's dtype (and the degrid's vis_data's) by identity with NumPy's,
-so that it raises on a grid shipped as it arrived (and the fast path
-declines it). The gridders' grid and normalization are fresh arrays
+dtype descriptors: unpickling copies a descriptor, and the fast path tests a
+grid's dtype (and the degrid's vis_data's) by identity with NumPy's, as the
+reference binding did before main's #460 (which compares them by equality),
+so that it declines a grid shipped as it arrived. The gridders' grid and normalization are fresh arrays
 (aligned, as the fast path requires of them); the degrid's grid and
 visibilities are copies at odd byte offsets of buffers (read and written at
-any alignment). A worker calls the entries through the hooked shim, and its
+any alignment). A worker calls the entries that ``resolve`` gives for that
+value (as the call sites do, so with ``isa="best"``), and its
 outputs are those of the driver's ``grid=ref1`` run of the same calls (the
 reference at one thread), NaN-aware bit for bit, its inputs unchanged.
 Every gridder call in the workers' trace files has impl ``fast`` and path
-``fast``; none declines, and the driver traces none. The test runs the
-workers under the instruction set of its own session
-(``ASTROVIPER_KERNELS_ISA``, if set, is passed on).
+``fast``; none declines, and the driver traces none.
 """
 
 import json
@@ -60,18 +60,18 @@ sys.path.insert(0, sys.argv[1])
 from tests.unit.kernels import grid_cases as gc
 from astroviper._kernels import impl
 
+KERNELS, WORK = json.loads(sys.argv[2]), sys.argv[3]
 
-def run_calls(calls):
+
+def run_calls(calls, kernels):
     import os
     import numpy as np
+    from astroviper._kernels import resolve
     from astroviper._kernels.fast.grid import ISA, _grid_fast_ext
-    from astroviper.processing_functions.imaging.gridders import (
-        anti_alias_grid_cpp as gridder,
-    )
 
     def native(array, offset=None):
-        # A copy with NumPy's own descriptor of its dtype, which the reference
-        # binding requires of a grid (and of the degrid's vis_data) by
+        # A copy with NumPy's own descriptor of its dtype, which the fast
+        # path requires of a grid (and of the degrid's vis_data) by
         # identity, where unpickling copies it; with an offset, at that byte
         # offset of a buffer (misaligned).
         dtype = np.dtype(array.dtype.type)
@@ -102,7 +102,7 @@ def run_calls(calls):
             for i in inputs:
                 args[i] = native(args[i], 1 + 2 * (i % 4))
         before = {i: args[i].tobytes() for i in inputs}
-        getattr(gridder, entry)(*args, **kwargs)
+        resolve(kernels, "grid", entry)(*args, **kwargs)
         blocked = None
         if team:  # the same call on fresh outputs through the private entry
             again = list(args)
@@ -153,16 +153,16 @@ for (entry, grid_dtype, vis_dtype), source, team in [
         reference.run(impl("grid", entry, "ref1"))
     expected.append([reference.values[name] for name in gc.WRITTEN[entry]])
 
-work = os.environ["WORK_DIR"]
 client = local_client(
-    cores=2, memory_limit="1GiB", dask_local_dir=os.path.join(work, "dask"),
+    cores=2, memory_limit="1GiB", dask_local_dir=os.path.join(WORK, "dask"),
     dashboard_address=None,
 )
 try:
     workers = []
     for address in sorted(client.scheduler_info()["workers"]):
         future = client.submit(
-            run_calls, calls, workers=[address], allow_other_workers=False, pure=False,
+            run_calls, calls, KERNELS, workers=[address], allow_other_workers=False,
+            pure=False,
         )
         done, isa, pid = future.result()
         twice = [e for e in expected for _ in range(2)]  # as shipped, then moved
@@ -205,24 +205,16 @@ def _cpus():
 
 def test_dask_workers_run_the_fast_gridder(run_python, tmp_path):
     trace = tmp_path / "trace"
-    isa = {k: os.environ[k] for k in ("ASTROVIPER_KERNELS_ISA",) if os.environ.get(k)}
+    kernels = {"selection": "grid=fast", "trace": str(trace)}
     root = str(Path(__file__).parents[3])
-    out = run_python(
-        "-c",
-        DRIVER,
-        root,
-        ASTROVIPER_KERNELS="grid=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        WORK_DIR=str(tmp_path),
-        **isa,
-    )
+    out = run_python("-c", DRIVER, root, json.dumps(kernels), str(tmp_path))
     result = json.loads(out.rpartition("RESULT ")[2])
     workers, entries = result["workers"], result["entries"]
     for worker in workers:  # the inputs that each call read misaligned
         misaligned = zip(entries, worker["misaligned_inputs"], strict=True)
         print(worker["pid"], list(misaligned))
     assert len({w["pid"] for w in workers}) == len(workers) == 2
-    assert {w["isa"] for w in workers} == {ISA}  # this session's instruction set
+    assert {w["isa"] for w in workers} == {ISA}  # the routines of isa="best"
     degrid = [i for i, e in enumerate(entries) if e == "anti_alias_degrid"]
     team_threads = min(2, _cpus())
     for worker in workers:

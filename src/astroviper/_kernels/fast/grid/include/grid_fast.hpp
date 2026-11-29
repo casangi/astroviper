@@ -1,6 +1,6 @@
 #pragma once
 
-// The fast anti-aliasing gridder (ASTROVIPER_KERNELS=grid=fast): the calls as
+// The fast anti-aliasing gridder (kernels="grid=fast"): the calls as
 // the binding (python/bindings.cpp) hands them to the drivers
 // (src/grid_fast.cpp) once it has accepted them, and the drivers.
 //
@@ -48,6 +48,7 @@
 #include <cstdint>
 
 #include "grid_fast_kernels.hpp"
+#include "isa.hpp"
 
 namespace grid_fast {
 
@@ -95,6 +96,7 @@ struct GridCall {
     double delta_l, delta_m;
     int support, oversampling, interpolation;
     int threads;  // processing_function_threads as given (the bits do not depend on it)
+    astroviper::fast::Isa isa;  // the routines of the call (the entry's isa option)
 };
 
 // An anti_alias_degrid call the binding accepted: grid (complex64 or
@@ -117,6 +119,7 @@ struct DegridCall {
     double delta_l, delta_m;
     int support, oversampling, interpolation;
     int threads;
+    astroviper::fast::Isa isa;
 };
 
 // Test settings of a call (the private entry _grid_blocked): the block length
@@ -204,10 +207,9 @@ i64 degrid_scratch_bytes(int support, i64 n_pol, i64 n_chan, int workers);
 // phase_b_ns.
 Path degrid_call(const DegridCall& call, const Tuning& tuning, Stats* stats) noexcept;
 
-// The routines of this process's instruction set
-// (astroviper::fast::select_isa of fast/common/isa.hpp), chosen once, at the
-// first call (the module's import); throws std::invalid_argument for an
-// invalid ASTROVIPER_KERNELS_ISA.
-const Kernels& kernels();
+// The routines of instruction set isa (fast/common/isa.hpp), which a call
+// chooses (parse_isa of its isa option). isa is avx2 only where best_isa()
+// returns it.
+const Kernels& kernels(astroviper::fast::Isa isa);
 
 }  // namespace grid_fast
