@@ -2043,6 +2043,9 @@ def _assert_passes(runs, place, exercises=frozenset(gpu_asp.PASSES)):
         assert r["upload_bytes"] >= 0 and r["download_bytes"] >= 0
         assert r["pass_s"] >= 0.0 and (r["pass_s"] > 0.0) == bool(passes)
         assert r["lazy_sums"] == 0 or "search" in passes, r
+        # no replay (L6b review r1 H1): a residency bug (Uncertain), a pass that did not run where it was
+        # placed (DeviceFailure) or a value that is not finite would replay bitwise, unseen by the digests
+        assert r["replays"] == 0 and set(r["replay_reasons"].values()) == {0}, r
 
 
 @pytest.mark.parametrize("place", list(PLACES))
