@@ -18,7 +18,7 @@ kernel       entries                           implementations
 ``asp``      ``clean``, ``clean_cube``         ``ref``, ``fast``, ``gpu``
 ``fft``      ``ifft_uv_to_lm``,                ``ref``, ``gpu``
              ``fft_lm_to_uv``
-``grid``     ``anti_alias_grid``,              ``ref``, ``ref1``
+``grid``     ``anti_alias_grid``,              ``ref``, ``fast``, ``gpu``, ``ref1``
              ``anti_alias_grid_uv_sampling``,
              ``anti_alias_degrid``
 ``weights``  ``grid_imaging_weights``,         ``ref``
@@ -26,7 +26,11 @@ kernel       entries                           implementations
 ===========  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
-``dft=fast`` and ``fft=gpu``, which agree with it to rounding. The ``fft``
+``dft=fast`` and ``fft=gpu``, which agree with it to rounding, and
+``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s grids and
+normalizations bit for bit (the reference gridder at one thread; the
+reference's grids at more than one thread change from run to run), and the
+reference's degridded visibilities. The ``fft``
 entries are the uv <-> lm transforms of
 ``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``: its
 callers there (the image, PSF and model transforms) and in ``feather.py``
@@ -53,15 +57,16 @@ a selection::
     <kernel>  := dft | hogbom | asp | fft | grid | weights
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
-``"gpu"`` selects ``hogbom=gpu``, ``asp=gpu`` and ``fft=gpu``, and ``"ref1"``
-selects ``grid=ref1``); each ``<kernel>=<impl>`` then sets one kernel; kernels
-that no token names stay ``ref``. The grammar is strict: lowercase, no spaces,
-no kernel named twice, and ``""`` is refused. A bare token covers the kernels
-registered when it is read, so the meaning of ``"fast"`` grows as kernels
-gain a ``fast`` implementation; a selection that must stay the same names
-each of its kernels (``"dft=fast,hogbom=gpu,asp=fast,fft=gpu"``). ``"ref"`` routes
-through the switch to the reference entries themselves (traced only when a
-trace is set). Examples: ``"fast"``, ``"fast,hogbom=gpu"``,
+``"gpu"`` selects ``hogbom=gpu``, ``asp=gpu``, ``fft=gpu`` and ``grid=gpu``, and
+``"ref1"`` selects ``grid=ref1``); each ``<kernel>=<impl>`` then sets one
+kernel; kernels that no token names stay ``ref``. The grammar is strict:
+lowercase, no spaces, no kernel named twice, and ``""`` is refused. A bare
+token covers the kernels registered when it is read, so the meaning of
+``"fast"`` grows as kernels gain a ``fast`` implementation; a selection that
+must stay the same names each of its kernels
+(``"dft=fast,hogbom=gpu,asp=fast,fft=gpu"``). ``"ref"`` routes through the
+switch to the reference entries themselves (traced only when a trace is
+set). Examples: ``"fast"``, ``"fast,hogbom=gpu"``,
 ``"fast,hogbom=gpu,fft=gpu"``, ``"dft=fast"``.
 
 A **dict** holds the selection and the options; a missing key takes its
@@ -75,8 +80,9 @@ default, any other key is refused, and the dict is never modified:
     ``_switch``): ``hogbom``, the pixels that the largest plane with a budget
     searches (default 2,359,296 = 1536**2); ``fft``, the pixels of a plane
     (default 16,384 = 128**2); ``asp``, the pixels of a plane (default 16,384 =
-    128**2). ``0`` sends every call the GPU can take to the GPU. An entry for
-    a kernel not selected as ``gpu`` has no effect.
+    128**2); ``grid``, the stencil updates of a call (visibilities x
+    support**2; default 156,000,000). ``0`` sends every call the GPU can take
+    to the GPU. An entry for a kernel not selected as ``gpu`` has no effect.
 ``"gpu_memory_limit"`` (int, str or None, default None)
     The most device memory a ``gpu`` call may use, counting what CuPy's memory
     pool of the process already holds: a byte count ``> 0`` or ``"<p>%"``
@@ -86,7 +92,8 @@ default, any other key is refused, and the dict is never modified:
     decided before it writes anything: ``fft`` with the reference, counting
     the work area of the call's cuFFT plan; ``hogbom`` with ``hogbom=fast``;
     ``asp`` with ``asp=fast``, its slots first cut to those that fit
-    (``"no_slot"`` when none does).
+    (``"no_slot"`` when none does); ``grid`` on its CPU path (``grid=fast``,
+    or ``grid=ref1`` and, for the degrid, the reference when it is not built).
     CuPy's own pool limit, when set, applies as well; the pool's limit itself
     is never changed, so other CuPy code of the process is not limited by
     this option. None: no limit beyond CuPy's.
@@ -118,6 +125,11 @@ than its ``gpu_min_size``, that no device slot fits, and the others it routes
 (the iteration history, a busy device, a floating-point state other than the
 default, ...) run with ``asp=fast``. Its host module, ``_aspclean_dev_ext``, is
 built with the fast kernels on Linux x86-64 only.
+``grid=gpu`` (see ``_kernels.gpu.grid``) runs on its CPU path the calls that
+it routes there (``_kernels.gpu.grid`` lists the reasons: below the floor, a
+``pol_map`` other than ``arange`` of 1, 2 or 4, a support above 32, too many
+channels for a chunk, does not fit, the transfer rule, a NaN, the device busy)
+and the calls that it declines (those the reference would not run as given).
 
 The trace
 ---------
