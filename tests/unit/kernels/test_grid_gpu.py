@@ -1,4 +1,4 @@
-"""Tests of the GPU gridder and degridder (``ASTROVIPER_KERNELS=grid=gpu``).
+"""Tests of the GPU gridder and degridder (``kernels="grid=gpu"``).
 
 The module is called directly (``astroviper._kernels.gpu.grid``), with the
 oracles and the decline corpus of ``grid_cases``: the reference binding as
@@ -17,8 +17,8 @@ the corpus's views included).
   the corpus, the GPU's random corpus and the edge cases; and the GPU takes
   those production-like calls. The leg "what the GPU takes, grid=fast takes"
   runs once grid=fast's raw entries are built (lane l1), and skips before.
-* Routing (section 10.7): the floor (its default, 0, the call at the floor,
-  invalid values raising ``ValueError`` at every call and in
+* Routing (section 10.7): the floor (``bind``'s ``gpu_min_size``: its default,
+  0, the call at the floor, invalid values refused by ``bind``; and
   ``check_environment``), ``empty``, ``pol_map`` permuted, repeated and of 3
   polarizations, a support of 33, ``shape`` on the predicate, a NaN in the
   initial normalization, and the order of the rules.
@@ -71,7 +71,7 @@ the corpus's views included).
   against the device memory (one ``Device.reclaim``, chunks shrunk to the
   largest power of two that fits, else ``"does not fit"``), an allocation
   that fails in chunk 2, a failing launch (nothing written) and a failing
-  copy back (its note); in subprocesses, ``CUPY_GPU_MEMORY_LIMIT`` of 64 MiB
+  copy back (its note); in subprocesses, a ``gpu_memory_limit`` of 64 MiB
   (chunks) and 8 MiB (``"does not fit"``, logged once), a call that fits
   only once a registered cache is evicted, the pool empty after each call,
   the host's resident set after the prewarm, and a forked child; and the
@@ -82,8 +82,8 @@ the corpus's views included).
   ``prewarm()`` with grid=gpu runs every one on the GPU and leaves its
   module on the device, and fails with its reason under a memory limit that
   holds no box (a subprocess); the PTX of exactly those signatures is exact
-  at each architecture; and a routed call gives the GPU's bits here and in
-  subprocesses under ``ASTROVIPER_KERNELS_ISA=generic`` and the default ISA.
+  at each architecture; and a routed call gives the GPU's bits here and in a
+  subprocess.
   The Dask workers' calls are ``test_grid_gpu_dask``'s.
 """
 
@@ -91,7 +91,6 @@ import itertools
 import json
 import logging
 import mmap
-import os
 import re
 import socket
 import sys
@@ -117,6 +116,12 @@ from tests.unit.kernels import ptx_audit
 
 ENTRIES = gc.ENTRIES
 GRID_ENTRIES = gc.GRID_ENTRIES
+#: The device memory limit of the calls here (the desktop's 6 GiB), and the
+#: options of a call that the GPU runs whenever it can take it (floor 0).
+LIMIT = 6442450944
+ON_GPU = {"gpu_min_size": 0, "gpu_memory_limit": LIMIT}
+#: The entries the tests call: the module's (the default floor), or bound to
+#: ``ON_GPU`` under ``floor_zero``.
 GPU = {entry: getattr(gpu_grid, entry) for entry in ENTRIES}
 REFERENCE = {entry: impl("grid", entry, "ref") for entry in ENTRIES}
 REF1 = {entry: impl("grid", entry, "ref1") for entry in ENTRIES}
@@ -133,22 +138,25 @@ THREADS = (1, 6, 0, -1)
 
 @pytest.fixture
 def floor_zero(monkeypatch):
-    """Every call that the GPU can take goes to the GPU."""
-    monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, "0")
+    """Every call that the GPU can take goes to the GPU: ``GPU``'s entries
+    bound to ``ON_GPU`` (``gpu_min_size=0``)."""
+    for entry in ENTRIES:
+        monkeypatch.setitem(GPU, entry, gpu_grid.bind(entry, **ON_GPU))
 
 
 @pytest.fixture
 def default_floor(monkeypatch):
-    """The default floor, whatever the session sets (the kernels plugin sets
-    it to 0 for a grid=gpu session): the small calls here are below it."""
-    monkeypatch.delenv(gpu_grid.MIN_UPDATES_ENV, raising=False)
+    """The default floor (``DEFAULT_MIN_SIZE``): ``GPU``'s entries are the
+    module's own; the small calls here are below it."""
+    for entry in ENTRIES:
+        monkeypatch.setitem(GPU, entry, getattr(gpu_grid, entry))
 
 
 @pytest.fixture
 def no_device_run(monkeypatch):
     """The device run fails the call if it is reached."""
 
-    def reached(call, floor):
+    def reached(call, floor, limit=None):
         raise AssertionError(f"the GPU ran {call.entry}")
 
     monkeypatch.setattr(gpu_grid, "_run", reached)
@@ -322,7 +330,7 @@ EXPECTED = {
     "n_uv_string": "declined:n_uv",
     "delta_lm_float32": "gpu",
     "delta_lm_list": "declined:delta_lm",
-    "delta_lm_3": "gpu",
+    "delta_lm_3": "declined:delta_lm",
     "delta_lm_2d": "declined:delta_lm",
     "delta_lm_size_1": "declined:delta_lm",
     "no_rows": "routed:empty",
@@ -675,48 +683,48 @@ def _reason(call, floor):
 
 
 def test_the_floor_and_its_defaults():
-    assert gpu_grid.MIN_UPDATES_ENV == "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES"
-    assert gpu_grid.DEFAULT_MIN_UPDATES == 156_000_000
+    assert gpu_grid.DEFAULT_MIN_SIZE == 156_000_000
     assert gpu_grid.S_MAX == 32 and gpu_grid.CHUNK_SAMPLES == 2**20
 
 
 @pytest.mark.parametrize(
     "value, floor",
-    [(None, 156_000_000), ("0", 0), (" 288 ", 288), ("33554433", 2**25 + 1)],
+    [(None, 156_000_000), (0, 0), (288, 288), (2**25 + 1, 2**25 + 1)],
 )
-def test_the_floor_is_read(monkeypatch, value, floor):
-    if value is None:
-        monkeypatch.delenv(gpu_grid.MIN_UPDATES_ENV, raising=False)
-    else:
-        monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, value)
-    assert gpu_grid.min_updates() == floor
-
-
-@pytest.mark.parametrize("value", ["-1", "1.5", "4GiB", "", "x"])
-def test_an_invalid_floor_raises_at_every_call(monkeypatch, no_device_run, value):
-    monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, value)
-    message = re.escape(
-        f"{gpu_grid.MIN_UPDATES_ENV}={value!r}: expected a stencil update count >= 0"
+def test_the_floor_is_the_gpu_min_size_option(monkeypatch, value, floor):
+    """``bind(entry, gpu_min_size=value)``'s floor reaches the routing (None:
+    ``DEFAULT_MIN_SIZE``); ``bind(entry)`` is the module's entry."""
+    floors = []
+    monkeypatch.setattr(
+        gpu_grid, "_routing", lambda call, f: floors.append(f) or "floor"
     )
-    with pytest.raises(ValueError, match=message):
-        gpu_grid.min_updates()
-    with pytest.raises(ValueError, match=message):
-        gpu_grid.check_environment()
+    monkeypatch.setattr(gpu_grid, "_on_cpu", lambda *args, **fields: None)
     for entry in ENTRIES:
-        for call in (
-            gc.base_call(entry),
-            _changed(entry, processing_function_threads="x"),  # declined
-        ):
-            error, arrays = gc.outcome(GPU[entry], call)
-            assert error[0] == "ValueError" and re.match(message, error[1])
-            untouched = gc.base_call(entry).arrays()
-            assert all(gc.same_bits(a, untouched[k]) for k, a in arrays.items())
+        assert gpu_grid.bind(entry) is getattr(gpu_grid, entry)
+        gc.base_call(entry).run(gpu_grid.bind(entry, gpu_min_size=value))
+    assert floors == [floor] * len(ENTRIES)
 
 
-def test_check_environment_checks_the_floor_and_the_gpu_runtime(monkeypatch):
+@pytest.mark.parametrize(
+    "value, error",
+    [(-1, ValueError), (1.5, TypeError), ("0", TypeError), (True, TypeError)],
+)
+def test_an_invalid_floor_is_refused(value, error):
+    """By ``bind`` and so by ``impl`` (and the ``kernels`` value), before any
+    call; another entry too."""
+    message = re.escape(f"gpu_min_size={value!r}: expected an integer >= 0")
+    for entry in ENTRIES:
+        with pytest.raises(error, match=message):
+            gpu_grid.bind(entry, gpu_min_size=value)
+        with pytest.raises(error, match=message):
+            impl("grid", entry, "gpu", gpu_min_size=value)
+    with pytest.raises(ValueError, match="'dft_predict' is not an entry of"):
+        gpu_grid.bind("dft_predict")
+
+
+def test_check_environment_checks_the_gpu_runtime(monkeypatch):
     checked = []
     monkeypatch.setattr(_runtime, "check_environment", lambda: checked.append(1))
-    monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, "0")
     gpu_grid.check_environment()
     assert checked == [1]
 
@@ -987,8 +995,8 @@ def test_a_call_the_gpu_takes_reaches_the_device_run_as_given(
     call.values["delta_lm"] = call.values["delta_lm"].astype(np.float32)
     call.values["interpolation"] = 2
     assert call.run(GPU[entry]) is None
-    ((bound, floor),) = runs
-    assert floor == 0
+    ((bound, floor, limit),) = runs
+    assert floor == 0 and limit == ("bytes", LIMIT)
     v = call.values
     assert bound.entry == entry
     for field, name in [
@@ -1013,9 +1021,8 @@ def test_a_call_the_gpu_takes_reaches_the_device_run_as_given(
         6,
     )
     assert bound.shape == (2, 5, 2, 2) and bound.visibilities == 40
-    monkeypatch.delenv(gpu_grid.MIN_UPDATES_ENV)
     monkeypatch.setattr(gpu_grid, "_fast", False)  # the CPU path without grid=fast
-    gc.base_call(entry).run(GPU[entry])
+    gc.base_call(entry).run(getattr(gpu_grid, entry))  # the default floor
     assert len(runs) == 1
 
 
@@ -1034,7 +1041,6 @@ def test_importing_the_module_imports_neither_cupy_nor_a_fast_module(run_python)
     assert [m for m in new if m.startswith("cupy")] == [] and gpu_libraries == []
     assert {m for m in new if m.startswith("astroviper")} == {
         "astroviper._kernels",
-        "astroviper._kernels._knobs",
         "astroviper._kernels._switch",
         "astroviper._kernels.gpu",
         "astroviper._kernels.gpu._runtime",
@@ -1511,7 +1517,7 @@ def test_the_chunk_plan_fits_the_device_memory(
         reclaims.append(1)
         return after is not None
 
-    def available():
+    def available(limit=None):
         return (after if reclaims and after is not None else before), 0
 
     monkeypatch.setattr(device, "available", available)
@@ -1708,7 +1714,7 @@ def _check_grid(case, entry, grid_dtype, vis_dtype, threads):
     calls."""
     call = case.call(entry, grid_dtype, vis_dtype, threads)
     expected = case.call(entry, grid_dtype, vis_dtype, 1)
-    assert call.run(impl("grid", entry, "gpu")) is None
+    assert call.run(impl("grid", entry, "gpu", **ON_GPU)) is None
     expected.run(REF1[entry])
     got, want = call.arrays(), expected.arrays()
     assert [name for name in want if not gc.same_bits(got[name], want[name])] == []
@@ -1981,7 +1987,7 @@ def test_the_hot_spot_bits_do_not_depend_on_splits_windows_chunks_or_order(
         order = (lambda cost: heaviest_first(cost)[::-1]) if reverse else heaviest_first
         monkeypatch.setattr(gpu_grid, "_item_order", order)
         call = case.call(entry)
-        assert call.run(impl("grid", entry, "gpu")) is None
+        assert call.run(impl("grid", entry, "gpu", **ON_GPU)) is None
         _assert_written(entry, call, expected)
         path, fields = _final(on_gpu)
         assert path == "gpu" and fields["chunks"] == -(-20000 // chunk)
@@ -2029,7 +2035,7 @@ def test_a_512_squared_call_of_50k_samples_runs_on_the_gpu(
         "grid",
         entry,
         "gpu",
-        impl("grid", entry, "gpu"),
+        impl("grid", entry, "gpu", **ON_GPU),
         call.args,
         call.kwargs,
     )
@@ -2060,7 +2066,7 @@ def test_chunks_and_fold_pieces_change_no_bit(on_gpu, monkeypatch, entry):
         monkeypatch.setattr(gpu_grid, "CHUNK_SAMPLES", chunk)
         monkeypatch.setattr(gpu_grid, "FOLD_PIECE", piece)
         call = case.call(entry)
-        assert call.run(impl("grid", entry, "gpu")) is None
+        assert call.run(impl("grid", entry, "gpu", **ON_GPU)) is None
         _assert_written(entry, call, expected)
         path, fields = _final(on_gpu)
         assert path == "gpu" and fields["chunks"] == -(-50000 // chunk)
@@ -2077,7 +2083,7 @@ def test_a_taylor_view_changes_only_its_slice(on_gpu, entry, grid_dtype, vis_dty
     call = case.call(entry, grid_dtype, vis_dtype)
     parent, call.values["grid"] = gc.taylor_view(call.values["grid"])
     before = parent.copy()
-    assert call.run(impl("grid", entry, "gpu")) is None
+    assert call.run(impl("grid", entry, "gpu", **ON_GPU)) is None
     assert _final(on_gpu)[0] == "gpu"
     _assert_written(entry, call, expected)
     m_chan = call.values["grid"].shape[1]
@@ -2095,7 +2101,7 @@ def test_complex64_visibilities_are_widened_exactly_on_the_gpu(on_gpu, grid_dtyp
     call = case.call(entry, grid_dtype, C64, 6)
     vis = call.values["vis_data"]
     before = vis.copy()
-    assert call.run(impl("grid", entry, "gpu")) is None
+    assert call.run(impl("grid", entry, "gpu", **ON_GPU)) is None
     assert _final(on_gpu)[0] == "gpu"
     assert vis.dtype == C64 and gc.same_bits(vis, before)
     for widened in (False, True):
@@ -2219,7 +2225,7 @@ def test_the_grid_ptx_is_exact(arch, supports):
 #: The subprocesses import the corpus from the repository root, whatever the
 #: directory the session runs in.
 ROOT = str(Path(__file__).resolve().parents[3])
-PYTHONPATH = os.pathsep.join(filter(None, [ROOT, os.environ.get("PYTHONPATH")]))
+PYTHONPATH = ROOT  # given to them as the fixture's keyword (Python's own variable)
 
 
 def _positive_table(support, oversampling):
@@ -2418,7 +2424,7 @@ def test_nans_outside_the_touched_tiles_stay_on_the_gpu(
         for (p, u, v), bits in zip(OUTSIDE, itertools.cycle(NAN_BITS[grid_dtype])):
             parts[0, 0, p, u, 2 * v : 2 * v + 2] = bits
     got, expected = calls
-    assert got.run(impl("grid", entry, "gpu")) is None
+    assert got.run(impl("grid", entry, "gpu", **ON_GPU)) is None
     expected.run(REF1[entry])
     assert _final(on_gpu)[0] == "gpu"
     _assert_written(entry, got, expected)
@@ -2454,13 +2460,13 @@ def test_a_box_that_costs_more_to_copy_than_the_gpu_saves_is_routed(
         "compact", rng.uniform(-3.0, 3.0, (2000, 2)), plane=(1024, 1024), n_pol=1
     )
     for floor, case, path in (
-        ("1", _corners(), ("routed", "transfer")),
-        ("1", compact, ("gpu", None)),
-        ("0", _corners(), ("gpu", None)),
+        (1, _corners(), ("routed", "transfer")),
+        (1, compact, ("gpu", None)),
+        (0, _corners(), ("gpu", None)),
     ):
-        monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, floor)
         call, expected = case.call(entry, threads=6), case.call(entry)
-        assert call.run(impl("grid", entry, "gpu")) is None
+        options = {"gpu_min_size": floor, "gpu_memory_limit": LIMIT}
+        assert call.run(impl("grid", entry, "gpu", **options)) is None
         expected.run(oracle)
         _assert_written(entry, call, expected)
         got, fields = _final(reports)
@@ -2585,7 +2591,7 @@ def test_the_gridders_chunk_plan_fits_the_device_memory(
         reclaims.append(1)
         return after is not None
 
-    def available():
+    def available(limit=None):
         return (after if reclaims and after is not None else before), 0
 
     monkeypatch.setattr(device, "available", available)
@@ -2630,7 +2636,7 @@ def test_a_failing_launch_raises_having_written_nothing(
     case = _five_chunks(nan=False)
     call, used = case.call(entry), device.pool.used_bytes()
     with pytest.raises(RuntimeError, match="grid=gpu: CUDA error") as raised:
-        call.run(impl("grid", entry, "gpu"))
+        call.run(impl("grid", entry, "gpu", **ON_GPU))
     assert f"grid=gpu: {entry} wrote nothing" in "".join(raised.value.__notes__)
     assert len(tiles) == (0 if launch == "extents" else 2)
     _assert_written(entry, call, case.call(entry))
@@ -2663,7 +2669,7 @@ def test_a_copy_back_that_fails_part_way_says_so(on_gpu, monkeypatch, device, en
     expected = case.call(entry)
     expected.run(REF1[entry])
     with pytest.raises(RuntimeError, match="grid=gpu: CUDA error") as raised:
-        call.run(impl("grid", entry, "gpu"))
+        call.run(impl("grid", entry, "gpu", **ON_GPU))
     assert any(
         "part of grid may be written, normalization is unchanged" in n
         for n in raised.value.__notes__
@@ -2693,6 +2699,10 @@ from astroviper._kernels.gpu import grid as gg
 from tests.unit.kernels import grid_cases as gc
 
 sys.modules[gg.FAST_EXTENSION] = None  # the CPU path without grid=fast
+# the GPU calls' options: every call that the GPU can take (floor 0), within
+# the device memory limit of the arguments (a byte count, or null)
+OPTIONS = {"gpu_min_size": 0, "gpu_memory_limit": json.loads(sys.argv[1])}
+FLOOR, LIMIT = _runtime.bind_options(**OPTIONS)
 reports, logged = [], []
 gg.report_path = lambda kernel, path, **fields: reports.append((path, fields))
 logging.getLogger("astroviper.kernels").addHandler(
@@ -2714,7 +2724,7 @@ def run(case, entry, *dtypes):
     want = case.call(entry, *dtypes)
     want.run(impl("grid", entry, "ref" if entry == "anti_alias_degrid" else "ref1"))
     got = case.call(entry, *dtypes, threads=6)
-    got.run(getattr(gg, entry))
+    got.run(gg.bind(entry, **OPTIONS))
     path, fields = reports[-1]
     device = _runtime.require_device()
     return {
@@ -2741,7 +2751,7 @@ print("RESULT", json.dumps(out))
 def test_the_device_memory_limit_shrinks_the_chunks_or_routes(
     device, run_python, limit
 ):
-    """Under ``CUPY_GPU_MEMORY_LIMIT`` (a subprocess; ``MIN_CHUNK_SAMPLES``
+    """Under a ``gpu_memory_limit`` (a subprocess; ``MIN_CHUNK_SAMPLES``
     lowered to 2**12 for its 50,000 samples): at 64 MiB the grid and uv calls
     (support 32, about 1.9 kB of device memory a sample beside an 8 MiB box)
     run on the GPU in chunks, the degrid in one; at 8 MiB the box does not
@@ -2750,8 +2760,7 @@ def test_the_device_memory_limit_shrinks_the_chunks_or_routes(
     out = run_python(
         "-c",
         LIMITED,
-        CUPY_GPU_MEMORY_LIMIT=str(limit),
-        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
+        json.dumps(limit),
         PYTHONPATH=PYTHONPATH,
     )
     result = json.loads(out.rpartition("RESULT ")[2])
@@ -2804,7 +2813,7 @@ def test_a_call_that_fits_once_a_registered_cache_is_evicted_runs(device, run_py
     out = run_python(
         "-c",
         EVICTS,
-        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
+        json.dumps(LIMIT),
         PYTHONPATH=PYTHONPATH,
     )
     result = json.loads(out.rpartition("RESULT ")[2])
@@ -2863,7 +2872,7 @@ def test_a_sort_that_the_pool_cannot_hold_routes_the_call(device, run_python):
     out = run_python(
         "-c",
         SORT_FAILS,
-        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
+        json.dumps(LIMIT),
         PYTHONPATH=PYTHONPATH,
     )
     for entry, result in json.loads(out.rpartition("RESULT ")[2]).items():
@@ -2899,7 +2908,7 @@ def test_the_host_scratch_stays_within_its_bound(
     call = case.call(entry)
     tracemalloc.start()
     try:
-        assert call.run(impl("grid", entry, "gpu")) is None
+        assert call.run(impl("grid", entry, "gpu", **ON_GPU)) is None
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
@@ -3003,7 +3012,8 @@ def test_a_fresh_grid_commits_only_the_pages_of_the_runs(
             call.values["grid"] = _fresh(call.values["grid"].shape, C128)
             copies.clear()
             resident = _resident()
-            assert call.run(impl("grid", entry, name)) is None
+            options = ON_GPU if name == "gpu" else {}
+            assert call.run(impl("grid", entry, name, **options)) is None
             counts[f"{name}_rss"] = _resident() - resident
             present, exclusive = _pagemap(call.values["grid"])
             counts[name] = int(exclusive.sum())
@@ -3037,7 +3047,7 @@ def status(field):
 
 
 for call in gg._prewarm_calls():  # the prewarm's grid branch
-    assert gg._run(call, 0) == (gg.GPU, None), call.entry
+    assert gg._run(call, 0, LIMIT) == (gg.GPU, None), call.entry
 device = _runtime.require_device()
 case = plane_case(13)  # a prewarmed signature: support 13, linear, 2 polarizations, complex128
 
@@ -3046,7 +3056,7 @@ def growth(call):
     with open("/proc/self/clear_refs", "w") as f:
         f.write("5")  # the peak resident set is now the current one
     base = status("VmRSS:")
-    call.run(getattr(gg, call.entry))
+    call.run(gg.bind(call.entry, **OPTIONS))
     return status("VmHWM:") - base
 
 
@@ -3075,9 +3085,7 @@ def test_the_resident_set_stays_within_the_inputs(
     prewarmed one (support 13, linear, 2 polarizations, complex128; its
     oversampling, 100, is not part of a kernel's signature): its first call
     compiles or loads no module."""
-    out = run_python(
-        "-c", MEMORY, ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0", PYTHONPATH=PYTHONPATH
-    )
+    out = run_python("-c", MEMORY, json.dumps(LIMIT), PYTHONPATH=PYTHONPATH)
     result = json.loads(out.rpartition("RESULT ")[2])
     record_testsuite_property("resident_set_growth", json.dumps(result))
     for entry, got in result.items():
@@ -3094,7 +3102,7 @@ from astroviper._kernels.gpu import grid as gg
 from tests.unit.kernels import grid_cases as gc
 
 sys.modules[gg.FAST_EXTENSION] = None
-os.environ[gg.MIN_UPDATES_ENV] = "0"
+OPTIONS = {"gpu_min_size": 0, "gpu_memory_limit": json.loads(sys.argv[1])}
 case = gc.edge_case("edges")
 
 
@@ -3104,7 +3112,7 @@ def right():
         want = case.call(entry)
         want.run(impl("grid", entry, "ref" if entry == "anti_alias_degrid" else "ref1"))
         got = case.call(entry, threads=6)
-        got.run(getattr(gg, entry))
+        got.run(gg.bind(entry, **OPTIONS))
         same.append(all(gc.same_bits(got.values[n], want.values[n]) for n in gc.WRITTEN[entry]))
     return same
 
@@ -3119,7 +3127,7 @@ if pid == 0:
         call = case.call(entry)
         before = {n: call.values[n].copy() for n in gc.WRITTEN[entry]}
         try:
-            call.run(getattr(gg, entry))
+            call.run(gg.bind(entry, **OPTIONS))
             child.append("ran")
         except RuntimeError as e:
             same = all(gc.same_bits(call.values[n], before[n]) for n in before)
@@ -3138,7 +3146,12 @@ def test_a_forked_child_raises_at_its_first_gpu_call(device, run_python):
     ``RuntimeError`` at each entry's first call that would run on the GPU,
     having written nothing; the parent's calls stay right."""
     out = run_python(
-        "-W", "ignore::DeprecationWarning", "-c", FORKED, PYTHONPATH=PYTHONPATH
+        "-W",
+        "ignore::DeprecationWarning",
+        "-c",
+        FORKED,
+        json.dumps(LIMIT),
+        PYTHONPATH=PYTHONPATH,
     )
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["first"] == result["after"] == [True] * 3 and result["status"] == 0
@@ -3226,22 +3239,22 @@ def test_the_prewarm_calls_cover_the_production_signatures():
 def test_the_prewarm_runs_every_production_signature_on_the_gpu(
     on_gpu, device, monkeypatch
 ):
-    """``prewarm()`` with grid=gpu selected, at the default floor, runs each
+    """``prewarm()`` with grid=gpu selected (and the session's memory limit),
+    at the default floor, runs each
     of the 16 calls on the GPU at a floor of 0 (``_run`` gives ``("gpu",
     None)``; every report is ``"gpu"``, without a reason), which leaves the
     module of each signature compiled or loaded on the device."""
-    monkeypatch.delenv(gpu_grid.MIN_UPDATES_ENV)
     ran = []
     run = gpu_grid._run
 
-    def spy(call, floor):
-        ran.append((floor, run(call, floor)))
-        return ran[-1][1]
+    def spy(call, floor, limit=None):
+        ran.append((floor, limit, run(call, floor, limit)))
+        return ran[-1][2]
 
     monkeypatch.setattr(gpu_grid, "_run", spy)
-    monkeypatch.setattr(prewarm, "prewarm_kernels", lambda: ["grid"])
-    assert prewarm.prewarm()["kernels"] == ["grid"]
-    assert ran == [(0, (gpu_grid.GPU, None))] * 16
+    kernels = {"selection": "grid=gpu", "gpu_memory_limit": LIMIT}
+    assert prewarm.prewarm(kernels)["kernels"] == ["grid"]
+    assert ran == [(0, ("bytes", LIMIT), (gpu_grid.GPU, None))] * 16
     assert {path for _, path, _ in on_gpu} == {"gpu"}
     assert not any("reason" in fields for *_, fields in on_gpu)
     for call in gpu_grid._prewarm_calls():
@@ -3257,9 +3270,9 @@ def test_a_prewarm_whose_grid_does_not_fit_fails(device, run_python):
     done = run_python(
         "-m",
         "astroviper._kernels.gpu.prewarm",
+        "--kernels",
+        json.dumps({"selection": "grid=gpu", "gpu_memory_limit": 65536}),
         check=False,
-        ASTROVIPER_KERNELS="grid=gpu",
-        CUPY_GPU_MEMORY_LIMIT="65536",
     )
     assert done.returncode == 1, done.stderr
     line = (
@@ -3311,7 +3324,7 @@ case = gc.random_case(71, "base", **json.loads(sys.argv[1]))
 out, arrays = {}, {}
 for entry in gc.ENTRIES:
     call = case.call(entry, threads=6)
-    call.run(getattr(gg, entry))
+    call.run(gg.bind(entry, gpu_min_size=int(sys.argv[3])))
     path, fields = reports[-1]
     out[entry] = [path, fields.get("reason"), fields.get("cpu_path")]
     arrays |= {f"{entry}.{name}": call.values[name] for name in gc.WRITTEN[entry]}
@@ -3328,17 +3341,16 @@ def _written(case, entry, function, threads=6):
     return {f"{entry}.{name}": call.values[name] for name in gc.WRITTEN[entry]}
 
 
-def test_routed_calls_give_the_gpus_bits_under_either_isa(
-    on_gpu, monkeypatch, run_python, tmp_path
+def test_routed_calls_give_the_gpus_bits_here_and_in_a_subprocess(
+    on_gpu, run_python, tmp_path
 ):
     """grid-gpu 10.13: a call that the GPU runs (a floor of 0) and the same
-    call routed below the floor give the same bits, here and in subprocesses
-    under ``ASTROVIPER_KERNELS_ISA=generic`` and under the default ISA (their
-    CPU path is grid=fast once it is built; ref1, or the reference for the
-    degrid, before): grid and uv sampling ref1's, the degrid the
-    reference's, on unsigned-integer views. Until grid=fast is built the CPU
-    path does not depend on the ISA, so this checks the plumbing (the real
-    ISA dependence is re-tested after lane l1 merges)."""
+    call routed below the floor (``gpu_min_size``) give the same bits, here
+    and in a subprocess (their CPU path is grid=fast once it is built, whose
+    entries run ``isa="best"``; its two instruction sets give the same bits,
+    ``test_grid_fast.py``; ref1, or the reference for the degrid, before):
+    grid and uv sampling ref1's, the degrid the reference's, on
+    unsigned-integer views."""
     case = gc.random_case(71, "base", **ISA_CASE)
     call = case.call(DEGRID)
     floor = gpu_grid._bind(DEGRID, call.args, call.kwargs).updates + 1
@@ -3354,23 +3366,21 @@ def test_routed_calls_give_the_gpus_bits_under_either_isa(
         for name in gc.WRITTEN[entry]
     }
     assert [k for k in expected if gc.same_bits(expected[k], initial[k])] == []
-    monkeypatch.setenv(gpu_grid.MIN_UPDATES_ENV, str(floor))
     for entry in ENTRIES:
-        runs["routed"] |= _written(case, entry, GPU[entry])
+        routed = gpu_grid.bind(entry, gpu_min_size=floor, gpu_memory_limit=LIMIT)
+        runs["routed"] |= _written(case, entry, routed)
         cpu_path = "ref" if entry == DEGRID else "ref1"
         assert _final(on_gpu) == ("routed", {"reason": "floor", "cpu_path": cpu_path})
-    for isa in ("generic", None):
-        saved = tmp_path / f"routed_{isa or 'default'}.npz"
-        env = {gpu_grid.MIN_UPDATES_ENV: str(floor), "PYTHONPATH": PYTHONPATH}
-        if isa is not None:
-            env["ASTROVIPER_KERNELS_ISA"] = isa
-        args = ("-c", ROUTED, json.dumps(ISA_CASE), str(saved))
-        paths = json.loads(run_python(*args, **env).rpartition("RESULT ")[2])
-        for entry, (path, reason, cpu_path) in paths.items():
-            assert (path, reason) == ("routed", "floor"), (isa, entry)
-            assert cpu_path in {"fast", "ref" if entry == DEGRID else "ref1"}, isa
-        with np.load(saved) as arrays:
-            runs[f"routed, ISA {isa or 'default'}"] = {k: arrays[k] for k in arrays}
+    saved = tmp_path / "routed_subprocess.npz"
+    args = ("-c", ROUTED, json.dumps(ISA_CASE), str(saved), str(floor))
+    paths = json.loads(
+        run_python(*args, PYTHONPATH=PYTHONPATH).rpartition("RESULT ")[2]
+    )
+    for entry, (path, reason, cpu_path) in paths.items():
+        assert (path, reason) == ("routed", "floor"), entry
+        assert cpu_path in {"fast", "ref" if entry == DEGRID else "ref1"}, entry
+    with np.load(saved) as arrays:
+        runs["routed, subprocess"] = {k: arrays[k] for k in arrays}
     for label, got in runs.items():
         assert got.keys() == expected.keys(), label
         differ = [k for k in expected if not gc.same_bits(got[k], expected[k])]

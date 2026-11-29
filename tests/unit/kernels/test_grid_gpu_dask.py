@@ -1,27 +1,27 @@
 """grid=gpu in Dask workers (grid-gpu section 10.12): a 2-worker
-``LocalCluster`` of spawned processes started under
-``ASTROVIPER_KERNELS=grid=gpu``, with the floor at 0, a 1 GiB
-``CUPY_GPU_MEMORY_LIMIT`` and the trace, in a subprocess (one cluster per
-process).
+``LocalCluster`` of spawned processes, each task given
+``kernels={"selection": "grid=gpu", "gpu_min_size": {"grid": 0},
+"gpu_memory_limit": 2**30, "trace": ...}`` (the floor at 0, a 1 GiB limit;
+the value is in the subprocess's arguments), in a subprocess (one cluster
+per process).
 
-The driver submits to each worker one task per entry, each given the shim's
-entry (``gridders.anti_alias_grid_cpp``), which pickles by reference and so
-arrives as the worker's own hooked entry, and the arrays of a small case (a
-64 x 64 grid of 2 polarizations, 270 samples). The grids and normalizations
-that the workers write are ref1's bit for bit, and their degridded
-visibilities the reference's, both computed in the driver; every gridder
-record of the workers' trace files ran on the GPU (implementation and path
-``"gpu"``), and the driver traced none. Skips without CuPy or a CUDA device.
+The driver submits to each worker one task per entry, each calling the entry
+that ``resolve`` gives for that value (as the call sites do) with the arrays
+of a small case (a 64 x 64 grid of 2 polarizations, 270 samples). The grids
+and normalizations that the workers write are ref1's bit for bit, and their
+degridded visibilities the reference's, both computed in the driver; every
+gridder record of the workers' trace files ran on the GPU (implementation
+and path ``"gpu"``), and the driver traced none. Skips without CuPy or a
+CUDA device.
 
 A task makes its complex arrays, and those it writes, anew (with NumPy's own
 dtype), as a task that makes its own grid does: the dtype of an array that
-Dask unpickles equals NumPy's but is not it, and the reference binding takes
-a grid or a degrid's ``vis_data`` only of NumPy's own complex dtypes (it
-raises otherwise, and grid=gpu declines such a call to it).
+Dask unpickles equals NumPy's but is not it, and grid=gpu's binding mirror
+takes a grid or a degrid's ``vis_data`` only of NumPy's own complex dtypes
+(as the reference binding did before main's #460; it declines another).
 """
 
 import json
-import os
 import socket
 from pathlib import Path
 
@@ -30,11 +30,11 @@ import pytest
 from astroviper._kernels.gpu import _runtime
 
 ROOT = str(Path(__file__).resolve().parents[3])
-PYTHONPATH = os.pathsep.join(filter(None, [ROOT, os.environ.get("PYTHONPATH")]))
+PYTHONPATH = ROOT  # given as the fixture's keyword (Python's own variable)
 WORKERS = 2
 
 DRIVER = """
-import json, os, pickle
+import json, os, sys
 import dask
 
 # the workers are spawned processes (the default of distributed, set here explicitly)
@@ -43,29 +43,29 @@ from distributed import Client, LocalCluster
 from distributed.utils import get_mp_context
 
 from astroviper._kernels import impl
-from astroviper.processing_functions.imaging.gridders import anti_alias_grid_cpp as shim
 from tests.unit.kernels import grid_cases as gc
 
+KERNELS, WORK = json.loads(sys.argv[1]), sys.argv[2]
 
-def in_worker(entry, function, args, kwargs, written):
+
+def in_worker(entry, kernels, args, kwargs, written):
     import os
 
     import numpy as np
 
-    from astroviper.processing_functions.imaging.gridders import anti_alias_grid_cpp
+    from astroviper._kernels import resolve
 
     # An unpickled array's dtype is equal to NumPy's own but not it, and the
-    # binding takes a grid or vis_data only of NumPy's own complex dtypes (its
+    # binding mirror takes a grid or vis_data only of NumPy's own complex dtypes (its
     # .is()): the task makes the complex arrays, and the written ones, anew
     # (astype of the scalar type: a copy of NumPy's own dtype, as a task that makes
     # its own grid has), the others are read as shipped.
     numpys = args[0].dtype is np.dtype(args[0].dtype.type)
     args = [a.astype(a.dtype.type) if i in written or a.dtype.kind == "c" else a
             for i, a in enumerate(args)]
-    function(*args, **kwargs)
+    resolve(kernels, "grid", entry)(*args, **kwargs)
     return {"pid": os.getpid(), "written": [args[i] for i in written],
-            "same": function is getattr(anti_alias_grid_cpp, entry),
-            "hooked": hasattr(function, "__wrapped__"), "numpys_dtype": numpys}
+            "numpys_dtype": numpys}
 
 
 case = gc.random_case(71, "base", support=7, oversampling=100, interpolation=1,
@@ -77,19 +77,16 @@ for entry in gc.ENTRIES:
     expected[entry] = [call.values[name] for name in gc.WRITTEN[entry]]
     written = [gc.PARAMETERS[entry].index(name) for name in gc.WRITTEN[entry]]
     tasks.append((entry, case.call(entry, threads=6), written))
-pickled = {entry: pickle.dumps(getattr(shim, entry)) for entry in gc.ENTRIES}
-by_reference = {entry: [len(p), pickle.loads(p) is getattr(shim, entry)]
-                for entry, p in pickled.items()}
 
 cluster = LocalCluster(n_workers=2, threads_per_worker=1, processes=True,
                        dashboard_address=None, memory_limit="2GiB",
-                       local_directory=os.path.join(os.environ["WORK_DIR"], "dask"))
+                       local_directory=os.path.join(WORK, "dask"))
 client = Client(cluster)
 try:
     shipped = []
     for address in sorted(client.scheduler_info()["workers"]):
         for entry, call, written in tasks:
-            future = client.submit(in_worker, entry, getattr(shim, entry), call.args,
+            future = client.submit(in_worker, entry, KERNELS, call.args,
                                    call.kwargs, written, workers=[address],
                                    allow_other_workers=False, pure=False)
             got = future.result()
@@ -99,7 +96,6 @@ finally:
     client.close()
     cluster.close()
 print("RESULT", json.dumps({"driver": os.getpid(), "shipped": shipped,
-                            "by_reference": by_reference,
                             "start_method": get_mp_context().get_start_method()}))
 """
 
@@ -117,25 +113,22 @@ def test_dask_workers_grid_on_the_gpu(
     device, run_python, tmp_path, record_testsuite_property
 ):
     trace = tmp_path / "trace"
+    kernels = {
+        "selection": "grid=gpu",
+        "gpu_min_size": {"grid": 0},
+        "gpu_memory_limit": 2**30,
+        "trace": str(trace),
+    }
     out = run_python(
-        "-c",
-        DRIVER,
-        ASTROVIPER_KERNELS="grid=gpu",
-        ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES="0",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        CUPY_GPU_MEMORY_LIMIT=str(2**30),
-        PYTHONPATH=PYTHONPATH,
-        WORK_DIR=str(tmp_path),
+        "-c", DRIVER, json.dumps(kernels), str(tmp_path), PYTHONPATH=PYTHONPATH
     )
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["start_method"] == "spawn"
-    for entry, (size, same) in result["by_reference"].items():
-        assert same is True and size < 200, (entry, size)
     shipped = result["shipped"]
     numpys = [s.pop("numpys_dtype") for s in shipped]
     record_testsuite_property("shipped_grid_dtype_is_numpys", json.dumps(numpys))
     assert len(shipped) == 3 * WORKERS
-    assert all(s["bitwise"] and s["same"] and s["hooked"] for s in shipped), shipped
+    assert all(s["bitwise"] for s in shipped), shipped
     pids = {s["pid"] for s in shipped}
     assert len(pids) == WORKERS and result["driver"] not in pids
     host = socket.gethostname()

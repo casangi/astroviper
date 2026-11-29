@@ -1,5 +1,5 @@
 """
-GPU gridder and degridder, selected by ``ASTROVIPER_KERNELS=grid=gpu``.
+GPU gridder and degridder, selected by ``kernels="grid=gpu"``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
 take the arguments of the reference binding (``gridders/anti_alias_grid_cpp``)
@@ -69,16 +69,18 @@ Each call takes one path, reported to the kernel switch for its trace line:
 ``"routed"``
     The GPU entries take the call as given, but the CPU path runs it, for the
     trace line's ``reason``: ``"empty"`` (no visibility), ``"floor"`` (fewer
-    stencil updates, visibilities x support**2, than
-    ``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``), ``"pol_map"`` (``pol_map``
+    stencil updates, visibilities x support**2, than ``gpu_min_size``, the
+    option of :func:`bind`, ``kernels["gpu_min_size"]["grid"]``; default
+    ``DEFAULT_MIN_SIZE``), ``"pol_map"`` (``pol_map``
     is not ``arange(n_pol)`` with ``n_pol`` 1, 2 or 4), ``"support"`` (more
     than ``S_MAX``), ``"shape"`` (more channels than a chunk holds,
     ``CHUNK_SAMPLES``), ``"nan"`` (a NaN in the initial normalization, or one
     that the GPU would make), ``"device_busy"`` (another call holds the
     device), ``"does not fit"`` (in the device memory that is free and that
-    ``CUPY_GPU_MEMORY_LIMIT`` allows, once the GPU kernels' caches are
-    dropped) or ``"transfer"`` (moving the grid cells that the call reaches
-    would cost more than the GPU saves). Its ``cpu_path`` says what ran it:
+    its ``gpu_memory_limit`` (and CuPy's pool limit) allows, once the GPU
+    kernels' caches are dropped) or ``"transfer"`` (moving the grid cells
+    that the call reaches would cost more than the GPU saves). Its
+    ``cpu_path`` says what ran it:
     ``"fast"``, ``"ref1"`` or ``"ref"`` (the reference as given).
 ``"declined"``
     The GPU entries do not take the call as given: every call that the
@@ -110,17 +112,15 @@ real data, complex64 visibilities into ``anti_alias_grid`` (the first cycle
 of a measurement set's data), is taken (U3), so a session whose calls bind
 as given grids reproducibly from end to end.
 
-``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``
-    The floor (default ``DEFAULT_MIN_UPDATES``, 156,000,000: about 920,000
-    visibilities at support 13, where the GPU becomes faster than
-    ``grid=fast`` at 6 threads, plus 20 %; set from ``grid=fast``'s measured
-    times at Cygnus A's shape, so provisional until it is measured against a
-    built ``grid=fast``): calls of fewer stencil updates run on the CPU path;
-    0 sends every call that the GPU can take to the GPU (the transfer rule
-    too is then off). Any other value than a count >= 0
-    raises ``ValueError`` at every call. The kernels plugin
-    (``tests/kernels_plugin.py``) sets it to 0 for a ``grid=gpu`` session,
-    so that the tests' small calls run on the GPU.
+The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE``, 156,000,000
+stencil updates: about 920,000 visibilities at support 13, where the GPU
+becomes faster than ``grid=fast`` at 6 threads, plus 20 %; set from
+``grid=fast``'s measured times at Cygnus A's shape, so provisional until it
+is measured against a built ``grid=fast``): calls of fewer stencil updates
+run on the CPU path; 0 sends every call that the GPU can take to the GPU (the
+transfer rule too is then off). :func:`bind` validates it. The kernels plugin
+(``tests/kernels_plugin.py``) sets it to 0 for a ``grid=gpu`` session, so
+that the tests' small calls run on the GPU.
 
 ``python -m astroviper._kernels.gpu.prewarm`` runs one small call of each
 production signature on the GPU (``_prewarm_calls``), which compiles their
@@ -129,8 +129,7 @@ kernels (or loads them from CuPy's cache) ahead of the first timed call.
 ``processing_function_threads`` does not change the GPU's work or bits; it
 keeps its meaning on the CPU path. Errors are not retried on the CPU: without
 CuPy or a CUDA device the first call that runs on the GPU raises
-``RuntimeError`` (an invalid ``CUPY_GPU_MEMORY_LIMIT`` raises ``ValueError``),
-and so does a failing CUDA call, having written nothing (grid and uv) or
+``RuntimeError``, and so does a failing CUDA call, having written nothing (grid and uv) or
 with ``rows_written`` (degrid); a failure while a grid or uv call copies its
 result back may leave part of it written, and the exception's note says so.
 The frames of such an exception are cleared of their variables
@@ -140,6 +139,7 @@ first call that runs on the GPU) nor a fast module (the CPU path imports
 ``grid=fast`` at its first call).
 """
 
+import functools
 import importlib
 import logging
 import operator
@@ -149,7 +149,6 @@ from typing import NamedTuple
 
 import numpy as np
 
-from astroviper._kernels import _knobs
 from astroviper._kernels._switch import impl, report_path
 from astroviper._kernels.gpu import _runtime
 
@@ -158,11 +157,10 @@ __all__ = [
     "BATCH",
     "CHUNK_SAMPLES",
     "DECLINED",
-    "DEFAULT_MIN_UPDATES",
+    "DEFAULT_MIN_SIZE",
     "FOLD_PIECE",
     "GPU",
     "MIN_CHUNK_SAMPLES",
-    "MIN_UPDATES_ENV",
     "PREWARM_KERNELS",
     "ROUTED",
     "SPLIT_ENTRIES",
@@ -172,15 +170,15 @@ __all__ = [
     "anti_alias_degrid",
     "anti_alias_grid",
     "anti_alias_grid_uv_sampling",
+    "bind",
     "check_environment",
-    "min_updates",
 ]
 
 #: The paths of a call (see the module docstring).
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
-#: Calls of fewer stencil updates run on the CPU path.
-MIN_UPDATES_ENV = _knobs.GPU_FLOORS["grid"]
-#: 1.2 x the crossover with grid=fast at 6 threads, 130 M stencil updates
+#: The default of ``gpu_min_size``, in stencil updates (calls of fewer run on
+#: the CPU path): 1.2 x the crossover with grid=fast at 6 threads, 130 M
+#: stencil updates
 #: (RTX 3090 and 6 CPU threads, warm grids, anti_alias_grid of complex128):
 #: grid=gpu's measured time per call over prefixes of 2,000 to 1,262,520
 #: visibilities of a simulated Cygnus A observation at support 13 on a
@@ -190,7 +188,7 @@ MIN_UPDATES_ENV = _knobs.GPU_FLOORS["grid"]
 #: and its fixed cost per call), until it is measured against a built
 #: grid=fast. About 920,000 visibilities at support 13; the degrid's own
 #: crossover is lower (67 M).
-DEFAULT_MIN_UPDATES = 156_000_000
+DEFAULT_MIN_SIZE = 156_000_000
 #: The largest support that the GPU runs; larger ones are routed.
 S_MAX = 32
 #: The most samples (rows x channels) of a chunk: the sample field of a tile
@@ -238,42 +236,84 @@ def anti_alias_grid(*args, **kwargs):
     results: grids the visibilities into ``grid`` and ``normalization`` in
     place, on the GPU or on the CPU path (see the module docstring), which
     also raises the reference's exceptions."""
-    return _call("anti_alias_grid", args, kwargs)
+    return _call("anti_alias_grid", None, None, args, kwargs)
 
 
 def anti_alias_grid_uv_sampling(*args, **kwargs):
     """``anti_alias_grid_uv_sampling`` of the reference, with the same
     arguments and results; see :func:`anti_alias_grid`."""
-    return _call("anti_alias_grid_uv_sampling", args, kwargs)
+    return _call("anti_alias_grid_uv_sampling", None, None, args, kwargs)
 
 
 def anti_alias_degrid(*args, **kwargs):
     """``anti_alias_degrid`` of the reference, with the same arguments and
     results: samples ``grid`` into ``vis_data`` in place; see
     :func:`anti_alias_grid`."""
-    return _call("anti_alias_degrid", args, kwargs)
+    return _call("anti_alias_degrid", None, None, args, kwargs)
 
 
-def min_updates():
-    """``ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES``: calls of fewer stencil
-    updates (visibilities x support**2) run on the CPU path (default
-    ``DEFAULT_MIN_UPDATES``; 0 sends every call that the GPU can take to the
-    GPU). ``ValueError`` for a value that is not a count >= 0."""
-    return _knobs.floor("grid", DEFAULT_MIN_UPDATES, "stencil update")
+def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
+    """Entry ``entry`` of this module with its options.
+
+    Parameters
+    ----------
+    entry : str
+        ``"anti_alias_grid"``, ``"anti_alias_grid_uv_sampling"`` or
+        ``"anti_alias_degrid"``.
+    gpu_min_size : int or None
+        The calls of fewer stencil updates (visibilities x support**2) run on
+        the CPU path; 0 sends every call that the GPU can take to the GPU (and
+        turns the transfer rule off). None: ``DEFAULT_MIN_SIZE``.
+    gpu_memory_limit : int, str or None
+        The most device memory a call may use, as
+        ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
+        ``"<p>%"`` of the device's memory); a call whose buffers do not fit
+        runs on the CPU path. None: no limit but CuPy's.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and results (the module's
+        own entry when both options are None).
+
+    Raises
+    ------
+    TypeError, ValueError
+        For another entry (``ValueError``) or an invalid option.
+    """
+    function = {
+        "anti_alias_grid": anti_alias_grid,
+        "anti_alias_grid_uv_sampling": anti_alias_grid_uv_sampling,
+        "anti_alias_degrid": anti_alias_degrid,
+    }.get(entry)
+    if function is None:
+        raise ValueError(
+            f"{entry!r} is not an entry of {__name__}: anti_alias_grid, "
+            "anti_alias_grid_uv_sampling, anti_alias_degrid"
+        )
+    floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
+    if floor is None and limit is None:
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _call(entry, floor, limit, args, kwargs)
+
+    return bound
 
 
 def check_environment():
     """The checks of ``python -m astroviper._kernels --check``, which touch no
-    device: the floor and ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), and that
-    CuPy is installed and can find NVRTC and the CUDA headers
+    device: that CuPy is installed and can find NVRTC and the CUDA headers
     (``RuntimeError``). ``grid=fast`` is not needed: without it the CPU path
     is the reference."""
-    min_updates()
     _runtime.check_environment()
 
 
-def _call(entry, args, kwargs):
-    floor = min_updates()
+def _call(entry, floor, limit, args, kwargs):
+    """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
+    device memory limit of :func:`bind`."""
+    floor = DEFAULT_MIN_SIZE if floor is None else floor
     try:
         call = _bind(entry, args, kwargs)
     except _Declined as declined:
@@ -281,7 +321,7 @@ def _call(entry, args, kwargs):
     reason = _routing(call, floor)
     if reason is not None:
         return _on_cpu(entry, args, kwargs, ROUTED, reason)
-    _run(call, floor)
+    _run(call, floor, limit)
     return None
 
 
@@ -481,7 +521,7 @@ def _bind(entry, args, kwargs):
         raise _Declined("n_uv")
     delta_lm = arrays["delta_lm"]
     if not (
-        delta_lm.dtype in (_F64, _F32) and delta_lm.ndim == 1 and delta_lm.size >= 2
+        delta_lm.dtype in (_F64, _F32) and delta_lm.ndim == 1 and delta_lm.size == 2
     ):
         raise _Declined("delta_lm")
     # The arrays the call writes may share no memory with another argument.
@@ -647,7 +687,7 @@ FOLD_PIECE = 2**16
 #: and its runs back) costs more than the GPU saves, ``box_bytes *
 #: _NS_PER_BOX_BYTE > updates * (_NS_PER_UPDATE_CPU - _NS_PER_UPDATE_GPU)``
 #: nanoseconds (not at a floor of 0). On the machine and calls of
-#: ``DEFAULT_MIN_UPDATES``: a least-squares fit of grid=gpu's measured time
+#: ``DEFAULT_MIN_SIZE``: a least-squares fit of grid=gpu's measured time
 #: per anti_alias_grid call over 16 Cygnus A calls (prefixes, rows thinned
 #: to the outer spiral, coverage scaled x2 and x3: 0.34 M to 213 M updates,
 #: boxes of 13.8 to 248 MB) is 7.2 ms + 0.128 ns per update + 0.297 ns per
@@ -718,9 +758,11 @@ def _fields(stats):
     return fields
 
 
-def _run(call, floor):
+def _run(call, floor, limit=None):
     """Run on the GPU a call that ``_bind`` took and ``_routing`` kept there
-    at the floor ``floor`` (whose 0 also turns the transfer rule off).
+    at the floor ``floor`` (whose 0 also turns the transfer rule off), within
+    the device memory limit ``limit`` (``Device.available``'s; None: CuPy's
+    pool limit only).
 
     The call holds the device lock while it runs; when another call holds it,
     it runs on the CPU path instead (``"routed"``, reason ``"device_busy"``:
@@ -744,7 +786,7 @@ def _run(call, floor):
             report_path("grid", GPU, **_fields(stats))
             try:
                 with device.cp.cuda.Device(device.id), device.stream:
-                    rest = worker(device, call, stats, floor).run()
+                    rest = worker(device, call, stats, floor, limit).run()
             finally:
                 report_path("grid", GPU, **_fields(stats))
     if not held:
@@ -781,9 +823,9 @@ class _Device:
     take (``plan``); otherwise its chunks are the largest that fit.
     """
 
-    def __init__(self, device, call, stats, floor):
+    def __init__(self, device, call, stats, floor, limit=None):
         self.device, self.cp, self.call, self.stats = device, device.cp, call, stats
-        self.floor = floor
+        self.floor, self.limit = floor, limit
         self.runtime = device.cp.cuda.runtime
         self.stream = device.stream
         stats.update(versions=device.versions, chunks=0, box_bytes=0, device_bytes=0)
@@ -953,7 +995,7 @@ class _Device:
         samples, halved down to ``MIN_CHUNK_SAMPLES`` (or ``CHUNK_SAMPLES``,
         when smaller; the whole call, when it has fewer samples), whose
         buffers (``_chunk_bytes``) fit beside the ``call_bytes`` that the call
-        still allocates, in ``Device.available()``, once the call's resident
+        still allocates, in ``Device.available(limit)``, once the call's resident
         uvw (when one chunk does not fit) and then the GPU kernels' caches
         (``Device.reclaim``, once) are given up; None if none fits."""
         device = self.device
@@ -962,12 +1004,12 @@ class _Device:
         def fits(rows):
             return call_bytes + self._chunk_bytes(rows) <= available
 
-        available, _ = device.available()
+        available, _ = device.available(self.limit)
         if not fits(largest) and "uvw" in self.buffers:
             del self.buffers["uvw"]
-            available, _ = device.available()
+            available, _ = device.available(self.limit)
         if not fits(largest) and device.reclaim():
-            available, _ = device.available()
+            available, _ = device.available(self.limit)
         samples, least = CHUNK_SAMPLES, min(MIN_CHUNK_SAMPLES, CHUNK_SAMPLES)
         while not fits(self.chunk_rows(samples)):
             if samples <= least:
@@ -982,8 +1024,8 @@ class _Device:
         _log_once(
             "does not fit",
             "grid=gpu: a call does not fit in the device memory that is free and "
-            "that %s allows; it runs on the CPU path (logged once)",
-            _runtime.LIMIT_ENV,
+            "that its gpu_memory_limit (and CuPy's pool limit) allows; it runs on "
+            "the CPU path (logged once)",
         )
         if row is None:
             return ROUTED, "does not fit", None
@@ -998,8 +1040,8 @@ class _Degridder(_Device):
     runs the rows from it on; so does an allocation that fails in a later
     chunk, while one before the first chunk routes the call."""
 
-    def __init__(self, device, call, stats, floor):
-        super().__init__(device, call, stats, floor)
+    def __init__(self, device, call, stats, floor, limit=None):
+        super().__init__(device, call, stats, floor, limit)
         self.vis_part = _PART[call.vis.dtype]
         self.vis_rows = call.vis.reshape(
             self.rows, self.n_chan * self.n_pol, copy=False
@@ -1216,8 +1258,8 @@ class _Gridder(_Device):
     non-empty tile in the band) are copied into the caller's grid, and the
     normalization last."""
 
-    def __init__(self, device, call, stats, floor):
-        super().__init__(device, call, stats, floor)
+    def __init__(self, device, call, stats, floor, limit=None):
+        super().__init__(device, call, stats, floor, limit)
         self.psf = call.entry == "anti_alias_grid_uv_sampling"
         self.planes_per_block = min(self.n_pol, 2)
         self.tile = (TILE_U, _WARP // (TILE_U * self.planes_per_block))
