@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.normalization.normalize_image import (
+from astroviper.processing_functions.imaging.normalization.fourier_transform import (
     add_padding,
     remove_padding,
 )

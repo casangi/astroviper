@@ -660,7 +660,7 @@ class TestFftBackend:
         normalization and the restore."""
         seen = self.backends(monkeypatch, fft_backend, restore=True)
         assert {backend for _, _, backend in seen} == {fft_backend}
-        assert {caller for caller, _, _ in seen} == {"normalize_image", "restore"}
+        assert {caller for caller, _, _ in seen} == {"fourier_transform", "restore"}
         restore = {name for caller, name, _ in seen if caller == "restore"}
         assert restore == {"rfft2", "ifft", "irfft"}
 
@@ -672,7 +672,7 @@ class TestFftBackend:
         seen = self.backends(monkeypatch, fft_backend, auto_mask_params={})
         assert {backend for _, _, backend in seen} == {fft_backend}
         assert {caller for caller, _, _ in seen} == {
-            "normalize_image",
+            "fourier_transform",
             "make_auto_mask",
         }
         mask = {name for caller, name, _ in seen if caller == "make_auto_mask"}

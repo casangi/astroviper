@@ -14,7 +14,7 @@ import xarray as xr
 from astropy import units as u
 from xradio.image import make_empty_aperture_image
 
-from astroviper.processing_functions.imaging.normalization.normalize_image import (
+from astroviper.processing_functions.imaging.normalization.fourier_transform import (
     fft_lm_to_uv,
     ifft_uv_to_lm,
 )

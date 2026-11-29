@@ -14,11 +14,13 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     correction_1D,
     make_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.normalization.normalize_image import (
+from astroviper.processing_functions.imaging.normalization.fourier_transform import (
     fft_lm_to_uv,
+    ifft_uv_to_lm,
+)
+from astroviper.processing_functions.imaging.normalization.normalize_image import (
     fft_norm_img_xds,
     ifft_norm_img_xds,
-    ifft_uv_to_lm,
 )
 
 

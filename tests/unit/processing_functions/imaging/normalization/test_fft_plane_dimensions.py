@@ -294,7 +294,7 @@ def test_forward_uses_output_as_workspace_and_drops_unkept_sky(axis, monkeypatch
     import importlib
 
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.normalization.normalize_image"
+        "astroviper.processing_functions.imaging.normalization.fourier_transform"
     )
     original_fft = module.fft_lm_to_uv
     image = _sky_image(axis)
