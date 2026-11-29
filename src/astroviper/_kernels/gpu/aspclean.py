@@ -100,7 +100,7 @@ plane whose passes only read the residual moves neither):
 
 Each pass is placed per call (:data:`PLACEMENT`, the placement table: per pass
 the least grid pixel count from which it runs on the device, None for the host
-at any size; every pass is None until the stage-2 benchmarks set the table),
+at any size; set from the stage-2 benchmarks, B4),
 and a pass whose grid the engine does not support (Bluestein or a factor above
 11), whose slot buffers are missing or too small, or whose plane has no slot,
 runs on the host: never an error, the same bits. A plane takes its slot at its
@@ -317,9 +317,22 @@ PASSES = (
 #: places it on the device (the padded grid of "psf", "scale_update" and
 #: "padded_convolve", the scale-0 box's grid of "residual_phase", each
 #: evaluation's grid of "objective", the image of the others), or None for the
-#: host at any size. Every pass stays on
-#: the host until the stage-2 benchmarks (B4) set it (D-L6b-1).
-PLACEMENT = dict.fromkeys(PASSES)
+#: host at any size. Set from the stage-2 benchmarks (B4: each pass on the
+#: device against the host, alone and within this table, on the production
+#: scenes: Cygnus A 4000^2 and its 256^2-2048^2 cuts, HL Tau 2048^2; a pass
+#: stays on the host below the least grid at which it measured a gain of at
+#: least x1.1, DESIGN §6.2; the setup passes, whose output only device
+#: passes read, from the grids of those that read it).
+PLACEMENT = {
+    "psf": 3072 * 3072,
+    "masks": 2048 * 2048,
+    "noise": 2048 * 2048,
+    "search": 2048 * 2048,
+    "scale_update": 3072 * 3072,
+    "residual_phase": 512 * 512,
+    "padded_convolve": 3072 * 3072,
+    "objective": 128 * 128,
+}
 #: The exact pocketfft port (stage 2's engine), its zero-row test, and the
 #: global row layout's block size (pocketfft_exact_driver's launches).
 FFT_SOURCE, ZERO_ROWS_KERNEL, ROW_THREADS = (

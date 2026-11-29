@@ -96,13 +96,14 @@ Hogbom runs on the device), with the floor at 0:
   cause, the prewarm's default set (P8) and its cube on the device (the
   unset identity and the absence of a CuPy import are in
   ``test_unset_identity`` and ``test_no_cupy_import``);
-* stage 2 (DESIGN §6, T16-T17 in part): the D2 slot sizes of every placed
-  pass, both dtypes; the residency of the residual; whole calls, cubes and two
-  planes in two slots at each ``_place`` (host, each pass alone, all) give the
-  reference's bytes, and the passes placed that a scene runs ran on the
-  device, only they; whole calls whose switch tests read the bounding-box sum
-  while a device search keeps the residual on the device make it exact from
-  the device's rows (``lazy_sums``). The pass differentials are in
+* stage 2 (DESIGN §6, T16-T17): the D2 slot sizes of every placed pass,
+  both dtypes; the residency of the residual; whole calls, cubes and two
+  planes in two slots at each ``_place`` (the placement table, host, each pass
+  alone, all) give the reference's bytes, and the passes placed that a scene
+  runs ran on the device, only they; T7's forced replays at each place;
+  whole calls whose switch tests read the bounding-box sum while a device
+  search keeps the residual on the device make it exact from the device's
+  rows (``lazy_sums``). The pass differentials are in
   ``test_aspclean_gpu_passes.py``.
 
 T10, a node task in a spawned Dask worker, is ``test_aspclean_gpu_dask.py``.

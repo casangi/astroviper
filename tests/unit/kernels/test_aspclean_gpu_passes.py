@@ -198,10 +198,25 @@ def test_bind_imports_neither_cupy_nor_the_host_module():
     ]
 
 
-def test_the_placement_table():
-    """Every pass stays on the host by the table until the benchmarks set it
-    (D-L6b-1); "host" places none, "all" every pass from 0 pixels, a pass only
-    that one."""
+#: The placement table that B4 measured (NOTES_l6b step 5, D-L6b-30): per pass
+#: the least grid pixel count from which it runs on the device.
+B4_PLACEMENT = {
+    "psf": 9_437_184,
+    "masks": 4_194_304,
+    "noise": 4_194_304,
+    "search": 4_194_304,
+    "scale_update": 9_437_184,
+    "residual_phase": 262_144,
+    "padded_convolve": 9_437_184,
+    "objective": 16_384,
+}
+
+
+def test_the_placement_table(monkeypatch):
+    """The table is B4's (every pass placed from its measured least grid);
+    "auto" places by it, "host" none, "all" every pass from 0 pixels, a pass
+    only that one; and "auto" with the table that a place stands for is that
+    place (T10's worker tables, T17)."""
     passes = gpu_asp.PASSES
     assert passes[:6] == (
         "psf",
@@ -213,12 +228,17 @@ def test_the_placement_table():
     )
     assert passes[6:] == ("padded_convolve", "objective")
     assert gpu_asp.PASSES == passes
-    assert gpu_asp.PLACEMENT == dict.fromkeys(passes)
-    assert gpu_asp._placement("auto") == {}
+    assert gpu_asp.PLACEMENT == B4_PLACEMENT
+    assert gpu_asp._placement("auto") == B4_PLACEMENT
     assert gpu_asp._placement("host") == {}
     assert gpu_asp._placement("all") == dict.fromkeys(passes, 0)
     assert gpu_asp._placement("masks") == {"masks": 0}
     assert gpu_asp._placement("scale_update") == {"scale_update": 0}
+    tables = {"host": dict.fromkeys(passes), "all": dict.fromkeys(passes, 0)}
+    tables |= {p: {q: (0 if q == p else None) for q in passes} for p in passes}
+    for place, table in tables.items():
+        monkeypatch.setattr(gpu_asp, "PLACEMENT", table)
+        assert gpu_asp._placement("auto") == gpu_asp._placement(place), place
 
 
 # ---------------------------------------------------------------- the host side of the passes
