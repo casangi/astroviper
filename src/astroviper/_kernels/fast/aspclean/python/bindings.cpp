@@ -405,6 +405,7 @@ py::object take_device_stats() {
     r["psf_uploads"] = s.psf_uploads;
     r["mask_uploads"] = s.mask_uploads;
     r["index_uploads"] = s.index_uploads;
+    r["spectra_reused"] = s.spectra_reused;
     return r;
 }
 
@@ -852,6 +853,7 @@ void stats_fields(py::dict& a, const aspdev::DeviceStats& s) {
     a["psf_uploads"] = s.psf_uploads;
     a["mask_uploads"] = s.mask_uploads;
     a["index_uploads"] = s.index_uploads;
+    a["spectra_reused"] = s.spectra_reused;
     a["upload_s"] = s.upload_s;
     a["step_s"] = s.step_s;
     a["download_s"] = s.download_s;

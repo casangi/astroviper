@@ -47,6 +47,11 @@ struct ExecCache {
     Head head;
     std::vector<double> zeros;     // a zero row: the zero-row spectrum's input (kept: its copy needs no wait)
     std::uint64_t indexStamp = 0;  // the noise sample indices noise_idx holds (0: none)
+    // the residual's spectrum F that a pass on the scales left in the arena (R7): valid until another pass uses the
+    // arena (FftEngine::upload clears it), with the residual generation it is of and its offset and size
+    bool spectrumValid = false;
+    std::uint64_t spectrumStamp = 0;
+    std::size_t spectrumAt = 0, spectrumBytes = 0;
 };
 
 std::shared_ptr<ExecCache> make_exec_cache() { return std::make_shared<ExecCache>(); }
@@ -276,9 +281,11 @@ public:
     // grid's already (the last pass on the slot planned the same grid; every layout takes them first, at the same
     // offsets), and nothing waits: the stream orders the copies before the launches that read them, and the zero
     // row's host bytes are the cache's (grown after a wait only). Without a cache the zero row is a local, so the
-    // pass waits for its copy here.
-    void upload(const Grid& g) const {
+    // pass waits for its copy here. A pass that uses the arena ends a residual spectrum's validity there (R7), but
+    // for a pass on the scales that takes it (keepSpectrum).
+    void upload(const Grid& g, bool keepSpectrum = false) const {
         ExecCache* c = s_.cache;
+        if (c != nullptr && !keepSpectrum) c->spectrumValid = false;
         const ExecCache::Head head{g.nx, g.ny, g.hasForward, g.hasBackward};
         if (c != nullptr && c->headValid && c->head == head) return;
         if (c != nullptr) c->headValid = false;  // until this grid's tables are enqueued
@@ -473,8 +480,10 @@ ScalesLayout plan_scales(int nx, int ny, int scales, int maxRows, int elemBytes,
                          std::size_t samples, const RowLimits& limits, ExecCache* cache = nullptr) {
     ScalesLayout m;
     const std::size_t rows = static_cast<std::size_t>(std::max(maxRows, 1));
+    // the rows' work for ny inverse lines whatever maxRows is (as the fits size it): the same layout up to `out` for
+    // every pass on the scales of a plane, so that the spectrum F one leaves is where the next looks for it (R7)
     m.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true,
-                       static_cast<std::size_t>(ny), rows, limits, m.layout, cache);
+                       static_cast<std::size_t>(ny), static_cast<std::size_t>(ny), limits, m.layout, cache);
     if (!m.grid.supported) return m;
     const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
     const std::size_t spectrum = 16 * m.grid.hx * m.grid.ny;
@@ -947,8 +956,16 @@ bool run_scales(const ExecSlot& slot, const ScalesLayout& m, const ScaleRows& in
     for (int s = 1; s < S; ++s)
         if (in.re[s] > in.rb[s] && (in.X[s].size() != hx || in.Y[s].size() != ny || in.rb[s] < 0 || in.re[s] > in.ny))
             return false;  // not the 1-D spectra of this grid, or rows off it
+    // the residual's spectrum F: the one the last pass on the scales left in the arena when it is of this residual
+    // generation and no other pass used the arena since (R7; the slot's cache), else made here
+    ExecCache* c = slot.cache;
+    const std::size_t spectrumBytes = 16 * hx * ny;
+    const bool reuse = c != nullptr && in.residualStamp != 0 && c->spectrumValid &&
+                       c->spectrumStamp == in.residualStamp && c->spectrumAt == m.F &&
+                       c->spectrumBytes == spectrumBytes;
     const FftEngine e(slot);
-    e.upload(m.grid);
+    e.upload(m.grid, true);
+    if (c != nullptr && !reuse) c->spectrumValid = false;  // until this residual's is enqueued
     keep.assign(2, {});
     keep[0].assign(hx * static_cast<std::size_t>(S - 1), {});
     keep[1].assign(ny * static_cast<std::size_t>(S - 1), {});
@@ -960,17 +977,27 @@ bool run_scales(const ExecSlot& slot, const ScalesLayout& m, const ScaleRows& in
     }
     e.up(e.at(m.X), keep[0].data(), sizeof(std::complex<double>) * keep[0].size(), "the scales' x spectra");
     e.up(e.at(m.Y), keep[1].data(), sizeof(std::complex<double>) * keep[1].size(), "the scales' y spectra");
-    CUdeviceptr image = slot.residual;
-    if (in.elemBytes != 8) {  // double(residual), exactly (cvt.f64.f32)
-        CUdeviceptr src = slot.residual, dst = e.at(m.real);
-        long long count = static_cast<long long>(n);
-        void* params[] = {&src, &count, &dst};
-        e.launch(kWidenFloat, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
-        image = dst;
-    }
     const CUdeviceptr F = e.at(m.F), P = e.at(m.P), out = e.at(m.out);
     const CUdeviceptr work = uses_work(m.grid) ? e.at(m.work) : 0;
-    e.rfft2_half(m.grid, image, F, work, 0);  // every row (the fast's search and noise load them all)
+    if (reuse) {
+        if (slot.transfers != nullptr) ++slot.transfers->spectraReused;
+    } else {
+        CUdeviceptr image = slot.residual;
+        if (in.elemBytes != 8) {  // double(residual), exactly (cvt.f64.f32)
+            CUdeviceptr src = slot.residual, dst = e.at(m.real);
+            long long count = static_cast<long long>(n);
+            void* params[] = {&src, &count, &dst};
+            e.launch(kWidenFloat, (n + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
+            image = dst;
+        }
+        e.rfft2_half(m.grid, image, F, work, 0);  // every row (the fast's search and noise load them all)
+        if (c != nullptr && in.residualStamp != 0) {
+            c->spectrumValid = true;
+            c->spectrumStamp = in.residualStamp;
+            c->spectrumAt = m.F;
+            c->spectrumBytes = spectrumBytes;
+        }
+    }
     for (int s = 1; s < S; ++s) {
         if (in.re[s] <= in.rb[s]) continue;
         const std::size_t q = static_cast<std::size_t>(s - 1);

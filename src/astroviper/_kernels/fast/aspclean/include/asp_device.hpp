@@ -495,6 +495,7 @@ struct DeviceStats {
     std::int64_t residual_uploads = 0;  // the residual's uploads (its device copy was stale)
     std::int64_t psf_uploads = 0, mask_uploads = 0;  // the PSF's and the box mask's (lazy: at a first step, R5)
     std::int64_t index_uploads = 0;  // the uploads of a plane's noise sample indices (once per slot it uses, R4)
+    std::int64_t spectra_reused = 0;  // the residual spectra a pass on the scales took from the last one (R7)
 
     void add(const DeviceStats& o) {
         lazy_sums += o.lazy_sums;
@@ -502,6 +503,7 @@ struct DeviceStats {
         psf_uploads += o.psf_uploads;
         mask_uploads += o.mask_uploads;
         index_uploads += o.index_uploads;
+        spectra_reused += o.spectra_reused;
         planes += o.planes; runs += o.runs; iterations += o.iterations; snapshots += o.snapshots;
         replays += o.replays; uncertain += o.uncertain; nonfinite += o.nonfinite;
         device_failure += o.device_failure; fp_state += o.fp_state;
@@ -681,6 +683,7 @@ public:
             copy_up(slot_.residual, residual, sizeof(T) * n, "the residual");
             residualDevice_ = true;
             ++residualUploads_;
+            residualGen_ = next_stamp();
         }
         copy_up(slot_.result, &zero, kResultBytes, "the step result");
         sync("the residual upload");
@@ -717,6 +720,7 @@ public:
     void device_wrote_residual() {
         if (!residualDevice_) throw DeviceFailure("asp device: a pass wrote a residual the device did not hold");
         residualHost_ = false;
+        residualGen_ = next_stamp();
     }
 
     // The rows [j0, j1) of the residual the device holds (j1 - j0 rows of nx values) into `dst`.
@@ -788,7 +792,10 @@ private:
         check(d.memcpy_dtoh_async(slot_.pinned, slot_.result, kResultBytes, slot_.stream),
               "cuMemcpyDtoHAsync (the step result)");
         if (transfers_ != nullptr) transfers_->download += static_cast<std::int64_t>(kResultBytes);
-        if (update) residualHost_ = false;  // the device wrote the residual
+        if (update) {  // the device wrote the residual
+            residualHost_ = false;
+            residualGen_ = next_stamp();
+        }
         sync("the device step");
         if (!maskBytes_.empty()) maskBytes_ = std::vector<unsigned char>();  // on the device now (ensure_mask)
         StepWords w;
@@ -826,7 +833,10 @@ public:
     void host_wrote(bool residual, bool model) {
         if ((residual && !residualHost_) || (model && !modelHost_))
             throw Uncertain("asp device: a host write to a stale host copy");
-        if (residual) residualDevice_ = false;
+        if (residual) {
+            residualDevice_ = false;
+            residualGen_ = next_stamp();
+        }
         if (model) modelDevice_ = false;
     }
 
@@ -859,6 +869,9 @@ public:
     bool on_device() const { return !residualHost_; }
     bool whole_image() const { return whole_; }  // the box is the whole plane
     std::int64_t residual_uploads() const { return residualUploads_; }
+    // The generation of the residual's device copy (a stamp that every change of it renews: an upload, a device
+    // step, a pass's write, a host write; R7), 0 when that copy is stale.
+    std::uint64_t residual_generation() const { return residualDevice_ ? residualGen_ : 0; }
     std::int64_t psf_uploads() const { return psfUploads_; }    // 0 or 1 (a shared PSF: the plane that uploaded it)
     std::int64_t mask_uploads() const { return maskUploads_; }  // 0 or 1
 
@@ -891,6 +904,7 @@ private:
     bool residualHost_ = true, residualDevice_ = false;
     bool modelHost_ = true, modelDevice_ = false;
     std::int64_t residualUploads_ = 0;
+    std::uint64_t residualGen_ = next_stamp();  // residual_generation
     // the PSF and the box mask, uploaded lazily (R5): kept from the plane's first entry until then
     const double* psfd_ = nullptr;
     std::vector<unsigned char> maskBytes_;
@@ -1092,6 +1106,9 @@ public:
     }
 
     bool on_device() const { return link_ && link_->on_device(); }
+    // The residual device copy's generation (DeviceLink::residual_generation; 0: none or stale), for the executor's
+    // spectrum cache (R7).
+    std::uint64_t residual_stamp() const { return link_ ? link_->residual_generation() : 0; }
     bool whole_image() const { return link_ && link_->whole_image(); }
 
     // The host is about to write the residual and/or the model.
@@ -1201,6 +1218,7 @@ public:
         s.upload_bytes += transfers_.upload;
         s.download_bytes += transfers_.download;
         s.index_uploads += transfers_.indexUploads;
+        s.spectra_reused += transfers_.spectraReused;
         if (link_) {  // the live link's lazy uploads (release() folds a dropped link's into mine_)
             s.psf_uploads += link_->psf_uploads();
             s.mask_uploads += link_->mask_uploads();

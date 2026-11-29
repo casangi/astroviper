@@ -913,6 +913,7 @@ private:
         in.Y = initScaleXfrY_.data();
         in.rb = rb.data();
         in.re = re.data();
+        in.residualStamp = dev_ ? dev_->residual_stamp() : 0;  // the noise pass's spectrum for the search (R7)
         return in;
     }
 

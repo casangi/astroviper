@@ -267,6 +267,10 @@ struct ScaleRows {
     const std::vector<std::complex<double>>* Y = nullptr;  // per scale s: ny, with the norm
     const int* rb = nullptr;  // per scale s: the first row and one past the last row (rb[s] = re[s]: none)
     const int* re = nullptr;
+    // the residual's generation (its device copy's stamp, R7): a pass on the scales of the same generation takes
+    // the residual's spectrum that the last one left in the slot's arena when no other pass used the arena since;
+    // 0: unknown (made again)
+    std::uint64_t residualStamp = 0;
 };
 
 // "search": per scale s with rows, row_extrema of each convolution row j in [rb[s], re[s]) on the columns
