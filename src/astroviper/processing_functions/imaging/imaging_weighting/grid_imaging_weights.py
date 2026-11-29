@@ -215,7 +215,9 @@ def degrid_imaging_weights(
     if kernels is not None:
         from astroviper._kernels import resolve
 
-        degrid_imaging_weights_cpp = resolve(kernels, "weights", "degrid_imaging_weights")
+        degrid_imaging_weights_cpp = resolve(
+            kernels, "weights", "degrid_imaging_weights"
+        )
 
     # Keep the Python-to-C++ boundary zero-copy: producers must supply the
     # native, contiguous density grid expected by the kernel.
