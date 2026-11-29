@@ -15,7 +15,7 @@ kernel       entries                           implementations
 ``dft``      ``dft_predict``                   ``ref``, ``fast``
 ``hogbom``   ``clean_cube``,                   ``ref``, ``fast``, ``gpu``
              ``clean_cube_many_threads``
-``asp``      ``clean``, ``clean_cube``         ``ref``, ``fast``
+``asp``      ``clean``, ``clean_cube``         ``ref``, ``fast``, ``gpu``
 ``fft``      ``ifft_uv_to_lm``,                ``ref``, ``gpu``
              ``fft_lm_to_uv``
 ``grid``     ``anti_alias_grid``,              ``ref``, ``ref1``
@@ -53,10 +53,10 @@ a selection::
     <kernel>  := dft | hogbom | asp | fft | grid | weights
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
-``"gpu"`` selects ``hogbom=gpu`` and ``fft=gpu``, and ``"ref1"`` selects
-``grid=ref1``); each ``<kernel>=<impl>`` then sets one kernel; kernels that no
-token names stay ``ref``. The grammar is strict: lowercase, no spaces, no
-kernel named twice, and ``""`` is refused. A bare token covers the kernels
+``"gpu"`` selects ``hogbom=gpu``, ``asp=gpu`` and ``fft=gpu``, and ``"ref1"``
+selects ``grid=ref1``); each ``<kernel>=<impl>`` then sets one kernel; kernels
+that no token names stay ``ref``. The grammar is strict: lowercase, no spaces,
+no kernel named twice, and ``""`` is refused. A bare token covers the kernels
 registered when it is read, so the meaning of ``"fast"`` grows as kernels
 gain a ``fast`` implementation; a selection that must stay the same names
 each of its kernels (``"dft=fast,hogbom=gpu,asp=fast,fft=gpu"``). ``"ref"`` routes
@@ -74,8 +74,9 @@ default, any other key is refused, and the dict is never modified:
     of it runs on the CPU, in the kernel's unit (``GPU_MIN_SIZE_UNITS`` of
     ``_switch``): ``hogbom``, the pixels that the largest plane with a budget
     searches (default 2,359,296 = 1536**2); ``fft``, the pixels of a plane
-    (default 16,384 = 128**2). ``0`` sends every call the GPU can take to the
-    GPU. An entry for a kernel not selected as ``gpu`` has no effect.
+    (default 16,384 = 128**2); ``asp``, the pixels of a plane (default 16,384 =
+    128**2). ``0`` sends every call the GPU can take to the GPU. An entry for
+    a kernel not selected as ``gpu`` has no effect.
 ``"gpu_memory_limit"`` (int, str or None, default None)
     The most device memory a ``gpu`` call may use, counting what CuPy's memory
     pool of the process already holds: a byte count ``> 0`` or ``"<p>%"``
@@ -83,7 +84,9 @@ default, any other key is refused, and the dict is never modified:
     whose device memory does not fit in it or in the free device memory,
     once the cuFFT plans that ``fft=gpu`` keeps are dropped, runs on the CPU,
     decided before it writes anything: ``fft`` with the reference, counting
-    the work area of the call's cuFFT plan; ``hogbom`` with ``hogbom=fast``.
+    the work area of the call's cuFFT plan; ``hogbom`` with ``hogbom=fast``;
+    ``asp`` with ``asp=fast``, its slots first cut to those that fit
+    (``"no_slot"`` when none does).
     CuPy's own pool limit, when set, applies as well; the pool's limit itself
     is never changed, so other CuPy code of the process is not limited by
     this option. None: no limit beyond CuPy's.
@@ -108,7 +111,13 @@ fails on the GPU may have cleaned its first planes. ``fft=gpu`` (CuPy's
 cuFFT, see ``_kernels.gpu.fft``) runs on the CPU, with the reference, the
 calls below its ``gpu_min_size`` or that do not fit in device memory. It keeps
 the cuFFT plans of its last plane shapes on the device, which a GPU call (of
-either kernel) that would not fit otherwise drops first.
+another kernel) that would not fit otherwise drops first. ``asp=gpu`` (see
+``_kernels.gpu.aspclean``) runs the Hogbom runs of the fast Asp model update
+on the GPU, bit for bit the reference: the calls whose planes have fewer pixels
+than its ``gpu_min_size``, that no device slot fits, and the others it routes
+(the iteration history, a busy device, a floating-point state other than the
+default, ...) run with ``asp=fast``. Its host module, ``_aspclean_dev_ext``, is
+built with the fast kernels on Linux x86-64 only.
 
 The trace
 ---------
