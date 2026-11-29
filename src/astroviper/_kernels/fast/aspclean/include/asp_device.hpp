@@ -469,6 +469,7 @@ struct Slot {
     std::size_t residualBytes = 0, psfBytes = 0, maskBytes = 0, rowsBytes = 0;
     void* pinned = nullptr;  // kResultBytes of page-locked host memory
     Stage2Buffers stage2;    // stage 2's buffers (DESIGN §10, D2; absent: 0)
+    std::shared_ptr<ExecCache> exec = make_exec_cache();  // what the executor keeps between passes (R4, R7)
 };
 
 // The counts of a call (its table's), for the trace (_take_device_stats). The
@@ -493,12 +494,14 @@ struct DeviceStats {
     std::int64_t lazy_sums = 0;  // the bounding-box sums of squares made exact at their readers (DESIGN §6.2)
     std::int64_t residual_uploads = 0;  // the residual's uploads (its device copy was stale)
     std::int64_t psf_uploads = 0, mask_uploads = 0;  // the PSF's and the box mask's (lazy: at a first step, R5)
+    std::int64_t index_uploads = 0;  // the uploads of a plane's noise sample indices (once per slot it uses, R4)
 
     void add(const DeviceStats& o) {
         lazy_sums += o.lazy_sums;
         residual_uploads += o.residual_uploads;
         psf_uploads += o.psf_uploads;
         mask_uploads += o.mask_uploads;
+        index_uploads += o.index_uploads;
         planes += o.planes; runs += o.runs; iterations += o.iterations; snapshots += o.snapshots;
         replays += o.replays; uncertain += o.uncertain; nonfinite += o.nonfinite;
         device_failure += o.device_failure; fp_state += o.fp_state;
@@ -1185,6 +1188,7 @@ public:
         if (slot_ < 0) throw DeviceFailure("asp device: the plane holds no slot");
         const Slot& s = table_->slots.at(static_cast<std::size_t>(slot_));
         ExecSlot e{table_->driver, s.stream, &table_->passKernels, s.stage2, &transfers_};
+        e.cache = s.exec.get();
         e.residual = s.residual;
         e.residualBytes = s.residualBytes;
         e.result = s.result;
@@ -1196,6 +1200,7 @@ public:
         DeviceStats s = mine_;
         s.upload_bytes += transfers_.upload;
         s.download_bytes += transfers_.download;
+        s.index_uploads += transfers_.indexUploads;
         if (link_) {  // the live link's lazy uploads (release() folds a dropped link's into mine_)
             s.psf_uploads += link_->psf_uploads();
             s.mask_uploads += link_->mask_uploads();

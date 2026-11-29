@@ -14,7 +14,8 @@
 //  * the executor (asp_gpu_exec.cpp): pocketfft_plans' make_plan, row_schedule, column_schedule and grid_schedule
 //    (never the one-block path, D-L6-11) run through cudadrv on a slot's stream, the launch configuration of
 //    tests/unit/kernels/pocketfft_exact_driver.py (256 threads per column and elementwise launch, the row schedule's
-//    threads per row block), per-call plan, twiddle and step tables and zero-row spectra in the slot's arena;
+//    threads per row block), the plan, twiddle and step tables and zero-row spectra in the slot's arena (its head:
+//    kept while the next pass on the slot plans the same grid, with the host's plans, in the slot's ExecCache, R4);
 //  * the setup passes (DESIGN §6.2): "psf", the padded grid's rfft2_half of the PSF (the fast's psfXfrPad_), and
 //    "masks", the scale masks s >= 1 of setInitScaleMasks with their borders and boxes;
 //  * the passes on the residual (DESIGN §6.2), which read the slot's residual (the plane's DeviceLink keeps it
@@ -32,9 +33,11 @@
 #endif
 
 #include <array>
+#include <atomic>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -125,13 +128,29 @@ std::vector<std::string> pass_kernel_names();
 // A slot's stage-2 buffers, the bytes moved, and what a pass runs on.
 // ---------------------------------------------------------------------------
 struct Stage2Buffers {
-    cudadrv::CUdeviceptr model = 0, psfXfr = 0, scaleMasks = 0, arena = 0, cutouts = 0;  // 0: absent
-    std::size_t modelBytes = 0, psfXfrBytes = 0, scaleMasksBytes = 0, arenaBytes = 0, cutoutsBytes = 0;
+    cudadrv::CUdeviceptr model = 0, psfXfr = 0, scaleMasks = 0, arena = 0, cutouts = 0, noiseIdx = 0;  // 0: absent
+    std::size_t modelBytes = 0, psfXfrBytes = 0, scaleMasksBytes = 0, arenaBytes = 0, cutoutsBytes = 0,
+                noiseIdxBytes = 0;
 };
 
 struct Transfers {
     std::int64_t upload = 0, download = 0;  // bytes
+    // the executor's caches (R4, R7): the residual spectra a search took from the noise pass's arena, and the
+    // uploads of a plane's noise sample indices into the slot
+    std::int64_t spectraReused = 0, indexUploads = 0;
 };
+
+// A unique stamp (never 0) of a residual's device copy or of a plane's noise sample indices (the executor's caches).
+inline std::uint64_t next_stamp() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1);
+}
+
+// A slot's executor cache (R4, R7; one per slot of a table, used by the one thread that holds the slot): the host's
+// FFT plans by length, which grid's tables and zero-row spectrum the arena's head holds, which residual's spectrum a
+// pass on the scales left in the arena, and whose noise sample indices the slot's noise_idx buffer holds.
+struct ExecCache;
+std::shared_ptr<ExecCache> make_exec_cache();
 
 struct ExecSlot {
     const cudadrv::Driver* driver = nullptr;
@@ -139,6 +158,7 @@ struct ExecSlot {
     const PassKernels* kernels = nullptr;
     Stage2Buffers buffers;
     Transfers* transfers = nullptr;  // counted when not null
+    ExecCache* cache = nullptr;      // the slot's (null: nothing is kept between passes)
     // The slot's stage-1 buffers the passes on the residual use: the residual (the plane's values, b N bytes) and the
     // step result, whose flag word (StepOut's acc) a pass sets when it makes a value that is not finite (the next
     // device step or measure reports it).
@@ -167,11 +187,13 @@ int padded_size(int n);
 // The stage-2 buffers of one slot for planes of nx x ny pixels of elemBytes (4 or 8) a value with the passes
 // `passes` placed (a pass whose grid the engine does not support takes none): model (scale_update: b N, the model's
 // device copy), psf_xfr (psf, scale_update: 16 hp py, the padded half spectrum), scale_masks (masks, search: the bytes
-// of kMaxScales - 1 scale masks, N each) and the arena, the largest scratch of a placed pass (the image and spectrum
-// buffers, the tables, the zero-row spectra, the passes' inputs and outputs and the global rows' work 16 n B with
+// of kMaxScales - 1 scale masks, N each), noise_idx (noise: its sample indices, 8 bytes each, R4), cutouts (objective:
+// 16 hp py, its cutout spectra) and the arena, the largest scratch of a placed pass (the image and spectrum buffers,
+// the tables, the zero-row spectra, the passes' inputs and outputs and the global rows' work 16 n B with
 // B = min(lines, resident)).
 struct Stage2Sizes {
     std::size_t model = 0, psfXfr = 0, scaleMasks = 0, arena = 0, cutouts = 0;  // cutouts: objective's PSF cache
+    std::size_t noiseIdx = 0;  // noise: the sample indices (8 bytes each, kept per plane, R4)
 };
 // boxRows x boxCols: the largest scale-0 box of the planes (residual_phase's grid; 0: the plane).
 Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const RowLimits& limits, int elemBytes = 8,
@@ -263,10 +285,11 @@ bool search_pass(const ExecSlot& slot, const ScaleRows& in, const int* i0, const
                  std::vector<std::vector<RowExtremaWords>>& out);
 
 // "noise": per scale s with rows, the convolution's values at the sampled pixels idx[s] (linear indices in
-// increasing order, every one on the rows [rb[s], re[s])) into vals[s] (as many, in their order).
+// increasing order, every one on the rows [rb[s], re[s])) into vals[s] (as many, in their order). The indices go up
+// into the slot's noise_idx buffer once per indexStamp (the plane's: they depend on its mask only, R4; 0: every call).
 bool noise_fit(const ExecSlot& slot, int nx, int ny, int scales, std::size_t samples, int elemBytes);
 bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std::vector<std::size_t>>& idx,
-                std::vector<std::vector<double>>& vals);
+                std::vector<std::vector<double>>& vals, std::uint64_t indexStamp = 0);
 
 // "scale_update": scaleUpdate of a scale component on the slot's residual and model (nx * ny values of elemBytes
 // each): the product mul(mul(ay[ky], X[kx]), psfXfrPad[ky][kx]) on the padded half spectrum (the slot's psf_xfr), the

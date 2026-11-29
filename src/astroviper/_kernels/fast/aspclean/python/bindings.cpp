@@ -266,8 +266,8 @@ std::string pass_list() {
 
 // Stage 2's keys of a table (all optional; a missing one leaves every pass on the host): "placement" {pass: the
 // least grid pixel count >= 0}, "pass_kernels" {name expression: CUfunction, 0 absent}, "row_blocks" {name
-// expression: resident blocks >= 0}, "row_shared_bytes"; per slot the buffers "model", "psf_xfr", "scale_masks" and
-// "arena" with "<name>_bytes" (a missing or too small buffer keeps its pass on the host).
+// expression: resident blocks >= 0}, "row_shared_bytes"; per slot the buffers "model", "psf_xfr", "scale_masks",
+// "arena", "cutouts" and "noise_idx" with "<name>_bytes" (a missing or too small buffer keeps its pass on the host).
 void stage2_table(const py::dict& t, aspdev::DeviceTable& made) {
     if (t.contains("placement"))
         for (const auto item : t["placement"].cast<py::dict>()) {
@@ -308,6 +308,7 @@ void stage2_slot(const py::dict& d, aspdev::Slot& slot) {
     buffer("scale_masks", b.scaleMasks, b.scaleMasksBytes);
     buffer("arena", b.arena, b.arenaBytes);
     buffer("cutouts", b.cutouts, b.cutoutsBytes);
+    buffer("noise_idx", b.noiseIdx, b.noiseIdxBytes);
 }
 
 // The table of the calling thread, from gpu/aspclean.py's dict (or None to
@@ -403,6 +404,7 @@ py::object take_device_stats() {
     r["residual_uploads"] = s.residual_uploads;
     r["psf_uploads"] = s.psf_uploads;
     r["mask_uploads"] = s.mask_uploads;
+    r["index_uploads"] = s.index_uploads;
     return r;
 }
 
@@ -706,6 +708,7 @@ py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, c
     if (z.scaleMasks) buffers["scale_masks"] = z.scaleMasks;
     if (z.arena) buffers["arena"] = z.arena;
     if (z.cutouts) buffers["cutouts"] = z.cutouts;
+    if (z.noiseIdx) buffers["noise_idx"] = z.noiseIdx;
     for (std::size_t p = 0; p < aspdev::kPassCount; ++p) {
         const auto pass = static_cast<aspdev::Pass>(p);
         const char* name = aspdev::kPassNames[p];
@@ -735,6 +738,7 @@ aspdev::ExecSlot exec_slot(const HeldSlot& held, aspdev::Transfers& moved) {
         throw aspdev::DeviceFailure("asp device: cuCtxSetCurrent failed: " + t.driver->error_name(made));
     const aspdev::Slot& s = t.slots.at(static_cast<std::size_t>(held.slot()));
     aspdev::ExecSlot e{t.driver, s.stream, &t.passKernels, s.stage2, &moved};
+    e.cache = s.exec.get();
     e.residual = s.residual;
     e.residualBytes = s.residualBytes;
     e.result = s.result;
@@ -847,6 +851,7 @@ void stats_fields(py::dict& a, const aspdev::DeviceStats& s) {
     a["residual_uploads"] = s.residual_uploads;
     a["psf_uploads"] = s.psf_uploads;
     a["mask_uploads"] = s.mask_uploads;
+    a["index_uploads"] = s.index_uploads;
     a["upload_s"] = s.upload_s;
     a["step_s"] = s.step_s;
     a["download_s"] = s.download_s;

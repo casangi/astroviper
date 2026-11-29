@@ -917,7 +917,9 @@ private:
     }
 
     // The "noise" pass: estimateScaleNoise's samples of the convolutions with the scales s >= 1 on the rows [rb[s],
-    // re[s]) into vals (the host's scale-0 samples and medians stay); false: the host's convolveScalesRows runs.
+    // re[s]) into vals (the host's scale-0 samples and medians stay); false: the host's convolveScalesRows runs. The
+    // sample indices go up once per slot (noiseIdxStamp_: they depend on the mask only, R4).
+    std::uint64_t noiseIdxStamp_ = 0;
     bool deviceNoise(std::vector<std::vector<double>>& vals, const std::vector<int>& rb, const std::vector<int>& re) {
         const double pixels = static_cast<double>(nx_) * static_cast<double>(ny_);
         const int ns = static_cast<int>(initScaleSizes_.size());
@@ -930,7 +932,8 @@ private:
         const aspdev::PassClock t0 = dev_->pass_clock();  // pass_s: the pass without its nested transfers (R2)
         const std::optional<aspdev::ExecSlot> slot = dev_->pass_slot(aspdev::Pass::kNoise, pixels);
         if (!slot || !aspdev::noise_fit(*slot, nx_, ny_, ns, samples, kElemBytes) || !deviceResident()) return false;
-        if (!aspdev::noise_pass(dev_->exec_slot(), scaleRows(ns, rb, re), noiseIdx_, vals))
+        if (noiseIdxStamp_ == 0) noiseIdxStamp_ = aspdev::next_stamp();  // noiseIdx_ is fixed once made
+        if (!aspdev::noise_pass(dev_->exec_slot(), scaleRows(ns, rb, re), noiseIdx_, vals, noiseIdxStamp_))
             throw aspdev::DeviceFailure("asp device: the noise pass did not run on the slot that holds it");
         dev_->pass_done(aspdev::Pass::kNoise, t0);
         return true;

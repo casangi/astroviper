@@ -1,9 +1,14 @@
 // asp=gpu stage 2: the executor of the exact pocketfft port and the setup passes (include/asp_gpu_exec.hpp),
 // compiled only into _aspclean_dev_ext. The plans and schedules are pocketfft_plans.hpp's (the ones the test driver,
 // tests/unit/kernels/pocketfft_exact_driver.py, runs through CuPy); here they run through the CUDA driver on a slot's
-// stream with the table's CUfunction handles, on buffers of the slot: the per-call tables, zero-row spectra and work
-// areas in its arena (a bump layout, made again for each pass), the results in its named buffers. No device memory is
-// allocated here and nothing is kept across calls.
+// stream with the table's CUfunction handles, on buffers of the slot: the tables, zero-row spectra and work areas in
+// its arena (a bump layout, made again for each pass from its head, which holds the pass's grid tables), the results
+// in its named buffers. No device memory is allocated here. Kept between the passes of a slot (its ExecCache, R4, R7):
+// the host's plans by length, the arena head's grid tables and zero-row spectrum while the next pass plans the same
+// grid, the residual spectrum of a pass on the scales for the next one on the same residual (stamped), and a plane's
+// noise sample indices in the noise_idx buffer (stamped); also kept, by their callers: the residual phase's cutout
+// spectrum across its box convolutions (box_convolve_pass with psfFT null) and the objective's cutout spectra in the
+// cutouts buffer.
 
 #include "asp_device.hpp"  // the replay reasons, then asp_gpu_exec.hpp
 
@@ -11,14 +16,40 @@
 #include <climits>
 #include <cstring>
 #include <initializer_list>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "pocketfft_plans.hpp"
 #include "strict_fp.hpp"  // every unit of the fast modules (test_strict_fp)
 
 namespace aspdev {
+
+// ---------------------------------------------------------------------------
+// A slot's executor cache (asp_gpu_exec.hpp; R4, R7): the host's plans by (length, real), the grid whose tables and
+// zero-row spectrum the arena's head holds (every pass's layout takes its grid's tables first, so a pass that plans
+// the grid the last pass on the slot planned finds them there), the zero row's host bytes, and the stamp of the
+// noise sample indices in the slot's noise_idx buffer.
+// ---------------------------------------------------------------------------
+struct ExecCache {
+    struct Head {
+        std::size_t nx = 0, ny = 0;
+        bool forward = false, backward = false;
+        bool operator==(const Head& o) const {
+            return nx == o.nx && ny == o.ny && forward == o.forward && backward == o.backward;
+        }
+    };
+    std::map<std::pair<std::size_t, bool>, std::shared_ptr<const pocketfft_plans::Plan>> plans;
+    bool headValid = false;
+    Head head;
+    std::vector<double> zeros;     // a zero row: the zero-row spectrum's input (kept: its copy needs no wait)
+    std::uint64_t indexStamp = 0;  // the noise sample indices noise_idx holds (0: none)
+};
+
+std::shared_ptr<ExecCache> make_exec_cache() { return std::make_shared<ExecCache>(); }
 
 namespace {
 
@@ -79,7 +110,7 @@ struct Grid {
     std::size_t nx = 0, ny = 0, hx = 0;
     bool supported = false;
     std::string reason;
-    pp::Plan rowPlan, columnPlan;
+    std::shared_ptr<const pp::Plan> rowPlan, columnPlan;  // the slot cache's (R4), or made for this grid
     pp::GridSchedule forward, backward;
     bool hasForward = false, hasBackward = false;
     std::vector<std::int32_t> r2cSteps, c2rSteps;
@@ -96,9 +127,26 @@ std::int64_t row_launch_blocks(const pp::RowSchedule& s, std::size_t lines, std:
     return std::min<std::int64_t>(static_cast<std::int64_t>(lines), resident);
 }
 
-// r2cLines and c2rLines: the most lines of a row launch in each direction (the work of the global layout).
+// The plan of a length (pocketfft_plans::make_plan), the slot cache's when it has one (R4: the twiddles are made once
+// per slot and length; at most kCachedPlans are kept).
+constexpr std::size_t kCachedPlans = 512;
+std::shared_ptr<const pp::Plan> cached_plan(ExecCache* cache, std::size_t n, bool real) {
+    if (cache != nullptr) {
+        const auto it = cache->plans.find({n, real});
+        if (it != cache->plans.end()) return it->second;
+    }
+    auto plan = std::make_shared<const pp::Plan>(pp::make_plan(n, real));
+    if (cache != nullptr) {
+        if (cache->plans.size() >= kCachedPlans) cache->plans.clear();
+        cache->plans.emplace(std::make_pair(n, real), plan);
+    }
+    return plan;
+}
+
+// r2cLines and c2rLines: the most lines of a row launch in each direction (the work of the global layout); cache:
+// the slot's (its plans), or null.
 Grid plan_grid(std::size_t nx, std::size_t ny, bool forward, bool backward, std::size_t r2cLines,
-               std::size_t c2rLines, const RowLimits& limits, Layout& layout) {
+               std::size_t c2rLines, const RowLimits& limits, Layout& layout, ExecCache* cache = nullptr) {
     Grid g;
     g.nx = nx;
     g.ny = ny;
@@ -110,11 +158,11 @@ Grid plan_grid(std::size_t nx, std::size_t ny, bool forward, bool backward, std:
         return g;
     }
     try {
-        g.rowPlan = pp::make_plan(nx, true);
-        g.columnPlan = pp::make_plan(ny, false);
-        if (forward) g.forward = pp::grid_schedule(g.rowPlan, g.columnPlan, true, limits.sharedBytes, false, false);
+        g.rowPlan = cached_plan(cache, nx, true);
+        g.columnPlan = cached_plan(cache, ny, false);
+        if (forward) g.forward = pp::grid_schedule(*g.rowPlan, *g.columnPlan, true, limits.sharedBytes, false, false);
         if (backward)
-            g.backward = pp::grid_schedule(g.rowPlan, g.columnPlan, false, limits.sharedBytes, false, false);
+            g.backward = pp::grid_schedule(*g.rowPlan, *g.columnPlan, false, limits.sharedBytes, false, false);
     } catch (const std::invalid_argument& e) {
         g.reason = e.what();
         return g;
@@ -151,8 +199,8 @@ Grid plan_grid(std::size_t nx, std::size_t ny, bool forward, bool backward, std:
                                                                        g.residentC2r)));
         }
     }
-    g.rowTw = layout.take(sizeof(double) * g.rowPlan.table.size());
-    g.columnTw = layout.take(sizeof(double) * g.columnPlan.table.size());
+    g.rowTw = layout.take(sizeof(double) * g.rowPlan->table.size());
+    g.columnTw = layout.take(sizeof(double) * g.columnPlan->table.size());
     if (forward) {
         g.r2cStepsAt = layout.take(sizeof(std::int32_t) * g.r2cSteps.size());
         g.zeroIn = layout.take(sizeof(double) * nx);
@@ -223,20 +271,37 @@ public:
               "cuLaunchKernel (" + name + ")");
     }
 
-    // The grid's tables into the arena; forward: the zero-row spectrum, the row engine's r2c of one zero row with the
-    // rows' fct 1 (D-L6 step 5 (e)).
+    // The grid's tables into the arena's head; forward: the zero-row spectrum, the row engine's r2c of one zero row
+    // with the rows' fct 1 (D-L6 step 5 (e)). With the slot's cache (R4) nothing is done when the head holds this
+    // grid's already (the last pass on the slot planned the same grid; every layout takes them first, at the same
+    // offsets), and nothing waits: the stream orders the copies before the launches that read them, and the zero
+    // row's host bytes are the cache's (grown after a wait only). Without a cache the zero row is a local, so the
+    // pass waits for its copy here.
     void upload(const Grid& g) const {
-        up(at(g.rowTw), g.rowPlan.table.data(), sizeof(double) * g.rowPlan.table.size(), "the row twiddles");
-        up(at(g.columnTw), g.columnPlan.table.data(), sizeof(double) * g.columnPlan.table.size(),
+        ExecCache* c = s_.cache;
+        const ExecCache::Head head{g.nx, g.ny, g.hasForward, g.hasBackward};
+        if (c != nullptr && c->headValid && c->head == head) return;
+        if (c != nullptr) c->headValid = false;  // until this grid's tables are enqueued
+        up(at(g.rowTw), g.rowPlan->table.data(), sizeof(double) * g.rowPlan->table.size(), "the row twiddles");
+        up(at(g.columnTw), g.columnPlan->table.data(), sizeof(double) * g.columnPlan->table.size(),
            "the column twiddles");
         if (g.hasBackward)
             up(at(g.c2rStepsAt), g.c2rSteps.data(), sizeof(std::int32_t) * g.c2rSteps.size(), "the c2r steps");
         if (g.hasForward) {
             up(at(g.r2cStepsAt), g.r2cSteps.data(), sizeof(std::int32_t) * g.r2cSteps.size(), "the r2c steps");
-            const std::vector<double> zeros(g.nx, 0.0);
+            std::vector<double> local;
+            std::vector<double>& zeros = c != nullptr ? c->zeros : local;
+            if (zeros.size() < g.nx) {
+                if (!zeros.empty()) sync("the zero row's growth");  // an earlier copy may still read its bytes
+                zeros.assign(g.nx, 0.0);
+            }
             up(at(g.zeroIn), zeros.data(), sizeof(double) * g.nx, "a zero row");
             r2c_rows(g, at(g.zeroIn), at(g.zeroOut), 1, 1.0, 0, 0);
-            sync("the zero-row spectrum");  // `zeros` is read before it goes
+            if (c == nullptr) sync("the zero-row spectrum");  // `zeros` is read before it goes
+        }
+        if (c != nullptr) {
+            c->head = head;
+            c->headValid = true;
         }
     }
 
@@ -296,7 +361,7 @@ public:
             double f = fct;
             const std::size_t total = m * l.items;
             const std::size_t grid = (total + kExecThreads - 1) / kExecThreads;
-            if (l.factor >= g.columnPlan.factors.size()) {  // the final step
+            if (l.factor >= g.columnPlan->factors.size()) {  // the final step
                 long long count = static_cast<long long>(total);
                 void* params[] = {&a, &b, &count, &f, &flag};
                 launch(l.kernel, grid, 1, kExecThreads, 0, params);
@@ -346,10 +411,10 @@ struct PsfLayout {
     std::size_t xfrBytes = 0;  // the psf_xfr buffer: 16 hp py
 };
 
-PsfLayout plan_psf(int nx, int ny, int padNx, int padNy, const RowLimits& limits) {
+PsfLayout plan_psf(int nx, int ny, int padNx, int padNy, const RowLimits& limits, ExecCache* cache = nullptr) {
     PsfLayout p;
     p.grid = plan_grid(static_cast<std::size_t>(padNx), static_cast<std::size_t>(padNy), true, false,
-                       static_cast<std::size_t>(padNy), 0, limits, p.layout);
+                       static_cast<std::size_t>(padNy), 0, limits, p.layout, cache);
     if (!p.grid.supported) return p;
     const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
     const std::size_t padded = static_cast<std::size_t>(padNx) * static_cast<std::size_t>(padNy);
@@ -370,10 +435,11 @@ struct MasksLayout {
 
 constexpr int kRects = 4;  // zeroBox's boxes per scale
 
-MasksLayout plan_masks(int nx, int ny, int scales, int rows, const RowLimits& limits) {
+MasksLayout plan_masks(int nx, int ny, int scales, int rows, const RowLimits& limits, ExecCache* cache = nullptr) {
     MasksLayout m;
     m.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true,
-                       static_cast<std::size_t>(ny), static_cast<std::size_t>(std::max(rows, 1)), limits, m.layout);
+                       static_cast<std::size_t>(ny), static_cast<std::size_t>(std::max(rows, 1)), limits, m.layout,
+                       cache);
     if (!m.grid.supported) return m;
     const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
     const std::size_t spectrum = 16 * m.grid.hx * m.grid.ny;
@@ -395,19 +461,20 @@ MasksLayout plan_masks(int nx, int ny, int scales, int rows, const RowLimits& li
 // The passes on the residual's convolutions with the scales ("search", "noise"): the image grid's forward and
 // backward plans, double(residual) (the slot's residual for float64; widened into `real` for float32), the search
 // spectrum F, the product P, the work spectrum, the inverse's rows (`out`, maxRows rows), the scales' 1-D spectra, and
-// the consumer's buffers: the search's row extrema (resultRows of 48 bytes) or the noise's sample indices and values.
+// the consumer's buffers: the search's row extrema (resultRows of 48 bytes) or the noise's sample values (their indices
+// are in the slot's noise_idx buffer).
 struct ScalesLayout {
     Layout layout;
     Grid grid;
-    std::size_t real = 0, F = 0, P = 0, work = 0, out = 0, X = 0, Y = 0, results = 0, idx = 0, vals = 0;
+    std::size_t real = 0, F = 0, P = 0, work = 0, out = 0, X = 0, Y = 0, results = 0, vals = 0;
 };
 
 ScalesLayout plan_scales(int nx, int ny, int scales, int maxRows, int elemBytes, std::size_t resultRows,
-                         std::size_t samples, const RowLimits& limits) {
+                         std::size_t samples, const RowLimits& limits, ExecCache* cache = nullptr) {
     ScalesLayout m;
     const std::size_t rows = static_cast<std::size_t>(std::max(maxRows, 1));
     m.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), true, true,
-                       static_cast<std::size_t>(ny), rows, limits, m.layout);
+                       static_cast<std::size_t>(ny), rows, limits, m.layout, cache);
     if (!m.grid.supported) return m;
     const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
     const std::size_t spectrum = 16 * m.grid.hx * m.grid.ny;
@@ -420,10 +487,7 @@ ScalesLayout plan_scales(int nx, int ny, int scales, int maxRows, int elemBytes,
     m.X = m.layout.take(16 * m.grid.hx * s1);
     m.Y = m.layout.take(16 * m.grid.ny * s1);
     if (resultRows > 0) m.results = m.layout.take(sizeof(RowExtremaWords) * resultRows);
-    if (samples > 0) {
-        m.idx = m.layout.take(sizeof(std::int64_t) * samples);
-        m.vals = m.layout.take(sizeof(double) * samples);
-    }
+    if (samples > 0) m.vals = m.layout.take(sizeof(double) * samples);  // the indices: the slot's noise_idx (R4)
     return m;
 }
 
@@ -436,10 +500,10 @@ struct UpdateLayout {
     std::size_t xfrBytes = 0;  // the psf_xfr buffer it reads: 16 hp py
 };
 
-UpdateLayout plan_update(int nx, int ny, int padNx, int padNy, const RowLimits& limits) {
+UpdateLayout plan_update(int nx, int ny, int padNx, int padNy, const RowLimits& limits, ExecCache* cache = nullptr) {
     UpdateLayout u;
     u.grid = plan_grid(static_cast<std::size_t>(padNx), static_cast<std::size_t>(padNy), false, true, 0,
-                       static_cast<std::size_t>(std::max(ny, 1)), limits, u.layout);
+                       static_cast<std::size_t>(std::max(ny, 1)), limits, u.layout, cache);
     if (!u.grid.supported) return u;
     const std::size_t spectrum = 16 * u.grid.hx * u.grid.ny;
     u.xfrBytes = spectrum;
@@ -464,14 +528,14 @@ struct BoxLayout {
     std::size_t psfBytes = 0;
 };
 
-BoxLayout plan_box(int bx, int by, int lx, int ly, const RowLimits& limits) {
+BoxLayout plan_box(int bx, int by, int lx, int ly, const RowLimits& limits, ExecCache* cache = nullptr) {
     BoxLayout b;
     if (bx < 1 || by < 1 || lx < bx || ly < by) {
         b.grid.reason = "not a box grid";
         return b;
     }
     b.grid = plan_grid(static_cast<std::size_t>(lx), static_cast<std::size_t>(ly), true, true,
-                       static_cast<std::size_t>(ly), static_cast<std::size_t>(by), limits, b.layout);
+                       static_cast<std::size_t>(ly), static_cast<std::size_t>(by), limits, b.layout, cache);
     if (!b.grid.supported) return b;
     const std::size_t spectrum = 16 * b.grid.hx * b.grid.ny;
     const std::size_t nb = static_cast<std::size_t>(bx) * static_cast<std::size_t>(by);
@@ -498,10 +562,12 @@ struct PaddedLayout {
     std::size_t xfrBytes = 0;
 };
 
-PaddedLayout plan_padded(int nx, int ny, int padNx, int padNy, std::size_t nb, const RowLimits& limits) {
+PaddedLayout plan_padded(int nx, int ny, int padNx, int padNy, std::size_t nb, const RowLimits& limits,
+                         ExecCache* cache = nullptr) {
     PaddedLayout p;
     p.grid = plan_grid(static_cast<std::size_t>(padNx), static_cast<std::size_t>(padNy), true, true,
-                       static_cast<std::size_t>(padNy), static_cast<std::size_t>(std::max(ny, 1)), limits, p.layout);
+                       static_cast<std::size_t>(padNy), static_cast<std::size_t>(std::max(ny, 1)), limits, p.layout,
+                       cache);
     if (!p.grid.supported) return p;
     const std::size_t spectrum = 16 * p.grid.hx * p.grid.ny;
     const std::size_t rows = sizeof(double) * static_cast<std::size_t>(padNx) * static_cast<std::size_t>(ny);
@@ -524,14 +590,14 @@ struct ObjectiveLayout {
     std::size_t SA = 0, SD = 0, work = 0, out = 0, Gx = 0, Hx = 0, Gy = 0, Hy = 0, CA = 0, CD = 0;
 };
 
-ObjectiveLayout plan_objective(int lx, int ly, int nr, int nc, const RowLimits& limits) {
+ObjectiveLayout plan_objective(int lx, int ly, int nr, int nc, const RowLimits& limits, ExecCache* cache = nullptr) {
     ObjectiveLayout o;
     if (lx < 1 || ly < 1 || nr < 1 || nc < 1 || nr > ly || nc > lx) {
         o.grid.reason = "not an objective grid";
         return o;
     }
     o.grid = plan_grid(static_cast<std::size_t>(lx), static_cast<std::size_t>(ly), false, true, 0,
-                       static_cast<std::size_t>(nr), limits, o.layout);
+                       static_cast<std::size_t>(nr), limits, o.layout, cache);
     if (!o.grid.supported) return o;
     const std::size_t spectrum = 16 * o.grid.hx * o.grid.ny;
     o.SA = o.layout.take(spectrum);
@@ -626,6 +692,7 @@ Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const 
                                                search ? 0 : s1 * noise_samples_bound(n), limits);
             if (!l.grid.supported) continue;
             if (search) z.scaleMasks = s1 * n;  // the scale masks it reads (the host's, uploaded, when masks is not placed)
+            else z.noiseIdx = sizeof(std::int64_t) * s1 * noise_samples_bound(n);  // the sample indices (R4)
             z.arena = std::max(z.arena, l.layout.bytes);
         } else if (p == Pass::kScaleUpdate) {
             const UpdateLayout l = plan_update(nx, ny, padded_size(nx), padded_size(ny), limits);
@@ -660,7 +727,7 @@ Stage2Sizes stage2_sizes(int nx, int ny, const std::vector<Pass>& passes, const 
 // "psf"
 // ---------------------------------------------------------------------------
 bool psf_pass(const ExecSlot& slot, const double* psfd, int nx, int ny, int padNx, int padNy) {
-    const PsfLayout p = plan_psf(nx, ny, padNx, padNy, row_limits(*slot.kernels));
+    const PsfLayout p = plan_psf(nx, ny, padNx, padNy, row_limits(*slot.kernels), slot.cache);
     if (!p.grid.supported || !kernels_present(p.grid, *slot.kernels, {kPadPsf})) return false;
     const Stage2Buffers& b = slot.buffers;
     if (b.psfXfr == 0 || b.psfXfrBytes < p.xfrBytes || b.arena == 0 || b.arenaBytes < p.layout.bytes) return false;
@@ -699,7 +766,7 @@ namespace {
 // The masks pass's layout on the slot, or null when it does not run there.
 bool masks_layout(const ExecSlot& slot, int nx, int ny, int scales, int rows, MasksLayout& m) {
     if (scales < 2 || scales > kMaxScales || nx < 1 || ny < 1 || rows < 1 || rows > ny) return false;
-    m = plan_masks(nx, ny, scales, rows, row_limits(*slot.kernels));
+    m = plan_masks(nx, ny, scales, rows, row_limits(*slot.kernels), slot.cache);
     if (!m.grid.supported ||
         !kernels_present(m.grid, *slot.kernels, {kScaleProduct, kScaleThreshold, kScaleBoxes}))
         return false;
@@ -850,7 +917,7 @@ bool scales_layout(const ExecSlot& slot, int nx, int ny, int scales, int maxRows
                    std::size_t samples, const char* consumer, ScalesLayout& m) {
     if (scales < 2 || scales > kMaxScales || nx < 1 || ny < 1 || maxRows < 0 || maxRows > ny) return false;
     if (!residual_fits(slot, nx, ny, elemBytes)) return false;
-    m = plan_scales(nx, ny, scales, maxRows, elemBytes, resultRows, samples, row_limits(*slot.kernels));
+    m = plan_scales(nx, ny, scales, maxRows, elemBytes, resultRows, samples, row_limits(*slot.kernels), slot.cache);
     if (!m.grid.supported || !kernels_present(m.grid, *slot.kernels, {kScaleProduct, consumer}) ||
         (elemBytes != 8 && slot.kernels->get(kWidenFloat) == nullptr))
         return false;
@@ -975,13 +1042,22 @@ bool search_pass(const ExecSlot& slot, const ScaleRows& in, const int* i0, const
     return true;
 }
 
+namespace {
+// Whether the slot's noise_idx buffer holds `samples` indices (int64).
+bool indices_fit(const ExecSlot& slot, std::size_t samples) {
+    return slot.buffers.noiseIdx != 0 &&
+           slot.buffers.noiseIdxBytes >= sizeof(std::int64_t) * std::max<std::size_t>(samples, 1);
+}
+}  // namespace
+
 bool noise_fit(const ExecSlot& slot, int nx, int ny, int scales, std::size_t samples, int elemBytes) {
     ScalesLayout m;
-    return scales_layout(slot, nx, ny, scales, ny, elemBytes, 0, std::max<std::size_t>(samples, 1), kGather, m);
+    return scales_layout(slot, nx, ny, scales, ny, elemBytes, 0, std::max<std::size_t>(samples, 1), kGather, m) &&
+           indices_fit(slot, samples);
 }
 
 bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std::vector<std::size_t>>& idx,
-                std::vector<std::vector<double>>& vals) {
+                std::vector<std::vector<double>>& vals, std::uint64_t indexStamp) {
     int maxRows = 0;
     std::size_t totalRows = 0;
     scale_rows(in, maxRows, totalRows);
@@ -1002,15 +1078,21 @@ bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std
     if (totalRows == 0) return true;  // no scale has samples: convolveScalesRows transforms nothing either
     ScalesLayout m;
     if (!scales_layout(slot, in.nx, in.ny, in.scales, maxRows, in.elemBytes, 0, std::max<std::size_t>(samples, 1),
-                       kGather, m))
+                       kGather, m) ||
+        !indices_fit(slot, samples))
         return false;
     static_assert(sizeof(std::size_t) == sizeof(std::int64_t), "the sample indices go up as int64");
+    // the indices go up once per stamp (the plane's: they depend on its mask only, R4)
+    ExecCache* c = slot.cache;
+    const bool held = c != nullptr && indexStamp != 0 && c->indexStamp == indexStamp;
+    if (c != nullptr && !held) c->indexStamp = 0;  // until this plane's are enqueued
     std::vector<std::vector<std::complex<double>>> keep;
     const bool ran = run_scales(slot, m, in, keep, [&](int s, const FftEngine& e, CUdeviceptr rows) {
         const std::vector<std::size_t>& k = idx[static_cast<std::size_t>(s)];
         const std::size_t first = at[static_cast<std::size_t>(s)];
-        CUdeviceptr ix = e.at(m.idx) + sizeof(std::int64_t) * first, v = e.at(m.vals) + sizeof(double) * first;
-        e.up(ix, k.data(), sizeof(std::int64_t) * k.size(), "the noise samples' pixels");
+        CUdeviceptr ix = slot.buffers.noiseIdx + sizeof(std::int64_t) * first;
+        CUdeviceptr v = e.at(m.vals) + sizeof(double) * first;
+        if (!held) e.up(ix, k.data(), sizeof(std::int64_t) * k.size(), "the noise samples' pixels");
         CUdeviceptr r = rows;
         long long base = static_cast<long long>(static_cast<std::size_t>(in.rb[s]) * nx);
         long long count = static_cast<long long>(k.size());
@@ -1018,6 +1100,10 @@ bool noise_pass(const ExecSlot& slot, const ScaleRows& in, const std::vector<std
         e.launch(kGather, (k.size() + kExecThreads - 1) / kExecThreads, 1, kExecThreads, 0, params);
     });
     if (!ran) return false;
+    if (!held) {
+        if (c != nullptr) c->indexStamp = indexStamp;
+        if (slot.transfers != nullptr) ++slot.transfers->indexUploads;
+    }
     const FftEngine e(slot);
     for (int s = 1; s < in.scales; ++s) {
         if (in.re[s] <= in.rb[s]) continue;
@@ -1037,7 +1123,7 @@ namespace {
 bool update_layout(const ExecSlot& slot, int nx, int ny, int padNx, int padNy, int elemBytes, UpdateLayout& u) {
     if (nx < 1 || ny < 1 || padNx < nx || padNy < ny || !residual_fits(slot, nx, ny, elemBytes) || slot.result == 0)
         return false;
-    u = plan_update(nx, ny, padNx, padNy, row_limits(*slot.kernels));
+    u = plan_update(nx, ny, padNx, padNy, row_limits(*slot.kernels), slot.cache);
     if (!u.grid.supported || !kernels_present(u.grid, *slot.kernels, {kUpdateProduct, apply_kernel(elemBytes)}))
         return false;
     const Stage2Buffers& b = slot.buffers;
@@ -1094,7 +1180,7 @@ bool scale_update_pass(const ExecSlot& slot, const UpdateInputs& in) {
 namespace {
 
 bool box_layout(const ExecSlot& slot, int bx, int by, int lx, int ly, BoxLayout& b) {
-    b = plan_box(bx, by, lx, ly, row_limits(*slot.kernels));
+    b = plan_box(bx, by, lx, ly, row_limits(*slot.kernels), slot.cache);
     if (!b.grid.supported || !kernels_present(b.grid, *slot.kernels, {kBoxPlace, kSpectrumMul, kBoxCrop})) return false;
     return slot.buffers.arena != 0 && slot.buffers.arenaBytes >= b.layout.bytes;
 }
@@ -1161,7 +1247,7 @@ bool padded_layout(const ExecSlot& slot, const PaddedInputs& in, PaddedLayout& p
         in.j0 < 0 || in.i0 + in.bx > in.nx || in.j0 + in.by > in.ny || !residual_fits(slot, in.nx, in.ny, in.elemBytes) ||
         slot.result == 0)
         return false;
-    p = plan_padded(in.nx, in.ny, in.padNx, in.padNy, nb, row_limits(*slot.kernels));
+    p = plan_padded(in.nx, in.ny, in.padNx, in.padNy, nb, row_limits(*slot.kernels), slot.cache);
     if (!p.grid.supported ||
         !kernels_present(p.grid, *slot.kernels, {kBoxPlace, kSpectrumMul, residual_sub_kernel(in.elemBytes)}))
         return false;
@@ -1219,7 +1305,7 @@ bool padded_convolve_pass(const ExecSlot& slot, const PaddedInputs& in) {
 // ---------------------------------------------------------------------------
 namespace {
 bool objective_layout(const ExecSlot& slot, int lx, int ly, int nr, int nc, ObjectiveLayout& o) {
-    o = plan_objective(lx, ly, nr, nc, row_limits(*slot.kernels));
+    o = plan_objective(lx, ly, nr, nc, row_limits(*slot.kernels), slot.cache);
     if (!o.grid.supported || !kernels_present(o.grid, *slot.kernels, {kObjectiveSpectra, kBoxCrop})) return false;
     return slot.buffers.arena != 0 && slot.buffers.arenaBytes >= o.layout.bytes;
 }
@@ -1287,10 +1373,11 @@ struct CheckLayout {
     std::size_t image = 0, spectrum = 0, work = 0, skip = 0;
 };
 
-CheckLayout plan_check(int nx, int ny, bool forward, std::size_t lines, const RowLimits& limits) {
+CheckLayout plan_check(int nx, int ny, bool forward, std::size_t lines, const RowLimits& limits,
+                       ExecCache* cache = nullptr) {
     CheckLayout c;
     c.grid = plan_grid(static_cast<std::size_t>(nx), static_cast<std::size_t>(ny), forward, !forward, lines, lines,
-                       limits, c.layout);
+                       limits, c.layout, cache);
     if (!c.grid.supported) return c;
     const std::size_t spectrum = 16 * c.grid.hx * c.grid.ny;
     c.image = c.layout.take(sizeof(double) * c.grid.nx * c.grid.ny);
@@ -1327,7 +1414,7 @@ ExecInfo check_info(const CheckLayout& c, const ExecSlot& slot, bool forward) {
 
 ExecInfo exec_rfft2_half(const ExecSlot& slot, const double* x, int nx, int ny, const unsigned char* skip,
                          std::complex<double>* out) {
-    const CheckLayout c = plan_check(nx, ny, true, static_cast<std::size_t>(ny), row_limits(*slot.kernels));
+    const CheckLayout c = plan_check(nx, ny, true, static_cast<std::size_t>(ny), row_limits(*slot.kernels), slot.cache);
     ExecInfo info = check_info(c, slot, true);
     if (!info.device) return info;
     const FftEngine e(slot);
@@ -1344,8 +1431,8 @@ ExecInfo exec_rfft2_half(const ExecSlot& slot, const double* x, int nx, int ny, 
 
 ExecInfo exec_irfft2_half(const ExecSlot& slot, const std::complex<double>* spec, int nx, int ny, int r0, int r1,
                           double* out) {
-    const CheckLayout c =
-        plan_check(nx, ny, false, static_cast<std::size_t>(std::max(r1 - r0, 1)), row_limits(*slot.kernels));
+    const CheckLayout c = plan_check(nx, ny, false, static_cast<std::size_t>(std::max(r1 - r0, 1)),
+                                     row_limits(*slot.kernels), slot.cache);
     ExecInfo info = check_info(c, slot, false);
     if (!info.device) return info;
     const FftEngine e(slot);
