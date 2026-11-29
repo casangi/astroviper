@@ -321,34 +321,44 @@ def test_the_pass_check_refuses_bad_boxes():
 
 
 # ---------------------------------------------------------------- T6u
+#: n, mask, options, long runs, dtype, budget, then the reference's Hogbom runs
+#: and the restores they cause: a run that ends into Asp mode restores the sums
+#: once (every scene's budget ends inside its last run, so restores = runs - 1).
+#: In the production fused 128 disk scene the second run is long (runlong) only
+#: because the restore at the first run's end made the bounding-box sum that its
+#: runlong test reads; a NaN sum would end it at main-loop iteration 104, inside
+#: this budget of 200 (a third run, other bits).
+LONG_RUNS = [
+    (128, "none", "kernel", "fused", np.float64, 200, 4, 3),
+    (128, "edge_box", "kernel", "fused", np.float64, 200, 4, 3),
+    (256, "ones", "kernel", "fused", np.float64, 200, 4, 3),
+    (192, "none", "kernel", "no_change", np.float32, 200, 1, 0),
+    (256, "disk", "kernel", "no_change", np.float64, 200, 4, 3),
+    (384, "disk", "kernel", "fused", np.float64, 200, 4, 3),
+    (128, "disk", "production", "fused", np.float64, 200, 2, 1),
+    (192, "edge_box", "production", "fused", np.float32, 120, 2, 1),
+    (128, "ones", "production", "no_change", np.float64, 120, 1, 0),
+    (160, "none", "production", "no_change", np.float64, 120, 1, 0),
+]
+
+
 @pytest.mark.parametrize(
-    "n, mask, base, long_runs, dtype",
-    [
-        (128, "none", "kernel", "fused", np.float64),
-        (128, "edge_box", "kernel", "fused", np.float64),
-        (256, "ones", "kernel", "fused", np.float64),
-        (192, "none", "kernel", "no_change", np.float32),
-        (256, "disk", "kernel", "no_change", np.float64),
-        (384, "disk", "kernel", "fused", np.float64),
-        (128, "disk", "production", "fused", np.float64),
-        (192, "edge_box", "production", "fused", np.float32),
-        (128, "ones", "production", "no_change", np.float64),
-        (160, "none", "production", "no_change", np.float64),
-    ],
+    "n, mask, base, long_runs, dtype, budget, runs, restores",
+    LONG_RUNS,
     ids=lambda v: np.dtype(v).name if isinstance(v, type) else str(v),
 )
-def test_long_hogbom_runs_are_the_references(n, mask, base, long_runs, dtype):
+def test_long_hogbom_runs_are_the_references(
+    n, mask, base, long_runs, dtype, budget, runs, restores
+):
     """T6u: scenes whose Hogbom runs are long (the fused threshold above the
     peak, or the no-change switch), masks none (the whole-image box), all
     ones, a disk and a box at the edges, the kernel's and production's
     options: the reference's bits at threads 1, 3, 6, 0 and -1. The plane is
     certified, its Hogbom-mode point iterations take the box pass, whose
-    searches serve the next one, a run that ends into Asp mode restores the
-    sums first, no plane replays, and the counts are the same at every thread
-    count."""
-    inputs, fused = _scene(
-        n, mask, 200 if base == "kernel" else 120, seed=n % 3, dtype=dtype
-    )
+    searches serve the next one, each run that ends into Asp mode restores the
+    sums once (exact counts), no decision is left open, no plane replays, and
+    the counts are the same at every thread count."""
+    inputs, fused = _scene(n, mask, budget, seed=n % 3, dtype=dtype)
     options = (KERNEL if base == "kernel" else PRODUCTION) | (
         {"asp_fused_threshold": fused}
         if long_runs == "fused"
@@ -358,14 +368,14 @@ def test_long_hogbom_runs_are_the_references(n, mask, base, long_runs, dtype):
     timing = expected[2]["timing"]
     assert counts["planes"] == counts["certified_planes"] == 1, counts
     assert counts["box_passes"] > 0 and counts["cached_searches"] > 0, counts
-    assert counts["replays"] == 0, counts
+    assert counts["replays"] == counts["resolved"] == 0, counts
     if base == "kernel":
         assert counts["box_passes"] >= timing["n_point_components"] // 2, (
             counts,
             timing,
         )
-    if timing["n_hogbom_runs"] >= 2:
-        assert counts["restores"] >= 1, (counts, timing)
+    assert timing["n_hogbom_runs"] == runs, (counts, timing)
+    assert counts["restores"] == restores == runs - 1, (counts, timing)
 
 
 #: stop -> (threshold share of the peak, options, budget, stop code, seed,
@@ -402,6 +412,15 @@ STOPS = {
         0.0,
     ),
 }
+#: stop -> the restores at run ends into Asp mode: the significance exit turns runs
+#: off before their first box pass (14 runs, one with pending sums).
+STOP_RESTORES = {
+    "threshold": 1,
+    "budget": 2,
+    "divergence": 0,
+    "stop_point_mode": 0,
+    "significance": 1,
+}
 
 
 @pytest.mark.parametrize("stop", list(STOPS))
@@ -426,6 +445,8 @@ def test_stops_inside_runs_are_the_references(stop):
     )
     assert expected[2]["stop_code"] == code
     assert counts["certified_planes"] == 1 and counts["box_passes"] > 0, counts
+    assert counts["restores"] == STOP_RESTORES[stop], counts
+    assert counts["resolved"] == counts["replays"] == 0, counts
     if stop == "divergence":
         assert counts["inexact_decisions"] > 0 and counts["replays"] == 0, counts
 
@@ -444,6 +465,9 @@ def test_cubes_are_the_references(base, dtype, np_psf):
     _, counts = _check(inputs, "clean_cube", **options)
     assert counts["planes"] == counts["certified_planes"] == 3, counts
     assert counts["box_passes"] > 0 and counts["replays"] == 0, counts
+    # each plane: the restores of its run ends into Asp mode (pinned)
+    assert counts["restores"] == {"kernel": 6, "production": 3}[base], counts
+    assert counts["resolved"] == 0, counts
 
 
 @pytest.mark.parametrize("np_psf", [1, 3])
@@ -462,6 +486,8 @@ def test_a_cube_with_a_plane_without_budget_is_the_references(base, np_psf):
     _, counts = _check(inputs, "clean_cube", **options)
     assert counts["planes"] == 3 and counts["certified_planes"] == 2, counts
     assert counts["box_passes"] > 0 and counts["replays"] == 0, counts
+    assert counts["restores"] == {"kernel": 4, "production": 2}[base], counts
+    assert counts["resolved"] == 0, counts
 
 
 @pytest.mark.parametrize("base", ["kernel", "production"])
@@ -475,6 +501,8 @@ def test_a_cube_of_one_plane_is_the_references(base):
     _, counts = _check(inputs, "clean_cube", **options)
     assert counts["planes"] == counts["certified_planes"] == 1, counts
     assert counts["box_passes"] > 0 and counts["replays"] == 0, counts
+    assert counts["restores"] == {"kernel": 2, "production": 1}[base], counts
+    assert counts["resolved"] == 0, counts
 
 
 def test_misaligned_arrays_are_the_references():
