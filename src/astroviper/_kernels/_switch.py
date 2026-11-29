@@ -57,6 +57,7 @@ _REGISTRY = {
         "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
         "._direct_fourier_transform_ext",
         "fast": "astroviper._kernels.fast.dft",
+        "gpu": "astroviper._kernels.gpu.dft",
     },
     "hogbom": {
         "ref": f"{_IMAGING}.deconvolvers.hogbom._hogbom_ext",
@@ -88,6 +89,7 @@ GPU_MIN_SIZE_UNITS = {
     "hogbom": "pixels a plane searches",
     "fft": "pixels per plane",
     "asp": "pixels per plane",
+    "dft": "terms (samples x image pixels)",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")

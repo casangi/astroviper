@@ -101,7 +101,7 @@ def _traced(selection, trace_dir, kernel="hogbom", entry="clean_cube"):
 
 def test_registry_holds_the_reference_pairs():
     assert {k: set(v) for k, v in _switch._REGISTRY.items()} == {
-        "dft": {"ref", "fast"},
+        "dft": {"ref", "fast", "gpu"},
         "hogbom": {"ref", "fast", "gpu"},
         "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
@@ -590,9 +590,9 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, fft, hogbom",
+            "kernels with one: asp, dft, fft, hogbom",
         )
-        for kernel in ("dft", "hogbum")
+        for kernel in ("weights", "hogbum")
     ],
     (
         {"gpu_min_size": {"hogbom": -1}},
@@ -676,11 +676,14 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
     [
         ("ref", "ref ref ref ref ref ref"),
         ("fast", "fast fast fast ref ref ref"),
-        ("gpu", "ref gpu gpu gpu ref ref"),
-        ("gpu,fft=ref", "ref gpu gpu ref ref ref"),
+        ("gpu", "gpu gpu gpu gpu ref ref"),
+        ("gpu,fft=ref", "gpu gpu gpu ref ref ref"),
         ("asp=gpu", "ref ref gpu ref ref ref"),
         ("fast,asp=gpu", "fast fast gpu ref ref ref"),
-        ("gpu,asp=fast", "ref gpu fast gpu ref ref"),
+        ("gpu,asp=fast", "gpu gpu fast gpu ref ref"),
+        ("dft=gpu", "gpu ref ref ref ref ref"),
+        ("gpu,dft=fast", "fast gpu gpu gpu ref ref"),
+        ("fast,dft=gpu", "gpu fast fast ref ref ref"),
         ("fast,hogbom=gpu", "fast gpu fast ref ref ref"),
         ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref ref"),
         ("dft=fast", "fast ref ref ref ref ref"),
@@ -692,7 +695,7 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
         ("ref1", "ref ref ref ref ref1 ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref"),
         ("fast,grid=ref1", "fast fast fast ref ref1 ref"),
-        ("gpu,grid=ref1", "ref gpu gpu gpu ref1 ref"),
+        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 ref"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
         ("weights=ref", "ref ref ref ref ref ref"),
     ],
@@ -870,15 +873,19 @@ def test_impl_options(fake_impl):
 def test_the_real_gpu_modules_take_their_options(fresh):
     """``gpu_min_size`` and ``gpu_memory_limit``, checked when bound; without
     options the module's own entry (importing them needs no CuPy)."""
-    for kernel, entries in (("hogbom", ("clean_cube",)), ("fft", ("ifft_uv_to_lm",))):
+    for kernel, entries in (
+        ("hogbom", ("clean_cube",)),
+        ("fft", ("ifft_uv_to_lm",)),
+        ("dft", ("dft_predict",)),
+    ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:
             assert impl(kernel, entry, "gpu") is getattr(module, entry)
             bound = impl(kernel, entry, "gpu", gpu_min_size=0)
             assert bound is not getattr(module, entry)
             assert bound.__wrapped__ is getattr(module, entry)
-            with pytest.raises(
-                TypeError, match="its options: gpu_memory_limit, gpu_min"
+            with pytest.raises(  # the _-prefixed test options first (dft's)
+                TypeError, match=r"its options: (_\w+, )*gpu_memory_limit, gpu_min"
             ):
                 impl(kernel, entry, "gpu", isa="best")
             with pytest.raises(ValueError) as raised:

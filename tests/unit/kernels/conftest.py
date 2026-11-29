@@ -147,6 +147,32 @@ def tiny_asp(kernels=None):
 """
 
 
+#: Source of ``tiny_dft(kernels=None)``: one ``dft_predict`` call through the
+#: shim (or through ``resolve``, as ``tiny_hogbom``) of 4 x 4 pixels and two rows
+#: with w != 0 (path B, engine R: dft=gpu's route to the GPU at a floor of 0; its
+#: 32 terms are below its default floor).
+TINY_DFT = """
+def tiny_dft(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders import (
+        direct_fourier_transform_cpp as shim,
+    )
+
+    dft_predict = shim.dft_predict
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_predict = resolve(kernels, "dft", "dft_predict")
+    l = (np.arange(4) - 2) * 1.0e-3
+    vis = np.zeros((1, 2, 1, 1), np.complex128)
+    uvw = np.array([[[10.0, 20.0, 5.0], [-30.0, 15.0, 2.5]]])
+    maps = [np.zeros(1, np.int64)] * 3  # the frequency, time and pol maps
+    dft_predict(np.ones((1, 1, 1, 4, 4)), vis, uvw, np.array([1.0e9]), *maps, l, l)
+    return vis
+"""
+
+
 #: Source of ``tiny_grid(kernels=None)``: one call of each gridder entry
 #: through the shim (or through ``resolve``, as ``tiny_hogbom``), of one sample
 #: at the centre of a 16 x 16 grid.

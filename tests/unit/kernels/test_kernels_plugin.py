@@ -133,6 +133,25 @@ def test_asp_gpu_executes_on_path_gpu_only(path, executed):
     assert (f"{ASP_FILE}: asp.clean=gpu" not in missing) is executed
 
 
+@pytest.mark.parametrize(
+    "path, executed",
+    [("gpu", True), ("S", False), ("B", False), ("routed", False), ("declined", False)],
+)
+def test_dft_gpu_executes_on_path_gpu_only(path, executed):
+    """A dft=gpu call executes it only on the device (path "gpu"); on "S" or
+    "B" dft=fast ran it (path S, or a plane on another engine than R), a
+    routed call dft=fast's extension on the CPU, a declined one the
+    reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="dft_predict")
+    record["kernel"] = "dft"
+    selection = {"dft": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, DFT_FILE)], {DFT_FILE}
+    )
+    assert (f"{DFT_FILE}: dft.dft_predict=gpu" not in missing) is executed
+
+
 HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
 
 
@@ -345,7 +364,7 @@ def test_the_parameter_path_requires_the_files_that_call_a_driver(tmp_path):
     [
         ("hogbom=fsat", {}, "token 'hogbom=fsat': unknown implementation 'fsat'"),
         ("pol=ref", {}, "token 'pol=ref': kernel 'pol' is reserved"),
-        ("hogbom=ref,dft=gpu", {}, "'dft' has no implementation 'gpu'"),
+        ("hogbom=ref,fft=fast", {}, "'fft' has no implementation 'fast'"),
         ("Hogbom=ref", {}, "token 'Hogbom=ref': expected '<impl>' or"),
         ("hogbom =ref", {}, "lowercase, without spaces"),
         ("hogbom=ref,hogbom=fast", {}, "kernel 'hogbom' is named twice"),
@@ -381,6 +400,8 @@ def test_bare_defaults_are_refused(value):
     [
         ("hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
         ("fft=gpu", {}, {"gpu_min_size": {"fft": 0}}),
+        ("dft=gpu", {}, {"gpu_min_size": {"dft": 0}}),
+        ("dft=gpu", {"gpu_min_size": 10**9}, {"gpu_min_size": {"dft": 10**9}}),
         (
             "hogbom=gpu,fft=gpu",
             {"gpu_min_size": 4096},
