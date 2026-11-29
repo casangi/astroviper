@@ -164,6 +164,8 @@ run on it.
     that compiled or loaded a kernel measures no GPU rate; a forced
     ``_variant`` measures nothing; an unshared GPU call measures the GPU's
     rate, keyed by the call's kind. dft=fast's bytes in every call.
+34. ``_dft_s.plan`` keeps one array of used rows per model time, read only,
+    which the time's planes share.
 """
 
 import functools
@@ -2878,3 +2880,40 @@ def test_an_unshared_gpu_call_measures_the_gpu_rate(
     assert _dft_s.split_rows("auto", 690, np.arange(690), mac, rates, (0.5, 1)) == 296
     kind = _dft_s._kind(planes)
     assert kind[0] == "S" and set(calibration.gpu) == {kind}
+
+
+# ---------------------------------------------------------------------------------------------- 34. rows per time
+def _one_time_channels(m_chan=8):
+    """One model time (2 times x 20 baselines, both of model time 0) and
+    ``m_chan`` model channels of one channel each: m_chan planes of 40
+    samples."""
+    call = fc._call(
+        fc._sky(47, (1, m_chan, 1, 6, 6)),
+        n_baseline=20,
+        frequency=tuple(1e11 + 1e9 * k for k in range(m_chan)),
+        frequency_map=list(range(m_chan)),
+    )
+    return call | {"vis_data": fc._vis(call)}
+
+
+@pytest.mark.parametrize("name", ("order", "one_time_8_channels"))
+def test_the_planes_of_a_model_time_share_its_rows(name):
+    """``_dft_s.plan`` keeps one array of used rows per model time, read only,
+    which every plane of that time shares (review r1's R3: a copy per plane
+    held 8 bytes x used rows x model channels): one buffer per model time
+    with samples, its rows those of the time in path S's order."""
+    make = _s_make("order") if name == "order" else fc._given(_one_time_channels)
+    args, kwargs = make()
+    planes = _plan(args, kwargs)[2]
+    by_time = {}
+    for q in planes:
+        by_time.setdefault(q.a_time, []).append(q.rows)
+    for rows in by_time.values():
+        assert all(r is rows[0] for r in rows) and not rows[0].flags.writeable
+    buffers = {q.rows.__array_interface__["data"][0] for q in planes}
+    assert len(buffers) == len(by_time) < len(planes)
+    used = np.isfinite(args[2]).all(axis=2).reshape(-1)
+    time_of_row = np.repeat(args[5], args[2].shape[1])
+    for a_time, rows in by_time.items():
+        want = np.flatnonzero(used & (time_of_row == a_time))
+        np.testing.assert_array_equal(rows[0], want)

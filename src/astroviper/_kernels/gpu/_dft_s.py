@@ -108,8 +108,12 @@ per block u and v (8 n_b each), the column phasors (8 F n_b each), one band
 of T_re and T_im (8 :data:`_B_R` n_b each), X_re and X_im (8 C n_b each) and
 the block's values (16 n_pol n_b), each rounded up to 512 bytes; a shared
 call holds every plane's weights at once. Host: P and Q (16 R_pad F) between
-``_pack`` and the upload, the layout (O(R + F + C)) and a block's samples
-(O(n_b n_pol)); a CPU share uses ``dft=fast``'s own memory.
+``_pack`` and the upload, each plane's layout (O(R + F + C)), the used rows
+of each model time with samples (8 bytes a row, one array per model time,
+which its planes share: one model time of 20,000 used rows and 64 model
+channels holds 160 kB of them, where a copy per plane held 10.2 MB, M) and
+a block's samples (O(n_b n_pol)); a CPU share uses ``dft=fast``'s own
+memory.
 
 Errors. Any exception of the device or of the executor is raised as
 ``RuntimeError("dft=gpu: gpu_s failed at plane <index> block <b>: ...")``
@@ -222,7 +226,7 @@ class Plane(NamedTuple):
     index: int  # a_time * m_chan + a_chan (decide()'s numbering)
     a_time: int
     a_chan: int
-    rows: np.ndarray  # int64: the used flat rows of model time a_time, increasing
+    rows: np.ndarray  # int64, read only: a_time's used flat rows, increasing (shared)
     chans: np.ndarray  # int64: the channels of model channel a_chan, increasing
     n: int  # samples: len(rows) * len(chans)
     layout: dict  # _analyse's
@@ -251,7 +255,7 @@ def plan(fast, call, plan, options):
     m_chan = call.model.shape[1]
     used = plan.used.reshape(-1)
     time_of_row = np.repeat(call.time_map, call.uvw.shape[1])
-    planes = []
+    planes, rows_of = [], {}  # rows_of: model time -> its used rows, shared
     for p in plan.planes:
         a_time, a_chan = divmod(p, m_chan)
         t0 = time.perf_counter()
@@ -265,7 +269,11 @@ def plan(fast, call, plan, options):
         analyse_s = time.perf_counter() - t0
         if layout is None:
             return LAYOUT, None
-        rows = np.flatnonzero(used & (time_of_row == a_time)).astype(np.int64)
+        rows = rows_of.get(a_time)
+        if rows is None:  # one array per model time, read only, for all its planes
+            rows = np.flatnonzero(used & (time_of_row == a_time)).astype(np.int64)
+            rows.flags.writeable = False
+            rows_of[a_time] = rows
         chans = np.flatnonzero(call.frequency_map == a_chan).astype(np.int64)
         n = rows.size * chans.size
         C, R, F = (len(layout[k]) for k in ("components", "rows", "column_a"))
