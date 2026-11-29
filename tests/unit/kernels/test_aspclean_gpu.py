@@ -793,13 +793,16 @@ def test_the_module_imports_neither_cupy_nor_a_compiled_module():
 
 def test_the_options_and_the_checks(monkeypatch):
     """``bind``'s options (``gpu_min_size``, default 128^2 pixels per plane;
-    ``gpu_memory_limit``; ``_force``), each refused as ``_runtime.bind_options``
+    ``gpu_memory_limit``; ``_force``; stage 2's ``_place`` and
+    ``_table_failures``), each refused as ``_runtime.bind_options``
     refuses it, and the host module's absence as ImportError from the checks
     (and False from ``available``)."""
     assert gpu_asp.bind.__kwdefaults__ == {
         "gpu_min_size": None,
         "gpu_memory_limit": None,
         "_force": None,
+        "_place": "auto",
+        "_table_failures": 0,
     }
     assert gpu_asp.DEFAULT_MIN_SIZE == 128 * 128
     assert gpu_asp.bind("clean") is gpu_asp.clean
