@@ -291,7 +291,7 @@ Path predict_typed(const Call& call) {
     // vis_data. Every buffer is allocated and every thread started first, so
     // that what can fail (std::bad_alloc, std::system_error) fails before the
     // first write, and nothing after it allocates.
-    const Kernels& routines = kernels();
+    const Kernels& routines = kernels(call.isa);
     auto n_blocks = [](const Plane& plane) {
         return round_up(plane.n_samples, kBlockSamples) / kBlockSamples;
     };
@@ -399,16 +399,16 @@ Route decide(const Call& call) {
     return Route{};
 }
 
-const Kernels& kernels() {
-    static const Kernels selected = [] {
-        const bool avx2 = astroviper::fast::select_isa() == astroviper::fast::Isa::avx2;
+const Kernels& kernels(astroviper::fast::Isa isa) {
 #if defined(AV_HAVE_AVX2)
-        if (avx2) return avx2_kernels();
+    if (isa == astroviper::fast::Isa::avx2) {
+        static const Kernels avx2 = avx2_kernels();  // made by the first AVX2 call only
+        return avx2;
+    }
 #endif
-        static_cast<void>(avx2);  // no AVX2 routines in this build
-        return generic_kernels();
-    }();
-    return selected;
+    static_cast<void>(isa);  // read in a build with the AVX2 routines only
+    static const Kernels generic = generic_kernels();
+    return generic;
 }
 
 }  // namespace dft_fast

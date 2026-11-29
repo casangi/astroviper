@@ -49,6 +49,7 @@
 #include "asp_fft.hpp"
 #include "asp_fft2.hpp"
 #include "asp_lbfgs.hpp"
+#include "scalar_buffer.hpp"
 #include "strict_fp.hpp"
 
 namespace aspclean_fast {
@@ -155,13 +156,13 @@ struct FftThreads {
 double psf_gaussian_width(const double* psf, int nx, int ny) {
     // Locate the PSF peak (expected near the centre, value ~ 1).
     int px = nx / 2, py = ny / 2;
-    double peak = psf[static_cast<std::size_t>(py) * nx + px];
+    double peak = astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + px);
     for (int j = 0; j < ny; ++j)
         for (int i = 0; i < nx; ++i) {
-            const double v = psf[static_cast<std::size_t>(j) * nx + i];
+            const double v = astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i);
             if (v > peak) { peak = v; px = i; py = j; }
         }
-    if (peak <= 0.0) return std::max(1.0, 2.5 * std::abs(psf[0]) + 1.0);
+    if (peak <= 0.0) return std::max(1.0, 2.5 * std::abs(astroviper::scalar_load(psf, 0)) + 1.0);
 
     // Quadratic-in-log least-squares fit of the main lobe:
     //   ln(psf/peak) ~ a0 + a1 dx + a2 dy + a3 dx^2 + a4 dx dy + a5 dy^2
@@ -175,7 +176,7 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
         for (int di = -win; di <= win; ++di) {
             const int i = px + di;
             if (i < 0 || i >= nx) continue;
-            const double val = psf[static_cast<std::size_t>(j) * nx + i] / peak;
+            const double val = astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + i) / peak;
             if (val <= cutoff) continue;
             const double dx = di, dy = dj;
             const double basis[6] = {1.0, dx, dy, dx * dx, dx * dy, dy * dy};
@@ -191,10 +192,10 @@ double psf_gaussian_width(const double* psf, int nx, int ny) {
     auto fwhm_fallback = [&]() {
         // Count main-lobe pixels above half maximum along the peak row/column.
         int wx = 1, wy = 1;
-        for (int i = px + 1; i < nx && psf[static_cast<std::size_t>(py) * nx + i] / peak > 0.5; ++i) ++wx;
-        for (int i = px - 1; i >= 0 && psf[static_cast<std::size_t>(py) * nx + i] / peak > 0.5; --i) ++wx;
-        for (int j = py + 1; j < ny && psf[static_cast<std::size_t>(j) * nx + px] / peak > 0.5; ++j) ++wy;
-        for (int j = py - 1; j >= 0 && psf[static_cast<std::size_t>(j) * nx + px] / peak > 0.5; --j) ++wy;
+        for (int i = px + 1; i < nx && astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + i) / peak > 0.5; ++i) ++wx;
+        for (int i = px - 1; i >= 0 && astroviper::scalar_load(psf, static_cast<std::size_t>(py) * nx + i) / peak > 0.5; --i) ++wx;
+        for (int j = py + 1; j < ny && astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + px) / peak > 0.5; ++j) ++wy;
+        for (int j = py - 1; j >= 0 && astroviper::scalar_load(psf, static_cast<std::size_t>(j) * nx + px) / peak > 0.5; --j) ++wy;
         return std::ceil((wx + wy) / 2.0);
     };
 

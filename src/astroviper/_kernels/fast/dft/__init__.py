@@ -1,5 +1,5 @@
 """
-Fast ``dft_predict``, selected by ``ASTROVIPER_KERNELS=dft=fast``.
+Fast ``dft_predict``, selected by ``kernels="dft=fast"``.
 
 It computes the reference's exact direct sum (``direct_fourier_transform_cpp``)
 
@@ -49,13 +49,15 @@ the reference). Each call takes one path, chosen in C++ from its inputs alone
 Misaligned inputs (such as Dask's deserialised arrays) are read through
 aligned copies, and a misaligned ``vis_data`` is written in place. The path
 is reported to the kernel switch, so that each trace line
-names it. ``ISA`` is the instruction set of paths S and B in this process:
-``"avx2"`` when the CPU has it, or ``"generic"`` (set
-``ASTROVIPER_KERNELS_ISA=generic`` before the import to force it, for tests).
+names it. ``ISA`` is the instruction set of paths S and B that ``dft_predict``
+runs (``isa="best"``): ``"avx2"`` when the CPU has it, or ``"generic"``;
+``bind("dft_predict", isa="generic")`` runs the baseline routines instead (both
+give the same bits).
 
-``decide(*args, **kwargs)`` takes ``dft_predict``'s arguments and returns its
-decision, ``(path, engines)``, without writing anything (and without the
-GIL); it reports nothing to the switch and never raises:
+``decide(*args, isa="best", **kwargs)`` takes ``dft_predict``'s arguments (and
+the same ``isa`` keyword, which it validates) and returns its decision,
+``(path, engines)``, without writing anything (and without the GIL); it reports
+nothing to the switch and raises only for an invalid ``isa``:
 
 * ``path`` is the path that the extension's ``dft_predict`` takes for the
   same arguments (``"S"``, ``"B"`` or ``"declined"``): its acceptance and
@@ -75,14 +77,17 @@ the call's path; a share can take another path (one whose used rows all have
 ``w == 0`` can take S).
 """
 
+import functools
+
 from astroviper._kernels._switch import report_path
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import dft_predict as _fast_predict
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
     dft_predict as _reference_predict,
 )
 
-__all__ = ["ISA", "decide", "dft_predict"]
+__all__ = ["ISA", "bind", "decide", "dft_predict"]
 
 
 def dft_predict(*args, **kwargs):
@@ -92,7 +97,47 @@ def dft_predict(*args, **kwargs):
     B, or, when the call declines it, by the reference binding (which also
     raises the reference's exceptions).
     """
-    path = _fast_predict(*args, **kwargs)
+    _predict("best", args, kwargs)
+
+
+def bind(entry, *, isa="best"):
+    """Entry ``entry`` of this module (``"dft_predict"``) with the routines
+    of paths S and B that ``isa`` names.
+
+    Parameters
+    ----------
+    entry : str
+        ``"dft_predict"``.
+    isa : str
+        ``"best"`` (the default: ``dft_predict`` itself, with the routines
+        ``ISA`` names) or ``"generic"`` (the baseline routines). Both give the
+        same bits.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and contract.
+
+    Raises
+    ------
+    ValueError
+        For another entry or another ``isa``.
+    """
+    if entry != "dft_predict":
+        raise ValueError(f"{entry!r} is not an entry of {__name__}: dft_predict")
+    if check_isa(isa) == "best":
+        return dft_predict
+
+    @functools.wraps(dft_predict)
+    def bound(*args, **kwargs):
+        _predict(isa, args, kwargs)
+
+    return bound
+
+
+def _predict(isa, args, kwargs):
+    # A keyword named isa is not one of the reference's, which refuses it.
+    path = DECLINED if "isa" in kwargs else _fast_predict(*args, isa=isa, **kwargs)
     report_path("dft", path)
     if path == DECLINED:
         _reference_predict(*args, **kwargs)

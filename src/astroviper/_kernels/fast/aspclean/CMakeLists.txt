@@ -1,4 +1,4 @@
-# The fast Asp model update (ASTROVIPER_KERNELS=asp=fast), see __init__.py. It
+# The fast Asp model update (kernels="asp=fast"), see __init__.py. It
 # has no AVX2 unit. The reference's headers (asp_clean.hpp, asp_fft.hpp,
 # asp_lbfgs.hpp and pocketfft_hdronly.h) are read from its include directory.
 astroviper_add_fast_kernel_module(
