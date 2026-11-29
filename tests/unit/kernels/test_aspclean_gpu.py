@@ -1855,16 +1855,18 @@ def test_planes_with_and_without_slots(gpu, monkeypatch):
     device never takes in the same cube: one without a budget, one whose mask
     is below the search threshold, one declined (a PSF that is not finite,
     which the reference cleans)."""
-    real = gpu_asp._layout
+    real = gpu_asp._layouts
     monkeypatch.setattr(
-        gpu_asp, "_layout", lambda *a: real(*a)._replace(slots=1, shared_psf=False)
+        gpu_asp,
+        "_layouts",
+        lambda *a: (x._replace(slots=1, shared_psf=False) for x in real(*a)),
     )
     inputs, fused = _point_cube(planes=3)
     options = KERNEL_CUBE | {"asp_fused_threshold": fused}
     _, runs = _check_gpu(gpu, inputs, threads=(3, 6), entry="clean_cube", **options)
     assert all(r["slots"] == 1 and r["device_planes"] >= 1 for r in runs)
     assert all(r["device_planes"] <= r["snapshots"] <= 3 for r in runs), runs
-    monkeypatch.setattr(gpu_asp, "_layout", real)
+    monkeypatch.setattr(gpu_asp, "_layouts", real)
     inputs, fused = _point_cube(planes=6, max_iter=(150, 0, 120, 100, 90, 80))
     edited = dict(inputs)
     for name in ("mask", "psf"):
@@ -2887,6 +2889,60 @@ def test_a_table_that_fails_halfway_leaves_no_block_in_the_pool(
         assert len(made) == at and pool.total_bytes() == held, (reason, held)
 
 
+@pytest.mark.parametrize(
+    "value, kind",
+    [("1", TypeError), (True, TypeError), (1.0, TypeError), (-1, ValueError)],
+    ids=["str", "bool", "float", "negative"],
+)
+def test_table_failures_must_be_a_count(value, kind):
+    with pytest.raises(kind, match="_table_failures"):
+        gpu_asp.bind("clean", _table_failures=value)
+    assert gpu_asp.bind("clean", _table_failures=0) is gpu_asp.clean
+
+
+def test_a_table_the_pool_cannot_hold_is_retried_with_the_next_layout(
+    gpu, device, caplog
+):
+    """L6b review r1, not confirmed #2: a table that the layout's estimate
+    admitted but CuPy's pool cannot hold (bind's _table_failures simulates
+    it) is followed by the next layout: the pass set without the pass of the
+    largest arena, ..., D1; only when every one fails is the call routed
+    "no_slot", and the warning quotes the size of the last slot tried, D1's.
+    Every call has the reference's bytes."""
+    build, _, _, exercises = PLACE_SCENES["t6_128_edge_box_kernel"]
+    inputs, options = build()
+    writeable = inputs | {k: inputs[k].copy() for k in ("residual", "model")}
+    call = gpu_asp._bind("clean", (), writeable | options)
+    boxes = gpu_asp._boxes(call)
+    sets = list(
+        gpu_asp._pass_sets(call, boxes, gpu_asp.PASSES, gpu_asp.stage2_kernels(device))
+    )
+    expected = fast_suite._call(fast_suite.REFERENCE["clean"], inputs, 1, options)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for failures in (1, len(sets) - 1, len(sets)):
+            gpu.clear()
+            entry = gpu_asp.bind("clean", _place="all", _table_failures=failures)
+            got = fast_suite._call(entry, inputs, 1, options)
+            fast_suite._assert_same(got, expected, f"{failures} failed tables")
+            (r,) = gpu
+            if failures < len(sets):
+                ran = exercises & set(sets[failures])
+                assert r["path"] == "gpu" and set(r["device_passes"]) == ran, (
+                    failures,
+                    r,
+                )
+                assert r["replays"] == 0
+            else:
+                assert (r["path"], r["reason"]) == ("routed", "no_slot"), r
+    warnings = [
+        m.getMessage() for m in caplog.records if "does not fit" in m.getMessage()
+    ]
+    d1 = sum(gpu_asp._sizes(call, boxes).values())
+    assert len(warnings) == 1 and f"a device slot of {d1} bytes" in warnings[0], (
+        warnings
+    )
+
+
 #: The floating-point state of the calling thread through glibc's femode_t
 #: (x86-64: the x87 control word, then MXCSR at byte 4), as test_aspclean_fast
 #: sets it, and asp=gpu's reports.
@@ -3242,10 +3298,10 @@ for entry in CALLS:
         for kernel in ("fast", "gpu"):
             out[entry][kernel].append(call(entry, kernel))
 # The cube with one slot for its two planes (W cut below the planes cleaned at once).
-layout = aspclean._layout
-aspclean._layout = lambda *a: layout(*a)._replace(slots=1, shared_psf=False)
+layouts = aspclean._layouts
+aspclean._layouts = lambda *a: (x._replace(slots=1, shared_psf=False) for x in layouts(*a))
 out["one_slot"] = {"gpu": [call("clean_cube", "gpu") for _ in range(2)]}
-aspclean._layout = layout
+aspclean._layouts = layouts
 print("RESULT", json.dumps(out))
 """
 
