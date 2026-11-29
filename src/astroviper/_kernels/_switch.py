@@ -40,6 +40,7 @@ _ENTRIES = {
     "asp": ("clean", "clean_cube"),
     "fft": ("ifft_uv_to_lm", "fft_lm_to_uv"),
     "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
+    "weights": ("grid_imaging_weights", "degrid_imaging_weights"),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: defines them, which is then their shim (the others' shims are the packages
@@ -73,6 +74,10 @@ _REGISTRY = {
     "grid": {
         "ref": f"{_IMAGING}.gridders.anti_alias_grid_cpp._anti_alias_grid_ext",
         "ref1": "astroviper._kernels.fast.grid_ref1",
+    },
+    "weights": {
+        "ref": f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp"
+        "._grid_imaging_weights_ext",
     },
 }
 

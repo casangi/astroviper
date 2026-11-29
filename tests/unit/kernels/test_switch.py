@@ -39,6 +39,7 @@ ALL_REFERENCE = {
     "asp": "ref",
     "fft": "ref",
     "grid": "ref",
+    "weights": "ref",
 }
 
 
@@ -105,6 +106,7 @@ def test_registry_holds_the_reference_pairs():
         "asp": {"ref", "fast"},
         "fft": {"ref", "gpu"},
         "grid": {"ref", "ref1"},
+        "weights": {"ref"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -400,7 +402,7 @@ def test_check_command(run_python):
     out = run_python("-m", "astroviper._kernels", "--check", ALL_REF)
     last = out.strip().splitlines()[-1]
     assert last == (
-        f"kernels={ALL_REF!r}: asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref"
+        f"kernels={ALL_REF!r}: asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref, weights=ref"
     )
     done = run_python("-m", "astroviper._kernels", "--check", "asp=gpu", check=False)
     assert done.returncode == 1
@@ -503,7 +505,7 @@ INVALID_VALUES = [
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, fft, grid, hogbom",
+        "kernels: asp, dft, fft, grid, hogbom, weights",
     ),
     *[
         (
@@ -531,6 +533,12 @@ INVALID_VALUES = [
         ValueError,
         "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
         "'fast'; its implementations: ref, ref1",
+    ),
+    (
+        "weights=gpu",
+        ValueError,
+        "kernels='weights=gpu', token 'weights=gpu': 'weights' has no implementation "
+        "'gpu'; its implementations: ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -659,26 +667,31 @@ def test_none_is_not_parsed():
         _switch.parse_kernels(None)
 
 
+#: The registered kernels, in the order of the expected selections below.
+KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
+
+
 @pytest.mark.parametrize(
     "value, selection",
     [
-        ("ref", "ref ref ref ref ref"),
-        ("fast", "fast fast fast ref ref"),
-        ("gpu", "ref gpu ref gpu ref"),
-        ("gpu,fft=ref", "ref gpu ref ref ref"),
-        ("fast,hogbom=gpu", "fast gpu fast ref ref"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref"),
-        ("dft=fast", "fast ref ref ref ref"),
-        ("ref,hogbom=fast", "ref fast ref ref ref"),
-        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref"),
-        ({}, "ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu ref"),
-        ("grid=ref1", "ref ref ref ref ref1"),
-        ("ref1", "ref ref ref ref ref1"),
-        ("ref1,grid=ref", "ref ref ref ref ref"),
-        ("fast,grid=ref1", "fast fast fast ref ref1"),
-        ("gpu,grid=ref1", "ref gpu ref gpu ref1"),
-        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref"),
+        ("ref", "ref ref ref ref ref ref"),
+        ("fast", "fast fast fast ref ref ref"),
+        ("gpu", "ref gpu ref gpu ref ref"),
+        ("gpu,fft=ref", "ref gpu ref ref ref ref"),
+        ("fast,hogbom=gpu", "fast gpu fast ref ref ref"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref ref"),
+        ("dft=fast", "fast ref ref ref ref ref"),
+        ("ref,hogbom=fast", "ref fast ref ref ref ref"),
+        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref"),
+        ({}, "ref ref ref ref ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu ref ref"),
+        ("grid=ref1", "ref ref ref ref ref1 ref"),
+        ("ref1", "ref ref ref ref ref1 ref"),
+        ("ref1,grid=ref", "ref ref ref ref ref ref"),
+        ("fast,grid=ref1", "fast fast fast ref ref1 ref"),
+        ("gpu,grid=ref1", "ref gpu ref gpu ref1 ref"),
+        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
+        ("weights=ref", "ref ref ref ref ref ref"),
     ],
     ids=str,
 )
@@ -686,9 +699,7 @@ def test_valid_selections(fresh, value, selection):
     """A leading bare implementation for every kernel that has it, then one
     kernel per token; kernels no token names stay ``ref``."""
     choice = _switch.parse_kernels(value)
-    expected = dict(
-        zip(("dft", "hogbom", "asp", "fft", "grid"), selection.split(), strict=True)
-    )
+    expected = dict(zip(KERNELS, selection.split(), strict=True))
     assert choice.selection == expected
     assert choice._fields == ("selection", "gpu_min_size", "gpu_memory_limit", "trace")
     assert (choice.gpu_min_size, choice.gpu_memory_limit, choice.trace) == (
@@ -1104,13 +1115,13 @@ def test_check_of_gpu_without_cupy(fresh, monkeypatch):
 def test_check_command_of_a_value(fresh, tmp_path, capsys):
     assert check_main(["--check", "ref"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
-        "kernels='ref': asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref"
+        "kernels='ref': asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref, weights=ref"
     )
     trace = tmp_path / "trace"
     value = json.dumps({"selection": "ref", "trace": str(trace)})
     assert check_main(["--check", value]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
-        f"kernels={value!r}: asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref"
+        f"kernels={value!r}: asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref, weights=ref"
     )
     assert trace.is_dir()
     for value, reason in [

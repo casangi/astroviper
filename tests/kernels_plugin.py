@@ -209,6 +209,10 @@ SHIMS = {
         "grid",
         ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
     ),
+    f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp": (
+        "weights",
+        ("grid_imaging_weights", "degrid_imaging_weights"),
+    ),
 }
 
 _APPLICATIONS = "astroviper.distributed_applications"

@@ -54,6 +54,11 @@ SHIMS = {
         "_anti_alias_grid_ext",
         ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
     ),
+    "weights": (
+        f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp",
+        "_grid_imaging_weights_ext",
+        ("grid_imaging_weights", "degrid_imaging_weights"),
+    ),
 }
 
 #: kernel -> (module, switched entries, modules that import the entries by
@@ -68,7 +73,7 @@ SELF_HOOKED = {
 }
 
 #: Selection that names every kernel and runs the reference everywhere.
-ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref"
+ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref"
 
 #: Source of ``tiny_hogbom(kernels=None)``: one small ``hogbom.clean_cube`` call
 #: through the shim, or through the entry that ``resolve`` gives for

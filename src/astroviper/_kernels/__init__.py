@@ -9,19 +9,21 @@ run, and :func:`impl` is the direct API of tests and benchmarks.
 
 Kernels, their entries and their implementations (registered so far):
 
-==========  ================================  ===============
-kernel      entries                           implementations
-==========  ================================  ===============
-``dft``     ``dft_predict``                   ``ref``, ``fast``
-``hogbom``  ``clean_cube``,                   ``ref``, ``fast``, ``gpu``
-            ``clean_cube_many_threads``
-``asp``     ``clean``, ``clean_cube``         ``ref``, ``fast``
-``fft``     ``ifft_uv_to_lm``,                ``ref``, ``gpu``
-            ``fft_lm_to_uv``
-``grid``    ``anti_alias_grid``,              ``ref``, ``ref1``
-            ``anti_alias_grid_uv_sampling``,
-            ``anti_alias_degrid``
-==========  ================================  ===============
+===========  ================================  ===============
+kernel       entries                           implementations
+===========  ================================  ===============
+``dft``      ``dft_predict``                   ``ref``, ``fast``
+``hogbom``   ``clean_cube``,                   ``ref``, ``fast``, ``gpu``
+             ``clean_cube_many_threads``
+``asp``      ``clean``, ``clean_cube``         ``ref``, ``fast``
+``fft``      ``ifft_uv_to_lm``,                ``ref``, ``gpu``
+             ``fft_lm_to_uv``
+``grid``     ``anti_alias_grid``,              ``ref``, ``ref1``
+             ``anti_alias_grid_uv_sampling``,
+             ``anti_alias_degrid``
+``weights``  ``grid_imaging_weights``,         ``ref``
+             ``degrid_imaging_weights``
+===========  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
 ``dft=fast`` and ``fft=gpu``, which agree with it to rounding. The ``fft``
@@ -29,7 +31,8 @@ entries are the uv <-> lm transforms of
 ``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``: its
 callers there (the image, PSF and model transforms) and in ``feather.py``
 call them by these names. The ``grid`` entries are those of the gridder shim,
-``gridders/anti_alias_grid_cpp``.
+``gridders/anti_alias_grid_cpp``, and the ``weights`` entries those of the
+imaging-weight shim, ``imaging_weighting/grid_imaging_weights_cpp``.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
 ``processing_function_threads=1`` wherever the binding takes the count it is
@@ -47,7 +50,7 @@ a selection::
     token     := <impl>              (allowed only as the first token)
                | <kernel>=<impl>
     <impl>    := ref | fast | gpu | ref1
-    <kernel>  := dft | hogbom | asp | fft | grid
+    <kernel>  := dft | hogbom | asp | fft | grid | weights
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
 ``"gpu"`` selects ``hogbom=gpu`` and ``fft=gpu``, and ``"ref1"`` selects
