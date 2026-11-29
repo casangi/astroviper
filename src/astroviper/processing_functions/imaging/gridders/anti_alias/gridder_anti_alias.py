@@ -68,7 +68,10 @@ class GridderAntiAlias(Gridder):
         fft_padding,
         processing_function_threads,
     ):
-        """:meth:`Gridder.grid` with the C++ ``anti_alias_grid``."""
+        """:meth:`Gridder.grid` with the C++ ``anti_alias_grid``.
+
+        It refuses a grid whose polarization axis does not fit the measurement set.
+        """
         from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
             anti_alias_grid,
         )
@@ -101,7 +104,10 @@ class GridderAntiAlias(Gridder):
         fft_padding,
         processing_function_threads,
     ):
-        """:meth:`Gridder.grid_uv_sampling` with the C++ ``anti_alias_grid_uv_sampling``."""
+        """:meth:`Gridder.grid_uv_sampling` with the C++ ``anti_alias_grid_uv_sampling``.
+
+        It refuses a grid whose polarization axis does not fit the measurement set.
+        """
         from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
             anti_alias_grid_uv_sampling,
         )
@@ -136,7 +142,13 @@ class GridderAntiAlias(Gridder):
         fft_padding,
         processing_function_threads,
     ):
-        """Call ``kernel``, the C++ gridding of the visibilities or of the weights."""
+        """Call ``kernel``, the C++ gridding of the visibilities or of the weights.
+
+        Raises
+        ------
+        ValueError
+            If the polarization axes of ``grid`` and ``weights`` differ in length.
+        """
         from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
             anti_alias_kernel_arguments,
         )
@@ -144,6 +156,13 @@ class GridderAntiAlias(Gridder):
             padded_grid_size,
         )
 
+        # The C++ kernel does not bounds-check the polarization map.
+        if grid.shape[2] != weights.shape[3]:
+            raise ValueError(
+                "the grid polarization axis must match the measurement set: "
+                f"{grid.shape[2]} grid polarizations for {weights.shape[3]} "
+                "visibility polarizations."
+            )
         ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
         time_map = (np.zeros(ms_xds.sizes["time"])).astype(int)
         pol_map = (np.arange(0, weights.shape[3])).astype(int)
