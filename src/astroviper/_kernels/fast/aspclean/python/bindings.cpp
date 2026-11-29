@@ -401,6 +401,8 @@ py::object take_device_stats() {
     r["download_bytes"] = s.download_bytes;
     r["lazy_sums"] = s.lazy_sums;
     r["residual_uploads"] = s.residual_uploads;
+    r["psf_uploads"] = s.psf_uploads;
+    r["mask_uploads"] = s.mask_uploads;
     return r;
 }
 
@@ -587,6 +589,8 @@ py::dict step_check_t(const py::array& residual, const py::array& psf, const py:
     r["upload_bytes"] = moved.upload;  // residency: the residual goes up once unless the host wrote it
     r["download_bytes"] = moved.download;
     r["residual_uploads"] = link.residual_uploads();
+    r["psf_uploads"] = link.psf_uploads();
+    r["mask_uploads"] = link.mask_uploads();
     r["device_residual"] = plane_array(dev, ny, nx);
     r["host_residual"] = plane_array(host, ny, nx);
     r["mx"] = mx; r["mn"] = mn; r["kmx"] = kmx; r["kmn"] = kmn; r["v00"] = v00;
@@ -841,6 +845,8 @@ void stats_fields(py::dict& a, const aspdev::DeviceStats& s) {
     a["download_bytes"] = s.download_bytes;
     a["lazy_sums"] = s.lazy_sums;
     a["residual_uploads"] = s.residual_uploads;
+    a["psf_uploads"] = s.psf_uploads;
+    a["mask_uploads"] = s.mask_uploads;
     a["upload_s"] = s.upload_s;
     a["step_s"] = s.step_s;
     a["download_s"] = s.download_s;

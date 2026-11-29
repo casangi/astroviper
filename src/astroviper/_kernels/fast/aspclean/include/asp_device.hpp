@@ -492,10 +492,13 @@ struct DeviceStats {
     std::int64_t upload_bytes = 0, download_bytes = 0;  // every copy to and from the device
     std::int64_t lazy_sums = 0;  // the bounding-box sums of squares made exact at their readers (DESIGN §6.2)
     std::int64_t residual_uploads = 0;  // the residual's uploads (its device copy was stale)
+    std::int64_t psf_uploads = 0, mask_uploads = 0;  // the PSF's and the box mask's (lazy: at a first step, R5)
 
     void add(const DeviceStats& o) {
         lazy_sums += o.lazy_sums;
         residual_uploads += o.residual_uploads;
+        psf_uploads += o.psf_uploads;
+        mask_uploads += o.mask_uploads;
         planes += o.planes; runs += o.runs; iterations += o.iterations; snapshots += o.snapshots;
         replays += o.replays; uncertain += o.uncertain; nonfinite += o.nonfinite;
         device_failure += o.device_failure; fp_state += o.fp_state;
@@ -546,17 +549,24 @@ struct DeviceTable {
         return s;
     }
 
-    // The shared PSF buffer (shared_psf): uploads `psfd` into it with
-    // `upload`, once per table, for the host PSF `key`; true when it holds
-    // that PSF, false (nothing done) when it holds another one.
-    template <typename Upload>
-    bool share_psf(const void* key, Upload&& upload) {
+    // The shared PSF buffer (shared_psf), for the host PSF `key` (the first
+    // plane's to enter): claim_psf at a plane's first entry, true when the
+    // buffer is that PSF's, false (nothing done) when it is another one's;
+    // upload_shared_psf at a plane's first device step (the upload is lazy,
+    // R5) runs `upload` once per table (it throws DeviceFailure, and the next
+    // plane tries again), true when this call uploaded.
+    bool claim_psf(const void* key) {
         std::lock_guard<std::mutex> hold(psfMutex_);
-        if (psfKey_ == nullptr) {
-            upload();  // throws DeviceFailure, and the next plane tries again
-            psfKey_ = key;
-        }
+        if (psfKey_ == nullptr) psfKey_ = key;
         return psfKey_ == key;
+    }
+    template <typename Upload>
+    bool upload_shared_psf(Upload&& upload) {
+        std::lock_guard<std::mutex> hold(psfMutex_);
+        if (psfUploaded_) return false;
+        upload();
+        psfUploaded_ = true;
+        return true;
     }
 
     // A free slot, now taken, or -1 when every slot is taken.
@@ -582,6 +592,7 @@ private:
     std::mutex statsMutex_, psfMutex_;
     DeviceStats stats_;
     const void* psfKey_ = nullptr;  // the host PSF the shared buffer holds
+    bool psfUploaded_ = false;      // and whether it is there yet
 };
 
 // The calling thread's table (set and cleared by _set_device), shared with the
@@ -621,10 +632,13 @@ public:
     // exactly 0.0 and 1.0 (+0.0 and 1.0 bit for bit), or a table with a shared
     // PSF that holds another plane's PSF (psfKey: the host PSF's address; null
     // never shares), which then keep the plane on the host for good. At the
-    // plane's first entry it also uploads the PSF (psfd, nx * ny doubles: the
-    // fast's psfd_; into the shared buffer once per table) and the bytes of the
-    // box mask (mask0: the scale-0 mask, nx * ny doubles); later only the
-    // residual, and that only when the device copy is stale.
+    // plane's first entry it keeps the PSF (psfd, nx * ny doubles: the fast's
+    // psfd_, which outlives the link) and the bytes of the box mask (mask0: the
+    // scale-0 mask, nx * ny doubles), and claims the shared buffer for its PSF;
+    // they go up lazily (R5): the box mask at the first step or measure, the
+    // PSF at the first step (into the shared buffer once per table), so that a
+    // plane whose passes only read the residual moves neither. Every entry
+    // moves the residual only when the device copy is stale.
     bool enter(const T* residual, const double* psfd, const double* mask0, BoxIndex box,
                const void* psfKey = nullptr) {
         if (!eligible_) return false;
@@ -650,22 +664,13 @@ public:
                     bytes[k++] = bits == kOneBits ? 1 : 0;
                 }
             }
-            if (table_.shared_psf) {
-                if (psfKey == nullptr) return false;
-                const bool held = table_.share_psf(psfKey, [&] {
-                    copy_up(slot_.psf, psfd, sizeof(double) * n, "the shared PSF");
-                    sync("the shared PSF upload");
-                });
-                if (!held) return false;
-            } else {
-                copy_up(slot_.psf, psfd, sizeof(double) * n, "the PSF");
-            }
+            if (table_.shared_psf && (psfKey == nullptr || !table_.claim_psf(psfKey))) return false;
             box_ = box;
             nb_ = static_cast<double>(nb);
             whole_ = box.i0 == 0 && box.j0 == 0 && box.i1 == nx_ - 1 && box.j1 == ny_ - 1;
+            psfd_ = psfd;
+            maskBytes_ = std::move(bytes);
             eligible_ = true;
-            copy_up(slot_.mask, bytes.data(), nb, "the box mask");
-            sync("the PSF and box mask upload");
             planeReady_ = true;
         }
         const StepWords zero{};
@@ -683,8 +688,9 @@ public:
     // (the host's iterationGain * strengthOptimum_) on the device, and the
     // box's extrema and sum of squares after it (DESIGN §5, one iteration,
     // steps 3 and 4): two launches, a copy of kResultBytes to page-locked
-    // memory and a wait for the stream.
+    // memory and a wait for the stream. The plane's first step uploads the PSF (R5).
     StepResult step(int posI, int posJ, double sf) {
+        ensure_psf();
         return launch_step(point_overlap(nx_, ny_, posI, posJ), sf, true);
     }
 
@@ -717,7 +723,33 @@ public:
     bool model_on_host() const { return modelHost_; }
 
 private:
+    // The PSF and the box mask, each at the first launch that reads it (R5): into the slot's buffers, the PSF into
+    // the table's shared buffer once per table; the step's or the measure's wait follows the copies (the host data
+    // outlive them: psfd_ is the fast's psfd_, the mask's bytes are freed after that wait).
+    void ensure_psf() {
+        if (psfReady_) return;
+        const std::size_t bytes = sizeof(double) * static_cast<std::size_t>(nx_) * static_cast<std::size_t>(ny_);
+        if (table_.shared_psf) {
+            const bool uploaded = table_.upload_shared_psf([&] {
+                copy_up(slot_.psf, psfd_, bytes, "the shared PSF");
+                sync("the shared PSF upload");
+            });
+            if (uploaded) ++psfUploads_;
+        } else {
+            copy_up(slot_.psf, psfd_, bytes, "the PSF");
+            ++psfUploads_;
+        }
+        psfReady_ = true;
+    }
+    void ensure_mask() {
+        if (maskReady_) return;
+        copy_up(slot_.mask, maskBytes_.data(), maskBytes_.size(), "the box mask");
+        ++maskUploads_;
+        maskReady_ = true;
+    }
+
     StepResult launch_step(const Overlap& o, double sf, bool update) {
+        ensure_mask();
         int r0 = box_.j0, r1 = box_.j1 + 1;
         if (o.i1 > o.i0 && o.j1 > o.j0) {
             r0 = std::min(r0, o.j0);
@@ -744,6 +776,7 @@ private:
         if (transfers_ != nullptr) transfers_->download += static_cast<std::int64_t>(kResultBytes);
         if (update) residualHost_ = false;  // the device wrote the residual
         sync("the device step");
+        if (!maskBytes_.empty()) maskBytes_ = std::vector<unsigned char>();  // on the device now (ensure_mask)
         StepWords w;
         std::memcpy(&w, slot_.pinned, sizeof w);
         if (w.flag != 0) throw NonFinite("asp device: a device step made a value that is not finite");
@@ -812,6 +845,8 @@ public:
     bool on_device() const { return !residualHost_; }
     bool whole_image() const { return whole_; }  // the box is the whole plane
     std::int64_t residual_uploads() const { return residualUploads_; }
+    std::int64_t psf_uploads() const { return psfUploads_; }    // 0 or 1 (a shared PSF: the plane that uploaded it)
+    std::int64_t mask_uploads() const { return maskUploads_; }  // 0 or 1
 
 private:
     static constexpr std::uint64_t kOneBits = 0x3ff0000000000000ULL;  // 1.0
@@ -842,6 +877,11 @@ private:
     bool residualHost_ = true, residualDevice_ = false;
     bool modelHost_ = true, modelDevice_ = false;
     std::int64_t residualUploads_ = 0;
+    // the PSF and the box mask, uploaded lazily (R5): kept from the plane's first entry until then
+    const double* psfd_ = nullptr;
+    std::vector<unsigned char> maskBytes_;
+    bool psfReady_ = false, maskReady_ = false;
+    std::int64_t psfUploads_ = 0, maskUploads_ = 0;
 };
 
 // ===========================================================================
@@ -1033,10 +1073,10 @@ public:
     }
 
     // Stage 2's passes on the residual (DESIGN §6.2). resident(): the residual's device copy made valid for a pass on
-    // the plane's slot (the link made and entered, DeviceLink::enter: the PSF and the box mask at the plane's first
-    // entry, the residual when its device copy is stale), with no snapshot (a pass that only reads writes nothing) and
-    // not counted as a run; false, as at enter(), when the slot or the box mask cannot take the plane, which then
-    // stays on the host for good.
+    // the plane's slot (the link made and entered, DeviceLink::enter: the residual when its device copy is stale; the
+    // PSF and the box mask go up only at a first step or measure, R5), with no snapshot (a pass that only reads
+    // writes nothing) and not counted as a run; false, as at enter(), when the slot or the box mask cannot take the
+    // plane, which then stays on the host for good.
     bool resident(const double* psfd, const double* mask0, BoxIndex box, const void* psfKey) {
         if (!active() || !acquire()) return false;
         if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
@@ -1130,6 +1170,10 @@ public:
         DeviceStats s = mine_;
         s.upload_bytes += transfers_.upload;
         s.download_bytes += transfers_.download;
+        if (link_) {  // the live link's lazy uploads (release() folds a dropped link's into mine_)
+            s.psf_uploads += link_->psf_uploads();
+            s.mask_uploads += link_->mask_uploads();
+        }
         return s;
     }
 
@@ -1169,6 +1213,10 @@ private:
 
     // The link goes; the slot goes back to the table at the plane's end (`end`), or now when no pass left data in it.
     void release(bool end = false) {
+        if (link_) {
+            mine_.psf_uploads += link_->psf_uploads();
+            mine_.mask_uploads += link_->mask_uploads();
+        }
         link_.reset();
         if (slot_ >= 0 && (end || !holdsData_)) {
             table_->return_slot(slot_);
