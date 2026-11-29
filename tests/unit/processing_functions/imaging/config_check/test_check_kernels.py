@@ -101,12 +101,6 @@ INVALID = [
         "its implementations: fast, gpu, ref",
     ),
     (
-        "grid=fast",
-        ValueError,
-        "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
-        "'fast'; its implementations: ref, ref1",
-    ),
-    (
         "hogbom=gpu,fast",
         ValueError,
         "kernels='hogbom=gpu,fast', token 'fast': a bare implementation must be "

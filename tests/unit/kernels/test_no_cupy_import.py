@@ -154,6 +154,13 @@ FAST_ASP = pytest.param(
         reason="fast Asp module not built",
     ),
 )
+FAST_GRID = pytest.param(
+    "grid=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/grid/_grid_fast_ext"),
+        reason="fast gridder module not built",
+    ),
+)
 
 # A hogbom=gpu or fft=gpu call of 8 x 8 pixels, and an asp=gpu call of 32 x 32
 # pixels, run on the CPU (below the pixel floor).
@@ -188,6 +195,7 @@ def _gpu_check(kernels):
         FAST_DFT,
         FAST_HOGBOM,
         FAST_ASP,
+        FAST_GRID,
         GPU_HOGBOM,
         GPU_FFT,
         GPU_ASP,

@@ -74,6 +74,7 @@ _REGISTRY = {
     },
     "grid": {
         "ref": f"{_IMAGING}.gridders.anti_alias_grid_cpp._anti_alias_grid_ext",
+        "fast": "astroviper._kernels.fast.grid",
         "ref1": "astroviper._kernels.fast.grid_ref1",
     },
     "weights": {

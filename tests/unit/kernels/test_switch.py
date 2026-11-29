@@ -105,7 +105,7 @@ def test_registry_holds_the_reference_pairs():
         "hogbom": {"ref", "fast", "gpu"},
         "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
-        "grid": {"ref", "ref1"},
+        "grid": {"ref", "fast", "ref1"},
         "weights": {"ref"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
@@ -126,6 +126,14 @@ def test_registry_holds_the_reference_pairs():
     ref1 = import_module("astroviper._kernels.fast.grid_ref1")
     for entry in _switch._ENTRIES["grid"]:
         assert impl("grid", entry, "ref1") is getattr(ref1, entry)
+
+
+def test_registry_finds_the_fast_gridder():
+    """``grid=fast`` is the package of the fast gridder, whose entries have
+    the reference's names (skipped where the fast kernels are not built)."""
+    fast = pytest.importorskip("astroviper._kernels.fast.grid")
+    for entry in _switch._ENTRIES["grid"]:
+        assert impl("grid", entry, "fast") is getattr(fast, entry)
 
 
 def _spy(function):
@@ -529,12 +537,6 @@ INVALID_VALUES = [
         "its implementations: gpu, ref",
     ),
     (
-        "grid=fast",
-        ValueError,
-        "kernels='grid=fast', token 'grid=fast': 'grid' has no implementation "
-        "'fast'; its implementations: ref, ref1",
-    ),
-    (
         "weights=gpu",
         ValueError,
         "kernels='weights=gpu', token 'weights=gpu': 'weights' has no implementation "
@@ -675,19 +677,19 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
     "value, selection",
     [
         ("ref", "ref ref ref ref ref ref"),
-        ("fast", "fast fast fast ref ref ref"),
+        ("fast", "fast fast fast ref fast ref"),
         ("gpu", "ref gpu gpu gpu ref ref"),
         ("gpu,fft=ref", "ref gpu gpu ref ref ref"),
         ("asp=gpu", "ref ref gpu ref ref ref"),
-        ("fast,asp=gpu", "fast fast gpu ref ref ref"),
+        ("fast,asp=gpu", "fast fast gpu ref fast ref"),
         ("gpu,asp=fast", "ref gpu fast gpu ref ref"),
-        ("fast,hogbom=gpu", "fast gpu fast ref ref ref"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref ref"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast ref"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast ref"),
         ("dft=fast", "fast ref ref ref ref ref"),
         ("ref,hogbom=fast", "ref fast ref ref ref ref"),
         ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref"),
         ({}, "ref ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast ref"),
         ("grid=ref1", "ref ref ref ref ref1 ref"),
         ("ref1", "ref ref ref ref ref1 ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref"),
@@ -695,6 +697,8 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
         ("gpu,grid=ref1", "ref gpu gpu gpu ref1 ref"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
         ("weights=ref", "ref ref ref ref ref ref"),
+        ("grid=fast", "ref ref ref ref fast ref"),
+        ("fast,grid=ref", "fast fast fast ref ref ref"),
     ],
     ids=str,
 )
