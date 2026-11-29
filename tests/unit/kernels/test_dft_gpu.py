@@ -28,10 +28,11 @@ gpu_memory_limit=6442450944)``.
    ``--kernels-isa`` (``conftest.OPTIONS``).
 3. The mirror of the fast binding. On every case of ``fc.DECIDE_CASES``, by
    position and by name, ``_bind`` takes the call exactly when ``decide()``
-   does not decline it. The exceptions are five value-level declines, which
-   ``_domain`` declines (``"values"`` or ``"range"``). Each case's reason is
-   pinned, nothing is written, and a ``vis_data`` that overlaps the model gives
-   ``"overlap"``.
+   does not decline it. The exceptions are seven value-level declines, which
+   ``_domain`` declines (``"values"`` or ``"range"``; the range is the
+   reference's ``large_phases``, which decide() declines since main #480).
+   Each case's reason is pinned, nothing is written, and a ``vis_data`` that
+   overlaps the model gives ``"overlap"``.
 4. Routes, on every case of ``fc.DECIDE_CASES`` at each CPU ISA with
    ``gpu_min_size=0``. S goes to ``"S"``. B within the domain goes to the GPU
    (the recorder, once), with the plans and chains of some cases pinned. A
@@ -57,9 +58,9 @@ gpu_memory_limit=6442450944)``.
    ``check_environment()`` raises ``RuntimeError`` naming CuPy, and so does a
    call bound for the GPU (``samples_written`` 0, the note), which writes
    nothing (GD4 §4.7).
-9. The trace line of each path (S, the B of a stub's engine O, declined, and
-   routed by floor, fill, empty, range, chains and types) through
-   ``_switch._call_traced``.
+9. The trace line of each path (S, the B of a stub's engine O, declined,
+   routed by floor, fill, empty, chains and types, and, without the fast
+   extension, declined by range) through ``_switch._call_traced``.
 10. No environment read in the new files (``cuda/dft_direct.cu`` and
     ``test_dft_gpu_dask.py`` among them).
 11. The kernel's cos/sin: ``_cos_sin_turns(t, "g1")`` and ``(t, "g2")``
@@ -71,7 +72,8 @@ gpu_memory_limit=6442450944)``.
     prelude's, no shared memory or atomics, no constants of its own but the
     literals of its copy of the prelude's cos/sin, test 37), and its
     operations are the reference's in its order, pinned against the
-    reference's lines, as are the host's scaling, pixel list and write.
+    reference's lines, as are the host's scaling, pixel list and write, and
+    the "range" route's bound, the reference's ``large_phases`` (main #480).
 13. The PTX of every instance that the "auto" variant can choose (1-4
     chains, real or complex, G1 or G2, W0 or not, the EMU masks 0, 3 and 15:
     96) and of the test kernels of tests 11 and 36 passes the audit at
@@ -306,15 +308,21 @@ BIND_REASONS = {
     "declined-positional_and_keyword": "arguments",
 }
 #: The cases that the mirror takes and ``_domain`` declines, with its reason:
-#: the value-level declines of decide(), and one that decide() takes (B).
+#: the value-level declines of decide(), among them (main #480, L3's choice) the
+#: samples whose (|u| + |v|) + |w| reaches 2^50 turns, the reference's
+#: large_phases, which decide() declines too.
 DOMAIN_REASONS = {
     "declined-nan_model_in_a_late_plane": "values",
     "declined-infinite_scaled_u": "range",
     "routing-scaled_w_2^51": "range",
+    "routing-scaled_w_below_2^51": "range",
+    "routing-scaled_uvw_sum_2^50": "range",
     "routing-nan_frequency": "range",
     "routing-nan_referenced_model_value": "values",
 }
-OUTSIDE_THE_DOMAIN = {"routing-scaled_w_below_2^51": "range"}
+#: The cases that decide() takes (B) and ``_domain`` declines: none, since the
+#: fast extension declines every sample of the "range" route (main #480).
+OUTSIDE_THE_DOMAIN = {}
 #: The calls with nothing to compute (no sample, pixel or polarization).
 EMPTY_CALLS = {
     "routing-no_channels_with_w",
@@ -1163,6 +1171,8 @@ def test_without_cupy(run_python):
 
 
 # ---------------------------------------------------------------------------------------------- 9. trace
+#: The stub decide of a case run without the fast extension (reference-bytes mode).
+NO_FAST = object()
 TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
     "S": (
         fc.DECIDE_CASES["S-invariance"][0],
@@ -1195,11 +1205,11 @@ TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
         None,
         ("routed", "empty", "B"),
     ),
-    "range": (
+    "range": (  # without the fast extension only: it declines such calls (main #480)
         fc.DECIDE_CASES["routing-scaled_w_below_2^51"][0],
         {"gpu_min_size": 0},
-        None,
-        ("routed", "range", "B"),
+        NO_FAST,
+        ("declined", "range", None),
     ),
     "chains": (
         EXTRA["five_chains"][0],
@@ -1219,7 +1229,9 @@ TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
 @pytest.mark.parametrize("name", TRACE)
 def test_the_trace(monkeypatch, tmp_path, recorder, name):
     make, options, decide, expected = TRACE[name]
-    if decide is not None:
+    if decide is NO_FAST:
+        monkeypatch.setattr(gpu, "_fast_ext", lambda: None)
+    elif decide is not None:
         monkeypatch.setattr(gpu, "_fast_ext", lambda: _fast_with(decide))
     args, kwargs = make()
     target = gpu.bind("dft_predict", **options)
@@ -1480,15 +1492,15 @@ ORDER = {
         (
             (
                 "block_cos_sin",
-                "const double turns = u * l_block[j] + v * m_block[j] + w * "
-                "n_minus_one_block[j];",
+                "const double turns = u * astroviper::scalar_load(l_block, j) + v * "
+                "astroviper::scalar_load(m_block, j) + w * astroviper::scalar_load(n_minus_one_block, j);",
             ),
         ),
         (("turns_at", "return add(add(mul(u, l), mul(v, m)), mul(w, n_minus_one));"),),
         (),
     ),
     "cos_sin": (
-        (("block_cos_sin", "cos_sin_of_turns(turns, c, s);"),),
+        (("block_cos_sin", "cos_sin_of_turns<AnyTurns>(turns, c, s);"),),
         (
             ("cos_sin_x", "if (EMU == 0) dft_phasor::cos_sin<VAR>(t, c, s);"),
             (
@@ -1504,8 +1516,10 @@ ORDER = {
         (
             (
                 "sum_pixels",
-                "re[p] += model_re * cos_block[j] - model_im * sin_block[j];\n"
-                "            im[p] += model_re * sin_block[j] + model_im * cos_block[j];",
+                "re[p] += model_re * astroviper::scalar_load(cos_block, j) - model_im * "
+                "astroviper::scalar_load(sin_block, j);\n"
+                "            im[p] += model_re * astroviper::scalar_load(sin_block, j) + model_im * "
+                "astroviper::scalar_load(cos_block, j);",
             ),
         ),
         (
@@ -1558,17 +1572,32 @@ ORDER = {
         ),
     ),
     "model_over_n": (
-        (("dft_predict", "model_over_n[(q * m_pol + a_pol) * 2 + 0] = re / n;"),),
+        (
+            (
+                "dft_predict",
+                "astroviper::scalar_store(model_over_n, (q * m_pol + a_pol) * 2 + 0, re / n);",
+            ),
+        ),
         (),
         (("_pack_band", "np.divide(x.real.astype(np.float64), n, out=val[:, h, 0])"),),
     ),
     "scale": (
-        (("dft_predict", "scale[c] = frequency_coord[c] / kSpeedOfLight;"),),
+        (
+            (
+                "dft_predict",
+                "scale[c] = astroviper::scalar_load(frequency_coord, c) / kSpeedOfLight;",
+            ),
+        ),
         (),
         (("_scaled", "scale = np.divide(call.frequency[chans], _SPEED_OF_LIGHT)"),),
     ),
     "uvw": (
-        (("dft_predict", "const double u = uvw_b[0] * scale[c];"),),
+        (
+            (
+                "dft_predict",
+                "const double u = astroviper::scalar_load(uvw_b, 0) * scale[c];",
+            ),
+        ),
         (),
         (("_scaled", "np.multiply(uvw[:, None, :], scale[None, :, None])"),),
     ),
@@ -1579,7 +1608,8 @@ ORDER = {
                 "if (std::isnan(static_cast<double>(current.real())) ||\n"
                 "                        std::isnan(static_cast<double>(current.imag())))\n"
                 "                        continue;\n"
-                "                    out[p] = VisT(static_cast<VisElement>(sum_re[p]),",
+                "                    astroviper::scalar_store(out, p, "
+                "VisT(static_cast<VisElement>(astroviper::scalar_load(sum_re, p)),",
             ),
         ),
         (),
@@ -1587,6 +1617,28 @@ ORDER = {
             ("_write", "keep = ~(np.isnan(current.real) | np.isnan(current.imag))"),
             ("_write", "value.real = sums[:, h, 0].astype(real)"),
             ("_write", "vis[rows[keep], chans[keep], p] = value[keep]"),
+        ),
+    ),
+    "range": (
+        (
+            (
+                "large_phases",
+                "return !(std::abs(u) + std::abs(v) + std::abs(w) < kTwoTo50);",
+            ),
+            ("dft_predict", "const bool large = large_phases(u, v, w);"),
+            (
+                "dft_predict",
+                "if (large) {\n                        block_cos_sin<true>(u, v, w, ",
+            ),
+            (
+                "dft_predict",
+                "} else {\n                        block_cos_sin<false>(u, v, w, ",
+            ),
+        ),
+        (),
+        (
+            ("_in_range", "turns = (part[:, 0] + part[:, 1]) + part[:, 2]"),
+            ("_in_range", "if not np.all(turns < _RANGE):  # NaN fails too"),
         ),
     ),
 }
@@ -1647,6 +1699,19 @@ def test_each_order_pin_sees_only_its_function(step):
                 b if name == f else s(name)
             )
             assert (side, function, text) in _order_missing(step, mutated)
+
+
+def test_the_range_is_the_references_large_phases():
+    """The bound of the "range" route is the reference's ``large_phases``
+    (main #480): 2^50 turns on (|u| + |v|) + |w| (the ORDER step "range"
+    pins the sums), so that every sample the GPU computes is one whose phases
+    the reference reduces with ``round_to_integer``
+    (``block_cos_sin<false>``), as the GPU's G1 and G2 do below 2^51 turns."""
+    if not REFERENCE_SOURCE.is_file():
+        pytest.skip(f"no reference source at {REFERENCE_SOURCE}")
+    code = _code(REFERENCE_SOURCE.read_text(encoding="utf-8"))
+    assert code.count("constexpr double kTwoTo50 = 1125899906842624.0;") == 1
+    assert gpu._RANGE == 1125899906842624.0 == 2.0**50
 
 
 # ---------------------------------------------------------------------------------------------- 13. PTX audit
@@ -3373,7 +3438,9 @@ def test_the_emu_cos_sin_is_the_preludes_line_for_line(routine):
     )
     assert f"{head} {name}(" in code
     names = set(re.findall(r"\bk[A-Z]\w*", copy)) | {"mulx"}
-    names |= {n for n in ("round_to_integer", "cos_sin_g1") if f"{n}(" in copy}
+    names |= {
+        n for n in ("round_to_integer", "reduce_turns", "cos_sin_g1") if f"{n}(" in copy
+    }
     for used in names:
         assert f"using dft_phasor::{used};" in code, used
     assert (

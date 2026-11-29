@@ -99,7 +99,12 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         nothing to compute: no sample, no pixel or no polarization;
     ``"range"``
         a used sample's scaled u, v or w not finite, or
-        (|u| + |v|) + |w| >= 2^50 turns;
+        (|u| + |v|) + |w| >= 2^50 turns, the reference's ``large_phases``,
+        from which on it reduces the phases with ``reduce_turns`` (main
+        #480): below it, it reduces every phase with ``round_to_integer``,
+        as the GPU does. The fast extension declines such a call first (the
+        same test at each channel's scale), so this route does not occur; a
+        call without the extension is ``"declined"`` for it (below);
     ``"values"``
         a referenced model value of a plane with samples not finite, or so
         large that a sum could overflow (32 A n_l n_m > 2^1000 n_min);
@@ -254,8 +259,9 @@ DEFAULT_MIN_SIZE = 10**9
 #: only (G9 recalibrates it in step 5).
 _FILL_PER_THREAD = {"fast": 512, "ref": 128}
 #: Distinct chains per plane at most; the bound of the scaled (|u| + |v|) + |w|
-#: (turns), below which every phase is below 2^51 turns; the overflow bound
-#: of the values (GD4 §2.3).
+#: (turns), below which every phase is below 2^51 turns (the reference's
+#: large_phases bound, kTwoTo50, main #480); the overflow bound of the values
+#: (GD4 §2.3).
 _MAX_CHAINS = 4
 _RANGE = 2.0**50
 _OVERFLOW = 2.0**1000

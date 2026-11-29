@@ -96,11 +96,12 @@ using dft_phasor::kSin4;
 using dft_phasor::kSin5;
 using dft_phasor::kTwoPi;
 using dft_phasor::mulx;
+using dft_phasor::reduce_turns;
 using dft_phasor::round_to_integer;
 
 template <bool E1, bool E2, bool E4, bool E8>
 __device__ __forceinline__ void cos_sin_g1x(double turns, double& c, double& s) {
-    const double reduced = sub(turns, round_to_integer(turns));
+    const double reduced = reduce_turns(turns);
     const double quarter = round_to_integer(mul(4.0, reduced));
     const double x = mulx<E8>(kTwoPi, sub(reduced, mul(0.25, quarter)));
     const double z = mulx<E8>(x, x);
