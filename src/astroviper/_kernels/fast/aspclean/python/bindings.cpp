@@ -26,6 +26,8 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1209,6 +1211,111 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
     throw std::runtime_error("residual must be float32 or float64");
 }
 
+// Lane U1, tests only: the private entries of the fast module (defined in its own branch of the module below; never
+// kernel-switch entries). _with_force runs `entry` with the test knobs (the dict form of asp=gpu's _force) and returns
+// its result with the call's counts; _pass_check runs the box pass beside the reference's serial lines.
+namespace certified_entries {
+
+inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
+    aspclean_fast::CertifiedForce f;
+    const std::string takes = " (asp=fast takes radius_scale and replay_at)";
+    for (const auto& item : force) {
+        if (!py::isinstance<py::str>(item.first))
+            throw py::value_error("_force: keys are knob names" + takes + ", not " +
+                                  py::repr(item.first).cast<std::string>());
+        const std::string key = item.first.cast<std::string>();
+        const py::handle v = item.second;
+        const std::string value = py::repr(v).cast<std::string>();
+        if (key == "radius_scale") {
+            const bool number =
+                !py::isinstance<py::bool_>(v) && (py::isinstance<py::float_>(v) || py::isinstance<py::int_>(v));
+            const double x = number ? v.cast<double>() : 0.0;
+            if (!number || !std::isfinite(x) || !(x >= 1.0))
+                throw py::value_error("_force: radius_scale=" + value + ": expected a finite number >= 1");
+            f.radius_scale = x;
+        } else if (key == "replay_at") {
+            const bool integer = !py::isinstance<py::bool_>(v) && py::isinstance<py::int_>(v);
+            const long long k = integer ? v.cast<long long>() : -1;
+            if (k < 0) throw py::value_error("_force: replay_at=" + value + ": expected an int >= 0 (0: off)");
+            f.replay_at = k;
+        } else if (key == "nonfinite_at" || key == "fail_at" || key == "poison") {
+            throw py::value_error("_force: " + key + " is a device knob of asp=gpu" + takes);
+        } else {
+            throw py::value_error("_force: unknown knob '" + key + "'" + takes);
+        }
+    }
+    return f;
+}
+
+inline py::tuple with_force(const py::module_& m, const py::dict& force, const std::string& entry,
+                            const py::args& args, const py::kwargs& kwargs) {
+    if (entry != "clean" && entry != "clean_cube")
+        throw py::value_error("_with_force: entry '" + entry + "': expected 'clean' or 'clean_cube'");
+    aspclean_fast::CertifiedCall call;
+    call.force = parse_force(force);
+    py::object result;
+    {
+        const aspclean_fast::CertifiedCallScope scope(&call);
+        result = m.attr(entry.c_str())(*args, **kwargs);
+    }
+    const aspclean_fast::CertifiedStats& s = call.stats;
+    py::dict stats;
+    stats["planes"] = s.planes.load();
+    stats["certified_planes"] = s.certified_planes.load();
+    stats["snapshots"] = s.snapshots.load();
+    stats["box_passes"] = s.box_passes.load();
+    stats["cached_searches"] = s.cached_searches.load();
+    stats["restores"] = s.restores.load();
+    stats["inexact_decisions"] = s.inexact_decisions.load();
+    stats["resolved"] = s.resolved.load();
+    stats["replays"] = s.replays.load();
+    return py::make_tuple(result, stats);
+}
+
+template <typename T>
+inline py::dict pass_check_t(const py::array& residual, const py::array& mask0, const std::array<int, 4>& box,
+                             const std::array<int, 4>& bbox, int threads) {
+    const int ny = static_cast<int>(residual.shape(0)), nx = static_cast<int>(residual.shape(1));
+    if (!mask0.dtype().equal(py::dtype::of<double>()) || mask0.ndim() != 2 || mask0.shape(0) != ny ||
+        mask0.shape(1) != nx || !(mask0.flags() & py::array::c_style))
+        throw py::value_error("_pass_check: mask0 must be a C-contiguous float64 array of the residual's shape");
+    const bool empty = box[0] == nx && box[1] == ny && box[2] == -1 && box[3] == -1;
+    const bool inBbox =
+        0 <= bbox[0] && bbox[0] <= bbox[2] && bbox[2] < nx && 0 <= bbox[1] && bbox[1] <= bbox[3] && bbox[3] < ny;
+    const bool inside = bbox[0] <= box[0] && box[0] <= box[2] && box[2] <= bbox[2] && bbox[1] <= box[1] &&
+                        box[1] <= box[3] && box[3] <= bbox[3];
+    if (!inBbox || !(empty || inside))
+        throw py::value_error("_pass_check: bbox must lie in the plane and box in bbox (or be {nx, ny, -1, -1})");
+    const aspclean_fast::PassCheck c =
+        aspclean_fast::pass_check<T>(static_cast<const T*>(residual.data()), static_cast<const double*>(mask0.data()),
+                                     nx, ny, box.data(), bbox.data(), threads);
+    py::dict d;
+    d["peak"] = c.peak;
+    d["peak_signed"] = c.peak_signed;
+    d["search"] = py::make_tuple(c.search, c.search_i, c.search_j);
+    d["sum"] = c.sum;
+    d["radius"] = c.radius;
+    d["terms"] = c.terms;
+    d["serial_peak"] = c.serial_peak;
+    d["serial_peak_signed"] = c.serial_peak_signed;
+    d["serial_sum"] = c.serial_sum;
+    d["serial_bbox_sum"] = c.serial_bbox_sum;
+    d["serial_search"] = py::make_tuple(c.serial_search, c.serial_search_i, c.serial_search_j);
+    return d;
+}
+
+inline py::dict pass_check(const py::array& residual, const py::array& mask0, const std::array<int, 4>& box,
+                           const std::array<int, 4>& bbox, int threads) {
+    if (residual.ndim() != 2 || !(residual.flags() & py::array::c_style))
+        throw py::value_error("_pass_check: residual must be a C-contiguous 2-D array");
+    if (residual.dtype().equal(py::dtype::of<float>())) return pass_check_t<float>(residual, mask0, box, bbox, threads);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return pass_check_t<double>(residual, mask0, box, bbox, threads);
+    throw py::value_error("_pass_check: residual must be float32 or float64");
+}
+
+}  // namespace certified_entries
+
 #if ASP_DEVICE
 PYBIND11_MODULE(_aspclean_dev_ext, m) {
     m.doc() =
@@ -1221,6 +1328,20 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
     m.doc() =
         "Fast Asp model update: clean and clean_cube of the reference "
         "(deconvolvers.aspclean), with its arguments and results, bit for bit.";
+    // Lane U1, tests only: private entries of this module (asp_clean_fast.hpp's CertifiedCall, PassCheck).
+    m.def(
+        "_with_force",
+        [m](const py::dict& force, const std::string& entry, const py::args& args, const py::kwargs& kwargs) {
+            return certified_entries::with_force(m, force, entry, args, kwargs);
+        },
+        "Tests (lane U1): run clean or clean_cube (entry) with the test knobs force, a dict of radius_scale (a "
+        "number >= 1 that multiplies every box pass's radius) and replay_at (the k-th divergence decision on a "
+        "box pass's sum replays the plane; 0 off); returns (the entry's result, the call's counts).",
+        py::arg("force"), py::arg("entry"));
+    m.def("_pass_check", &certified_entries::pass_check,
+          "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 over box {i0, j0, i1, j1} (or "
+          "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both.",
+          py::arg("residual"), py::arg("mask0"), py::arg("box"), py::arg("bbox"), py::arg("threads") = 1);
 #endif
     // Every fast module reads ASTROVIPER_KERNELS_ISA at its import (an unknown
     // value fails it); this one has the baseline routines only.

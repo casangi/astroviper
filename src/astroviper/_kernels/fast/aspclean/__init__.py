@@ -18,7 +18,13 @@ are the reference's; what changes is how the work is done:
 * the smoothed residuals of the search are never stored: each row is searched
   as it is made;
 * elementwise passes run on all threads, and sums stay serial, in the
-  reference's order.
+  reference's order, but one: after a Hogbom-mode point update, one pass on
+  all threads gives the masked peak, the next scale-0 search and the sum of
+  squares that the divergence test reads, with a bound on its distance to the
+  serial sum; the test decides on it only where every sum within the bound
+  decides alike, otherwise on the serial sum of the same residual, or the
+  plane runs again from its inputs without that pass (so the bits are still
+  the reference's).
 
 A call whose PSF or model holds a value that is not finite or of magnitude
 2^64 or more, or whose residual holds one of magnitude 2^64 or more or one that

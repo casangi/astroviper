@@ -23,7 +23,15 @@
 //  * the share of a Gaussian on the mask (maskCoverage) makes its row sums in
 //    parallel and adds them serially, in the reference's order;
 //  * every other sum stays serial, in the reference's order: their rounding
-//    feeds the stop tests and the fits;
+//    feeds the stop tests and the fits; but the sum of squares that a
+//    Hogbom-mode point iteration hands the divergence test (lane U1): one
+//    threaded pass over the scale-0 box gives the masked extrema, the next
+//    scale-0 search and that sum, added by rows, with a radius that bounds
+//    its distance to the reference's serial sum; the test
+//    (aspdev::CertifiedStopTest) decides only when every sum in the radius
+//    decides alike, and otherwise takes the serial sum of the residual it
+//    reads (unchanged since the pass), or the plane is run again from its
+//    inputs without the pass (clean_plane), so the bits are the reference's;
 //  * the Levenberg-Marquardt fit of the residual-shaped components reuses the
 //    misfit of a point it has evaluated (the same inputs give the same bits);
 //  * work buffers persist across iterations.
@@ -39,6 +47,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -50,11 +59,21 @@
 #include "asp_fft2.hpp"
 #include "asp_lbfgs.hpp"
 #include "strict_fp.hpp"
+#include "asp_certified.hpp"
 #if ASP_DEVICE
 #include "asp_device.hpp"
 #endif
 
 namespace aspclean_fast {
+
+// Lane U1, tests only: the calling thread's knobs and counts (_aspclean_fast_ext._with_force; null: none).
+namespace {
+thread_local CertifiedCall* tl_certified_call = nullptr;
+}  // namespace
+
+CertifiedCall* certified_call() { return tl_certified_call; }
+CertifiedCallScope::CertifiedCallScope(CertifiedCall* call) : previous_(tl_certified_call) { tl_certified_call = call; }
+CertifiedCallScope::~CertifiedCallScope() { tl_certified_call = previous_; }
 
 namespace {
 
@@ -294,6 +313,86 @@ void find_max_abs_mask_box(const V* a, const Mat& w, const Box& box, double& max
                      }
                  });
     merge_extrema(scratch.data(), box.j0, nrows, start, maxAbs, posI, posJ);
+}
+
+// ---------------------------------------------------------------------------
+// The box pass (lane U1): in one threaded pass over the rows of the scale-0
+// box, the values that peakResidualMasked and the next scale-0
+// find_max_abs_mask_box take from the same v = double(a) * w, and the box's
+// sum of v * v.
+//  * Extrema: each row's first strict maximum and minimum with its column
+//    (as row_extrema), merged in row order. From peakResidualMasked's start
+//    (+0, strict) they are its maxVal and minVal; from find_max_abs_mask_box's
+//    start, its result (asp-gpu DESIGN §4 P3, Lemma L1): the serial scans'
+//    bits, ties and signed zeros included.
+//  * The sum: each row's v * v added from +0 in column order, the rows' sums
+//    added in row order on the calling thread. Every term passes through at
+//    most n - 1 additions, so the reference's serial sum of the same n terms
+//    lies within 4 n u of this sum (aspdev::Sum, whose comment has the bound).
+//    A row is one thread's whatever the thread count, so the extrema, the sum
+//    and its radius are the same bits at any number of threads.
+// ---------------------------------------------------------------------------
+struct BoxPass {
+    double maxVal = 0.0, minVal = 0.0;  // peakResidualMasked's (start +0)
+    double search = 0.0;                // find_max_abs_mask_box's maxAbs, at (searchI, searchJ)
+    int searchI = 0, searchJ = 0;
+    double sum = 0.0, radius = 0.0;  // the box's sum of squares, and its radius (aspdev::Sum)
+};
+
+template <typename V>
+BoxPass box_pass(const V* a, const Mat& w, const Box& box, std::size_t nthreads, std::vector<RowExtrema>& rows,
+                 std::vector<double>& sums) {
+    const int nx = w.nx, ny = w.ny;
+    const int nrows = std::max(0, box.j1 - box.j0 + 1);
+    const int ncols = std::max(0, box.i1 - box.i0 + 1);
+    rows.resize(static_cast<std::size_t>(nrows));
+    sums.resize(static_cast<std::size_t>(nrows));
+    parallel_for(threads_for(nthreads, double(nrows) * ncols, kElemGrain), static_cast<std::size_t>(nrows),
+                 [&](std::size_t b, std::size_t e) {
+                     for (std::size_t r = b; r < e; ++r) {
+                         const int j = box.j0 + static_cast<int>(r);
+                         const V* arow = a + static_cast<std::size_t>(j) * nx;
+                         const double* wrow = w.d.data() + static_cast<std::size_t>(j) * nx;
+                         RowExtrema ex;
+                         double s = 0.0;
+                         for (int i = box.i0; i <= box.i1; ++i) {
+                             const double v = static_cast<double>(arow[i]) * wrow[i];
+                             s += v * v;
+                             if (v > ex.mx) { ex.mx = v; ex.mxI = i; }
+                             if (v < ex.mn) { ex.mn = v; ex.mnI = i; }
+                         }
+                         rows[r] = ex;
+                         sums[r] = s;
+                     }
+                 });
+    BoxPass p;
+    double sum = 0.0;
+    for (int r = 0; r < nrows; ++r) {
+        const RowExtrema& e = rows[static_cast<std::size_t>(r)];
+        if (e.mxI >= 0 && e.mx > p.maxVal) p.maxVal = e.mx;
+        if (e.mnI >= 0 && e.mn < p.minVal) p.minVal = e.mn;
+        sum += sums[static_cast<std::size_t>(r)];
+    }
+    double start = 0.0;
+    if (box.i0 == 0 && box.j0 == 0 && box.i1 == nx - 1 && box.j1 == ny - 1)
+        start = static_cast<double>(a[0]) * w(0, 0);
+    merge_extrema(rows.data(), box.j0, nrows, start, p.search, p.searchI, p.searchJ);
+    p.sum = sum;
+    // 4 n u is exact (n < 2^53); its product with the sum rounds once (aspdev::Sum's proof allows for it)
+    p.radius = (4.0 * (static_cast<double>(nrows) * static_cast<double>(ncols)) * 0x1p-53) * sum;
+    return p;
+}
+
+// Whether the calling thread's floating-point state is the default one, the
+// only one under which the radius of a box pass's sum is proved (rounding to
+// nearest, no flush to zero, no denormals-are-zero; x86-64 MXCSR). Elsewhere
+// the box pass is not used.
+inline bool default_fp_state() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return (aspfft2::fp_state() & 0xE040u) == 0;
+#else
+    return false;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -549,6 +648,15 @@ public:
         res.scale_noise = noiseScale_;
         return res;
     }
+
+    // Lane U1: the plane's Hogbom-mode point iterations take the box pass (box_pass) instead of the serial
+    // bookkeeping, with a certified sum of squares; clean_plane calls this for an eligible plane of the fast
+    // module only. `call` (null: none) holds the tests' knobs and counts (_aspclean_fast_ext._with_force).
+    void certify(CertifiedCall* call) {
+        certified_ = true;
+        call_ = call;
+        if (call_ && call_->force.radius_scale > 1.0) radiusScale_ = call_->force.radius_scale;
+    }
 #if ASP_DEVICE
 
     // The plane's device mode (clean_plane), which the device sites below drive.
@@ -627,10 +735,21 @@ private:
 #if ASP_DEVICE
     aspdev::CertifiedStopTest stopTest_;  // PlaneStopTest<double> on sums with a radius
 #else
-    deconvolvers::PlaneStopTest<double> stopTest_;
+    aspdev::CertifiedStopTest stopTest_;  // PlaneStopTest<double> on exact sums; U1's box pass gives it a radius
 #endif
     double sumSquares_ = 0.0;
     double bboxSumSquares_ = 0.0;
+    // Lane U1 (certify(); the box pass, the restore, checkDivergence and the cached scale-0 search below).
+    bool certified_ = false;
+    CertifiedCall* call_ = nullptr;
+    double radiusScale_ = 1.0;      // tests only (_force radius_scale)
+    double sumRadius_ = 0.0;        // radius of sumSquares_ (aspdev::Sum); 0: the serial loop's exact sum
+    bool sumsPending_ = false;      // the last pass was a box pass: bboxSumSquares_ is not made, sumSquares_ has a radius
+    std::int64_t inexactDecisions_ = 0;
+    int scale0Iteration_ = -1;      // iteration_ of the box pass whose scale-0 search result is held below
+    double scale0Max_ = 0.0;
+    int scale0I_ = 0, scale0J_ = 0;
+    std::vector<double> boxRowSums_;
 #if ASP_DEVICE
     double sumSquaresErr_ = 0.0;      // radius of sumSquares_ (aspdev::Sum); 0: exact
     double bboxSumSquaresErr_ = 0.0;  // radius of bboxSumSquares_; 0: exact
@@ -1471,8 +1590,9 @@ private:
         }
 #endif
         if (static_cast<int>(rowExtrema_.size()) < nInitScales_) rowExtrema_.resize(static_cast<std::size_t>(nInitScales_));
-        find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
-                              posMaxJ[0], nthreads(), rowExtrema_[0]);
+        if (!cachedScale0(maxima[0], posMaxI[0], posMaxJ[0]))  // lane U1: this iteration's box pass
+            find_max_abs_mask_box(residual_, initScaleMasks_[0], initScaleMaskBoxes_[0], maxima[0], posMaxI[0],
+                                  posMaxJ[0], nthreads(), rowExtrema_[0]);
         if (nInitScales_ <= 1) return;
         std::vector<int> rb(nInitScales_, 0), re(nInitScales_, 0);
         for (int s = 1; s < nInitScales_; ++s) {
@@ -1653,12 +1773,90 @@ private:
         }
         sumSquares_ = sumSquares;
         bboxSumSquares_ = bboxSumSquares;
+        sumRadius_ = 0.0;  // lane U1: both sums are the reference's
+        sumsPending_ = false;
         peakSigned_ = std::fabs(maxVal) >= std::fabs(minVal) ? maxVal : minVal;
 #if ASP_DEVICE
         sumSquaresErr_ = 0.0;  // the serial sums above are the reference's
         bboxSumSquaresErr_ = 0.0;
 #endif
         return std::max(std::fabs(maxVal), std::fabs(minVal));
+    }
+
+    // -----------------------------------------------------------------------
+    // Lane U1 (asp-gpu DESIGN §19 U1; eval/phase4/impl/NOTES_u1.md "Step 1 design").
+    // -----------------------------------------------------------------------
+    void count(std::atomic<std::int64_t> CertifiedStats::* counter) const {
+        if (call_) (call_->stats.*counter).fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // peakResidualMasked after a Hogbom-mode point update of a certified plane: the box pass gives its value and
+    // peakSigned_ (exact), sumSquares_ with its radius, and the next scale-0 search (held for this iteration).
+    // bboxSumSquares_ is not made (NaN, pending): its readers (the runlong tests, through rms) run in Asp mode, and
+    // the first search with !switchedToHogbom_ after this pass restores both sums first (cachedScale0), on the
+    // residual this pass read. The stop after a Hogbom run and the history, which read the sums otherwise, keep a
+    // plane off this path (clean_plane).
+    double boxPassPeak() {
+        const Box& box = initScaleMaskBoxes_[0];
+        if (rowExtrema_.empty()) rowExtrema_.resize(1);
+        const BoxPass p = box_pass(residual_, initScaleMasks_[0], box, nthreads(), rowExtrema_[0], boxRowSums_);
+        peakSigned_ = std::fabs(p.maxVal) >= std::fabs(p.minVal) ? p.maxVal : p.minVal;
+        sumSquares_ = p.sum;
+        sumRadius_ = p.radius * radiusScale_;
+        bboxSumSquares_ = std::numeric_limits<double>::quiet_NaN();
+        sumsPending_ = true;
+        scale0Iteration_ = iteration_;
+        scale0Max_ = p.search;
+        scale0I_ = p.searchI;
+        scale0J_ = p.searchJ;
+        count(&CertifiedStats::box_passes);
+        return std::max(std::fabs(p.maxVal), std::fabs(p.minVal));
+    }
+
+    // Both sums made the reference's again: its serial loop on the residual the box pass read (nothing has written
+    // it since: the callers below are the search of the same iteration and the next iteration's divergence test).
+    // The peak and peakSigned_ it sets are the box pass's (Lemma L1).
+    void restoreSums() {
+        if (!sumsPending_) return;
+        static_cast<void>(peakResidualMasked());
+        count(&CertifiedStats::restores);
+    }
+
+    // The scale-0 search of searchScales from the box pass of this iteration (one use; Lemma L1 makes it
+    // find_max_abs_mask_box's result). A search with !switchedToHogbom_ restores the sums first: the next
+    // iteration's rms and its runlong tests read the bounding-box sum.
+    bool cachedScale0(double& maxAbs, int& posI, int& posJ) {
+        if (sumsPending_ && !switchedToHogbom_) restoreSums();
+        if (scale0Iteration_ != iteration_) return false;
+        scale0Iteration_ = -1;
+        maxAbs = scale0Max_;
+        posI = scale0I_;
+        posJ = scale0J_;
+        count(&CertifiedStats::cached_searches);
+        return true;
+    }
+
+    // The main loop's divergence test. On an exact sum it is the reference's (PlaneStopTest<double>, decision for
+    // decision). On a box pass's sum, CertifiedStopTest decides when every sum within the radius decides alike;
+    // when it cannot (Uncertain, its state unchanged), the serial sum of the residual the pass read (unchanged)
+    // decides; when even that cannot, because the lowest sum so far is known only within a radius, Uncertain goes
+    // to clean_plane, which runs the plane again from its inputs without the box pass.
+    int checkDivergence() {
+        const double peak = std::abs(peakResidual_);
+        if (sumRadius_ == 0.0) return stopTest_.check_divergence(peak, aspdev::Sum{sumSquares_, 0.0}, divergence_);
+        ++inexactDecisions_;
+        count(&CertifiedStats::inexact_decisions);
+        const bool replay = call_ && call_->force.replay_at > 0 && inexactDecisions_ == call_->force.replay_at;
+        if (!replay) {
+            try {
+                return stopTest_.check_divergence(peak, aspdev::Sum{sumSquares_, sumRadius_}, divergence_);
+            } catch (const aspdev::Uncertain&) {
+            }
+        }
+        restoreSums();
+        count(&CertifiedStats::resolved);
+        if (replay) throw aspdev::Uncertain("asp=fast: a replay forced by the test option _force (replay_at)");
+        return stopTest_.check_divergence(peak, aspdev::Sum{sumSquares_, 0.0}, divergence_);
     }
 
     void recordComponent(double peak, double rms, int i, int j, double scale, double flux) {
@@ -1771,8 +1969,7 @@ private:
             if (stopTest_.check_divergence(std::abs(peakResidual_), aspdev::Sum{sumSquares_, sumSquaresErr_},
                                            divergence_) != deconvolvers::STOP_NONE) {
 #else
-            if (stopTest_.check_divergence(std::abs(peakResidual_), sumSquares_, divergence_) !=
-                deconvolvers::STOP_NONE) {
+            if (checkDivergence() != deconvolvers::STOP_NONE) {
 #endif
                 converged = -3;
                 stopCode_ = deconvolvers::STOP_DIVERGED;
@@ -1858,7 +2055,8 @@ private:
             }
 
             prevPeakResidual_ = peakResidual_;
-            peakResidual_ = peakResidualMasked();
+            // lane U1: after a Hogbom-mode point update of a certified plane, the box pass
+            peakResidual_ = certified_ && switchedToHogbom_ && usedScale == 0.0 ? boxPassPeak() : peakResidualMasked();
             recordComponent(peakBefore, maskedRms(), posOptI_, posOptJ_, usedScale, componentFlux);
             timing_.t_bookkeeping += lap(clock);
             const double noChange = options_.asp_no_change_tolerance > 0.0
@@ -1943,6 +2141,78 @@ private:
     }
 };
 
+// ---------------------------------------------------------------------------
+// Lane U1: a plane of the fast module (clean_plane's own branch; the dev
+// module's cleaners never take the box pass). An eligible plane runs with the
+// box pass (Cleaner::certify): no iteration history and no stop after a
+// Hogbom run (both read the sums of squares otherwise), Hogbom runs possible
+// (asp_fused_threshold >= 0), a model that is not the residual, a budget, a
+// search region, and the calling thread in the default floating-point state
+// (the radius's proof). When a divergence decision is still open on the
+// serial sum (the lowest sum so far is known only within a radius:
+// checkDivergence), its residual and model are restored from the snapshot
+// taken here and a cleaner without the box pass runs it again: today's
+// asp=fast, whose bits are the reference's. The snapshot (2 b N bytes) is
+// taken only when a decision can read a sum (max_iter_divergence >= 0, or a
+// test's replay_at), and freed before the replay or when the plane ends; a
+// failed allocation keeps the plane off the box pass.
+// ---------------------------------------------------------------------------
+template <typename T>
+AspResult clean_plane_fast(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
+                           double threshold_per_cycle, int max_iter_per_cycle_updated, double asp_fused_threshold,
+                           double asp_psf_width, int asp_largest_scale, int asp_stop_point_mode,
+                           int asp_scale_normalization_method, bool asp_stop_after_hogbom_run, bool verbose,
+                           const deconvolvers::DivergenceControl<double>& divergence, const FftThreads& fft_threads,
+                           const AspOptions& options) {
+    CertifiedCall* const call = certified_call();
+    if (call) call->stats.planes.fetch_add(1, std::memory_order_relaxed);
+    auto run = [&](bool certified) {
+        Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
+                           asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
+                           asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence,
+                           fft_threads, options);
+        if (certified) cleaner.certify(call);
+        return cleaner.run();
+    };
+    const std::size_t n = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    bool region = !mask;
+    for (std::size_t k = 0; !region && k < n; ++k) region = static_cast<double>(mask[k]) >= kMaskThreshold;
+    const bool eligible = model != residual && !asp_stop_after_hogbom_run && !options.record_iteration_history &&
+                          !(asp_fused_threshold < 0) && max_iter_per_cycle_updated > 0 && region &&
+                          default_fp_state();
+    if (!eligible) return run(false);
+    std::vector<T> snapshot;
+    if (divergence.max_iter_divergence >= 0 || (call && call->force.replay_at > 0)) {
+        try {
+            snapshot.resize(2 * n);
+        } catch (const std::bad_alloc&) {
+            return run(false);
+        }
+        constexpr std::size_t kChunk = std::size_t(1) << 20;
+        const std::size_t chunks = (n + kChunk - 1) / kChunk;
+        parallel_for(threads_for(fft_threads.get(), double(2 * n), 8 * kElemGrain), chunks,
+                     [&](std::size_t b, std::size_t e) {
+                         for (std::size_t c = b; c < e; ++c) {
+                             const std::size_t k0 = c * kChunk, m = std::min(kChunk, n - k0);
+                             std::memcpy(snapshot.data() + k0, residual + k0, m * sizeof(T));
+                             std::memcpy(snapshot.data() + n + k0, model + k0, m * sizeof(T));
+                         }
+                     });
+        if (call) call->stats.snapshots.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (call) call->stats.certified_planes.fetch_add(1, std::memory_order_relaxed);
+    try {
+        return run(true);
+    } catch (const aspdev::Uncertain&) {
+        if (snapshot.empty()) throw;  // not reached: without a snapshot no decision is left open
+        std::memcpy(residual, snapshot.data(), n * sizeof(T));
+        std::memcpy(model, snapshot.data() + n, n * sizeof(T));
+        std::vector<T>().swap(snapshot);
+        if (call) call->stats.replays.fetch_add(1, std::memory_order_relaxed);
+        return run(false);
+    }
+}
+
 template <typename T>
 AspResult clean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, int nx, int ny, double gain,
                       double threshold_per_cycle, int max_iter_per_cycle_updated, double asp_fused_threshold,
@@ -1986,11 +2256,11 @@ AspResult clean_plane(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask
         result = cleaner.run();
     }
 #else
-    Cleaner<T> cleaner(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle, max_iter_per_cycle_updated,
-                       asp_fused_threshold, asp_psf_width, asp_largest_scale, asp_stop_point_mode,
-                       asp_scale_normalization_method, asp_stop_after_hogbom_run, verbose, divergence, fft_threads,
-                       options);
-    const AspResult result = cleaner.run();
+    // Lane U1: the box pass where the plane is eligible, with its replay (clean_plane_fast).
+    const AspResult result = clean_plane_fast<T>(residual, model, psf, mask, nx, ny, gain, threshold_per_cycle,
+                                                 max_iter_per_cycle_updated, asp_fused_threshold, asp_psf_width,
+                                                 asp_largest_scale, asp_stop_point_mode, asp_scale_normalization_method,
+                                                 asp_stop_after_hogbom_run, verbose, divergence, fft_threads, options);
 #endif
     for (const auto& [k, value] : nonFinite) residual[k] = value;
     return result;
@@ -2116,6 +2386,7 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
     std::atomic<int> active(nthreads);
     const FftThreads fft_threads{std::max(1, processing_function_threads), &active};
     std::atomic<int> next(0);
+    CertifiedCall* const call = certified_call();  // lane U1, tests only: the caller's knobs and counts
 #if ASP_DEVICE
     // The calling thread's table (asp=gpu), for the workers' planes: each takes a free slot at its first write
     // and returns it at its end (aspdev::PlaneDevice).
@@ -2125,6 +2396,7 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
 #if ASP_DEVICE
         const aspdev::ThreadTable scope(table);
 #endif
+        const CertifiedCallScope certified(call);
         int p;
         while ((p = next.fetch_add(1)) < nplanes) {
             // A plane that needs the reference, with the threads that the
@@ -2180,5 +2452,55 @@ template void aspclean_cube<double>(double*, double*, Unaligned<double>, Unalign
                                     int, double, const double*, const int*, double, double, int, int, int, bool, int,
                                     const deconvolvers::DivergenceControl<double>&, AspResult*, const AspOptions&,
                                     const ReferencePlanes&);
+
+// Lane U1, tests only (_aspclean_fast_ext._pass_check): the box pass on given values, beside the reference's serial
+// lines on them (peakResidualMasked's loop over the bounding box, then find_max_abs_mask_box's serial scan), so T5u
+// can compare the two bit for bit and check the radius.
+template <typename T>
+PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, const int box[4], const int bbox[4],
+                     int threads) {
+    Mat w(nx, ny);
+    std::copy(mask0, mask0 + static_cast<std::size_t>(nx) * ny, w.d.begin());
+    const Box b{box[0], box[1], box[2], box[3]};
+    std::vector<RowExtrema> rows;
+    std::vector<double> sums;
+    const BoxPass p = box_pass(residual, w, b, static_cast<std::size_t>(std::max(1, threads)), rows, sums);
+    PassCheck out;
+    out.peak = std::max(std::fabs(p.maxVal), std::fabs(p.minVal));
+    out.peak_signed = std::fabs(p.maxVal) >= std::fabs(p.minVal) ? p.maxVal : p.minVal;
+    out.search = p.search;
+    out.search_i = p.searchI;
+    out.search_j = p.searchJ;
+    out.sum = p.sum;
+    out.radius = p.radius;
+    out.terms = static_cast<double>(std::max(0, b.j1 - b.j0 + 1)) * std::max(0, b.i1 - b.i0 + 1);
+    // the reference's lines (peakResidualMasked, asp_clean.cpp's serial loop), as asp_clean_fast.cpp runs them
+    double minVal = 0.0, maxVal = 0.0, sumSquares = 0.0, bboxSumSquares = 0.0;
+    for (int j = bbox[1]; j <= bbox[3]; ++j) {
+        const bool inRows = (j >= b.j0 && j <= b.j1);
+        const T* drow = residual + static_cast<std::size_t>(j) * nx;
+        const double* mrow = w.d.data() + static_cast<std::size_t>(j) * nx;
+        for (int i = bbox[0]; i <= bbox[2]; ++i) {
+            const double d = static_cast<double>(drow[i]);
+            bboxSumSquares += d * d;
+            if (inRows && i >= b.i0 && i <= b.i1) {
+                const double v = d * mrow[i];
+                sumSquares += v * v;
+                if (v > maxVal) maxVal = v;
+                if (v < minVal) minVal = v;
+            }
+        }
+    }
+    out.serial_peak = std::max(std::fabs(maxVal), std::fabs(minVal));
+    out.serial_peak_signed = std::fabs(maxVal) >= std::fabs(minVal) ? maxVal : minVal;
+    out.serial_sum = sumSquares;
+    out.serial_bbox_sum = bboxSumSquares;
+    std::vector<RowExtrema> scratch;
+    find_max_abs_mask_box(residual, w, b, out.serial_search, out.serial_search_i, out.serial_search_j, 1, scratch);
+    return out;
+}
+
+template PassCheck pass_check<float>(const float*, const double*, int, int, const int[4], const int[4], int);
+template PassCheck pass_check<double>(const double*, const double*, int, int, const int[4], const int[4], int);
 
 }  // namespace aspclean_fast
