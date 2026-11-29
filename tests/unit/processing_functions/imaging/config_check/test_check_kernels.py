@@ -95,10 +95,10 @@ INVALID = [
         "implemented yet",
     ),
     (
-        "asp=gpu",
+        "asp=ref1",
         ValueError,
-        "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation 'gpu'; "
-        "its implementations: fast, ref",
+        "kernels='asp=ref1', token 'asp=ref1': 'asp' has no implementation 'ref1'; "
+        "its implementations: fast, gpu, ref",
     ),
     (
         "grid=fast",
@@ -145,10 +145,10 @@ INVALID = [
         "kernels['gpu_min_size'] must be a dict {kernel: int}, not int",
     ),
     (
-        {"gpu_min_size": {"asp": 0}},
+        {"gpu_min_size": {"dft": 0}},
         ValueError,
-        "kernels['gpu_min_size']: kernel 'asp' has no gpu implementation; kernels "
-        "with one: fft, hogbom",
+        "kernels['gpu_min_size']: kernel 'dft' has no gpu implementation; kernels "
+        "with one: asp, fft, hogbom",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},

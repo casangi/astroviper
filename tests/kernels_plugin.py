@@ -173,14 +173,26 @@ MANIFEST = {
     "tests/component/test_single_channel_imaging_consistency.py": _DFT | _HOGBOM_CUBE,
 }
 
+_HISTORY = (
+    "its asp calls record the iteration history (record_iteration_history=True), "
+    "which asp=gpu routes to asp=fast by design: an exact sum of squares at every "
+    "iteration (asp-gpu DESIGN §9; measured under asp=gpu, L5 step 4)"
+)
+
 #: ``{(kernel, impl): {test file: reason}}``: files of ``MANIFEST`` whose calls
-#: all decline that implementation by design (measured under that selection):
+#: all decline that implementation by design (measured under that selection;
+#: ``asp=gpu``: its calls that run no device step are routed to ``asp=fast``):
 #: their calls are parity evidence, so instead of an executed call they need
 #: one call of the implementation that did not raise (on any path, declined
 #: included), which shows that their calls go through the hook. The others
 #: must execute it. ``dft=fast`` has none: the four files whose w != 0 calls
 #: declined it execute them on path B.
-DECLINED_BY_DESIGN = {}
+DECLINED_BY_DESIGN = {
+    ("asp", "gpu"): {
+        f"{_PF}/imaging/test_iteration_history.py": _HISTORY,
+        f"{_PF}/imaging/test_max_cycles_auto.py": _HISTORY,
+    },
+}
 
 
 #: Files of ``MANIFEST`` that ``--kernels-path=parameter`` requires: those
@@ -318,13 +330,15 @@ def _records(trace_dir, since):
 #: executes on the path named after it. A ``dft=fast`` call executes it on
 #: path ``"S"`` or ``"B"``; one that ``declined`` ran the reference behind the
 #: fast entry's checks: parity evidence, not an execution of the fast kernel.
-#: A ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
-#: on the CPU. ``grid=ref1`` reports no path: each of its calls executes it, on
-#: path ``"ref1"``.
+#: A ``hogbom=gpu``, ``fft=gpu`` or ``asp=gpu`` call that was ``routed`` or
+#: ``declined`` ran on the CPU (an ``asp=gpu`` call is ``"gpu"`` only when a
+#: plane ran device steps, INTEGRATION P5). ``grid=ref1`` reports no path:
+#: each of its calls executes it, on path ``"ref1"``.
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
+    ("asp", "gpu"): ("gpu",),
 }
 
 

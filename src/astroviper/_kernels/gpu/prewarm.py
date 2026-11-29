@@ -8,13 +8,16 @@ creates the CUDA context, compiles the kernels (or loads them from CuPy's
 cache, ``CUPY_CACHE_DIR``) of the GPU implementations that it selects (when
 it selects none, every one whose module is available, :func:`prewarm_kernels`)
 and runs them once, within its ``gpu_memory_limit``: each Hogbom entry for
-each image dtype, on a small cube, and each FFT entry for each complex dtype,
-on small planes of even and odd sizes (which loads cuFFT), then prints the
+each image dtype, on a small cube, each FFT entry for each complex dtype, on
+small planes of even and odd sizes (which loads cuFFT), and Asp's
+``clean_cube`` for each image dtype, on a two-plane cube of 64 x 64 that
+cleans in one long Hogbom run on the device (its floor at 0), then prints the
 timings as one JSON line. Without ``--kernels`` every available GPU
 implementation is prewarmed, with no memory limit but CuPy's. Exits with
 status 1 and the reason on standard error when the GPU cannot run them (an
-invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, a compile error,
-a plane that does not fit in the device memory that is free and allowed).
+invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, asp=gpu's host
+module not built, a compile error, a failed self-test, a plane that does not
+fit in the device memory that is free and allowed).
 :func:`prewarm` does the same in the calling process, which then pays none of it at its first
 call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``
 with ``--preload-argv --kernels KERNELS``, or Dask's configuration keys
@@ -37,12 +40,13 @@ from astroviper._kernels._switch import (
     memory_limit,
     parse_kernels,
 )
-from astroviper._kernels.gpu import _runtime, fft, hogbom
+from astroviper._kernels.gpu import _runtime, aspclean, fft, hogbom
 
 #: The GPU implementation of each kernel that has one. Each imports with
 #: neither CuPy nor a fast module; one that needs a compiled extension says
-#: whether it is there with ``available()`` (hogbom's and fft's need none).
-MODULES = {"hogbom": hogbom, "fft": fft}
+#: whether it is there with ``available()`` (hogbom's and fft's need none;
+#: asp's needs ``_aspclean_dev_ext``).
+MODULES = {"hogbom": hogbom, "fft": fft, "asp": aspclean}
 
 
 def prewarm_kernels(kernels=None):
@@ -85,6 +89,30 @@ def _cube(dtype):
     }
 
 
+def _asp_cube(dtype):
+    """A 2-plane cube of 64 x 64 with one PSF plane (two slots share it), as
+    keyword arguments of Asp's ``clean_cube``: a point source in each plane,
+    with ``asp_fused_threshold`` above the peak, so that each plane cleans in
+    one Hogbom run, on the device from its second point update."""
+    n = 64
+    y = np.arange(n)[:, None] - n // 2
+    x = np.arange(n)[None, :] - n // 2
+    psf = np.exp(-0.5 * (x**2 + y**2) / 4.0)
+    residual = np.stack(
+        [np.roll(psf, (3, -5), (0, 1)), 0.5 * np.roll(psf, (-6, 4), (0, 1))]
+    )
+    return {
+        "residual": np.ascontiguousarray(residual[None, None], dtype),
+        "psf": np.ascontiguousarray(psf[None, None, None], dtype),
+        "model": np.zeros((1, 1, 2, n, n), dtype),
+        "threshold_per_cycle": np.zeros((1, 1, 2)),
+        "max_iter_per_cycle_updated": np.full((1, 1, 2), 20, np.intc),
+        "gain": 0.2,
+        "asp_fused_threshold": 2.0,  # the peak is 1
+        "processing_function_threads": 2,
+    }
+
+
 def _bound(call, kernel, entry):
     """``call``, the prewarm's call of ``entry`` as the GPU module bound it,
     or ``RuntimeError`` when the module declined it (None)."""
@@ -123,6 +151,10 @@ def prewarm(kernels=None):
                     call = fft._bind(entry, reference, args, kwargs)
                     # _DoesNotFit: a RuntimeError
                     fft._run(_bound(call, "fft", entry), limit=limit)
+    if "asp" in kernels:
+        for dtype in (np.float32, np.float64):
+            # RuntimeError unless on the GPU
+            aspclean._prewarm(_asp_cube(dtype), limit=limit)
     t2 = time.perf_counter()
     return {
         "kernels": kernels,

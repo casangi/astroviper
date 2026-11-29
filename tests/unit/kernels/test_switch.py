@@ -103,7 +103,7 @@ def test_registry_holds_the_reference_pairs():
     assert {k: set(v) for k, v in _switch._REGISTRY.items()} == {
         "dft": {"ref", "fast"},
         "hogbom": {"ref", "fast", "gpu"},
-        "asp": {"ref", "fast"},
+        "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
         "grid": {"ref", "ref1"},
         "weights": {"ref"},
@@ -179,8 +179,8 @@ def test_impl_rejects_unhooked_entries_and_unregistered_pairs():
     message = "is not an entry of kernel .hogbom.; its entries: clean_cube, clean_cube_"
     with pytest.raises(ValueError, match=message):
         impl("hogbom", "clean", "ref")
-    with pytest.raises(ValueError, match="has no implementation 'gpu'"):
-        impl("asp", "clean", "gpu")
+    with pytest.raises(ValueError, match="has no implementation 'ref1'"):
+        impl("asp", "clean", "ref1")
 
 
 def test_trace_lines(monkeypatch, tmp_path):
@@ -404,10 +404,10 @@ def test_check_command(run_python):
     assert last == (
         f"kernels={ALL_REF!r}: asp=ref, dft=ref, fft=ref, grid=ref, hogbom=ref, weights=ref"
     )
-    done = run_python("-m", "astroviper._kernels", "--check", "asp=gpu", check=False)
+    done = run_python("-m", "astroviper._kernels", "--check", "asp=ref1", check=False)
     assert done.returncode == 1
     assert "kernels check failed: " in done.stderr
-    assert "'asp' has no implementation 'gpu'" in done.stderr
+    assert "'asp' has no implementation 'ref1'" in done.stderr
     done = run_python("-m", "astroviper._kernels", "--check", check=False)
     assert done.returncode == 2  # argparse: --check takes a value
     assert "--check: expected one argument" in done.stderr
@@ -517,10 +517,10 @@ INVALID_VALUES = [
         for kernel in RESERVED
     ],
     (
-        "asp=gpu",
+        "asp=ref1",
         ValueError,
-        "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation 'gpu'; "
-        "its implementations: fast, ref",
+        "kernels='asp=ref1', token 'asp=ref1': 'asp' has no implementation 'ref1'; "
+        "its implementations: fast, gpu, ref",
     ),
     (
         "fft=fast",
@@ -590,9 +590,9 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: fft, hogbom",
+            "kernels with one: asp, fft, hogbom",
         )
-        for kernel in ("asp", "dft", "hogbum")
+        for kernel in ("dft", "hogbum")
     ],
     (
         {"gpu_min_size": {"hogbom": -1}},
@@ -676,8 +676,11 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
     [
         ("ref", "ref ref ref ref ref ref"),
         ("fast", "fast fast fast ref ref ref"),
-        ("gpu", "ref gpu ref gpu ref ref"),
-        ("gpu,fft=ref", "ref gpu ref ref ref ref"),
+        ("gpu", "ref gpu gpu gpu ref ref"),
+        ("gpu,fft=ref", "ref gpu gpu ref ref ref"),
+        ("asp=gpu", "ref ref gpu ref ref ref"),
+        ("fast,asp=gpu", "fast fast gpu ref ref ref"),
+        ("gpu,asp=fast", "ref gpu fast gpu ref ref"),
         ("fast,hogbom=gpu", "fast gpu fast ref ref ref"),
         ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu ref ref"),
         ("dft=fast", "fast ref ref ref ref ref"),
@@ -689,7 +692,7 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
         ("ref1", "ref ref ref ref ref1 ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref"),
         ("fast,grid=ref1", "fast fast fast ref ref1 ref"),
-        ("gpu,grid=ref1", "ref gpu ref gpu ref1 ref"),
+        ("gpu,grid=ref1", "ref gpu gpu gpu ref1 ref"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
         ("weights=ref", "ref ref ref ref ref ref"),
     ],
@@ -1125,7 +1128,10 @@ def test_check_command_of_a_value(fresh, tmp_path, capsys):
     )
     assert trace.is_dir()
     for value, reason in [
-        ("asp=gpu", "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation"),
+        (
+            "asp=ref1",
+            "kernels='asp=ref1', token 'asp=ref1': 'asp' has no implementation",
+        ),
         ('{"selection": "ref", "trce": 1}', "kernels: unknown key 'trce'"),
         ('{"selection"', "not a JSON object"),
         ('{"trace": 5}', "kernels['trace'] must be None or a str, not int"),

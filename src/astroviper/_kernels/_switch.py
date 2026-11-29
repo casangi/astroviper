@@ -66,6 +66,7 @@ _REGISTRY = {
     "asp": {
         "ref": f"{_IMAGING}.deconvolvers.aspclean._aspclean_ext",
         "fast": "astroviper._kernels.fast.aspclean",
+        "gpu": "astroviper._kernels.gpu.aspclean",
     },
     "fft": {
         "ref": f"{_IMAGING}.fft_normalize_anti_alias_gridder",
@@ -86,6 +87,7 @@ _REGISTRY = {
 GPU_MIN_SIZE_UNITS = {
     "hogbom": "pixels a plane searches",
     "fft": "pixels per plane",
+    "asp": "pixels per plane",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")

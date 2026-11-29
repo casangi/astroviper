@@ -125,6 +125,28 @@ def tiny_fft(kernels=None):
 """
 
 
+#: Source of ``tiny_asp(kernels=None)``: one small ``aspclean.clean`` call
+#: through the shim (or through ``resolve``, as ``tiny_hogbom``), on a 32 x 32
+#: plane (below asp=gpu's default floor).
+TINY_ASP = """
+def tiny_asp(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.deconvolvers import aspclean
+
+    clean = aspclean.clean
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        clean = resolve(kernels, "asp", "clean")
+    n = 32
+    y, x = np.mgrid[0:n, 0:n] - n // 2
+    psf = np.exp(-0.5 * (x**2 + y**2) / 2.0)
+    residual = np.roll(psf, (2, -3), (0, 1))
+    return clean(residual, psf, np.zeros_like(residual), max_iter_per_cycle_updated=5)
+"""
+
+
 #: Source of ``tiny_grid(kernels=None)``: one call of each gridder entry
 #: through the shim (or through ``resolve``, as ``tiny_hogbom``), of one sample
 #: at the centre of a 16 x 16 grid.

@@ -74,7 +74,13 @@ FAST_MODULES = [
     "_kernels/fast/hogbom/_hogbom_fast_ext",
 ]
 #: The fast-kernel modules with no AVX2 unit (no AVX2 code at all).
-BASELINE_FAST_MODULES = ["_kernels/fast/aspclean/_aspclean_fast_ext"]
+BASELINE_FAST_MODULES = [
+    "_kernels/fast/aspclean/_aspclean_fast_ext",
+    "_kernels/fast/aspclean/_aspclean_dev_ext",
+]
+#: Modules built again from another fast module's sources, with other code and
+#: class layouts under the same names: they export their ``PyInit_*`` alone.
+SECOND_BUILD_MODULES = ["_kernels/fast/aspclean/_aspclean_dev_ext"]
 
 #: FMA3 (vfmadd231pd, vfnmsub132ss, vfmaddsub213ps, ...) and FMA4 mnemonics.
 FMA = re.compile(r"\bvfn?m(?:add|sub|addsub|subadd)\w*")
@@ -219,6 +225,27 @@ def test_reference_module_has_no_fma_and_no_wide_registers(relative):
 )
 def test_baseline_fast_module_has_no_fma_and_no_wide_registers(relative):
     _assert_baseline_code(relative)
+
+
+@pytest.mark.skipif(NM is None, reason="nm (binutils) is not installed")
+@pytest.mark.parametrize(
+    "relative", SECOND_BUILD_MODULES, ids=lambda r: r.split("/")[-1]
+)
+def test_second_build_exports_only_its_init(relative):
+    """asp=gpu's host module and the fast Asp module define the same names
+    (template instantiations, libstdc++'s public std::thread state types)
+    from one source with ``ASP_DEVICE`` on and off. Hidden visibility leaves
+    such names public, so the second build's dynamic symbol table must define
+    ``PyInit_<module>`` alone (its linker version script), and no definition
+    of one module can bind to a call of the other, however they are loaded."""
+    listing = subprocess.run(
+        [NM, "-D", "--defined-only", str(_module_file(relative))],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    names = [line.split()[-1] for line in listing.stdout.splitlines() if line.strip()]
+    assert names == ["PyInit_" + relative.rpartition("/")[2]]
 
 
 @pytest.mark.parametrize("relative", FAST_MODULES, ids=lambda r: r.split("/")[-1])
