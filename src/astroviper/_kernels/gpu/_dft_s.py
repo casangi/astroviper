@@ -251,7 +251,14 @@ def plan(fast, call, plan, options):
     ``(reason, None)``: the reason that the CPU runs the call, ``"layout"``
     (``_analyse`` gives no layout, which cannot follow decide()'s S: both
     run the same analysis) or ``"fill"`` (with ``gpu_min_size`` > 0, fewer
-    multiply-adds than :data:`_MIN_SECONDS` of the CPU's threads)."""
+    multiply-adds than :data:`_MIN_SECONDS` of the CPU's threads: first by
+    :func:`_shape_mac`, with no plane analysed, then by the planes')."""
+    least = None
+    if options.min_size:
+        threads = min(plan.threads, os.cpu_count() or 1)
+        least = _MIN_SECONDS * _CPU_MAC_RATE * threads
+        if _shape_mac(call, plan) < least:
+            return FILL, None  # as the planes' would: decide()'s S implies a layout
     m_chan = call.model.shape[1]
     used = plan.used.reshape(-1)
     time_of_row = np.repeat(call.time_map, call.uvw.shape[1])
@@ -295,11 +302,20 @@ def plan(fast, call, plan, options):
                 analyse_s,
             )
         )
-    if options.min_size:
-        threads = min(plan.threads, os.cpu_count() or 1)
-        if sum(q.mac for q in planes) < _MIN_SECONDS * _CPU_MAC_RATE * threads:
-            return FILL, None
+    if least is not None and sum(q.mac for q in planes) < least:
+        return FILL, None
     return None, tuple(planes)
+
+
+def _shape_mac(call, plan):
+    """The multiply-adds of path S that a call cannot exceed, from its shapes
+    alone: per sample 2 C R F, with at most C components (each part, real or
+    imaginary, of each referenced model polarization: ``_analyse``'s
+    candidates), R kept image rows (of n_l) and F folded columns (of n_m)."""
+    n_l, n_m = call.model.shape[3:]
+    parts = 2 if call.model.dtype.kind == "c" else 1
+    components = parts * int(np.unique(call.pol_map).size)
+    return 2 * plan.total * components * n_l * n_m
 
 
 def scaled(call, rows_k, chans_k):

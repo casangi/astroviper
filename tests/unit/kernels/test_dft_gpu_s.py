@@ -166,6 +166,11 @@ run on it.
     rate, keyed by the call's kind. dft=fast's bytes in every call.
 34. ``_dft_s.plan`` keeps one array of used rows per model time, read only,
     which the time's planes share.
+35. The fill rule tests the shapes' bound of the multiply-adds first: over
+    path S's route cases, at fill bounds about the call's multiply-adds and
+    the bound, the route of the rule on the analysed planes, with no
+    analysis where the bound is below the fill bound; a fill-routed call
+    through ``gpu.bind`` analyses no plane.
 """
 
 import functools
@@ -173,6 +178,7 @@ import importlib
 import importlib.resources
 import itertools
 import json
+import os
 import re
 import threading
 import tracemalloc
@@ -2917,3 +2923,66 @@ def test_the_planes_of_a_model_time_share_its_rows(name):
     for a_time, rows in by_time.items():
         want = np.flatnonzero(used & (time_of_row == a_time))
         np.testing.assert_array_equal(rows[0], want)
+
+
+# ---------------------------------------------------------------------------------------------- 35. the fill bound
+def _counting(seen):
+    """The fast extension, its ``_analyse`` calls counted in ``seen``."""
+
+    def analyse(*args, **kwargs):
+        seen.append(1)
+        return ext._analyse(*args, **kwargs)
+
+    return _fast_with(_analyse=analyse)
+
+
+def _shapes_mac(call, plan):
+    """The multiply-adds of path S that no plane of the call can exceed,
+    from its shapes: per sample 2 C R F, C at most the parts (2 for a complex
+    model, else 1) of the referenced model polarizations, R <= n_l, F <=
+    n_m."""
+    parts = 2 if call.model.dtype.kind == "c" else 1
+    components = parts * np.unique(call.pol_map).size
+    return 2 * plan.total * components * call.model.shape[3] * call.model.shape[4]
+
+
+@pytest.mark.parametrize("name", S_PLAN_CASES)
+def test_the_fill_rule_tests_its_shape_bound_first(monkeypatch, name):
+    """Review r1's R4: ``_dft_s.plan`` tests the fill rule on the shapes' bound
+    of the multiply-adds before it analyses a plane, so that a call whose
+    bound is below the fill bound is routed ``"fill"`` with no analysis (as
+    every analysis would give it: decide()'s S implies a layout for every
+    plane); otherwise it analyses as before. Over the route cases of tests 2
+    and 3 (path S's), at fill bounds one below the call's multiply-adds, at
+    them, one above them, at the shapes' bound and one above it: the route
+    of the rule on the analysed planes, with no analysis exactly where the
+    shapes' bound is below the fill bound."""
+    args, kwargs = _s_make(name)()
+    call, plan, planes = _plan(args, kwargs)
+    mac, bound = sum(q.mac for q in planes), _shapes_mac(call, plan)
+    assert _dft_s._shape_mac(call, plan) == bound >= mac
+    threads = min(plan.threads, os.cpu_count() or 1)
+    options = gpu._options(1, None, "auto", "auto", "best", None)
+    monkeypatch.setattr(_dft_s, "_MIN_SECONDS", 1.0)
+    for least in sorted({max(mac - 1, 1), mac, mac + 1, bound, bound + 1}):
+        monkeypatch.setattr(_dft_s, "_CPU_MAC_RATE", least / threads)
+        fill = _dft_s._MIN_SECONDS * _dft_s._CPU_MAC_RATE * threads  # the rule's bound
+        seen = []
+        reason, got = _dft_s.plan(_counting(seen), call, plan, options)
+        assert reason == ("fill" if mac < fill else None), least
+        assert len(seen) == (0 if bound < fill else len(planes)), least
+        if reason is None:
+            assert [q.mac for q in got] == [q.mac for q in planes]
+
+
+def test_a_fill_routed_call_analyses_no_plane(monkeypatch, twin, reports):
+    """Through ``gpu.bind`` (``gpu_min_size=1``, the defaults' rates): the
+    invariance call is routed ``"fill"`` without one ``_analyse`` (decide()
+    and dft_predict analyse it, as at dft=fast), dft=fast's bytes."""
+    seen = []
+    fast = _counting(seen)
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: fast)
+    make = _s_make("invariance")
+    route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=1), make, reports)
+    assert route == _routed("fill") and outcome == _fast(make) and seen == []
+    assert twin.executors == []
