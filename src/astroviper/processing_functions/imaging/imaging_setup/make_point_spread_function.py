@@ -4,8 +4,10 @@ This module also owns the UV-sampling gridders (``add_uv_sampling_grid_*``) that
 build the PSF numerator: gridding the imaging weights onto the UV plane *is* the
 first step of forming the point spread function.
 
-The continuum functions mirror the cube-imaging PSF path, but grid a stack of Taylor-weighted
-UV-sampling functions.  For ``n_taylor_terms`` sky-model Taylor coefficients, the MT-MFS
+The MFS functions ``add_uv_sampling_grid_continuum_single_field`` and
+``make_point_spread_function_continuum_single_field`` mirror the cube-imaging PSF
+path, but grid a stack of Taylor-weighted UV-sampling functions.  For
+``n_taylor_terms`` sky-model Taylor coefficients, the MT-MFS
 normal equations require ``2 * n_taylor_terms - 1`` PSF/Hessian Taylor orders.
 
 For a channel frequency ``nu`` and a shared reference frequency ``nu0``,
