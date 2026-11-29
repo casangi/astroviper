@@ -137,7 +137,9 @@ run on it.
     and 0, every ``_cpu_isa``, at ``gpu_min_size=0`` and at the default
     floor. A keyword of the fast extension's options (``isa``, ``_core``,
     ``_engine``, ``_keep``, ``_decision``) is declined (``"arguments"``), the
-    reference's TypeError, as dft=fast does.
+    reference's TypeError, as dft=fast does: at ``gpu_min_size=0``, at the
+    default floor (the decline before the floor's route) and without the
+    fast extension.
 27. One count: a CPU route after ``decide()`` (engine O, an O and an R
     plane, B and S routed by the fill rule) gives the extension's
     ``dft_predict`` the decision that ``decide(..., _keep=True)`` kept, one
@@ -2545,12 +2547,18 @@ def test_c1_on_every_engine_o_case(monkeypatch, reports, name, threads, cpu_isa)
         assert outcome == _fast(make)
 
 
+@pytest.mark.parametrize("binding", ("gpu_min_size_0", "default_floor", "no_fast"))
 @pytest.mark.parametrize("keyword", ("isa", "_core", "_engine", "_keep", "_decision"))
 @pytest.mark.parametrize("name", ("router-o_plane", "S-invariance"))
-def test_a_keyword_of_the_fast_options_is_declined(reports, name, keyword):
+def test_a_keyword_of_the_fast_options_is_declined(
+    monkeypatch, reports, name, keyword, binding
+):
     """A keyword of the fast extension's options is not the reference's:
     the call is declined (``"arguments"``), the reference raises its
-    TypeError, and dft=fast does the same (its bytes and exception)."""
+    TypeError, and dft=fast does the same (its bytes and exception); at
+    ``gpu_min_size=0``, at the default floor (below it: the floor's route
+    would hand the keyword to the extension's dft_predict, so the decline
+    must come first, review r1's H1) and without the fast extension."""
     value = {"isa": "best", "_core": "auto", "_engine": "auto", "_keep": False}
     base = O_CASES.get(name) or fc.DECIDE_CASES[name][0]
 
@@ -2558,7 +2566,13 @@ def test_a_keyword_of_the_fast_options_is_declined(reports, name, keyword):
         args, kwargs = base()
         return args, kwargs | {keyword: value.get(keyword)}
 
-    route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
+    function = gpu.bind("dft_predict", gpu_min_size=0)
+    if binding == "default_floor":
+        function = gpu.dft_predict
+        assert gpu._shape_bound(*base()) < gpu.DEFAULT_MIN_SIZE
+    if binding == "no_fast":
+        monkeypatch.setattr(gpu, "_fast_ext", lambda: None)
+    route, outcome = _route(function, make, reports)
     assert route == ("declined", {"reason": "arguments"})
     assert outcome == _fast(make) and outcome[1][0] is TypeError
 
