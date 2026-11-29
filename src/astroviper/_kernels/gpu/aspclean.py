@@ -47,8 +47,9 @@ driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
     its search of the scales reads them.
 
 and the passes on the residual, which run on the residual's device copy in the
-slot (uploaded when that copy is stale; the PSF and the box mask go up with it
-at the plane's first entry):
+slot (uploaded when that copy is stale; the PSF goes up at the plane's first
+device step and the box mask at its first device step or measure, so that a
+plane whose passes only read the residual moves neither):
 
 ``"noise"``
     The noise samples of the residual's convolutions with the initial scales
