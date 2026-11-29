@@ -1628,10 +1628,13 @@ private:
 #if ASP_DEVICE
         if (dev_ && dev_->on_device()) return devicePeakResidualMasked();
 #endif
+        // The reference's serial loop. Its two running sums are kept in locals and stored at the end: the same
+        // additions in the same order, but held in registers (as members they may alias the residual's items
+        // when T is double, and each addition would go through memory).
         double minVal = 0.0;
         double maxVal = 0.0;
-        sumSquares_ = 0.0;
-        bboxSumSquares_ = 0.0;
+        double sumSquares = 0.0;
+        double bboxSumSquares = 0.0;
         const Box& box = initScaleMaskBoxes_[0];
         for (int j = blc1_; j <= trc1_; ++j) {
             const bool inRows = (j >= box.j0 && j <= box.j1);
@@ -1639,15 +1642,17 @@ private:
             const double* mrow = initScaleMasks_[0].d.data() + static_cast<std::size_t>(j) * nx_;
             for (int i = blc0_; i <= trc0_; ++i) {
                 const double d = static_cast<double>(drow[i]);
-                bboxSumSquares_ += d * d;
+                bboxSumSquares += d * d;
                 if (inRows && i >= box.i0 && i <= box.i1) {
                     const double v = d * mrow[i];
-                    sumSquares_ += v * v;
+                    sumSquares += v * v;
                     if (v > maxVal) maxVal = v;
                     if (v < minVal) minVal = v;
                 }
             }
         }
+        sumSquares_ = sumSquares;
+        bboxSumSquares_ = bboxSumSquares;
         peakSigned_ = std::fabs(maxVal) >= std::fabs(minVal) ? maxVal : minVal;
 #if ASP_DEVICE
         sumSquaresErr_ = 0.0;  // the serial sums above are the reference's
