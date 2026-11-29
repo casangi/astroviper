@@ -1,14 +1,14 @@
 """T10 (asp-gpu DESIGN §11): asp=gpu in a Dask worker.
 
-A driver in a subprocess, with ``ASTROVIPER_KERNELS=asp=ref`` and the trace,
-starts a ``LocalCluster`` of one spawned worker process (``processes=True``,
-multiprocessing method ``spawn``: CUDA does not survive a fork) with 2 threads,
-and one with 6; the cluster's ``env`` gives the worker ``asp=gpu`` with the
-floor at 0. The worker runs node tasks: each gets an image dataset made in the
-driver (two channels of a point sky under a Gaussian PSF, a disk mask; the
-fused threshold above the peak makes the Hogbom runs long) and runs
-``deconvolve(algorithm="asp")`` on it, the production path to
-``aspclean.clean_cube``, in place. Dask rebuilds the arrays it ships as views
+A driver in a subprocess starts a ``LocalCluster`` of one spawned worker
+process (``processes=True``, multiprocessing method ``spawn``: CUDA does not
+survive a fork) with 2 threads, and one with 6. The worker runs node tasks:
+each gets an image dataset made in the driver (two channels of a point sky
+under a Gaussian PSF, a disk mask; the fused threshold above the peak makes
+the Hogbom runs long) and runs ``deconvolve(algorithm="asp")`` on it, the
+production path to ``aspclean.clean_cube``, in place, with ``kernels`` asp=gpu
+with the floor at 0 and the trace; the driver's own runs take asp=ref and the
+trace (both values in the driver's arguments). Dask rebuilds the arrays it ships as views
 of the frames it received, so the PSF and the mask may arrive misaligned (they
 are read in place; the residual, which the task writes, is copied first).
 
@@ -27,10 +27,10 @@ alignment each array arrived with is recorded per task, for a failure's
 message. Without CuPy or a CUDA device the test skips.
 
 The driver runs with one BLAS thread, as Dask's nanny starts its workers
-(``distributed.nanny.pre-spawn-environ``): ``deconvolve``'s residual
-statistics sum squares with ``np.dot``, whose last bit depends on the BLAS
-thread count (``rms_in_mask`` one ulp apart otherwise, with the residual and
-the model the same bits).
+(``distributed.nanny.pre-spawn-environ``, whose BLAS settings the driver
+reports): ``deconvolve``'s residual statistics sum squares with ``np.dot``,
+whose last bit depends on the BLAS thread count (``rms_in_mask`` one ulp apart
+otherwise, with the residual and the model the same bits).
 """
 
 import json
@@ -65,7 +65,8 @@ from distributed import Client, LocalCluster
 
 from astroviper.processing_functions.imaging.deconvolution import deconvolve
 
-THREADS = int(sys.argv[1])
+THREADS, WORK = int(sys.argv[1]), sys.argv[2]
+REFERENCE, GPU = json.loads(sys.argv[3]), json.loads(sys.argv[4])  # the driver's, the worker's kernels
 N, CHANNELS = 192, 2
 
 
@@ -103,7 +104,7 @@ def dataset(seed):
     return xds, params
 
 
-def node_task(xds, params, threads):
+def node_task(xds, params, threads, kernels):
     # The node task of a worker: the model update of its dataset, in place.
     import os
     import threading
@@ -115,7 +116,7 @@ def node_task(xds, params, threads):
     xds["RESIDUAL"] = xds["RESIDUAL"].copy(deep=True)  # written in place: a writeable copy of what Dask delivered
     t0 = time.time()
     imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params,
-                              processing_function_threads=threads)
+                              processing_function_threads=threads, kernels=kernels)
     return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values,
             "imaging": imaging_dict.data, "aligned": aligned, "pid": os.getpid(),
             "thread": threading.get_ident(), "t_start": t0, "t_end": time.time()}
@@ -137,7 +138,8 @@ def same(a, b):
 
 def expected(seed, threads):
     xds, params = dataset(seed)
-    imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params, processing_function_threads=threads)
+    imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params, processing_function_threads=threads,
+                              kernels=REFERENCE)
     return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values, "imaging": imaging_dict.data}
 
 
@@ -148,27 +150,25 @@ def check(got, want):
 
 
 dask.config.set({"distributed.worker.multiprocessing-method": "spawn"})
-work = os.environ["WORK_DIR"]
 cluster = LocalCluster(
     n_workers=1, threads_per_worker=THREADS, processes=True, dashboard_address=None,
-    local_directory=os.path.join(work, "dask"), memory_limit="4GiB",
-    env={"ASTROVIPER_KERNELS": "asp=gpu", "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS": "0"},
+    local_directory=os.path.join(WORK, "dask"), memory_limit="4GiB",
 )
 client = Client(cluster)
 try:
     (address,) = client.scheduler_info()["workers"]
     submit = dict(workers=[address], allow_other_workers=False, pure=False)
-    worker_env = client.run(lambda: {k: os.environ.get(k) for k in (
-        "ASTROVIPER_KERNELS", "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS",
-        "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")})
-    alone = check(client.submit(node_task, *dataset(0), THREADS, **submit).result(), expected(0, THREADS))
-    futures = [client.submit(node_task, *dataset(seed), 1, **submit) for seed in range(1, THREADS + 1)]
+    # the BLAS settings the nanny gives the worker's process at its start
+    worker_blas = client.run(lambda: {k: str(v) for k, v in dask.config.get(
+        "distributed.nanny.pre-spawn-environ").items() if k.endswith("_NUM_THREADS")})
+    alone = check(client.submit(node_task, *dataset(0), THREADS, GPU, **submit).result(), expected(0, THREADS))
+    futures = [client.submit(node_task, *dataset(seed), 1, GPU, **submit) for seed in range(1, THREADS + 1)]
     together = [check(f.result(), expected(seed, 1)) for seed, f in zip(range(1, THREADS + 1), futures)]
 finally:
     client.close()
     cluster.close()
 print("RESULT", json.dumps({"driver": os.getpid(), "alone": alone, "together": together,
-                           "worker_env": list(worker_env.values()),
+                           "worker_blas": list(worker_blas.values()),
                            "method": dask.config.get("distributed.worker.multiprocessing-method")}))
 """
 
@@ -188,25 +188,21 @@ def test_a_node_task_in_a_spawned_worker_is_the_reference(
     """T10 at one worker of ``threads`` threads: bitwise asp=ref, path "gpu"
     for the lone task and "gpu" or "device_busy" for the concurrent ones."""
     trace = tmp_path / "trace"
+    reference = {"selection": "asp=ref", "trace": str(trace)}
+    gpu = {"selection": "asp=gpu", "gpu_min_size": {"asp": 0}, "trace": str(trace)}
     out = run_python(
         "-c",
         DRIVER,
         str(threads),
-        ASTROVIPER_KERNELS="asp=ref",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        WORK_DIR=str(tmp_path),
+        str(tmp_path),
+        json.dumps(reference),
+        json.dumps(gpu),
         timeout=600,
         **ONE_BLAS_THREAD,
     )
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["method"] == "spawn"
-    assert result["worker_env"] == [
-        {
-            "ASTROVIPER_KERNELS": "asp=gpu",
-            "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS": "0",
-            **ONE_BLAS_THREAD,
-        }
-    ]
+    assert result["worker_blas"] == [ONE_BLAS_THREAD]
     tasks = [result["alone"], *result["together"]]
     assert len(tasks) == threads + 1
     assert all(t["bitwise"] for t in tasks), tasks

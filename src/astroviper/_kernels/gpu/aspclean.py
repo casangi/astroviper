@@ -1,5 +1,5 @@
 """
-GPU Asp (Coral) model update, ``ASTROVIPER_KERNELS=asp=gpu`` (stage 1): the
+GPU Asp (Coral) model update, ``kernels="asp=gpu"`` (stage 1): the
 Hogbom-mode iterations of the fast Asp model update (``asp=fast``) run on the
 GPU, bit for bit the reference (``deconvolvers.aspclean``).
 
@@ -33,8 +33,8 @@ while another holds it runs on the CPU, ``reason="device_busy"``). It gives
 the host module a device table (:class:`Table`): W slots, W = the planes a
 call cleans at once that may use the device (one for ``clean``; for
 ``clean_cube`` its workers, min(processing_function_threads, planes), and no
-more than the planes that have at least the floor of pixels, a budget and a
-search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
+more than the planes that have at least ``gpu_min_size`` pixels, a budget and
+a search box), each of D1 = b N + 8 N + nb + 48 bh + 64 bytes of CuPy's pool
 (:func:`slot_sizes`; one PSF buffer for all when the planes share one PSF
 plane), cut to what fits, a stream each. A plane takes a free slot at its
 first write (with its replay snapshot, 2 b N bytes of host memory) and
@@ -61,7 +61,7 @@ Each call takes one path, reported to the kernel switch for its trace line:
         read an exact sum of squares at every iteration or at the end of each
         Hogbom run, and a negative ``asp_fused_threshold`` has no Hogbom runs.
     ``"min_pixels"``
-        The planes have fewer pixels than the floor.
+        The planes have fewer pixels than ``gpu_min_size``.
     ``"no_device_run"``
         No plane has a budget and a search region; or the call had a device
         table, but no plane reached a Hogbom run's second point update
@@ -78,8 +78,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
     ``"self_test"``
         The first-call self-test of the dtype failed (logged once).
     ``"no_slot"``
-        Not one slot fits in the device memory that is free and allowed, even
-        after ``_runtime.Device.reclaim`` (logged once).
+        Not one slot fits in the device memory that is free and allowed
+        (``gpu_memory_limit``), even after ``_runtime.Device.reclaim`` (logged
+        once).
 ``"declined"``
     The reference ran it, by the fast module's decline rule (a value that is
     not finite or of magnitude 2^64 or more in the PSF, the model or the
@@ -100,9 +101,8 @@ takes before the device is needed) raises, before it writes anything:
 ``RuntimeError`` when CuPy, NVRTC and the CUDA headers, or a CUDA device are
 missing, when the process was forked after its parent had opened the device,
 when the CUDA driver is not loaded or the kernels do not compile;
-``ValueError`` for an invalid ``CUPY_GPU_MEMORY_LIMIT``, as ``hogbom=gpu``
-(an invalid floor raises it at every call); ``ImportError`` when
-``_aspclean_dev_ext`` is not built. A
+``ImportError`` when ``_aspclean_dev_ext`` is not built. An invalid option
+raises ``TypeError`` or ``ValueError`` from :func:`bind`. A
 device failure during a call (a CUDA call that fails) replays that plane on
 the CPU from its snapshot, the call's later planes stay on the host and the
 call completes with the reference's bits; a warning is logged once, and the
@@ -123,11 +123,15 @@ at the first call that needs it (``ImportError`` when it is not built, as
 ``asp=fast``'s module; :func:`available` says whether it is, without
 importing it).
 
-``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS``
-    Planes of fewer pixels stay on the CPU (default :data:`DEFAULT_MIN_PIXELS`;
-    0 lets every plane use the GPU).
+The options are those of :func:`bind`, which ``kernels`` gives
+(``kernels["gpu_min_size"]["asp"]``, ``kernels["gpu_memory_limit"]``):
+``gpu_min_size``, the pixels of a plane below which a call runs with
+``asp=fast`` (default :data:`DEFAULT_MIN_SIZE`; 0 lets every plane use the
+GPU), and ``gpu_memory_limit``. ``_force``, for tests only, forces the
+fallbacks of the device mode (``include/asp_device.hpp``'s ``TestKnobs``).
 """
 
+import functools
 import importlib
 import importlib.machinery
 import importlib.util
@@ -139,26 +143,24 @@ from typing import NamedTuple
 
 import numpy as np
 
-from astroviper._kernels import _knobs
 from astroviper._kernels._switch import impl, report_path
 from astroviper._kernels.gpu import _runtime
 from astroviper._kernels.gpu.hogbom import _bool, _float, _int
 
 __all__ = [
     "DECLINED",
-    "DEFAULT_MIN_PIXELS",
+    "DEFAULT_MIN_SIZE",
     "DEV_MODULE",
     "GPU",
-    "MIN_PIXELS_ENV",
     "ROUTED",
     "Kernels",
     "Table",
     "available",
+    "bind",
     "check_environment",
     "clean",
     "clean_cube",
     "kernels",
-    "min_pixels",
     "prepare",
     "require_device",
     "self_test",
@@ -184,12 +186,12 @@ DEVICE_FAILED, FP_STATE = "device_failed", "fp_state"
 
 #: The host module of asp=gpu.
 DEV_MODULE = "astroviper._kernels.fast.aspclean._aspclean_dev_ext"
-#: Planes of fewer pixels stay on the CPU (``_knobs.GPU_FLOORS["asp"]``).
-MIN_PIXELS_ENV = _knobs.GPU_FLOORS["asp"]
-#: The default floor, 128 x 128 pixels: the smallest of the central cuts of the
-#: Cygnus A plane (128^2 to 2048^2) measured, on every one of which asp=gpu was
-#: faster than asp=fast (x1.2 at 128^2, x6.5 at 512^2; DESIGN §9 estimated 512^2).
-DEFAULT_MIN_PIXELS = 128 * 128
+#: The default of ``gpu_min_size``, in pixels per plane (calls whose planes have
+#: fewer run on the CPU): 128 x 128 pixels, the smallest of the central cuts of
+#: the Cygnus A plane (128^2 to 2048^2) measured, on every one of which asp=gpu
+#: was faster than asp=fast (x1.2 at 128^2, x6.5 at 512^2; DESIGN §9 estimated
+#: 512^2).
+DEFAULT_MIN_SIZE = 128 * 128
 #: The kernel source (``cuda/asp_exact.cu``) and its prelude.
 SOURCE, PRELUDE = "asp_exact", "exact_fp.cuh"
 _FLOATS = {np.dtype(np.float32): "float", np.dtype(np.float64): "double"}
@@ -232,19 +234,10 @@ def dev():
         ) from e
 
 
-def min_pixels():
-    """``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS``: planes of fewer pixels stay on
-    the CPU (default :data:`DEFAULT_MIN_PIXELS`; ``ValueError`` for anything
-    but a count >= 0)."""
-    return _knobs.floor("asp", DEFAULT_MIN_PIXELS, "pixel")
-
-
 def check_environment():
     """The checks of ``python -m astroviper._kernels --check``, which touch no
-    device: the floor and ``CUPY_GPU_MEMORY_LIMIT`` (``ValueError``), CuPy with
-    NVRTC and the CUDA headers (``RuntimeError``), and the host module
-    (``ImportError`` when it is not built)."""
-    min_pixels()
+    device: CuPy with NVRTC and the CUDA headers (``RuntimeError``), and the
+    host module (``ImportError`` when it is not built)."""
     _runtime.check_environment()
     dev()
 
@@ -322,11 +315,12 @@ class Table:
     drops the buffers (CuPy's pool keeps the blocks until
     ``pool.free_all_blocks()``).
 
-    ``kernels`` holds the :class:`Kernels` of the dtypes the call needs.
+    ``kernels`` holds the :class:`Kernels` of the dtypes the call needs;
+    ``knobs``, the test knobs of :func:`bind`'s ``_force`` (None: none).
     Raises CuPy's ``OutOfMemoryError`` when a buffer does not fit.
     """
 
-    def __init__(self, device, kernels, sizes, floor=0, shared_psf=False):
+    def __init__(self, device, kernels, sizes, floor=0, shared_psf=False, knobs=None):
         cp = device.cp
         self.device = device
         self._arrays, self._pinned, self._streams = [], [], []
@@ -369,6 +363,8 @@ class Table:
             "shared_psf": bool(shared_psf),
             "slots": slots,
         }
+        if knobs is not None:
+            self.table["knobs"] = knobs
 
     def __enter__(self):
         dev()._set_device(self.table)
@@ -474,13 +470,66 @@ def clean(*args, **kwargs):
     Cleans the plane in place, its Hogbom runs on the GPU (see the module
     docstring), bit for bit the reference; the binding raises the reference's
     exceptions."""
-    return _call("clean", args, kwargs)
+    return _call("clean", None, None, None, args, kwargs)
 
 
 def clean_cube(*args, **kwargs):
     """``clean_cube`` of the reference, with the same arguments and results;
     see :func:`clean`."""
-    return _call("clean_cube", args, kwargs)
+    return _call("clean_cube", None, None, None, args, kwargs)
+
+
+def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None, _force=None):
+    """Entry ``entry`` of this module with its options.
+
+    Parameters
+    ----------
+    entry : str
+        ``"clean"`` or ``"clean_cube"``.
+    gpu_min_size : int or None
+        The calls whose planes have fewer pixels run on the CPU
+        (``asp=fast``, bit for bit the same); 0 lets every plane use the GPU.
+        None: ``DEFAULT_MIN_SIZE``.
+    gpu_memory_limit : int, str or None
+        The most device memory a call may use, as
+        ``kernels["gpu_memory_limit"]`` gives it (a byte count > 0 or
+        ``"<p>%"`` of the device's memory); a call whose slots do not fit is
+        cut to the slots that do, and runs on the CPU when not one fits
+        (``"no_slot"``). None: no limit but CuPy's.
+    _force : dict or None
+        Tests only: the test knobs of the device mode (``TestKnobs`` of
+        ``include/asp_device.hpp``), keys ``radius_scale`` (a number >= 1:
+        every device sum's radius times it), ``nonfinite_at`` and ``fail_at``
+        (a device step count >= 0, 0 off: that step of each plane reports a
+        value that is not finite, or fails), ``poison`` (a bool: the host
+        residual is NaN while the device holds the plane). None: none.
+
+    Returns
+    -------
+    callable
+        The entry, with the reference's arguments and results (the module's
+        own entry when every option is None).
+
+    Raises
+    ------
+    TypeError, ValueError
+        For another entry (``ValueError``) or an invalid option.
+    ImportError
+        ``_force`` without ``_aspclean_dev_ext``, which parses it.
+    """
+    function = {"clean": clean, "clean_cube": clean_cube}.get(entry)
+    if function is None:
+        raise ValueError(f"{entry!r} is not an entry of {__name__}: clean, clean_cube")
+    floor, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
+    knobs = None if _force is None else dev()._parse_test_knobs(_force)
+    if floor is None and limit is None and knobs is None:
+        return function
+
+    @functools.wraps(function)
+    def bound(*args, **kwargs):
+        return _call(entry, floor, limit, knobs, args, kwargs)
+
+    return bound
 
 
 _INT_MAX = 2**31 - 1
@@ -732,12 +781,12 @@ class _Layout(NamedTuple):
     shared_psf: bool
 
 
-def _layout(device, call, boxes):
+def _layout(device, call, boxes, limit=None):
     """The call's :class:`_Layout`: W = min(the planes cleaned at once, the
     planes that may use the device) slots of D1 bytes (:func:`slot_sizes`, for
-    the largest box), cut to what the device memory holds (after
-    :meth:`_runtime.Device.reclaim` when it does not hold them all); None when
-    not one fits."""
+    the largest box), cut to what the device memory holds within ``limit``
+    (:meth:`_runtime.Device.available`; after :meth:`_runtime.Device.reclaim`
+    when it does not hold them all); None when not one fits."""
     wanted = min(call.workers, len(boxes))
     sizes = _sizes(call, boxes)
     total = sum(sizes.values())
@@ -746,10 +795,10 @@ def _layout(device, call, boxes):
         shared = call.one_psf and w > 1
         return w * total - (w - 1) * sizes["psf"] if shared else w * total
 
-    available, _ = device.available()
+    available, _ = device.available(limit)
     if needed(wanted) > available:
         device.reclaim()
-        available, _ = device.available()
+        available, _ = device.available(limit)
     w = wanted
     while w > 0 and needed(w) > available:
         w -= 1
@@ -806,10 +855,11 @@ def _routed(entry, args, kwargs, reason):
     return impl("asp", entry, "fast")(*args, **kwargs)
 
 
-def _call(entry, args, kwargs, floor=None):
-    """The call by the routes of the module docstring, in their order; the
-    floor ``floor`` (None: :func:`min_pixels`)."""
-    floor = min_pixels() if floor is None else floor
+def _call(entry, floor, limit, knobs, args, kwargs):
+    """The call by the routes of the module docstring, in their order, with
+    the options of :func:`bind`: the floor (None: ``DEFAULT_MIN_SIZE``), the
+    device memory limit and the test knobs."""
+    floor = DEFAULT_MIN_SIZE if floor is None else floor
     call = _bind(entry, args, kwargs)
     if call is None:
         return _routed(entry, args, kwargs, ARGUMENTS)
@@ -835,11 +885,11 @@ def _call(entry, args, kwargs, floor=None):
                 device, call.dtype
             )  # before the call's table: the self-test sets its own
             init_s = time.perf_counter() - t0
-            layout = None if k is None else _layout(device, call, boxes)
+            layout = None if k is None else _layout(device, call, boxes, limit)
             if k is None:
                 reason = SELF_TEST
             elif layout is None:
-                reason = _no_slot(device, call, boxes)
+                reason = _no_slot(device, call, boxes, limit)
             else:
                 t1 = time.perf_counter()
                 try:
@@ -849,11 +899,12 @@ def _call(entry, args, kwargs, floor=None):
                         [layout.sizes] * layout.slots,
                         floor,
                         layout.shared_psf,
+                        knobs,
                     )
                 except device.cp.cuda.memory.OutOfMemoryError as e:
                     _runtime.clear_frames(e)  # Table's frame holds the buffers it made
                     _free_blocks(device)
-                    reason = _no_slot(device, call, boxes)
+                    reason = _no_slot(device, call, boxes, limit)
                 except device.errors as e:  # the device cannot hold a table
                     _runtime.clear_frames(e)
                     _fail(f"{type(e).__name__}: {e}")
@@ -867,29 +918,29 @@ def _call(entry, args, kwargs, floor=None):
     return _routed(entry, args, kwargs, reason)
 
 
-def _no_slot(device, call, boxes):
+def _no_slot(device, call, boxes, limit=None):
     """``"no_slot"``, with a warning once per process: not one slot of the call
-    fits in the device memory that is free and allowed."""
-    available, limit = device.available()
+    fits in the device memory that is free and allowed (``limit``)."""
+    available, cap = device.available(limit)
     _warn_once(
         NO_SLOT,
         "asp=gpu: a device slot of %d bytes does not fit in the %d bytes of device "
-        "memory that are free and allowed (%s=%s), even after a reclaim: such calls "
+        "memory that are free and allowed (%s), even after a reclaim: such calls "
         "run on the CPU (bit for bit the same)",
         sum(_sizes(call, boxes).values()),
         available,
-        _runtime.LIMIT_ENV,
-        limit or "none",
+        _runtime.limit_text(cap),
     )
     return NO_SLOT
 
 
-def _prewarm(kwargs):
+def _prewarm(kwargs, limit=None):
     """The prewarm's call (``gpu/prewarm.py``): ``clean_cube`` on ``kwargs`` with
-    the floor at 0. Returns its trace fields; ``RuntimeError`` unless it ran
-    device steps (path ``"gpu"``)."""
+    the floor at 0 and the device memory limit ``limit`` (as
+    :meth:`_runtime.Device.available` takes it). Returns its trace fields;
+    ``RuntimeError`` unless it ran device steps (path ``"gpu"``)."""
     _reports.value = None
-    _call("clean_cube", (), kwargs, floor=0)
+    _call("clean_cube", 0, limit, None, (), kwargs)
     path, fields = getattr(_reports, "value", None) or (DECLINED, {})
     if path != GPU:
         reason = f", {fields['reason']}" if "reason" in fields else ""

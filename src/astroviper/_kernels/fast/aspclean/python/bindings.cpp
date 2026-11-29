@@ -49,7 +49,8 @@ namespace py = pybind11;
 //    of the test whose return code shows one value (a bisection over the
 //    doubles for the start peak and the lowest sum, over the counts for the
 //    counter);
-//  * _parse_test_knobs: aspdev::parse_test_knobs on a dict of variables.
+//  * _parse_test_knobs: parse_test_knobs on gpu/aspclean.py's _force (a dict
+//    of aspdev::TestKnobs's fields), as _set_device reads its "knobs".
 // and the device entries (device_check below):
 //  * _set_device: the calling thread's aspdev::DeviceTable, from the dict that
 //    gpu/aspclean.py builds (None clears it), which clean and clean_cube then
@@ -71,6 +72,74 @@ namespace py = pybind11;
 #include <optional>
 
 #include "asp_device.hpp"
+
+namespace forced {
+
+// "_force['<key>']=<repr>", for the messages.
+std::string named(const char* key, const py::handle& value) {
+    return std::string("_force['") + key + "']=" + std::string(py::repr(value));
+}
+
+bool is_int(const py::handle& v) { return py::isinstance<py::int_>(v) && !py::isinstance<py::bool_>(v); }
+
+// A device step count >= 0 (an int, not a bool).
+std::int64_t step_count(const char* key, const py::handle& v) {
+    const std::string expected = named(key, v) + ": expected a device step count >= 0";
+    if (!is_int(v)) throw py::type_error(expected + ", not " + Py_TYPE(v.ptr())->tp_name);
+    long long n = -1;
+    try {
+        n = v.cast<long long>();
+    } catch (const py::cast_error&) {
+        n = -1;  // beyond 64 bits
+    }
+    if (n < 0) throw std::invalid_argument(expected);
+    return n;
+}
+
+// gpu/aspclean.py's _force: a dict of aspdev::TestKnobs's fields, a missing
+// one off. TypeError for another type, ValueError for another key or value,
+// each naming _force.
+aspdev::TestKnobs parse_test_knobs(const py::dict& force) {
+    aspdev::TestKnobs knobs;
+    for (const auto& item : force) {
+        const std::string key = py::isinstance<py::str>(item.first) ? item.first.cast<std::string>() : std::string();
+        const py::handle v = item.second;
+        if (key == "radius_scale") {
+            const std::string expected = named("radius_scale", v) + ": expected a number >= 1";
+            if (!is_int(v) && !py::isinstance<py::float_>(v))
+                throw py::type_error(expected + ", not " + Py_TYPE(v.ptr())->tp_name);
+            double s = std::numeric_limits<double>::quiet_NaN();
+            try {
+                s = v.cast<double>();
+            } catch (const py::cast_error&) {  // an int beyond the doubles
+            }
+            if (!(std::isfinite(s) && s >= 1.0)) throw std::invalid_argument(expected);
+            knobs.radius_scale = s;
+        } else if (key == "nonfinite_at") {
+            knobs.nonfinite_at = step_count("nonfinite_at", v);
+        } else if (key == "fail_at") {
+            knobs.fail_at = step_count("fail_at", v);
+        } else if (key == "poison") {
+            if (!py::isinstance<py::bool_>(v))
+                throw py::type_error(named("poison", v) + ": expected a bool, not " + Py_TYPE(v.ptr())->tp_name);
+            knobs.poison = v.cast<bool>();
+        } else {
+            throw std::invalid_argument("_force: unknown key " + std::string(py::repr(item.first)) +
+                                        "; keys: fail_at, nonfinite_at, poison, radius_scale");
+        }
+    }
+    return knobs;
+}
+
+// None (no knob) or a dict, as parse_test_knobs takes it.
+aspdev::TestKnobs of(const py::handle& force) {
+    if (force.is_none()) return aspdev::TestKnobs{};
+    if (!py::isinstance<py::dict>(force))
+        throw py::type_error(std::string("_force must be None or a dict, not ") + Py_TYPE(force.ptr())->tp_name);
+    return parse_test_knobs(py::reinterpret_borrow<py::dict>(force));
+}
+
+}  // namespace forced
 
 namespace stop_trace {
 
@@ -212,13 +281,8 @@ py::dict trace(const Doubles& peaks, const Doubles& values, const Doubles& radii
     return r;
 }
 
-py::dict parse_knobs(const py::dict& environ) {
-    std::string value;
-    const aspdev::TestKnobs knobs = aspdev::parse_test_knobs([&](const char* name) -> const char* {
-        if (!environ.contains(name)) return nullptr;
-        value = py::cast<std::string>(environ[name]);
-        return value.c_str();
-    });
+py::dict parse_knobs(const py::object& force) {
+    const aspdev::TestKnobs knobs = forced::of(force);
     py::dict r;
     r["radius_scale"] = knobs.radius_scale;
     r["nonfinite_at"] = knobs.nonfinite_at;
@@ -247,12 +311,12 @@ std::size_t bytes(const py::dict& d, const char* key) { return py::cast<std::siz
 // The table of the calling thread, from gpu/aspclean.py's dict (or None to
 // clear it): "context", "step_float32", "step_float64" (0: not compiled),
 // "finish", "floor", "shared_psf" (optional, default False: every slot's
-// "psf" is then the same buffer) and "slots", each slot a dict of "stream",
-// the device buffers "residual", "psf", "mask", "rows" and "result" with their
-// sizes "<name>_bytes" (the result's is kResultBytes), and "pinned"
-// (kResultBytes of page-locked memory). The CUDA driver must be loaded
-// (RuntimeError), and the test knobs are read from the environment
-// (ValueError).
+// "psf" is then the same buffer), "knobs" (optional, default None: the test
+// knobs, bind's _force, parsed by parse_test_knobs: TypeError or ValueError)
+// and "slots", each slot a dict of "stream", the device buffers "residual",
+// "psf", "mask", "rows" and "result" with their sizes "<name>_bytes" (the
+// result's is kResultBytes), and "pinned" (kResultBytes of page-locked
+// memory). The CUDA driver must be loaded (RuntimeError).
 void set_device(const py::object& table) {
     std::shared_ptr<aspdev::DeviceTable>& current = aspdev::thread_table();
     if (table.is_none()) {
@@ -292,7 +356,7 @@ void set_device(const py::object& table) {
     for (const aspdev::Slot& slot : made->slots)
         if (made->shared_psf && (slot.psf != made->slots[0].psf || slot.psfBytes != made->slots[0].psfBytes))
             throw std::invalid_argument("_set_device: a shared PSF needs one psf buffer in every slot");
-    made->knobs = aspdev::parse_test_knobs([](const char* name) -> const char* { return std::getenv(name); });
+    made->knobs = forced::of(t.contains("knobs") ? py::object(t["knobs"]) : py::object(py::none()));
     std::string error;
     made->driver = cudadrv::load(error);
     if (made->driver == nullptr) throw std::runtime_error("asp=gpu: " + error);
@@ -1329,15 +1393,18 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("peaks"), py::arg("values"), py::arg("radii"), py::arg("exact"),
           py::arg("max_iter_divergence"), py::arg("rms_factor"), py::arg("peak_factor"));
     m.def("_parse_test_knobs", &stop_trace::parse_knobs,
-          "Tests: the ASTROVIPER_KERNELS_TEST_ASP_<KNOB> overrides read from "
-          "the dict `environ`, as the module reads them from the environment.",
-          py::arg("environ"));
+          "Tests: the test knobs `force` (gpu/aspclean.py's bind(_force=...): "
+          "None, or a dict of radius_scale, nonfinite_at, fail_at and poison) "
+          "as _set_device reads them, a dict of all four; TypeError or "
+          "ValueError naming _force.",
+          py::arg("force"));
     m.def("_set_device", &device_check::set_device,
           "The calling thread's device table (astroviper._kernels.gpu.aspclean "
           "builds it): a dict of the CUDA context, the kernels' CUfunction "
-          "handles, the floor and the slots with their streams and device "
-          "buffers; None clears it. RuntimeError when the CUDA driver is not "
-          "loaded, ValueError for an invalid table or test knob.",
+          "handles, the floor, the test knobs and the slots with their streams "
+          "and device buffers; None clears it. RuntimeError when the CUDA "
+          "driver is not loaded, ValueError for an invalid table or test knob "
+          "(TypeError for a test knob of another type).",
           py::arg("table"));
     m.def("_take_device_stats", &device_check::take_device_stats,
           "The counts of the clean and clean_cube calls made with the calling "
