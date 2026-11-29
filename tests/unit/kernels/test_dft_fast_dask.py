@@ -1,13 +1,15 @@
-"""Path S in Dask workers: a 2-worker ToolVIPER ``local_client`` under
-``ASTROVIPER_KERNELS=dft=fast`` with the trace, in a subprocess (one cluster
-per process).
+"""Path S in Dask workers: a 2-worker ToolVIPER ``local_client`` in a
+subprocess (one cluster per process), with
+``kernels={"selection": "dft=fast", "trace": ...}``.
 
-* A predict submitted to each worker with a 128 x 128 model made in the
-  driver: Dask deserialises the arrays it ships as views of the frames it
-  received, at arbitrary offsets (misaligned), which path S reads through
-  aligned copies; each worker's result is the driver's, bit for bit.
-* A 64 x 64 sky-image simulate with ``uvw_params={"w_term": False}``: its DFT
-  calls run in the workers on the image they load.
+* A predict submitted to each worker, with that value and a 128 x 128 model
+  made in the driver, calls the entry that ``resolve`` gives: Dask
+  deserialises the arrays it ships as views of the frames it received, at
+  arbitrary offsets (misaligned), which path S reads through aligned copies;
+  each worker's result is the driver's ``dft=fast`` result, bit for bit.
+* A 64 x 64 sky-image simulate with ``uvw_params={"w_term": False}`` and the
+  value as its ``kernels``: its DFT calls run in the workers on the image
+  they load.
 
 Every DFT call of the workers' trace files takes path S, none declines.
 """
@@ -22,26 +24,26 @@ pytest.importorskip(
 )
 
 DRIVER = """
-import json, os
+import json, os, sys
 import numpy as np
 from astropy.coordinates import SkyCoord
 from toolviper.dask.client import local_client
 from xradio.image import make_empty_sky_image, write_image
 
 import astroviper.distributed_applications as distributed_applications
-from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper._kernels import impl
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
 
+ARGS = json.loads(sys.argv[1])
 
-def predict(model, uvw, frequency, maps, l, m):
+
+def predict(model, uvw, frequency, maps, l, m, kernels):
     import os
     import numpy as np
-    from astroviper.processing_functions.imaging.gridders import (
-        direct_fourier_transform_cpp as shim,
-    )
+    from astroviper._kernels import resolve
     vis = np.zeros(uvw.shape[:2] + (frequency.size, maps[2].size), np.complex128)
-    shim.dft_predict(model, vis, uvw, frequency, *maps, l, m)
+    resolve(kernels, "dft", "dft_predict")(model, vis, uvw, frequency, *maps, l, m)
     return vis, bool(model.flags.aligned), os.getpid()
 
 
@@ -55,7 +57,7 @@ uvw[..., 2] = 0.0
 frequency = np.array([1e11])
 maps = (np.zeros(1, np.int64), np.zeros(3, np.int64), np.arange(2, dtype=np.int64))
 expected = np.zeros((3, 40, 1, 2), np.complex128)
-shim.dft_predict(model, expected, uvw, frequency, *maps, l, m)
+impl("dft", "dft_predict", "fast")(model, expected, uvw, frequency, *maps, l, m)
 
 center = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 phase_center = np.array([[center.ra.rad, center.dec.rad]])
@@ -68,7 +70,7 @@ image = make_empty_sky_image(
 sky = np.zeros((1, 1, 1, 64, 64))
 sky[0, 0, 0, 24:40, 20:44] = rng.uniform(0, 1e-3, (16, 24))
 image["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
-work = os.environ["WORK_DIR"]
+work = ARGS["work"]
 write_image(image, os.path.join(work, "model.img.zarr"), out_format="zarr", overwrite=True)
 
 client = local_client(
@@ -79,7 +81,7 @@ try:
     shipped = []
     for address in sorted(client.scheduler_info()["workers"]):
         future = client.submit(
-            predict, model, uvw, frequency, maps, l, m,
+            predict, model, uvw, frequency, maps, l, m, ARGS["kernels"],
             workers=[address], allow_other_workers=False, pure=False,
         )
         vis, aligned, pid = future.result()
@@ -104,6 +106,7 @@ try:
         uvw_params={"w_term": False},
         noise_params=None,
         overwrite=True,
+        kernels=ARGS["kernels"],
     )
 finally:
     cluster = client.cluster
@@ -115,13 +118,9 @@ print("RESULT", json.dumps({"driver": os.getpid(), "shipped": shipped}))
 
 def test_dask_workers_take_path_s(run_python, tmp_path):
     trace = tmp_path / "trace"
-    out = run_python(
-        "-c",
-        DRIVER,
-        ASTROVIPER_KERNELS="dft=fast",
-        ASTROVIPER_KERNELS_TRACE=str(trace),
-        WORK_DIR=str(tmp_path),
-    )
+    kernels = {"selection": "dft=fast", "trace": str(trace)}
+    args = {"work": str(tmp_path), "kernels": kernels}
+    out = run_python("-c", DRIVER, json.dumps(args))
     result = json.loads(out.rpartition("RESULT ")[2])
     shipped = result["shipped"]
     assert len({s["pid"] for s in shipped}) == len(shipped) == 2

@@ -2,7 +2,7 @@
 # AstroviperKernels.cmake
 #
 # Build rules of the fast (non-reference) kernels under
-# src/astroviper/_kernels/fast/, which the ASTROVIPER_KERNELS switch selects at
+# src/astroviper/_kernels/fast/, which the ``kernels`` parameter selects at
 # run time beside the untouched reference extensions. Included after
 # AstroviperPybind.cmake, whose compiler flags every fast module inherits.
 #
@@ -30,7 +30,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
     endif()
 endif()
 option(ASTROVIPER_BUILD_FAST_KERNELS
-    "Build the fast kernels selected by ASTROVIPER_KERNELS=fast"
+    "Build the fast kernels that the kernels parameter selects"
     ${_av_fast_default})
 
 # AVX2 translation units are added only when the target is x86_64.
@@ -233,7 +233,7 @@ function(_av_skip_fast_kernels)
     if(NOT _said)
         set_property(GLOBAL PROPERTY _AV_FAST_SKIPPED_${_id} TRUE)
         message(STATUS "AstroVIPER: skipping the fast kernels: ${_reason}; "
-            "ASTROVIPER_KERNELS selections of them will raise ImportError")
+            "selecting them with the kernels parameter will raise ImportError")
     endif()
 endfunction()
 
@@ -277,7 +277,8 @@ endfunction()
 #   INCLUDE_DIRS  further include directories (also the probe's); the
 #                 module's include/ and fast/common/, the headers shared by
 #                 the fast modules, are always on the module's include path,
-#                 and fast/common/ on the probe's
+#                 and fast/common/ and processing_functions/include on the
+#                 probe's
 #
 # With Clang every unit of a fast module is compiled with -fno-fast-math after
 # the flags it inherits (see below).
@@ -332,16 +333,19 @@ function(astroviper_add_fast_kernel_module)
 
     # The checks are built with the package's C++ standard (CMAKE_CXX_STANDARD),
     # standard library and threads, with the flags of the sources
-    # (_av_fast_check), and with fast/common/ and then the module's include
-    # directories. Editing strict_fp.hpp or the probe re-runs configure, and
-    # their content is part of the checks' keys.
+    # (_av_fast_check), and with fast/common/, the reference's shared headers
+    # (processing_functions/include, which astroviper_add_pybind_module gives
+    # every module, so a reference header that a probe includes finds them)
+    # and then the module's include directories. Editing strict_fp.hpp or the
+    # probe re-runs configure, and their content is part of the checks' keys.
     set(CMAKE_REQUIRED_LIBRARIES Threads::Threads)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set(CMAKE_REQUIRED_FLAGS "-stdlib=libc++")
         set(CMAKE_REQUIRED_LINK_OPTIONS "-stdlib=libc++")
     endif()
     set(_common "${PROJECT_SOURCE_DIR}/src/astroviper/_kernels/fast/common")
-    set(CMAKE_REQUIRED_INCLUDES "${_common}")
+    set(CMAKE_REQUIRED_INCLUDES "${_common}"
+        "${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/include")
     set(_strict_file "${_common}/strict_fp.hpp")
     set(_probe_file "${CMAKE_CURRENT_SOURCE_DIR}/${FK_PROBE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_strict_file}" "${_probe_file}")
@@ -374,7 +378,7 @@ function(astroviper_add_fast_kernel_module)
             "AstroVIPER: skipping fast kernel ${FK_NAME}: its compile probe failed with "
             "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} and the flags of "
             "${_av_failed_where} (${_av_failed_flags}; its error is check ${_av_failed} in "
-            "${_log}); ASTROVIPER_KERNELS selections of it will raise ImportError")
+            "${_log}); selecting it with the kernels parameter will raise ImportError")
         return()
     endif()
 
