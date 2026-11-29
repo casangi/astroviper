@@ -399,6 +399,7 @@ py::object take_device_stats() {
     r["upload_bytes"] = s.upload_bytes;
     r["download_bytes"] = s.download_bytes;
     r["lazy_sums"] = s.lazy_sums;
+    r["residual_uploads"] = s.residual_uploads;
     return r;
 }
 
@@ -832,6 +833,15 @@ py::dict pass_counts(const aspdev::DeviceStats& s) {
     return passes;
 }
 
+// A probe arm's counts (its plane's DeviceStats).
+void stats_fields(py::dict& a, const aspdev::DeviceStats& s) {
+    a["passes"] = pass_counts(s);
+    a["upload_bytes"] = s.upload_bytes;
+    a["download_bytes"] = s.download_bytes;
+    a["lazy_sums"] = s.lazy_sums;
+    a["residual_uploads"] = s.residual_uploads;
+}
+
 py::dict probe_arm(const aspdev::SetupProbe& p, py::ssize_t ny, py::ssize_t nx) {
     py::dict a;
     a["pad"] = py::make_tuple(p.padNy, p.padNx);
@@ -859,12 +869,7 @@ py::dict probe_arm(const aspdev::SetupProbe& p, py::ssize_t ny, py::ssize_t nx) 
     for (std::size_t s = 0; s < p.boxes.size(); ++s)
         for (std::size_t c = 0; c < 4; ++c) boxes.mutable_at(s, c) = p.boxes[s][c];
     a["boxes"] = boxes;
-    py::dict passes;
-    for (std::size_t q = 0; q < aspdev::kPassCount; ++q)
-        if (p.stats.passes[q] > 0) passes[aspdev::kPassNames[q]] = p.stats.passes[q];
-    a["passes"] = passes;
-    a["upload_bytes"] = p.stats.upload_bytes;
-    a["download_bytes"] = p.stats.download_bytes;
+    stats_fields(a, p.stats);
     a["noise"] = doubles(p.noise);
     py::list samples;
     for (const std::vector<double>& v : p.noiseSamples) samples.append(doubles(v));
@@ -937,10 +942,7 @@ py::dict update_arm(const aspdev::UpdateProbe& p, const py::dtype& dt, py::ssize
     std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
     a["residual"] = residual;
     a["model"] = model;
-    a["passes"] = pass_counts(p.stats);
-    a["upload_bytes"] = p.stats.upload_bytes;
-    a["download_bytes"] = p.stats.download_bytes;
-    a["lazy_sums"] = p.stats.lazy_sums;
+    stats_fields(a, p.stats);
     return a;
 }
 
@@ -1015,9 +1017,7 @@ py::dict phase_arm(const aspdev::PhaseProbe& p, const py::dtype& dt, py::ssize_t
     std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
     a["residual"] = residual;
     a["model"] = model;
-    a["passes"] = pass_counts(p.stats);
-    a["upload_bytes"] = p.stats.upload_bytes;
-    a["download_bytes"] = p.stats.download_bytes;
+    stats_fields(a, p.stats);
     return a;
 }
 
@@ -1076,9 +1076,7 @@ py::dict objective_arm(const aspdev::ObjectiveProbe& p) {
     for (std::size_t k = 0; k < p.padded.size(); ++k) padded.mutable_at(static_cast<py::ssize_t>(k)) = p.padded[k];
     a["padded"] = padded;
     a["position"] = py::make_tuple(p.posI, p.posJ);
-    a["passes"] = pass_counts(p.stats);
-    a["upload_bytes"] = p.stats.upload_bytes;
-    a["download_bytes"] = p.stats.download_bytes;
+    stats_fields(a, p.stats);
     return a;
 }
 

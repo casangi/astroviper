@@ -489,9 +489,11 @@ struct DeviceStats {
     double pass_s = 0.0;                            // their seconds, transfers included
     std::int64_t upload_bytes = 0, download_bytes = 0;  // every copy to and from the device
     std::int64_t lazy_sums = 0;  // the bounding-box sums of squares made exact at their readers (DESIGN §6.2)
+    std::int64_t residual_uploads = 0;  // the residual's uploads (its device copy was stale)
 
     void add(const DeviceStats& o) {
         lazy_sums += o.lazy_sums;
+        residual_uploads += o.residual_uploads;
         planes += o.planes; runs += o.runs; iterations += o.iterations; snapshots += o.snapshots;
         replays += o.replays; uncertain += o.uncertain; nonfinite += o.nonfinite;
         device_failure += o.device_failure; fp_state += o.fp_state;
@@ -974,7 +976,9 @@ public:
         if (!snapped_ || !active()) return false;
         if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
         const auto t0 = Clock::now();
+        const std::int64_t uploads = link_->residual_uploads();
         const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
+        mine_.residual_uploads += link_->residual_uploads() - uploads;
         mine_.upload_s += seconds(t0);
         if (!entered) {
             eligible_ = false;
@@ -1028,7 +1032,9 @@ public:
         if (!active() || !acquire()) return false;
         if (!link_) link_.emplace(*table_, slot_, nx_, ny_, &transfers_);
         const auto t0 = Clock::now();
+        const std::int64_t uploads = link_->residual_uploads();
         const bool entered = link_->enter(residual_, psfd, mask0, box, psfKey);
+        mine_.residual_uploads += link_->residual_uploads() - uploads;
         mine_.upload_s += seconds(t0);
         if (!entered) {
             eligible_ = false;

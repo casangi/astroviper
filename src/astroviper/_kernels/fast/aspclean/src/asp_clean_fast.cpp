@@ -1434,6 +1434,7 @@ private:
     void paddedConvolve(int j0, int nrows, Load&& load, Use&& use) {
 #if ASP_DEVICE
         ensureHostPsfXfrPad();  // a host consumer of psfXfrPad_
+        hostWrites(true, false);  // use() writes the residual on the host (the write-back's host path, R1)
 #endif
         const std::size_t hx = static_cast<std::size_t>(padNx_) / 2 + 1;
         const std::size_t nt = nthreads();
@@ -1795,7 +1796,7 @@ private:
 #if ASP_DEVICE
             beforeWrite();  // the residual phase's write-back: a first write (DESIGN P6)
             ensureHostModel();
-            hostWrites(true, true);
+            hostWrites(false, true);  // modelAdd below; the residual is written by the device or paddedConvolve (R1)
 #endif
             parallel_for(threads_for(nt, double(nb), kElemGrain), static_cast<std::size_t>(by),
                          [&](std::size_t b, std::size_t e) {
