@@ -1,5 +1,5 @@
 """
-The reference gridder at one thread, selected by ``ASTROVIPER_KERNELS=grid=ref1``.
+The reference gridder at one thread, selected by ``kernels="grid=ref1"``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
 call the reference binding (``gridders/anti_alias_grid_cpp``) with the
