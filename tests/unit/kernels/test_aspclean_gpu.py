@@ -869,7 +869,7 @@ def _grid_arena(nx, ny, forward, backward, lines, blocks, shared):
     return total, uses_work
 
 
-def _d2(ny, nx, passes, blocks, shared, itemsize=8):
+def _d2(ny, nx, passes, blocks, shared, itemsize=8, box=None):
     """DESIGN §10's D2 terms of the placed passes, as this step lays them out:
     psf: the padded half spectrum psfXfrPad 16 hp py, and an arena of the PSF
     (8 N), the padded grid (8 px py), the work spectrum (the FFT ping-pong's
@@ -943,6 +943,20 @@ def _d2(ny, nx, passes, blocks, shared, itemsize=8):
         sizes["model"] = itemsize * n
         sizes["psf_xfr"] = 16 * hp * py
         arena = max(arena, update)
+    if "residual_phase" in passes:
+        # the residual phase's box convolution on the grid of the scale-0 box (bh x bw, default the plane: its
+        # grid ly x lx = good_fft_size(2 bh - 1) x good_fft_size(2 bw - 1)): the cutout spectrum, the grid image (bh
+        # rows), F, the work spectrum, the inverse's rows (bh of lx), the flags, the input and output boxes
+        bh, bw = box or (ny, nx)
+        grids = gpu_asp.dev()._stage2_sizes(
+            np.float64, ny, nx, box_rows=bh, box_cols=bw
+        )
+        ly, lx = grids["grids"]["residual_phase"]
+        hx = lx // 2 + 1
+        grid, uses_work = _grid_arena(lx, ly, True, True, ly, blocks, shared)
+        phase = grid + 2 * _take(16 * hx * ly) + 2 * _take(8 * lx * bh) + _take(ly)
+        phase += (_take(16 * hx * ly) if uses_work else 0) + 2 * _take(8 * bh * bw)
+        arena = max(arena, phase)
     if arena:
         sizes["arena"] = arena
     return sizes
@@ -973,6 +987,23 @@ def test_the_slot_sizes_are_d2(shape):
         np.float32, ny, nx, passes=gpu_asp.PASSES, row_blocks=blocks
     )
     assert both["psf_xfr"] == _d2(ny, nx, ("psf",), blocks, shared)["psf_xfr"]
+    # the residual phase sized by a smaller scale-0 box (rows, columns)
+    box = (max(1, ny // 2), max(1, nx // 3))
+    small = gpu_asp.slot_sizes(
+        np.float64,
+        ny,
+        nx,
+        box_rows=box[0],
+        passes=("residual_phase",),
+        row_blocks=blocks,
+        shared_bytes=shared,
+        box_cols=box[1],
+    )
+    assert (
+        small["arena"]
+        == _d2(ny, nx, ("residual_phase",), blocks, shared, box=box)["arena"]
+    )
+    assert small["arena"] < _d2(ny, nx, ("residual_phase",), blocks, shared)["arena"]
     if nx == 6534:  # the rows' work is in it: 16 n B with B = min(rows, 410)
         work = 16 * nx * min(ny, blocks)
         assert (
@@ -1857,6 +1888,7 @@ PLACES = {
     "noise": {"noise"},
     "search": {"search"},
     "scale_update": {"scale_update"},
+    "residual_phase": {"residual_phase"},
     "all": set(gpu_asp.PASSES),
 }
 
@@ -1890,10 +1922,14 @@ def _lazy_scene(n, base):
 
 #: The passes of each kind of scene (measured: dev probe scene_passes.py at
 #: "all"): every plane runs the setup passes and searches of every scale; the
-#: residual components and the significance estimate the noise; a call with a
+#: residual components estimate the noise and run the residual-shaped phase's
+#: box convolutions; a call with a
 #: scale component updates on the padded grid.
 SETUP = frozenset({"psf", "masks", "search"})
 SCALE = SETUP | {"scale_update"}
+#: The residual components (production's and coral's): the noise and the box
+#: convolutions of the residual-shaped phase.
+RESIDUAL = frozenset({"noise", "residual_phase"})
 #: name -> (the call's inputs and options, its thread counts, whether its
 #: planes run device steps, the passes its planes run): L5's T6 scenes (point
 #: skies with long Hogbom runs) and the fast suite's (two boxes, a taper, holes
@@ -1910,7 +1946,7 @@ PLACE_SCENES = {
         lambda: _t6_scene(256, "disk", "production", "fused", np.float32, 120),
         (1, 6),
         True,
-        SCALE | {"noise"},
+        SCALE | RESIDUAL,
     ),
     "t6_384_disk_kernel": (
         lambda: _t6_scene(384, "disk", "kernel", "fused", np.float64, 200),
@@ -1922,19 +1958,19 @@ PLACE_SCENES = {
         lambda: _t6_scene(160, "none", "production", "no_change", np.float64, 120),
         (1, 6),
         True,
-        SCALE | {"noise"},
+        SCALE | RESIDUAL,
     ),
     "fast_two_boxes_coral": (
         lambda: _fast_scene("two_boxes", "coral"),
         (1, 6),
         False,
-        SETUP | {"noise"},
+        SETUP | RESIDUAL,
     ),
     "fast_taper_coral": (
         lambda: _fast_scene("taper", "coral"),
         (2,),
         False,
-        SCALE | {"noise"},
+        SCALE | RESIDUAL,
     ),
     "fast_holes_kernel_f32": (
         lambda: _fast_scene("holes", "kernel", np.float32),
@@ -1954,7 +1990,7 @@ PLACE_SCENES = {
         lambda: _lazy_scene(192, "production"),
         (1, 2),
         True,
-        SCALE | {"noise"},
+        SCALE | RESIDUAL,
     ),
 }
 #: The scenes whose call at "all" makes a bounding-box sum exact from the
@@ -2046,7 +2082,7 @@ def test_two_planes_with_slots_at_each_place(gpu, place):
         place=place,
         **(PRODUCTION_CUBE | {"asp_fused_threshold": fused}),
     )
-    _assert_passes(runs, place, SCALE | {"noise"})  # measured: cube_passes.py
+    _assert_passes(runs, place, SCALE | RESIDUAL)  # measured: cube_passes.py
     assert runs[0]["slots"] == 2 and runs[0]["device_planes"] == 2
     setup = {p: c for p, c in runs[0]["device_passes"].items() if p in ("psf", "masks")}
     assert all(count == 2 for count in setup.values())

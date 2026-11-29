@@ -1,4 +1,4 @@
-"""Tests of asp=gpu stage 2's executor and setup passes (asp-gpu DESIGN §6, §11).
+"""Tests of asp=gpu stage 2's executor and passes (asp-gpu DESIGN §6, §11).
 
 asp=gpu's stage 2 runs the fast Asp model update's FFT passes on the GPU with
 the exact pocketfft port (``gpu/cuda/pocketfft_exact.cu``), driven from C++
@@ -8,7 +8,8 @@ the setup passes ``psf`` (the padded PSF spectrum) and ``masks`` (the scale
 masks and their boxes), and the passes on the residual, ``noise`` (the noise
 samples of its convolutions with the scales), ``search`` (the search of the
 scales) and ``scale_update`` (a scale component's update of the residual and
-the model, which then stay on the device), each placed on the device per
+the model, which then stay on the device) and ``residual_phase`` (the
+residual-shaped phase's box convolutions), each placed on the device per
 call by ``gpu.aspclean.bind``'s ``_place`` (the placement table keeps every
 pass on the host).
 
@@ -57,6 +58,10 @@ With a GPU (one slot of a table whose buffers hold the largest case):
   placements, both dtypes, a prime row count among the planes (the update on
   the device, the search on the host); consecutive updates move the residual
   and the model up once;
+* T16 ``residual_phase`` (``_phase_check``: the setup, then
+  residualComponentPhase): with its box convolutions on the device, the
+  phase's status, counts, residual fits and the residual and model after its
+  write-back are the host's, on six of the fast suite's scenes, both dtypes;
 * a grid off the engine (2017 rows) keeps ``masks`` on the host while ``psf``
   runs; a stage-2 buffer one byte too small keeps its pass on the host with
   the same bits; ``_set_device`` refuses an unknown pass and negative
@@ -160,7 +165,7 @@ def test_place_must_be_a_str(value, kind):
 def test_place_must_be_known(value):
     message = (
         f"_place={value!r}: expected 'auto' (the placement table), 'host', 'all' "
-        "or a pass: psf, masks, noise, search, scale_update"
+        "or a pass: psf, masks, noise, search, scale_update, residual_phase"
     )
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         gpu_asp.bind("clean_cube", _place=value)
@@ -189,7 +194,7 @@ def test_bind_imports_neither_cupy_nor_the_host_module():
     assert run.returncode == 0, run.stderr
     assert json.loads(run.stdout.splitlines()[-1]) == [
         ["ValueError", "TypeError", "ValueError"],
-        [True] * 5,
+        [True] * 6,
         [],
     ]
 
@@ -198,7 +203,7 @@ def test_the_placement_table():
     """Every pass stays on the host by the table until the benchmarks set it
     (D-L6b-1); "host" places none, "all" every pass from 0 pixels, a pass only
     that one."""
-    passes = ("psf", "masks", "noise", "search", "scale_update")
+    passes = ("psf", "masks", "noise", "search", "scale_update", "residual_phase")
     assert gpu_asp.PASSES == passes
     assert gpu_asp.PLACEMENT == dict.fromkeys(passes)
     assert gpu_asp._placement("auto") == {}
@@ -223,13 +228,17 @@ def test_the_pass_kernels():
         "asp_update_product<double>",
         "asp_scale_apply<float>",
         "asp_scale_apply<double>",
+        "asp_box_pad<double>",
+        "asp_spectrum_mul<double>",
+        "asp_box_crop<double>",
     ]
 
 
 def test_the_pass_grids():
     """The grid of each pass (psf and scale_update: the padded one, setup()'s
-    good_fft_size((3 n + 1) / 2); masks, noise and search: the image) and
-    whether the engine supports it."""
+    good_fft_size((3 n + 1) / 2); residual_phase: the scale-0 box's,
+    good_fft_size(2 b - 1) a side, the plane's box by default; masks, noise
+    and search: the image) and whether the engine supports it."""
     padded, image = (3072, 96), (2017, 64)
     r = dev._stage2_sizes(np.float64, 2017, 64)
     assert r["grids"] == {
@@ -238,14 +247,19 @@ def test_the_pass_grids():
         "noise": image,
         "search": image,
         "scale_update": padded,
+        "residual_phase": (4050, 128),  # good_fft_size(4033), good_fft_size(127)
     }
     on_image = {"masks": False, "noise": False, "search": False}
-    assert r["supported"] == {"psf": True, "scale_update": True} | on_image
+    good = {"psf": True, "scale_update": True, "residual_phase": True}
+    assert r["supported"] == good | on_image
     for p in on_image:
         assert "column length 2017" in r["reasons"][p]
     r = dev._stage2_sizes(np.float32, 1536, 1023)
-    assert r["supported"] == {"psf": True, "scale_update": True} | on_image
+    assert r["supported"] == good | on_image
+    assert r["grids"]["residual_phase"] == (3072, 2048)
     assert r["reasons"]["search"] == "row length 1023 has the factor 31 (above 11)"
+    box = dev._stage2_sizes(np.float64, 2017, 64, box_rows=100, box_cols=30)
+    assert box["grids"]["residual_phase"] == (200, 60)
     assert dev._stage2_sizes(np.float64, 100, 70)["buffers"] == {}
 
 
@@ -282,7 +296,7 @@ def test_the_pass_kernels_are_exact(arch):
         gpu_asp.SOURCE, gpu_asp.names(np.float64), arch, prelude=gpu_asp.PRELUDE
     )
     stage2 = ("asp_pad_psf", "asp_scale_", "asp_widen", "asp_row_extrema", "asp_gather")
-    stage2 += ("asp_update_product",)
+    stage2 += ("asp_update_product", "asp_box_", "asp_spectrum_mul")
     assert not [m for m in _entries(step) if any(s in m for s in stage2)]
     for expression in names:
         name, _, of = expression.partition("<")
@@ -298,9 +312,15 @@ def test_the_pass_kernels_are_exact(arch):
         ops = {".".join(op) for op in ptx_audit.float_ops(text)}
         if name == "asp_scale_threshold":
             assert "div.rn.f64" in ops
-        if name in ("asp_scale_product", "asp_update_product"):
+        if name in ("asp_scale_product", "asp_update_product", "asp_spectrum_mul"):
             assert {"mul.rn.f64", "add.rn.f64", "sub.rn.f64"} <= ops
-        if name in ("asp_pad_psf", "asp_scale_boxes", "asp_gather"):
+        if name in (
+            "asp_pad_psf",
+            "asp_scale_boxes",
+            "asp_gather",
+            "asp_box_pad",
+            "asp_box_crop",
+        ):
             assert not {op for op in ops if not op.startswith(("ld.", "st.", "mov."))}
         if name == "asp_widen":
             assert {op for op in ops if op.startswith("cvt")} == {"cvt.f64.f32"}
@@ -931,7 +951,47 @@ def test_t16_scale_updates_keep_the_residual_and_model_on_the_device(attached):
     )  # the residual and the model at the end
 
 
-# ---------------------------------------------------------------- _set_device
+# ---------------------------------------------------------------- T16 "residual_phase"
+#: The fast suite's scenes whose residual-shaped phase fits components (the
+#: residual components on, as production has them).
+PHASE_SCENES = ("two_boxes", "taper", "holes", "soft_0995", "no_mask_wide", "tight")
+
+
+@pytest.mark.parametrize("dtype", DTYPES, ids=lambda d: np.dtype(d).name)
+@pytest.mark.parametrize("place", ["residual_phase", "all"])
+@pytest.mark.parametrize("name", PHASE_SCENES)
+def test_t16_the_residual_phase_is_the_hosts(attached, name, place, dtype, record):
+    """T16 residual phase: residualComponentPhase with its box convolutions on
+    the device (the box grid's transforms, the product with the cutout
+    spectrum, the rows and columns of the box; the components with their tanh,
+    the misfits, the Jacobian's scaling and every sum on the host) gives the
+    host's status and counts, every residual fit (peak, fraction, epsilon,
+    misfit per component) and the residual and model after the phase's
+    write-back, bit for bit."""
+    inputs = fast_suite._scene(name)
+    if dtype is np.float32:
+        inputs = fast_suite._float32(inputs)
+    mask = inputs["mask"] if inputs["mask"].size else None
+    options = {
+        "threshold_per_cycle": float(inputs["threshold_per_cycle"]),
+        "max_iter_per_cycle_updated": int(inputs["max_iter_per_cycle_updated"]),
+        "asp_scale_significance": True,
+        "asp_residual_component_positive_only": True,
+    }
+    r = dev._phase_check(place, inputs["residual"], inputs["psf"], mask, options)
+    host, device = r["host"], r["device"]
+    for key in ("status", "iterations", "components", "evaluations"):
+        assert host[key] == device[key], key
+    assert host["evaluations"] > 0 and host["passes"] == {}
+    # one box convolution per misfit evaluation at least (and the final component's)
+    assert device["passes"]["residual_phase"] >= host["evaluations"], device["passes"]
+    differing = total = 0
+    for key in ("fits", "residual", "model"):
+        total += words(host[key]).size
+        differing += differing_words(device[key], host[key])
+    record("words", total)
+    record("differing_words", differing)
+    assert differing == 0
 
 
 # ---------------------------------------------------------------- _set_device
@@ -943,7 +1003,7 @@ def test_set_device_refuses_bad_stage2_entries(table):
         (
             dict(good, placement={"objective": 0}),
             "_set_device: no pass 'objective' "
-            "(passes: psf, masks, noise, search, scale_update)",
+            "(passes: psf, masks, noise, search, scale_update, residual_phase)",
         ),
         (
             dict(good, placement={"psf": -1}),
