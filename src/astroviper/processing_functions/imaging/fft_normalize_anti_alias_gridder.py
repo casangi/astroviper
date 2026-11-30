@@ -61,6 +61,33 @@ def _fft_module(backend):
     return fft
 
 
+def _fftw_unaligned_inplace(work, axes, threads, inverse):
+    """Transform external unaligned storage using only one aligned line of scratch.
+
+    FFTW requires natural alignment even with SIMD disabled. A separable FFT
+    lets spilled buffers stay in place while each row/column uses a reusable
+    aligned line; no plane-sized realignment copy is needed.
+    """
+    import pyfftw
+
+    for axis in axes:
+        lines = np.moveaxis(work, axis, -1)
+        scratch = pyfftw.empty_aligned(lines.shape[-1], dtype=work.dtype)
+        plan = pyfftw.FFTW(
+            scratch,
+            scratch,
+            direction="FFTW_BACKWARD" if inverse else "FFTW_FORWARD",
+            flags=("FFTW_ESTIMATE",),
+            threads=threads,
+        )
+        for index in np.ndindex(lines.shape[:-1]):
+            np.copyto(scratch, lines[index])
+            plan()
+            np.copyto(lines[index], scratch)
+        del plan, scratch
+    return work
+
+
 def _require_gridding_kernel(gridding_kernel, function_name):
     """Refuse a missing gridding kernel: the image correction is its transform."""
     if gridding_kernel is None:
@@ -86,6 +113,8 @@ def ifft_norm_img_xds(
     fft_backend="pyfftw",
     complex_dtype=np.complex128,
     gridding_kernel=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Normalize and inverse-Fourier-transform gridded UV data to sky images.
 
@@ -165,6 +194,9 @@ def ifft_norm_img_xds(
         or
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel.as_gridding_kernel`
         for a bare kernel table). Required: there is no default kernel.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -191,6 +223,11 @@ def ifft_norm_img_xds(
     copy, ≈ 1.15 GB for a 12 000 × 12 000 complex128 grid.
     """
     _require_gridding_kernel(gridding_kernel, "ifft_norm_img_xds")
+    uv_to_lm = ifft_uv_to_lm
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {
             "sky": "SKY_RESIDUAL",
@@ -333,7 +370,7 @@ def ifft_norm_img_xds(
         for t in range(n_time):
             for plane_index in range(n_planes):
                 for p in range(n_pol):
-                    plane = ifft_uv_to_lm(
+                    plane = uv_to_lm(
                         np.asarray(
                             raw_grid[t, plane_index, p],
                             dtype=complex_dtype,
@@ -390,6 +427,8 @@ def fft_norm_img_xds(
     complex_dtype=np.complex128,
     gridding_kernel=None,
     new_polarization_basis=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Forward-transform a model sky image into a model UV grid.
 
@@ -415,6 +454,12 @@ def fft_norm_img_xds(
     model visibilities degridded from this grid stay double precision regardless
     (the degridder widens each grid cell to ``complex128`` for the
     accumulation), so only the image-domain grid is affected here.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     _require_gridding_kernel(gridding_kernel, "fft_norm_img_xds")
     return _fft_norm_image_planes(
@@ -432,6 +477,7 @@ def fft_norm_img_xds(
         complex_dtype=complex_dtype,
         gridding_kernel=gridding_kernel,
         new_polarization_basis=new_polarization_basis,
+        kernels=kernels,
     )
 
 
@@ -542,12 +588,17 @@ def ifft_uv_to_lm(
         # Own the buffer unless the caller ceded it via overwrite_input.
         work = grid_2d if overwrite_input else grid_2d.copy()
         _fold_shift_checkerboard(work, fft_plane_dims)
-        sky = fft.ifft2(
-            work,
-            axes=fft_plane_dims,
-            workers=processing_function_threads,
-            overwrite_x=True,
-        )
+        if fft_backend == "pyfftw" and not work.flags.aligned:
+            sky = _fftw_unaligned_inplace(
+                work, fft_plane_dims, processing_function_threads, inverse=True
+            )
+        else:
+            sky = fft.ifft2(
+                work,
+                axes=fft_plane_dims,
+                workers=processing_function_threads,
+                overwrite_x=True,
+            )
         _fold_shift_checkerboard(sky, fft_plane_dims, centred=True)
     else:
         # Odd axis: the two shifts are not a simple checkerboard; use the rolls.
@@ -625,12 +676,17 @@ def fft_lm_to_uv(
         if work is image and not overwrite_input:
             work = work.copy()
         _fold_shift_checkerboard(work, fft_plane_dims)
-        uv = fft.fft2(
-            work,
-            axes=fft_plane_dims,
-            workers=processing_function_threads,
-            overwrite_x=True,
-        )
+        if fft_backend == "pyfftw" and not work.flags.aligned:
+            uv = _fftw_unaligned_inplace(
+                work, fft_plane_dims, processing_function_threads, inverse=False
+            )
+        else:
+            uv = fft.fft2(
+                work,
+                axes=fft_plane_dims,
+                workers=processing_function_threads,
+                overwrite_x=True,
+            )
         _fold_shift_checkerboard(uv, fft_plane_dims, centred=True)
         return uv
     return fft.fftshift(
@@ -767,6 +823,8 @@ def fft_norm_continuum_img_xds(
     data_variables_to_process=None,
     complex_dtype=np.complex128,
     gridding_kernel=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Forward-transform continuum Taylor-model images into Taylor UV grids.
 
@@ -813,6 +871,9 @@ def fft_norm_continuum_img_xds(
         before the transform, the one the model visibilities are degridded with
         (:class:`~astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel.GriddingKernel`).
         Required: there is no default kernel.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -839,6 +900,7 @@ def fft_norm_continuum_img_xds(
         data_variables_to_process=data_variables_to_process,
         complex_dtype=complex_dtype,
         gridding_kernel=gridding_kernel,
+        kernels=kernels,
     )
 
 
@@ -858,6 +920,7 @@ def _fft_norm_image_planes(
     complex_dtype,
     gridding_kernel,
     new_polarization_basis=None,
+    kernels: str | dict | None = None,
 ):
     """Transform frequency or Taylor planes with shared allocation and FFT rules.
 
@@ -866,7 +929,18 @@ def _fft_norm_image_planes(
     remain unchanged until optionally removed from the returned dataset. The
     image is divided by the correction function of ``gridding_kernel`` before
     the transform.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
+    lm_to_uv = fft_lm_to_uv
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {
             "visibility": "VISIBILITY_MODEL",
@@ -1032,7 +1106,7 @@ def _fft_norm_image_planes(
                     centre = plane[crop_l, crop_m]
                     centre /= kernel_crop_l
                     centre /= kernel_crop_m
-                    plane[...] = fft_lm_to_uv(
+                    plane[...] = lm_to_uv(
                         plane,
                         processing_function_threads=processing_function_threads,
                         fft_backend=fft_backend,
@@ -1056,10 +1130,3 @@ def _fft_norm_image_planes(
         )
 
     return img_xds
-
-
-if __import__("os").environ.get("ASTROVIPER_KERNELS"):
-    from astroviper._kernels import dispatch as _dispatch
-
-    ifft_uv_to_lm = _dispatch("fft", ifft_uv_to_lm)
-    fft_lm_to_uv = _dispatch("fft", fft_lm_to_uv)

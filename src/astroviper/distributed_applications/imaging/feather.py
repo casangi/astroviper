@@ -71,6 +71,7 @@ def feather(
     io_engine: str = "chunk",
     output_image_format: str = "zarr",
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Create an image from a single dish and interferometer image (feather).
@@ -120,6 +121,25 @@ def feather(
     output_image_format : {"zarr", "fits"}, optional
         Format of the output image: a Zarr store, or a directory with
         ``SKY.fits`` (``io_engine="chunk"`` only). Default ``"zarr"``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``
+        and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run to
+        run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -164,11 +184,15 @@ def feather(
 
     # --- Supplied configuration and filesystem policy ---
     if not input_checked:
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
         from astroviper.processing_functions.imaging.config_check.param_check_feather import (
             check_feather_config,
         )
 
         check_feather_config(outim, highres, lowres)
+        check_kernels(kernels)
     overwrite = outim.get("overwrite", False)
     if not overwrite and os.path.exists(outim["name"]):
         raise RuntimeError(
@@ -312,6 +336,7 @@ def feather(
         "to_disk": True,
         "compressor": compressor,
         "io_engine": io_engine,
+        "kernels": kernels,
     }
 
     t0 = time.time()

@@ -25,22 +25,23 @@ AVX2 code lives in ``*_avx2.cpp`` units built without LTO, which must define
 no weak or unique symbol (``nm`` types W, V, u): the linker may otherwise keep
 an AVX2 unit's copy of an inline or template function for every caller,
 generic code included. Their object files are read from the build directory,
-``ASTROVIPER_BUILD_DIR`` or else ``build/*`` of the repository (the package's
-default), only where the module linked there is the installed one, byte for
-byte; the test is skipped when there is none. From the same objects, the
-installed module's instructions on registers wider than xmm must be its AVX2
-units' (by mnemonic and count), so that no generic object, whose LTO bytecode
-objdump cannot read, emits AVX code. Where a C++ compiler is on the
+the suite's option ``--kernels-build-dir`` or else ``build/*`` of the
+repository (the package's default), only where the module linked there is
+the installed one, byte for byte; the test is skipped when there is none.
+From the same objects, the installed module's instructions on registers
+wider than xmm must be its AVX2 units' (by mnemonic and count), so that no
+generic object, whose LTO bytecode objdump cannot read, emits AVX code.
+Where a C++ compiler is on the
 path, each AVX2 unit is also compiled at every optimisation level a build
 type gives it (Debug: -Og, see cmake/AstroviperKernels.cmake) and checked the
 same way.
 
 A fast module that is not installed (a build with
 ``ASTROVIPER_BUILD_FAST_KERNELS=OFF``, or one whose configure-time checks
-skipped it) skips its tests, unless ``ASTROVIPER_EXPECT_FAST_KERNELS`` is set (not empty
-or ``0``), as a Linux x86-64 CI job should set it: then it fails them, so that
-a module silently lost from such a build is caught. A reference module must be
-installed.
+skipped it) skips its tests, unless the suite's option
+``--kernels-expect-fast`` is given, as a Linux x86-64 CI job should give it:
+then it fails them, so that a module silently lost from such a build is
+caught. A reference module must be installed.
 """
 
 import importlib.machinery
@@ -54,6 +55,8 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+
+from tests.unit.kernels.conftest import OPTIONS
 
 #: The reference extension modules, relative to the ``astroviper`` package.
 REFERENCE_MODULES = [
@@ -73,10 +76,17 @@ REFERENCE_MODULES = [
 FAST_MODULES = [
     "_kernels/fast/dft/_dft_fast_ext",
     "_kernels/fast/dft_image/_dft_image_fast_ext",
+    "_kernels/fast/grid/_grid_fast_ext",
     "_kernels/fast/hogbom/_hogbom_fast_ext",
 ]
 #: The fast-kernel modules with no AVX2 unit (no AVX2 code at all).
-BASELINE_FAST_MODULES = ["_kernels/fast/aspclean/_aspclean_fast_ext"]
+BASELINE_FAST_MODULES = [
+    "_kernels/fast/aspclean/_aspclean_fast_ext",
+    "_kernels/fast/aspclean/_aspclean_dev_ext",
+]
+#: Modules built again from another fast module's sources, with other code and
+#: class layouts under the same names: they export their ``PyInit_*`` alone.
+SECOND_BUILD_MODULES = ["_kernels/fast/aspclean/_aspclean_dev_ext"]
 
 #: FMA3 (vfmadd231pd, vfnmsub132ss, vfmaddsub213ps, ...) and FMA4 mnemonics.
 FMA = re.compile(r"\bvfn?m(?:add|sub|addsub|subadd)\w*")
@@ -103,11 +113,6 @@ def _package():
     return Path(importlib.util.find_spec("astroviper").origin).parent
 
 
-EXPECT = "ASTROVIPER_EXPECT_FAST_KERNELS"
-#: Whether every fast module must be installed (see the module docstring).
-EXPECT_FAST_KERNELS = os.environ.get(EXPECT, "") not in ("", "0")
-
-
 def _module_file(relative):
     """Installed file of an extension module, found without importing it."""
     package = _package()
@@ -116,7 +121,8 @@ def _module_file(relative):
         if path.is_file():
             return path
     message = f"extension module astroviper/{relative} is not installed"
-    if relative.startswith("_kernels/") and not EXPECT_FAST_KERNELS:
+    # --kernels-expect-fast: every fast module must be installed (see above).
+    if relative.startswith("_kernels/") and not OPTIONS["expect_fast"]:
         pytest.skip(f"{message} (fast kernels not built)")
     pytest.fail(message)
 
@@ -229,6 +235,27 @@ def test_baseline_fast_module_has_no_fma_and_no_wide_registers(relative):
     _assert_baseline_code(relative)
 
 
+@pytest.mark.skipif(NM is None, reason="nm (binutils) is not installed")
+@pytest.mark.parametrize(
+    "relative", SECOND_BUILD_MODULES, ids=lambda r: r.split("/")[-1]
+)
+def test_second_build_exports_only_its_init(relative):
+    """asp=gpu's host module and the fast Asp module define the same names
+    (template instantiations, libstdc++'s public std::thread state types)
+    from one source with ``ASP_DEVICE`` on and off. Hidden visibility leaves
+    such names public, so the second build's dynamic symbol table must define
+    ``PyInit_<module>`` alone (its linker version script), and no definition
+    of one module can bind to a call of the other, however they are loaded."""
+    listing = subprocess.run(
+        [NM, "-D", "--defined-only", str(_module_file(relative))],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    names = [line.split()[-1] for line in listing.stdout.splitlines() if line.strip()]
+    assert names == ["PyInit_" + relative.rpartition("/")[2]]
+
+
 @pytest.mark.parametrize("relative", FAST_MODULES, ids=lambda r: r.split("/")[-1])
 def test_fast_module_has_no_fma(relative):
     text = _instructions(_module_file(relative))
@@ -241,7 +268,7 @@ def _avx2_objects(relative):
     """The ``*_avx2.cpp`` object files of a fast module, from the build
     directories whose linked module is the installed one (not a stale tree or
     another wheel tag's)."""
-    configured = os.environ.get("ASTROVIPER_BUILD_DIR")
+    configured = OPTIONS["build_dir"]  # --kernels-build-dir
     roots = (
         [Path(configured)] if configured else Path(__file__).parents[3].glob("build/*")
     )
@@ -294,7 +321,7 @@ def test_fast_module_has_wide_registers_only_in_its_avx2_units(relative):
     if not objects:
         pytest.skip(
             "no build directory with the installed module's objects "
-            "(ASTROVIPER_BUILD_DIR)"
+            "(--kernels-build-dir)"
         )
     units = Counter()
     for path in objects:
@@ -310,7 +337,7 @@ def test_avx2_units_define_no_weak_symbols(relative):
     if not objects:
         pytest.skip(
             "no build directory with the installed module's objects "
-            "(ASTROVIPER_BUILD_DIR)"
+            "(--kernels-build-dir)"
         )
     for path in objects:
         _check_avx2_object(path)

@@ -6,11 +6,15 @@ without reaching any finder. So every import route is watched: a meta-path
 finder for first imports, and wrappers of ``builtins.__import__`` and
 ``importlib.import_module`` for every import, cached or not. Each records and
 refuses an import of a ``cupy*`` package whose importing frame is AstroVIPER
-code. A hooked process then checks its selection, imports every shim and the
-production modules that call them, and makes a hooked call. A positive
-control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
-The FFT module hooks its own functions: it is imported with the shims, and
-feather.py, which imports them by name, with the callers.
+code. A process given a ``kernels`` value (in its arguments) then checks it
+(``python -m astroviper._kernels --check``), imports every shim and the
+production modules that call them, and calls a Hogbom, the FFT, an Asp and the
+gridder entries through ``resolve`` with that value, as the call sites do. A
+positive control, an AstroVIPER-path ``import cupy`` made after zarr's, must be
+caught.
+The FFT module defines its own entries: it is imported with the shims, and
+feather.py, which imports them by name, with the callers. The prewarm module
+imports where ``click`` is missing too (only its Dask preload hook needs it).
 """
 
 import importlib
@@ -21,20 +25,22 @@ from pathlib import Path
 
 import pytest
 
-from astroviper._kernels._switch import parse
-from astroviper._kernels.gpu import _runtime
+from astroviper._kernels import parse_kernels
+from astroviper._kernels.gpu import _runtime, aspclean
 from tests.unit.kernels.conftest import (
     ALL_REF,
     SELF_HOOKED,
     SHIMS,
+    TINY_ASP,
     TINY_FFT,
+    TINY_GRID,
     TINY_HOGBOM,
 )
 
-#: The hooked shims and modules.
+#: The shims and the module that defines the FFT entries.
 HOOKED = [shim for shim, _, _ in SHIMS.values()]
 HOOKED += [name for name, _, _ in SELF_HOOKED.values()]
-#: Production modules that import the hooked shims (or their entries).
+#: Production modules that import the shims (or their entries).
 CALLERS = [
     "astroviper.processing_functions.imaging.deconvolution",
     "astroviper.processing_functions.imaging.direct_fourier_transform",
@@ -44,7 +50,8 @@ CALLERS += [caller for _, _, callers in SELF_HOOKED.values() for caller in calle
 BLOCKED = f"""
 import builtins, importlib, importlib.abc, importlib.util, json, os, sys
 
-PACKAGE = os.path.dirname(importlib.util.find_spec("astroviper").origin) + os.sep
+KERNELS = json.loads(sys.argv[1])
+PACKAGE =os.path.dirname(importlib.util.find_spec("astroviper").origin) + os.sep
 IMPORT_MACHINERY = ("<frozen importlib", importlib.__file__)
 blocked = []
 
@@ -89,15 +96,20 @@ importlib.import_module = guarded_import_module
 
 from astroviper._kernels.__main__ import main
 
-checked = main(["--check"])  # 1 for a gpu selection without CuPy or its NVRTC
+text = KERNELS if isinstance(KERNELS, str) else json.dumps(KERNELS)
+checked = main(["--check", text])  # 1 for a gpu selection without CuPy or its NVRTC
 for module in {HOOKED!r} + {CALLERS!r}:
     importlib.import_module(module)
 {TINY_HOGBOM}
 {TINY_FFT}
+{TINY_ASP}
+{TINY_GRID}
 errors = {{}}
-for kernel, call in (("hogbom", tiny_hogbom), ("fft", tiny_fft)):
+for kernel, call in (
+    ("hogbom", tiny_hogbom), ("fft", tiny_fft), ("asp", tiny_asp), ("grid", tiny_grid)
+):
     try:
-        call()
+        call(KERNELS)
     except RuntimeError as e:  # a gpu call, without CuPy
         errors[kernel] = str(e)
 found = list(blocked)
@@ -120,7 +132,7 @@ print("RESULT", json.dumps({{"blocked": found, "cached": cached, "caught": caugh
 def _installed(relative):
     """Whether the extension module ``astroviper/<relative>`` is installed: its
     file, found without importing it (an import would import the reference
-    shims, and fix the process ISA, at collection)."""
+    shims at collection)."""
     package = Path(importlib.util.find_spec("astroviper").origin).parent
     suffixes = importlib.machinery.EXTENSION_SUFFIXES
     return any((package / (relative + suffix)).is_file() for suffix in suffixes)
@@ -147,33 +159,59 @@ FAST_ASP = pytest.param(
         reason="fast Asp module not built",
     ),
 )
+FAST_GRID = pytest.param(
+    "grid=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/grid/_grid_fast_ext"),
+        reason="fast gridder module not built",
+    ),
+)
 
-# A hogbom=gpu or fft=gpu call of 8 x 8 pixels runs on the CPU (below the
-# pixel floor).
+# A hogbom=gpu or fft=gpu call of 8 x 8 pixels, and an asp=gpu call of 32 x 32
+# pixels, run on the CPU (below the pixel floor), and so does a grid=gpu call of
+# one visibility (below the stencil-update floor).
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
+GPU_ASP = "asp=gpu"
+GPU_GRID = "grid=gpu"
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
 
 
-def _gpu_check(selection):
+def _gpu_check(kernels):
     """--check's status for a gpu selection: 1 without CuPy, or where CuPy
-    would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT)."""
+    would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT; for
+    ``asp=gpu``, where its host module is not built)."""
+    selection = parse_kernels(kernels).selection
     try:
         _runtime.check_environment()
-        if parse(selection)["fft"] == "gpu":
+        if selection["fft"] == "gpu":
             _runtime.check_cufft()
     except (RuntimeError, ValueError):
+        return 1
+    if selection["asp"] == "gpu" and not aspclean.available():
         return 1
     return 0
 
 
 @pytest.mark.parametrize(
     "selection",
-    ["ref", ALL_REF, FAST_DFT, FAST_HOGBOM, FAST_ASP, GPU_HOGBOM, GPU_FFT, "gpu"],
+    [
+        "ref",
+        ALL_REF,
+        FAST_DFT,
+        FAST_HOGBOM,
+        FAST_ASP,
+        FAST_GRID,
+        GPU_HOGBOM,
+        GPU_FFT,
+        GPU_ASP,
+        GPU_GRID,
+        "gpu",
+    ],
 )
-def test_hooked_process_never_imports_cupy(run_python, selection):
-    out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=selection)
+def test_a_selecting_process_never_imports_cupy(run_python, selection):
+    out = run_python("-c", BLOCKED, json.dumps(selection))
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["blocked"] == [] and result["errors"] == {}
     assert result["checked"] == (_gpu_check(selection) if "gpu" in selection else 0)
@@ -182,21 +220,44 @@ def test_hooked_process_never_imports_cupy(run_python, selection):
         assert result["cached"] is True, "the control was not a cached import"
 
 
-@pytest.mark.parametrize(
-    "kernel, floor",
-    [
-        ("hogbom", "ASTROVIPER_KERNELS_GPU_MIN_PIXELS"),
-        ("fft", "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS"),
-    ],
-)
-def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel, floor):
-    """The same process with its Hogbom or FFT calls on the GPU: the one
-    AstroVIPER import of CuPy is the GPU runtime's, at that call, which then
-    raises RuntimeError (here because the import is refused)."""
-    out = run_python("-c", BLOCKED, ASTROVIPER_KERNELS=f"{kernel}=gpu", **{floor: "0"})
+@pytest.mark.parametrize("kernel", ["hogbom", "fft", "asp", "grid"])
+def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
+    """The same process with its Hogbom, FFT, Asp or gridder calls on the GPU (a
+    ``gpu_min_size`` of 0): the one AstroVIPER import of CuPy is the GPU
+    runtime's, at that call, which then raises RuntimeError (here because the
+    import is refused)."""
+    kernels = {"selection": f"{kernel}=gpu", "gpu_min_size": {kernel: 0}}
+    out = run_python("-c", BLOCKED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])
     runtime = "/astroviper/_kernels/gpu/_runtime.py:"
     assert result["blocked"] and all(runtime in b for b in result["blocked"])
     assert list(result["errors"]) == [kernel]
     assert result["errors"][kernel].startswith("CuPy is not available")
-    assert result["checked"] == _gpu_check(f"{kernel}=gpu") and result["caught"] is True
+    assert result["checked"] == _gpu_check(kernels) and result["caught"] is True
+
+
+#: Imports the prewarm module where ``import click`` fails, then looks up its
+#: Dask preload hook.
+WITHOUT_CLICK = """
+import json, sys
+
+sys.modules["click"] = None  # import click raises ImportError
+from astroviper._kernels.gpu import prewarm
+
+try:
+    prewarm.dask_setup
+    hook = "made"
+except ImportError:
+    hook = "ImportError"
+print("RESULT", json.dumps({"main": callable(prewarm.main), "hook": hook}))
+"""
+
+
+def test_the_prewarm_needs_click_only_for_its_dask_hook(run_python):
+    """The prewarm module (``python -m astroviper._kernels.gpu.prewarm``,
+    ``prewarm()``) imports without ``click``, a dependency of Dask's
+    distributed that AstroVIPER does not declare; only its Dask preload hook,
+    ``dask_setup``, made at its first lookup, needs it."""
+    out = run_python("-c", WITHOUT_CLICK)
+    result = json.loads(out.rpartition("RESULT ")[2])
+    assert result == {"main": True, "hook": "ImportError"}

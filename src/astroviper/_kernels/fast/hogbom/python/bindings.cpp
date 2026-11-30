@@ -1,12 +1,15 @@
-// Python entries of the fast Hogbom minor cycle.
+// Python entries of the fast Hogbom model update.
 //
-// clean_cube(*args, **kwargs) and clean_cube_many_threads(*args, **kwargs)
-// take the reference's arguments (deconvolvers/hogbom/python/bindings.cpp)
-// and return the reference's results, or None having written nothing: the
-// caller (__init__.py) then runs the reference with the same arguments. They
-// never raise for their arguments: they decline every call that the reference
-// binding would not run exactly as given, so that pybind11's conversions, the
-// defaults and every error message stay the reference's:
+// clean_cube(*args, isa="best", **kwargs) and clean_cube_many_threads(*args,
+// isa="best", **kwargs) take the reference's arguments
+// (deconvolvers/hogbom/python/bindings.cpp) and return the reference's
+// results, or None having written nothing: the caller (__init__.py) then runs
+// the reference with the same arguments. isa names the routines of the call
+// (fast/common/isa.hpp): "best" or "generic", which give the same bits; any
+// other value raises ValueError. They never raise for the reference's
+// arguments: they decline every call that the reference binding would not run
+// exactly as given, so that pybind11's conversions, the defaults and every
+// error message stay the reference's:
 //
 // * argument names, as pybind11 binds them to the reference's parameters,
 //   compared in place: a keyword whose name UTF-8 cannot encode (a lone
@@ -43,6 +46,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -285,7 +289,7 @@ struct Buffers {
 // The call with the bound arguments, or None; sets `written` before its
 // first write.
 template <typename T>
-py::object run(Entry entry, const Bound& bound, bool& written) {
+py::object run(Entry entry, astroviper::fast::Isa isa, const Bound& bound, bool& written) {
     const std::optional<py::array> residual = ndarray(bound[kResidual]);
     const std::optional<py::array> psf = ndarray(bound[kPsf]);
     const std::optional<py::array> model = ndarray(bound[kModel]);
@@ -411,6 +415,7 @@ py::object run(Entry entry, const Bound& bound, bool& written) {
         cube.divergence.rms_factor = *rms_factor;
         cube.divergence.peak_factor = static_cast<T>(*peak_factor);
         cube.threads = *threads;
+        cube.isa = isa;
         cube.iterations = b.iterations.mutable_data();
         cube.stop_code = b.stop_code.mutable_data();
         cube.history = *record ? b.history.data() : nullptr;
@@ -459,15 +464,17 @@ py::object run(Entry entry, const Bound& bound, bool& written) {
 
 // A call's result, or None. An allocation failure before the first write
 // (`written`, which run() sets) declines the call, as an argument error does.
-py::object call(Entry entry, const py::args& args, const py::kwargs& kwargs) {
+py::object call(Entry entry, const std::string& isa, const py::args& args,
+                const py::kwargs& kwargs) {
+    const astroviper::fast::Isa routines = astroviper::fast::parse_isa(isa);
     bool written = false;
     try {
         Bound bound{};
         if (!match(args, kwargs, bound)) return py::none();
         const std::optional<py::array> residual = ndarray(bound[kResidual]);
         if (!residual) return py::none();
-        if (of_type<float>(*residual)) return run<float>(entry, bound, written);
-        if (of_type<double>(*residual)) return run<double>(entry, bound, written);
+        if (of_type<float>(*residual)) return run<float>(entry, routines, bound, written);
+        if (of_type<double>(*residual)) return run<double>(entry, routines, bound, written);
         return py::none();
     } catch (const std::bad_alloc&) {
         if (written) throw;
@@ -482,21 +489,25 @@ py::object call(Entry entry, const py::args& args, const py::kwargs& kwargs) {
 
 PYBIND11_MODULE(_hogbom_fast_ext, module) {
     module.doc() =
-        "Fast Hogbom minor cycle: the results of the reference clean_cube and "
+        "Fast Hogbom model update: the results of the reference clean_cube and "
         "clean_cube_many_threads, bit for bit, declining every other call to the reference";
-    module.attr("ISA") = hclean_fast::kernels().isa;  // chosen once, at this import
+    // The routines that isa="best" selects in this process.
+    module.attr("ISA") = hclean_fast::kernels(astroviper::fast::best_isa()).isa;
     module.def(
         "clean_cube",
-        [](const py::args& args, const py::kwargs& kwargs) {
-            return call(Entry::clean_cube, args, kwargs);
+        [](const py::args& args, const std::string& isa, const py::kwargs& kwargs) {
+            return call(Entry::clean_cube, isa, args, kwargs);
         },
-        "clean_cube(*args, **kwargs) with the reference's arguments: cleans the cube in place and "
-        "returns the reference's results, or writes nothing and returns None (the caller then "
-        "runs the reference).");
+        "clean_cube(*args, isa='best', **kwargs) with the reference's arguments: cleans the cube "
+        "in place and returns the reference's results, or writes nothing and returns None (the "
+        "caller then runs the reference). isa: the routines of the call, 'best' (those of ISA) "
+        "or 'generic' (the baseline ones, the same bits).",
+        py::arg("isa") = "best");
     module.def(
         "clean_cube_many_threads",
-        [](const py::args& args, const py::kwargs& kwargs) {
-            return call(Entry::clean_cube_many_threads, args, kwargs);
+        [](const py::args& args, const std::string& isa, const py::kwargs& kwargs) {
+            return call(Entry::clean_cube_many_threads, isa, args, kwargs);
         },
-        "clean_cube_many_threads(*args, **kwargs), likewise.");
+        "clean_cube_many_threads(*args, isa='best', **kwargs), likewise.",
+        py::arg("isa") = "best");
 }

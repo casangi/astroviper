@@ -38,8 +38,17 @@ def _sky_image_visibilities(
     pointing_ra_dec,
     w_term,
     processing_function_threads,
+    *,
+    kernels: str | dict | None = None,
 ):
-    """Visibilities of ``sky_image`` through the one beam of every antenna."""
+    """Visibilities of ``sky_image`` through the one beam of every antenna.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
     from astroviper.processing_functions.simulation.antenna_beams import (
         symmetric_beam_response,
     )
@@ -77,6 +86,7 @@ def _sky_image_visibilities(
         gridding_kernel_params=predict.get("gridding_kernel_params"),
         fft_padding=predict.get("fft_padding", 1.2),
         processing_function_threads=processing_function_threads,
+        kernels=kernels,
     )
 
 
@@ -118,6 +128,8 @@ def simulate_processing_set(
     sky_components: list | None = None,
     sky_model_image: xr.Dataset | None = None,
     sky_model_image_predict: dict | None = None,
+    *,
+    kernels: str | dict | None = None,
 ) -> tuple[xr.Dataset, dict]:
     """Simulate the visibilities of a sky of analytic components for a block of times and channels.
 
@@ -268,6 +280,25 @@ def simulate_processing_set(
         ``{"predict": "gridded", "gridding_kernel_params": ...,
         "fft_padding": 1.2}``, FFT and degridding with an anti-aliasing kernel,
         which has no w term and so needs ``uvw_params["w_term"]`` False.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``
+        and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run to
+        run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -367,6 +398,7 @@ def simulate_processing_set(
             pointing_ra_dec,
             uvw_params["w_term"],
             processing_function_threads,
+            kernels=kernels,
         )
         timing["T_sky_image"] = _time.time() - start
 

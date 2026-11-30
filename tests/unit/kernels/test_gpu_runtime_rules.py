@@ -1,4 +1,5 @@
-"""Tests of the foundation rules of the GPU kernels (INTEGRATION.md P6-P8, P10).
+"""Tests of the foundation rules of the GPU kernels (INTEGRATION.md P6-P8; the
+options replace P10's variables).
 
 * The prelude (P7): ``cuda/exact_fp.cuh`` holds ``cuda/hogbom_exact.cu``'s
   section "IEEE operations, never flushed" byte for byte (both as installed);
@@ -12,10 +13,12 @@
 * The device lock (P6): :func:`_runtime.claim` lets a kernel of
   ``ROUTE_WHEN_BUSY`` (grid, asp, dft, dft_image) take the lock or, when
   another call holds it, go on at once without it; hogbom and fft wait for it.
-* The variables (P10): ``_knobs`` names every floor by the scheme, hogbom's
-  and fft's as they shipped, and reads them as their own readers do.
-* The prewarm (P8): with nothing selected it prewarms the modules whose
-  extension is available; a selection is prewarmed whatever it is, and a
+* The options: a ``gpu`` module's settings are its ``bind`` options
+  ``gpu_min_size`` and ``gpu_memory_limit``, validated by
+  :func:`_runtime.bind_options`; ``kernels["gpu_min_size"]`` takes only the
+  kernels that have a ``gpu`` implementation.
+* The prewarm (P8): with no ``gpu`` kernel selected it prewarms the modules
+  whose extension is available; a selection is prewarmed whatever it is, and a
   selected module that cannot run fails the prewarm loudly.
 """
 
@@ -27,9 +30,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from astroviper._kernels import _knobs
-from astroviper._kernels._switch import ENV
-from astroviper._kernels.gpu import _runtime, fft, hogbom, prewarm
+from astroviper._kernels import _switch, parse_kernels
+from astroviper._kernels.gpu import _runtime, fft, prewarm
 from tests.unit.kernels import grid_cases, ptx_audit
 
 CUDA = importlib.resources.files("astroviper._kernels.gpu").joinpath("cuda")
@@ -286,72 +288,97 @@ def test_a_busy_device_routes_the_kernels_that_may_and_the_others_wait():
     assert not device.lock.locked()
 
 
-# ---------------------------------------------------------------- the variables
-def test_the_floors_follow_the_scheme():
-    assert _knobs.GPU_FLOORS["hogbom"] == hogbom.MIN_PIXELS_ENV
-    assert _knobs.GPU_FLOORS["fft"] == fft.MIN_PIXELS_ENV
-    assert _knobs.GPU_FLOORS == {
-        "hogbom": "ASTROVIPER_KERNELS_GPU_MIN_PIXELS",
-        "fft": "ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS",
-        "grid": "ASTROVIPER_KERNELS_GPU_GRID_MIN_UPDATES",
-        "dft": "ASTROVIPER_KERNELS_GPU_DFT_MIN_TERMS",
-        "asp": "ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS",
-    }
-    assert _knobs.gpu_name("dft", "share") == "ASTROVIPER_KERNELS_GPU_DFT_SHARE"
-    assert _knobs.override_name("dft", "b_core") == "ASTROVIPER_KERNELS_TEST_DFT_B_CORE"
+# ---------------------------------------------------------------- the options
+def test_every_gpu_module_takes_the_two_gpu_options():
+    """The settings of a ``gpu`` implementation are the keyword options of its
+    module's ``bind`` (what ``_switch._bind`` reads), ``None`` by default: the
+    floor in the kernel's unit (``GPU_MIN_SIZE_UNITS``) below which a call
+    runs on the CPU, ``DEFAULT_MIN_SIZE`` when ``None``, and the memory limit.
+    Test options, ``_``-prefixed (D-D1), may follow."""
+    assert set(prewarm.MODULES) == set(_switch.GPU_MIN_SIZE_UNITS)
+    for kernel, module in prewarm.MODULES.items():
+        assert _switch._REGISTRY[kernel]["gpu"] == module.__name__
+        public = {k: v for k, v in module.bind.__kwdefaults__.items() if k[0] != "_"}
+        assert public == {
+            "gpu_min_size": None,
+            "gpu_memory_limit": None,
+        }
+        assert type(module.DEFAULT_MIN_SIZE) is int and module.DEFAULT_MIN_SIZE >= 0
 
 
-@pytest.mark.parametrize("value", [None, "0", "17", "-1", "abc", "1.5", "", " 8 "])
-def test_the_floor_reader_is_hogbom_and_ffts(monkeypatch, value):
-    for module, kernel in ((hogbom, "hogbom"), (fft, "fft")):
-        if value is None:
-            monkeypatch.delenv(module.MIN_PIXELS_ENV, raising=False)
-        else:
-            monkeypatch.setenv(module.MIN_PIXELS_ENV, value)
-        try:
-            expected = module.min_pixels()
-        except ValueError as e:
-            with pytest.raises(ValueError) as raised:
-                _knobs.floor(kernel, module.DEFAULT_MIN_PIXELS, "pixel")
-            assert str(raised.value) == str(e)
-        else:
-            assert _knobs.floor(kernel, module.DEFAULT_MIN_PIXELS, "pixel") == expected
+@pytest.mark.parametrize(
+    "floor, limit, expected",
+    [
+        (None, None, (None, None)),
+        (0, 6442450944, (0, ("bytes", 6442450944))),
+        (33554432, "25%", (33554432, ("fraction", 0.25))),
+    ],
+)
+def test_bind_options_validates_the_gpu_options(floor, limit, expected):
+    assert _runtime.bind_options(floor, limit) == expected
 
 
-def test_a_knob_is_parsed_or_named_in_its_error(monkeypatch):
-    name = _knobs.override_name("asp", "force")
-    monkeypatch.delenv(name, raising=False)
-    assert _knobs.knob(name, "none", str.lower, "a mode") == "none"
-    monkeypatch.setenv(name, "FAIL@3")
-    assert _knobs.knob(name, "none", str.lower, "a mode") == "fail@3"
-    monkeypatch.setenv(name, "x")
-    with pytest.raises(
-        ValueError, match=r"ASTROVIPER_KERNELS_TEST_ASP_FORCE='x': expected a fraction"
-    ):
-        _knobs.knob(name, 0.0, float, "a fraction")
+@pytest.mark.parametrize(
+    "floor, limit, error, message",
+    [
+        (-1, None, ValueError, "gpu_min_size=-1: expected an integer >= 0"),
+        (
+            True,
+            None,
+            TypeError,
+            "gpu_min_size=True: expected an integer >= 0, not bool",
+        ),
+        (1.5, None, TypeError, "gpu_min_size=1.5: expected an integer >= 0, not float"),
+        (None, 0, ValueError, "gpu_memory_limit=0: expected a byte count > 0"),
+        (None, 1.5e9, TypeError, "gpu_memory_limit must be None, an int or a str"),
+    ],
+)
+def test_bind_options_names_the_option_it_refuses(floor, limit, error, message):
+    with pytest.raises(error) as raised:
+        _runtime.bind_options(floor, limit)
+    assert type(raised.value) is error and str(raised.value).startswith(message)
+
+
+def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation():
+    """``kernels["gpu_min_size"]`` takes the kernels that have ``gpu``; the
+    DFT's floor comes with its ``gpu`` module."""
+    choice = parse_kernels({"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 0}})
+    assert dict(choice.gpu_min_size) == {"hogbom": 0}
+    for kernel in ("dft",):
+        with pytest.raises(ValueError) as raised:
+            parse_kernels({"gpu_min_size": {kernel: 0}})
+        assert str(raised.value) == (
+            f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
+            "kernels with one: asp, fft, grid, hogbom"
+        )
 
 
 # ---------------------------------------------------------------- the prewarm
 def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
-    monkeypatch.delenv(ENV, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft"]
+    """Without a selection of a ``gpu`` kernel, the modules whose extension is
+    available; a selection is prewarmed whatever it is (no device is
+    touched here)."""
+    built = ["asp"] if prewarm.MODULES["asp"].available() else []  # its host module
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *built, "grid"]
+    assert prewarm.prewarm_kernels("dft=fast") == ["hogbom", "fft", *built, "grid"]
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom"]
-    monkeypatch.setenv(ENV, "fft=gpu")
-    assert prewarm.prewarm_kernels() == ["fft"]  # selected: prewarmed whatever it is
+    assert prewarm.prewarm_kernels() == ["hogbom", "grid"]
+    assert prewarm.prewarm_kernels("fft=gpu") == ["fft"]
+    assert prewarm.prewarm_kernels({"selection": "fft=gpu"}) == ["fft"]
+    with pytest.raises(ValueError, match="kernels='fft=fast', token 'fft=fast'"):
+        prewarm.prewarm_kernels("fft=fast")
 
 
 def test_a_selected_module_that_cannot_run_fails_the_prewarm(monkeypatch, capsys):
     def unavailable():
-        raise RuntimeError("fft=gpu: its extension is not built")
+        raise RuntimeError("its extension is not built")
 
-    monkeypatch.setenv(ENV, "fft=gpu")
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
     monkeypatch.setattr(fft, "check_environment", unavailable)
-    assert prewarm.main([]) == 1
+    assert prewarm.main(["--kernels", "fft=gpu"]) == 1
     assert (
-        "GPU prewarm failed: fft=gpu: its extension is not built"
+        "GPU prewarm failed: kernels: fft=gpu: its extension is not built"
         in capsys.readouterr().err
     )
