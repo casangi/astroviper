@@ -737,6 +737,7 @@ def residual_update_cube_single_field(
                 image_data_group_out_name=image_data_group_out_name,
                 processing_function_threads=processing_function_threads,
                 complex_dtype=complex_dtype,
+                kernels=kernels,
             )
         )
         T_grid = time.time() - T_start_grid

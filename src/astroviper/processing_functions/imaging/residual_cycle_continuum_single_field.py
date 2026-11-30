@@ -454,6 +454,7 @@ def residual_cycle_continuum_single_field(
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
             input_checked=True,
         )
 

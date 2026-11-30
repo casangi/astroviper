@@ -272,6 +272,28 @@ CHAIN = {
         f"{IM}/imaging_weighting/grid_imaging_weights.py",
         "degrid_imaging_weights",
     ): KEYWORD,
+    # the DFT imager (dft_image): the call-site functions and their callers
+    (f"{IM}/direct_fourier_transform.py", "add_dft_image_single_field"): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "add_dft_image_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_undeconvolved_image_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_point_spread_function_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_undeconvolved_image_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_point_spread_function_continuum_single_field",
+    ): KEYWORD,
 }
 
 #: Keyword functions that have no docstring, so no entry to check.
@@ -326,6 +348,11 @@ ENTRIES = {
         f"{_SHIMS}.imaging_weighting.grid_imaging_weights_cpp",
         "degrid_imaging_weights",
     ): "weights",
+    (f"{_SHIMS}.gridders.direct_fourier_transform_cpp", "dft_image"): "dft_image",
+    (
+        f"{_SHIMS}.gridders.direct_fourier_transform_cpp",
+        "dft_image_uv_sampling",
+    ): "dft_image",
 }
 
 #: The one module besides the CHAIN files that may import astroviper._kernels.
