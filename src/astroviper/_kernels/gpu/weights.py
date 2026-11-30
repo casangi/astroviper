@@ -58,8 +58,10 @@ Each call takes one path, reported to the kernel switch for its trace line:
     (another call holds the device, when the GPU runtime routes a busy
     ``weights`` call instead of waiting), ``"does not fit"`` (in the device
     memory that is free and that its ``gpu_memory_limit`` and CuPy's pool
-    limit allow) or ``"no weights=fast"``. Its ``cpu_path`` says what ran it:
-    ``"fast"`` or ``"ref"``.
+    limit allow, every buffer of the call counted, or, before anything is
+    written, the host could not allocate the flags or the ``sum_weight``
+    copy, or start the thread of the sums) or ``"no weights=fast"``. Its
+    ``cpu_path`` says what ran it: ``"fast"`` or ``"ref"``.
 ``"declined"``
     ``weights=fast``'s checks decline the call (``reason``: the rule, as
     ``weights=fast`` names it): every call that the reference binding would
@@ -539,9 +541,11 @@ class _Worker:
 
     def run(self):
         """None: the GPU wrote the call's results; else the reason the CPU
-        path runs it (``"does not fit"``). A CUDA error raises
-        ``RuntimeError`` having written nothing, unless it failed while the
-        results were copied back (its note says so)."""
+        path runs it (``"does not fit"``: the device's memory, or before
+        anything is written a host ``MemoryError`` or a thread that cannot
+        start). A CUDA error raises ``RuntimeError`` having written nothing,
+        unless it failed while the results were copied back (its note says
+        so)."""
         names = self.names()
         t0 = time.perf_counter()
         functions = self.device.module("weights_exact", names, prelude=_PRELUDE)
@@ -550,12 +554,12 @@ class _Worker:
         try:
             self._run(functions)
             return None
-        except (_DoesNotFit, oom) as e:
+        except (_DoesNotFit, oom, MemoryError) as e:
             if not self.writing:  # nothing written: the CPU path runs it whole
                 return "does not fit"
             _runtime.clear_frames(e)
             raise RuntimeError(
-                f"weights=gpu: {self.entry} ran out of device memory while it wrote its "
+                f"weights=gpu: {self.entry} ran out of memory while it wrote its "
                 "results: part of its outputs may be written"
             ) from e
         except BaseException as e:
@@ -780,10 +784,12 @@ class _Sums:
             except BaseException as e:  # re-raised by join
                 self.error = e
 
-        self.thread = threading.Thread(
-            target=work, name="weights=gpu sums", daemon=True
-        )
-        self.thread.start()
+        thread = threading.Thread(target=work, name="weights=gpu sums", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as e:  # "can't start new thread": nothing written yet
+            raise _DoesNotFit() from e
+        self.thread = thread
 
     def join(self, quiet=False):
         if self.thread is not None:

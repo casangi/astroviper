@@ -451,6 +451,72 @@ def test_the_second_fit_counts_the_buffers_still_to_come(
             )
 
 
+def _raising(error):
+    def raising(*args, **kwargs):
+        raise error
+
+    return raising
+
+
+#: The resource failures of each entry (the sort and the sums' thread are the
+#: gridder's only).
+FAILURES = [
+    (entry, failure)
+    for entry in wc.ENTRIES
+    for failure in ("device box", "sort", "host memory", "thread start")
+    if entry.startswith("grid") or failure in ("device box", "host memory")
+]
+
+
+@pytest.mark.parametrize(
+    "entry,failure", FAILURES, ids=[f"{e[:4]}-{f}" for e, f in FAILURES]
+)
+def test_a_resource_failure_before_writing_runs_the_call_on_its_cpu_path(
+    entry, failure, device, reports, monkeypatch
+):
+    """Review round 1, C2 and H3 (b): CuPy's OutOfMemoryError for the boxes,
+    the sort's MemoryError (gridder), a host MemoryError, a thread that
+    cannot start (the gridder's sums): nothing has been written, so the call
+    is routed ``"does not fit"`` and runs on weights=fast."""
+    oom = device.cp.cuda.memory.OutOfMemoryError
+    if failure == "device box":
+        empty = gpu_weights._Worker.empty
+
+        def failing_box(self, shape, dtype):
+            if "box_bytes" in self.stats:  # the boxes are the first after it
+                raise oom(1, 0)
+            return empty(self, shape, dtype)
+
+        monkeypatch.setattr(gpu_weights._Worker, "empty", failing_box)
+    elif failure == "sort":
+        sort = gpu_weights._Grid._sort
+
+        class Keys:
+            size = 1
+
+            def sort(self):
+                raise MemoryError("std::bad_alloc")
+
+        monkeypatch.setattr(
+            gpu_weights._Grid, "_sort", lambda self, keys: sort(self, Keys())
+        )
+    elif failure == "host memory":
+        monkeypatch.setattr(gpu_weights, "_scales", _raising(MemoryError()))
+    else:
+
+        class Thread(threading.Thread):
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(gpu_weights.threading, "Thread", Thread)
+    with np.errstate(all="ignore"):
+        _, oracle = _reference(wc.random_case(81, entry))
+    case = wc.random_case(81, entry)
+    assert _on_gpu(case) == ("ok", None)
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    assert _final(reports) == ("routed", {"reason": "does not fit", "cpu_path": "fast"})
+
+
 @pytest.mark.parametrize("entry", wc.ENTRIES)
 def test_a_failing_launch_raises_with_nothing_written(entry, device, monkeypatch):
     case = wc.random_case(76, entry)
