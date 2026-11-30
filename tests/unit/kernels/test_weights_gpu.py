@@ -6,12 +6,13 @@ binding called with the same arguments in the same process, every byte of
 every buffer compared (guards and NaN payloads included).
 
 * Routing, no device needed: the decline corpus takes path ``"declined"``
-  with ``weights=fast``'s rule, and the reference's outcome; the default
-  floor routes the corpus's small calls (``"floor"``, ``cpu_path`` fast);
-  ``"empty"``, ``"shape"``, ``"fp_environment"`` (a fresh interpreter whose
-  calling thread rounds toward zero, or flushes to zero), ``"no
-  weights=fast"``; the options of ``bind``; importing the module imports
-  neither CuPy nor a fast module.
+  with ``weights=fast``'s rule, and the reference's outcome (a float32
+  weights array with a signalling NaN also under NumPy's three error
+  policies); the default floor routes the corpus's small calls (``"floor"``,
+  ``cpu_path`` fast); ``"empty"``, ``"shape"``, ``"fp_environment"`` (a fresh
+  interpreter whose calling thread rounds toward zero, or flushes to zero;
+  a host that is not x86-64), ``"no weights=fast"``; the options of
+  ``bind``; importing the module imports neither CuPy nor a fast module.
 * On the GPU (skipped without CuPy or a device): every taken call of the
   corpus at a floor of 0 runs on the GPU (path ``"gpu"``) with the
   reference's bytes at ``processing_function_threads`` 1, 6, 0 and -1; chunks
@@ -137,6 +138,26 @@ def test_routing_rules(monkeypatch):
     empty = wc.random_case(70, "degrid_imaging_weights", n_pol_out=0)
     reason, call = fast._accept(empty.entry, **empty.kwargs)
     assert gpu_weights._routing(empty.entry, call, 0, fast) == "empty"
+
+
+def test_a_host_that_is_not_x86_64_runs_every_call_on_weights_fast(
+    monkeypatch, reports, no_device_run
+):
+    """Review round 1, C3: the device makes x86's NaNs (SSE2's default NaN),
+    so on another host every call runs on weights=fast (routed
+    ``"fp_environment"``) and the default prewarm leaves weights out."""
+    monkeypatch.setattr(gpu_weights, "_X86_64", False)
+    assert gpu_weights.available() is False
+    for entry in wc.ENTRIES:
+        with np.errstate(all="ignore"):
+            _, oracle = _reference(wc.random_case(79, entry, special=True))
+            case = wc.random_case(79, entry, special=True)
+            gpu_weights.bind(entry, **ON_GPU)(**case.kwargs)
+        assert wc.same_bytes(case.snapshot(), oracle) == []
+        assert _final(reports) == (
+            "routed",
+            {"reason": "fp_environment", "cpu_path": "fast"},
+        )
 
 
 @pytest.mark.parametrize("policy", wc.POLICIES)

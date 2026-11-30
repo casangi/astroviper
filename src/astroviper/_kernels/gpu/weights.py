@@ -9,7 +9,10 @@ the reference's, NaNs included, whatever ``processing_function_threads`` is;
 so are they for every call that runs on the CPU path, which is
 ``weights=fast`` (the reference's bits at any thread count) or, for the calls
 it declines, the reference as given. The words that the reference does not
-change keep their bytes.
+change keep their bytes. The GPU runs calls on x86-64 hosts only: it makes
+the NaNs of x86's SSE2 arithmetic (the default NaN of an invalid operation
+has its sign set), which an AArch64 host's reference does not, so on any
+other host every call runs on the CPU path (routed ``"fp_environment"``).
 
 They are the reference's because the GPU makes, for each word, the
 reference's operations on the reference's operands in its order
@@ -53,7 +56,8 @@ Each call takes one path, reported to the kernel switch for its trace line:
     n_vis_chan, than ``gpu_min_size``, the option of :func:`bind`,
     ``kernels["gpu_min_size"]["weights"]``; default ``DEFAULT_MIN_SIZE``),
     ``"fp_environment"`` (the calling thread does not round to nearest, or
-    flushes subnormals), ``"shape"`` (more channels than a chunk holds,
+    flushes subnormals, or the host is not x86-64: see above), ``"shape"``
+    (more channels than a chunk holds,
     ``CHUNK_SAMPLES``, or more grid cells than a key holds), ``"device_busy"``
     (another call holds the device, when the GPU runtime routes a busy
     ``weights`` call instead of waiting), ``"does not fit"`` (in the device
@@ -113,6 +117,7 @@ import importlib.machinery
 import importlib.util
 import itertools
 import logging
+import platform
 import threading
 import time
 from pathlib import Path
@@ -166,6 +171,8 @@ _KEY_CELLS = (
 )  # box cells a key holds (21 bits for the sample and the cell's side)
 _F32, _F64 = np.dtype(np.float32), np.dtype(np.float64)
 _TYPE = {_F32: "float", _F64: "double"}
+#: Whether the host is x86-64, whose NaN results (SSE2's) the device makes.
+_X86_64 = platform.machine().lower() in ("x86_64", "amd64")
 #: weights=fast's rule 4 for a float32 data-weight array with a signalling NaN.
 _SIGNALLING_NAN = "rule 4: signalling NaN weights"
 
@@ -241,9 +248,11 @@ def check_environment():
 
 
 def available():
-    """Whether the GPU path can run: ``weights=fast``'s extension is installed
-    (its file, found without importing it or the fast module). The default
-    prewarm prewarms this module only then."""
+    """Whether the GPU path can run: the host is x86-64 and ``weights=fast``'s
+    extension is installed (its file, found without importing it or the fast
+    module). The default prewarm prewarms this module only then."""
+    if not _X86_64:
+        return False
     spec = importlib.util.find_spec("astroviper._kernels.fast")
     if spec is None or not spec.submodule_search_locations:
         return False
@@ -307,7 +316,7 @@ def _routing(entry, call, floor, fast):
         return "empty"
     if samples < floor:
         return "floor"
-    if not fast._fp_default():
+    if not (_X86_64 and fast._fp_default()):
         return "fp_environment"
     grid = call["grid" if entry == "grid_imaging_weights" else "grid_imaging_weight"]
     if (

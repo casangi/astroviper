@@ -9,6 +9,9 @@
 // sample, polarization 0 read; float64, or float32 widened exactly as read, weight_f64), the per-channel uv scales
 // and grid planes are the host's (the reference's expressions).
 //
+// NaNs are x86's (SSE2's default NaN has its sign set): the host routes every call to its CPU path on any other
+// architecture.
+//
 // Gridder: weights_extents places every sample and widens each plane's box (the first and last u and v of the cells
 // that receive a weight: atomicMin/atomicMax) and writes its flags (bit 0: the direct cell receives its weight, bit 1:
 // the conjugate cell), from which the host adds the sum_weight terms in sample order. weights_keys writes one key per
