@@ -18,6 +18,14 @@ C2
     (``cuda/dft_direct.cu``, after the preludes ``exact_fp.cuh`` and
     ``dft_phasor.cuh``). It is the direct sum; there is no NUFFT, gridding,
     w-stacking, w-projection or truncated expansion anywhere.
+C3
+    Every call on the path ``"gpu_s"`` writes ``dft=fast``'s path S bytes
+    (``fast/dft/src/dft_separable.cpp``), whatever its
+    ``processing_function_threads``: path S's layout and packed weights from
+    ``dft=fast``'s own analysis and packing on the host (``_analyse``,
+    ``_pack``), then path S's operations in its order, each one IEEE binary64
+    operation rounded to nearest even, on the device (``_dft_s``). It is the
+    exact separable sum, with the same exclusions as C2.
 C4
     Only the samples that the reference writes are written: the used rows
     (all three uvw finite) x every channel x every polarization whose current
@@ -26,13 +34,26 @@ C4
 Each call takes one route, by the fast extension's ``decide()`` (the decision
 of ``dft=fast``'s own ``dft_predict``, made without writing anything):
 
-* path S (w = 0 in every used row, separable sum): ``dft=fast`` runs it;
+* path S (w = 0 in every used row, separable sum): ``gpu_s``, path S's
+  operations on the GPU, its bytes (C3), unless the call is routed to the
+  CPU below;
 * path B with every model plane on engine R (the reference's arithmetic on
   the CPU; the w = 0 calls whose path S would cost too much, D-B2, included):
   the GPU, whose bytes are engine R's (C2), unless the call is routed to the
   CPU below;
-* path B with any plane on another engine: ``dft=fast`` runs it;
+* path B with any plane on engine O (``dft=fast``'s exact sum over the
+  orbits of a dense mirror-symmetric plane, within an oracle bound of the
+  exact value, not the reference's bits): ``dft=fast`` runs it on the CPU,
+  on its own path B (neither the GPU nor ``gpu_s``: no GPU kernel has
+  engine O's bits);
 * declined: the reference runs it, as ``dft=fast`` would.
+
+A call with a keyword of the fast extension's own options (``isa``,
+``_core``, ``_engine``, ``_keep``, ``_decision``) is declined, as
+``dft=fast`` declines it: the reference has no such parameter and raises
+its ``TypeError``. After ``decide()`` every CPU route passes the decision
+that it kept (``_keep``) to the extension's ``dft_predict`` (``_decision``),
+which then counts engine O's planes once.
 
 Routing a call to the CPU never changes a byte: every CPU route runs
 ``dft=fast``'s extension, which writes ``dft=fast``'s bytes (the reference
@@ -78,12 +99,29 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     else None), ``cpu_share_declined`` (the share declined and the GPU
     computed its rows) and ``share_reason`` (why the ``"auto"`` share gave
     the GPU every row: ``"unrated"``, the device's FP64 class has no
-    measured rates and no GPU call of the call's kind has measured one in
-    this process; ``"fraction"``, the CPU's fraction of the two rates is
-    outside [0.1, 0.9]; ``"units"``, a side would have no unit; ``"short"``,
-    a part would take less than 0.2 s; else None).
-``"S"``, ``"B"``
-    ``dft=fast`` ran it, on its own path, as ``dft=fast`` would.
+    measured rates and no GPU call of the call's kind and threads has
+    measured one in this process; ``"fraction"``, the CPU's fraction of the
+    two rates is outside [0.1, 0.9]; ``"units"``, a side would have no unit;
+    ``"short"``, a part would take less than 0.2 s; else None).
+``"gpu_s"``
+    The GPU ran a path S call (C3). (A path S call is reported as
+    ``"gpu_s"``, or ``"routed"`` with ``cpu_path`` ``"S"``.) Its fields:
+    ``planes``, ``samples``, ``mac`` (the multiply-adds of path S), ``n_b``
+    (the smallest block size), ``band_rows``, ``var`` and ``emu`` (the cos/sin
+    variant and the GEMM's EMU mask that ran the most samples; None when no
+    block ran on the device), ``host_s`` (the analysis and the packing),
+    ``device_s``, ``init_s``, ``compile_s``, ``samples_written`` (with a CPU
+    share's samples once it has written them), ``cpu_share`` (the CPU's
+    fraction of the used rows), ``gpu_rows``, ``cpu_rows`` (the used rows that
+    each side computed), ``cpu_s``, ``share_rule`` (``"off"``, ``"forced"``,
+    ``"auto"``, or why the call was not shared: ``"unrated"``, ``"times"``,
+    ``"memory"``, ``"decide"``), ``cpu_share_declined``, ``zero_tiles`` (the
+    fraction of the GEMM's tile-steps skipped as all +-0) and
+    ``skipped_mac`` (the multiply-adds they skip: each skipped tile-step's
+    rows x columns, at most 64 x 16, times the samples).
+``"B"``
+    ``dft=fast`` ran it on its own path B, as ``dft=fast`` would: a call
+    with a plane on engine O. (A path S call is never reported as ``"S"``.)
 ``"routed"``
     ``dft=fast``'s extension ran it on the CPU (``cpu_path``: the path that
     the extension took, or ``"ref"`` when it declined the call and the
@@ -94,7 +132,20 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         samples);
     ``"fill"``
         too few samples per model plane for the GPU to be faster than the
-        CPU's threads;
+        CPU's threads (path S: too few multiply-adds, below about 0.3 s of
+        the CPU's threads, at most its physical cores);
+    ``"layout"``
+        path S: ``dft=fast``'s analysis gave a plane no layout (it cannot
+        follow ``decide()``'s S, which runs the same analysis);
+    ``"fit"``
+        the device memory the call needs is more than it may use, even after
+        the device's caches were dropped; nothing was written (path B: its
+        largest band of kept pixels, twice, and its largest block of samples
+        and sums; path S: a plane's device buffers, even in blocks of 8
+        samples);
+    ``"share"``
+        path S: the ``"auto"`` share found the CPU's threads faster (more
+        than 0.9 of the two rates);
     ``"empty"``
         nothing to compute: no sample, no pixel or no polarization;
     ``"range"``
@@ -112,12 +163,7 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         a plane with samples with more than four distinct chains (its
         referenced polarizations, bitwise-equal planes merged);
     ``"device_busy"``
-        another call held the device;
-    ``"fit"``
-        the device memory the call needs (its largest band of kept pixels,
-        twice, and its largest block of samples and sums) is more than it
-        may use, even after the device's caches were dropped; nothing was
-        written;
+        another call held the device (path S's calls too);
     ``"arguments"``, ``"types"``, ``"shapes"``, ``"overlap"``, ``"maps"``, ``"lm"``
         the call is one that ``dft=fast`` takes but this module's mirror of
         its binding does not (an array subclass, a threads value of another
@@ -155,25 +201,35 @@ of its products formed on the integer pipe, ``cuda/dft_direct.cu``; each
 part left out is the "auto" rule's for each block of samples, by the
 device's warps per multiprocessor: G1 below 2, else G2; on a device whose
 FP64 rate is at most 1/32 of its FP32 rate the masks 3 from 6 warps and 15
-from 16 warps, else 0), ``_share`` (``"auto"``, ``"off"``, or
+from 16 warps, else 0; on the path ``"gpu_s"`` the same rule and option
+give each block's cos/sin variant and the mask of its GEMM's product
+columns, ``cuda/dft_separable.cu``, see ``_dft_s``), ``_share`` (``"auto"``,
+``"off"``, or
 the GPU's fraction f of the rows in [0, 1]: the CPU's share is the last
 N - round(f N) units, N the units (rows or times); ``"auto"`` shares when
 the CPU's fraction of the two rates, R_cpu(T) / (R_cpu(T) + R_gpu), lies in
 [0.1, 0.9] and each part takes at least 0.2 s at its rate (rates and parts in
 kept terms, a sample x a kept pixel of its plane), R_cpu(T) being
-engine R's estimated rate per thread times the call's threads and R_gpu the
-GPU's estimate at the call's samples per plane (the RTX 3090's measured
-rates at the same warps per multiprocessor, times the multiprocessors),
+engine R's estimated rate per thread times the call's threads T, at most the
+machine's physical cores, and R_gpu the GPU's estimate at the call's
+samples per plane (the RTX 3090's measured rates at the same warps per
+multiprocessor, times the multiprocessors),
 both times the calibration factors of the call's kind (its largest chain
-count, and whether a chain is complex), which the walls of the GPU calls
-and of their shares measure, each wall moving a factor by at most a factor
-2; on a device of another FP64 class than the 3090's (compute capability
-8.6), the GPU computes every row of a kind until a GPU call of that kind
-has measured the GPU's rate there),
+count, and whether a chain is complex) and threads T, which the walls of the
+GPU calls and of their shares measure, each wall moving a factor by at most
+a factor 2; on a device of another FP64 class than the 3090's (compute
+capability 8.6), the GPU computes every row of a kind and threads until a
+GPU call of that kind and threads has measured the GPU's rate there; on the
+path ``"gpu_s"``, in a call whose
+used rows map to one model time, the last flat rows run on the CPU
+meanwhile, by ``dft=fast``'s extension, ``"auto"`` sharing by path S's two
+rates (in its multiply-adds), calibrated by the same rule for kinds of its
+own (its planes' largest component count) and threads, see ``_dft_s``),
 ``_cpu_isa`` (``"best"`` or ``"generic"``: the ``isa`` that every call of
 the fast extension is given, its decisions, the CPU routes and the share, all
 of which give the same bits at both) and ``_fail_plane`` (k: the GPU's k-th
-plane with samples, 1 the first, fails at its first launch).
+plane with samples, 1 the first, fails at its first launch; the path
+``"gpu"`` only).
 
 Errors are not retried on the CPU. ``RuntimeError`` when CuPy or a usable
 device is missing, the process was forked after its parent opened the
@@ -183,7 +239,11 @@ after the GPU's part, when the CPU's share raised. The exception carries
 ``samples_written``, the samples the GPU wrote before the failure (its
 planes with samples in order, each in blocks of rows x channels: those
 written hold the reference's bytes, the later ones are untouched), and a
-note that says so and what the CPU's share wrote.
+note that says so and what the CPU's share wrote. On the path ``"gpu_s"``
+the errors once the device is held are ``_dft_s``'s (``"dft=gpu: gpu_s
+failed at plane <index> block <b>: ..."``, with ``samples_written``); a
+missing CuPy or device raises as on the path ``"gpu"`` (``samples_written``
+0 and the note).
 
 Memory (GD4 §8; B f the kept pixels of a band, at most 2^19 pixels or one
 image row, c = 2 for complex chains else 1, NC the chains, S a block's
@@ -204,7 +264,8 @@ its own, freed at its end), until the GPU kernels' caches are released
 otherwise, frees them: they are this module's ``_runtime.register_cache``
 entry); and, while a CPU share runs, dft=fast's own
 peak memory for the share's rows (its decision and path B, C++ allocations,
-which tracemalloc does not see).
+which tracemalloc does not see). The path ``"gpu_s"``'s bounds are
+``_dft_s``'s.
 """
 
 import functools
@@ -222,12 +283,13 @@ from typing import NamedTuple
 import numpy as np
 
 from astroviper._kernels._switch import report_path
-from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import _dft_s, _runtime
 
 __all__ = [
     "DECLINED",
     "DEFAULT_MIN_SIZE",
     "GPU",
+    "GPU_S",
     "ROUTED",
     "available",
     "bind",
@@ -239,6 +301,8 @@ __all__ = [
 KERNEL = "dft"
 #: The paths of a call (see the module docstring), beside dft=fast's own.
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
+#: The path of a path S call that the GPU ran (C3).
+GPU_S = "gpu_s"
 #: The reasons of a routed call (and ``_runtime.DEVICE_BUSY``, and the
 #: mirror's reasons of a call that dft=fast takes and the mirror does not).
 FLOOR, FILL, EMPTY, RANGE, VALUES, CHAINS, FIT = (
@@ -253,13 +317,20 @@ FLOOR, FILL, EMPTY, RANGE, VALUES, CHAINS, FIT = (
 #: The reasons of a declined call beside the mirror's: the fast extension
 #: declined the call (at its decision, or at run time for lack of resources).
 FAST, RESOURCES = "fast", "resources"
-#: The default of ``gpu_min_size``, in terms (samples x n_l n_m).
+#: The default of ``gpu_min_size``, in terms (samples x n_l n_m). Kept by L4b's
+#: B2 (M, ``impl/l4b/b2/``): at 12,250 samples per plane the GPU is faster
+#: down to 2e8 terms at 1 thread and to 4e8 at 6, but at 12 threads slower
+#: from 8e8 on (x1.05-1.20), so that a lower floor would slow such calls.
 DEFAULT_MIN_SIZE = 10**9
 
 #: The samples per model plane per CPU thread below which the CPU is faster
 #: (``"fast"``: engine R, ``"ref"``: the reference): GD4 J's 128 per reference
 #: thread, times engine R's x4.15-4.50 per thread (L3 G9, M). Performance
-#: only (G9 recalibrates it in step 5).
+#: only. Kept by L4b's B2 (M, ``impl/l4b/b2/``): at 24 logical threads the
+#: break-even lies between 12,250 samples per plane (the CPU faster) and
+#: 12,288 (the GPU x0.70), 510-512 a thread, while at 6 threads a Cygnus plane
+#: of 4,608 samples, 768 a thread, is x0.85 on the GPU: no other value, per
+#: logical thread or per physical core, routes every swept call as fast.
 _FILL_PER_THREAD = {"fast": 512, "ref": 128}
 #: Distinct chains per plane at most; the bound of the scaled (|u| + |v|) + |w|
 #: (turns), below which every phase is below 2^51 turns (the reference's
@@ -289,12 +360,10 @@ _REFERENCE = (
     "._direct_fourier_transform_ext"
 )
 _FAST_EXT = "astroviper._kernels.fast.dft._dft_fast_ext"
-#: The fast extension's option keywords, which the reference does not have
-#: (``isa``; and L3b's ``_core``, ``_engine``, ``_keep``, ``_decision``):
-#: ``dft=fast`` declines a call with one (``fast/dft/__init__.py``'s
-#: ``_predict``; the extension does not know L3b's names here), and so does
-#: this module, before any call of the extension, which would take it as its
-#: own option.
+#: The fast extension's option keywords (its decide's and dft_predict's), which the
+#: reference does not have: dft=fast declines a call with one
+#: (``fast/dft/__init__.py``'s ``_OPTIONS``), and so does this module, before
+#: any call of the extension, which would take it as its own option.
 _FAST_OPTIONS = frozenset({"isa", "_core", "_engine", "_keep", "_decision"})
 _PRELUDE = ("exact_fp.cuh", "dft_phasor.cuh")
 #: Values per chunk of a pass over the model or the rows.
@@ -361,8 +430,11 @@ _SHARE_MIN_S = 0.2
 #: _GPU_RATE_EMU were measured: the RTX 3090's, 8.6. No rate is scaled to
 #: another class: on a device of any other, "auto" gives the GPU every row of
 #: a call (``share_reason`` ``"unrated"``) until a GPU call of the same kind
-#: has measured the GPU's rate there (:class:`_Calibration`).
+#: and threads has measured the GPU's rate there (:class:`_Calibration`).
 _RATED_FP64 = frozenset({"86"})
+#: The CPU's topology in sysfs (Linux): one directory per logical CPU, whose
+#: ``topology`` holds its ``physical_package_id`` and ``core_id``.
+_CPU_SYSFS = "/sys/devices/system/cpu"
 #: The most that one measured wall moves a calibration factor, up or down.
 _FACTOR_STEP = 2.0
 #: Why the "auto" share gave the GPU every row (the trace's share_reason).
@@ -877,16 +949,20 @@ def _call(options, args, kwargs):
         bound = _shape_bound(args, kwargs)
         if bound is not None and bound < options.min_size:
             return _cpu(fast, FLOOR, options, args, kwargs)
-    path, engines = fast.decide(*args, isa=options.cpu_isa, **kwargs)
+    path, engines, decision = fast.decide(
+        *args, isa=options.cpu_isa, _keep=True, **kwargs
+    )
     if path == fast.DECLINED:
         # A keyword such as _variant lands here: the reference raises its TypeError.
         call, reason = _bind(args, kwargs)
         return _declined(FAST if call is not None else reason, args, kwargs)
+    if path == "S":
+        return _call_s(fast, options, args, kwargs, decision)
     if path != "B" or any(e not in ("R", None) for e in engines):
-        return _fast(fast, options, args, kwargs)
+        return _fast(fast, options, args, kwargs, decision)  # engine O: on the CPU
     call, reason = _bind(args, kwargs)
     if call is None:
-        return _cpu(fast, reason, options, args, kwargs)
+        return _cpu(fast, reason, options, args, kwargs, decision)
     reason, plan = _route(call, options, _FILL_PER_THREAD["fast"])
     chains = None
     if reason is None:
@@ -894,7 +970,26 @@ def _call(options, args, kwargs):
     if reason is None:
         reason = _on_gpu(fast, call, plan, chains, options, args, kwargs)
     if reason is not None:
-        return _cpu(fast, reason, options, args, kwargs)
+        return _cpu(fast, reason, options, args, kwargs, decision)
+    return None
+
+
+def _call_s(fast, options, args, kwargs, decision):
+    """A call that ``decide()`` sends to path S (``decision``: the one it
+    kept): ``gpu_s`` (C3), or the CPU route (``dft=fast``'s path S) for the
+    mirror's reason, ``"empty"``, ``"floor"``, ``"layout"``, ``"fill"``,
+    ``"fit"``, ``"share"`` or ``"device_busy"``."""
+    call, reason = _bind(args, kwargs)
+    if call is None:
+        return _cpu(fast, reason, options, args, kwargs, decision)
+    reason, plan = _route(call, options, 0)  # the fill rule is path S's (_dft_s)
+    planes = None
+    if reason is None:
+        reason, planes = _dft_s.plan(fast, call, plan, options)
+    if reason is None:
+        reason = _on_gpu_s(fast, call, plan, planes, options, args, kwargs)
+    if reason is not None:
+        return _cpu(fast, reason, options, args, kwargs, decision)
     return None
 
 
@@ -917,12 +1012,16 @@ def _call_without_fast(options, args, kwargs):
     return None
 
 
-def _cpu(fast, reason, options, args, kwargs):
+def _cpu(fast, reason, options, args, kwargs, decision=None):
     """The call run on the CPU by the fast extension, whose bytes the GPU
     writes (by the reference when it declines it, or without it), with the
-    routines of ``options.cpu_isa``."""
+    routines of ``options.cpu_isa``; ``decision``: the one that ``decide()``
+    kept for the call, if it ran (``dft_predict`` then decides and counts no
+    plane again)."""
     if fast is not None:
-        path = fast.dft_predict(*args, isa=options.cpu_isa, **kwargs)
+        path = fast.dft_predict(
+            *args, isa=options.cpu_isa, _decision=decision, **kwargs
+        )
         report_path(KERNEL, ROUTED, reason=reason, cpu_path=path)
         if path != fast.DECLINED:
             return None
@@ -937,11 +1036,11 @@ def _declined(reason, args, kwargs):
     return None
 
 
-def _fast(fast, options, args, kwargs):
+def _fast(fast, options, args, kwargs, decision):
     """The call run by dft=fast on its own path (the reference when it
-    declines it at run time, for lack of resources), with the routines of
-    ``options.cpu_isa``."""
-    path = fast.dft_predict(*args, isa=options.cpu_isa, **kwargs)
+    declines it at run time, for lack of resources), with the ``decision``
+    that ``decide()`` kept for it and the routines of ``options.cpu_isa``."""
+    path = fast.dft_predict(*args, isa=options.cpu_isa, _decision=decision, **kwargs)
     if path == fast.DECLINED:
         return _declined(RESOURCES, args, kwargs)
     report_path(KERNEL, path)
@@ -949,6 +1048,19 @@ def _fast(fast, options, args, kwargs):
 
 
 # ---------------------------------------------------------------------------------------------- the GPU
+def _device():
+    """``_runtime.require_device()``, whose ``RuntimeError`` (CuPy or a
+    usable device missing, or the process forked after its parent opened the
+    device) carries ``samples_written`` 0 and the note that nothing was
+    written: no CPU retry."""
+    try:
+        return _runtime.require_device()
+    except RuntimeError as e:
+        e.samples_written = 0
+        e.add_note(_NOTHING_WRITTEN)
+        raise
+
+
 def _on_gpu(fast, call, plan, chains, options, args, kwargs):
     """Run the call on the GPU and return None, or return the reason the CPU
     runs it (``_runtime.DEVICE_BUSY``: another call holds the device;
@@ -956,16 +1068,33 @@ def _on_gpu(fast, call, plan, chains, options, args, kwargs):
     ``RuntimeError`` (with ``samples_written`` 0 and a note) when CuPy or a
     usable device is missing or the process was forked after its parent
     opened the device: no CPU retry."""
-    try:
-        device = _runtime.require_device()
-    except RuntimeError as e:
-        e.samples_written = 0
-        e.add_note(_NOTHING_WRITTEN)
-        raise
+    device = _device()
     with _runtime.claim(device, KERNEL) as held:
         if not held:
             return _runtime.DEVICE_BUSY
         return _gpu(device, fast, call, plan, chains, options, args, kwargs)
+
+
+def _on_gpu_s(fast, call, plan, planes, options, args, kwargs):
+    """Run a path S call on the GPU (``gpu_s``: ``_dft_s.run`` on its
+    ``planes``, each block at :func:`_variant`'s variant) and return None,
+    its trace line ``"gpu_s"`` with the run's statistics; or return the
+    reason the CPU runs it, with nothing written (``"fit"``, ``"share"``, or
+    ``_runtime.DEVICE_BUSY``: another call holds the device). Raises as
+    :func:`_on_gpu` when CuPy or a usable device is missing."""
+    device = _device()
+    with _runtime.claim(device, KERNEL) as held:
+        if not held:
+            return _runtime.DEVICE_BUSY
+        stats, reason = {}, None
+        try:
+            reason = _dft_s.run(
+                _dft_s.executor(device), fast, call, planes, options, stats
+            )
+        finally:
+            if reason is None:
+                report_path(KERNEL, GPU_S, **stats)
+        return reason
 
 
 def _names(nc, cplx, var, w0, emu):
@@ -1298,16 +1427,49 @@ def _gpu_rate(samples, emu=False):
     return _interpolate(_GPU_RATE_EMU if emu else _GPU_RATE, samples)
 
 
+@functools.cache
+def _physical_cores():
+    """The machine's physical CPU cores: the distinct (package, core) pairs of
+    its logical CPUs in sysfs (:data:`_CPU_SYSFS`), at most the logical CPUs
+    (``os.cpu_count()``), which they are where sysfs does not say. Read once
+    per process; timing only."""
+    logical = os.cpu_count() or 1
+    cores = set()
+    try:
+        for name in os.listdir(_CPU_SYSFS):
+            topology = os.path.join(_CPU_SYSFS, name, "topology")
+            if not (
+                name[:3] == "cpu" and name[3:].isdigit() and os.path.isdir(topology)
+            ):
+                continue
+            with open(os.path.join(topology, "physical_package_id")) as package:
+                with open(os.path.join(topology, "core_id")) as core:
+                    cores.add((package.read().strip(), core.read().strip()))
+    except (OSError, ValueError):
+        return logical
+    return min(len(cores), logical) if cores else logical
+
+
+def _cpu_threads(threads):
+    """The threads of the CPU-rate model of a call that runs on ``threads``
+    (> 0) CPU threads: at most the physical cores (a core's second hardware
+    thread adds a fraction of a core: L4's G9 extra, M, engine R at 24
+    threads on this machine's 12 cores ran at 6.9 G kept terms/s, 9.2
+    threads' worth of the per-thread rate; the CPU factor of the calls'
+    threads measures the rest)."""
+    return min(threads, _physical_cores())
+
+
 def _rates(device, plan):
     """``(R_gpu, R_cpu(T))``, terms/s: the GPU's estimate at the call's
     samples per plane with samples (the integer pipe's rates where the "auto"
     variant of such a plane's block has a mask), read at the same warps per
     multiprocessor on the RTX 3090's 82 (the tables' device) and scaled by
     the device's multiprocessors, and engine R's at the call's threads T (at
-    most the cores). The GPU's is an estimate only on the 3090's FP64 class
-    (:data:`_RATED_FP64`)."""
+    most the physical cores, :func:`_cpu_threads`). The GPU's is an estimate
+    only on the 3090's FP64 class (:data:`_RATED_FP64`)."""
     per_plane = plan.total / max(len(plan.planes), 1)
-    threads = min(plan.threads, os.cpu_count() or 1)
+    threads = _cpu_threads(min(plan.threads, os.cpu_count() or 1))
     block = min(per_plane, _S_BLK)
     emu = _auto_variant(_capability(device), device.sm_count, block)[1] != 0
     at = per_plane * 82 / device.sm_count
@@ -1378,8 +1540,11 @@ def _stepped(current, measured, free=False):
 
 class _Calibration:
     """The factors of the "auto" share's rates (measured over estimated) by
-    the call's kind (its largest chain count, and whether a chain is
-    complex): process state under a lock (timing only).
+    the call's key (:func:`_key`: its kind, its largest chain count and
+    whether a chain is complex, on the path ``"gpu_s"`` ``_dft_s._kind``'s
+    ``("S", C)``; and its CPU threads, whose rate the CPU factor measures, so
+    that a call at other threads, say 24 after 2, never inherits it):
+    process state under a lock (timing only).
 
     The GPU's factor is measured by every GPU call at the "auto" variant
     whose GPU wall is at least :data:`_SHARE_MIN_S` (and that loaded no
@@ -1388,7 +1553,7 @@ class _Calibration:
     so that one wall off by more (say a CPU share slowed by another task's
     threads) cannot set a split that the next calls never measure again;
     but on a device of an FP64 class without measured rates
-    (:data:`_RATED_FP64`) the first GPU measure of a kind sets its factor,
+    (:data:`_RATED_FP64`) the first GPU measure of a key sets its factor,
     there being no estimate to bound it by."""
 
     def __init__(self):
@@ -1396,20 +1561,20 @@ class _Calibration:
         self.gpu, self.cpu = {}, {}
 
     def get(self, key):
-        """``(GPU factor, CPU factor)`` of the kind ``key`` (1 before a
+        """``(GPU factor, CPU factor)`` of the key ``key`` (1 before a
         measure)."""
         with self.lock:
             return self.gpu.get(key, 1.0), self.cpu.get(key, 1.0)
 
     def measured(self, key):
-        """Whether a GPU call of the kind ``key`` has measured the GPU's
+        """Whether a GPU call of the key ``key`` has measured the GPU's
         rate."""
         with self.lock:
             return key in self.gpu
 
     def measure(self, key, gpu, cpu, rated):
         """Record the measured factors ``gpu`` and ``cpu`` (None: not
-        measured) of the kind ``key``, on a device whose FP64 class is
+        measured) of the key ``key``, on a device whose FP64 class is
         ``rated`` or not."""
         with self.lock:
             if gpu is not None:
@@ -1427,9 +1592,15 @@ def _rated(device):
 
 
 def _kind(chains):
-    """The calibration key of a call (its planes' :class:`_Chains`): its
-    largest chain count, and whether a chain is complex."""
+    """The kind of a call (its planes' :class:`_Chains`): its largest chain
+    count, and whether a chain is complex."""
     return max(len(c.chains) for c in chains), any(c.cplx for c in chains)
+
+
+def _key(kind, threads):
+    """The calibration key of a call of the kind ``kind`` (:func:`_kind`, or
+    ``_dft_s._kind``) on ``threads`` CPU threads (> 0: the plan's)."""
+    return kind, threads
 
 
 def _unit(call, plan):
@@ -1514,17 +1685,18 @@ def _share(fast, device, call, plan, chains, options, stats, terms):
     ``stats["share_refused"]`` is its path or that engine. An ``"auto"``
     share that gives the GPU every row says why in
     ``stats["share_reason"]``: on a device of an FP64 class without measured
-    rates, until a GPU call of the kind has measured the GPU's rate,
-    ``"unrated"``; else :func:`_split`'s reason."""
+    rates, until a GPU call of the kind and threads has measured the GPU's
+    rate, ``"unrated"``; else :func:`_split`'s reason. The factors are those
+    of the call's kind and threads (:func:`_key`)."""
     if fast is None or options.share == "off":
         return None
     unit = _unit(call, plan)
     units, rows, _ = unit
-    kind = _kind(chains)
-    if options.share == "auto" and not (_rated(device) or _calibration.measured(kind)):
+    key = _key(_kind(chains), plan.threads)
+    if options.share == "auto" and not (_rated(device) or _calibration.measured(key)):
         stats["share_reason"] = UNRATED
         return None
-    factors = _calibration.get(kind)
+    factors = _calibration.get(key)
     g, reason = _split(options.share, units, terms, _rates(device, plan), factors)
     if g >= units:
         stats["share_reason"] = reason
@@ -1550,13 +1722,37 @@ def _calibrate(
     factors that its walls measure (:func:`_measured`), for the next "auto"
     share of its kind: the GPU's (none when the call ``loaded`` or compiled a
     kernel, whose time its wall holds) and, after a share that took path B
-    (``cpu_terms`` in ``cpu_s`` seconds; None: no share), the CPU's."""
+    (``cpu_terms`` in ``cpu_s`` seconds; None: no share), the CPU's; both
+    keyed by the call's kind and threads (:func:`_key`)."""
+    rates = functools.partial(_rates, device, plan)
+    _calibrate_kind(
+        device,
+        _key(_kind(chains), plan.threads),
+        rates,
+        options,
+        gpu_terms,
+        gpu_s,
+        cpu_terms,
+        cpu_s,
+        loaded,
+    )
+
+
+def _calibrate_kind(
+    device, kind, rates, options, gpu_work, gpu_s, cpu_work, cpu_s, loaded
+):
+    """The rule of :func:`_calibrate`, for a call of the calibration key
+    ``kind`` (:func:`_key`) on either path (``_dft_s``'s gpu_s calls it
+    too): ``rates()`` gives the estimates ``(R_gpu, R_cpu)`` in the unit of
+    ``gpu_work`` and ``cpu_work`` (here kept terms; on the path ``"gpu_s"``,
+    path S's multiply-adds), and each measure moves its factor by at most
+    :data:`_FACTOR_STEP` (:class:`_Calibration`)."""
     if options.var is not None or options.emu is not None:
         return
-    r_gpu, r_cpu = _rates(device, plan)
-    gpu = None if loaded else _measured(gpu_terms, gpu_s, r_gpu)
-    cpu = None if cpu_s is None else _measured(cpu_terms, cpu_s, r_cpu)
-    _calibration.measure(_kind(chains), gpu, cpu, _rated(device))
+    r_gpu, r_cpu = rates()
+    gpu = None if loaded else _measured(gpu_work, gpu_s, r_gpu)
+    cpu = None if cpu_s is None else _measured(cpu_work, cpu_s, r_cpu)
+    _calibration.measure(kind, gpu, cpu, _rated(device))
 
 
 # ---------------------------------------------------------------------------------------------- the run

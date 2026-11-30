@@ -148,14 +148,16 @@ it routes there (``_kernels.gpu.grid`` lists the reasons: below the floor, a
 ``pol_map`` other than ``arange`` of 1, 2 or 4, a support above 32, too many
 channels for a chunk, does not fit, the transfer rule, a NaN, the device busy)
 and the calls that it declines (those the reference would not run as given).
-``dft=gpu`` (see ``_kernels.gpu.dft``) runs on the GPU, with the reference's
-arithmetic, the calls that ``dft=fast`` runs on its path B with every model
-plane on engine R, and writes ``dft=fast``'s bytes on every call: the others
-(path S, a plane on another engine, the calls the reference must run) and the
-calls below its ``gpu_min_size``, with too few samples per model plane for
-their threads, that do not fit or that find the device busy run with
-``dft=fast``. A call on the GPU may give its last rows to a CPU thread
-meanwhile (``dft=fast``'s path B, the same bytes). It keeps two pinned host
+``dft=gpu`` (see ``_kernels.gpu.dft``) runs on the GPU the calls that
+``dft=fast`` runs on its path S (``gpu_s``: path S's operations, its bytes)
+and on its path B with every model plane on engine R (the reference's
+arithmetic), and writes ``dft=fast``'s bytes on every call: the others (a
+plane on another engine, the calls the reference must run) and the calls
+below its ``gpu_min_size``, with too few samples per model plane for their
+threads (path S: too few multiply-adds for its threads, at most the physical
+cores), that do not fit or that find the device busy run with ``dft=fast``.
+A call on the GPU may give its last rows to a CPU thread meanwhile
+(``dft=fast``'s path B or S, the same bytes). It keeps two pinned host
 buffers between calls (at most 92 MB), which a GPU call that would not fit
 otherwise frees.
 
