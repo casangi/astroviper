@@ -262,30 +262,6 @@ class _Options(NamedTuple):
     band_rows: int | None
 
 
-def _limit(value):
-    """The device memory limit that ``gpu_memory_limit`` sets: ``None``,
-    ``("bytes", n)`` or ``("fraction", f)``."""
-    # params: _switch.memory_limit(value, "gpu_memory_limit") at the merge
-    if value is None:
-        return None
-    if type(value) is bool or not isinstance(value, int | str):
-        raise TypeError(
-            f"gpu_memory_limit must be None, an int or a str, not {type(value).__name__}"
-        )
-    if isinstance(value, int):
-        if value > 0:
-            return ("bytes", int(value))
-    elif (
-        re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?%", value)
-        and 0.0 < float(value[:-1]) <= 100.0
-    ):
-        return ("fraction", float(value[:-1]) / 100.0)
-    raise ValueError(
-        f"gpu_memory_limit={value!r}: expected a byte count > 0 (such as 6442450944) "
-        "or a percentage of the device memory (such as '25%')"
-    )
-
-
 def _count(name, value, minimum, what):
     """``value``, an int >= ``minimum`` (bool refused), or ``None``."""
     if value is None:
@@ -308,7 +284,8 @@ def _options(
     block,
     band_rows,
 ):
-    min_size = _count("gpu_min_size", gpu_min_size, 0, "a term count >= 0")
+    # the two public options as every GPU module validates them
+    min_size, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
     match = _VARIANT.fullmatch(variant) if isinstance(variant, str) else None
     if variant != "auto" and match is None:
         raise ValueError(
@@ -340,7 +317,7 @@ def _options(
         raise ValueError(f"_band_rows={band_rows!r}: expected a multiple of 4")
     return _Options(
         DEFAULT_MIN_SIZE if min_size is None else min_size,
-        _limit(gpu_memory_limit),
+        limit,
         var,
         emu,
         share,
@@ -485,9 +462,8 @@ def available():
 def check_environment():
     """The checks that touch no device: the fast imager is built
     (``RuntimeError`` naming ``_dft_image_fast_ext``) in this build's
-    small-angle mode (:data:`BUILT_MODE`), ``CUPY_GPU_MEMORY_LIMIT``
-    (``ValueError``), and CuPy with NVRTC and the CUDA headers
-    (``RuntimeError``)."""
+    small-angle mode (:data:`BUILT_MODE`), and CuPy with NVRTC and the CUDA
+    headers (``RuntimeError``, ``_runtime.check_environment``)."""
     _check_mode(_fast())
     _runtime.check_environment()
 
@@ -948,23 +924,6 @@ class _DoesNotFit(Exception):
     """The call needs more device memory than it may use (nothing written)."""
 
 
-def _available(device, limit):
-    """``(bytes, cap)``: the device memory a call can still allocate, within
-    ``cap``, the smaller of CuPy's pool limit and ``limit`` (0: no cap)."""
-    # params: Device.available(limit) at the merge
-    free, total = device.cp.cuda.runtime.memGetInfo()
-    pool = device.pool
-    available = free + pool.free_bytes()
-    cap = pool.get_limit()
-    if limit is not None:
-        kind, value = limit
-        option = value if kind == "bytes" else int(value * total)
-        cap = min(cap, option) if cap else option
-    if cap:
-        available = min(available, cap - pool.used_bytes())
-    return max(available, 0), cap
-
-
 def _rounded(*sizes):
     return sum(-(-int(s) // 512) * 512 for s in sizes)
 
@@ -1077,13 +1036,14 @@ class _Run:
         )
         self.stats["module_s"] = time.perf_counter() - t0
         needed = self.need()
-        available, cap = _available(self.device, self.options.limit)
+        available, cap = self.device.available(self.options.limit)
         if needed > available and self.device.reclaim():
-            available, cap = _available(self.device, self.options.limit)
+            available, cap = self.device.available(self.options.limit)
         self.stats["device_bytes"] = needed
         if needed > available:
             raise _DoesNotFit(
-                f"needs {needed} bytes, {available} available (cap {cap})"
+                f"needs {needed} bytes, {available} available "
+                f"({_runtime.limit_text(cap)})"
             )
         cp = self.cp
         self.d_l = cp.asarray(np.array(self.call["l"], np.float64))

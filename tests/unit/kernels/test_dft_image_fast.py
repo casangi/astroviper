@@ -99,7 +99,8 @@ ISAS = ["best", "generic"] if fast.ISA == "avx2" else ["best"]
 #: The isa of the fast calls that name none (--kernels-isa).
 ISA = OPTIONS["isa"]
 ERRORS = {"RuntimeError": RuntimeError, "TypeError": TypeError}
-#: The declines that are run (n_m = 0 kills the process in the reference).
+#: The declines that are run: every one since main's #479 (n_m = 0 killed the
+#: reference before it).
 RUN_DECLINES = sorted(k for k, d in cases.DECLINES.items() if d.label != cases.CRASHES)
 
 
@@ -791,8 +792,8 @@ print(fast._pack(call.entry, *call.args, **call.kwargs))
 
 
 def test_n_m_zero_declines_without_running_the_reference(run_python):
-    """The reference dies of SIGFPE on n_m = 0 (a recorded reference bug):
-    the fast entries decline the call and divide by nothing."""
+    """n_m = 0 (the reference died of SIGFPE on it before main's #479, the fix
+    of #473): the fast entries decline the call and divide by nothing."""
     out = run_python("-c", N_M_ZERO, "n_m_zero").split("\n")
     assert out[:4] == ["declined empty", "declined", "declined", "None"]
 
