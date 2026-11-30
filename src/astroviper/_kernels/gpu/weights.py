@@ -102,13 +102,25 @@ the boxes of the grid's planes (the cells between the first and the last u
 and v that receive a weight, per plane) on the device for the whole call,
 and per chunk of ``CHUNK_SAMPLES`` samples two keys per sample and their
 sort's buffers; the degrid keeps uvw, the boxes of the density planes that
-it reads, and per chunk the chunk's data weights and imaging weights. The
-boxes are copied into the caller's grid whole (the cells inside a box that
-no sample reaches are written with the bytes they had), so a fresh
-``np.zeros`` grid commits the pages of the boxes; the degrid copies each
-chunk of ``imaging_weight`` back whole, likewise. On the host the gridder
-copies ``sum_weight`` (into which the terms are added, then written back
-where they changed) and the flags (a byte per sample).
+it reads, and per chunk the chunk's data weights and imaging weights. Before
+the boxes are allocated, a call checks that they and the per-chunk buffers
+still to come fit (``"does not fit"`` otherwise), so its device memory
+stays within ``gpu_memory_limit``; its trace line's ``device_bytes`` counts
+the sort's buffers too. The boxes are copied into the caller's grid whole
+(the cells inside a box that no sample reaches are written with the bytes
+they had), so a fresh ``np.zeros`` grid commits the pages of the boxes, a
+file-backed grid's are dirtied, and a word that another thread writes during
+the call inside a box is set back; the degrid copies each chunk of
+``imaging_weight`` up and back whole, likewise. Left so, as measured (review
+round 1, R2 and R3; ``eval/phase4/impl/l7/r1``): a copy back of only the
+changed words needs a host pass over each box (Cygnus A's 7.3 MB box: 1.07
+against 0.74 ms); uploading only what the kernels read costs a host gather
+that is slower than the upload it saves (uvw's u and v: 3.6 against 0.77 ms
+for Cygnus A's 15 MB; polarization 0 of two: 44 against 11 ms for 160 MB);
+the degrid's chunks go through pageable memory one after the other (pinned,
+overlapped chunks are a later speed step). On the host the gridder copies
+``sum_weight`` (into which the terms are added, then written back where they
+changed) and the flags (a byte per sample).
 """
 
 import functools
