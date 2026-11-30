@@ -133,7 +133,7 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     ``"fill"``
         too few samples per model plane for the GPU to be faster than the
         CPU's threads (path S: too few multiply-adds, below about 0.3 s of
-        the CPU's threads);
+        the CPU's threads, at most its physical cores);
     ``"layout"``
         path S: ``dft=fast``'s analysis gave a plane no layout (it cannot
         follow ``decide()``'s S, which runs the same analysis);
@@ -317,13 +317,20 @@ FLOOR, FILL, EMPTY, RANGE, VALUES, CHAINS, FIT = (
 #: The reasons of a declined call beside the mirror's: the fast extension
 #: declined the call (at its decision, or at run time for lack of resources).
 FAST, RESOURCES = "fast", "resources"
-#: The default of ``gpu_min_size``, in terms (samples x n_l n_m).
+#: The default of ``gpu_min_size``, in terms (samples x n_l n_m). Kept by L4b's
+#: B2 (M, ``impl/l4b/b2/``): at 12,250 samples per plane the GPU is faster
+#: down to 2e8 terms at 1 thread and to 4e8 at 6, but at 12 threads slower
+#: from 8e8 on (x1.05-1.20), so that a lower floor would slow such calls.
 DEFAULT_MIN_SIZE = 10**9
 
 #: The samples per model plane per CPU thread below which the CPU is faster
 #: (``"fast"``: engine R, ``"ref"``: the reference): GD4 J's 128 per reference
 #: thread, times engine R's x4.15-4.50 per thread (L3 G9, M). Performance
-#: only (G9 recalibrates it in step 5).
+#: only. Kept by L4b's B2 (M, ``impl/l4b/b2/``): at 24 logical threads the
+#: break-even lies between 12,250 samples per plane (the CPU faster) and
+#: 12,288 (the GPU x0.70), 510-512 a thread, while at 6 threads a Cygnus plane
+#: of 4,608 samples, 768 a thread, is x0.85 on the GPU: no other value, per
+#: logical thread or per physical core, routes every swept call as fast.
 _FILL_PER_THREAD = {"fast": 512, "ref": 128}
 #: Distinct chains per plane at most; the bound of the scaled (|u| + |v|) + |w|
 #: (turns), below which every phase is below 2^51 turns (the reference's

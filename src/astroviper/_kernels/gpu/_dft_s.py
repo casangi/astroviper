@@ -176,7 +176,12 @@ from astroviper._kernels.gpu import _runtime
 #: Timing only (no byte depends on them; tests patch them): the samples per
 #: block (halved, down to 8, to fit), the packed rows per band of the GEMM,
 #: path S's multiply-adds per second per CPU thread (GD4 m4, M) and the least
-#: CPU time worth the GPU (the fill rule: GD4 §6.5's 5e10 MAC at 6 threads).
+#: CPU time worth the GPU (the fill rule: GD4 §6.5's 5e10 MAC at 6 threads),
+#: its threads at most the physical cores (L4b's B2, M, ``impl/l4b/b2/``: any
+#: least time in (0.26, 0.33] s routes the swept calls at 1, 6 and 12 threads
+#: as 0.3 s does; at threads 0, 24 logical CPUs of 12 cores, the calls of
+#: 1.1e11 and 1.6e11 multiply-adds, below the 24 threads' bound and above the
+#: 12 cores', are 5 % and 23 % faster on the GPU).
 _N_B = 8192
 _B_R = 64
 _CPU_MAC_RATE = 25.8e9
@@ -262,11 +267,12 @@ def plan(fast, call, plan, options):
     ``(reason, None)``: the reason that the CPU runs the call, ``"layout"``
     (``_analyse`` gives no layout, which cannot follow decide()'s S: both
     run the same analysis) or ``"fill"`` (with ``gpu_min_size`` > 0, fewer
-    multiply-adds than :data:`_MIN_SECONDS` of the CPU's threads: first by
-    :func:`_shape_mac`, with no plane analysed, then by the planes')."""
+    multiply-adds than :data:`_MIN_SECONDS` of the CPU's threads, at most the
+    physical cores (dft.py's ``_cpu_threads``): first by :func:`_shape_mac`,
+    with no plane analysed, then by the planes')."""
     least = None
     if options.min_size:
-        threads = min(plan.threads, os.cpu_count() or 1)
+        threads = _dft()._cpu_threads(min(plan.threads, os.cpu_count() or 1))
         least = _MIN_SECONDS * _CPU_MAC_RATE * threads
         if _shape_mac(call, plan) < least:
             return FILL, None  # as the planes' would: decide()'s S implies a layout

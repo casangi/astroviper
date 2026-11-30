@@ -26,7 +26,8 @@ step 4's, after the merges of L3b (engine O) and L4 (the path ``"gpu"``):
 first of 28 (the twin); the second of 28, the second of 30 and 31 run on
 it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
 and the second of 35 use the twin); the second of 37 runs on it. Test 38
-is the kernels parameter's conversion (the twin), 39 D-M28's (no device).
+is the kernels parameter's conversion (the twin), 39 D-M28's and 40 B2's (no
+device).
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -195,6 +196,9 @@ is the kernels parameter's conversion (the twin), 39 D-M28's (no device).
     cores) one GPU wall at D2's warm factor 0.485 leaves the call shared
     (linear: CPU alone); a CPU-alone state is that of its threads only (a
     6-thread call of the kind shares).
+40. B2: gpu_s's fill bound counts the call's threads at most the
+    physical cores (threads 0 on 24 logical CPUs of 12 cores: 12 threads'
+    bound).
 """
 
 import functools
@@ -3010,7 +3014,7 @@ def test_the_fill_rule_tests_its_shape_bound_first(monkeypatch, name):
     call, plan, planes = _plan(args, kwargs)
     mac, bound = sum(q.mac for q in planes), _shapes_mac(call, plan)
     assert _dft_s._shape_mac(call, plan) == bound >= mac
-    threads = min(plan.threads, os.cpu_count() or 1)
+    threads = gpu._cpu_threads(min(plan.threads, os.cpu_count() or 1))
     options = gpu._options(1, None, "auto", "auto", "best", None)
     monkeypatch.setattr(_dft_s, "_MIN_SECONDS", 1.0)
     for least in sorted({max(mac - 1, 1), mac, mac + 1, bound, bound + 1}):
@@ -3282,3 +3286,27 @@ def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, 
         assert _cpu_alone(call_0, planes)
     assert calibration.get(_key(planes, 6)) == (1.0, 1.0)
     assert not _cpu_alone(call_6, planes)  # 6 threads: its own estimates
+
+
+# ---------------------------------------------------------------------------------------------- 40. B2
+def test_the_fill_rule_counts_the_physical_cores(monkeypatch):
+    """B2 (``impl/l4b/b2/``, M): gpu_s's fill bound is :data:`_dft_s._MIN_SECONDS`
+    of ``_CPU_MAC_RATE`` times the call's threads at most the physical cores,
+    so that at threads 0 on 24 logical CPUs of 12 cores a call above 12
+    threads' bound runs on the GPU (the sweep's calls of 1.1e11 and 1.6e11
+    multiply-adds: 5 % and 23 % faster there than at 24 threads on the CPU),
+    and one below it runs on the CPU (``"fill"``)."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: 12)
+    args, kwargs = _s_make("invariance", threads=0)()
+    call, plan, planes = _plan(args, kwargs)
+    assert plan.threads == 24
+    mac = sum(q.mac for q in planes)
+    options = gpu._options(1, None, "auto", "auto", "best", None)
+    monkeypatch.setattr(_dft_s, "_MIN_SECONDS", 1.0)
+    for scale, want in ((0.999, None), (1.001, "fill")):
+        monkeypatch.setattr(_dft_s, "_CPU_MAC_RATE", scale * mac / 12)
+        reason, got = _dft_s.plan(ext, call, plan, options)
+        assert reason == want, scale
+        if want is None:
+            assert [q.mac for q in got] == [q.mac for q in planes]
