@@ -77,11 +77,19 @@ def _works(case):
     return samples > 0 and pols > 0
 
 
-@pytest.mark.parametrize("threads", THREADS)
-@pytest.mark.parametrize("name,build", TAKEN, ids=[n for n, _ in TAKEN])
+#: Each taken row at each thread count of THREADS, a row that sets its own
+#: ``processing_function_threads`` (0, -3, a NumPy integer) once, with it.
+THREAD_ROWS = [
+    (name, build, threads)
+    for name, build in TAKEN
+    for threads in (THREADS if "threads" not in name else (1,))
+]
+
+
+@pytest.mark.parametrize(
+    "name,build,threads", THREAD_ROWS, ids=[f"{n}-{t}" for n, _, t in THREAD_ROWS]
+)
 def test_taken_calls_are_the_reference(name, build, threads):
-    if threads != 1 and "threads" in name:
-        pytest.skip("the row sets its own processing_function_threads")
     expected, oracle = reference_run(_with_threads(build(), threads))
     assert expected == ("ok", None), expected
     case = _with_threads(build(), threads)
