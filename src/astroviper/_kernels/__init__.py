@@ -23,16 +23,18 @@ kernel         entries                           implementations
                ``anti_alias_degrid``
 ``weights``    ``grid_imaging_weights``,         ``ref``
                ``degrid_imaging_weights``
-``dft_image``  ``dft_image``,                    ``ref``, ``fast``
+``dft_image``  ``dft_image``,                    ``ref``, ``fast``, ``gpu``
                ``dft_image_uv_sampling``
 =============  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
-``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``
-and ``dft_image=fast``, which agree with it to rounding, and ``grid=fast`` and
-``grid=gpu``, which give ``grid=ref1``'s grids and normalizations bit for bit
-(the reference gridder at one thread; the reference's grids at more than one
-thread change from run to run), and the reference's degridded visibilities.
+``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``,
+``dft_image=fast`` and ``dft_image=gpu`` (which writes the bytes of
+``dft_image=fast``'s engine IR), which agree with it to rounding, and
+``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s grids and
+normalizations bit for bit (the reference gridder at one thread; the
+reference's grids at more than one thread change from run to run), and the
+reference's degridded visibilities.
 ``dft=fast`` gives the reference's bits on the planes that its path B
 computes with engine R; its path S and its engine O, which path B's engine
 rule takes for dense mirror-symmetric planes, agree to rounding. The ``fft``
@@ -72,8 +74,8 @@ a selection::
 A leading bare ``<impl>`` selects it for every kernel that has it (so
 ``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``
 and ``dft_image=fast``, ``"gpu"`` selects ``dft=gpu``, ``hogbom=gpu``,
-``asp=gpu``, ``fft=gpu`` and ``grid=gpu``, and ``"ref1"`` selects
-``grid=ref1``); each ``<kernel>=<impl>``
+``asp=gpu``, ``fft=gpu``, ``grid=gpu`` and ``dft_image=gpu``, and ``"ref1"``
+selects ``grid=ref1``); each ``<kernel>=<impl>``
 then sets one kernel; kernels that no token names stay ``ref``. The grammar
 is strict: lowercase, no spaces, no kernel named twice, and ``""`` is
 refused. A bare token covers the kernels registered when it is read, so the
@@ -97,7 +99,9 @@ default, any other key is refused, and the dict is never modified:
     (default 16,384 = 128**2); ``asp``, the pixels of a plane (default 16,384 =
     128**2); ``grid``, the stencil updates of a call (visibilities x
     support**2; default 156,000,000); ``dft``, the terms of a call (its
-    samples x the image's pixels, n_l n_m; default 1,000,000,000 = 10**9).
+    samples x the image's pixels, n_l n_m; default 1,000,000,000 = 10**9);
+    ``dft_image``, the terms of a call (its kept samples x the image's
+    pixels, n_l n_m, polarizations not counted; default 20,000,000).
     ``0`` sends every call the GPU can take to the GPU. An entry for a kernel
     not selected as ``gpu`` has no effect.
 ``"gpu_memory_limit"`` (int, str or None, default None)
@@ -111,7 +115,9 @@ default, any other key is refused, and the dict is never modified:
     ``asp`` with ``asp=fast``, its slots first cut to those that fit
     (``"no_slot"`` when none does); ``grid`` on its CPU path (``grid=fast``,
     or ``grid=ref1`` and, for the degrid, the reference when it is not built);
-    ``dft`` with ``dft=fast`` (the reference for the calls that it declines).
+    ``dft`` with ``dft=fast`` (the reference for the calls that it declines);
+    ``dft_image`` with ``dft_image=fast``'s engine IR (the reference for the
+    calls that it declines).
     CuPy's own pool limit, when set, applies as well; the pool's limit itself
     is never changed, so other CuPy code of the process is not limited by
     this option. None: no limit beyond CuPy's.
@@ -160,6 +166,13 @@ A call on the GPU may give its last rows to a CPU thread meanwhile
 (``dft=fast``'s path B or S, the same bytes). It keeps two pinned host
 buffers between calls (at most 92 MB), which a GPU call that would not fit
 otherwise frees.
+``dft_image=gpu`` (see ``_kernels.gpu.dft_image``) needs ``dft_image=fast``
+(its module, ``_dft_image_fast_ext``) and writes the bytes of its engine IR
+on every call: the calls below its ``gpu_min_size``, that the GPU would not
+run faster, that do not fit or that find the device busy run with that
+engine IR on the CPU, and the calls that the fast imager declines (those the
+reference must run) with the reference. A call on the GPU may give its last
+rows to a CPU thread meanwhile (engine IR, the same bytes).
 
 The trace
 ---------
