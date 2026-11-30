@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from astroviper.distributed_applications.imaging import image_continuum_single_field
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
 )
 from tests.unit.processing_functions.imaging.config_check.test_full_validation import (

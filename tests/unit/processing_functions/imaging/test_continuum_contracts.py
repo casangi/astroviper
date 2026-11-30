@@ -8,9 +8,13 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
     _convert_mvc_cubes_to_taylor_normal_equations,
     accumulate_continuum_model,
     finalize_mvc_taylor_normal_equations,
-    form_residual_grid_from_cache,
     make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
+)
+from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+    form_residual_grid_from_cache,
 )
 from tests.utils.continuum_images import make_continuum_image
 
@@ -292,7 +296,7 @@ def test_restoration_accepts_inclusive_primary_beam_limit():
 
 @pytest.mark.parametrize("deconvolver", ["MTMFS", "unknown", None])
 def test_restoration_rejects_algorithm_before_accessing_products(deconvolver):
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         restore_continuum_image,
     )
 

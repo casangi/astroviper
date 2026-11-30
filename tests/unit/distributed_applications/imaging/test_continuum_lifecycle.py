@@ -16,7 +16,7 @@ node = importlib.import_module(
     "astroviper.node_tasks.imaging.image_continuum_single_field"
 )
 processing = importlib.import_module(
-    "astroviper.processing_functions.imaging.image_continuum_single_field"
+    "astroviper.processing_functions.imaging.imaging_conclude.restore"
 )
 
 
