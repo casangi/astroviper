@@ -23,8 +23,6 @@ after the reference's, NaN payloads included.
 import json
 import platform
 import sys
-import threading
-import time
 from pathlib import Path
 
 import numpy as np
@@ -336,17 +334,21 @@ def test_signalling_nan_entry():
 
 
 # ----------------------------------------------------------------- rule 6
-def _process_threads():
-    return threading.active_count(), len(list(Path("/proc/self/task").iterdir()))
-
-
-def _threads_settled(before, timeout=2.0):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        if _process_threads()[1] <= before[1]:
-            return True
-        time.sleep(0.01)
-    return False
+def _new_live_threads(before):
+    """The tasks of this process that were not there before and have not
+    exited (a joined thread's task, while the kernel still lists it, is a
+    zombie or dead: state Z or X)."""
+    live = []
+    for task in Path("/proc/self/task").iterdir():
+        if task.name in before:
+            continue
+        try:
+            state = (task / "stat").read_text().rpartition(")")[2].split()[0]
+        except OSError:  # gone meanwhile
+            continue
+        if state not in ("Z", "X"):
+            live.append((task.name, state))
+    return live
 
 
 @pytest.mark.skipif(
@@ -359,7 +361,8 @@ def test_rule_6_faults(entry, fault):
     worker that fails: declined with nothing written, and no thread of the
     call outlives it."""
     case = _with_threads(wc.random_case(50, entry), 4)
-    before, threads = case.snapshot(), _process_threads()
+    before = case.snapshot()
+    tasks = {task.name for task in Path("/proc/self/task").iterdir()}
     value = True if fault == "fail_alloc" else 2
     path, stats = ext._weights_blocked(
         entry, work_cap=False, **{fault: value}, **case.kwargs
@@ -367,7 +370,7 @@ def test_rule_6_faults(entry, fault):
     reason = wc.SCRATCH if fault == "fail_alloc" else wc.THREAD_START
     assert (path, stats["reason"]) == ("declined", reason)
     assert wc.same_bytes(case.snapshot(), before) == []
-    assert _threads_settled(threads)
+    assert _new_live_threads(tasks) == []
 
 
 def test_blocked_entry_validates_its_options():
@@ -504,6 +507,60 @@ def test_floating_point_traps_decline(run_python):
     for key, row in result["masks"].items():
         assert row == ["declined", wc.TRAPS, []], key
     assert result["wrapper"] == {entry: [] for entry in wc.ENTRIES}
+
+
+FP_TEAMS_RUN = (
+    FP_TRAPS_RUN.partition("default = mxcsr()")[0]
+    + """
+default = mxcsr()
+out = {}
+for name, bits in (("toward zero", 0x6000), ("up", 0x4000), ("flush to zero", 0x8000),
+                   ("denormals are zero", 0x40)):
+    for entry in wc.ENTRIES:
+        for wdtype in (np.float64, np.float32):
+            cases = []
+            for _ in range(2):
+                case = wc.random_case(63, entry, n_time=4, n_baseline=300, n_vis_chan=8,
+                                      plane=(48, 48), weights_dtype=wdtype)
+                weights = case.kwargs["data_weights" if entry.startswith("grid") else "data_weight"]
+                tiny = np.finfo(weights.dtype).smallest_subnormal
+                weights.reshape(-1)[1::7] = tiny
+                weights.reshape(-1)[3::11] = -tiny
+                density = case.kwargs["grid" if entry.startswith("grid") else "grid_imaging_weight"]
+                density.reshape(-1)[::5] = np.finfo(density.dtype).smallest_subnormal
+                case.kwargs["processing_function_threads"] = 4
+                cases.append(case)
+            oracle, case = cases
+            mxcsr(default | bits)
+            try:
+                got = wc.outcome(getattr(reference, entry), oracle)
+                path, stats = ext._weights_blocked(entry, work_cap=False, block=97, **case.kwargs)
+            finally:
+                mxcsr(default)
+            out[f"{name} {entry} {np.dtype(wdtype).name}"] = [
+                got[0], path, stats["threads"], wc.same_bytes(case.snapshot(), oracle.snapshot())]
+print("RESULT", json.dumps(out))
+"""
+)
+
+
+@pytest.mark.skipif(
+    platform.machine().lower() not in ("x86_64", "amd64")
+    or not sys.platform.startswith("linux"),
+    reason="sets MXCSR through glibc's femode_t",
+)
+def test_a_team_in_another_floating_point_state_is_the_reference(run_python):
+    """Review round 1, H3 (a): a team of 4 threads (blocks of 97 samples) in
+    MXCSR's toward-zero and upward rounding, flush-to-zero and
+    denormals-are-zero, with subnormal weights and grid words, float64 and
+    float32 weights: the reference's bytes in the same state (each started
+    thread takes the caller's MXCSR)."""
+    root = str(Path(__file__).parents[3])
+    result = json.loads(run_python("-c", FP_TEAMS_RUN, root).rpartition("RESULT ")[2])
+    assert len(result) == 4 * 2 * 2
+    for key, (got, path, threads, differ) in result.items():
+        assert (got, path, differ) == ("ok", "fast", []), key
+        assert threads == min(4, _cpus()), key
 
 
 def test_an_unencodable_keyword_is_the_reference(run_python):

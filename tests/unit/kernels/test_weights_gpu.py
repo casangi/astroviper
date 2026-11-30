@@ -18,10 +18,14 @@ every buffer compared (guards and NaN payloads included).
   reference's bytes at ``processing_function_threads`` 1, 6, 0 and -1; chunks
   of a few rows change no bit; a busy device routes the call to the CPU path
   (``"device_busy"``) when the runtime routes busy ``weights`` calls; a
-  memory limit that holds nothing routes it ``"does not fit"``; a failing
-  launch raises with nothing written; the pool holds nothing after a call;
-  the prewarm runs its calls on the GPU; and the PTX of every signature is
-  exact at each architecture.
+  memory limit that holds nothing, or the call's boxes but not its chunk
+  buffers, routes it ``"does not fit"`` (at the limit that holds them all it
+  runs within it); so do the boxes' OutOfMemoryError, the sort's
+  MemoryError, a host MemoryError and a thread that cannot start; a failing
+  launch raises with nothing written, a failure while copying back with a
+  note that says so; the pool holds nothing after a call; the prewarm runs
+  its calls on the GPU; and the PTX of every signature is exact at each
+  architecture.
 """
 
 import itertools
@@ -536,6 +540,50 @@ def test_a_resource_failure_before_writing_runs_the_call_on_its_cpu_path(
     assert _on_gpu(case) == ("ok", None)
     assert wc.same_bytes(case.snapshot(), oracle) == []
     assert _final(reports) == ("routed", {"reason": "does not fit", "cpu_path": "fast"})
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_failure_while_copying_back_says_so(entry, device, monkeypatch):
+    """Review round 1, H3 (c): an error while the results are copied back
+    raises with the note that part of the outputs may be written; the
+    degrid's chunks written before it hold the reference's bytes, the rest
+    their own."""
+    case = wc.random_case(82, entry, n_baseline=50)
+    before = case.snapshot()
+    with np.errstate(all="ignore"):
+        _, oracle = _reference(wc.random_case(82, entry, n_baseline=50))
+    C = case.kwargs["frequency_coord"].size
+    if entry.startswith("grid"):
+        copy_boxes = gpu_weights._Worker.copy_boxes
+
+        def failing(self, table, box, grid, planes, extents, kind):
+            if kind == "down":
+                raise RuntimeError("injected")
+            return copy_boxes(self, table, box, grid, planes, extents, kind)
+
+        monkeypatch.setattr(gpu_weights._Worker, "copy_boxes", failing)
+    else:
+        monkeypatch.setattr(gpu_weights, "CHUNK_SAMPLES", 3 * C)  # 3 rows a chunk
+        down, calls = gpu_weights._Worker.down, []
+
+        def failing(self, host, device_array, offset=0, nbytes=None):
+            calls.append(offset)
+            if len(calls) == 3:  # the extents, chunk 0, then chunk 1 fails
+                raise RuntimeError("injected")
+            return down(self, host, device_array, offset, nbytes)
+
+        monkeypatch.setattr(gpu_weights._Worker, "down", failing)
+    with pytest.raises(RuntimeError, match="injected") as error:
+        gpu_weights.bind(entry, **ON_GPU)(**case.kwargs)
+    assert any(
+        "failed while it copied its results back" in note
+        for note in getattr(error.value, "__notes__", [])
+    )
+    if entry.startswith("degrid"):
+        row = C * case.kwargs["data_weight"].shape[3] * 8
+        got = case.snapshot()["imaging_weight"]
+        assert got[: 3 * row] == oracle["imaging_weight"][: 3 * row]
+        assert got[3 * row :] == before["imaging_weight"][3 * row :]
 
 
 @pytest.mark.parametrize("entry", wc.ENTRIES)
