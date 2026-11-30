@@ -86,8 +86,9 @@ only: a forced fraction f gives round(f n_rows) (1 and ``"off"``: no share);
 ``"auto"`` (:func:`split_rows`) compares the two rates, path S's
 multiply-adds per second on the device (:data:`_GPU_MAC_RATE` x its
 multiprocessors / 82) and on the CPU's threads (:data:`_CPU_MAC_RATE` x
-min(threads, cores)), each times its calibration factor for the call's kind
-(:func:`_kind`: its planes' largest component count). The factors follow
+the threads, at most the physical cores: dft.py's ``_cpu_threads``), each
+times its calibration factor for the call's kind (:func:`_kind`: its planes'
+largest component count) and threads (:func:`_key`). The factors follow
 L4's rule, dft.py's code (``_calibrate_kind``, ``_Calibration``): every GPU
 call at the "auto" variant, shared or not, measures the GPU's factor from
 its wall (that of its blocks, the uploads before them not counted), unless
@@ -431,10 +432,17 @@ def _block_sizes(device, planes, n_pol, limit):
 def _rates(device, threads):
     """``(R_gpu, R_cpu)``: path S's estimated multiply-adds per second on the
     device (:data:`_GPU_MAC_RATE` scaled by its multiprocessors) and on the
-    CPU's ``threads`` (<= 0: the cores; at most the cores)."""
+    CPU's ``threads`` (:func:`_threads`), at most the physical cores (dft.py's
+    ``_cpu_threads``)."""
+    cpu = _dft()._cpu_threads(_threads(threads))
+    return _GPU_MAC_RATE * device.sm_count / 82, _CPU_MAC_RATE * cpu
+
+
+def _threads(threads):
+    """The CPU threads of a call of ``processing_function_threads``
+    ``threads``: itself, at most the logical CPUs (<= 0: every one)."""
     cores = os.cpu_count() or 1
-    threads = threads if threads > 0 else cores
-    return _GPU_MAC_RATE * device.sm_count / 82, _CPU_MAC_RATE * min(threads, cores)
+    return min(threads if threads > 0 else cores, cores)
 
 
 def split_rows(share, n_rows, used, mac, rates, factors=(1.0, 1.0)):
@@ -475,19 +483,26 @@ def split_rows(share, n_rows, used, mac, rates, factors=(1.0, 1.0)):
 
 
 def _kind(planes):
-    """The calibration key of a path S call (its :class:`Plane` s): ``("S",
-    C)``, C the largest component count of its planes; the counterpart of
-    the path ``"gpu"``'s kinds (dft.py's ``_kind``: the largest chain count,
-    complex or not), in keys of its own, since gpu_s's rates and walls count
-    path S's multiply-adds, not kept terms."""
+    """The kind of a path S call (its :class:`Plane` s), the first part of
+    its calibration key (:func:`_key`): ``("S", C)``, C the largest component
+    count of its planes; the counterpart of the path ``"gpu"``'s kinds
+    (dft.py's ``_kind``: the largest chain count, complex or not), in keys of
+    its own, since gpu_s's rates and walls count path S's multiply-adds, not
+    kept terms."""
     return "S", max((q.C for q in planes), default=0)
+
+
+def _key(planes, call):
+    """The calibration key of a path S call: its :func:`_kind` and its CPU
+    threads (:func:`_threads`), dft.py's ``_key``."""
+    return _dft()._key(_kind(planes), _threads(call.threads))
 
 
 def _calibrate(executor, call, planes, options, gpu_mac, gpu_s, cpu_mac=0, cpu_s=None):
     """After a call that the GPU ran (``gpu_mac`` of path S's multiply-adds
     in ``gpu_s`` seconds of its blocks), with a share that wrote path S's
     bytes (``cpu_mac`` in ``cpu_s`` seconds; None: no share): L4's rule,
-    dft.py's ``_calibrate_kind`` on the call's :func:`_kind` and
+    dft.py's ``_calibrate_kind`` on the call's :func:`_key` and
     :func:`_rates` (nothing at a forced ``_variant``; no GPU factor from a
     call that compiled or loaded a kernel, ``executor.compile_s`` > 0; no
     factor from a wall below 0.2 s; each moved by at most a factor 2)."""
@@ -495,7 +510,15 @@ def _calibrate(executor, call, planes, options, gpu_mac, gpu_s, cpu_mac=0, cpu_s
     rates = functools.partial(_rates, device, call.threads)
     loaded = executor.compile_s > 0.0
     _dft()._calibrate_kind(
-        device, _kind(planes), rates, options, gpu_mac, gpu_s, cpu_mac, cpu_s, loaded
+        device,
+        _key(planes, call),
+        rates,
+        options,
+        gpu_mac,
+        gpu_s,
+        cpu_mac,
+        cpu_s,
+        loaded,
     )
 
 
@@ -504,19 +527,19 @@ def _split(device, call, planes, used, n_rows, share):
     [0, r_s) of the GPU (:func:`split_rows`; None: the CPU runs the whole
     call) and the model time t of every used row (None when the call is not
     shared: ``"off"``; ``"unrated"``, an ``"auto"`` share on a device of an
-    FP64 class without measured rates, before a GPU call of the kind has
-    measured the GPU's rate there; or ``"times"``, used rows of several model
-    times)."""
+    FP64 class without measured rates, before a GPU call of the kind and
+    threads has measured the GPU's rate there; or ``"times"``, used rows of
+    several model times)."""
     if share == "off":
         return OFF, n_rows, None
     dft = _dft()
-    kind = _kind(planes)
-    if share == "auto" and not (dft._rated(device) or dft._calibration.measured(kind)):
+    key = _key(planes, call)
+    if share == "auto" and not (dft._rated(device) or dft._calibration.measured(key)):
         return UNRATED, n_rows, None
     rule = AUTO if share == "auto" else FORCED
     mac = sum(q.mac for q in planes)
     rates = _rates(device, call.threads)
-    r_s = split_rows(share, n_rows, used, mac, rates, dft._calibration.get(kind))
+    r_s = split_rows(share, n_rows, used, mac, rates, dft._calibration.get(key))
     if r_s is None:
         return rule, None, None
     times = np.unique(np.repeat(call.time_map, call.uvw.shape[1])[used])

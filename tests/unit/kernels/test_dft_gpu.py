@@ -237,6 +237,11 @@ Tests from 48 on (the conversion to the kernels parameter):
     pinned upload buffers (this module's ``_runtime.register_cache`` entry,
     which reports no device memory freed); the next call allocates them
     again, with the same bytes.
+50. D-M28: the calibration factors are keyed by the kind and the threads,
+    and the CPU-rate model holds to the physical cores: after two "auto"
+    calls at 24 threads (L4's G9 extra's Cygnus walls), a 2-thread call of
+    the same kind (its HL Tau task) still shares, where the 24-thread factors
+    gave it the GPU alone; ``_physical_cores`` and ``_cpu_threads``.
 """
 
 import ast
@@ -2752,7 +2757,7 @@ def test_the_rates_are_the_estimates(monkeypatch):
         monkeypatch.setattr(gpu, "_capability", lambda device, c=capability: c)
         r_gpu, r_cpu = gpu._rates(device, plan)  # 2.3 warps per multiprocessor
         assert r_gpu == gpu._gpu_rate(3000 * 82 / 41) * 41 / 82
-        assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count())
+        assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count(), gpu._physical_cores())
     warp = 32 * 41
     for per_plane, emu in ((6 * warp - 1, False), (6 * warp, True), (2**20, True)):
         plan = types.SimpleNamespace(total=2 * per_plane, planes=(0, 1), threads=3)
@@ -2827,7 +2832,7 @@ def test_auto_share_rule_calibrates_from_a_shared_calls_walls(
     half = plan.total // 2 * pixels
     measured = (half / 0.4608 / rates[0], half / 0.9216 / rates[1])
     assert measured == (pytest.approx(1.0), pytest.approx(0.5))
-    factors = calibration.get(gpu._kind(chains))
+    factors = calibration.get(gpu._key(gpu._kind(chains), plan.threads))
     assert factors == (pytest.approx(1.0), pytest.approx(0.5))
     g = gpu._gpu_units("auto", units, plan.terms, rates, factors)
     assert g == 64
@@ -2850,7 +2855,7 @@ def test_the_calibration_learns_from_every_gpu_call_and_is_bounded(
     measure it again."""
     make = fc._given(fc.B_CASES["many_rows_96x2ch"])
     call, plan, chains, (units, _, _) = _share_plan(make)
-    kind = gpu._kind(chains)
+    kind = gpu._key(gpu._kind(chains), plan.threads)
     rates = (5.0e4, 5.0e4)
     monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
     _rated(monkeypatch, device)
@@ -2883,7 +2888,7 @@ def test_auto_share_on_an_unrated_device_waits_for_a_measured_rate(
     runs on any device."""
     make = fc._given(fc.B_CASES["many_rows_96x2ch"])
     call, plan, chains, (units, _, _) = _share_plan(make)
-    kind = gpu._kind(chains)
+    kind = gpu._key(gpu._kind(chains), plan.threads)
     rates = (5.0e4, 5.0e4)
     monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
     _rated(monkeypatch, device, rated=False)
@@ -2926,7 +2931,7 @@ def test_the_auto_share_counts_the_kept_pixels(
     samples x n_l n_m, 3.0, which the step bound would cut to 2)."""
     make = fc._given(_half_empty)
     call, plan, chains, (units, _, _) = _share_plan(make)
-    kind = gpu._kind(chains)
+    kind = gpu._key(gpu._kind(chains), plan.threads)
     kept = int(np.count_nonzero(call.model[0, 0, 0]))
     terms = plan.total * kept
     assert 0.3 < kept / (call.l.size * call.m.size) < 0.7
@@ -3764,3 +3769,109 @@ def test_reclaim_frees_the_kept_pinned_buffers(device, reports, monkeypatch):
     path, _, got = _ran(_on_device(_share="off"), make, reports)
     assert path == "gpu" and gpu._pinned.nbytes() == kept
     _check_same(got, want)
+
+
+# ---------------------------------------------------------------------------------------------- 50. D-M28
+#: L4's G9 extra at dbc5f899 (M, ``l4/conv/g9_dbc5f899/extra.json``), one plane each, of the kind (1, real): the
+#: Cygnus true-w call (70,140 rows x 5,309,352 kept pixels, at threads 0 = the 24 logical CPUs of 12 cores) and the HL
+#: Tau task (12,250 rows x 4,194,304 kept pixels, 2 threads); engine R's measured rate at 24 threads, 6.9 G kept
+#: terms/s, and the GPU's measured factor, 0.9.
+D_M28_CALLS = {"cygnus_24": (70140, 5309352, 24), "hltau_2": (12250, 4194304, 2)}
+D_M28_CPU_RATE_24, D_M28_GPU_FACTOR = 6.9e9, 0.9
+
+
+def _stub_share(device, rows, threads, terms):
+    """``(share, stats)`` of ``gpu._share`` for a one-plane call of ``rows``
+    used flat rows of one model time at ``threads`` threads and ``terms``
+    kept terms, the default options, a fast extension whose ``decide`` gives
+    every share path B with engine R (no array is read: the rule only)."""
+    plan = types.SimpleNamespace(
+        used=np.ones((1, rows), bool), total=rows, planes=(0,), threads=threads
+    )
+    call = types.SimpleNamespace(
+        vis=np.zeros((1, rows, 1, 1), np.complex128),
+        uvw=np.zeros((1, rows, 3)),
+        time_map=np.zeros(1, np.int64),
+        model=None,
+        frequency=None,
+        frequency_map=None,
+        pol_map=None,
+        l=None,
+        m=None,
+        threads=threads,
+    )
+    fast = types.SimpleNamespace(decide=lambda **kwargs: ("B", ("R",)))
+    chains = (types.SimpleNamespace(chains=(0,), cplx=False),)
+    stats = {}
+    share = gpu._share(fast, device, call, plan, chains, gpu._DEFAULT, stats, terms)
+    return share, stats, plan, chains
+
+
+@pytest.mark.parametrize("cores", (12, 24), ids=("cores_12", "cores_24"))
+def test_a_24_thread_call_leaves_a_2_thread_call_its_share(
+    monkeypatch, calibration, cores
+):
+    """D-M28 (L4's G9 extra): after two "auto" Cygnus calls at threads 0 (24
+    logical CPUs) whose CPU shares ran at engine R's measured 6.9 G kept
+    terms/s, the 2-thread HL Tau task of the same kind went GPU-alone
+    (``"fraction"``: the 24-thread CPU factor 0.383 on 2 threads' estimate,
+    f_cpu 0.09; x1.21 lost). The factors are keyed by the kind and the
+    threads, so the HL Tau task keeps its own (none yet) and shares; and the
+    CPU-rate model holds to the physical cores (``cores_12``, this machine:
+    the 24-thread factor 0.767; ``cores_24``, the linear model of before:
+    0.383, which on the kind alone would still lock HL Tau to the GPU)."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: cores)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    device = types.SimpleNamespace(sm_count=82)
+    rows, pixels, threads = D_M28_CALLS["cygnus_24"]
+    terms = rows * pixels
+    for _ in range(2):
+        share, stats, plan, chains = _stub_share(device, rows, threads, terms)
+        assert share is not None and stats["cpu_rows"] > 0
+        r_gpu, r_cpu = gpu._rates(device, plan)
+        assert r_cpu == gpu._CPU_RATE_R * min(threads, cores)
+        gpu_terms = terms * share.split / rows
+        cpu_terms = terms - gpu_terms
+        gpu._calibrate(
+            device,
+            plan,
+            chains,
+            gpu._DEFAULT,
+            gpu_terms,
+            gpu_terms / (D_M28_GPU_FACTOR * r_gpu),
+            cpu_terms,
+            cpu_terms / D_M28_CPU_RATE_24,
+            False,
+        )
+    kind = (1, False)
+    factors_24 = calibration.get(gpu._key(kind, 24))
+    cpu_factor = D_M28_CPU_RATE_24 / (gpu._CPU_RATE_R * cores)
+    assert factors_24 == (pytest.approx(D_M28_GPU_FACTOR), pytest.approx(cpu_factor))
+    assert calibration.get(gpu._key(kind, 2)) == (1.0, 1.0)
+    assert not calibration.measured(gpu._key(kind, 2))
+    rows, pixels, threads = D_M28_CALLS["hltau_2"]
+    share, stats, plan, _ = _stub_share(device, rows, threads, rows * pixels)
+    assert share is not None and stats["cpu_rows"] > 0 and "share_reason" not in stats
+    rates = gpu._rates(device, plan)
+    if cores == 24:  # the defect: the 24-thread factors on the HL Tau task's rates
+        assert gpu._split("auto", rows, rows * pixels, rates, factors_24) == (
+            rows,
+            "fraction",
+        )
+
+
+def test_the_cpu_rate_model_holds_to_the_physical_cores(monkeypatch):
+    """``_physical_cores`` counts the distinct (package, core) pairs of the
+    logical CPUs in sysfs, at most the logical CPUs (which it is without
+    sysfs); ``_cpu_threads`` caps a call's threads there."""
+    cores = gpu._physical_cores()
+    assert 1 <= cores <= (os.cpu_count() or 1)
+    gpu._physical_cores.cache_clear()
+    monkeypatch.setattr(gpu, "_CPU_SYSFS", "/nonexistent/cpu")
+    try:
+        assert gpu._physical_cores() == (os.cpu_count() or 1)
+    finally:
+        gpu._physical_cores.cache_clear()
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: 12)
+    assert [gpu._cpu_threads(t) for t in (1, 6, 12, 13, 24)] == [1, 6, 12, 12, 12]

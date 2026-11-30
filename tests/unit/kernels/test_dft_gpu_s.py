@@ -26,7 +26,7 @@ step 4's, after the merges of L3b (engine O) and L4 (the path ``"gpu"``):
 first of 28 (the twin); the second of 28, the second of 30 and 31 run on
 it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
 and the second of 35 use the twin); the second of 37 runs on it. Test 38
-is the kernels parameter's conversion (the twin).
+is the kernels parameter's conversion (the twin), 39 D-M28's (no device).
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -190,6 +190,11 @@ is the kernels parameter's conversion (the twin).
     gpu_s's route (the call's ``decide``, each plane's ``_analyse`` and
     ``_pack``, the CPU share's ``decide`` and ``dft_predict``), at both
     values in process, with dft=fast's bytes.
+39. D-M28: the CPU-rate model holds to the physical cores and the factors
+    are keyed by the kind and the threads: at threads 0 (24 logical CPUs, 12
+    cores) one GPU wall at D2's warm factor 0.485 leaves the call shared
+    (linear: CPU alone); a CPU-alone state is that of its threads only (a
+    6-thread call of the kind shares).
 """
 
 import functools
@@ -1696,7 +1701,7 @@ def _expected_rows(device, share, args, threads):
     planes = _plan(args, {})[2]
     mac = sum(q.mac for q in planes)
     rates = _dft_s._rates(device, threads)
-    factors = gpu._calibration.get(_dft_s._kind(planes))
+    factors = gpu._calibration.get(_key(planes, threads))
     r_s = _dft_s.split_rows(share, n_rows, used, mac, rates, factors)
     if r_s is None:
         return None
@@ -2393,6 +2398,12 @@ def _auto_rates(monkeypatch, mac, threads, f_cpu):
     monkeypatch.setattr(_dft_s, "_CPU_MAC_RATE", f_cpu * mac / threads)
 
 
+def _key(planes, threads=3):
+    """The calibration key of a path S call of ``planes`` at ``threads`` (the
+    invariance call's 3 by default): its kind and threads, ``_dft_s._key``'s."""
+    return gpu._key(_dft_s._kind(planes), _dft_s._threads(threads))
+
+
 def _auto_call(monkeypatch, f_cpu=0.4):
     """``(make, planes, dft=fast's outcome)`` of the invariance call (690
     used flat rows, 3 threads) under rates that give the CPU the fraction
@@ -2429,7 +2440,7 @@ def test_an_auto_share_and_its_calibration_keep_the_bytes(
     rates = _dft_s._rates(twin.device, 3)
     factors = (mac * 414 / 690 / 2.0 / rates[0], mac * 276 / 690 / 1.0 / rates[1])
     np.testing.assert_allclose(factors, (0.5, 1.0), rtol=1e-12)
-    got = calibration.get(_dft_s._kind(planes))
+    got = calibration.get(_key(planes))
     np.testing.assert_allclose(got, factors, rtol=1e-15)
     r_s = _dft_s.split_rows("auto", 690, np.arange(690), mac, rates, factors)
     assert r_s not in (414, 690)
@@ -2724,8 +2735,8 @@ def test_auto_shares_on_an_unrated_class_once_a_gpu_call_measured_the_rate(
     assert route[0] == "gpu_s" and outcome == want
     r_s = _dft_s.split_rows("auto", 690, used, mac, rates, (0.25, 1.0))
     assert (route[1]["share_rule"], route[1]["gpu_rows"], r_s) == ("auto", 188, 188)
-    kind = _dft_s._kind(planes)
-    assert set(calibration.gpu) == {kind} and calibration.measured(kind)
+    key = _key(planes)
+    assert set(calibration.gpu) == {key} and calibration.measured(key)
     monkeypatch.setattr(gpu, "_calibration", gpu._Calibration())
     forced = gpu.bind("dft_predict", gpu_min_size=0, _share=0.5)
     route, outcome = _route(forced, make, reports)
@@ -2845,8 +2856,8 @@ def test_one_slow_wall_cannot_leave_auto_on_the_cpu_alone(
     for route, _ in later:
         assert route[1]["share_rule"] == "auto" and route[1]["cpu_rows"] > 0
     assert all(executor.blocks for executor in twin.executors)
-    kind = _dft_s._kind(planes)
-    assert first[0] == {kind: 0.5} and first[1] == {kind: pytest.approx(1.0)}
+    key = _key(planes)
+    assert first[0] == {key: 0.5} and first[1] == {key: pytest.approx(1.0)}
 
 
 class _Cold(Twin):
@@ -2909,8 +2920,8 @@ def test_an_unshared_gpu_call_measures_the_gpu_rate(
     the GPU's factor from the walls of its planes' blocks too: every row at
     a fifth of the estimate's rate, kept as 1/2 (one wall moves a factor by
     at most 2), keyed by the call's kind (``("S", C)``, none of the path
-    ``"gpu"``'s); the next "auto" call shares by it (296 GPU rows of 690, not
-    414). dft=fast's bytes."""
+    ``"gpu"``'s) and threads; the next "auto" call shares by it (296 GPU rows
+    of 690, not 414). dft=fast's bytes."""
     make, planes, want = _auto_call(monkeypatch)
     mac = sum(q.mac for q in planes)
     rates = _dft_s._rates(twin.device, 3)
@@ -2922,8 +2933,8 @@ def test_an_unshared_gpu_call_measures_the_gpu_rate(
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
     assert route[0] == "gpu_s" and route[1]["gpu_rows"] == 296 and outcome == want
     assert _dft_s.split_rows("auto", 690, np.arange(690), mac, rates, (0.5, 1)) == 296
-    kind = _dft_s._kind(planes)
-    assert kind[0] == "S" and set(calibration.gpu) == {kind}
+    key = _key(planes)
+    assert key[0][0] == "S" and set(calibration.gpu) == {key}
 
 
 # ---------------------------------------------------------------------------------------------- 34. rows per time
@@ -3215,3 +3226,57 @@ def test_cpu_isa_reaches_every_call_of_the_fast_extension(
     entries.append("dft_predict")
     assert sorted(spy.calls) == sorted((e, cpu_isa) for e in entries)
     assert spy.calls[:3] == [(e, cpu_isa) for e in entries[:3]]
+
+
+# ---------------------------------------------------------------------------------------------- 39. D-M28
+#: D2's warm GPU factor of path S (review r1, M) and a production call's multiply-adds (the walls measure it).
+D2_GPU_FACTOR, PRODUCTION_MAC = 0.485, 1.0e12
+
+
+def _measure_gpu(call, planes, factor, threads):
+    """One unshared GPU call of ``planes`` at the "auto" variant, its wall
+    that of PRODUCTION_MAC at ``factor`` times the GPU's estimate."""
+    executor = types.SimpleNamespace(device=_Device(), compile_s=0.0)
+    r_gpu = _dft_s._rates(executor.device, threads)[0]
+    seconds = PRODUCTION_MAC / (factor * r_gpu)
+    _dft_s._calibrate(executor, call, planes, gpu._DEFAULT, PRODUCTION_MAC, seconds)
+
+
+def _cpu_alone(call, planes):
+    """Whether the "auto" share runs the call on the CPU alone (routed
+    ``"share"``)."""
+    used = np.flatnonzero(np.isfinite(call.uvw).all(axis=2).reshape(-1))
+    n_rows = call.uvw.shape[0] * call.uvw.shape[1]
+    return _dft_s._split(_Device(), call, planes, used, n_rows, "auto")[1] is None
+
+
+@pytest.mark.parametrize("cores", (12, 24), ids=("cores_12", "cores_24"))
+def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, cores):
+    """D-M28 for gpu_s (fix round 1's open point 1): at threads 0 on 24
+    logical CPUs the CPU-rate model was linear (f_cpu 0.82 uncalibrated), so
+    that one GPU wall at D2's warm factor 0.485 put f_cpu above 0.9: every
+    later "auto" call of the kind ran on the CPU alone and none measured
+    again. The model now holds to the physical cores (``cores_12``, this
+    machine: f_cpu 0.70, then 0.83 after the same wall: still shared), and
+    the factors are keyed by the kind and the threads: a CPU-alone state
+    (``cores_24``, the linear model, after that wall; ``cores_12`` after a
+    second slow wall) is that of its threads only, and a call of the kind at
+    6 threads shares by its own estimates."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: cores)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    call_0, _, planes = _plan(*_s_make("invariance", threads=0)())
+    call_6 = _plan(*_s_make("invariance", threads=6)())[0]
+    r_gpu, r_cpu = _dft_s._rates(_Device(), 0)
+    assert r_cpu == _dft_s._CPU_MAC_RATE * cores
+    assert not _cpu_alone(call_0, planes)  # fresh: f_cpu 0.70 (0.82 linear)
+    _measure_gpu(call_0, planes, D2_GPU_FACTOR, 0)
+    key_0 = _key(planes, 0)
+    assert calibration.get(key_0) == (pytest.approx(D2_GPU_FACTOR), 1.0)
+    f_cpu = r_cpu / (r_cpu + D2_GPU_FACTOR * r_gpu)
+    assert _cpu_alone(call_0, planes) is (f_cpu > 0.9) is (cores == 24)
+    if cores == 12:
+        _measure_gpu(call_0, planes, D2_GPU_FACTOR / 2, 0)  # a second slow wall
+        assert _cpu_alone(call_0, planes)
+    assert calibration.get(_key(planes, 6)) == (1.0, 1.0)
+    assert not _cpu_alone(call_6, planes)  # 6 threads: its own estimates
