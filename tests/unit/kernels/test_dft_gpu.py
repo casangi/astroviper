@@ -35,8 +35,12 @@ gpu_memory_limit=6442450944, _cpu_isa=<the session's --kernels-isa>)``.
    Each case's reason is pinned, nothing is written, and a ``vis_data`` that
    overlaps the model gives ``"overlap"``.
 4. Routes, on every case of ``fc.DECIDE_CASES`` at each CPU ISA with
-   ``gpu_min_size=0``. S goes to ``"S"``. B within the domain goes to the GPU
-   (the recorder, once), with the plans and chains of some cases pinned. A
+   ``gpu_min_size=0``. S goes to ``gpu_s`` (the recorder of ``_on_gpu_s``,
+   once, with decide()'s S planes; an empty S call is ``"routed"``,
+   ``"empty"``; ``test_dft_gpu_s.py`` tests ``gpu_s`` itself). B with a plane
+   on engine O (decide()'s, L3b) runs on dft=fast's own path B (``"B"``;
+   test_dft_gpu_s.py 26 is its C1). B within the domain goes to the GPU (the
+   recorder, once), with the plans and chains of some cases pinned. A
    declined call gives the reference's outcome. B outside the domain is
    ``"routed"`` with its reason. Extra cases: five chains, a value of 1e300, an
    ndarray subclass, the keywords ``isa`` and ``_variant``, a stub ``decide``
@@ -53,15 +57,17 @@ gpu_memory_limit=6442450944, _cpu_isa=<the session's --kernels-isa>)``.
    floor call runs the reference (``"routed"``, ``cpu_path`` ``"ref"``).
 7. A fresh interpreter, values through argv: importing the module imports
    neither CuPy nor the fast extension. With CuPy refused, a call below the
-   default floor, an S call and a declined call attempt no import of CuPy from
-   AstroVIPER's code and open no device.
+   default floor, an S call that the fill rule routes (``gpu_min_size=1``)
+   and a declined call attempt no import of CuPy from AstroVIPER's code and
+   open no device.
 8. A fresh interpreter without CuPy: ``available()`` is False,
    ``check_environment()`` raises ``RuntimeError`` naming CuPy, and so does a
    call bound for the GPU (``samples_written`` 0, the note), which writes
    nothing (GD4 §4.7).
-9. The trace line of each path (S, the B of a stub's engine O, declined,
-   routed by floor, fill, empty, chains and types, and, without the fast
-   extension, declined by range) through ``_switch._call_traced``.
+9. The trace line of each path (S routed by the fill rule, the B of a stub's
+   engine O, declined, routed by floor, fill, empty, chains and types, and,
+   without the fast extension, declined by range) through
+   ``_switch._call_traced``.
 10. No environment read in the new files (``cuda/dft_direct.cu`` and
     ``test_dft_gpu_dask.py`` among them).
 11. The kernel's cos/sin: ``_cos_sin_turns(t, "g1")`` and ``(t, "g2")``
@@ -231,6 +237,11 @@ Tests from 48 on (the conversion to the kernels parameter):
     pinned upload buffers (this module's ``_runtime.register_cache`` entry,
     which reports no device memory freed); the next call allocates them
     again, with the same bytes.
+50. D-M28: the calibration factors are keyed by the kind and the threads,
+    and the CPU-rate model holds to the physical cores: after two "auto"
+    calls at 24 threads (L4's G9 extra's Cygnus walls), a 2-thread call of
+    the same kind (its HL Tau task) still shares, where the 24-thread factors
+    gave it the GPU alone; ``_physical_cores`` and ``_cpu_threads``.
 """
 
 import ast
@@ -266,6 +277,58 @@ ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
 )
 fastdft = importlib.import_module("astroviper._kernels.fast.dft")
+#: The fast extension and dft=fast as imported (the fixture ``engine_r`` rebinds
+#: ``ext`` and ``fastdft``).
+EXT, FASTDFT = ext, fastdft
+
+
+class _EngineR:
+    """The fast extension with path B by engine R on every plane
+    (``_engine="R"``: the reference's bits, which the GPU's are, C2); path S
+    unchanged. The world that this file's tests of the path ``"gpu"`` were
+    written for: L3b's engine rule (merged at L4b's step 4) gives engine O to
+    most of their dense planes, and dft=gpu leaves a call with an engine-O
+    plane to dft=fast (C1; test_dft_gpu_s.py 26)."""
+
+    DECLINED, ISA, _Decision = EXT.DECLINED, EXT.ISA, EXT._Decision
+    _analyse, _pack = staticmethod(EXT._analyse), staticmethod(EXT._pack)
+
+    def decide(*args, **kwargs):
+        return EXT.decide(*args, _engine="R", **kwargs)
+
+    def dft_predict(*args, **kwargs):
+        return EXT.dft_predict(*args, _engine="R", **kwargs)
+
+
+#: The tests that take the extension's own engine rule: the mirror, and the
+#: routes and C1 over fc.DECIDE_CASES (engine-O cases to dft=fast, the others
+#: to the GPU). Every other test runs in :class:`_EngineR`'s world.
+ENGINE_RULE_TESTS = frozenset(
+    {
+        "test_bind_mirrors_the_fast_binding",
+        "test_bind_declines_a_vis_data_that_overlaps_an_input",
+        "test_routes",
+        "test_the_thread_count_changes_no_route",
+        "test_a_plane_on_another_engine_runs_on_dft_fast",
+        "test_c1_on_every_decide_case",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def engine_r(request, monkeypatch):
+    """Outside :data:`ENGINE_RULE_TESTS`: ``ext`` and dft=gpu's fast extension
+    are :class:`_EngineR`, and dft=fast's bytes (``fastdft.dft_predict``) are
+    those of ``bind("dft_predict", _engine="R")``, the reference's on path B."""
+    if request.node.originalname in ENGINE_RULE_TESTS:
+        return
+    module = sys.modules[__name__]
+    fast_r = FASTDFT.bind("dft_predict", _engine="R")
+    monkeypatch.setattr(module, "ext", _EngineR)
+    monkeypatch.setattr(module, "fastdft", types.SimpleNamespace(dft_predict=fast_r))
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: _EngineR)
+
+
 REFERENCE = (
     "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
     "._direct_fourier_transform_ext"
@@ -339,15 +402,32 @@ EMPTY_CALLS = {
 }
 
 
+def _engine_o(make):
+    """Whether decide() names engine O for a plane of the call ``make`` makes."""
+    args, kwargs = make()
+    return "O" in ext.decide(*args, **kwargs)[1]
+
+
+#: The cases that decide() sends to path B with a plane on engine O (L3b,
+#: merged at L4b's step 4): dft=fast runs them, on its own path B.
+ENGINE_O = frozenset(
+    name
+    for name, (make, path) in fc.DECIDE_CASES.items()
+    if path == "B" and _engine_o(make)
+)
+
+
 def _expected(name, path):
     """The route of case ``name`` (whose decide() path is ``path``) at
     ``gpu_min_size=0``: ``ON_GPU`` or the call's last ``(path, fields)``."""
-    if name in EMPTY_CALLS and path == "B":
-        return ("routed", {"reason": "empty", "cpu_path": "B"})
+    if name in EMPTY_CALLS and path in ("B", "S"):
+        return ("routed", {"reason": "empty", "cpu_path": path})
+    if name in ENGINE_O:
+        return ("B", {})
     if name in OUTSIDE_THE_DOMAIN:
         return ("routed", {"reason": OUTSIDE_THE_DOMAIN[name], "cpu_path": "B"})
     if path == "S":
-        return ("S", {})
+        return ON_GPU  # gpu_s
     if path == "B":
         return ON_GPU
     return ("declined", {"reason": BIND_REASONS.get(name) or "fast"})
@@ -388,14 +468,19 @@ def calibration(monkeypatch):
 
 @pytest.fixture
 def recorder(monkeypatch):
-    """The GPU route replaced: each call records ``(call, plan, chains,
-    options)``, writes nothing and returns None (the GPU ran it)."""
+    """The GPU routes replaced: each call records ``(call, plan, chains,
+    options)`` (``_on_gpu_s``: ``(call, plan, "S", options)``), writes nothing
+    and returns None (the GPU ran it)."""
     calls = []
 
     def record(fast, call, plan, chains, options, args, kwargs):
         calls.append((call, plan, chains, options))
 
+    def record_s(fast, call, plan, planes, options, args, kwargs):
+        calls.append((call, plan, "S", options))
+
     monkeypatch.setattr(gpu, "_on_gpu", record)
+    monkeypatch.setattr(gpu, "_on_gpu_s", record_s)
     return calls
 
 
@@ -616,9 +701,10 @@ def test_bind_names_its_entry_and_wraps_it():
 
 # ---------------------------------------------------------------------------------------------- 2. _cpu_isa
 def _isa_spy(calls):
-    """The fast extension, its ``decide`` and ``dft_predict`` recording the
-    ``isa`` that each call gives them (a keyword without a default here, so
-    that a call without one raises)."""
+    """The fast extension, its ``decide`` and ``dft_predict`` and path S's
+    private entries ``_analyse`` and ``_pack`` recording the ``isa`` that each
+    call gives them (a keyword without a default here, so that a call
+    without one raises)."""
 
     def decide(*args, isa, **kwargs):
         calls.append(("decide", isa))
@@ -628,18 +714,31 @@ def _isa_spy(calls):
         calls.append(("dft_predict", isa))
         return ext.dft_predict(*args, isa=isa, **kwargs)
 
+    def _analyse(*args, isa):
+        calls.append(("_analyse", isa))
+        return ext._analyse(*args, isa=isa)
+
+    def _pack(*args, isa):
+        calls.append(("_pack", isa))
+        return ext._pack(*args, isa=isa)
+
     return types.SimpleNamespace(
-        DECLINED=ext.DECLINED, ISA=ext.ISA, dft_predict=dft_predict, decide=decide
+        DECLINED=ext.DECLINED,
+        ISA=ext.ISA,
+        dft_predict=dft_predict,
+        decide=decide,
+        _analyse=_analyse,
+        _pack=_pack,
     )
 
 
 #: name: (factory, bind options, route, the calls of the extension in order)
 ISA_ROUTES = {
-    "S": (
+    "S": (  # gpu_s (the recorder): the decision, then each plane's analysis
         fc.DECIDE_CASES["S-invariance"][0],
         {"gpu_min_size": 0},
-        ("S", {}),
-        ("decide", "dft_predict"),
+        ON_GPU,
+        ("decide", "_analyse", "_analyse"),
     ),
     "floor": (  # below the default floor by its shape: no decide
         fc.DECIDE_CASES["B-planes_and_maps"][0],
@@ -680,10 +779,11 @@ def test_cpu_isa_reaches_every_call_of_the_fast_extension(
     name, cpu_isa, monkeypatch, reports, recorder
 ):
     """``_cpu_isa`` is the ``isa`` of each call of the fast extension (the
-    call's decision and its CPU route), in process at both values, and the
-    bytes are ``dft=fast``'s. A keyword ``isa`` of the call itself (not a
-    parameter of the reference) reaches no call of the extension: the
-    reference runs it, as for ``dft=fast``. (The share's calls: test 48.)"""
+    call's decision, path S's analysis and its CPU route), in process at both
+    values, and the bytes are ``dft=fast``'s. A keyword ``isa`` of the call
+    itself (not a parameter of the reference) reaches no call of the
+    extension: the reference runs it, as for ``dft=fast``. (The share's
+    calls: test 48; gpu_s's packing and share: test_dft_gpu_s.py 38.)"""
     make, options, expected, entries = ISA_ROUTES[name]
     calls = []
     monkeypatch.setattr(gpu, "_fast_ext", lambda: _isa_spy(calls))
@@ -731,6 +831,10 @@ def _check_record(name, record, cpu_isa):
     """The recorded plan and chains of a call that the GPU takes."""
     call, plan, chains, options = record
     assert options.min_size == 0 and options.cpu_isa == cpu_isa
+    if chains == "S":  # _on_gpu_s: the planes of decide()'s path S
+        engines = fc._engines(call._asdict(), "S")
+        assert plan.planes == tuple(p for p, e in enumerate(engines) if e is not None)
+        return
     # the planes with samples: those of the file's model of decide() and of decide()
     engines = fc._engines(call._asdict(), "B")
     planes = tuple(p for p, e in enumerate(engines) if e is not None)
@@ -800,7 +904,7 @@ def test_a_plane_on_another_engine_runs_on_dft_fast(monkeypatch, reports, record
 
     def decide(*args, **kwargs):
         decided.append(ext.decide(*args, **kwargs))
-        return "B", ("O", "R")
+        return "B", ("O", "R"), None  # _keep: no decision kept
 
     monkeypatch.setattr(gpu, "_fast_ext", lambda: _fast_with(decide))
     make = fc.DECIDE_CASES["B-xx_eq_yy"][0]
@@ -1092,7 +1196,7 @@ vis = np.zeros((2, 9, 1, 2), np.complex128)
 errors = []
 gpu.dft_predict(model, vis, uvw, *rest, np.arange(2), l, -l)  # w != 0, below the floor
 uvw[..., 2] = 0.0
-gpu.bind("dft_predict", gpu_min_size=0)(model, vis, uvw, *rest, np.arange(2), l, -l)
+gpu.bind("dft_predict", gpu_min_size=1)(model, vis, uvw, *rest, np.arange(2), l, -l)
 try:
     gpu.bind("dft_predict", gpu_min_size=0)(model, vis, uvw, *rest, np.array([0, 5]), l, -l)
 except Exception as e:  # the reference's
@@ -1117,7 +1221,7 @@ def test_importing_and_cpu_routes_import_no_cupy(run_python):
     assert result["after_import"] == {"cupy": False, "fast": False}
     assert result["reports"] == [
         ["routed", {"reason": "floor", "cpu_path": "B"}],
-        ["S", {}],
+        ["routed", {"reason": "fill", "cpu_path": "S"}],
         ["declined", {"reason": "maps"}],
     ]
     assert result["errors"] == ["RuntimeError"]
@@ -1149,6 +1253,7 @@ rng = np.random.default_rng(20261122)
 n = 16
 l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
 model = rng.uniform(-1e-3, 1e-3, (1, 1, 2, n, n))
+model *= rng.uniform(size=model.shape) < 0.05  # sparse: engine R, the GPU's (L3b)
 uvw = rng.uniform(-1e3, 1e3, (2, 9, 3))
 vis = np.full((2, 9, 1, 2), 0.25 - 0.5j)
 before = vis.tobytes()
@@ -1182,14 +1287,14 @@ NO_FAST = object()
 TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
     "S": (
         fc.DECIDE_CASES["S-invariance"][0],
-        {"gpu_min_size": 0},
+        {"gpu_min_size": 1},
         None,
-        ("S", None, None),
+        ("routed", "fill", "S"),
     ),
     "B_of_engine_O": (
         fc.DECIDE_CASES["B-xx_eq_yy"][0],
         {"gpu_min_size": 0},
-        lambda *a, **k: ("B", ("O",)),
+        lambda *a, **k: ("B", ("O",), None),
         ("B", None, None),
     ),
     "declined": (
@@ -1886,10 +1991,10 @@ def test_bitwise_grid(
     assert fields["bands"] == 40 and fields["variant"] == f"{variant},emu0"
     if w == "w":
         _check_same(fc._outcome(fastdft.dft_predict, make), want)
-    else:  # with the fast extension: path S, dft=fast's bytes (C1)
+    else:  # with the fast extension: path S on gpu_s (L4b), dft=fast's bytes (C1)
         instances.clear()
         path, fields, got = _ran(function, make, reports)
-        assert (path, fields, instances) == ("S", {}, [])
+        assert (path, fields["planes"], instances) == (gpu.GPU_S, 4, [])
         _check_same(got, fc._outcome(fastdft.dft_predict, make))
 
 
@@ -1980,7 +2085,9 @@ def test_c1_on_every_decide_case(device, reports, name, threads):
         make = _with_threads(make, threads)
     route, fields, got = _ran(_on_device(), make, reports)
     expected = _expected(name, path)
-    assert (route if expected == ON_GPU else (route, fields)) == expected
+    if expected == ON_GPU and path == "S":
+        expected = gpu.GPU_S
+    assert (route if expected in (ON_GPU, gpu.GPU_S) else (route, fields)) == expected
     _check_same(got, fc._outcome(fastdft.dft_predict, make))
 
 
@@ -2036,15 +2143,32 @@ def _save(make, directory):
     return directory
 
 
+def _sparse(build, seed=5):
+    """``build``'s call with 95 % of its image's pixels zeroed (in every plane
+    and polarization): engine R by L3b's rule, the GPU's path also in a
+    process without this file's fixture ``engine_r``."""
+
+    def made():
+        call = build()
+        keep = np.random.default_rng(seed).uniform(size=call["model"].shape[3:]) < 0.05
+        call["model"] = np.ascontiguousarray(call["model"] * keep)
+        return call
+
+    return made
+
+
 def test_host_pack_is_independent_of_numpys_simd(device, run_python, tmp_path, reports):
     from numpy._core._multiarray_umath import __cpu_dispatch__, __cpu_features__
 
     features = [f for f in __cpu_dispatch__ if __cpu_features__.get(f)]
     assert features  # this CPU has dispatched features to disable
     cases = {
-        "w": fc._given(fc.B_CASES["dtype_complex64_complex64"]),
+        "w": fc._given(_sparse(fc.B_CASES["dtype_complex64_complex64"])),
         "w0": fc._given(fc._with_vis(fc._d_b2_call)),
     }
+    assert set(EXT.decide(*cases["w"]()[0])[1]) - {None} == {
+        "R"
+    }  # the child's GPU path
     mine = {}
     for name, make in cases.items():
         args = make()[0]
@@ -2461,7 +2585,7 @@ def _share_decide(change):
 
 
 REFUSED = {  # name: (decide, the share's refusal)
-    "w0_rows_take_s": (ext.decide, "S"),
+    "w0_rows_take_s": (lambda *args, **kwargs: ext.decide(*args, **kwargs), "S"),
     "engine_o": (
         _share_decide(lambda path, engines: (path, tuple(e and "O" for e in engines))),
         "O",
@@ -2633,7 +2757,7 @@ def test_the_rates_are_the_estimates(monkeypatch):
         monkeypatch.setattr(gpu, "_capability", lambda device, c=capability: c)
         r_gpu, r_cpu = gpu._rates(device, plan)  # 2.3 warps per multiprocessor
         assert r_gpu == gpu._gpu_rate(3000 * 82 / 41) * 41 / 82
-        assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count())
+        assert r_cpu == gpu._CPU_RATE_R * min(3, os.cpu_count(), gpu._physical_cores())
     warp = 32 * 41
     for per_plane, emu in ((6 * warp - 1, False), (6 * warp, True), (2**20, True)):
         plan = types.SimpleNamespace(total=2 * per_plane, planes=(0, 1), threads=3)
@@ -2708,7 +2832,7 @@ def test_auto_share_rule_calibrates_from_a_shared_calls_walls(
     half = plan.total // 2 * pixels
     measured = (half / 0.4608 / rates[0], half / 0.9216 / rates[1])
     assert measured == (pytest.approx(1.0), pytest.approx(0.5))
-    factors = calibration.get(gpu._kind(chains))
+    factors = calibration.get(gpu._key(gpu._kind(chains), plan.threads))
     assert factors == (pytest.approx(1.0), pytest.approx(0.5))
     g = gpu._gpu_units("auto", units, plan.terms, rates, factors)
     assert g == 64
@@ -2731,7 +2855,7 @@ def test_the_calibration_learns_from_every_gpu_call_and_is_bounded(
     measure it again."""
     make = fc._given(fc.B_CASES["many_rows_96x2ch"])
     call, plan, chains, (units, _, _) = _share_plan(make)
-    kind = gpu._kind(chains)
+    kind = gpu._key(gpu._kind(chains), plan.threads)
     rates = (5.0e4, 5.0e4)
     monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
     _rated(monkeypatch, device)
@@ -2764,7 +2888,7 @@ def test_auto_share_on_an_unrated_device_waits_for_a_measured_rate(
     runs on any device."""
     make = fc._given(fc.B_CASES["many_rows_96x2ch"])
     call, plan, chains, (units, _, _) = _share_plan(make)
-    kind = gpu._kind(chains)
+    kind = gpu._key(gpu._kind(chains), plan.threads)
     rates = (5.0e4, 5.0e4)
     monkeypatch.setattr(gpu, "_rates", lambda device, plan: rates)
     _rated(monkeypatch, device, rated=False)
@@ -2807,7 +2931,7 @@ def test_the_auto_share_counts_the_kept_pixels(
     samples x n_l n_m, 3.0, which the step bound would cut to 2)."""
     make = fc._given(_half_empty)
     call, plan, chains, (units, _, _) = _share_plan(make)
-    kind = gpu._kind(chains)
+    kind = gpu._key(gpu._kind(chains), plan.threads)
     kept = int(np.count_nonzero(call.model[0, 0, 0]))
     terms = plan.total * kept
     assert 0.3 < kept / (call.l.size * call.m.size) < 0.7
@@ -3001,6 +3125,7 @@ def call(seed):
     n = 16
     l = np.array([(i - n // 2) * -2e-5 for i in range(n)])
     model = rng.uniform(-1e-3, 1e-3, (1, 1, 2, n, n))
+    model *= rng.uniform(size=model.shape) < 0.05  # sparse: engine R, the GPU's (L3b)
     uvw = rng.uniform(-1e3, 1e3, (2, 9, 3))
     vis = np.full((2, 9, 1, 2), 0.25 - 0.5j)
     rest = (np.array([1e11]), np.zeros(1, np.int64), np.zeros(2, np.int64), np.arange(2))
@@ -3644,3 +3769,109 @@ def test_reclaim_frees_the_kept_pinned_buffers(device, reports, monkeypatch):
     path, _, got = _ran(_on_device(_share="off"), make, reports)
     assert path == "gpu" and gpu._pinned.nbytes() == kept
     _check_same(got, want)
+
+
+# ---------------------------------------------------------------------------------------------- 50. D-M28
+#: L4's G9 extra at dbc5f899 (M, ``l4/conv/g9_dbc5f899/extra.json``), one plane each, of the kind (1, real): the
+#: Cygnus true-w call (70,140 rows x 5,309,352 kept pixels, at threads 0 = the 24 logical CPUs of 12 cores) and the HL
+#: Tau task (12,250 rows x 4,194,304 kept pixels, 2 threads); engine R's measured rate at 24 threads, 6.9 G kept
+#: terms/s, and the GPU's measured factor, 0.9.
+D_M28_CALLS = {"cygnus_24": (70140, 5309352, 24), "hltau_2": (12250, 4194304, 2)}
+D_M28_CPU_RATE_24, D_M28_GPU_FACTOR = 6.9e9, 0.9
+
+
+def _stub_share(device, rows, threads, terms):
+    """``(share, stats)`` of ``gpu._share`` for a one-plane call of ``rows``
+    used flat rows of one model time at ``threads`` threads and ``terms``
+    kept terms, the default options, a fast extension whose ``decide`` gives
+    every share path B with engine R (no array is read: the rule only)."""
+    plan = types.SimpleNamespace(
+        used=np.ones((1, rows), bool), total=rows, planes=(0,), threads=threads
+    )
+    call = types.SimpleNamespace(
+        vis=np.zeros((1, rows, 1, 1), np.complex128),
+        uvw=np.zeros((1, rows, 3)),
+        time_map=np.zeros(1, np.int64),
+        model=None,
+        frequency=None,
+        frequency_map=None,
+        pol_map=None,
+        l=None,
+        m=None,
+        threads=threads,
+    )
+    fast = types.SimpleNamespace(decide=lambda **kwargs: ("B", ("R",)))
+    chains = (types.SimpleNamespace(chains=(0,), cplx=False),)
+    stats = {}
+    share = gpu._share(fast, device, call, plan, chains, gpu._DEFAULT, stats, terms)
+    return share, stats, plan, chains
+
+
+@pytest.mark.parametrize("cores", (12, 24), ids=("cores_12", "cores_24"))
+def test_a_24_thread_call_leaves_a_2_thread_call_its_share(
+    monkeypatch, calibration, cores
+):
+    """D-M28 (L4's G9 extra): after two "auto" Cygnus calls at threads 0 (24
+    logical CPUs) whose CPU shares ran at engine R's measured 6.9 G kept
+    terms/s, the 2-thread HL Tau task of the same kind went GPU-alone
+    (``"fraction"``: the 24-thread CPU factor 0.383 on 2 threads' estimate,
+    f_cpu 0.09; x1.21 lost). The factors are keyed by the kind and the
+    threads, so the HL Tau task keeps its own (none yet) and shares; and the
+    CPU-rate model holds to the physical cores (``cores_12``, this machine:
+    the 24-thread factor 0.767; ``cores_24``, the linear model of before:
+    0.383, which on the kind alone would still lock HL Tau to the GPU)."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: cores)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    device = types.SimpleNamespace(sm_count=82)
+    rows, pixels, threads = D_M28_CALLS["cygnus_24"]
+    terms = rows * pixels
+    for _ in range(2):
+        share, stats, plan, chains = _stub_share(device, rows, threads, terms)
+        assert share is not None and stats["cpu_rows"] > 0
+        r_gpu, r_cpu = gpu._rates(device, plan)
+        assert r_cpu == gpu._CPU_RATE_R * min(threads, cores)
+        gpu_terms = terms * share.split / rows
+        cpu_terms = terms - gpu_terms
+        gpu._calibrate(
+            device,
+            plan,
+            chains,
+            gpu._DEFAULT,
+            gpu_terms,
+            gpu_terms / (D_M28_GPU_FACTOR * r_gpu),
+            cpu_terms,
+            cpu_terms / D_M28_CPU_RATE_24,
+            False,
+        )
+    kind = (1, False)
+    factors_24 = calibration.get(gpu._key(kind, 24))
+    cpu_factor = D_M28_CPU_RATE_24 / (gpu._CPU_RATE_R * cores)
+    assert factors_24 == (pytest.approx(D_M28_GPU_FACTOR), pytest.approx(cpu_factor))
+    assert calibration.get(gpu._key(kind, 2)) == (1.0, 1.0)
+    assert not calibration.measured(gpu._key(kind, 2))
+    rows, pixels, threads = D_M28_CALLS["hltau_2"]
+    share, stats, plan, _ = _stub_share(device, rows, threads, rows * pixels)
+    assert share is not None and stats["cpu_rows"] > 0 and "share_reason" not in stats
+    rates = gpu._rates(device, plan)
+    if cores == 24:  # the defect: the 24-thread factors on the HL Tau task's rates
+        assert gpu._split("auto", rows, rows * pixels, rates, factors_24) == (
+            rows,
+            "fraction",
+        )
+
+
+def test_the_cpu_rate_model_holds_to_the_physical_cores(monkeypatch):
+    """``_physical_cores`` counts the distinct (package, core) pairs of the
+    logical CPUs in sysfs, at most the logical CPUs (which it is without
+    sysfs); ``_cpu_threads`` caps a call's threads there."""
+    cores = gpu._physical_cores()
+    assert 1 <= cores <= (os.cpu_count() or 1)
+    gpu._physical_cores.cache_clear()
+    monkeypatch.setattr(gpu, "_CPU_SYSFS", "/nonexistent/cpu")
+    try:
+        assert gpu._physical_cores() == (os.cpu_count() or 1)
+    finally:
+        gpu._physical_cores.cache_clear()
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: 12)
+    assert [gpu._cpu_threads(t) for t in (1, 6, 12, 13, 24)] == [1, 6, 12, 12, 12]

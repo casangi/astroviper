@@ -139,13 +139,20 @@ def test_asp_gpu_executes_on_path_gpu_only(path, executed):
 
 @pytest.mark.parametrize(
     "path, executed",
-    [("gpu", True), ("S", False), ("B", False), ("routed", False), ("declined", False)],
+    [
+        ("gpu", True),
+        ("gpu_s", True),
+        ("S", False),
+        ("B", False),
+        ("routed", False),
+        ("declined", False),
+    ],
 )
-def test_dft_gpu_executes_on_path_gpu_only(path, executed):
-    """A dft=gpu call executes it only on the device (path "gpu"); on "S" or
-    "B" dft=fast ran it (path S, or a plane on another engine than R), a
-    routed call dft=fast's extension on the CPU, a declined one the
-    reference."""
+def test_dft_gpu_executes_on_the_device_only(path, executed):
+    """A dft=gpu call executes it only on the device (path "gpu", or "gpu_s"
+    for a path S call); on "B" dft=fast ran it (a plane on another engine
+    than R; a dft=gpu call is never "S"), a routed call dft=fast's extension
+    on the CPU, a declined one the reference."""
     record = _record(15.0, impl="gpu", path=path, entry="dft_predict")
     record["kernel"] = "dft"
     selection = {"dft": "gpu"}

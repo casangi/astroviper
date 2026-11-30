@@ -333,17 +333,18 @@ def _records(trace_dir, since):
 #: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu``, ``grid=gpu`` or ``dft=gpu`` call
 #: that was ``routed`` or ``declined`` ran on the CPU (an ``asp=gpu`` call is
 #: ``"gpu"`` only when a plane ran device steps, INTEGRATION P5; a ``grid=gpu``
-#: degrid whose later rows the CPU ran is still ``"gpu"``; a ``dft=gpu`` call on
-#: ``"S"`` or ``"B"`` was run by ``dft=fast``, on path S or with a plane on
-#: another engine than R). ``grid=ref1`` reports no path: each of its calls
-#: executes it, on path ``"ref1"``.
+#: degrid whose later rows the CPU ran is still ``"gpu"``; a ``dft=gpu`` call
+#: executes it on the device, path ``"gpu"`` or ``"gpu_s"``, and one on ``"B"``
+#: was run by ``dft=fast``, with a plane on another engine than R; L4b's G7,
+#: M: gpu_s in 6 of the 8 MANIFEST DFT files). ``grid=ref1`` reports no path:
+#: each of its calls executes it, on path ``"ref1"``.
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
     ("asp", "gpu"): ("gpu",),
     ("grid", "gpu"): ("gpu",),
-    ("dft", "gpu"): ("gpu",),
+    ("dft", "gpu"): ("gpu", "gpu_s"),
 }
 
 
