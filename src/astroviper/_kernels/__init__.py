@@ -9,25 +9,27 @@ run, and :func:`impl` is the direct API of tests and benchmarks.
 
 Kernels, their entries and their implementations (registered so far):
 
-===========  ================================  ===============
-kernel       entries                           implementations
-===========  ================================  ===============
-``dft``      ``dft_predict``                   ``ref``, ``fast``, ``gpu``
-``hogbom``   ``clean_cube``,                   ``ref``, ``fast``, ``gpu``
-             ``clean_cube_many_threads``
-``asp``      ``clean``, ``clean_cube``         ``ref``, ``fast``, ``gpu``
-``fft``      ``ifft_uv_to_lm``,                ``ref``, ``gpu``
-             ``fft_lm_to_uv``
-``grid``     ``anti_alias_grid``,              ``ref``, ``fast``, ``gpu``, ``ref1``
-             ``anti_alias_grid_uv_sampling``,
-             ``anti_alias_degrid``
-``weights``  ``grid_imaging_weights``,         ``ref``
-             ``degrid_imaging_weights``
-===========  ================================  ===============
+=============  ================================  ===============
+kernel         entries                           implementations
+=============  ================================  ===============
+``dft``        ``dft_predict``                   ``ref``, ``fast``, ``gpu``
+``hogbom``     ``clean_cube``,                   ``ref``, ``fast``, ``gpu``
+               ``clean_cube_many_threads``
+``asp``        ``clean``, ``clean_cube``         ``ref``, ``fast``, ``gpu``
+``fft``        ``ifft_uv_to_lm``,                ``ref``, ``gpu``
+               ``fft_lm_to_uv``
+``grid``       ``anti_alias_grid``,              ``ref``, ``fast``, ``gpu``, ``ref1``
+               ``anti_alias_grid_uv_sampling``,
+               ``anti_alias_degrid``
+``weights``    ``grid_imaging_weights``,         ``ref``
+               ``degrid_imaging_weights``
+``dft_image``  ``dft_image``,                    ``ref``, ``fast``
+               ``dft_image_uv_sampling``
+=============  ================================  ===============
 
 ``fast`` and ``gpu`` give the reference's results bit for bit, except
-``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes) and
-``fft=gpu``, which agree with it to rounding, and ``grid=fast`` and
+``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``
+and ``dft_image=fast``, which agree with it to rounding, and ``grid=fast`` and
 ``grid=gpu``, which give ``grid=ref1``'s grids and normalizations bit for bit
 (the reference gridder at one thread; the reference's grids at more than one
 thread change from run to run), and the reference's degridded visibilities.
@@ -38,8 +40,16 @@ entries are the uv <-> lm transforms of
 ``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``: its
 callers there (the image, PSF and model transforms) and in ``feather.py``
 call them by these names. The ``grid`` entries are those of the gridder shim,
-``gridders/anti_alias_grid_cpp``, and the ``weights`` entries those of the
-imaging-weight shim, ``imaging_weighting/grid_imaging_weights_cpp``.
+``gridders/anti_alias_grid_cpp``, the ``weights`` entries those of the
+imaging-weight shim, ``imaging_weighting/grid_imaging_weights_cpp``, and the
+``dft_image`` entries (the DFT imaging) those of the DFT shim,
+``gridders/direct_fourier_transform_cpp``, beside ``dft_predict``.
+``dft_image=fast`` (``_kernels.fast.dft_image``) gives the reference's
+normalizations and, on every call without a kept sample with w != 0, its
+images bit for bit; on its small-angle tiles it evaluates the w term with
+the function that the reference's Taylor polynomial truncates (small-angle
+mode ``"P"``), which agrees to rounding. A call that the reference would
+not run as given, or that it cannot take, runs the reference.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
 ``processing_function_threads=1`` wherever the binding takes the count it is
@@ -57,11 +67,13 @@ a selection::
     token     := <impl>              (allowed only as the first token)
                | <kernel>=<impl>
     <impl>    := ref | fast | gpu | ref1
-    <kernel>  := dft | hogbom | asp | fft | grid | weights
+    <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
-``"gpu"`` selects ``dft=gpu``, ``hogbom=gpu``, ``asp=gpu``, ``fft=gpu`` and
-``grid=gpu``, and ``"ref1"`` selects ``grid=ref1``); each ``<kernel>=<impl>``
+``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``
+and ``dft_image=fast``, ``"gpu"`` selects ``dft=gpu``, ``hogbom=gpu``,
+``asp=gpu``, ``fft=gpu`` and ``grid=gpu``, and ``"ref1"`` selects
+``grid=ref1``); each ``<kernel>=<impl>``
 then sets one kernel; kernels that no token names stay ``ref``. The grammar
 is strict: lowercase, no spaces, no kernel named twice, and ``""`` is
 refused. A bare token covers the kernels registered when it is read, so the

@@ -349,24 +349,24 @@ def simulate_processing_set(
         the results intact. ``None`` (default): no report.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
-        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
-        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
-        (``weights``); not the gridding convolution kernel. ``None`` (default)
-        calls the reference kernels, as without this parameter. A string
-        selects implementations: an optional leading ``<impl>`` for every
-        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
-        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
-        ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast``, ``dft=gpu`` and ``fft=gpu``, which agree to rounding, and
-        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;
-        ``grid=ref1`` is the reference gridder at one thread, whose grids do not
-        change from run to run. A dict holds the string under ``"selection"``
-        with the options ``"gpu_min_size"`` (the size below which a ``gpu``
-        call runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage
-        such as ``"50%"``, of the device memory; a ``gpu`` call that does not
-        fit in it or in the free device memory runs on the CPU) and ``"trace"``
-        (a directory for one JSON line per kernel call); see
-        :mod:`astroviper._kernels`.
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and
+        ``dft_image=fast``, which agree to rounding, and ``grid=fast`` and
+        ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
