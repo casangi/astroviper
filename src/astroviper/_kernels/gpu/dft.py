@@ -228,8 +228,8 @@ own (its planes' largest component count) and threads, see ``_dft_s``),
 ``_cpu_isa`` (``"best"`` or ``"generic"``: the ``isa`` that every call of
 the fast extension is given, its decisions, the CPU routes and the share, all
 of which give the same bits at both) and ``_fail_plane`` (k: the GPU's k-th
-plane with samples, 1 the first, fails at its first launch; the path
-``"gpu"`` only).
+plane with samples, 1 the first, fails at its first launch, on the paths
+``"gpu"`` and ``"gpu_s"``).
 
 Errors are not retried on the CPU. ``RuntimeError`` when CuPy or a usable
 device is missing, the process was forked after its parent opened the

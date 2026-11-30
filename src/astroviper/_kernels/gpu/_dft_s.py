@@ -738,11 +738,18 @@ def _compute(
 ):
     """The samples of ``plane`` in the flat rows ``rows`` (some of its rows,
     increasing) in blocks of ``n_b`` samples, each written once computed;
-    ``at[1]`` is the block in progress, counted on from its value."""
+    ``at[1]`` is the block in progress, counted on from its value. The
+    plane counts as begun (``executor.begun``) when it has samples here; the
+    ``_fail_plane``-th one begun fails at its first launch (as on the path
+    ``"gpu"``: fault injection for tests)."""
     n_pol = vis3.shape[2]
     n_chans = plane.chans.size
     n_all = rows.size * n_chans
     C, F = plane.C, plane.F
+    position = None
+    if n_all:
+        executor.begun += 1
+        position = executor.begun
     if C:
         d_p, d_q, d_m, d_l, d_corr = weights[:5]
     for s0 in range(0, n_all, n_b):
@@ -752,6 +759,10 @@ def _compute(
         if C == 0:
             out = np.zeros((n, n_pol, 2))
         else:
+            if s0 == 0 and position == options.fail_plane:
+                raise RuntimeError(
+                    f"dft=gpu: injected launch failure at plane {position} (_fail_plane)"
+                )
             var, emu = _dft()._variant(executor.device, options, n)
             by_var[var, emu] = by_var.get((var, emu), 0) + n
             u, v = scaled(call, rows_k, chans_k)
@@ -889,6 +900,7 @@ def run(executor, fast, call, planes, options, stats):
     )
     by_var, tiles, share = {}, [0, 0], None
     at = [planes[0].index if planes else -1, 0]
+    executor.begun = 0  # the planes with samples begun (_fail_plane's count)
     try:
         rule, r_s, t = _split(device, call, planes, used, n_rows, options.share)
         if r_s is None:

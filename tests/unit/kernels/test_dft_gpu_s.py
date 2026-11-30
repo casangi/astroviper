@@ -27,7 +27,7 @@ first of 28 (the twin); the second of 28, the second of 30 and 31 run on
 it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
 and the second of 35 use the twin); the second of 37 runs on it. Test 38
 is the kernels parameter's conversion (the twin), 39 D-M28's and 40 B2's (no
-device).
+device); 41 (step 5's follow-up D2) runs on it.
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -199,6 +199,10 @@ device).
 40. B2: gpu_s's fill bound counts the call's threads at most the
     physical cores (threads 0 on 24 logical CPUs of 12 cores: 12 threads'
     bound).
+41. ``_fail_plane`` on gpu_s: the k-th plane begun fails at its first
+    launch (shared and unshared): gpu_s's error, ``samples_written``, the
+    samples written dft=fast's bytes, the rest untouched; past the planes,
+    nothing.
 """
 
 import functools
@@ -3310,3 +3314,49 @@ def test_the_fill_rule_counts_the_physical_cores(monkeypatch):
         assert reason == want, scale
         if want is None:
             assert [q.mac for q in got] == [q.mac for q in planes]
+
+
+# ---------------------------------------------------------------------------------------------- 41. _fail_plane
+@pytest.mark.parametrize("share", ("off", 0.5), ids=str)
+def test_fail_plane_injects_a_launch_failure_on_gpu_s(device, reports, share):
+    """``_fail_plane=2`` (L4's fault injection, now on gpu_s too): the second
+    plane with samples that the GPU begins fails at its first launch, before
+    any of its device work: ``RuntimeError`` with gpu_s's message and
+    ``samples_written`` (plane 1's GPU rows, and with a share the share's
+    samples once joined), those samples dft=fast's bytes and the rest
+    untouched (test 23's call: 3 planes of 48 samples)."""
+    make = fc._given(_three_planes)
+    args, kwargs = make()
+    planes = _plan(args, kwargs)[2]
+    assert [(q.index, q.n) for q in planes] == [(0, 48), (1, 48), (2, 48)]
+    want = make()[0]
+    fastdft.dft_predict(*want)
+    initial = make()[0][1]
+    threads, used = threading.active_count(), device.pool.used_bytes()
+    reports.clear()
+    with pytest.raises(RuntimeError) as e:
+        _on_device(_share=share, _fail_plane=2)(*args, **kwargs)
+    cause = e.value.__cause__
+    assert type(e.value) is RuntimeError and type(cause) is RuntimeError
+    assert str(cause) == "dft=gpu: injected launch failure at plane 2 (_fail_plane)"
+    assert str(e.value) == f"dft=gpu: gpu_s failed at plane 1 block 0: {cause}"
+    split = 48 if share == "off" else 24  # the GPU's flat rows [0, split)
+    written = split + 3 * (48 - split)
+    assert e.value.samples_written == written
+    assert threading.active_count() == threads and device.pool.used_bytes() == used
+    got, ref, prior = (
+        x.reshape(48, 3, -1) for x in map(fc._words, (args[1], want[1], initial))
+    )
+    np.testing.assert_array_equal(got[:split, 0], ref[:split, 0])  # plane 1
+    np.testing.assert_array_equal(got[:split, 1:], prior[:split, 1:])  # planes 2, 3
+    np.testing.assert_array_equal(got[split:], ref[split:])  # the share's rows
+    ((_, path, fields),) = reports
+    assert path == "gpu_s" and fields["samples_written"] == written
+
+
+def test_fail_plane_beyond_the_planes_changes_nothing(device, reports):
+    """``_fail_plane`` past the call's planes injects nothing: dft=fast's
+    bytes on gpu_s."""
+    make = fc._given(_three_planes)
+    route, outcome = _route(_on_device(_share="off", _fail_plane=4), make, reports)
+    assert route[0] == "gpu_s" and outcome == _fast(make)
