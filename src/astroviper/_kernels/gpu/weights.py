@@ -69,9 +69,11 @@ Each call takes one path, reported to the kernel switch for its trace line:
     with another argument, floating-point exceptions unmasked. The reference
     runs it as given (``cpu_path`` ``"ref"``).
 
-The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE`` samples): calls of
-fewer samples run on the CPU path; 0 sends every call that the GPU can take
-to the GPU. :func:`bind` validates it. The kernels plugin
+The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE``, 6,000,000 samples:
+1.2 times the degrid's break-even with ``weights=fast`` at 6 threads on one
+machine, the gridder's being about 1.6 M; see ``DEFAULT_MIN_SIZE``): calls
+of fewer samples run on the CPU path; 0 sends every call that the GPU can
+take to the GPU. :func:`bind` validates it. The kernels plugin
 (``tests/kernels_plugin.py``) sets it to 0 for a ``weights=gpu`` session, so
 that the tests' small calls run on the GPU.
 
@@ -131,8 +133,15 @@ __all__ = [
 #: The paths of a call (see the module docstring).
 GPU, ROUTED, DECLINED = "gpu", "routed", "declined"
 #: The default of ``gpu_min_size``, in samples (n_time x n_baseline x
-#: n_vis_chan): calls of fewer run on the CPU path.
-DEFAULT_MIN_SIZE = 10**8
+#: n_vis_chan): calls of fewer run on the CPU path. B2 (RTX 3090 against
+#: weights=fast at 6 threads, warm grids, float64 data weights, best of 5;
+#: eval/phase4/impl/l7/bench/b2_d5.json): the GPU's break-even is about
+#: 1.6 M samples for the gridder (16.7 against 14.9 ms at 1.28 M, 35.7
+#: against 55.5 ms at 5.12 M) and 5.0 M for the degrid (9.5 against 6.3 ms
+#: at 1.28 M, 24.9 against 25.0 ms at 5.12 M; 82.7 against 100.0 ms at
+#: 20.5 M); one floor for both, 1.2 x the degrid's: no measured call above it
+#: is slower on the GPU. (Against 12 threads the degrid never breaks even.)
+DEFAULT_MIN_SIZE = 6_000_000
 #: The most samples of a chunk (whole rows): a key's sample field has 20 bits.
 CHUNK_SAMPLES = 2**20
 #: What ran a call on the CPU path (its ``cpu_path``).

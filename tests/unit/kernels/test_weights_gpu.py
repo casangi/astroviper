@@ -169,7 +169,7 @@ def test_bind_options():
         gpu_weights.bind("grid_imaging_weights", gpu_memory_limit=-1)
     with pytest.raises(TypeError):
         gpu_weights.bind("grid_imaging_weights", isa="best")
-    assert gpu_weights.DEFAULT_MIN_SIZE == 10**8
+    assert gpu_weights.DEFAULT_MIN_SIZE == 6_000_000
     assert gpu_weights.available() is True
 
 
