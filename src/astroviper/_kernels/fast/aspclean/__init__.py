@@ -18,7 +18,13 @@ are the reference's; what changes is how the work is done:
 * the smoothed residuals of the search are never stored: each row is searched
   as it is made;
 * elementwise passes run on all threads, and sums stay serial, in the
-  reference's order.
+  reference's order, but one: after a Hogbom-mode point update, one pass on
+  all threads gives the masked peak, the next scale-0 search and the sum of
+  squares that the divergence test reads, with a bound on its distance to the
+  serial sum; the test decides on it only where every sum within the bound
+  decides alike, otherwise on the serial sum of the same residual, or the
+  plane runs again from its inputs without that pass (so the bits are still
+  the reference's).
 
 A call whose PSF or model holds a value that is not finite or of magnitude
 2^64 or more, or whose residual holds one of magnitude 2^64 or more or one that
@@ -57,13 +63,16 @@ The module is built for the baseline instruction set only (``ISA`` is
 select.
 """
 
+import functools
+
 from astroviper._kernels.fast import check_isa
+from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as _ext
 from astroviper._kernels.fast.aspclean._aspclean_fast_ext import ISA, clean, clean_cube
 
 __all__ = ["ISA", "bind", "clean", "clean_cube"]
 
 
-def bind(entry, *, isa="best"):
+def bind(entry, *, isa="best", _force=None):
     """Entry ``entry`` of this module with the routines that ``isa`` names.
 
     Parameters
@@ -73,20 +82,47 @@ def bind(entry, *, isa="best"):
     isa : str
         ``"best"`` (the default) or ``"generic"``: both are the baseline
         routines here, the only ones the module has.
+    _force : dict or None
+        Tests only: the test knobs of the box pass (the pass that, after a
+        Hogbom-mode point update, gives the masked peak, the next scale-0
+        search and the sum of squares with a bound), keys ``radius_scale`` (a
+        finite number >= 1: every box pass's bound times it, so that the
+        divergence test decides on the serial sum or replays the plane),
+        ``replay_at`` (an int >= 0, 0 off: the k-th divergence decision on a
+        box pass's sum replays the plane from its snapshot), ``snapshot_fails``
+        (a bool: no replay snapshot can be allocated, as when memory runs out,
+        so the plane runs without the box pass) and ``byte_mask`` (a bool,
+        True by default: the box pass reads the scale-0 mask as bytes where
+        they stand for its values exactly; False: its double rows). None:
+        none. The results are the reference's bits with any knobs.
 
     Returns
     -------
     callable
         The entry itself (the extension's, with the reference's parameters,
-        docstring and exceptions).
+        docstring and exceptions) when ``_force`` is None; otherwise a function
+        with the entry's arguments and results that runs it with the knobs.
 
     Raises
     ------
     ValueError
-        For another entry or another ``isa``.
+        For another entry, another ``isa``, or a key or value of ``_force``
+        that it does not take (naming it).
+    TypeError
+        For a ``_force`` that is neither None nor a dict.
     """
     function = {"clean": clean, "clean_cube": clean_cube}.get(entry)
     if function is None:
         raise ValueError(f"{entry!r} is not an entry of {__name__}: clean, clean_cube")
     check_isa(isa)
-    return function
+    if _force is None:
+        return function
+    if not isinstance(_force, dict):
+        raise TypeError(f"_force must be a dict or None, not {type(_force).__name__}")
+    knobs = _ext._parse_force(_force)
+
+    @functools.wraps(function)
+    def forced(*args, **kwargs):
+        return _ext._with_force(knobs, entry, *args, **kwargs)[0]
+
+    return forced
