@@ -98,11 +98,17 @@ def _frequency_map(ms_xds, img_xds, chan_mode):
     """The image channel of every visibility channel."""
     if chan_mode == "cube":
         from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+            get_frequency_boundaries,
             map_visibility_frequencies_to_image,
         )
 
         frequency_map = map_visibility_frequencies_to_image(
-            ms_xds.frequency.values, img_xds.frequency.values
+            ms_xds.frequency.values,
+            img_xds.frequency.values,
+            full_image_frequencies=img_xds.frequency.attrs.get(
+                "full_image_frequencies"
+            ),
+            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xds),
         )
     else:  # continuum: every channel onto image channel 0
         frequency_map = np.zeros(ms_xds.sizes["frequency"], dtype=np.int64)
@@ -159,6 +165,8 @@ def add_dft_image_single_field(
     chan_mode="cube",
     processing_function_threads=1,
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Accumulate the direct Fourier transform of one measurement set into an image.
 
@@ -223,6 +231,9 @@ def add_dft_image_single_field(
         Precision of a new image: ``complex64`` gives a float32 image (a
         complex64 sky in a four-correlation basis), ``complex128`` (the
         default) a float64 one. The sums are made in double precision.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -233,8 +244,9 @@ def add_dft_image_single_field(
     ------
     ValueError
         If the image and the measurement set have different numbers of
-        polarizations, or (from the kernel) if an image pixel lies beyond
-        ``l**2 + m**2 < 1``.
+        polarizations.
+    RuntimeError
+        From the kernel, if an image pixel lies beyond ``l**2 + m**2 < 1``.
     """
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
         dft_image,
@@ -243,6 +255,12 @@ def add_dft_image_single_field(
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         is_four_correlation_basis,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_image = resolve(kernels, "dft_image", "dft_image")
+        dft_image_uv_sampling = resolve(kernels, "dft_image", "dft_image_uv_sampling")
 
     if image_data_group_out_modified is None:
         image_data_group_out_modified = dict(
@@ -405,6 +423,8 @@ def make_dft_undeconvolved_image_single_field(
     image_data_group_out_name="residual",
     processing_function_threads=1,
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Image the (residual) visibilities of every measurement set by the direct Fourier transform.
 
@@ -436,6 +456,26 @@ def make_dft_undeconvolved_image_single_field(
     complex_dtype : numpy.dtype, optional
         ``complex64`` for a single-precision image, ``complex128`` (the
         default) otherwise.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and
+        ``dft_image=fast``, which agree to rounding, and ``grid=fast`` and
+        ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -472,6 +512,7 @@ def make_dft_undeconvolved_image_single_field(
             uv_sampling=False,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
         )
         T_vis_grid += time.time() - start
 
@@ -498,6 +539,8 @@ def make_dft_point_spread_function_single_field(
     image_data_group_out_name="residual",
     processing_function_threads=1,
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Build the point spread function by the direct Fourier transform of the imaging weights.
 
@@ -534,6 +577,26 @@ def make_dft_point_spread_function_single_field(
     complex_dtype : numpy.dtype, optional
         ``complex64`` gives a float32 point spread function, ``complex128``
         (the default) a float64 one.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and
+        ``dft_image=fast``, which agree to rounding, and ``grid=fast`` and
+        ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -572,6 +635,7 @@ def make_dft_point_spread_function_single_field(
             uv_sampling=True,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
         )
         T_uv_sampling_grid += time.time() - start
 
@@ -600,6 +664,8 @@ def predict_dft_visibilities_single_field(
     overwrite=True,
     chan_mode="cube",
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Predict the model visibilities of one measurement set by the direct Fourier transform.
 
@@ -642,6 +708,9 @@ def predict_dft_visibilities_single_field(
     processing_function_threads : int, optional
         Threads of the C++ kernel (``<= 0``: the hardware concurrency). The
         result does not depend on it.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -657,6 +726,11 @@ def predict_dft_visibilities_single_field(
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
         dft_predict,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_predict = resolve(kernels, "dft", "dft_predict")
 
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}
@@ -707,6 +781,8 @@ def make_dft_visibility_model_single_field(
     ms_data_group_out_modified=None,
     image_data_group_in_name="model",
     processing_function_threads=1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Predict the model visibilities of every measurement set by the direct Fourier transform.
 
@@ -734,6 +810,9 @@ def make_dft_visibility_model_single_field(
         Image data group holding the model image. Default ``"model"``.
     processing_function_threads : int, optional
         Threads handed to the C++ kernel. Default ``1``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -750,6 +829,7 @@ def make_dft_visibility_model_single_field(
             overwrite=True,
             chan_mode="cube",
             processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
 
 
@@ -822,6 +902,7 @@ def add_dft_image_continuum_single_field(
     processing_function_threads=1,
     complex_dtype=None,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Accumulate the Taylor-weighted direct Fourier transforms of one measurement set.
@@ -891,6 +972,9 @@ def add_dft_image_continuum_single_field(
         complex64 sky in a four-correlation basis), ``complex128`` (the
         default) a float64 one. The sums are made in double precision.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip configuration validation when the caller checked these unchanged
         parameters. Runtime data checks remain active.
@@ -906,6 +990,8 @@ def add_dft_image_continuum_single_field(
         For fewer than one plane, a reference frequency that is not finite
         and positive, an existing output of another shape, or as
         :func:`add_dft_image_single_field`.
+    RuntimeError
+        As :func:`add_dft_image_single_field`.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
@@ -929,6 +1015,12 @@ def add_dft_image_continuum_single_field(
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         is_four_correlation_basis,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_image = resolve(kernels, "dft_image", "dft_image")
+        dft_image_uv_sampling = resolve(kernels, "dft_image", "dft_image_uv_sampling")
 
     if image_data_group_out_modified is None:
         image_data_group_out_modified = dict(
@@ -1091,6 +1183,7 @@ def make_dft_undeconvolved_image_continuum_single_field(
     processing_function_threads=1,
     complex_dtype=None,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Image the (residual) visibilities of every measurement set into Taylor terms by the direct Fourier transform.
@@ -1128,6 +1221,26 @@ def make_dft_undeconvolved_image_continuum_single_field(
         ``complex64`` for a single-precision image, ``complex128`` (the
         default) otherwise.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and
+        ``dft_image=fast``, which agree to rounding, and ``grid=fast`` and
+        ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -1183,6 +1296,7 @@ def make_dft_undeconvolved_image_continuum_single_field(
             uv_sampling=False,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
             input_checked=True,
         )
         T_vis_grid += time.time() - start
@@ -1209,6 +1323,7 @@ def make_dft_point_spread_function_continuum_single_field(
     processing_function_threads=1,
     complex_dtype=None,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Build the MT-MFS Taylor point spread functions by the direct Fourier transform of the imaging weights.
@@ -1253,6 +1368,26 @@ def make_dft_point_spread_function_continuum_single_field(
         ``complex64`` gives float32 point spread functions, ``complex128``
         (the default) float64 ones.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and
+        ``dft_image=fast``, which agree to rounding, and ``grid=fast`` and
+        ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -1309,6 +1444,7 @@ def make_dft_point_spread_function_continuum_single_field(
             uv_sampling=True,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
             input_checked=True,
         )
         T_uv_sampling_grid += time.time() - start
@@ -1334,6 +1470,7 @@ def make_dft_visibility_model_continuum_single_field(
     image_data_group_in_name="model",
     processing_function_threads=1,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """Predict channel-dependent model visibilities from a Taylor model by the direct Fourier transform.
@@ -1377,6 +1514,9 @@ def make_dft_visibility_model_continuum_single_field(
         Image data group of the model. Default ``"model"``.
     processing_function_threads : int, optional
         Threads of the C++ kernel. The result does not depend on it.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     input_checked : bool, optional
         Skip configuration validation when the caller checked these unchanged
@@ -1414,6 +1554,11 @@ def make_dft_visibility_model_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
         dft_predict,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_predict = resolve(kernels, "dft", "dft_predict")
 
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}

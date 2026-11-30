@@ -891,14 +891,18 @@ _C16 = np.complex128
 DECLINES = {
     # the binding's RuntimeErrors (its test_binding_validation and more)
     "image_4d": Decline(_with(image=lambda x: x[0]), ARGS, RAISES, (_RT, "5-D")),
+    # (the dtype messages: main's dtype_error, processing_functions/include)
     "image_int64": Decline(
         _with(image=lambda x: np.zeros(x.shape, np.int64)),
         ARGS,
         RAISES,
-        (_RT, "image must be"),
+        (_RT, "image has wrong dtype; expected native float32, float64, complex64"),
     ),
     "image_big_endian": Decline(
-        _with(image=lambda x: x.astype(">c16")), ARGS, RAISES, (_RT, "image must be")
+        _with(image=lambda x: x.astype(">c16")),
+        ARGS,
+        RAISES,
+        (_RT, "image has non-native byte order"),
     ),
     "image_read_only": Decline(
         _with(image=_read_only), ARGS, RAISES, (_RT, "writable")
@@ -913,7 +917,7 @@ DECLINES = {
         _with(image=lambda x: np.zeros(x.shape, _C16)),
         ARGS,
         RAISES,
-        (_RT, "image must be float32 or float64"),
+        (_RT, "image has wrong dtype; expected native float32 or float64 "),
         UV,
     ),
     "normalization_shape": Decline(
@@ -926,7 +930,7 @@ DECLINES = {
         _with(normalization=lambda x: x.astype(np.float32)),
         ARGS,
         RAISES,
-        (_RT, "be float64"),
+        (_RT, "normalization has wrong dtype; expected native float64 "),
     ),
     "normalization_read_only": Decline(
         _with(normalization=_read_only), ARGS, RAISES, (_RT, "writable")

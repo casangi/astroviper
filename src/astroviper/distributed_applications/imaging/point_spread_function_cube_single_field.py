@@ -34,6 +34,7 @@ def point_spread_function_cube_single_field(
     io_engine: str = "chunk",
     output_image_format: str = "zarr",
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ):
     """
@@ -228,6 +229,26 @@ def point_spread_function_cube_single_field(
         Options forwarded to :func:`graphviper.graph_tools.processes_with_mpi`
         when ``compute_backend="mpi"`` (e.g. ``max_workers``, ``chunksize``,
         ``reduce_in_pool``, ``progress_every``). Ignored for the Dask backend.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and
+        ``dft_image=fast``, which agree to rounding, and ``grid=fast`` and
+        ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run
+        to run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -377,6 +398,12 @@ def point_spread_function_cube_single_field(
             thread_info,
         )
     )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_frequency_boundaries,
+    )
+
+    frequency_boundaries = calculate_frequency_boundaries(img_xds.frequency.values)
+
     parallel_coords = {
         "frequency": make_parallel_coord(
             coord=img_xds.frequency, n_chunks=n_frequency_chunks
@@ -440,9 +467,31 @@ def point_spread_function_cube_single_field(
                 else imaging_data_variables_and_dims_double_precision
             ),
         )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_observation_frequency_boundaries,
+    )
+
+    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
+        img_xds.frequency.values, ps_xdt
+    )
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
         parallel_coords, ps_xdt
     )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        select_frequency_boundaries,
+    )
+
+    for task in node_task_data_mapping.values():
+        coordinate = task["task_coords"]["frequency"]
+        coordinate["frequency_boundaries"] = select_frequency_boundaries(
+            frequency_boundaries, coordinate["data"]
+        )
+        if observation_frequency_boundaries:
+            coordinate["observation_frequency_boundaries"] = {
+                name: observation_frequency_boundaries[name]
+                for name, selection in task["data_selection"].items()
+                if selection is not None
+            }
 
     # Load only the correlations that are needed (as in the imager).
     for ms_name, ms_xdt in ps_xdt.items():
@@ -475,6 +524,7 @@ def point_spread_function_cube_single_field(
     # group's weight, flag and uvw variables: VISIBILITY is never loaded.
     input_params["load_correlated_data"] = False
     input_params["io_engine"] = io_engine
+    input_params["kernels"] = kernels
     input_params["output_image_format"] = output_image_format
     input_params["data_group"] = next(iter(ps_xdt.values())).ds.attrs["data_groups"][
         processing_set_data_group_name

@@ -10,7 +10,8 @@ transform kernels (``dft=gpu``, ``dft_image=gpu``) in one copy.
   ``("exact_fp.cuh", "dft_phasor.cuh")`` and keeps it under that tuple's key.
 * G1 and G2 give the reference's ``cos_sin_turns`` bit for bit (as uint64) on
   2^18 finite turns of eight classes (wide and tiny magnitudes, G2's fallback
-  edge at 2^48 and the round-to-integer limit at 2^51, multiples of 1/8 that
+  edge at 2^48 and the round-to-integer limit at 2^51, from which the
+  reference reduces with reduce_turns (main #480), multiples of 1/8 that
   are ties of both roundings, the neighbours of quarter turns, subnormals,
   signed zeros); infinite and NaN turns give NaN in both.
 * ``dmul_emu`` (and ``mulx<true>``) is ``__dmul_rn`` (``mulx<false>``) bit for

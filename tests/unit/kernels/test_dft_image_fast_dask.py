@@ -4,13 +4,13 @@ One fresh interpreter, whose values (its work, Dask and trace directories)
 arrive through its command line, simulates a small processing set (6 ALMA
 antennas, 4 times, two channels 4 % apart, four linear correlations, a
 polarized point source off centre, the w term on) and starts a ToolVIPER
-``local_client`` of two worker processes, spawned, one thread each.
-:func:`rebind_shim`, run in every worker by ``client.run`` with the trace
-directory as its argument, makes the reference shim's two imager entries
-``dft_image=fast`` there, each call traced (``_switch._call_traced``): no
-environment variable is read or set and no cluster starts under one
-(INTEGRATION_DFT_IMAGE_PARAMS 2.4 rule 5; the kernels parameter replaces the
-helper at R1). Each worker then runs, as tasks:
+``local_client`` of two worker processes, spawned, one thread each. The
+selection is a ``kernels`` value, ``{"selection": "dft_image=fast", "trace":
+<the trace directory>}``, which the interpreter gets with its command line
+and hands to every task as an argument (the processing functions' ``kernels``
+parameter, or ``resolve`` for a shipped call): no environment variable is
+read or set, no cluster starts under one and no entry is rebound
+(INTEGRATION_DFT_IMAGE_PARAMS 2.4 rule 5). Each worker runs, as tasks:
 
 * :func:`image_products` of a 64 x 64 MT-MFS continuum residual update with
   two Taylor terms (``residual_update_continuum_single_field`` with the DFT:
@@ -22,12 +22,13 @@ helper at R1). Each worker then runs, as tasks:
   of the shared corpus, whose arrays reach the task pickled (Dask's frames)
   and are pickled again there into buffers at odd addresses.
 
-Every trace line of the workers says ``"I"`` (no decline, no error); each
-worker's DFT products are those of the same calls in the driver process with
-the shim rebound, bit for bit, and with w zeroed the reference's (the shim's
-own entries); the misaligned image and normalization of a shipped call are
-written in place with the bits of the call in process. Cap: 4 GiB (guarded,
-as the other kernel tests).
+Every ``dft_image`` trace line of the workers says ``"I"`` (no decline, no
+error), and every other kernel's ``ref``; each worker's DFT products are
+those of the same calls in the driver process with the same value, bit for
+bit, and with w zeroed the reference's (``kernels=None``); the misaligned
+image and normalization of a shipped call are written in place with the
+bits of the call in process. Cap: 4 GiB (guarded, as the other kernel
+tests).
 """
 
 import json
@@ -56,60 +57,6 @@ SHIPPED = ("complex64_mixed", "uv_float32_true")
 
 
 # ----------------------------------------- helpers (driver and workers)
-def _traced(entry, reference, target, trace_dir):
-    import functools
-
-    from astroviper._kernels import _switch
-
-    @functools.wraps(reference)
-    def wrapper(*args, **kwargs):
-        return _switch._call_traced(
-            trace_dir, "dft_image", entry, "fast", target, args, kwargs
-        )
-
-    wrapper.__module__ = SHIM
-    wrapper.__qualname__ = entry
-    return wrapper
-
-
-def rebind_shim(trace_dir):
-    """Make the shim's ``dft_image`` and ``dft_image_uv_sampling``
-    ``dft_image=fast`` in this process (``bind(entry)``), each call traced to
-    ``trace_dir``; their callers import them from the shim at call time.
-    Returns the process id."""
-    # params: kernels="dft_image=fast" at R1
-    import importlib
-    import os
-
-    from astroviper._kernels.fast import dft_image as fast
-
-    shim = importlib.import_module(SHIM)
-    extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
-    for entry in ENTRIES:
-        reference = getattr(extension, entry)
-        setattr(shim, entry, _traced(entry, reference, fast.bind(entry), trace_dir))
-    return os.getpid()
-
-
-def restore_shim():
-    """The shim's own entries (the extension's) again."""
-    import importlib
-
-    shim = importlib.import_module(SHIM)
-    extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
-    for entry in ENTRIES:
-        setattr(shim, entry, getattr(extension, entry))
-
-
-def shim_entries():
-    """Whether each of the shim's two imager entries is the extension's."""
-    import importlib
-
-    shim = importlib.import_module(SHIM)
-    extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
-    return [getattr(shim, e) is getattr(extension, e) for e in ENTRIES]
-
-
 def digest(array):
     """dtype, shape and SHA-256 of the bytes of ``array``."""
     import hashlib
@@ -189,9 +136,10 @@ def simulate(work_dir):
     return store
 
 
-def image_products(product, store, w_zeroed):
+def image_products(product, store, w_zeroed, kernels):
     """The DFT products of one map task (see the module docstring) on the
-    processing set ``store``, loaded here, its w zeroed if ``w_zeroed``:
+    processing set ``store``, loaded here, its w zeroed if ``w_zeroed``, with
+    the processing functions' ``kernels`` (``None``: the reference):
     ``{"pid", "w_max", "products": {variable: digest}}`` for the residual,
     the PSF and their normalizations."""
     import os
@@ -228,6 +176,7 @@ def image_products(product, store, w_zeroed):
         processing_function_threads=1,
         fft_backend="scipy",
         gridding_kernel_params=DFT,
+        kernels=kernels,
     )
     if product == "continuum":
         image_params |= {
@@ -285,16 +234,17 @@ def repickled_at_odd_address(array):
     return pickle.loads(data, buffers=views)
 
 
-def shipped_call(entry, values):
-    """One call of the shim's ``entry`` with ``values`` (by parameter name,
-    as the task received them), each array pickled again into a buffer at an
-    odd address: ``{"pid", "received_aligned", "misaligned", "image",
-    "normalization"}`` (digests of the arrays the call wrote in place)."""
-    import importlib
+def shipped_call(entry, values, kernels):
+    """One call of ``entry`` as ``kernels`` selects it (``resolve``, as a call
+    site does) with ``values`` (by parameter name, as the task received them),
+    each array pickled again into a buffer at an odd address: ``{"pid",
+    "received_aligned", "misaligned", "image", "normalization"}`` (digests of
+    the arrays the call wrote in place)."""
     import os
 
     import numpy as np
 
+    from astroviper._kernels import resolve
     from tests.unit.kernels import dft_image_cases as cases
 
     arrays = {k for k, v in values.items() if isinstance(v, np.ndarray)}
@@ -303,9 +253,8 @@ def shipped_call(entry, values):
         k: repickled_at_odd_address(v) if k in arrays else v for k, v in values.items()
     }
     image, normalization = moved["image"], moved["normalization"]
-    shim = importlib.import_module(SHIM)
     with np.errstate(all="ignore"):
-        cases.Call(entry, moved).run(getattr(shim, entry))
+        cases.Call(entry, moved).run(resolve(kernels, "dft_image", entry))
     return {
         "pid": os.getpid(),
         "received_aligned": received,
@@ -343,21 +292,22 @@ from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import test_dft_image_fast_dask as helpers
 
 ARGS = json.loads(sys.argv[1])
+KERNELS = ARGS["kernels"]
 store = helpers.simulate(ARGS["work"])
 runs = [f"{p}-{z}" for p in helpers.PRODUCTS for z in ("true_w", "w_zeroed")]
 
 
-def products(run):
+def products(run, kernels):
     product, w = run.split("-")
-    return helpers.image_products(product, store, w == "w_zeroed")
+    return helpers.image_products(product, store, w == "w_zeroed", kernels)
 
 
 out = {"driver": os.getpid()}
-# in this process: the reference (the shim's own entries), then dft_image=fast
-out["reference"] = {run: products(run) for run in runs if run.endswith("w_zeroed")}
-helpers.rebind_shim(ARGS["trace"])
-out["fast"] = {run: products(run) for run in runs}
-helpers.restore_shim()
+# in this process: the reference (kernels=None), then dft_image=fast
+out["reference"] = {
+    run: products(run, None) for run in runs if run.endswith("w_zeroed")
+}
+out["fast"] = {run: products(run, KERNELS) for run in runs}
 out["in_process_calls"] = {name: helpers.in_process_call(name) for name in helpers.SHIPPED}
 dask.config.set({"distributed.worker.multiprocessing-method": "spawn"})
 out["method"] = dask.config.get("distributed.worker.multiprocessing-method")
@@ -368,12 +318,8 @@ try:
     info = client.scheduler_info()["workers"]
     workers = sorted(info)
     out["nthreads"] = [info[w]["nthreads"] for w in workers]
-    before = client.run(helpers.shim_entries)
-    out["before"] = [before[w] for w in workers]
-    pids = client.run(helpers.rebind_shim, ARGS["trace"])
+    pids = client.run(os.getpid)
     out["pids"] = [pids[w] for w in workers]
-    after = client.run(helpers.shim_entries)
-    out["after"] = [after[w] for w in workers]
     out["workers"] = []
     for worker in workers:
         def task(function, *args):
@@ -384,11 +330,12 @@ try:
         shipped = {}
         for name in helpers.SHIPPED:
             call = cases.case(name)
-            shipped[name] = task(helpers.shipped_call, call.entry, call.values)
+            shipped[name] = task(helpers.shipped_call, call.entry, call.values, KERNELS)
         done = {}
         for run in runs:
             product, w = run.split("-")
-            done[run] = task(helpers.image_products, product, store, w == "w_zeroed")
+            zeroed = w == "w_zeroed"
+            done[run] = task(helpers.image_products, product, store, zeroed, KERNELS)
         out["workers"].append({"products": done, "shipped": shipped})
 finally:
     cluster = client.cluster
@@ -406,7 +353,8 @@ def outcome(run_python, tmp_path_factory):
     if not _OUTCOME:
         base = tmp_path_factory.mktemp("dft_image_fast_dask")
         trace = base / "trace"
-        args = {"work": str(base), "dask": str(base / "dask"), "trace": str(trace)}
+        kernels = {"selection": "dft_image=fast", "trace": str(trace)}
+        args = {"work": str(base), "dask": str(base / "dask"), "kernels": kernels}
         out = run_python("-c", SCRIPT, json.dumps(args), timeout=900)
         _OUTCOME.update(json.loads(out.rpartition("RESULT ")[2]))
         _OUTCOME["records"] = [
@@ -417,26 +365,30 @@ def outcome(run_python, tmp_path_factory):
     return _OUTCOME
 
 
-def test_two_spawned_workers_of_one_thread_start_with_the_references_entries(
-    outcome,
-):
+def test_two_spawned_workers_of_one_thread(outcome):
     assert outcome["method"] == "spawn"
     assert outcome["nthreads"] == [1, 1]
     assert len(set(outcome["pids"])) == 2 and outcome["driver"] not in outcome["pids"]
-    assert outcome["before"] == [[True, True], [True, True]]  # nothing inherited
-    assert outcome["after"] == [[False, False], [False, False]]
+
+
+def _imager_records(records):
+    """The ``dft_image`` records of ``records``, after checking that every
+    other record ran its kernel's reference without an error."""
+    others = {(r["impl"], r["error"]) for r in records if r["kernel"] != "dft_image"}
+    assert others <= {("ref", None)}
+    return [r for r in records if r["kernel"] == "dft_image"]
 
 
 def test_every_worker_call_executes_engine_ir(outcome):
     for pid in outcome["pids"]:
-        records = [r for r in outcome["records"] if r["pid"] == pid]
+        records = _imager_records([r for r in outcome["records"] if r["pid"] == pid])
         lines = {(r["kernel"], r["impl"], r["path"], r["error"]) for r in records}
         assert lines == {("dft_image", "fast", "I", None)}, pid
         assert {r["entry"] for r in records} == set(ENTRIES), pid
         # 2 shipped calls, and at least one call of each entry per run
         assert len(records) >= len(SHIPPED) + 2 * 2 * len(PRODUCTS), pid
     driver = [r for r in outcome["records"] if r["pid"] == outcome["driver"]]
-    assert {(r["path"], r["error"]) for r in driver} == {("I", None)}
+    assert {(r["path"], r["error"]) for r in _imager_records(driver)} == {("I", None)}
 
 
 def test_each_workers_products_are_the_drivers_bit_for_bit(outcome):

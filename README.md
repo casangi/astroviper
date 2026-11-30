@@ -43,6 +43,38 @@ pre-commit install          # installs ruff + nbstripout git hooks
   `scikit-build-core` caches in `build/{wheel_tag}/`; if a build behaves oddly,
   delete `build/` and reinstall. The -e creates an editable Python installation.
 
+## Fast CPU and GPU kernels
+
+The imaging, point spread function, feather and simulation drivers take an
+optional `kernels` parameter. It selects other implementations of four compute
+kernels: the DFT prediction (`dft`), the Hogbom and Asp model updates (`hogbom`,
+`asp`) and the uv <-> lm FFTs (`fft`). The default, `None`, runs the reference
+kernels, as without the parameter.
+
+```python
+image_cube_single_field(..., kernels="fast")  # every fast CPU kernel
+image_cube_single_field(
+    ...,
+    kernels={
+        "selection": "fast,hogbom=gpu",  # fast CPU kernels, Hogbom on the GPU
+        "gpu_memory_limit": "50%",  # at most half of the GPU's memory per call
+        "trace": "kernel-trace",  # one JSON line per kernel call, in this directory
+    },
+)
+```
+
+- The `fast` kernels are built with the package. The `gpu` kernels need CuPy,
+  which the `gpu` extra installs on Linux x86-64: `pip install "astroviper[gpu]"`.
+- Results: bit for bit the reference's, except `dft=fast` and `fft=gpu`, which
+  agree with it to rounding.
+- A `gpu` call below its `gpu_min_size`, or that does not fit in its
+  `gpu_memory_limit` or in the free device memory, runs on the CPU.
+- `python -m astroviper._kernels --check "fast,hogbom=gpu"` checks a value
+  before a long run: that it is valid, that what it selects is built, and that
+  a `gpu` selection finds CuPy and its CUDA libraries (no GPU is used).
+- The docstring of `astroviper._kernels` is the full reference: the grammar,
+  every option with its unit and default, and the trace format.
+
 ## Imaging input validation
 
 The cube and continuum workflows share three independent configuration checks

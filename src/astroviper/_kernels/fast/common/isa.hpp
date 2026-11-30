@@ -3,9 +3,8 @@
 // The instruction set of a fast module's routines, shared by the fast modules
 // (cmake/AstroviperKernels.cmake puts this directory on their include path).
 // For generic units only: an *_avx2.cpp unit must not include it, as its
-// inline function would be a weak symbol of that unit.
+// inline functions would be weak symbols of that unit.
 
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,23 +13,25 @@ namespace astroviper::fast {
 
 enum class Isa { generic, avx2 };
 
-// AVX2 when the module has AVX2 routines (it is built with AV_HAVE_AVX2, on
-// x86-64 only) and the CPU supports AVX2, unless ASTROVIPER_KERNELS_ISA is
-// "generic" (the baseline routines, which give the same bits; for tests).
-// Throws std::invalid_argument for any other value of ASTROVIPER_KERNELS_ISA.
-// A module calls it once, at its import, and keeps the result.
-inline Isa select_isa() {
-    const char* value = std::getenv("ASTROVIPER_KERNELS_ISA");
-    const std::string_view isa = value != nullptr ? value : "";
-    if (!isa.empty() && isa != "generic") {
-        throw std::invalid_argument("ASTROVIPER_KERNELS_ISA=" + std::string(isa) +
-                                    ": expected 'generic' (the baseline instruction set) "
-                                    "or unset (the best one of the CPU)");
-    }
+// The best instruction set of the module's routines: AVX2 when the module has
+// AVX2 routines (it is built with AV_HAVE_AVX2, on x86-64 only) and the CPU
+// supports AVX2, else the baseline. Both give the same bits.
+inline Isa best_isa() {
 #if defined(AV_HAVE_AVX2)
-    if (isa.empty() && __builtin_cpu_supports("avx2")) return Isa::avx2;
+    if (__builtin_cpu_supports("avx2")) return Isa::avx2;
 #endif
     return Isa::generic;
+}
+
+// The instruction set that the isa option of a fast entry names, per call:
+// "best" (best_isa()) or "generic" (the baseline routines). Throws
+// std::invalid_argument for any other value.
+inline Isa parse_isa(std::string_view isa) {
+    if (isa == "best") return best_isa();
+    if (isa == "generic") return Isa::generic;
+    throw std::invalid_argument("isa='" + std::string(isa) +
+                                "': expected 'best' (the best instruction set of the CPU) or "
+                                "'generic' (the baseline routines)");
 }
 
 }  // namespace astroviper::fast

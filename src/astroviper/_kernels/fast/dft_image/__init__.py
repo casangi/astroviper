@@ -63,6 +63,7 @@ import functools
 # raise a plain ImportError, which ``pytest.importorskip`` does not skip).
 import astroviper._kernels.fast.dft_image._dft_image_fast_ext as _ext
 from astroviper._kernels._switch import report_path
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     DECLINED,
     ISA,
@@ -85,8 +86,6 @@ __all__ = [
 
 #: The entries of this module, the reference's names.
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
-#: The values of the ``isa`` option.
-ISAS = ("best", "generic")
 #: The values of the private ``engine`` option: the routing rule, or engine IR.
 ENGINES = ("auto", "I")
 #: The values of ``_image``'s ``core`` option.
@@ -157,7 +156,7 @@ def bind(entry, *, isa="best"):
     """
     _check_entry(entry)
     function = dft_image if entry == "dft_image" else dft_image_uv_sampling
-    if _check_isa(isa) == "best":
+    if check_isa(isa) == "best":
         return function
 
     @functools.wraps(function)
@@ -198,16 +197,6 @@ def _check_entry(entry):
         raise ValueError(
             f"{entry!r} is not an entry of {__name__}: {', '.join(ENTRIES)}"
         )
-
-
-def _check_isa(isa):
-    # params: astroviper._kernels.fast.check_isa at the merge
-    if type(isa) is not str or isa not in ISAS:
-        raise ValueError(
-            f"isa={isa!r}: expected 'best' (the best instruction set of the CPU) "
-            "or 'generic' (the baseline routines)"
-        )
-    return isa
 
 
 def _check_engine(engine):
@@ -270,7 +259,7 @@ def _image_part(
         r1,
         bool(write_normalization),
         _check_engine(engine),
-        _check_isa(isa),
+        check_isa(isa),
     )
 
 
@@ -341,7 +330,7 @@ def _image(
         _check_flag("share_chains", share_chains),
         _check_count("c_tile", c_tile, _C_TILE),
         _check_core(core),
-        _check_isa(isa),
+        check_isa(isa),
     )
 
 
@@ -385,7 +374,7 @@ def _check_core(core):
 def _cos_sin_turns(turns, isa="best"):
     """``(cos, sin)`` of 2 pi ``turns`` by engine IR's vector
     ``cos_sin_of_turns`` (tests only)."""
-    return _ext.cos_sin_turns(turns, isa=_check_isa(isa))
+    return _ext.cos_sin_turns(turns, isa=check_isa(isa))
 
 
 def _core(turns, isa="best"):
@@ -395,4 +384,4 @@ def _core(turns, isa="best"):
     |t| < 1/8 this is the full function's value bit for bit (tests only;
     engine IR evaluates it on the reference's small-angle tiles, where
     |fl(w (n - 1))| < 1/8)."""
-    return _ext.core(turns, isa=_check_isa(isa))
+    return _ext.core(turns, isa=check_isa(isa))

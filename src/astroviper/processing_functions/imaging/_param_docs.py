@@ -525,6 +525,22 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
 }
 
 IMAGING_PARAM_DOCS = {
+    "full_image_frequencies": (
+        "Original, unpartitioned image-frequency axis (Hz), retained for legacy\n"
+        "callers. Mapping and boundary checks use this axis, with observations\n"
+        "required to belong to the local image-frequency subset. Precomputed\n"
+        "``frequency_boundaries`` take precedence when supplied."
+    ),
+    "observation_frequency_boundaries": (
+        "Single-channel image boundaries keyed by observation name, computed\n"
+        "from each observation's full frequency axis before selection."
+    ),
+    "frequency_boundaries": (
+        "Precomputed image-channel acceptance intervals (Hz), keyed by channel\n"
+        "centre. Each pair gives the lowest and highest accepted float64\n"
+        "frequency, both inclusive. Only task-local channel records are needed.\n"
+        "When omitted, use the supplied image axis to infer channel widths."
+    ),
     "make_primary_beam_taylor": (
         "Collect the first-cycle inputs needed for primary-beam Taylor products.\n"
         "Distributed MFS and MVC form additive Taylor-fit inputs in map tasks,\n"
@@ -1067,6 +1083,27 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "fft_backend": (
         'FFT backend used by the gridder normalization (``"pyfftw"`` or\n``"scipy"``).'
+    ),
+    "kernels": (
+        "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
+        "the DFT imaging (``dft_image``), the Hogbom and Asp model updates\n"
+        "(``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder\n"
+        "(``grid``) and the imaging-weight gridder (``weights``); not the gridding\n"
+        "convolution kernel. ``None`` (default) calls the reference kernels, as\n"
+        "without this parameter. A string selects implementations: an optional\n"
+        "leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``\n"
+        'tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named\n'
+        'stay ``"ref"``. ``fast`` and ``gpu`` give the reference\'s results\n'
+        "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and\n"
+        "``dft_image=fast``, which agree to rounding, and ``grid=fast`` and\n"
+        "``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the\n"
+        "reference gridder at one thread, whose grids do not change from run\n"
+        'to run. A dict holds the string under ``"selection"`` with the options\n'
+        '``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the\n'
+        'CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,\n'
+        "of the device memory; a ``gpu`` call that does not fit in it or in the\n"
+        'free device memory runs on the CPU) and ``"trace"`` (a directory for\n'
+        "one JSON line per kernel call); see :mod:`astroviper._kernels`."
     ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'

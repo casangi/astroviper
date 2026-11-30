@@ -24,6 +24,15 @@
 
 #include <cstdint>
 
+// The instruction set of the fast modules (fast/common/isa.hpp), declared
+// here without its values: the AVX2 unit includes this header and must not
+// include isa.hpp, whose inline functions would be weak symbols there. The
+// generic units that name its values or call best_isa() or parse_isa()
+// include isa.hpp.
+namespace astroviper::fast {
+enum class Isa;
+}  // namespace astroviper::fast
+
 namespace dft_image_fast {
 
 using i64 = std::int64_t;
@@ -32,9 +41,8 @@ using i64 = std::int64_t;
 // the reference's small-angle tiles (the GPU imager builds the same mode).
 constexpr const char* kSmallAngleMode = "P";
 
-// The instruction set of the routines of a call.
-// params: astroviper::fast::Isa (fast/common/isa.hpp) at the merge
-enum class Isa { generic, avx2 };
+// The instruction set of the routines of a call (the entries' isa option).
+using Isa = astroviper::fast::Isa;
 
 enum class Entry { image, uv_sampling };
 enum class Element { float32, float64, complex64, complex128 };
@@ -263,9 +271,8 @@ Kernels avx2_kernels();
 #endif
 
 // The routines of an instruction set (the generic ones where the build has no
-// AVX2 routines), and the best instruction set of this CPU.
+// AVX2 routines); fast/common/isa.hpp's best_isa() names the best one of this
+// CPU, and its parse_isa() the one an isa option names.
 const Kernels& kernels(Isa isa);
-// params: replaced by best_isa() of fast/common/isa.hpp at the merge
-Isa best_isa();
 
 }  // namespace dft_image_fast
