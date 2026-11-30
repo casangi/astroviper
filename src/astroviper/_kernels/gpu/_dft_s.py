@@ -65,12 +65,14 @@ plane without components (all its referenced values +-0) has no device work:
 its samples get (+0.0, +0.0), as path S writes them.
 
 The variant of a block (speed only): its cos/sin variant (G1 or G2, of the
-column and row phasors) and the EMU mask of its GEMM (bit j set forms the
-products of each thread's column j on the integer pipe) are dft.py's
-``_variant`` of the block's samples, the path ``"gpu"``'s rule and option:
-G1 below 2 warps (of 32 samples) per multiprocessor, else G2; on a device whose
-FP64 rate is at most 1/32 of its FP32 rate the masks 3 from 6 warps and 15
-from 16 warps, else 0; each part that ``_variant`` gives replaces the rule's.
+column and row phasors) is dft.py's ``_variant`` of the block's samples, the
+path ``"gpu"``'s rule and option: G1 below 2 warps (of 32 samples) per
+multiprocessor, else G2. The EMU mask of its GEMM (bit j set forms the
+products of each thread's column j on the integer pipe) is ``_variant``'s
+when the option forces one, else :func:`_gemm_emu`'s, by the GEMM's own
+warps per multiprocessor (its grid of 64 x 64 tiles, 8 warps each), not the
+block's samples: 15 from :data:`_GEMM_EMU_WARPS` on a device whose FP64 rate
+is at most 1/32 of its FP32 rate, else 0.
 
 The share (``_share``, GD4 §6.5). A call whose used rows all map to one model
 time t may give the CPU the flat rows [r_s, n_rows) of the n_time x
@@ -200,6 +202,13 @@ _K_STEP = 16
 #: The zero-tile skip of the GEMM (GD4 §6.3; exact, so speed only; tests
 #: patch it).
 _ZERO_TILES = True
+#: The GEMM's warps per multiprocessor from which its products are formed on the
+#: integer pipe (mask 15) on an FP64-starved device (step 5 D2, item 4, M on the
+#: RTX 3090, ``impl/l4b/s5/d3/bench_1_emu.json``: at _N_B 8192, 12.5 GEMM warps
+#: per multiprocessor, the mask 15 takes Cygnus's w = 0 plane from 3.27 to 2.55
+#: s and HL Tau's from 0.555 to 0.453 s, the mask 3 to 2.68 and 0.460 s; the
+#: block rule of the path "gpu", by samples, gave mask 0 there).
+_GEMM_EMU_WARPS = 6
 #: The "auto" share (GD4 §6.5; timing only, E until G9): path S's
 #: multiply-adds per second on the GPU on 82 multiprocessors (the RTX 3090,
 #: GD4 EJ 0, M). The bounds of the CPU's fraction of the two rates, the least
@@ -746,6 +755,19 @@ def _upload(executor, fast, call, plane, options, stats, tiles):
     return _Weights(d_p, d_q, d_m, d_l, d_corr, bands, *flags, skipped)
 
 
+def _gemm_emu(device, n):
+    """The "auto" EMU mask of the GEMM of a block of ``n`` samples: 15 on a
+    device whose FP64 rate is at most 1/32 of its FP32 rate (not dft.py's
+    ``_FULL_RATE_FP64``) once the GEMM's grid (``_Cuda.gemm``: 64 x 64 tiles of
+    a band of :data:`_B_R` rows, 8 warps each) holds :data:`_GEMM_EMU_WARPS`
+    warps per multiprocessor, else 0. Speed only."""
+    dft = _dft()
+    if str(dft._capability(device)) in dft._FULL_RATE_FP64:
+        return 0
+    warps = 8 * _blocks(n, _TILE) * _blocks(_B_R, _TILE) / device.sm_count
+    return 15 if warps >= _GEMM_EMU_WARPS else 0
+
+
 def _compute(
     executor, call, vis3, plane, weights, rows, n_b, options, stats, by_var, at
 ):
@@ -777,6 +799,8 @@ def _compute(
                     f"dft=gpu: injected launch failure at plane {position} (_fail_plane)"
                 )
             var, emu = _dft()._variant(executor.device, options, n)
+            if options.emu is None:  # the GEMM's own rule (_gemm_emu)
+                emu = _gemm_emu(executor.device, n)
             by_var[var, emu] = by_var.get((var, emu), 0) + n
             u, v = scaled(call, rows_k, chans_k)
             d_u, d_v = executor.put(u), executor.put(v)

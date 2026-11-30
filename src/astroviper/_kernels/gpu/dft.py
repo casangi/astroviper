@@ -207,8 +207,10 @@ part left out is the "auto" rule's for each block of samples, by the
 device's warps per multiprocessor: G1 below 2, else G2; on a device whose
 FP64 rate is at most 1/32 of its FP32 rate the masks 3 from 6 warps and 15
 from 16 warps, else 0; on the path ``"gpu_s"`` the same rule and option
-give each block's cos/sin variant and the mask of its GEMM's product
-columns, ``cuda/dft_separable.cu``, see ``_dft_s``), ``_share`` (``"auto"``,
+give each block's cos/sin variant, and the option, or else the rule of
+the GEMM's own warps per multiprocessor (``_dft_s._gemm_emu``), the mask
+of its GEMM's product columns, ``cuda/dft_separable.cu``), ``_share``
+(``"auto"``,
 ``"off"``, or
 the GPU's fraction f of the rows in [0, 1]: the CPU's share is the last
 N - round(f N) units, N the units (rows or times); ``"auto"`` shares when

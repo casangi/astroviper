@@ -207,6 +207,9 @@ device); of step 5's follow-up D2, 41 runs on it, 42 needs none.
     ``_analyse``'s (every route case), ``_dft_s.plan`` given it makes the same
     planes, and through ``gpu.bind`` gpu_s calls ``_analyse`` never (the
     twin), with dft=fast's bytes.
+43. The GEMM's "auto" EMU mask counts the GEMM's own warps per
+    multiprocessor: mask 15 from 6 on an FP64-starved device (3,905 samples
+    on the RTX 3090), 0 below and on a full-rate one.
 """
 
 import functools
@@ -1249,12 +1252,13 @@ def test_no_knob_changes_a_byte(
 ):
     """The block size, the band, the cos/sin variant and the GEMM's EMU mask:
     dft=fast's bytes at every value. ``_variant`` forces the variant and the
-    mask (``"g1,emu15"``, ...); ``"auto"`` takes dft.py's rule, its warp
-    bounds patched to 0 so that every block takes G2 with the mask."""
+    mask (``"g1,emu15"``, ...); ``"auto"`` takes dft.py's rule for the
+    variant, its warp bound patched to 0 so that every block takes G2, and
+    ``_dft_s._gemm_emu`` (patched to the mask) for the GEMM's."""
     _sizes(monkeypatch, n_b, b_r)
     if variant == "auto":
         monkeypatch.setattr(gpu, "_G2_WARPS", 0)
-        monkeypatch.setattr(gpu, "_EMU_WARPS", ((0, emu),))
+        monkeypatch.setattr(_dft_s, "_gemm_emu", lambda device, n: emu)
         option = "auto"
     else:
         option = f"{variant},emu{emu}"
@@ -1262,8 +1266,6 @@ def test_no_knob_changes_a_byte(
     route, outcome = _route(_on_device(_variant=option), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
     planes = _plan(*make())[2]
-    if variant == "auto" and gpu._capability(device) in gpu._FULL_RATE_FP64:
-        emu = 0  # the rule forms no product on the integer pipe there
     _check_device_stats(device, route[1], planes, n_b, b_r, emu)
     assert route[1]["var"] == (2 if variant == "auto" else int(variant[1]))
 
@@ -2683,17 +2685,19 @@ def test_a_cpu_route_takes_the_decision_that_decide_kept(monkeypatch, reports, n
 
 # ---------------------------------------------------------------------------------------------- 28. the variant
 def test_each_block_takes_dft_s_variant(monkeypatch, twin, reports):
-    """Each block's (VAR, EMU) is dft.py's ``_variant`` of its samples, given
-    to the executor's first kernel and the GEMM; the trace's ``var`` and
-    ``emu`` are the pair of the most samples."""
+    """Each block's VAR is dft.py's ``_variant`` of its samples and its EMU,
+    unless ``_variant`` forces one, ``_dft_s._gemm_emu``'s, given to the
+    executor's first kernel and the GEMM; the trace's ``var`` and ``emu`` are
+    the pair of the most samples."""
     _sizes(monkeypatch, 8, 64)
     seen = []
 
     def variant(device, options, n):
         seen.append(n)
-        return (2, 7) if n == 8 else (1, 3)
+        return (2, 0) if n == 8 else (1, 0)
 
     monkeypatch.setattr(gpu, "_variant", variant)
+    monkeypatch.setattr(_dft_s, "_gemm_emu", lambda device, n: 7 if n == 8 else 3)
     make = _s_make("invariance")
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
@@ -2712,18 +2716,21 @@ def _long_s_call(n):
 @pytest.mark.parametrize("warps", (1, 2, 6, 16))
 def test_the_auto_emu_rule_on_the_device(device, monkeypatch, reports, warps, variant):
     """Blocks of 1, 2, 6 and 16 warps per multiprocessor (one block a call):
-    the "auto" rule's (VAR, EMU), dft.py's, on the RTX 3090's class G1 below
-    2 warps, G2, mask 3 from 6 and 15 from 16 warps; ``"g1"`` forces the
-    variant only, ``"g2,emu7"`` both. dft=fast's bytes at every one."""
+    the "auto" VAR, dft.py's rule, on the RTX 3090's class G1 below 2 warps,
+    else G2; the "auto" EMU, the GEMM's (``_dft_s._gemm_emu``: 4 GEMM warps
+    per sample warp, mask 15 from 6 GEMM warps), 0 at 1 warp and 15 from 2;
+    ``"g1"`` forces the variant only, ``"g2,emu7"`` both. dft=fast's bytes
+    at every one."""
     n = warps * 32 * device.sm_count
     monkeypatch.setattr(_dft_s, "_N_B", n)
     make = fc._given(functools.partial(_long_s_call, n))
     assert ext.decide(*make()[0])[0] == "S"
     route, outcome = _route(_on_device(_variant=variant), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
-    auto = gpu._auto_variant(gpu._capability(device), device.sm_count, n)
+    var = gpu._auto_variant(gpu._capability(device), device.sm_count, n)[0]
+    auto = (var, _dft_s._gemm_emu(device, n))
     if gpu._capability(device) not in gpu._FULL_RATE_FP64:
-        assert auto == {1: (1, 0), 2: (2, 0), 6: (2, 3), 16: (2, 15)}[warps]
+        assert auto == {1: (1, 0), 2: (2, 15), 6: (2, 15), 16: (2, 15)}[warps]
     want = {"auto": auto, "g1": (1, auto[1]), "g2,emu7": (2, 7)}[variant]
     assert (route[1]["var"], route[1]["emu"], route[1]["n_b"]) == (*want, n)
 
@@ -3418,3 +3425,27 @@ def test_gpu_s_analyses_no_plane_again(monkeypatch, twin, reports, share):
     )
     assert route[0] == "gpu_s" and outcome == _fast(make)
     assert seen == []
+
+
+# ---------------------------------------------------------------------------------------------- 43. the GEMM's mask
+def test_the_gemms_emu_mask_follows_its_own_warps(monkeypatch):
+    """Step 5 D2 (item 4): the "auto" EMU mask of gpu_s's GEMM counts the
+    GEMM's warps per multiprocessor (64 x 64 tiles of a band, 8 warps each),
+    not one per sample: on the RTX 3090 (82 multiprocessors, 8.6) mask 15
+    from 62 tiles (3,905 samples, 6.05 warps; d3's bench at 8,192 samples:
+    x0.78 and x0.82 against mask 0), mask 0 below and on a full-rate FP64
+    device (8.0); a band of more than 64 rows counts its row tiles."""
+    device = types.SimpleNamespace(sm_count=82)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    assert _dft_s._GEMM_EMU_WARPS == 6 and _dft_s._B_R == 64
+    assert [_dft_s._gemm_emu(device, n) for n in (1, 3904, 3905, 8192, 1 << 20)] == [
+        0,
+        0,
+        15,
+        15,
+        15,
+    ]
+    monkeypatch.setattr(_dft_s, "_B_R", 128)
+    assert [_dft_s._gemm_emu(device, n) for n in (1920, 1921)] == [0, 15]
+    monkeypatch.setattr(gpu, "_capability", lambda device: "80")
+    assert _dft_s._gemm_emu(device, 1 << 20) == 0
