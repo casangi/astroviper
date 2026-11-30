@@ -11,6 +11,8 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
                         driven by _aspclean_dev_ext through the CUDA driver)
     gpu/grid.py         grid=gpu: anti_alias_grid, anti_alias_grid_uv_sampling,
                         anti_alias_degrid (cuda/grid_exact.cu, bit for bit)
+    gpu/dft.py          dft=gpu: dft_predict (the exact direct sum on the device,
+                        dft=fast's bytes; dft=fast runs the calls it routes)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
     gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact
