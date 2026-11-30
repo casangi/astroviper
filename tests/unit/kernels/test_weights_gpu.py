@@ -23,6 +23,7 @@ every buffer compared (guards and NaN payloads included).
   exact at each architecture.
 """
 
+import itertools
 import json
 import sys
 import threading
@@ -403,7 +404,7 @@ def test_a_call_frees_its_device_memory(entry, device, reports):
 def test_the_prewarm_runs_its_calls_on_the_gpu(device, reports):
     gpu_weights._prewarm(("bytes", LIMIT))  # as prewarm passes it (memory_limit's form)
     calls = gpu_weights._prewarm_calls()
-    assert len(calls) == 8
+    assert len(calls) == 16
     gpu = [path for _, path, _ in reports if path == "gpu"]
     assert len(gpu) == 2 * len(
         calls
@@ -419,12 +420,13 @@ EXACT_CVT = (
     "cvt.rzi.s32.f64",
     "cvt.rn.f64.s32",
 )
-SIGNATURES = [f"weights_extents<{t}>" for t in ("false", "true")]
-SIGNATURES += [f"weights_keys<{t}>" for t in ("false", "true")]
-SIGNATURES += [f"weights_walk<{g}>" for g in ("float", "double")]
-SIGNATURES += [f"degrid_extents<{t}>" for t in ("false", "true")]
+_BOOLS, _TYPES = ("false", "true"), ("float", "double")
+SIGNATURES = [f"weights_extents<{t}, {w}>" for t in _BOOLS for w in _TYPES]
+SIGNATURES += [f"weights_keys<{t}>" for t in _BOOLS]
+SIGNATURES += [f"weights_walk<{g}, {w}>" for g in _TYPES for w in _TYPES]
+SIGNATURES += [f"degrid_extents<{t}>" for t in _BOOLS]
 SIGNATURES += [
-    f"weights_degrid<{g}, {t}>" for g in ("float", "double") for t in ("false", "true")
+    f"weights_degrid<{g}, {t}, {w}>" for g in _TYPES for t in _BOOLS for w in _TYPES
 ]
 
 
@@ -432,8 +434,10 @@ def test_the_module_names_every_signature():
     names = set()
     for entry in wc.ENTRIES:
         for truncate in (False, True):
-            for dtype in (np.float32, np.float64):
-                case = wc.random_case(78, entry, truncate=truncate, grid_dtype=dtype)
+            for dtype, wdtype in itertools.product((np.float32, np.float64), repeat=2):
+                case = wc.random_case(
+                    78, entry, truncate=truncate, grid_dtype=dtype, weights_dtype=wdtype
+                )
                 _, call = gpu_weights._fast_entries()._accept(entry, **case.kwargs)
                 worker = (
                     gpu_weights._Grid

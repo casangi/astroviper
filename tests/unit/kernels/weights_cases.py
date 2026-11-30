@@ -171,6 +171,7 @@ def random_case(
     threads=1,
     n_pol_out=1,
     accumulate=True,
+    weights_dtype=np.float64,
 ):
     """A call of ``entry`` with random positions over ``spread`` times the
     half grid (so that some fall off it), weights in [0.5, 2), and with
@@ -216,6 +217,14 @@ def random_case(
             -2.5,
         ]
         w0[picks] = np.resize(values, picks.size)
+    if np.dtype(weights_dtype) != np.float64:
+        with np.errstate(over="ignore"):
+            weights = weights.astype(weights_dtype)
+        if special and np.dtype(weights_dtype) == np.float32:
+            # NaNs with payloads (a signalling one, a negative quiet one), which
+            # the reference's float64 copy widens with their bits kept
+            bits = weights.view(np.uint32).reshape(-1)
+            bits[rng.choice(bits.size, 6, replace=False)] = [0x7FA00001, 0xFFC12345] * 3
     case = Case(entry, {}, name=f"random {seed} {entry}")
     off = (
         (lambda n: offsets.get(n, 0))
@@ -571,6 +580,33 @@ def taken_cases():
             ),
         ),
     ]
+    # a float32 data_weights (data_weight), which the reference converts into a
+    # float64 copy and the implementations read in place (D-L7-11)
+    for entry in ENTRIES:
+        rows += [
+            (
+                f"{entry[:4]} float32 data weights",
+                lambda e=entry: random_case(
+                    35, e, weights_dtype=np.float32, special=True
+                ),
+            ),
+            (
+                f"{entry[:4]} float32 data weights misaligned",
+                lambda e=entry: random_case(
+                    36, e, weights_dtype=np.float32, special=True, offsets=2
+                ),
+            ),
+            (
+                f"{entry[:4]} float32 data weights, truncate, float32 grid",
+                lambda e=entry: random_case(
+                    37,
+                    e,
+                    weights_dtype=np.float32,
+                    truncate=True,
+                    grid_dtype=np.float32,
+                ),
+            ),
+        ]
     # NumPy calls an array with a size-1 axis of any stride C-contiguous and exports
     # its buffer with C strides, so the reference takes it (require_c_contiguous)
     for entry in ENTRIES:
@@ -754,10 +790,26 @@ def _declines(entry):
             lambda: _replace(entry, "uvw", lambda a: a.astype(np.complex128)),
         ),
         (
-            f"{weights} float32",
+            f"{weights} float16",
             ARRAY_TYPE,
             "converts",
-            lambda: _replace(entry, weights, lambda a: a.astype(np.float32)),
+            lambda: _replace(entry, weights, lambda a: a.astype(np.float16)),
+        ),
+        (
+            f"{weights} float32 byte-swapped",
+            ARRAY_TYPE,
+            "converts",
+            lambda: _replace(entry, weights, lambda a: _swapped(a.astype(np.float32))),
+        ),
+        (
+            f"{weights} float32 strided",
+            ARRAY_TYPE,
+            "converts",
+            lambda: _replace(
+                entry,
+                weights,
+                lambda a: np.repeat(a.astype(np.float32), 2, axis=1)[:, ::2],
+            ),
         ),
         (
             f"{weights} strided",
@@ -1155,6 +1207,6 @@ def outcome(function, case):
     """``("ok", None)`` or ``("raise", (type name, message))`` of a call."""
     try:
         call(function, case)
-    except Exception as e:  # noqa: BLE001: the outcome itself is compared
+    except Exception as e:  # the outcome itself is compared
         return ("raise", (type(e).__name__, str(e)))
     return ("ok", None)

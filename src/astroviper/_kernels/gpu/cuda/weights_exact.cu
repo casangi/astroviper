@@ -6,8 +6,8 @@
 //
 // A chunk is `count` samples s = first + i (i < 2^20) of whole rows (time x baseline), rows r = s / n_vis_chan from
 // row0; uvw holds the chunk's rows, `weights` the call's data weights from sample `weights_first` on (n_pol per
-// sample, polarization 0 read), the per-channel uv scales and grid planes are the host's (the reference's
-// expressions).
+// sample, polarization 0 read; float64, or float32 widened exactly as read, weight_f64), the per-channel uv scales
+// and grid planes are the host's (the reference's expressions).
 //
 // Gridder: weights_extents places every sample and widens each plane's box (the first and last u and v of the cells
 // that receive a weight: atomicMin/atomicMax) and writes its flags (bit 0: the direct cell receives its weight, bit 1:
@@ -67,6 +67,16 @@ __device__ __forceinline__ bool position(const double* uvw, const double* scale_
     return !(is_nan(u) || is_nan(v));
 }
 
+// A data weight as a double: a float64 as it is; a float32 widened exactly as x86's cvtss2sd (NumPy's cast of the
+// reference's float64 copy) widens it, a NaN quieted with its sign and fraction kept.
+__device__ __forceinline__ double weight_f64(double a) { return a; }
+__device__ __forceinline__ double weight_f64(float a) {
+    const unsigned int u = bits_of(a);
+    if (nan_bits(u))
+        return of_bits(((u64)(u & 0x80000000u) << 32) | 0x7ff8000000000000ull | ((u64)(u & 0x007fffffu) << 29));
+    return to_f64(a);
+}
+
 __device__ __forceinline__ void widen(int* box, long long plane, int u, int v) {
     atomicMin(box + 4 * plane + 0, u);
     atomicMax(box + 4 * plane + 1, u);
@@ -74,9 +84,9 @@ __device__ __forceinline__ void widen(int* box, long long plane, int u, int v) {
     atomicMax(box + 4 * plane + 3, v);
 }
 
-template <bool TRUNC>
+template <bool TRUNC, typename W>
 __global__ void __launch_bounds__(128)
-    weights_extents(const double* __restrict__ uvw, const double* __restrict__ weights,
+    weights_extents(const double* __restrict__ uvw, const W* __restrict__ weights,
                     const double* __restrict__ scale_u, const double* __restrict__ scale_v,
                     const long long* __restrict__ plane, unsigned char* __restrict__ flags, int* __restrict__ box,
                     long long count, long long weights_first, long long first, int n_vis_chan, int n_pol, int m_u,
@@ -91,7 +101,7 @@ __global__ void __launch_bounds__(128)
             int ud, vd, uc, vc;
             cells<TRUNC>(u, v, m_u, m_v, direct, conj, ud, vd, uc, vc);
             // :118-119: polarization 0's weight, unless NaN
-            if ((direct || conj) && !is_nan(weights[(first + i - weights_first) * n_pol])) {
+            if ((direct || conj) && !is_nan(weight_f64(weights[(first + i - weights_first) * n_pol]))) {
                 const long long p = plane[ch];
                 if (direct) widen(box, p, ud, vd);
                 if (conj) widen(box, p, uc, vc);
@@ -153,9 +163,9 @@ __device__ __forceinline__ float grid_add(float g, double w) {
     return from_f64<float>(sum);
 }
 
-template <typename GridT>
+template <typename GridT, typename W>
 __global__ void __launch_bounds__(128)
-    weights_walk(const unsigned long long* __restrict__ keys, const double* __restrict__ weights, GridT* box,
+    weights_walk(const unsigned long long* __restrict__ keys, const W* __restrict__ weights, GridT* box,
                  long long n_keys, long long weights_first, long long first, int n_pol) {
     for (long long k = blockIdx.x * (long long)blockDim.x + threadIdx.x; k < n_keys;
          k += (long long)gridDim.x * blockDim.x) {
@@ -166,7 +176,7 @@ __global__ void __launch_bounds__(128)
         GridT g = box[cell];
         for (long long j = k; j < n_keys && keys[j] != NONE_KEY && (keys[j] >> 21) == cell; ++j) {
             const long long i = (long long)((keys[j] & 0x1fffffull) >> 1);
-            g = grid_add(g, weights[(first + i - weights_first) * n_pol]);
+            g = grid_add(g, weight_f64(weights[(first + i - weights_first) * n_pol]));
         }
         box[cell] = g;
     }
@@ -208,13 +218,13 @@ __device__ __forceinline__ double density(const GridT* box, const long long* box
 
 __device__ __forceinline__ double div_rn(double a, double b) { return sse_nan(a, b, __ddiv_rn(a, b)); }
 
-template <typename GridT, bool TRUNC>
+template <typename GridT, bool TRUNC, typename W>
 __global__ void __launch_bounds__(128)
     weights_degrid(const double* __restrict__ uvw, const double* __restrict__ scale_u,
                    const double* __restrict__ scale_v, const long long* __restrict__ plane,
                    const long long* __restrict__ pol, const double* __restrict__ briggs,
                    const GridT* __restrict__ box, const long long* __restrict__ boxes,
-                   const double* __restrict__ data_weight, double* __restrict__ out, long long count, int n_vis_chan,
+                   const W* __restrict__ data_weight, double* __restrict__ out, long long count, int n_vis_chan,
                    int n_pol, int n_pol_out, int n_chan_g, int n_pol_g, int m_u, int m_v) {
     for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < count;
          i += (long long)gridDim.x * blockDim.x) {
@@ -230,7 +240,7 @@ __global__ void __launch_bounds__(128)
         for (int p = 0; p < n_pol_out; ++p) {
             const long long a_pol = pol[p];
             const long long at = i * n_pol + p;
-            const double natural = data_weight[at];
+            const double natural = weight_f64(data_weight[at]);
             double value = natural;
             if (!(is_nan(natural) || natural == 0.0)) {
                 const double gij = density(box, boxes, a_chan * n_pol_g + a_pol, ui, vi);

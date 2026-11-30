@@ -60,9 +60,12 @@ constexpr i64 kDegridChunk = 4096;
 // A grid_imaging_weights call that the binding accepted. Every array is
 // C-contiguous with the reference's dtype and shape, at any alignment, and
 // is read (grid and sum_weight also written) by memcpy; no written array
-// shares memory with another argument. chan_map's values lie in
-// [0, n_chan_g). All extents are within int (the binding checks it), held as
-// int64.
+// shares memory with another argument. data_weights is float64, or float32
+// read in place and each value widened exactly as it is read: the values of
+// the float64 copy that the reference binding makes (decision D-L7-11, as
+// grid=fast takes a complex64 vis_data, user decision U3). chan_map's values
+// lie in [0, n_chan_g). All extents are within int (the binding checks it),
+// held as int64.
 struct GridCall {
     void* grid;                            // (n_chan_g, n_pol_g, m_u, m_v), float32 or float64
     Element grid_type;
@@ -70,7 +73,8 @@ struct GridCall {
     const unsigned char* uvw;              // (n_time, n_baseline, 3) float64
     const unsigned char* frequency_coord;  // (n_vis_chan,) float64
     const unsigned char* chan_map;         // (n_vis_chan,) int64
-    const unsigned char* data_weights;     // (n_time, n_baseline, n_vis_chan, n_pol) float64
+    const unsigned char* data_weights;     // (n_time, n_baseline, n_vis_chan, n_pol)
+    Element weights_type;                  // float64, or float32 (each value widened exactly)
     i64 n_chan_g, n_pol_g, m_u, m_v;
     i64 n_time, n_baseline, n_vis_chan, n_pol;
     double delta_l, delta_m;
@@ -89,7 +93,8 @@ struct DegridCall {
     const unsigned char* frequency_coord;
     const unsigned char* chan_map;
     const unsigned char* pol_map;          // (n_pol_out,) int64
-    const unsigned char* data_weight;      // (n_time, n_baseline, n_vis_chan, n_pol) float64
+    const unsigned char* data_weight;      // (n_time, n_baseline, n_vis_chan, n_pol)
+    Element weights_type;                  // float64, or float32 (each value widened exactly)
     i64 n_chan_g, n_pol_g, m_u, m_v;
     i64 n_time, n_baseline, n_vis_chan, n_pol, n_pol_out;
     double delta_l, delta_m;
@@ -148,6 +153,7 @@ i64 histogram_bin(i64 m_u, int threads);
 //     24 * n_vis_chan               the per-channel uv scales and grid planes
 //   + R * kRecordBytes              the records of a block
 //   + T * 4 * m'                    the workers' row histograms (int32)
+//   + 4 * m'                        their sum (int32)
 //   + 8 * (k T + 1)                 the band cuts (int64)
 //   + 8 * T                         the workers' first and last touched bins
 // with m' = ceil(m_u / histogram_bin(m_u, T)).

@@ -25,6 +25,12 @@ device rounds to nearest and keeps subnormals, so a call runs on the GPU only
 when the calling thread does too (the default floating-point environment);
 otherwise it runs on the CPU path, which takes the caller's.
 
+A float32 ``data_weights`` (``data_weight``), which the reference binding
+converts into a float64 copy, is taken as ``weights=fast`` takes it
+(decision D-L7-11, as ``grid=fast`` takes a complex64 ``vis_data``, user
+decision U3): copied to the device as it is, and each value widened exactly
+as it is read, the values of the reference's copy.
+
 The GPU needs ``weights=fast``'s extension (``_weights_fast_ext``): its
 checks decide which calls the GPU takes (the same rules as ``weights=fast``'s,
 so a call that ``weights=fast`` declines is never the GPU's), and it adds the
@@ -58,10 +64,10 @@ Each call takes one path, reported to the kernel switch for its trace line:
     ``weights=fast``'s checks decline the call (``reason``: the rule, as
     ``weights=fast`` names it): every call that the reference binding would
     not run exactly as given or to its end (it raises, converts an argument
-    into a copy, or would raise mid-call on a NaN Briggs factor), a written
-    array that shares memory with another argument, floating-point
-    exceptions unmasked. The reference runs it as given (``cpu_path``
-    ``"ref"``).
+    other than a float32 ``data_weights`` into a copy, or would raise
+    mid-call on a NaN Briggs factor), a written array that shares memory
+    with another argument, floating-point exceptions unmasked. The reference
+    runs it as given (``cpu_path`` ``"ref"``).
 
 The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE`` samples): calls of
 fewer samples run on the CPU path; 0 sends every call that the GPU can take
@@ -98,6 +104,7 @@ import functools
 import importlib
 import importlib.machinery
 import importlib.util
+import itertools
 import logging
 import threading
 import time
@@ -567,10 +574,11 @@ class _Grid(_Worker):
     def names(self):
         trunc = "true" if self.call["truncate_uv_cells"] else "false"
         g = _TYPE[np.dtype(self.call["grid"].dtype.type)]
+        w = _TYPE[np.dtype(self.call["data_weights"].dtype.type)]
         return (
-            f"weights_extents<{trunc}>",
+            f"weights_extents<{trunc}, {w}>",
             f"weights_keys<{trunc}>",
-            f"weights_walk<{g}>",
+            f"weights_walk<{g}, {w}>",
         )
 
     def _run(self, functions):
@@ -584,7 +592,7 @@ class _Grid(_Worker):
         scale_u, scale_v, plane = _scales(call, m_u, m_v)
         self.fit(
             self.rows * 24
-            + n * n_pol * 8
+            + data_weights.nbytes
             + n
             + 24 * C
             + 48 * n_chan_g
@@ -593,7 +601,7 @@ class _Grid(_Worker):
             + 8 * _runtime.POOL_UNIT
         )
         uvw_d = self.empty((self.rows, 3), _F64)
-        weights_d = self.empty(n * n_pol, _F64)
+        weights_d = self.empty(n * n_pol, np.dtype(data_weights.dtype.type))
         flags_d = self.empty(n, np.uint8)
         su_d, sv_d, plane_d = (
             self.empty(C, _F64),
@@ -734,7 +742,7 @@ class _Sums:
         def work():
             try:
                 fast._fold_sums(flags, 0, **args)
-            except BaseException as e:  # noqa: BLE001: re-raised by join
+            except BaseException as e:  # re-raised by join
                 self.error = e
 
         self.thread = threading.Thread(
@@ -767,7 +775,8 @@ class _Degrid(_Worker):
     def names(self):
         trunc = "true" if self.call["truncate_uv_cells"] else "false"
         g = _TYPE[np.dtype(self.call["grid_imaging_weight"].dtype.type)]
-        return (f"degrid_extents<{trunc}>", f"weights_degrid<{g}, {trunc}>")
+        w = _TYPE[np.dtype(self.call["data_weight"].dtype.type)]
+        return (f"degrid_extents<{trunc}>", f"weights_degrid<{g}, {trunc}, {w}>")
 
     def _run(self, functions):
         call = self.call
@@ -790,7 +799,7 @@ class _Degrid(_Worker):
             + 16 * n_chan_g
             + briggs.nbytes
             + 8 * pol.size
-            + 2 * chunk * n_pol * 8
+            + chunk * n_pol * (8 + data_weight.itemsize)
             + 8 * _runtime.POOL_UNIT
         )
         uvw_d = self.empty((self.rows, 3), _F64)
@@ -847,15 +856,16 @@ class _Degrid(_Worker):
         table_d = self.empty(table.shape, np.int64)
         self.up(table_d, table)
         self.copy_boxes(table, box_d, grid, pairs, extents, "up")
-        dw_d = self.empty(chunk * n_pol, _F64)
+        dw_d = self.empty(chunk * n_pol, np.dtype(data_weight.dtype.type))
         out_d = self.empty(chunk * n_pol, _F64)
-        row_bytes = C * n_pol * 8
+        row_bytes = C * n_pol * 8  # imaging_weight's bytes per row
+        w_row_bytes = C * n_pol * data_weight.itemsize
         chunks = 0
         for r0 in range(0, self.rows, self.chunk_rows):
             r1 = min(self.rows, r0 + self.chunk_rows)
             count = (r1 - r0) * C
             offset, nbytes = r0 * row_bytes, (r1 - r0) * row_bytes
-            self.up(dw_d, data_weight, offset, nbytes)
+            self.up(dw_d, data_weight, r0 * w_row_bytes, (r1 - r0) * w_row_bytes)
             self.up(out_d, out, offset, nbytes)
             _launch(
                 degrid,
@@ -892,9 +902,10 @@ class _Degrid(_Worker):
 # ---------------------------------------------------------------------------------------------- the prewarm
 def _prewarm_calls():
     """The calls that ``python -m astroviper._kernels.gpu.prewarm`` runs on the
-    GPU: each entry for each density-grid dtype (float32, float64) and each
-    cell rule (nearest, truncation), on a 64 x 64 grid of 2,000 samples (2
-    times x 100 baselines x 10 channels), as ``(entry, kwargs)``."""
+    GPU: each entry for each density-grid dtype (float32, float64), each cell
+    rule (nearest, truncation) and each data-weight dtype (float32, float64),
+    on a 64 x 64 grid of 2,000 samples (2 times x 100 baselines x 10
+    channels), as ``(entry, kwargs)``."""
     rng = np.random.default_rng(0)
     n_time, n_baseline, n_chan, m = 2, 100, 10, 64
     frequency = np.linspace(0.95e9, 1.05e9, n_chan)
@@ -906,44 +917,43 @@ def _prewarm_calls():
     weights = rng.uniform(0.5, 2.0, shape)
     chan_map = np.zeros(n_chan, np.int64)
     calls = []
-    for dtype in (_F32, _F64):
-        for truncate in (False, True):
-            common = dict(
-                uvw=uvw,
-                frequency_coord=frequency,
-                chan_map=chan_map,
-                n_uv=np.array([m, m]),
-                delta_lm=delta_lm,
-                truncate_uv_cells=truncate,
+    for dtype, truncate, wdtype in itertools.product(
+        (_F32, _F64), (False, True), (_F32, _F64)
+    ):
+        common = dict(
+            uvw=uvw,
+            frequency_coord=frequency,
+            chan_map=chan_map,
+            n_uv=np.array([m, m]),
+            delta_lm=delta_lm,
+            truncate_uv_cells=truncate,
+        )
+        calls.append(
+            (
+                "grid_imaging_weights",
+                dict(
+                    common,
+                    grid=np.zeros((1, 1, m, m), dtype),
+                    sum_weight=np.zeros((1, 1)),
+                    data_weights=weights.astype(wdtype),
+                ),
             )
-            calls.append(
-                (
-                    "grid_imaging_weights",
-                    dict(
-                        common,
-                        grid=np.zeros((1, 1, m, m), dtype),
-                        sum_weight=np.zeros((1, 1)),
-                        data_weights=weights,
+        )
+        calls.append(
+            (
+                "degrid_imaging_weights",
+                dict(
+                    common,
+                    imaging_weight=np.zeros(shape),
+                    grid_imaging_weight=rng.uniform(0.0, 4.0, (1, 1, m, m)).astype(
+                        dtype
                     ),
-                )
+                    briggs_factors=np.stack([np.full((1, 1), 0.5), np.ones((1, 1))]),
+                    pol_map=np.zeros(1, np.int64),
+                    data_weight=weights.astype(wdtype),
+                ),
             )
-            calls.append(
-                (
-                    "degrid_imaging_weights",
-                    dict(
-                        common,
-                        imaging_weight=np.zeros(shape),
-                        grid_imaging_weight=rng.uniform(0.0, 4.0, (1, 1, m, m)).astype(
-                            dtype
-                        ),
-                        briggs_factors=np.stack(
-                            [np.full((1, 1), 0.5), np.ones((1, 1))]
-                        ),
-                        pol_map=np.zeros(1, np.int64),
-                        data_weight=weights,
-                    ),
-                )
-            )
+        )
     return calls
 
 

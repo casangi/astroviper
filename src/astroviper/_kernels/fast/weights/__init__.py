@@ -64,13 +64,13 @@ Each call takes one of two paths:
        reference compares dtypes by equality, so an equal copy of a
        descriptor, as unpickling makes, is taken); the other arrays of the
        reference's element type, native byte order and C-contiguous (not a
-       list, not another dtype: a float32 ``data_weights``, for one, which
-       the reference converts into a float64 copy, declines); ``n_uv`` and
+       list, not another dtype), with one exception, below; ``n_uv`` and
        ``delta_lm`` as the reference's casting conversion makes them;
        ``processing_function_threads`` and ``truncate_uv_cells`` as its int
        and bool conversions take them;
     3. the reference binding's own checks pass (main's #460 binding): the
-       dimensions, C-contiguity (every stride, size-1 axes included),
+       dimensions, C-contiguity (of the array's buffer, as NumPy exports it:
+       NumPy's C-contiguity),
        element counts, writable outputs, extents within ``int``, the
        shapes of every array against the grid's and ``data_weights``',
        at least one polarization (grid), ``pol_map`` no longer than the
@@ -87,6 +87,15 @@ Each call takes one of two paths:
        ``imaging_weight``) sharing memory with another array argument;
     6. resources: the call's scratch allocated and its threads started,
        both before anything is written.
+
+Conversions stay the reference's, with one exception (decision D-L7-11, as
+``grid=fast`` takes a complex64 ``vis_data``, user decision U3): a float32
+``data_weights`` (``data_weight``), native and C-contiguous, which the
+reference binding converts into a float64 copy before it runs (the equalized
+WEIGHT data of the unit tests' cube imaging are float32), is read in place
+and each value widened exactly as it is read. The bits are those of the
+reference's run on its copy (NaN payloads included: x86's widening, as
+NumPy's cast), without the copy (8 bytes per sample and polarization).
 
 Every array is read (and written) at any alignment, as the reference reads
 it, so that the arrays that Dask hands its workers at arbitrary offsets run

@@ -47,6 +47,14 @@ void store(void* base, i64 index, T value) {
                 sizeof(T));
 }
 
+// Element `index` of a data-weight array as a double: a float64 as stored, a
+// float32 widened exactly (cvtss2sd, as NumPy's cast that makes the
+// reference's float64 copy).
+double load_weight(const void* base, Element type, i64 index) {
+    return type == Element::float32 ? static_cast<double>(load<float>(base, index))
+                                    : load<double>(base, index);
+}
+
 i64 now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -411,7 +419,8 @@ private:
                 if (!direct_in_bounds || !conjugate_in_bounds) continue;  // :111-112
             }
             // :118-119: polarization 0 only
-            const double weight = load<double>(c_.data_weights, (b0 + j) * n_pol);
+            const double weight =
+                load_weight(c_.data_weights, c_.weights_type, (b0 + j) * n_pol);
             if (std::isnan(weight)) continue;
             s_.weight[j] = weight;
             const i64 base = s_.plane[i_chan] * grid_chan_stride;
@@ -606,7 +615,7 @@ void degrid_range(const DegridCall& c, const Slots& s, i64 s0, i64 s1) {
         for (i64 i_pol = 0; i_pol < n_pol_out; ++i_pol) {
             const i64 a_pol = s.pol[i_pol];
             const i64 wt_idx = sample * n_pol + i_pol;
-            const double natural_weight = load<double>(c.data_weight, wt_idx);
+            const double natural_weight = load_weight(c.data_weight, c.weights_type, wt_idx);
             double value = natural_weight;
             if (!(std::isnan(natural_weight) || natural_weight == 0.0)) {
                 const double gij =
@@ -768,7 +777,8 @@ void fold_sums(const GridCall& call, const unsigned char* flags, i64 first, i64 
             current = element;
             sum = load<double>(call.sum_weight, element);
         }
-        const double weight = load<double>(call.data_weights, (first + i) * n_pol);
+        const double weight =
+            load_weight(call.data_weights, call.weights_type, (first + i) * n_pol);
         if (!call.truncate) {
             sum = sum + 2.0 * weight;  // weights.cpp:133
         } else {

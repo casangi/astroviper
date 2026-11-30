@@ -6,7 +6,7 @@ floor at 0 and a 1 GiB limit), in a subprocess (one cluster per process).
 The driver submits to each worker one task per call, each calling the entry
 that ``resolve`` gives for that value (as the call sites do) on the arrays of
 small cases of both entries (float32 and float64 grids, both cell rules,
-special values), as Dask ships them (unpickled: their dtypes are equal to
+special values; float32 data weights in the truncated half), as Dask ships them (unpickled: their dtypes are equal to
 NumPy's but not NumPy's, which the reference and both implementations take),
 and then on copies of every input at an odd byte offset (Dask may hand a
 worker views of the frames it received at any offset). The arrays that the
@@ -74,18 +74,15 @@ def in_worker(entry, kernels, kwargs, written, moved):
             "misaligned": sorted(misaligned)}
 
 
-cases = []
-for entry in wc.ENTRIES:
-    for truncate in (False, True):
-        for dtype in (np.float32, np.float64):
-            cases.append(wc.random_case(90, entry, truncate=truncate, grid_dtype=dtype,
-                                        special=True, n_baseline=120))
+# float32 data weights (as WEIGHT data often are) with truncation, float64 ones without
+specs = [dict(entry=entry, truncate=truncate, grid_dtype=dtype, special=True, n_baseline=120,
+              weights_dtype=np.float32 if truncate else np.float64)
+         for entry in wc.ENTRIES for truncate in (False, True)
+         for dtype in (np.float32, np.float64)]
+cases = [wc.random_case(90, **spec) for spec in specs]
 expected = []
-for case in cases:
-    oracle = wc.random_case(90, case.entry, truncate=case.kwargs["truncate_uv_cells"],
-                            grid_dtype=case.kwargs["grid" if case.entry.startswith("grid") else
-                                                   "grid_imaging_weight"].dtype.type,
-                            special=True, n_baseline=120)
+for case, spec in zip(cases, specs):
+    oracle = wc.random_case(90, **spec)
     with np.errstate(all="ignore"):
         getattr(reference, case.entry)(**oracle.kwargs)
     expected.append([oracle.kwargs[n].tobytes() for n in wc.WRITTEN[case.entry]])

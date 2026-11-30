@@ -22,13 +22,17 @@
 //    (grid) and imaging_weight (degrid) ndarrays whose dtype equals float64;
 //    the other arrays of the reference's element type, native byte order and
 //    C-contiguous by NumPy's flags (pybind11's own test, check_), so not a
-//    list nor another dtype, which pybind11 would convert into a copy; n_uv
-//    and delta_lm as the reference's forcecast casters make them;
+//    list nor another dtype, which pybind11 would convert into a copy, with
+//    one exception (D-L7-11, as grid=fast's U3): a float32 data_weights
+//    (data_weight), native and C-contiguous, which the reference converts into
+//    a float64 copy, is read in place and each value widened exactly, the
+//    values of that copy; n_uv and delta_lm as the reference's forcecast
+//    casters make them;
 //    processing_function_threads and truncate_uv_cells as its int and bool
 //    casters take them (with their conversions, as pybind11's second pass);
 // 3. the reference binding's checks (bindings.cpp:113-178, 236-311): the
-//    dimensions, C-contiguity by exact strides (require_c_contiguous, which
-//    a size-1 axis of another stride fails), element counts within int64,
+//    dimensions, C-contiguity (require_c_contiguous on the requested buffer,
+//    which is NumPy's C-contiguity), element counts within int64,
 //    writable outputs, extents within int, the shapes, at least one
 //    polarization (grid), pol_map no longer than the data's polarizations
 //    (degrid), the map values inside the grid, a delta_lm of shape (2,);
@@ -358,7 +362,15 @@ const char* accept_grid(const py::args& args, const py::dict& kwargs, Accepted& 
     const auto uvw = typed<double>(bound[2]);
     const auto frequency_coord = typed<double>(bound[3]);
     const auto chan_map = typed<i64>(bound[4]);
-    const auto data_weights = typed<double>(bound[5]);
+    // D-L7-11: a float32 data_weights (as WEIGHT data often are), which the
+    // reference converts into a float64 copy, is read in place and each value
+    // widened exactly as it is read, the values of that copy.
+    auto data_weights = typed<double>(bound[5]);
+    Element weights_type = Element::float64;
+    if (!data_weights) {
+        data_weights = typed<float>(bound[5]);
+        weights_type = Element::float32;
+    }
     if (!uvw || !frequency_coord || !chan_map || !data_weights) return kArrayType;
     py::array n_uv, delta_lm;
     int threads;
@@ -412,6 +424,7 @@ const char* accept_grid(const py::args& args, const py::dict& kwargs, Accepted& 
     call.frequency_coord = bytes(*frequency_coord);
     call.chan_map = bytes(*chan_map);
     call.data_weights = bytes(*data_weights);
+    call.weights_type = weights_type;
     call.n_chan_g = n_chan_g;
     call.n_pol_g = n_pol_g;
     call.m_u = m_u;
@@ -452,7 +465,12 @@ const char* accept_degrid(const py::args& args, const py::dict& kwargs, Accepted
     const auto frequency_coord = typed<double>(bound[4]);
     const auto chan_map = typed<i64>(bound[5]);
     const auto pol_map = typed<i64>(bound[6]);
-    const auto data_weight = typed<double>(bound[7]);
+    auto data_weight = typed<double>(bound[7]);  // or float32, as data_weights (D-L7-11)
+    Element weights_type = Element::float64;
+    if (!data_weight) {
+        data_weight = typed<float>(bound[7]);
+        weights_type = Element::float32;
+    }
     if (!briggs || !uvw || !frequency_coord || !chan_map || !pol_map || !data_weight)
         return kArrayType;
     py::array n_uv, delta_lm;
@@ -518,6 +536,7 @@ const char* accept_degrid(const py::args& args, const py::dict& kwargs, Accepted
     call.chan_map = bytes(*chan_map);
     call.pol_map = bytes(*pol_map);
     call.data_weight = bytes(*data_weight);
+    call.weights_type = weights_type;
     call.n_chan_g = n_chan_g;
     call.n_pol_g = n_pol_g;
     call.m_u = m_u;
