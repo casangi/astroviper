@@ -3,8 +3,9 @@ entries ``_analyse`` and ``_pack``, path S's layout of a model plane, which
 ``dft=gpu``'s path S packs with.
 
 This file is the home of every stage-2 test; ``test_dft_fast.py`` (stage 1)
-is unchanged, and its input helpers are imported from it. Small inputs only:
-planes of at most 64 x 64 pixels, and one of 7 x 131.
+runs its path B tests with engine R (``_engine="R"``) and the default engine,
+and its input helpers are imported from it. Small inputs only: planes of at
+most 64 x 64 pixels, and one of 7 x 131.
 
 * ``_analyse`` is path S's analysis: its kept rows, folded columns, ``m_a``
   and non-zero pixels are those of an independent NumPy reconstruction on
