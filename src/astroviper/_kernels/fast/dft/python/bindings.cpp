@@ -1,14 +1,14 @@
 // Python entry of the fast dft_predict.
 //
 // dft_predict(*args, isa="best", **kwargs) takes the reference's arguments and
-// returns the path it took: "S" (the visibilities are written) or "declined"
-// (nothing was written, and the caller runs the reference binding with the
-// same arguments). isa names the routines of path S (fast/common/isa.hpp):
-// "best" or "generic", which give the same bits; any other value raises
-// ValueError. For its other arguments it never raises: it declines every call
-// that the reference binding would not run exactly as given, so that
-// pybind11's conversions, the defaults and every error message stay the
-// reference's:
+// returns the path it took: "S" or "B" (the visibilities are written) or
+// "declined" (nothing was written, and the caller runs the reference binding
+// with the same arguments). isa names the routines of paths S and B
+// (fast/common/isa.hpp): "best" or "generic", which give the same bits; any
+// other value raises ValueError. For its other arguments it never raises: it
+// declines every call that the reference binding would not run exactly as
+// given, so that pybind11's conversions, the defaults and every error message
+// stay the reference's:
 //
 // * argument names, as pybind11 binds them to the reference's parameters
 //   (too many positional ones, an unknown, repeated or missing name);
@@ -23,10 +23,16 @@
 //
 // A misaligned input, which the reference reads in place (Dask hands its
 // workers arrays at arbitrary offsets of the frames it received), is read
-// through an aligned copy of its bytes; path S reads and writes the values of
-// vis_data in place, as bytes, at any alignment. The path is then decided in
-// C++ from the inputs (dft_separable.cpp), without the GIL, before anything
-// is written.
+// through an aligned copy of its bytes; paths S and B read and write the
+// values of vis_data in place, as bytes, at any alignment. The path is then
+// decided in C++ from the inputs (dft_separable.cpp), without the GIL, before
+// anything is written.
+//
+// decide(*args, isa="best", **kwargs) takes the same arguments, runs the same acceptance
+// and then the same decision (dft_fast::decide), and returns it without
+// writing anything: (path, engines), the path that dft_predict takes and the
+// engine of each model plane, a_time * m_chan + a_chan: "S" (path S), "R"
+// (path B's engine R) or None (a plane without samples); () if it declines.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -51,7 +57,34 @@ using dft_fast::i64;
 namespace {
 
 constexpr const char* kSeparable = "S";
+constexpr const char* kExactW = "B";
 constexpr const char* kDeclined = "declined";
+
+// The name of a path, as dft_predict returns it.
+const char* name_of(dft_fast::Path path) {
+    switch (path) {
+        case dft_fast::Path::separable:
+            return kSeparable;
+        case dft_fast::Path::exact_w:
+            return kExactW;
+        case dft_fast::Path::declined:
+            break;
+    }
+    return kDeclined;
+}
+
+// The name of a plane's engine, as decide returns it (none for no engine).
+py::object name_of(dft_fast::Engine engine) {
+    switch (engine) {
+        case dft_fast::Engine::S:
+            return py::str("S");
+        case dft_fast::Engine::R:
+            return py::str("R");
+        case dft_fast::Engine::none:
+            break;
+    }
+    return py::none();
+}
 
 // The reference's parameters, in order; the last one has a default (1).
 constexpr std::array<const char*, 10> kParameters = {
@@ -260,8 +293,23 @@ py::str dft_predict(const py::args& args, const std::string& isa, const py::kwar
         py::gil_scoped_release release;
         path = dft_fast::predict(accepted->call);
     }
-    return path == dft_fast::Path::separable ? kSeparable : kDeclined;
+    return name_of(path);
 }  // the inputs (and their aligned copies) are released here, with the GIL
+
+py::tuple decide(const py::args& args, const std::string& isa, const py::kwargs& kwargs) {
+    const std::optional<Accepted> accepted =
+        accept(args, kwargs, astroviper::fast::parse_isa(isa));
+    if (!accepted) return py::make_tuple(kDeclined, py::tuple());
+    dft_fast::Route route;
+    {
+        py::gil_scoped_release release;
+        route = dft_fast::decide(accepted->call);
+    }
+    py::tuple engines(route.engines.size());
+    for (std::size_t plane = 0; plane < route.engines.size(); ++plane)
+        engines[plane] = name_of(route.engines[plane]);
+    return py::make_tuple(name_of(route.path), engines);
+}
 
 py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
                         const std::string& isa) {
@@ -273,20 +321,41 @@ py::tuple cos_sin_turns(py::array_t<double, py::array::c_style | py::array::forc
     return py::make_tuple(cos_values, sin_values);
 }
 
+py::tuple cos_sin_turns_staged(
+    py::array_t<double, py::array::c_style | py::array::forcecast> turns, const std::string& isa) {
+    const dft_fast::Kernels& routines = dft_fast::kernels(astroviper::fast::parse_isa(isa));
+    py::array_t<double> cos_values(turns.size());
+    py::array_t<double> sin_values(turns.size());
+    routines.cos_sin_turns_staged(turns.data(), static_cast<i64>(turns.size()),
+                                             cos_values.mutable_data(),
+                                             sin_values.mutable_data());
+    return py::make_tuple(cos_values, sin_values);
+}
+
 }  // namespace
 
 PYBIND11_MODULE(_dft_fast_ext, module) {
     module.doc() =
-        "Fast dft_predict: the exact separable sum at w = 0 (path S), declining every "
-        "other call to the reference";
+        "Fast dft_predict: the exact separable sum at w = 0 (path S) and the reference's own "
+        "arithmetic, vectorised (path B: w != 0, and the w = 0 calls that path S would cost "
+        "too much for), declining every other call to the reference";
     // The routines that isa="best" selects in this process.
     module.attr("ISA") = dft_fast::kernels(astroviper::fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     module.def("dft_predict", &dft_predict,
                "dft_predict(*args, isa='best', **kwargs) with the reference's arguments: writes "
-               "the visibilities and returns 'S', or writes nothing and returns 'declined' (the "
-               "caller then runs the reference). isa: the routines of path S, 'best' (those "
-               "of ISA) or 'generic' (the baseline ones, the same bits).",
+               "the visibilities and returns 'S' or 'B' (the reference's bits), or writes nothing "
+               "and returns 'declined' (the caller then runs the reference). isa: the routines "
+               "of paths S and B, 'best' (those of ISA) or 'generic' (the baseline ones, the "
+               "same bits).",
+               py::arg("isa") = "best");
+    module.def("decide", &decide,
+               "decide(*args, isa='best', **kwargs) with dft_predict's arguments: its decision, "
+               "made by the same function without writing anything, as (path, engines): the path "
+               "that dft_predict takes ('S', 'B' or 'declined'; it declines where decide does "
+               "not when it cannot allocate its buffers or start its threads), and per model "
+               "plane, a_time * m_chan + a_chan, 'S' (path S), 'R' (path B's engine R) or None "
+               "(a plane without samples); () if it declines. An invalid isa raises ValueError.",
                py::arg("isa") = "best");
     module.def("cos_sin_turns", &cos_sin_turns,
                "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the function of path S's "
@@ -296,5 +365,13 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
                "below 2^51 in magnitude. From 2^51 turns on the reference reduces exactly "
                "(reduce_turns) and this function does not. For NaN or infinite turns both give "
                "NaN, not always with the same sign bit or payload.",
+               py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
+    module.def("cos_sin_turns_staged", &cos_sin_turns_staged,
+               "cos(2 pi t) and sin(2 pi t) of angles t in turns, by the staged evaluation of "
+               "path B's phasors (the reference's cos_sin_of_turns in its default form, node by "
+               "node across lanes and pixels, with the routines of isa, through each chain "
+               "count that they stage): bitwise the reference's cos_sin_turns for finite turns "
+               "below 2^51 in magnitude (path B declines the calls whose phases can reach 2^51 "
+               "turns).",
                py::arg("turns"), py::kw_only(), py::arg("isa") = "best");
 }

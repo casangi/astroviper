@@ -4,13 +4,15 @@ options replace P10's variables).
 * The prelude (P7): ``cuda/exact_fp.cuh`` holds ``cuda/hogbom_exact.cu``'s
   section "IEEE operations, never flushed" byte for byte (both as installed);
   :func:`_runtime.module_source` puts it before a source with a ``#line``
-  directive, and refuses another prelude; on a device,
-  ``Device.module(..., prelude=)`` compiles after it, keeps the module under
-  its own key, and the helpers give NumPy's IEEE results (subnormals, signed
-  zeros, infinities; NaN where NumPy has NaN) for float and double.
+  directive, puts a tuple of preludes (``cuda/exact_fp.cuh``, then
+  ``cuda/dft_phasor.cuh``) before it in order, and refuses another prelude;
+  on a device, ``Device.module(..., prelude=)`` compiles after it, keeps the
+  module under its own key, and the helpers give NumPy's IEEE results
+  (subnormals, signed zeros, infinities; NaN where NumPy has NaN) for float
+  and double (``test_dft_phasor`` compiles after the tuple).
 * The device lock (P6): :func:`_runtime.claim` lets a kernel of
-  ``ROUTE_WHEN_BUSY`` (grid, asp, dft) take the lock or, when another call
-  holds it, go on at once without it; hogbom and fft wait for it.
+  ``ROUTE_WHEN_BUSY`` (grid, asp, dft, dft_image) take the lock or, when
+  another call holds it, go on at once without it; hogbom and fft wait for it.
 * The options: a ``gpu`` module's settings are its ``bind`` options
   ``gpu_min_size`` and ``gpu_memory_limit``, validated by
   :func:`_runtime.bind_options`; ``kernels["gpu_min_size"]`` takes only the
@@ -74,7 +76,27 @@ def test_module_source_puts_the_prelude_first():
         ValueError, match="no CUDA prelude 'other.cuh'; preludes: exact_fp.cuh"
     ):
         _runtime.module_source("hogbom_exact", "other.cuh")
-    assert _runtime.PRELUDES == ("exact_fp.cuh",)
+    assert _runtime.PRELUDES == ("exact_fp.cuh", "dft_phasor.cuh")
+
+
+def test_module_source_puts_a_tuple_of_preludes_first_in_order():
+    plain = _runtime.module_source("hogbom_exact")
+    preludes = ("exact_fp.cuh", "dft_phasor.cuh")
+    texts = [CUDA.joinpath(h).read_text(encoding="utf-8") for h in preludes]
+    prefixed = _runtime.module_source("hogbom_exact", preludes)
+    assert prefixed == f'{texts[0]}{texts[1]}#line 1 "hogbom_exact.cu"\n{plain}'
+    assert prefixed == ptx_audit.with_prelude(plain, "hogbom_exact.cu", preludes)
+    # one header given as a tuple, or as a string: the same text
+    assert _runtime.module_source(
+        "hogbom_exact", ("exact_fp.cuh",)
+    ) == _runtime.module_source("hogbom_exact", "exact_fp.cuh")
+    for bad, named in [
+        (("exact_fp.cuh", "other.cuh"), "'other.cuh'"),
+        (("dft_phasor.cuh", ["exact_fp.cuh"]), r"\['exact_fp.cuh'\]"),
+        ((), r"\(\)"),
+    ]:
+        with pytest.raises(ValueError, match=f"no CUDA prelude {named}; preludes: "):
+            _runtime.module_source("hogbom_exact", bad)
 
 
 @pytest.fixture(scope="module")
@@ -223,7 +245,7 @@ def _held(device, kernel, out, entered=None):
 
 
 def test_route_when_busy_names_the_kernels_with_the_gpus_bits_on_the_cpu():
-    assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft"}
+    assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft", "dft_image"}
     assert _runtime.DEVICE_BUSY == "device_busy"
     assert not {"hogbom", "fft"} & _runtime.ROUTE_WHEN_BUSY
 
@@ -252,7 +274,7 @@ def test_a_busy_device_routes_the_kernels_that_may_and_the_others_wait():
     t0 = time.monotonic()
     for kernel in sorted(_runtime.ROUTE_WHEN_BUSY):
         _held(device, kernel, out)
-    assert [held for _, held, _ in out] == [False, False, False]
+    assert [held for _, held, _ in out] == [False] * 4
     assert out[-1][2] - t0 < 0.5 and device.lock.locked()
     waiting, entered = [], threading.Event()
     thread = threading.Thread(target=_held, args=(device, "hogbom", waiting, entered))
@@ -319,15 +341,15 @@ def test_bind_options_names_the_option_it_refuses(floor, limit, error, message):
 
 def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation():
     """``kernels["gpu_min_size"]`` takes the kernels that have ``gpu``; the
-    gridder's and the DFT's floors come with their ``gpu`` modules."""
+    DFT's floor comes with its ``gpu`` module."""
     choice = parse_kernels({"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 0}})
     assert dict(choice.gpu_min_size) == {"hogbom": 0}
-    for kernel in ("grid", "dft"):
+    for kernel in ("dft",):
         with pytest.raises(ValueError) as raised:
             parse_kernels({"gpu_min_size": {kernel: 0}})
         assert str(raised.value) == (
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, fft, hogbom"
+            "kernels with one: asp, fft, grid, hogbom"
         )
 
 
@@ -337,12 +359,12 @@ def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     available; a selection is prewarmed whatever it is (no device is
     touched here)."""
     built = ["asp"] if prewarm.MODULES["asp"].available() else []  # its host module
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *built]
-    assert prewarm.prewarm_kernels("dft=fast") == ["hogbom", "fft", *built]
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *built, "grid"]
+    assert prewarm.prewarm_kernels("dft=fast") == ["hogbom", "fft", *built, "grid"]
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
-    assert prewarm.prewarm_kernels() == ["hogbom"]
+    assert prewarm.prewarm_kernels() == ["hogbom", "grid"]
     assert prewarm.prewarm_kernels("fft=gpu") == ["fft"]
     assert prewarm.prewarm_kernels({"selection": "fft=gpu"}) == ["fft"]
     with pytest.raises(ValueError, match="kernels='fft=fast', token 'fft=fast'"):

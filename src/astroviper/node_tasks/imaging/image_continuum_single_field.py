@@ -1436,9 +1436,10 @@ def residual_update_continuum_single_field(
         kernel that has it, then ``<kernel>=<impl>`` tokens, such as
         ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
         ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
-        the reference gridder at one thread, whose grids do not change from run
-        to run. A dict holds the string under ``"selection"`` with the options
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``
+        and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run to
+        run. A dict holds the string under ``"selection"`` with the options
         ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
         CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
         of the device memory; a ``gpu`` call that does not fit in it or in the
@@ -2035,9 +2036,10 @@ def grid_imaging_weight_density_continuum_node(
         kernel that has it, then ``<kernel>=<impl>`` tokens, such as
         ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
         ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
-        the reference gridder at one thread, whose grids do not change from run
-        to run. A dict holds the string under ``"selection"`` with the options
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``
+        and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run to
+        run. A dict holds the string under ``"selection"`` with the options
         ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
         CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
         of the device memory; a ``gpu`` call that does not fit in it or in the
@@ -2387,9 +2389,10 @@ def degrid_imaging_weights_continuum_node(
         kernel that has it, then ``<kernel>=<impl>`` tokens, such as
         ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
         ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is
-        the reference gridder at one thread, whose grids do not change from run
-        to run. A dict holds the string under ``"selection"`` with the options
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``
+        and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run to
+        run. A dict holds the string under ``"selection"`` with the options
         ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
         CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
         of the device memory; a ``gpu`` call that does not fit in it or in the

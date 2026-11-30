@@ -1094,9 +1094,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "kernel that has it, then ``<kernel>=<impl>`` tokens, such as\n"
         '``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.\n'
         "``fast`` and ``gpu`` give the reference's results bit for bit except\n"
-        "``dft=fast`` and ``fft=gpu``, which agree to rounding; ``grid=ref1`` is\n"
-        "the reference gridder at one thread, whose grids do not change from run\n"
-        'to run. A dict holds the string under ``"selection"`` with the options\n'
+        "``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``\n"
+        "and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the\n"
+        "reference gridder at one thread, whose grids do not change from run to\n"
+        'run. A dict holds the string under ``"selection"`` with the options\n'
         '``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the\n'
         'CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,\n'
         "of the device memory; a ``gpu`` call that does not fit in it or in the\n"

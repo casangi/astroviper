@@ -77,9 +77,10 @@ BY_DESIGN = (
 
 
 @pytest.mark.parametrize(
-    "path, executed", [("S", True), ("declined", False), ("fast", False)]
+    "path, executed",
+    [("S", True), ("B", True), ("declined", False), ("fast", False)],
 )
-def test_dft_fast_executes_on_path_s_only(path, executed):
+def test_dft_fast_executes_on_paths_s_and_b(path, executed):
     record = {"kernel": "dft", "entry": "dft_predict", "impl": "fast", "path": path}
     record |= {"error": None, "t_start": 15.0}
     selection = {"dft": "fast"}
@@ -113,6 +114,10 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
 
 
 ASP_FILE = "tests/unit/processing_functions/imaging/test_aspclean.py"
+#: A gridder file of the MANIFEST and the entry it lists.
+GRID_FILE = (
+    "tests/unit/processing_functions/imaging/gridders/test_anti_alias_degrid_cpp.py"
+)
 
 
 @pytest.mark.parametrize(
@@ -154,6 +159,22 @@ def test_asp_gpu_files_routed_by_design_need_a_call_that_reached_it(error, satis
 
 
 @pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_grid_gpu_executes_on_path_gpu_only(path, executed):
+    """A routed or declined grid=gpu call ran on the CPU path (grid=fast,
+    ref1 or the reference)."""
+    assert MANIFEST[GRID_FILE] == {"grid": ("anti_alias_degrid",)}
+    record = _record(15.0, impl="gpu", path=path, entry="anti_alias_degrid")
+    record["kernel"] = "grid"
+    selection = {"grid": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    intervals = [(10.0, 20.0, GRID_FILE)]
+    _, missing, _ = summarize([record], selection, selection, intervals, {GRID_FILE})
+    assert (missing == []) is executed
+
+
+@pytest.mark.parametrize(
     "name, executed, foreign",
     [("ref1", True, {}), ("ref", False, {("grid", "ref"): 1})],
 )
@@ -180,14 +201,18 @@ def _dft(path, error=None):
         ([_dft("declined", "RuntimeError")], [BY_DESIGN, DFT_FILE]),
         ([_dft("declined")], [DFT_FILE]),
         ([_dft("S")], [DFT_FILE]),
+        ([_dft("B")], [DFT_FILE]),
     ],
-    ids=["no-call", "raised", "declined", "S"],
+    ids=["no-call", "raised", "declined", "S", "B"],
 )
-def test_files_declined_by_design_need_a_call_that_reached_fast(records, missing):
+def test_files_declined_by_design_need_a_call_that_reached_fast(
+    monkeypatch, records, missing
+):
     """Such a file needs no executed call but one ``dft=fast`` call that did not
     raise, on any path (its calls go through the hook); under ``dft=ref`` it
-    needs an executed call, like every listed file."""
-    assert BY_DESIGN in DECLINED_BY_DESIGN["dft", "fast"]
+    needs an executed call, like every listed file. No file is declined by
+    design now, so the rule is checked on a synthetic entry."""
+    monkeypatch.setitem(DECLINED_BY_DESIGN, ("dft", "fast"), {BY_DESIGN: "synthetic"})
     intervals = [(10.0, 20.0, BY_DESIGN), (30.0, 40.0, DFT_FILE)]
     collected = {BY_DESIGN, DFT_FILE}
     fast, ref = {"dft": "fast"}, {"dft": "ref"}
@@ -195,6 +220,24 @@ def test_files_declined_by_design_need_a_call_that_reached_fast(records, missing
     assert verdict == [f"{p}: dft.dft_predict=fast" for p in missing]
     verdict = summarize([], ref, ref, intervals, collected)[1]
     assert verdict == [f"{p}: dft.dft_predict=ref" for p in (BY_DESIGN, DFT_FILE)]
+
+
+@pytest.mark.parametrize(
+    "path, missing", [("B", []), ("S", []), ("declined", [BY_DESIGN])]
+)
+def test_the_w_term_files_must_execute_dft_fast(monkeypatch, path, missing):
+    """The files whose calls have w != 0 were declined by design until path B;
+    now a ``"B"`` call executes ``dft=fast`` there, and a declined one does
+    not count. ``dft=fast`` has no ``DECLINED_BY_DESIGN`` entry; another
+    kernel's entry (here a synthetic one, for the same file) changes
+    nothing."""
+    assert ("dft", "fast") not in DECLINED_BY_DESIGN
+    monkeypatch.setitem(DECLINED_BY_DESIGN, ("asp", "gpu"), {BY_DESIGN: "synthetic"})
+    fast = {"dft": "fast"}
+    verdict = summarize(
+        [_dft(path)], fast, fast, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
+    )[1]
+    assert verdict == [f"{p}: dft.dft_predict=fast" for p in missing]
 
 
 def test_an_executed_call_in_the_listed_file_passes():
@@ -377,6 +420,12 @@ def test_bare_defaults_are_refused(value):
         # grid=ref1 is not a gpu implementation: no floor
         ("grid=ref1,hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
         ("grid=ref1", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
+        ("grid=gpu", {}, {"gpu_min_size": {"grid": 0}}),
+        (
+            "grid=gpu,hogbom=gpu",
+            {"gpu_min_size": 4096},
+            {"gpu_min_size": {"grid": 4096, "hogbom": 4096}},
+        ),
     ],
 )
 def test_the_session_value(text, options, expected):

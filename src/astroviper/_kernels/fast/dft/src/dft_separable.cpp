@@ -23,9 +23,9 @@
 // take path S, and the generic and AVX2 routines perform the same rounded
 // operations (dft_s_kernels.hpp). The path itself is decided per call, from all
 // of its planes, rows and w: a split can move some samples between path S and
-// the reference, whose results differ at rounding level. The planes are packed
-// and computed one at a time, so the packed weights take 16 bytes x components
-// x kept rows x folded columns of one plane at most.
+// path B or the reference, whose results differ at rounding level. The planes
+// are packed and computed one at a time, so the packed weights take 16 bytes x
+// components x kept rows x folded columns of one plane at most.
 //
 // The phases u l and v m are exact before one rounding of the reduced angle
 // (dft_s_kernels.inc), so path S's error does not grow with the phase, unlike
@@ -40,10 +40,12 @@
 
 #include <cmath>
 #include <complex>
-#include <cstring>
 #include <new>
+#include <optional>
 #include <system_error>
 
+#include "dft_call.hpp"
+#include "dft_exact_w.hpp"
 #include "dft_fast.hpp"
 #include "isa.hpp"
 #include "strict_fp.hpp"
@@ -51,8 +53,6 @@
 namespace dft_fast {
 
 namespace {
-
-constexpr double kSpeedOfLight = 299792458.0;
 
 // Samples per block (one work item), packed rows per band of the GEMM and
 // folded columns per step of its depth, as tuned in the prototype (HL Tau,
@@ -67,20 +67,6 @@ constexpr i64 kDepth = 344;
 // reference at about 70, with scattered sparse models at 2 and 6 threads.
 constexpr double kAlpha = 64.0;
 
-// |u| and |v| below 2^51 turns keep u l and v m (|l|, |m| < 1) in the range
-// where cos_sin_of_turns reduces exactly.
-constexpr double kMaxTurns = 0x1p51;
-
-// A row of the visibilities that the reference predicts (the others are left
-// unchanged by both).
-bool used(const double* uvw) {
-    return std::isfinite(uvw[0]) && std::isfinite(uvw[1]) && std::isfinite(uvw[2]);
-}
-
-i64 round_up(i64 x, i64 step) {
-    return (x + step - 1) / step * step;
-}
-
 i64 greatest_common_divisor(i64 a, i64 b) {
     while (b != 0) {
         const i64 r = a % b;
@@ -89,44 +75,6 @@ i64 greatest_common_divisor(i64 a, i64 b) {
     }
     return a;
 }
-
-// The samples of every model plane (a_time, a_chan) are the used rows of model
-// time a_time times the channels of model channel a_chan; sample s of a plane
-// is row rows[row_start[a_time] + s / n_channels] and channel
-// channels[channel_start[a_chan] + s % n_channels].
-struct Samples {
-    std::vector<i64> row_start, rows;
-    std::vector<i64> channel_start, channels;
-
-    explicit Samples(const Call& call)
-        : row_start(static_cast<std::size_t>(call.m_time + 1), 0),
-          channel_start(static_cast<std::size_t>(call.m_chan + 1), 0) {
-        const i64 n_rows = call.n_time * call.n_baseline;
-        for (i64 row = 0; row < n_rows; ++row) {
-            if (used(call.uvw + 3 * row)) ++row_start[call.time_map[row / call.n_baseline] + 1];
-        }
-        for (i64 c = 0; c < call.n_vis_chan; ++c) ++channel_start[call.frequency_map[c] + 1];
-        for (i64 t = 0; t < call.m_time; ++t) row_start[t + 1] += row_start[t];
-        for (i64 c = 0; c < call.m_chan; ++c) channel_start[c + 1] += channel_start[c];
-        rows.resize(static_cast<std::size_t>(row_start[call.m_time]));
-        channels.resize(static_cast<std::size_t>(channel_start[call.m_chan]));
-        std::vector<i64> next(row_start.begin(), row_start.end() - 1);
-        for (i64 row = 0; row < n_rows; ++row) {
-            if (used(call.uvw + 3 * row)) rows[next[call.time_map[row / call.n_baseline]]++] = row;
-        }
-        next.assign(channel_start.begin(), channel_start.end() - 1);
-        for (i64 c = 0; c < call.n_vis_chan; ++c) channels[next[call.frequency_map[c]]++] = c;
-    }
-
-    i64 n_rows(i64 a_time) const { return row_start[a_time + 1] - row_start[a_time]; }
-    i64 n_channels(i64 a_chan) const { return channel_start[a_chan + 1] - channel_start[a_chan]; }
-};
-
-// A model plane with samples, and its layout.
-struct Plane {
-    i64 a_time, a_chan, n_samples;
-    PlaneLayout layout;
-};
 
 // The sizes of a block of count samples of a plane: the block in whole
 // micro-panels (width), its components and folded columns, and the rows of a
@@ -248,52 +196,41 @@ void compute_block(const Call& call, const Samples& samples, const Plane& plane,
         }
     }
 
-    // The visibilities, written where the reference writes them: the NaN
-    // values are kept, the others overwritten by the double sums narrowed.
-    // vis_data may be misaligned, so its values are read and written as bytes.
-    using VisElement = typename VisT::value_type;
-    constexpr auto kBytes = static_cast<i64>(sizeof(VisT));
-    auto* const vis = static_cast<unsigned char*>(call.vis);
-    for (i64 k = 0; k < count; ++k) {
-        const i64 row = rows[(first + k) / n_channels];
-        const i64 sample = row * call.n_vis_chan + channels[(first + k) % n_channels];
-        for (i64 pol = 0; pol < call.n_pol; ++pol) {
-            unsigned char* out = vis + (sample * call.n_pol + pol) * kBytes;
-            VisT current;
-            std::memcpy(&current, out, sizeof(VisT));
-            if (std::isnan(static_cast<double>(current.real())) ||
-                std::isnan(static_cast<double>(current.imag())))
-                continue;
-            double re = 0.0, im = 0.0;
-            if (n_components > 0) {
-                const PlaneLayout::Correlation& correlation = layout.correlations[pol];
-                if (correlation.re >= 0) {
-                    re = correlation.re_sign * x_re[correlation.re * width + k];
-                    im = correlation.re_sign * x_im[correlation.re * width + k];
-                }
-                if (correlation.im >= 0) {  // i X = -X_im + i X_re
-                    re = re - correlation.im_sign * x_im[correlation.im * width + k];
-                    im = im + correlation.im_sign * x_re[correlation.im * width + k];
-                }
-            }
-            const VisT value(static_cast<VisElement>(re), static_cast<VisElement>(im));
-            std::memcpy(out, &value, sizeof(VisT));
-        }
-    }
+    write_samples<VisT>(call, samples, plane,
+                        n_components > 0 ? layout.correlations.data() : nullptr, x_re, x_im,
+                        width, first, count);
 }
 
-template <typename ModelT, typename VisT>
-Path predict_typed(const Call& call) {
+// The path of a call, decided from its inputs alone and cheapest test first,
+// before anything is written, and what the path computes from: the one
+// decision of the module (predict_typed takes it, and decide returns it).
+struct Decision {
+    Path path = Path::declined;
+    std::vector<double> scale;       // per visibility channel: frequency / c
+    std::optional<Samples> samples;  // once u, v and w are in range
+    std::vector<Plane> planes;       // the model planes with samples, analysed
+};
+
+template <typename ModelT>
+Decision decide_call(const Call& call) {
+    Decision decision;
     const i64 n_rows = call.n_time * call.n_baseline;
-    // The decision, from the inputs alone and cheapest test first; nothing is
-    // written before it ends. (1) Every used row has w == 0 (-0.0 is 0, a
-    // single 5e-324 is not). A call with w != 0 is path B's (WP6).
-    for (i64 row = 0; row < n_rows; ++row) {
+    // (1) Whether some used row has w != 0 (-0.0 is 0, a single 5e-324 is
+    // not): such a call is path B's.
+    bool has_w = false;
+    for (i64 row = 0; row < n_rows && !has_w; ++row) {
         const double* uvw = call.uvw + 3 * row;
-        if (used(uvw) && uvw[2] != 0.0) return Path::declined;
+        has_w = used(uvw) && uvw[2] != 0.0;
     }
-    // (2) u and v in turns, as the reference scales them, finite and in range.
-    std::vector<double> scale(static_cast<std::size_t>(call.n_vis_chan));
+    // (2) u, v and w in turns, as the reference scales them, finite and in
+    // range, for both paths: path S's phases need |u|, |v| < kMaxTurns, and
+    // path B, which performs the reference's operations at any finite turns,
+    // keeps the same rule for w, so that a call has one range on every path;
+    // and no sample whose phases the reference reduces from 2^51 turns on
+    // (|u| + |v| + |w| >= kLargePhases, its large_phases), whose bits neither
+    // path gives.
+    std::vector<double>& scale = decision.scale;
+    scale.resize(static_cast<std::size_t>(call.n_vis_chan));
     for (i64 c = 0; c < call.n_vis_chan; ++c) scale[c] = call.frequency[c] / kSpeedOfLight;
     for (i64 row = 0; row < n_rows; ++row) {
         const double* uvw = call.uvw + 3 * row;
@@ -301,15 +238,18 @@ Path predict_typed(const Call& call) {
         for (i64 c = 0; c < call.n_vis_chan; ++c) {
             const double u = uvw[0] * scale[c];
             const double v = uvw[1] * scale[c];
-            if (!(std::abs(u) < kMaxTurns && std::abs(v) < kMaxTurns)) return Path::declined;
+            const double w = uvw[2] * scale[c];
+            if (!(std::abs(u) < kMaxTurns && std::abs(v) < kMaxTurns && std::abs(w) < kMaxTurns))
+                return decision;
+            if (!(std::abs(u) + std::abs(v) + std::abs(w) < kLargePhases)) return decision;
         }
     }
     // (3) Every referenced value of the planes with samples finite and bounded,
-    // and (4) the cost rule over the call's samples.
+    // and path S's cost over the call's samples.
     const auto* model = static_cast<const ModelT*>(call.model);
     const i64 plane_size = call.m_pol * call.n_l * call.n_m;
-    const Samples samples(call);
-    std::vector<Plane> planes;
+    const Samples& samples = decision.samples.emplace(call);
+    std::vector<Plane>& planes = decision.planes;
     double cost = 0.0, reference_cost = 0.0;
     for (i64 a_time = 0; a_time < call.m_time; ++a_time) {
         for (i64 a_chan = 0; a_chan < call.m_chan; ++a_chan) {
@@ -319,7 +259,7 @@ Path predict_typed(const Call& call) {
             const ModelT* values = model + (a_time * call.m_chan + a_chan) * plane_size;
             if (!analyse_plane(values, call.n_l, call.n_m, call.pol_map, call.n_pol, call.m,
                                call.threads, plane.layout))
-                return Path::declined;
+                return decision;
             const PlaneLayout& layout = plane.layout;
             const auto samples_of_plane = static_cast<double>(n_samples);
             cost += samples_of_plane * static_cast<double>(layout.components.size()) *
@@ -328,9 +268,27 @@ Path predict_typed(const Call& call) {
             planes.push_back(std::move(plane));
         }
     }
-    if (!(cost <= kAlpha * reference_cost)) return Path::declined;
-    const i64 n_values = n_rows * call.n_vis_chan * call.n_pol;
-    if (n_values == 0) return Path::separable;  // nothing to write
+    // (4) A call with w != 0 takes path B; (5) one at w = 0 takes path S where
+    // the cost rule holds, (6) and path B otherwise (D-B2), whose engine R
+    // gives the reference's bits, those of the decline it replaces.
+    decision.path = has_w || !(cost <= kAlpha * reference_cost) ? Path::exact_w : Path::separable;
+    return decision;
+}
+
+template <typename ModelT, typename VisT>
+Path predict_typed(const Call& call) {
+    const Decision decision = decide_call<ModelT>(call);
+    const i64 n_values = call.n_time * call.n_baseline * call.n_vis_chan * call.n_pol;
+    if (decision.path == Path::declined || n_values == 0) return decision.path;  // no write
+    const Samples& samples = *decision.samples;
+    const std::vector<Plane>& planes = decision.planes;
+    const std::vector<double>& scale = decision.scale;
+    if (decision.path == Path::exact_w) {
+        predict_exact_w<ModelT, VisT>(call, samples, planes, scale.data());
+        return Path::exact_w;
+    }
+    const auto* model = static_cast<const ModelT*>(call.model);
+    const i64 plane_size = call.m_pol * call.n_l * call.n_m;
 
     // Path S, one plane at a time: pack its weights (one item per kept row),
     // then compute its blocks of samples, each writing its samples of
@@ -379,16 +337,31 @@ Path predict_model(const Call& call) {
                                                 : predict_typed<ModelT, std::complex<float>>(call);
 }
 
+// The decision of predict_typed, with the engine of each plane with samples:
+// all of path S's planes are S's, and all of path B's are engine R's.
+template <typename ModelT>
+Route decide_model(const Call& call) {
+    const Decision decision = decide_call<ModelT>(call);
+    Route route{decision.path, {}};
+    if (decision.path == Path::declined) return route;
+    route.engines.assign(static_cast<std::size_t>(call.m_time * call.m_chan), Engine::none);
+    const Engine engine = decision.path == Path::exact_w ? Engine::R : Engine::S;
+    for (const Plane& plane : decision.planes)
+        route.engines[static_cast<std::size_t>(plane.a_time * call.m_chan + plane.a_chan)] = engine;
+    return route;
+}
+
 }  // namespace
 
 Path predict(const Call& call) {
     // A call that cannot allocate its buffers (std::bad_alloc) or start a
-    // thread (std::system_error) declines: both can happen only before path
-    // S's first write, so vis_data is untouched, and the reference then runs
-    // and succeeds or fails on its own terms. Nothing else is expected to
-    // throw (every size comes from an existing array); anything else would be
-    // a bug, and it propagates (the switch's trace records it) instead of
-    // being hidden by a decline.
+    // thread (std::system_error) declines: both can happen only before the
+    // first write of path S or B, so vis_data is untouched, and the reference
+    // then runs and succeeds or fails on its own terms. Nothing else is
+    // expected to throw (every size comes from an existing array); anything
+    // else would be a bug (such as path B's std::logic_error, also thrown
+    // before any write), and it propagates (the switch's trace records it)
+    // instead of being hidden by a decline.
     try {
         switch (call.model_type) {
             case Element::float32:
@@ -406,6 +379,28 @@ Path predict(const Call& call) {
         return Path::declined;
     }
     return Path::declined;
+}
+
+Route decide(const Call& call) {
+    // As predict: a decision that cannot allocate (std::bad_alloc) or start
+    // the threads of analyse_plane (std::system_error) declines.
+    try {
+        switch (call.model_type) {
+            case Element::float32:
+                return decide_model<float>(call);
+            case Element::float64:
+                return decide_model<double>(call);
+            case Element::complex64:
+                return decide_model<std::complex<float>>(call);
+            case Element::complex128:
+                return decide_model<std::complex<double>>(call);
+        }
+    } catch (const std::bad_alloc&) {
+        return Route{};
+    } catch (const std::system_error&) {
+        return Route{};
+    }
+    return Route{};
 }
 
 const Kernels& kernels(astroviper::fast::Isa isa) {

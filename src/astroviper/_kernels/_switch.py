@@ -74,6 +74,8 @@ _REGISTRY = {
     },
     "grid": {
         "ref": f"{_IMAGING}.gridders.anti_alias_grid_cpp._anti_alias_grid_ext",
+        "fast": "astroviper._kernels.fast.grid",
+        "gpu": "astroviper._kernels.gpu.grid",
         "ref1": "astroviper._kernels.fast.grid_ref1",
     },
     "weights": {
@@ -88,6 +90,7 @@ GPU_MIN_SIZE_UNITS = {
     "hogbom": "pixels a plane searches",
     "fft": "pixels per plane",
     "asp": "pixels per plane",
+    "grid": "stencil updates",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")

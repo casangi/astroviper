@@ -9,15 +9,16 @@ cache, ``CUPY_CACHE_DIR``) of the GPU implementations that it selects (when
 it selects none, every one whose module is available, :func:`prewarm_kernels`)
 and runs them once, within its ``gpu_memory_limit``: each Hogbom entry for
 each image dtype, on a small cube, each FFT entry for each complex dtype, on
-small planes of even and odd sizes (which loads cuFFT), and Asp's
-``clean_cube`` for each image dtype, on a two-plane cube of 64 x 64 that
-cleans in one long Hogbom run on the device (its floor at 0), then prints the
+small planes of even and odd sizes (which loads cuFFT), Asp's ``clean_cube``
+for each image dtype, on a two-plane cube of 64 x 64 that cleans in one long
+Hogbom run on the device (its floor at 0), and each gridder entry in each
+production signature, on a small grid (``grid._prewarm_calls``), then prints the
 timings as one JSON line. Without ``--kernels`` every available GPU
 implementation is prewarmed, with no memory limit but CuPy's. Exits with
 status 1 and the reason on standard error when the GPU cannot run them (an
 invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, asp=gpu's host
-module not built, a compile error, a failed self-test, a plane that does not
-fit in the device memory that is free and allowed).
+module not built, a compile error, a failed self-test, a plane or a gridder
+call that does not fit in the device memory that is free and allowed).
 :func:`prewarm` does the same in the calling process, which then pays none of it at its first
 call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``
 with ``--preload-argv --kernels KERNELS``, or Dask's configuration keys
@@ -40,13 +41,13 @@ from astroviper._kernels._switch import (
     memory_limit,
     parse_kernels,
 )
-from astroviper._kernels.gpu import _runtime, aspclean, fft, hogbom
+from astroviper._kernels.gpu import _runtime, aspclean, fft, grid, hogbom
 
 #: The GPU implementation of each kernel that has one. Each imports with
 #: neither CuPy nor a fast module; one that needs a compiled extension says
-#: whether it is there with ``available()`` (hogbom's and fft's need none;
-#: asp's needs ``_aspclean_dev_ext``).
-MODULES = {"hogbom": hogbom, "fft": fft, "asp": aspclean}
+#: whether it is there with ``available()`` (hogbom's, fft's and grid's need
+#: none: grid=gpu runs without grid=fast; asp's needs ``_aspclean_dev_ext``).
+MODULES = {"hogbom": hogbom, "fft": fft, "asp": aspclean, "grid": grid}
 
 
 def prewarm_kernels(kernels=None):
@@ -155,6 +156,15 @@ def prewarm(kernels=None):
         for dtype in (np.float32, np.float64):
             # RuntimeError unless on the GPU
             aspclean._prewarm(_asp_cube(dtype), limit=limit)
+    if "grid" in kernels:
+        for call in grid._prewarm_calls():
+            # at a floor of 0, whatever the kernels value sets
+            path, reason = grid._run(call, 0, limit)
+            if (path, reason) != (grid.GPU, None):
+                raise RuntimeError(
+                    f"grid=gpu: the GPU did not run the prewarm's {call.entry} "
+                    f"call ({path}: {reason})"
+                )
     t2 = time.perf_counter()
     return {
         "kernels": kernels,
