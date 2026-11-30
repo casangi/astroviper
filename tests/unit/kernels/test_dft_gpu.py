@@ -1,7 +1,8 @@
 """Tests of ``dft=gpu`` (``astroviper._kernels.gpu.dft``).
 
 The module is reached through ``gpu.bind("dft_predict", ...)`` and its entry
-only. The reference is the extension ``_direct_fourier_transform_ext`` (never
+only (the kernel switch's rows of ``dft=gpu``: ``test_switch`` and
+``test_no_cupy_import``; its Dask workers: ``test_dft_gpu_dask``). The reference is the extension ``_direct_fourier_transform_ext`` (never
 the shim), and ``dft=fast``'s bytes are those of
 ``astroviper._kernels.fast.dft.dft_predict``. The calls are the builders of
 ``test_dft_fast`` (``fc``), used read only. Results are compared as bytes, of
@@ -14,20 +15,25 @@ Tests 1-10 check the host side without a device: the GPU route,
 the device path (``cuda/dft_direct.cu`` after the preludes ``exact_fp.cuh``
 and ``dft_phasor.cuh``); they skip without CuPy or a device (the PTX audit
 without NVRTC). Their calls go through ``bind("dft_predict", gpu_min_size=0,
-gpu_memory_limit=6442450944)``.
+gpu_memory_limit=6442450944, _cpu_isa=<the session's --kernels-isa>)``.
 
 1. Options. Each invalid value of each option raises its exception type and
-   message from ``bind`` (``_variant``'s: test 40). The default bind is the
-   module's entry; any other is a wrapper of it.
-2. ``_cpu_isa="generic"``. In an AVX2 process it raises the interim
-   ``ValueError``. In a generic process (G5's generic session) the call binds,
-   and its CPU routes give ``dft=fast``'s bytes.
+   message from ``bind`` (the two GPU options' those of ``_runtime.bind_options``;
+   ``_variant``'s: test 40). The default bind is the module's entry; any other
+   is a wrapper of it.
+2. ``_cpu_isa``, in process at ``"best"`` and ``"generic"``: it is the ``isa``
+   of every call of the fast extension (a spy that requires the keyword) on
+   the routes S, floor, declined, routed and GPU, whose bytes are
+   ``dft=fast``'s; a keyword ``isa`` of the call reaches no extension call
+   (the reference runs it). The device tests' entries take the session's
+   ``--kernels-isa`` (``conftest.OPTIONS``).
 3. The mirror of the fast binding. On every case of ``fc.DECIDE_CASES``, by
    position and by name, ``_bind`` takes the call exactly when ``decide()``
-   does not decline it. The exceptions are five value-level declines, which
-   ``_domain`` declines (``"values"`` or ``"range"``). Each case's reason is
-   pinned, nothing is written, and a ``vis_data`` that overlaps the model gives
-   ``"overlap"``.
+   does not decline it. The exceptions are seven value-level declines, which
+   ``_domain`` declines (``"values"`` or ``"range"``; the range is the
+   reference's ``large_phases``, which decide() declines since main #480).
+   Each case's reason is pinned, nothing is written, and a ``vis_data`` that
+   overlaps the model gives ``"overlap"``.
 4. Routes, on every case of ``fc.DECIDE_CASES`` at each CPU ISA with
    ``gpu_min_size=0``. S goes to ``gpu_s`` (the recorder of ``_on_gpu_s``,
    once, with decide()'s S planes; an empty S call is ``"routed"``,
@@ -59,8 +65,8 @@ gpu_memory_limit=6442450944)``.
    call bound for the GPU (``samples_written`` 0, the note), which writes
    nothing (GD4 §4.7).
 9. The trace line of each path (S routed by the fill rule, the B of a stub's
-   engine O, declined, and routed by floor, fill, empty, range, chains and
-   types) through
+   engine O, declined, routed by floor, fill, empty, chains and types, and,
+   without the fast extension, declined by range) through
    ``_switch._call_traced``.
 10. No environment read in the new files (``cuda/dft_direct.cu`` and
     ``test_dft_gpu_dask.py`` among them).
@@ -73,7 +79,8 @@ gpu_memory_limit=6442450944)``.
     prelude's, no shared memory or atomics, no constants of its own but the
     literals of its copy of the prelude's cos/sin, test 37), and its
     operations are the reference's in its order, pinned against the
-    reference's lines, as are the host's scaling, pixel list and write.
+    reference's lines, as are the host's scaling, pixel list and write, and
+    the "range" route's bound, the reference's ``large_phases`` (main #480).
 13. The PTX of every instance that the "auto" variant can choose (1-4
     chains, real or complex, G1 or G2, W0 or not, the EMU masks 0, 3 and 15:
     96) and of the test kernels of tests 11 and 36 passes the audit at
@@ -112,7 +119,8 @@ gpu_memory_limit=6442450944)``.
 23. ``prewarm_call()`` compiles its four instances (eight on a device whose
     FP64 rate is at most 1/32 of its FP32 rate: G2 with the masks 3 and 15,
     which the "auto" rule can choose there), all of them audited, and writes
-    only its own arrays.
+    only its own arrays; within a ``limit`` that its call does not fit it
+    raises ``RuntimeError``.
 
 Tests 24-35 check the CPU+GPU sharing of engine-R calls (INTEGRATION P1),
 the errors (GD4 §4.7), the fit route and the memory bounds (GD4 §8) and the
@@ -194,8 +202,8 @@ EMU masks, and the "auto" variant's choice by the device's FP64 rate.
 Tests from 41 on (review round 1):
 
 41. A text test: every call of the fast extension's ``decide`` or
-    ``dft_predict`` (five) has a ``# params:`` mark naming ``isa=`` above it
-    and the call's options in scope.
+    ``dft_predict`` (five) passes ``isa=`` the call's ``_cpu_isa``
+    (``options.cpu_isa``).
 42. Test 12's pins are each inside the body of the function that runs them,
     and a change of one inside its function is seen whatever copies the rest
     of the file holds.
@@ -220,6 +228,15 @@ Tests from 41 on (review round 1):
     sample x a kept pixel of its plane: the rates' unit), not samples x
     n_l n_m: a half-empty call is "short" where n_l n_m would share it, and
     an unshared call's wall measures its kept terms' rate.
+
+Tests from 48 on (the conversion to the kernels parameter):
+
+48. A forced share's ``decide`` and ``dft_predict`` take the call's
+    ``_cpu_isa`` as their ``isa`` (test 2's spy), at both values.
+49. ``Device.reclaim`` (the GPU kernels' cache-release path) frees the kept
+    pinned upload buffers (this module's ``_runtime.register_cache`` entry,
+    which reports no device memory freed); the next call allocates them
+    again, with the same bytes.
 """
 
 import ast
@@ -249,6 +266,7 @@ from astroviper._kernels.gpu import dft as gpu
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_dft_fast as fc
 from tests.unit.kernels import test_dft_phasor as phasor_tests
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
@@ -321,8 +339,10 @@ REFERENCE_SOURCE = (
 #: pool limit in the gates' sessions).
 LIMIT = 6442450944
 
-#: The CPU ISAs of the routes this process can run (``_cpu_isa``).
-CPU_ISAS = ("best", "generic") if ext.ISA == "generic" else ("best",)
+#: The ``_cpu_isa`` of the device tests' entries (the session's ``--kernels-isa``),
+#: and the two that the routes are tested at in process.
+ISA = OPTIONS["isa"]
+CPU_ISAS = ("best", "generic")
 #: The route of a call that the recorder ran (nothing reported).
 ON_GPU = "gpu"
 
@@ -352,15 +372,21 @@ BIND_REASONS = {
     "declined-positional_and_keyword": "arguments",
 }
 #: The cases that the mirror takes and ``_domain`` declines, with its reason:
-#: the value-level declines of decide(), and one that decide() takes (B).
+#: the value-level declines of decide(), among them (main #480, L3's choice) the
+#: samples whose (|u| + |v|) + |w| reaches 2^50 turns, the reference's
+#: large_phases, which decide() declines too.
 DOMAIN_REASONS = {
     "declined-nan_model_in_a_late_plane": "values",
     "declined-infinite_scaled_u": "range",
     "routing-scaled_w_2^51": "range",
+    "routing-scaled_w_below_2^51": "range",
+    "routing-scaled_uvw_sum_2^50": "range",
     "routing-nan_frequency": "range",
     "routing-nan_referenced_model_value": "values",
 }
-OUTSIDE_THE_DOMAIN = {"routing-scaled_w_below_2^51": "range"}
+#: The cases that decide() takes (B) and ``_domain`` declines: none, since the
+#: fast extension declines every sample of the "range" route (main #480).
+OUTSIDE_THE_DOMAIN = {}
 #: The calls with nothing to compute (no sample, pixel or polarization).
 EMPTY_CALLS = {
     "routing-no_channels_with_w",
@@ -557,17 +583,17 @@ EXTRA = {  # name: (factory of (args, kwargs), the route at gpu_min_size=0)
         (
             {"gpu_min_size": -1},
             ValueError,
-            "gpu_min_size=-1: expected a term count >= 0",
+            "gpu_min_size=-1: expected an integer >= 0",
         ),
         (
             {"gpu_min_size": True},
             TypeError,
-            "gpu_min_size=True: expected a term count >= 0, not bool",
+            "gpu_min_size=True: expected an integer >= 0, not bool",
         ),
         (
             {"gpu_min_size": 1.5},
             TypeError,
-            "gpu_min_size=1.5: expected a term count >= 0, not float",
+            "gpu_min_size=1.5: expected an integer >= 0, not float",
         ),
     ]
     + [
@@ -669,38 +695,88 @@ def test_bind_names_its_entry_and_wraps_it():
 
 
 # ---------------------------------------------------------------------------------------------- 2. _cpu_isa
-@pytest.mark.parametrize("process", ("avx2", "generic"))
-def test_cpu_isa_generic(process, reports, recorder):
-    if (ext.ISA == "generic") != (process == "generic"):
-        pytest.skip(f"a {process} process; this one's dft=fast ISA is {ext.ISA!r}")
-    if process == "avx2":
-        with pytest.raises(ValueError) as e:
-            gpu.bind("dft_predict", _cpu_isa="generic")
-        assert type(e.value) is ValueError
-        assert str(e.value) == (
-            "_cpu_isa='generic': this build's dft=fast selects its instruction set "
-            f"at its import ({ext.ISA!r} here); per call it is selected with the "
-            "kernels parameter"
-        )
-        return
-    routes = {
-        "S-invariance": ({"gpu_min_size": 0}, ON_GPU),
-        "routing-scaled_w_below_2^51": (
-            {"gpu_min_size": 0},
-            ("routed", {"reason": "range", "cpu_path": "B"}),
-        ),
-        "B-planes_and_maps": ({}, ("routed", {"reason": "floor", "cpu_path": "B"})),
-        "declined-pol_map_out_of_range": (
-            {"gpu_min_size": 0},
-            ("declined", {"reason": "maps"}),
-        ),
-    }
-    for name, (options, expected) in routes.items():
-        make = fc.DECIDE_CASES[name][0]
-        bound = gpu.bind("dft_predict", _cpu_isa="generic", **options)
-        route, outcome = _routed(bound, make, reports, recorder)
-        assert route == expected, name
-        _check_bytes(route, outcome, make)
+def _isa_spy(calls):
+    """The fast extension, its ``decide`` and ``dft_predict`` recording the
+    ``isa`` that each call gives them (a keyword without a default here, so
+    that a call without one raises); path S's private entries passed on."""
+
+    def decide(*args, isa, **kwargs):
+        calls.append(("decide", isa))
+        return ext.decide(*args, isa=isa, **kwargs)
+
+    def dft_predict(*args, isa, **kwargs):
+        calls.append(("dft_predict", isa))
+        return ext.dft_predict(*args, isa=isa, **kwargs)
+
+    return types.SimpleNamespace(
+        DECLINED=ext.DECLINED,
+        ISA=ext.ISA,
+        dft_predict=dft_predict,
+        decide=decide,
+        _analyse=ext._analyse,
+        _pack=ext._pack,
+    )
+
+
+#: name: (factory, bind options, route, the calls of the extension in order)
+ISA_ROUTES = {
+    "S": (  # gpu_s (the recorder)
+        fc.DECIDE_CASES["S-invariance"][0],
+        {"gpu_min_size": 0},
+        ON_GPU,
+        ("decide",),
+    ),
+    "floor": (  # below the default floor by its shape: no decide
+        fc.DECIDE_CASES["B-planes_and_maps"][0],
+        {},
+        ("routed", {"reason": "floor", "cpu_path": "B"}),
+        ("dft_predict",),
+    ),
+    "declined": (
+        fc.DECIDE_CASES["declined-pol_map_out_of_range"][0],
+        {"gpu_min_size": 0},
+        ("declined", {"reason": "maps"}),
+        ("decide",),
+    ),
+    "chains": (
+        EXTRA["five_chains"][0],
+        {"gpu_min_size": 0},
+        ("routed", {"reason": "chains", "cpu_path": "B"}),
+        ("decide", "dft_predict"),
+    ),
+    "gpu": (
+        fc.DECIDE_CASES["B-planes_and_maps"][0],
+        {"gpu_min_size": 0},
+        ON_GPU,
+        ("decide",),
+    ),
+    "keyword_isa": (
+        EXTRA["keyword_isa"][0],
+        {"gpu_min_size": 0},
+        ("declined", {"reason": "arguments"}),
+        (),
+    ),
+}
+
+
+@pytest.mark.parametrize("cpu_isa", CPU_ISAS)
+@pytest.mark.parametrize("name", ISA_ROUTES)
+def test_cpu_isa_reaches_every_call_of_the_fast_extension(
+    name, cpu_isa, monkeypatch, reports, recorder
+):
+    """``_cpu_isa`` is the ``isa`` of each call of the fast extension (the
+    call's decision and its CPU route), in process at both values, and the
+    bytes are ``dft=fast``'s. A keyword ``isa`` of the call itself (not a
+    parameter of the reference) reaches no call of the extension: the
+    reference runs it, as for ``dft=fast``. (The share's calls: test 48.)"""
+    make, options, expected, entries = ISA_ROUTES[name]
+    calls = []
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: _isa_spy(calls))
+    bound = gpu.bind("dft_predict", _cpu_isa=cpu_isa, **options)
+    route, outcome = _routed(bound, make, reports, recorder)
+    assert route == expected
+    assert calls == [(entry, cpu_isa) for entry in entries]
+    _check_bytes(route, outcome, make)
 
 
 # ---------------------------------------------------------------------------------------------- 3. the mirror
@@ -1191,6 +1267,8 @@ def test_without_cupy(run_python):
 
 
 # ---------------------------------------------------------------------------------------------- 9. trace
+#: The stub decide of a case run without the fast extension (reference-bytes mode).
+NO_FAST = object()
 TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
     "S": (
         fc.DECIDE_CASES["S-invariance"][0],
@@ -1223,11 +1301,11 @@ TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
         None,
         ("routed", "empty", "B"),
     ),
-    "range": (
+    "range": (  # without the fast extension only: it declines such calls (main #480)
         fc.DECIDE_CASES["routing-scaled_w_below_2^51"][0],
         {"gpu_min_size": 0},
-        None,
-        ("routed", "range", "B"),
+        NO_FAST,
+        ("declined", "range", None),
     ),
     "chains": (
         EXTRA["five_chains"][0],
@@ -1247,7 +1325,9 @@ TRACE = {  # name: (factory, options, stub decide, (path, reason, cpu_path))
 @pytest.mark.parametrize("name", TRACE)
 def test_the_trace(monkeypatch, tmp_path, recorder, name):
     make, options, decide, expected = TRACE[name]
-    if decide is not None:
+    if decide is NO_FAST:
+        monkeypatch.setattr(gpu, "_fast_ext", lambda: None)
+    elif decide is not None:
         monkeypatch.setattr(gpu, "_fast_ext", lambda: _fast_with(decide))
     args, kwargs = make()
     target = gpu.bind("dft_predict", **options)
@@ -1287,16 +1367,13 @@ def test_no_environment_read_in_the_new_files():
             assert name not in text, (path.name, name)
 
 
-# ---------------------------------------------------------------------------------------------- 41. the isa at the merge
-def test_every_cpu_route_can_take_the_isa():
+# ---------------------------------------------------------------------------------------------- 41. the isa of every call
+def test_every_call_of_the_fast_extension_passes_the_isa():
     """Every call of the fast extension's ``decide`` or ``dft_predict`` (the
-    decision, the CPU routes and the share) carries a ``# params:`` mark on
-    the line above it and runs where the call's options are in scope (a
-    parameter ``options``, or a method of a class whose ``__init__`` takes
-    them), so that the merge passes ``isa=options.cpu_isa`` to each (WAVE2
-    §1.5 #4): five sites."""
+    decision, the CPU routes and the share: five sites) passes the call's
+    ``_cpu_isa`` as its ``isa`` (``options.cpu_isa``, a parameter
+    ``options`` or a method of a class whose ``__init__`` takes them)."""
     source = inspect.getsource(gpu)
-    lines = source.splitlines()
     tree = ast.parse(source)
     takes_options = {
         node.name
@@ -1326,8 +1403,8 @@ def test_every_cpu_route_can_take_the_isa():
             ):
                 continue
             sites.append((function.name, node.func.attr))
-            assert "# params:" in lines[node.lineno - 2], (function.name, node.lineno)
-            assert "isa=" in lines[node.lineno - 2], (function.name, node.lineno)
+            isa = [ast.unparse(k.value) for k in node.keywords if k.arg == "isa"]
+            assert isa in (["options.cpu_isa"], ["self.options.cpu_isa"]), function.name
             parameters = {a.arg for a in function.args.args}
             assert (
                 "options" in parameters or owner.get(id(function)) in takes_options
@@ -1351,11 +1428,11 @@ def device():
 
 
 def _on_device(**options):
-    """The entry bound as the device tests call it: ``gpu_min_size=0`` and
-    the tests' device memory limit, with ``options``."""
-    return gpu.bind(
-        "dft_predict", **({"gpu_min_size": 0, "gpu_memory_limit": LIMIT} | options)
-    )
+    """The entry bound as the device tests call it: ``gpu_min_size=0``, the
+    tests' device memory limit and the session's ``_cpu_isa``, with
+    ``options``."""
+    defaults = {"gpu_min_size": 0, "gpu_memory_limit": LIMIT, "_cpu_isa": ISA}
+    return gpu.bind("dft_predict", **(defaults | options))
 
 
 @pytest.fixture
@@ -1511,15 +1588,15 @@ ORDER = {
         (
             (
                 "block_cos_sin",
-                "const double turns = u * l_block[j] + v * m_block[j] + w * "
-                "n_minus_one_block[j];",
+                "const double turns = u * astroviper::scalar_load(l_block, j) + v * "
+                "astroviper::scalar_load(m_block, j) + w * astroviper::scalar_load(n_minus_one_block, j);",
             ),
         ),
         (("turns_at", "return add(add(mul(u, l), mul(v, m)), mul(w, n_minus_one));"),),
         (),
     ),
     "cos_sin": (
-        (("block_cos_sin", "cos_sin_of_turns(turns, c, s);"),),
+        (("block_cos_sin", "cos_sin_of_turns<AnyTurns>(turns, c, s);"),),
         (
             ("cos_sin_x", "if (EMU == 0) dft_phasor::cos_sin<VAR>(t, c, s);"),
             (
@@ -1535,8 +1612,10 @@ ORDER = {
         (
             (
                 "sum_pixels",
-                "re[p] += model_re * cos_block[j] - model_im * sin_block[j];\n"
-                "            im[p] += model_re * sin_block[j] + model_im * cos_block[j];",
+                "re[p] += model_re * astroviper::scalar_load(cos_block, j) - model_im * "
+                "astroviper::scalar_load(sin_block, j);\n"
+                "            im[p] += model_re * astroviper::scalar_load(sin_block, j) + model_im * "
+                "astroviper::scalar_load(cos_block, j);",
             ),
         ),
         (
@@ -1589,17 +1668,32 @@ ORDER = {
         ),
     ),
     "model_over_n": (
-        (("dft_predict", "model_over_n[(q * m_pol + a_pol) * 2 + 0] = re / n;"),),
+        (
+            (
+                "dft_predict",
+                "astroviper::scalar_store(model_over_n, (q * m_pol + a_pol) * 2 + 0, re / n);",
+            ),
+        ),
         (),
         (("_pack_band", "np.divide(x.real.astype(np.float64), n, out=val[:, h, 0])"),),
     ),
     "scale": (
-        (("dft_predict", "scale[c] = frequency_coord[c] / kSpeedOfLight;"),),
+        (
+            (
+                "dft_predict",
+                "scale[c] = astroviper::scalar_load(frequency_coord, c) / kSpeedOfLight;",
+            ),
+        ),
         (),
         (("_scaled", "scale = np.divide(call.frequency[chans], _SPEED_OF_LIGHT)"),),
     ),
     "uvw": (
-        (("dft_predict", "const double u = uvw_b[0] * scale[c];"),),
+        (
+            (
+                "dft_predict",
+                "const double u = astroviper::scalar_load(uvw_b, 0) * scale[c];",
+            ),
+        ),
         (),
         (("_scaled", "np.multiply(uvw[:, None, :], scale[None, :, None])"),),
     ),
@@ -1610,7 +1704,8 @@ ORDER = {
                 "if (std::isnan(static_cast<double>(current.real())) ||\n"
                 "                        std::isnan(static_cast<double>(current.imag())))\n"
                 "                        continue;\n"
-                "                    out[p] = VisT(static_cast<VisElement>(sum_re[p]),",
+                "                    astroviper::scalar_store(out, p, "
+                "VisT(static_cast<VisElement>(astroviper::scalar_load(sum_re, p)),",
             ),
         ),
         (),
@@ -1618,6 +1713,28 @@ ORDER = {
             ("_write", "keep = ~(np.isnan(current.real) | np.isnan(current.imag))"),
             ("_write", "value.real = sums[:, h, 0].astype(real)"),
             ("_write", "vis[rows[keep], chans[keep], p] = value[keep]"),
+        ),
+    ),
+    "range": (
+        (
+            (
+                "large_phases",
+                "return !(std::abs(u) + std::abs(v) + std::abs(w) < kTwoTo50);",
+            ),
+            ("dft_predict", "const bool large = large_phases(u, v, w);"),
+            (
+                "dft_predict",
+                "if (large) {\n                        block_cos_sin<true>(u, v, w, ",
+            ),
+            (
+                "dft_predict",
+                "} else {\n                        block_cos_sin<false>(u, v, w, ",
+            ),
+        ),
+        (),
+        (
+            ("_in_range", "turns = (part[:, 0] + part[:, 1]) + part[:, 2]"),
+            ("_in_range", "if not np.all(turns < _RANGE):  # NaN fails too"),
         ),
     ),
 }
@@ -1678,6 +1795,19 @@ def test_each_order_pin_sees_only_its_function(step):
                 b if name == f else s(name)
             )
             assert (side, function, text) in _order_missing(step, mutated)
+
+
+def test_the_range_is_the_references_large_phases():
+    """The bound of the "range" route is the reference's ``large_phases``
+    (main #480): 2^50 turns on (|u| + |v|) + |w| (the ORDER step "range"
+    pins the sums), so that every sample the GPU computes is one whose phases
+    the reference reduces with ``round_to_integer``
+    (``block_cos_sin<false>``), as the GPU's G1 and G2 do below 2^51 turns."""
+    if not REFERENCE_SOURCE.is_file():
+        pytest.skip(f"no reference source at {REFERENCE_SOURCE}")
+    code = _code(REFERENCE_SOURCE.read_text(encoding="utf-8"))
+    assert code.count("constexpr double kTwoTo50 = 1125899906842624.0;") == 1
+    assert gpu._RANGE == 1125899906842624.0 == 2.0**50
 
 
 # ---------------------------------------------------------------------------------------------- 13. PTX audit
@@ -2304,6 +2434,12 @@ def test_prewarm_call(device, monkeypatch, reports):
     ]
     compiled = {e for key in device._modules if key[0] == "dft_direct" for e in key[1]}
     assert set(expected) <= compiled <= set(_audited())
+    # within the prewarm's gpu_memory_limit: a call that does not fit fails the prewarm
+    with pytest.raises(RuntimeError) as raised:
+        gpu.prewarm_call(limit=("bytes", 4096))
+    assert str(raised.value) == (
+        "dft=gpu: the prewarm's call at 'g1,emu0' did not run on the GPU (fit)"
+    )
     # its writes: two planes into each of its vis_data (two a variant), all of them
     targets = list({id(w.base): w.base for w in writes}.values())
     assert len(writes) == 4 * len(variants) and len(targets) == 2 * len(variants)
@@ -3042,8 +3178,13 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
 
     monkeypatch.setattr(device, "reclaim", spy)
     if after == "fits":  # nothing available at first, then a terabyte
-        available = iter([(0, 0), (1 << 40, 0)])
-        monkeypatch.setattr(gpu, "_available", lambda device, limit: next(available))
+        available, limits = iter([(0, None), (1 << 40, None)]), []
+
+        def given(limit=None):
+            limits.append(limit)
+            return next(available)
+
+        monkeypatch.setattr(device, "available", given)
     else:
         monkeypatch.setattr(gpu, "_footprint", lambda *args: (1 << 62, 1, 1))
     make = fc._given(fc.B_CASES["planes_and_maps"])
@@ -3051,6 +3192,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
     assert reclaimed == [True]
     if after == "fits":
         assert path == "gpu" and fields["device_bytes"] > 0
+        assert limits == [("bytes", LIMIT)] * 2  # the call's gpu_memory_limit
     else:
         assert (path, fields) == ("routed", {"reason": "fit", "cpu_path": "B"})
     _check_same(got, fc._outcome(fastdft.dft_predict, make))
@@ -3418,7 +3560,9 @@ def test_the_emu_cos_sin_is_the_preludes_line_for_line(routine):
     )
     assert f"{head} {name}(" in code
     names = set(re.findall(r"\bk[A-Z]\w*", copy)) | {"mulx"}
-    names |= {n for n in ("round_to_integer", "cos_sin_g1") if f"{n}(" in copy}
+    names |= {
+        n for n in ("round_to_integer", "reduce_turns", "cos_sin_g1") if f"{n}(" in copy
+    }
     for used in names:
         assert f"using dft_phasor::{used};" in code, used
     assert (
@@ -3567,3 +3711,46 @@ def test_variant_spellings(monkeypatch):
     options = gpu._options(None, None, "g2", "auto", "best", None)
     assert gpu._variant(device, options, 6 * 32 * 82 - 1) == (2, 0)
     assert gpu._variant(device, options, 1) == (2, 0)
+
+
+# ---------------------------------------------------------------------------------------------- 48. the share's isa
+@pytest.mark.parametrize("cpu_isa", CPU_ISAS)
+def test_the_share_takes_the_cpu_isa(device, reports, monkeypatch, cpu_isa):
+    """A forced share's decision and its ``dft_predict`` take the call's
+    ``_cpu_isa`` as their ``isa`` too (test 2's spy), after the call's own
+    decision; the bytes are the reference's (engine R's)."""
+    calls = []
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: _isa_spy(calls))
+    make = fc._given(SHARE_CASES["many_rows_96x2ch"][0])
+    path, fields, got = _ran(_on_device(_share=0.5, _cpu_isa=cpu_isa), make, reports)
+    assert path == "gpu" and fields["cpu_rows"] > 0 and fields["cpu_path"] == "B"
+    assert calls == [("decide", cpu_isa)] * 2 + [("dft_predict", cpu_isa)]
+    _check_same(got, fc._outcome(reference, make))
+
+
+# ---------------------------------------------------------------------------------------------- 49. pinned release
+def test_reclaim_frees_the_kept_pinned_buffers(device, reports, monkeypatch):
+    """The kept pinned upload buffers (test 46) are this module's entry of the
+    GPU kernels' cache-release path (``_runtime.register_cache``):
+    ``Device.reclaim``, which a call of any GPU kernel that would not fit
+    otherwise runs under the device lock, frees them, and the entry reports
+    no device memory freed (they are host memory); the next call allocates
+    them again and writes the same bytes."""
+    assert _runtime._caches[gpu.KERNEL] is gpu._evict_pinned
+    monkeypatch.setattr(gpu, "_pinned", gpu._Pinned())
+    make = fc._given(fc.B_CASES["planes_and_maps"])
+    want = fc._outcome(reference, make)
+    path, _, got = _ran(_on_device(_share="off"), make, reports)
+    kept = gpu._pinned.nbytes()
+    assert path == "gpu" and kept > 0
+    _check_same(got, want)
+    assert gpu._evict_pinned() is False and gpu._pinned.nbytes() == 0
+    path, _, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and gpu._pinned.nbytes() == kept
+    _check_same(got, want)
+    with device.lock:
+        device.reclaim()
+    assert gpu._pinned.nbytes() == 0
+    path, _, got = _ran(_on_device(_share="off"), make, reports)
+    assert path == "gpu" and gpu._pinned.nbytes() == kept
+    _check_same(got, want)

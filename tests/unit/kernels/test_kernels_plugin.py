@@ -1,7 +1,15 @@
-"""Tests of the kernels pytest plugin's verdict, on synthetic trace records."""
+"""Tests of the kernels pytest plugin.
 
+Its verdict on synthetic trace records, its options and session value, and
+two pytest sessions in fresh interpreters: one on the shims path, whose test
+process and Dask workers run the selection through rebound reference entries,
+and one on the parameter path, whose distributed applications run it through
+their ``kernels`` default.
+"""
+
+import argparse
+import ast
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,12 +18,18 @@ import pytest
 from tests import kernels_plugin
 from tests.kernels_plugin import (
     DECLINED_BY_DESIGN,
+    DRIVERS,
     EXECUTED_PATHS,
     MANIFEST,
+    SHIMS,
     KernelsPlugin,
     _records,
+    session_value,
     summarize,
 )
+from tests.unit.kernels.conftest import ALL_REF, TINY_FFT
+
+ROOT = Path(__file__).parents[3]
 
 LISTED = "tests/unit/node_tasks/imaging/test_node_task_science.py"  # hogbom.clean_cube
 OTHER = "tests/unit/processing_functions/imaging/test_other.py"
@@ -97,6 +111,66 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
     record = _record(15.0, impl="gpu", path=path, entry="ifft_uv_to_lm")
     record["kernel"] = "fft"
     assert kernels_plugin._executed(record, {"fft": "gpu"}) is executed
+
+
+ASP_FILE = "tests/unit/processing_functions/imaging/test_aspclean.py"
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_asp_gpu_executes_on_path_gpu_only(path, executed):
+    """An asp=gpu call executes it only when a plane ran device steps (path
+    "gpu", INTEGRATION P5); a routed call ran asp=fast, a declined one the
+    reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="clean")
+    record["kernel"] = "asp"
+    selection = {"asp": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, ASP_FILE)], {ASP_FILE}
+    )
+    assert (f"{ASP_FILE}: asp.clean=gpu" not in missing) is executed
+
+
+@pytest.mark.parametrize(
+    "path, executed",
+    [("gpu", True), ("S", False), ("B", False), ("routed", False), ("declined", False)],
+)
+def test_dft_gpu_executes_on_path_gpu_only(path, executed):
+    """A dft=gpu call executes it only on the device (path "gpu"); on "S" or
+    "B" dft=fast ran it (path S, or a plane on another engine than R), a
+    routed call dft=fast's extension on the CPU, a declined one the
+    reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="dft_predict")
+    record["kernel"] = "dft"
+    selection = {"dft": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, DFT_FILE)], {DFT_FILE}
+    )
+    assert (f"{DFT_FILE}: dft.dft_predict=gpu" not in missing) is executed
+
+
+HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
+
+
+@pytest.mark.parametrize("error, satisfied", [(None, True), ("ValueError", False)])
+def test_asp_gpu_files_routed_by_design_need_a_call_that_reached_it(error, satisfied):
+    """The measured asp files whose asp calls all record the iteration history
+    (routed by design under asp=gpu) need one asp=gpu call that did not
+    raise, on any path."""
+    assert set(DECLINED_BY_DESIGN["asp", "gpu"]) == {
+        HISTORY_FILE,
+        "tests/unit/processing_functions/imaging/test_max_cycles_auto.py",
+    }
+    record = _record(15.0, impl="gpu", path="routed", error=error)
+    record["kernel"] = "asp"
+    selection = {"asp": "gpu"}
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, HISTORY_FILE)], {HISTORY_FILE}
+    )
+    assert (missing == []) is satisfied
 
 
 @pytest.mark.parametrize(
@@ -219,7 +293,7 @@ def _session(exitstatus=pytest.ExitCode.OK):
 
 
 def test_session_fails_on_a_missing_or_foreign_call(tmp_path):
-    plugin = KernelsPlugin({"hogbom": "ref"}, str(tmp_path))
+    plugin = KernelsPlugin(session_value("hogbom=ref", str(tmp_path)))
     plugin.effective = {"dft": "ref", "hogbom": "ref", "asp": "ref"}
     plugin.collected = {LISTED}
     t = plugin.started + 1
@@ -239,75 +313,597 @@ def test_session_fails_on_a_missing_or_foreign_call(tmp_path):
     assert plugin.missing == [f"{LISTED}: hogbom.clean_cube=ref"]
 
 
-@pytest.mark.parametrize("value", ["hogbom=fsat", "pol=ref", "hogbom=ref,dft=gpu"])
-def test_collection_rejects_an_invalid_selection(monkeypatch, tmp_path, value):
-    monkeypatch.setenv(kernels_plugin.ENV, value)
-    plugin = KernelsPlugin(kernels_plugin._explicit_selection(value), str(tmp_path))
-    with pytest.raises(pytest.UsageError, match="kernels plugin: "):
+DRIVER_FILE = (
+    "tests/unit/distributed_applications/imaging/test_image_cube_single_field.py"
+)
+
+
+def test_the_parameter_path_requires_the_files_that_call_a_driver(tmp_path):
+    """With --kernels-path=parameter a listed file under PARAMETER_PATH_REQUIRED
+    must execute the selection; another listed file (here a node task's,
+    whose calls pass no kernels) is reported, and fails only the shims path."""
+    assert DRIVER_FILE in MANIFEST and LISTED in MANIFEST
+    effective = {"dft": "ref", "hogbom": "ref", "asp": "ref", "fft": "ref"}
+    plugins = {}
+    for path in ("parameter", "shims"):
+        plugin = plugins[path] = KernelsPlugin(
+            session_value("hogbom=ref", str(tmp_path)), path
+        )
+        plugin.effective = effective
+        plugin.collected = {LISTED, DRIVER_FILE}
+        plugin.started = plugins["parameter"].started
+    t = plugins["parameter"].started + 1
+    for plugin in plugins.values():
+        plugin.intervals = [(t, t + 10, LISTED), (t + 20, t + 30, DRIVER_FILE)]
+    unlisted = f"{LISTED}: hogbom.clean_cube=ref"
+    driver = f"{DRIVER_FILE}: hogbom.clean_cube=ref"
+
+    session = _session()
+    plugins["parameter"].pytest_sessionfinish(session)
+    assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    assert (plugins["parameter"].missing, plugins["parameter"].reported) == (
+        [driver],
+        [unlisted],
+    )
+
+    trace = tmp_path / "kernels-host-1.jsonl"
+    trace.write_text(json.dumps(_record(t + 21, impl="ref")) + "\n")
+    for path, exitstatus, missing, reported in [
+        ("parameter", pytest.ExitCode.OK, [], [unlisted]),
+        ("shims", pytest.ExitCode.TESTS_FAILED, [unlisted], []),
+    ]:
+        session = _session()
+        plugins[path].pytest_sessionfinish(session)
+        assert session.exitstatus == exitstatus, path
+        assert (plugins[path].missing, plugins[path].reported) == (missing, reported)
+
+
+@pytest.mark.parametrize("path", ["shims", "parameter"])
+@pytest.mark.parametrize(
+    "value, options, message",
+    [
+        ("hogbom=fsat", {}, "token 'hogbom=fsat': unknown implementation 'fsat'"),
+        ("pol=ref", {}, "token 'pol=ref': kernel 'pol' is reserved"),
+        ("hogbom=ref,fft=fast", {}, "'fft' has no implementation 'fast'"),
+        ("Hogbom=ref", {}, "token 'Hogbom=ref': expected '<impl>' or"),
+        ("hogbom =ref", {}, "lowercase, without spaces"),
+        ("hogbom=ref,hogbom=fast", {}, "kernel 'hogbom' is named twice"),
+        (
+            "hogbom=gpu",
+            {"gpu_memory_limit": "4GiB"},
+            "kernels['gpu_memory_limit']='4GiB': expected a byte count > 0",
+        ),
+        ("hogbom=gpu", {"gpu_memory_limit": 0}, "kernels['gpu_memory_limit']=0"),
+    ],
+)
+def test_collection_rejects_an_invalid_value(tmp_path, path, value, options, message):
+    """``parse_kernels`` refuses it after collection, before any driver default
+    is set."""
+    plugin = KernelsPlugin(session_value(value, str(tmp_path), **options), path)
+    with pytest.raises(pytest.UsageError) as refused:
         plugin.pytest_collection_finish(SimpleNamespace())
+    assert str(refused.value).startswith("kernels plugin: kernels")
+    assert message in str(refused.value)
+    assert (plugin.effective, plugin._defaults) == (None, [])
 
 
-@pytest.mark.parametrize("value", ["ref", "*=ref", "hogbom=ref,fast", " "])
+@pytest.mark.parametrize(
+    "value", ["ref", "*=ref", "hogbom=ref,fast", " ", "=ref", "fast,hogbom=gpu"]
+)
 def test_bare_defaults_are_refused(value):
     with pytest.raises(pytest.UsageError, match="explicit <kernel>=<impl>"):
         kernels_plugin._explicit_selection(value)
 
 
 @pytest.mark.parametrize(
-    "value, name, floor, expected",
+    "text, options, expected",
     [
-        ("hogbom=gpu", kernels_plugin.GPU_FLOOR_ENV, None, "0"),
-        ("hogbom=gpu", kernels_plugin.GPU_FLOOR_ENV, "4096", "4096"),
-        ("hogbom=fast", kernels_plugin.GPU_FLOOR_ENV, None, None),
-        ("hogbom=gpu", kernels_plugin.GPU_FFT_FLOOR_ENV, None, None),
-        ("fft=gpu", kernels_plugin.GPU_FFT_FLOOR_ENV, None, "0"),
-        ("fft=gpu", kernels_plugin.GPU_FFT_FLOOR_ENV, "4096", "4096"),
-        ("fft=ref", kernels_plugin.GPU_FFT_FLOOR_ENV, None, None),
-        ("fft=gpu", kernels_plugin.GPU_FLOOR_ENV, None, None),
-        # the floors of the gpu kernels still to land, by the _knobs scheme
-        ("grid=gpu", kernels_plugin.GPU_FLOORS["grid"], None, "0"),
-        ("grid=gpu", kernels_plugin.GPU_FLOORS["grid"], "33554432", "33554432"),
-        ("grid=ref1", kernels_plugin.GPU_FLOORS["grid"], None, None),
-        ("dft=gpu", kernels_plugin.GPU_FLOORS["dft"], None, "0"),
-        ("asp=gpu", kernels_plugin.GPU_FLOORS["asp"], None, "0"),
-        ("dft=fast,asp=gpu", kernels_plugin.GPU_FLOORS["grid"], None, None),
+        ("hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
+        ("fft=gpu", {}, {"gpu_min_size": {"fft": 0}}),
+        ("dft=gpu", {}, {"gpu_min_size": {"dft": 0}}),
+        ("dft=gpu", {"gpu_min_size": 10**9}, {"gpu_min_size": {"dft": 10**9}}),
+        (
+            "hogbom=gpu,fft=gpu",
+            {"gpu_min_size": 4096},
+            {"gpu_min_size": {"hogbom": 4096, "fft": 4096}},
+        ),
+        ("hogbom=fast,fft=ref", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
+        (
+            "dft=fast,hogbom=gpu,asp=fast",
+            {"gpu_memory_limit": 6442450944},
+            {"gpu_min_size": {"hogbom": 0}, "gpu_memory_limit": 6442450944},
+        ),
+        (
+            "fft=gpu",
+            {"gpu_memory_limit": "25%"},
+            {"gpu_min_size": {"fft": 0}, "gpu_memory_limit": "25%"},
+        ),
+        # grid=ref1 is not a gpu implementation: no floor
+        ("grid=ref1,hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
+        ("grid=ref1", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
     ],
 )
-def test_a_gpu_session_runs_the_tests_planes_on_the_gpu(
-    monkeypatch, tmp_path, value, name, floor, expected
+def test_the_session_value(text, options, expected):
+    """The GPU floor of a kernel selected as gpu is 0 unless
+    --kernels-gpu-min-size gives another: the tests' planes are mostly below
+    the default floors, which would route their calls to the CPU."""
+    from astroviper._kernels import parse_kernels
+
+    value = session_value(text, "/trace", **options)
+    assert value == {"selection": text, "trace": "/trace"} | expected
+    choice = parse_kernels(value)
+    assert dict(choice.gpu_min_size) == expected["gpu_min_size"]
+    assert choice.gpu_memory_limit == expected.get("gpu_memory_limit")
+
+
+def test_the_option_values():
+    assert kernels_plugin._size_argument("0") == 0
+    assert kernels_plugin._size_argument("16384") == 16384
+    for text in ("-1", "1e3", "", " 1", "+1", "0x10"):
+        with pytest.raises(
+            argparse.ArgumentTypeError, match="expected an integer >= 0"
+        ):
+            kernels_plugin._size_argument(text)
+    limit = kernels_plugin._memory_limit_argument
+    assert (limit("6442450944"), limit("25%"), limit("4GiB")) == (
+        6442450944,
+        "25%",
+        "4GiB",
+    )
+
+
+def test_the_shims_are_the_switch_s():
+    """``SHIMS`` names, for each kernel, the module that holds its reference
+    entries: its reference extension's package (a shim), or the module itself
+    for a self-hooked kernel, with the switch's entries."""
+    from astroviper._kernels._switch import _ENTRIES, _PYTHON_REFERENCE, _REGISTRY
+
+    expected = {}
+    for kernel, implementations in _REGISTRY.items():
+        reference = implementations["ref"]
+        module = (
+            reference if kernel in _PYTHON_REFERENCE else reference.rpartition(".")[0]
+        )
+        expected[module] = (kernel, _ENTRIES[kernel])
+    assert SHIMS == expected
+
+
+#: Public functions of the distributed applications that take ``kernels`` but
+#: are not drivers, and why.
+NOT_DRIVERS = {
+    "astroviper.distributed_applications.simulation.simulate_processing_set_report"
+    ".simulate_processing_set_report": "the simulate driver passes it its kernels",
+}
+
+
+def test_the_parameter_path_sets_the_default_of_every_driver():
+    """``DRIVERS`` lists every public function of the distributed applications
+    with a keyword-only ``kernels`` (read statically), except NOT_DRIVERS."""
+    src = ROOT / "src"
+    found = set()
+    for path in sorted((src / "astroviper/distributed_applications").rglob("*.py")):
+        module = ".".join(path.relative_to(src).with_suffix("").parts)
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if (
+                isinstance(node, ast.FunctionDef)
+                and not node.name.startswith("_")
+                and any(a.arg == "kernels" for a in node.args.kwonlyargs)
+            ):
+                found.add(f"{module}.{node.name}")
+    assert found == {f"{m}.{n}" for m, n in DRIVERS} | NOT_DRIVERS.keys()
+
+
+def test_the_worker_preload_is_a_script_that_installs_the_value(tmp_path):
+    value = session_value("hogbom=gpu", str(tmp_path), 7, "25%")
+    script = kernels_plugin._preload_script(value)
+    # Dask runs a preload with a space in it as script text, not as a module.
+    assert " " in script and not script.endswith(".py")
+    (call,) = (
+        node
+        for node in ast.walk(ast.parse(script))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "install"
+    )
+    assert ast.literal_eval(call.args[0]) == value
+    assert repr(str(ROOT.resolve())) in script
+
+
+#: A fresh interpreter's pytest session. ``argv[1]`` is a JSON object:
+#: ``root`` (put on ``sys.path``, for ``-p tests.kernels_plugin``), ``early``
+#: (modules imported before the session starts, as an earlier plugin may; one
+#: that is not built is passed over) and ``args`` (pytest's arguments).
+SESSION = r"""
+import json
+import sys
+
+ARGS = json.loads(sys.argv[1])
+sys.path.insert(0, ARGS["root"])
+for name in ARGS["early"]:
+    try:
+        __import__(name)
+    except ImportError:
+        pass
+import pytest
+
+sys.exit(pytest.main(ARGS["args"]))
+"""
+
+
+def _inner_session(run_python, directory, source, options, early=()):
+    """``source`` as the one test file of a pytest session under the plugin with
+    ``options``, in a fresh interpreter; the ``CompletedProcess``."""
+    directory.mkdir()
+    (directory / "pytest.ini").write_text("[pytest]\n")
+    test = directory / "test_inner.py"
+    test.write_text(source)
+    args = [str(test), "-p", "tests.kernels_plugin", *options, "-q", "-rA"]
+    args += ["-p", "no:cacheprovider", f"--basetemp={directory / 'basetemp'}"]
+    payload = json.dumps({"root": str(ROOT), "early": list(early), "args": args})
+    return run_python("-c", SESSION, payload, check=False, PYTEST_ADDOPTS="")
+
+
+def _lines(trace_dir):
+    """``{pid: [(kernel, entry, impl, path, error, thread)]}`` of a trace."""
+    out = {}
+    for r in _records(trace_dir, 0)[0]:
+        line = (r["kernel"], r["entry"], r["impl"], r["path"], r["error"], r["thread"])
+        out.setdefault(r["pid"], []).append(line)
+    return out
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ([], "the kernels plugin needs --kernels=<kernel>=<impl>"),
+        (["--kernels=fast"], "--kernels='fast': the kernels plugin needs explicit"),
+        (
+            ["--kernels=hogbom=fsat"],
+            "kernels plugin: kernels['selection']='hogbom=fsat', token 'hogbom=fsat'",
+        ),
+        (["--kernels=hogbom=ref", "--kernels-gpu-min-size=-1"], "expected an integer"),
+        (
+            ["--kernels=hogbom=gpu", "--kernels-gpu-memory-limit=4GiB"],
+            "kernels plugin: kernels['gpu_memory_limit']='4GiB': expected",
+        ),
+        (
+            ["--kernels=hogbom=fsat", "--kernels-path=parameter"],
+            "kernels plugin: kernels['selection']='hogbom=fsat', token 'hogbom=fsat'",
+        ),
+    ],
+    ids=["missing", "bare", "invalid", "floor", "memory-limit", "invalid-parameter"],
+)
+def test_a_session_with_an_invalid_option_is_refused(
+    run_python, tmp_path, options, message
 ):
-    """The floor of each selected gpu kernel (GPU_FLOORS) is 0 unless set:
-    the tests' calls are mostly below the default floor, which would route
-    them to the CPU."""
-    monkeypatch.setenv(kernels_plugin.ENV, value)
-    monkeypatch.setenv(kernels_plugin.TRACE_ENV, str(tmp_path))
-    for variable in kernels_plugin.GPU_FLOORS.values():
-        monkeypatch.setenv(variable, "unset below")  # restored after the test
-        monkeypatch.delenv(variable)
-    if floor is not None:
-        monkeypatch.setenv(name, floor)
-    manager = SimpleNamespace(register=lambda plugin, plugin_name: None)
-    kernels_plugin.pytest_configure(SimpleNamespace(pluginmanager=manager))
-    assert os.environ.get(name) == expected
+    done = _inner_session(
+        run_python, tmp_path / "session", "def test_nothing():\n    pass\n", options
+    )
+    assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+    assert message in done.stderr
+    assert "1 passed" not in done.stdout
 
 
-def test_the_floors_are_the_knobs_floors():
-    """The plugin writes out the floors of ``_knobs`` (it imports nothing of
-    AstroVIPER before collection); they must be the same."""
-    from astroviper._kernels import _knobs
+def test_the_options_are_in_the_help(run_python, tmp_path):
+    done = _inner_session(run_python, tmp_path / "session", "", ["--help"])
+    assert done.returncode == 0, done.stdout + done.stderr
+    for option in (
+        "--kernels=SELECTION",
+        "--kernels-path={shims,parameter}",
+        "--kernels-trace=DIR",
+        "--kernels-gpu-min-size=N",
+        "--kernels-gpu-memory-limit=LIMIT",
+    ):
+        assert option in done.stdout
 
-    assert kernels_plugin.GPU_FLOORS == _knobs.GPU_FLOORS
+
+#: The test file of the shims-path session: its first test records which
+#: entries of the test process are rebound and calls hogbom and the FFT through
+#: them; its second starts a real ToolVIPER ``local_client`` (two worker
+#: processes) and does the same in each worker, on its event loop, plus one
+#: ``hogbom.clean_cube`` task (the test process's wrapper, which Dask pickles by
+#: reference: the worker's own runs).
+SHIMS_SESSION = r'''
+import json
+import os
+import sys
+import threading
+
+import cloudpickle
+
+ARGS = json.loads(__ARGS__)
+
+# Dask runs the functions below in its workers too: pickled by value, so that
+# a worker does not import this file.
+cloudpickle.register_pickle_by_value(sys.modules[__name__])
+__TINY_FFT__
+
+def tiny_hogbom_inputs():
+    import numpy as np
+
+    residual = np.zeros((1, 1, 1, 8, 8))
+    residual[..., 4, 4] = 1.0
+    return {
+        "residual_cube": residual,
+        "psf_cube": residual.copy(),
+        "model_cube": np.zeros_like(residual),
+        "max_iter_per_cycle_updated": np.full((1, 1, 1), 5, np.int32),
+        "gain": 0.5,
+        "threshold_per_cycle": np.zeros((1, 1, 1)),
+    }
+
+
+def state():
+    """Which entries of this process are rebound; then one hogbom.clean_cube
+    call through its shim."""
+    from importlib import import_module
+
+    imaging = "astroviper.processing_functions.imaging"
+    feather = import_module(f"{imaging}.feather")
+    fft = import_module(f"{imaging}.fft_normalize_anti_alias_gridder")
+    aspclean = import_module(f"{imaging}.deconvolvers.aspclean")
+    hogbom = import_module(f"{imaging}.deconvolvers.hogbom")
+    dft = import_module(f"{imaging}.gridders.direct_fourier_transform_cpp")
+
+    def wraps(shim, entry, original):
+        function = getattr(shim, entry)
+        return function is not original and function.__wrapped__ is original
+
+    ext = dft._direct_fourier_transform_ext
+    rebound = {
+        "dft.dft_predict": wraps(dft, "dft_predict", ext.dft_predict),
+        "asp.clean": wraps(aspclean, "clean", aspclean._aspclean_ext.clean),
+        "asp.clean_cube": wraps(
+            aspclean, "clean_cube", aspclean._aspclean_ext.clean_cube
+        ),
+    }
+    for entry in ("clean_cube", "clean_cube_many_threads"):
+        original = getattr(hogbom._hogbom_ext, entry)
+        rebound[f"hogbom.{entry}"] = wraps(hogbom, entry, original)
+    for entry in ("ifft_uv_to_lm", "fft_lm_to_uv"):
+        function = getattr(fft, entry)
+        own = getattr(function, "__wrapped__", function)
+        rebound[f"fft.{entry}"] = (
+            function.__globals__ is not vars(fft) and own.__globals__ is vars(fft)
+        )
+        rebound[f"feather.{entry}"] = getattr(feather, entry) is function
+    fast_dft = sys.modules.get("astroviper._kernels.fast.dft")
+    if fast_dft is not None:  # the extension's own entry, which it falls back to
+        rebound["fast.dft._reference_predict"] = (
+            fast_dft._reference_predict is ext.dft_predict
+        )
+    hogbom.clean_cube(**tiny_hogbom_inputs())
+    return {"pid": os.getpid(), "thread": threading.get_ident(), "rebound": rebound}
+
+
+def test_the_test_process():
+    out = state()
+    tiny_fft()
+    with open(ARGS["process"], "w") as f:
+        json.dump(out, f)
+
+
+def test_dask_workers():
+    import dask.config
+    from toolviper.dask.client import local_client
+
+    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+
+    client = local_client(
+        cores=2, memory_limit="1GiB", dask_local_dir=ARGS["dask_dir"],
+        dashboard_address=None,
+    )
+    try:
+        workers = list(client.run(state).values())
+        task = client.submit(hogbom.clean_cube, **tiny_hogbom_inputs(), pure=False)
+        iterations = int(task.result()["iterations_performed"].sum())
+        address = next(iter(client.who_has(task)[task.key]))
+        task_pid = client.run(os.getpid, workers=[address])[address]
+    finally:
+        cluster = client.cluster
+        client.close()
+        cluster.close()
+    preloads = dask.config.get("distributed.worker.preload")
+    with open(ARGS["workers"], "w") as f:
+        json.dump({
+            "workers": workers,
+            "task_pid": task_pid,
+            "iterations": iterations,
+            "preloads": [p for p in preloads if "kernels_plugin" in p],
+        }, f)
+'''
+
+#: The entries that ``state()`` reports in every process.
+REBOUND = [
+    "dft.dft_predict",
+    "asp.clean",
+    "asp.clean_cube",
+    "hogbom.clean_cube",
+    "hogbom.clean_cube_many_threads",
+    "fft.ifft_uv_to_lm",
+    "feather.ifft_uv_to_lm",
+    "fft.fft_lm_to_uv",
+    "feather.fft_lm_to_uv",
+]
+
+
+def test_the_shims_path_runs_the_selection_in_process_and_in_dask_workers(
+    run_python, tmp_path
+):
+    """The test process imports the FFT module, feather, the shims and the fast
+    DFT module before the session (so ``pytest_configure`` rebinds them and
+    sweeps feather's copies, but not ``fast.dft``'s reference); the workers
+    import them after the preload's hook. Every call is traced with the
+    session's value, in the process that made it."""
+    try:
+        import astroviper._kernels.fast.dft  # noqa: F401
+    except ImportError:
+        fast_dft = []
+    else:
+        fast_dft = ["fast.dft._reference_predict"]
+    trace = tmp_path / "trace"
+    paths = {key: str(tmp_path / f"{key}.json") for key in ("process", "workers")}
+    paths["dask_dir"] = str(tmp_path / "dask")
+    source = SHIMS_SESSION.replace("__ARGS__", repr(json.dumps(paths)))
+    source = source.replace("__TINY_FFT__", TINY_FFT)
+    options = [f"--kernels={ALL_REF}", f"--kernels-trace={trace}"]
+    options += ["--kernels-gpu-memory-limit=6442450944"]
+    early = [
+        "astroviper.processing_functions.imaging.feather",
+        "astroviper._kernels.fast.dft",
+    ]
+    done = _inner_session(run_python, tmp_path / "session", source, options, early)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "2 passed" in done.stdout and "kernels plugin" in done.stdout
+
+    process = json.loads(Path(paths["process"]).read_text())
+    assert process["rebound"] == dict.fromkeys(REBOUND + fast_dft, True)
+    result = json.loads(Path(paths["workers"]).read_text())
+    value = {"selection": ALL_REF, "trace": str(trace), "gpu_min_size": {}}
+    value["gpu_memory_limit"] = 6442450944
+    (preload,) = result["preloads"]
+    assert f"install({value!r})" in preload
+    workers = result["workers"]
+    assert len({w["pid"] for w in workers} - {process["pid"]}) == 2
+    for worker in workers:
+        assert worker["rebound"] == dict.fromkeys(REBOUND, True)
+    assert result["iterations"] > 0
+
+    ref = ("ref", "ref", None)
+    lines = _lines(trace)
+    assert set(lines) == {process["pid"]} | {w["pid"] for w in workers}
+    assert sorted(line[:5] for line in lines[process["pid"]]) == [
+        ("fft", "fft_lm_to_uv", *ref),
+        ("fft", "ifft_uv_to_lm", *ref),
+        ("hogbom", "clean_cube", *ref),
+    ]
+    assert result["task_pid"] in {w["pid"] for w in workers}
+    for worker in workers:
+        on_loop, in_tasks = [], []
+        for line in lines[worker["pid"]]:
+            (on_loop if line[5] == worker["thread"] else in_tasks).append(line[:5])
+        assert on_loop == [("hogbom", "clean_cube", *ref)]
+        task = worker["pid"] == result["task_pid"]
+        assert in_tasks == ([("hogbom", "clean_cube", *ref)] if task else [])
+
+
+#: The test file of the parameter-path session: the drivers' ``kernels``
+#: defaults, whether a shim entry is rebound and the worker preloads, then one
+#: small simulate_processing_set run of a sky model image (which it predicts by
+#: DFT; its analytic sources reach no kernel) with its default.
+PARAMETER_SESSION = r"""
+import inspect
+import json
+import os
+from importlib import import_module
+
+ARGS = json.loads(__ARGS__)
+
+
+def test_a_driver_runs_the_selection_through_its_default(tmp_path):
+    import dask.config
+    import numpy as np
+    from astropy.coordinates import SkyCoord
+    from xradio.image import make_empty_sky_image, write_image
+
+    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+    from astroviper.utils.beam_models import airy_disk_model
+    from astroviper.utils.telescope_layout import read_telescope_layout
+    from tests.kernels_plugin import DRIVERS
+
+    drivers = {name: getattr(import_module(module), name) for module, name in DRIVERS}
+    defaults = {
+        name: inspect.signature(driver).parameters["kernels"].default
+        for name, driver in drivers.items()
+    }
+    phase = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
+    phase_center = np.array([phase.ra.rad, phase.dec.rad])
+    arcsec = np.pi / (180 * 3600)
+    image = make_empty_sky_image(
+        phase_center=phase_center,
+        image_size=[64, 64],
+        cell_size=[-10 * arcsec, 10 * arcsec],
+        frequency_coords=[3.2e9],
+        pol_coords=["I"],
+        time_coords=[0],
+    )
+    sky = np.zeros((1, 1, 1, 64, 64))
+    sky[0, 0, 0, 40, 20] = 2.0  # one point: its DFT prediction is the kernel call
+    image["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
+    store = str(tmp_path / "model.img.zarr")
+    write_image(image, store, out_format="zarr", overwrite=True)
+    drivers["simulate_processing_set"](
+        ps_store=str(tmp_path / "sim.ps.zarr"),
+        antenna_xds=read_telescope_layout("vla.d", antenna_selection=list(range(8))),
+        time_params={
+            "time_start": "2019-10-03T19:00:00.000", "time_delta": 1800.0,
+            "n_samples": 4,
+        },
+        frequency_params={
+            "freq_start": 3e9, "freq_delta": 0.2e9, "n_channels": 3,
+            "channel_width": 1e7, "spectral_window_name": "SBand",
+        },
+        polarization=["RR", "LL"],
+        phase_center_ra_dec=phase_center[None],
+        beam_models=[airy_disk_model("vla_nvss")],
+        beam_model_map=np.zeros(8, int),
+        sky_model_image=store,
+        noise_params=None,
+        n_time_chunks=2,
+        n_frequency_chunks=3,
+        overwrite=True,
+    )
+    preloads = dask.config.get("distributed.worker.preload", default=None) or []
+    with open(ARGS["out"], "w") as f:
+        json.dump({
+            "defaults": defaults,
+            "rebound": hogbom.clean_cube is not hogbom._hogbom_ext.clean_cube,
+            "preloads": [p for p in preloads if "kernels_plugin" in p],
+        }, f)
+"""
+
+
+def test_the_parameter_path_runs_the_selection_through_the_drivers_default(
+    run_python, tmp_path
+):
+    """Every driver's ``kernels`` default is the session's value, nothing is
+    rebound and no worker preload is set; a driver called without ``kernels``
+    runs the selection (its DFT calls are traced). With no kernel selected as
+    gpu, ``--kernels-gpu-min-size`` adds no floor."""
+    trace = tmp_path / "trace"
+    out = tmp_path / "out.json"
+    source = PARAMETER_SESSION.replace("__ARGS__", repr(json.dumps({"out": str(out)})))
+    options = [f"--kernels={ALL_REF}", "--kernels-path=parameter"]
+    options += [f"--kernels-trace={trace}", "--kernels-gpu-min-size=7"]
+    options += ["--kernels-gpu-memory-limit=25%"]
+    done = _inner_session(run_python, tmp_path / "session", source, options)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "1 passed" in done.stdout and "--kernels-path=parameter" in done.stdout
+
+    result = json.loads(out.read_text())
+    value = {"selection": ALL_REF, "trace": str(trace), "gpu_min_size": {}}
+    value["gpu_memory_limit"] = "25%"
+    assert result["defaults"] == {name: value for _, name in DRIVERS}
+    assert (result["rebound"], result["preloads"]) == (False, [])
+    lines = [line[:5] for pid_lines in _lines(trace).values() for line in pid_lines]
+    assert lines and set(lines) == {("dft", "dft_predict", "ref", "ref", None)}
 
 
 def test_the_gridder_rows_were_measured_under_grid_ref():
-    """The 29 files whose calls ran the gridder entries in the sharded
-    ``grid=ref`` run of the unit suite, each with the entries
-    it called."""
+    """The 31 files whose calls ran the gridder entries in the sharded
+    ``grid=ref,weights=ref`` run of the unit suite (main 3c2b3ec0), each with the
+    entries it called."""
     rows = {path: k["grid"] for path, k in MANIFEST.items() if "grid" in k}
-    assert len(rows) == 29
+    assert len(rows) == 31
     entries = {e for listed in rows.values() for e in listed}
     assert entries == {
         "anti_alias_grid",
         "anti_alias_grid_uv_sampling",
         "anti_alias_degrid",
     }
+
+
+def test_the_weights_rows_were_measured_under_weights_ref():
+    """The 12 files whose calls ran both imaging-weight entries in the same
+    sharded run."""
+    rows = {path: k["weights"] for path, k in MANIFEST.items() if "weights" in k}
+    assert len(rows) == 12
+    assert set(rows.values()) == {("grid_imaging_weights", "degrid_imaging_weights")}

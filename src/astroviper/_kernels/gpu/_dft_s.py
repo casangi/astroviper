@@ -395,11 +395,11 @@ def need(plane, n_b, n_pol):
 
 
 def _available(device, limit):
-    """``(bytes, cap)``: dft.py's ``_available``, the device memory a call
-    can still allocate, within ``cap``, the smaller of CuPy's pool limit and
-    ``limit`` (0: no cap); one function for both paths (tests patch this
-    name)."""
-    return _dft()._available(device, limit)
+    """``(bytes, cap)``: ``_runtime.Device.available(limit)``, the device
+    memory a call can still allocate within ``cap``, the smaller of CuPy's
+    pool limit and ``limit`` (None: no cap); the rule of dft.py's fit check
+    too (tests patch this name)."""
+    return device.available(limit)
 
 
 def _block_sizes(device, planes, n_pol, limit):

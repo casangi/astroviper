@@ -155,8 +155,9 @@ and the second of 35 use the twin); the second of 37 runs on it.
     row (``"unrated"``) until a GPU call of the kind, an unshared one too,
     has measured the GPU's rate (L4's rule), that first measure taken as it
     is; a forced share runs on any class.
-30. ``_dft_s._available`` is dft.py's; a fraction below one byte routes
-    ``"fit"``.
+30. ``_dft_s._available`` is the device's ``available``
+    (``_runtime.Device.available``, as dft.py's fit check); a fraction below
+    one byte routes ``"fit"``.
 31. gpu_s allocates no pinned memory and leaves CuPy's pinned pool's free
     blocks alone (L4's R3), with dft=fast's bytes.
 32. The share's bounds and least seconds, its clock, the poll, the pool's
@@ -2724,17 +2725,21 @@ def test_auto_shares_on_an_unrated_class_once_a_gpu_call_measured_the_rate(
 
 
 # ---------------------------------------------------------------------------------------------- 30. one available
-def test_the_available_memory_is_dft_s(monkeypatch):
-    """``_dft_s._available`` is dft.py's ``_available``: one rule for both
-    paths."""
-    monkeypatch.setattr(gpu, "_available", lambda device, limit: (device, limit))
+def test_the_available_memory_is_dft_s():
+    """``_dft_s._available`` is the device's ``available`` (``_runtime``'s
+    ``Device.available``, dft.py's fit rule too): one rule for both paths."""
+
+    class Device:
+        def available(self, limit=None):
+            return ("available", limit)
+
     for limit in (None, ("bytes", 1 << 30), ("fraction", 0.5), ("fraction", 1e-13)):
-        assert _dft_s._available("device", limit) == ("device", limit)
+        assert _dft_s._available(Device(), limit) == ("available", limit)
 
 
 def test_a_fraction_below_a_byte_routes_fit(device, reports):
     """A ``gpu_memory_limit`` fraction of the device's memory below one byte
-    is a limit of one byte (dft.py's ``_available``), not no limit: the
+    is a limit of one byte (``Device.available``), not no limit: the
     call routes ``"fit"``, dft=fast's bytes."""
     make = _s_make("invariance")
     route, outcome = _route(_on_device(gpu_memory_limit="0.0000000001%"), make, reports)

@@ -1,8 +1,8 @@
 // The fast Hogbom routines for the baseline instruction set
 // (hclean_fast_kernels.hpp): portable C++ with one lane, which the compiler
 // may vectorise where that keeps the operations of each pixel. It is the only
-// build on platforms other than x86-64 and the ASTROVIPER_KERNELS_ISA=generic
-// override, and gives the AVX2 routines' bits (NaN payloads aside).
+// build on platforms other than x86-64 and what a call with isa="generic"
+// runs, and gives the AVX2 routines' bits (NaN payloads aside).
 
 #include <cstddef>
 #include <cstdint>
