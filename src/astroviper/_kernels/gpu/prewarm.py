@@ -1,31 +1,33 @@
 """
-``python -m astroviper._kernels.gpu.prewarm``: get the GPU kernels ready ahead
-of the first timed call.
+``python -m astroviper._kernels.gpu.prewarm [--kernels KERNELS]``: get the GPU
+kernels ready ahead of the first timed call.
 
-Checks the environment as ``python -m astroviper._kernels --check`` does,
+Checks ``KERNELS`` (a ``kernels`` value: a selection string, or the dict form
+as a JSON object) as ``python -m astroviper._kernels --check KERNELS`` does,
 creates the CUDA context, compiles the kernels (or loads them from CuPy's
-cache, ``CUPY_CACHE_DIR``) of the GPU implementations that
-``ASTROVIPER_KERNELS`` selects (when it selects none, every one whose compiled
-extension is available, :func:`prewarm_kernels`) and runs them
-once: each Hogbom entry for each image dtype, on a small cube, each FFT entry
-for each complex dtype, on small planes of even and odd sizes (which loads
-cuFFT), and Asp's ``clean_cube`` for each image dtype, on a two-plane cube of
-64 x 64 that cleans in one long Hogbom run on the device (its floor at 0),
-then prints the timings as one JSON line. Exits with status 1 and the reason
-on standard error when the GPU cannot run them (no CuPy, no device, no NVRTC,
-no cuFFT, asp=gpu's host module not built, an invalid
-``CUPY_GPU_MEMORY_LIMIT``, ``ASTROVIPER_KERNELS_GPU_MIN_PIXELS``,
-``ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS`` or
-``ASTROVIPER_KERNELS_GPU_ASP_MIN_PIXELS``, a compile error, a failed
-self-test, a plane that does not fit in the device memory that is free and
-allowed). :func:`prewarm` does
-the same in the calling process, which then pays none of it at its first
-call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``,
-or ``DASK_DISTRIBUTED__WORKER__PRELOAD``) it prewarms each worker, and a worker
-that cannot use the GPU fails to start.
+cache, ``CUPY_CACHE_DIR``) of the GPU implementations that it selects (when
+it selects none, every one whose module is available, :func:`prewarm_kernels`)
+and runs them once, within its ``gpu_memory_limit``: each Hogbom entry for
+each image dtype, on a small cube, each FFT entry for each complex dtype, on
+small planes of even and odd sizes (which loads cuFFT), Asp's ``clean_cube``
+for each image dtype, on a two-plane cube of 64 x 64 that cleans in one long
+Hogbom run on the device (its floor at 0), and each gridder entry in each
+production signature, on a small grid (``grid._prewarm_calls``), then prints the
+timings as one JSON line. Without ``--kernels`` every available GPU
+implementation is prewarmed, with no memory limit but CuPy's. Exits with
+status 1 and the reason on standard error when the GPU cannot run them (an
+invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, asp=gpu's host
+module not built, a compile error, a failed self-test, a plane or a gridder
+call that does not fit in the device memory that is free and allowed).
+:func:`prewarm` does the same in the calling process, which then pays none of it at its first
+call; as a Dask worker preload (``--preload astroviper._kernels.gpu.prewarm``
+with ``--preload-argv --kernels KERNELS``, or Dask's configuration keys
+``distributed.worker.preload`` and ``distributed.worker.preload-argv``) it
+prewarms each worker, and a worker that cannot use the GPU fails to start.
 """
 
 import argparse
+import functools
 import json
 import os
 import sys
@@ -33,25 +35,32 @@ import time
 
 import numpy as np
 
-from astroviper._kernels._switch import selected
-from astroviper._kernels.gpu import _runtime, aspclean, fft, hogbom
+from astroviper._kernels._switch import (
+    check,
+    kernels_argument,
+    memory_limit,
+    parse_kernels,
+)
+from astroviper._kernels.gpu import _runtime, aspclean, fft, grid, hogbom
 
 #: The GPU implementation of each kernel that has one. Each imports with
 #: neither CuPy nor a fast module; one that needs a compiled extension says
-#: whether it is there with ``available()`` (hogbom's and fft's need none;
-#: asp's needs ``_aspclean_dev_ext``).
-MODULES = {"hogbom": hogbom, "fft": fft, "asp": aspclean}
+#: whether it is there with ``available()`` (hogbom's, fft's and grid's need
+#: none: grid=gpu runs without grid=fast; asp's needs ``_aspclean_dev_ext``).
+MODULES = {"hogbom": hogbom, "fft": fft, "asp": aspclean, "grid": grid}
 
 
-def prewarm_kernels():
-    """The kernels to prewarm: those that ``ASTROVIPER_KERNELS`` selects as
-    ``gpu``, whose checks then fail loudly when they cannot run; when it
-    selects none, every kernel of :data:`MODULES` whose module is available
-    (its ``available()``, true when it has none), so that a plain prewarm in a
-    build without some extension prewarms the others."""
-    selection = [k for k, name in selected().items() if name == "gpu"]
-    if selection:
-        return selection
+def prewarm_kernels(kernels=None):
+    """The kernels to prewarm for ``kernels`` (a ``kernels`` value, or None):
+    those it selects as ``gpu``, whose checks then fail loudly when they cannot
+    run; when it selects none, every kernel of :data:`MODULES` whose module is
+    available (its ``available()``, true when it has none), so that a plain
+    prewarm in a build without some extension prewarms the others. Validates
+    ``kernels`` (``parse_kernels``) and touches no device."""
+    selection = {} if kernels is None else parse_kernels(kernels).selection
+    chosen = [k for k, name in selection.items() if name == "gpu"]
+    if chosen:
+        return chosen
     return [k for k, module in MODULES.items() if _available(module)]
 
 
@@ -113,12 +122,17 @@ def _bound(call, kernel, entry):
     return call
 
 
-def prewarm():
-    """Initialize CUDA, compile the selected GPU kernels (see the module
-    docstring) and run them once; returns the timings (seconds), the kernels
-    and the device, as a dict."""
-    kernels = prewarm_kernels()
+def prewarm(kernels=None):
+    """Initialize CUDA, compile the GPU kernels that ``kernels`` selects (see
+    the module docstring and :func:`prewarm_kernels`; ``None``: every
+    available GPU implementation) and run them once; returns the timings
+    (seconds), the kernels and the device, as a dict."""
     t0 = time.perf_counter()
+    limit = None
+    if kernels is not None:
+        choice = check(kernels)
+        limit = memory_limit(choice.gpu_memory_limit, "kernels['gpu_memory_limit']")
+    kernels = prewarm_kernels(kernels)
     for kernel in kernels:
         MODULES[kernel].check_environment()
     device = _runtime.require_device()
@@ -127,7 +141,7 @@ def prewarm():
         for entry in hogbom._ENTRIES:
             for dtype in (np.float32, np.float64):
                 call = hogbom._bind(entry, (), _cube(dtype))
-                hogbom._run(_bound(call, "hogbom", entry))
+                hogbom._run(_bound(call, "hogbom", entry), limit=limit)
     if "fft" in kernels:
         for entry in fft._INPUT:
             reference = fft.impl("fft", entry, "ref")
@@ -136,10 +150,21 @@ def prewarm():
                     # scipy.fft is always installed, and no backend changes the GPU's work
                     args, kwargs = (np.ones(shape, dtype),), {"fft_backend": "scipy"}
                     call = fft._bind(entry, reference, args, kwargs)
-                    fft._run(_bound(call, "fft", entry))  # _DoesNotFit: RuntimeError
+                    # _DoesNotFit: a RuntimeError
+                    fft._run(_bound(call, "fft", entry), limit=limit)
     if "asp" in kernels:
         for dtype in (np.float32, np.float64):
-            aspclean._prewarm(_asp_cube(dtype))  # RuntimeError unless on the GPU
+            # RuntimeError unless on the GPU
+            aspclean._prewarm(_asp_cube(dtype), limit=limit)
+    if "grid" in kernels:
+        for call in grid._prewarm_calls():
+            # at a floor of 0, whatever the kernels value sets
+            path, reason = grid._run(call, 0, limit)
+            if (path, reason) != (grid.GPU, None):
+                raise RuntimeError(
+                    f"grid=gpu: the GPU did not run the prewarm's {call.entry} "
+                    f"call ({path}: {reason})"
+                )
     t2 = time.perf_counter()
     return {
         "kernels": kernels,
@@ -154,17 +179,44 @@ def prewarm():
     }
 
 
-def dask_setup(worker):
-    """Dask's hook of a worker preload: prewarm the worker's process."""
-    prewarm()
+_KERNELS_HELP = (
+    "the kernels value whose GPU kernels to prewarm: a selection string, or the "
+    "dict form as a JSON object (default: every available GPU implementation)"
+)
+
+
+@functools.cache
+def _dask_setup():
+    """``dask_setup``, Dask's hook of a worker preload, as the ``click``
+    command that Dask runs with the preload's argv. Made at the first lookup
+    of the name, so that this module needs ``click`` (a dependency of Dask's
+    distributed) only where Dask uses it."""
+    import click
+
+    @click.command()
+    @click.option("--kernels", default=None, metavar="KERNELS", help=_KERNELS_HELP)
+    def dask_setup(worker, kernels):
+        """Dask's hook of a worker preload: prewarm the worker's process (Dask
+        passes ``--kernels`` from the preload's argv)."""
+        prewarm(None if kernels is None else kernels_argument(kernels))
+
+    return dask_setup
+
+
+def __getattr__(name):
+    if name == "dask_setup":
+        return _dask_setup()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m astroviper._kernels.gpu.prewarm")
-    parser.parse_args(argv)
+    parser.add_argument("--kernels", metavar="KERNELS", help=_KERNELS_HELP)
+    args = parser.parse_args(argv)
     try:
-        timings = prewarm()
-    except (RuntimeError, ValueError, ImportError) as e:
+        kernels = None if args.kernels is None else kernels_argument(args.kernels)
+        timings = prewarm(kernels)
+    except (RuntimeError, ValueError, TypeError, ImportError, OSError) as e:
         print(f"GPU prewarm failed: {e}", file=sys.stderr)
         return 1
     print(json.dumps(timings))

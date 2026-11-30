@@ -36,8 +36,8 @@
 #include <utility>
 #include <vector>
 
+#include "array_dtype.hpp"
 #include "asp_clean_fast.hpp"
-#include "isa.hpp"
 #include "strict_fp.hpp"
 
 namespace py = pybind11;
@@ -51,7 +51,8 @@ namespace py = pybind11;
 //    of the test whose return code shows one value (a bisection over the
 //    doubles for the start peak and the lowest sum, over the counts for the
 //    counter);
-//  * _parse_test_knobs: aspdev::parse_test_knobs on a dict of variables.
+//  * _parse_test_knobs: parse_test_knobs on gpu/aspclean.py's _force (a dict
+//    of aspdev::TestKnobs's fields), as _set_device reads its "knobs".
 // and the device entries (device_check below):
 //  * _set_device: the calling thread's aspdev::DeviceTable, from the dict that
 //    gpu/aspclean.py builds (None clears it), which clean and clean_cube then
@@ -65,14 +66,95 @@ namespace py = pybind11;
 //    point update, peakResidualMasked and the scale-0 find_max_abs_mask_box;
 //  * _device_sum_check: one device step that changes nothing (a zero PSF) on
 //    a given plane and box, for its sum of squares, radius and extrema.
+// and stage 2's (include/asp_gpu_exec.hpp, src/asp_gpu_exec.cpp):
+//  * _pass_kernels: the pass kernels of cuda/asp_exact.cu, which the table
+//    holds with the engine's (pass_kernels);
+//  * _stage2_sizes: the stage-2 buffers of one slot for the passes placed,
+//    with each pass's grid and whether the engine supports it;
+//  * _exec_check: the executor's rfft2_half or irfft2_half of a grid on a
+//    slot of the calling thread's table (tests);
+//  * _pass_check: one cleaner's setup with the passes on the host and one
+//    with the passes named on the device, and what the passes made in each
+//    (tests: T16).
 #include <array>
 #include <climits>
+#include <complex>
 #include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
 
 #include "asp_device.hpp"
+// asp=gpu stage 2a: the exact pocketfft port's plans and oracles (test entries).
+#include "pocketfft_entries.hpp"
+
+namespace forced {
+
+// "_force['<key>']=<repr>", for the messages.
+std::string named(const char* key, const py::handle& value) {
+    return std::string("_force['") + key + "']=" + std::string(py::repr(value));
+}
+
+bool is_int(const py::handle& v) { return py::isinstance<py::int_>(v) && !py::isinstance<py::bool_>(v); }
+
+// A device step count >= 0 (an int, not a bool).
+std::int64_t step_count(const char* key, const py::handle& v) {
+    const std::string expected = named(key, v) + ": expected a device step count >= 0";
+    if (!is_int(v)) throw py::type_error(expected + ", not " + Py_TYPE(v.ptr())->tp_name);
+    long long n = -1;
+    try {
+        n = v.cast<long long>();
+    } catch (const py::cast_error&) {
+        n = -1;  // beyond 64 bits
+    }
+    if (n < 0) throw std::invalid_argument(expected);
+    return n;
+}
+
+// gpu/aspclean.py's _force: a dict of aspdev::TestKnobs's fields, a missing
+// one off. TypeError for another type, ValueError for another key or value,
+// each naming _force.
+aspdev::TestKnobs parse_test_knobs(const py::dict& force) {
+    aspdev::TestKnobs knobs;
+    for (const auto& item : force) {
+        const std::string key = py::isinstance<py::str>(item.first) ? item.first.cast<std::string>() : std::string();
+        const py::handle v = item.second;
+        if (key == "radius_scale") {
+            const std::string expected = named("radius_scale", v) + ": expected a number >= 1";
+            if (!is_int(v) && !py::isinstance<py::float_>(v))
+                throw py::type_error(expected + ", not " + Py_TYPE(v.ptr())->tp_name);
+            double s = std::numeric_limits<double>::quiet_NaN();
+            try {
+                s = v.cast<double>();
+            } catch (const py::cast_error&) {  // an int beyond the doubles
+            }
+            if (!(std::isfinite(s) && s >= 1.0)) throw std::invalid_argument(expected);
+            knobs.radius_scale = s;
+        } else if (key == "nonfinite_at") {
+            knobs.nonfinite_at = step_count("nonfinite_at", v);
+        } else if (key == "fail_at") {
+            knobs.fail_at = step_count("fail_at", v);
+        } else if (key == "poison") {
+            if (!py::isinstance<py::bool_>(v))
+                throw py::type_error(named("poison", v) + ": expected a bool, not " + Py_TYPE(v.ptr())->tp_name);
+            knobs.poison = v.cast<bool>();
+        } else {
+            throw std::invalid_argument("_force: unknown key " + std::string(py::repr(item.first)) +
+                                        "; keys: fail_at, nonfinite_at, poison, radius_scale");
+        }
+    }
+    return knobs;
+}
+
+// None (no knob) or a dict, as parse_test_knobs takes it.
+aspdev::TestKnobs of(const py::handle& force) {
+    if (force.is_none()) return aspdev::TestKnobs{};
+    if (!py::isinstance<py::dict>(force))
+        throw py::type_error(std::string("_force must be None or a dict, not ") + Py_TYPE(force.ptr())->tp_name);
+    return parse_test_knobs(py::reinterpret_borrow<py::dict>(force));
+}
+
+}  // namespace forced
 
 namespace stop_trace {
 
@@ -214,13 +296,8 @@ py::dict trace(const Doubles& peaks, const Doubles& values, const Doubles& radii
     return r;
 }
 
-py::dict parse_knobs(const py::dict& environ) {
-    std::string value;
-    const aspdev::TestKnobs knobs = aspdev::parse_test_knobs([&](const char* name) -> const char* {
-        if (!environ.contains(name)) return nullptr;
-        value = py::cast<std::string>(environ[name]);
-        return value.c_str();
-    });
+py::dict parse_knobs(const py::object& force) {
+    const aspdev::TestKnobs knobs = forced::of(force);
     py::dict r;
     r["radius_scale"] = knobs.radius_scale;
     r["nonfinite_at"] = knobs.nonfinite_at;
@@ -246,15 +323,70 @@ std::uint64_t address(const py::dict& d, const char* key, bool nonzero) {
 
 std::size_t bytes(const py::dict& d, const char* key) { return py::cast<std::size_t>(d[key]); }
 
+// "psf, masks": the passes, for the messages.
+std::string pass_list() {
+    std::string list;
+    for (const char* name : aspdev::kPassNames) list += (list.empty() ? "" : ", ") + std::string(name);
+    return list;
+}
+
+// Stage 2's keys of a table (all optional; a missing one leaves every pass on the host): "placement" {pass: the
+// least grid pixel count >= 0}, "pass_kernels" {name expression: CUfunction, 0 absent}, "row_blocks" {name
+// expression: resident blocks >= 0}, "row_shared_bytes"; per slot the buffers "model", "psf_xfr", "scale_masks",
+// "arena", "cutouts" and "noise_idx" with "<name>_bytes" (a missing or too small buffer keeps its pass on the host).
+void stage2_table(const py::dict& t, aspdev::DeviceTable& made) {
+    if (t.contains("placement"))
+        for (const auto item : t["placement"].cast<py::dict>()) {
+            const std::string name = py::cast<std::string>(item.first);
+            const int p = aspdev::pass_index(name);
+            if (p < 0) throw std::invalid_argument("_set_device: no pass '" + name + "' (passes: " + pass_list() + ")");
+            const std::int64_t least = py::cast<std::int64_t>(item.second);
+            if (least < 0) throw std::invalid_argument("_set_device: the placement of '" + name + "' is negative");
+            made.placement.least[static_cast<std::size_t>(p)] = least;
+        }
+    if (t.contains("pass_kernels"))
+        for (const auto item : t["pass_kernels"].cast<py::dict>()) {
+            const std::uint64_t f = py::cast<std::uint64_t>(item.second);
+            if (f != 0)
+                made.passKernels.functions[py::cast<std::string>(item.first)] = reinterpret_cast<cudadrv::CUfunction>(f);
+        }
+    if (t.contains("row_blocks"))
+        for (const auto item : t["row_blocks"].cast<py::dict>()) {
+            const std::string name = py::cast<std::string>(item.first);
+            const std::int64_t blocks = py::cast<std::int64_t>(item.second);
+            if (blocks < 0)
+                throw std::invalid_argument("_set_device: the resident blocks of '" + name + "' are negative");
+            made.passKernels.rowBlocks[name] = blocks;
+        }
+    if (t.contains("row_shared_bytes")) made.passKernels.rowSharedBytes = bytes(t, "row_shared_bytes");
+}
+
+void stage2_slot(const py::dict& d, aspdev::Slot& slot) {
+    auto buffer = [&](const char* name, cudadrv::CUdeviceptr& at, std::size_t& size) {
+        if (!d.contains(name)) return;
+        at = address(d, name, false);
+        const std::string key = std::string(name) + "_bytes";
+        size = at != 0 && d.contains(key) ? bytes(d, key.c_str()) : 0;
+    };
+    aspdev::Stage2Buffers& b = slot.stage2;
+    buffer("model", b.model, b.modelBytes);
+    buffer("psf_xfr", b.psfXfr, b.psfXfrBytes);
+    buffer("scale_masks", b.scaleMasks, b.scaleMasksBytes);
+    buffer("arena", b.arena, b.arenaBytes);
+    buffer("cutouts", b.cutouts, b.cutoutsBytes);
+    buffer("noise_idx", b.noiseIdx, b.noiseIdxBytes);
+}
+
 // The table of the calling thread, from gpu/aspclean.py's dict (or None to
 // clear it): "context", "step_float32", "step_float64" (0: not compiled),
 // "finish", "floor", "shared_psf" (optional, default False: every slot's
-// "psf" is then the same buffer) and "slots", each slot a dict of "stream",
-// the device buffers "residual", "psf", "mask", "rows" and "result" with their
-// sizes "<name>_bytes" (the result's is kResultBytes), and "pinned"
-// (kResultBytes of page-locked memory). The CUDA driver must be loaded
-// (RuntimeError), and the test knobs are read from the environment
-// (ValueError).
+// "psf" is then the same buffer), "knobs" (optional, default None: the test
+// knobs, bind's _force, parsed by parse_test_knobs: TypeError or ValueError)
+// and "slots", each slot a dict of "stream", the device buffers "residual",
+// "psf", "mask", "rows" and "result" with their sizes "<name>_bytes" (the
+// result's is kResultBytes), and "pinned" (kResultBytes of page-locked
+// memory), and stage 2's keys (stage2_table, stage2_slot). The CUDA driver
+// must be loaded (RuntimeError).
 void set_device(const py::object& table) {
     std::shared_ptr<aspdev::DeviceTable>& current = aspdev::thread_table();
     if (table.is_none()) {
@@ -289,12 +421,14 @@ void set_device(const py::object& table) {
         slot.rowsBytes = bytes(d, "rows_bytes");
         if (bytes(d, "result_bytes") < aspdev::kResultBytes)
             throw std::invalid_argument("_set_device: a slot's result buffer is under kResultBytes");
+        stage2_slot(d, slot);
     }
+    stage2_table(t, *made);
     made->shared_psf = t.contains("shared_psf") && py::cast<bool>(t["shared_psf"]);
     for (const aspdev::Slot& slot : made->slots)
         if (made->shared_psf && (slot.psf != made->slots[0].psf || slot.psfBytes != made->slots[0].psfBytes))
             throw std::invalid_argument("_set_device: a shared PSF needs one psf buffer in every slot");
-    made->knobs = aspdev::parse_test_knobs([](const char* name) -> const char* { return std::getenv(name); });
+    made->knobs = forced::of(t.contains("knobs") ? py::object(t["knobs"]) : py::object(py::none()));
     std::string error;
     made->driver = cudadrv::load(error);
     if (made->driver == nullptr) throw std::runtime_error("asp=gpu: " + error);
@@ -325,6 +459,20 @@ py::object take_device_stats() {
     r["upload_s"] = s.upload_s;
     r["step_s"] = s.step_s;
     r["download_s"] = s.download_s;
+    py::dict passes;  // the passes that ran on the device, with their counts
+    for (std::size_t p = 0; p < aspdev::kPassCount; ++p)
+        if (s.passes[p] > 0) passes[aspdev::kPassNames[p]] = s.passes[p];
+    r["passes"] = passes;
+    r["pass_s"] = s.pass_s;
+    r["pass_nested_s"] = s.pass_nested_s;
+    r["upload_bytes"] = s.upload_bytes;
+    r["download_bytes"] = s.download_bytes;
+    r["lazy_sums"] = s.lazy_sums;
+    r["residual_uploads"] = s.residual_uploads;
+    r["psf_uploads"] = s.psf_uploads;
+    r["mask_uploads"] = s.mask_uploads;
+    r["index_uploads"] = s.index_uploads;
+    r["spectra_reused"] = s.spectra_reused;
     return r;
 }
 
@@ -457,7 +605,8 @@ py::dict step_check_t(const py::array& residual, const py::array& psf, const py:
     py::array_t<std::int64_t> hostPosI(k), hostPosJ(k);
     py::dict r;
     HeldSlot held;
-    aspdev::DeviceLink<T> link(held.table(), held.slot(), inx, iny);
+    aspdev::Transfers moved;
+    aspdev::DeviceLink<T> link(held.table(), held.slot(), inx, iny, &moved);
     const bool entered = link.enter(dev.data(), psfd.data(), mask0.data(), box);
     r["entered"] = entered;
     py::ssize_t done = 0, nonfinite = -1;
@@ -507,6 +656,11 @@ py::dict step_check_t(const py::array& residual, const py::array& psf, const py:
     r["steps"] = done;
     r["nonfinite_at"] = nonfinite;
     r["whole_image"] = link.whole_image();
+    r["upload_bytes"] = moved.upload;  // residency: the residual goes up once unless the host wrote it
+    r["download_bytes"] = moved.download;
+    r["residual_uploads"] = link.residual_uploads();
+    r["psf_uploads"] = link.psf_uploads();
+    r["mask_uploads"] = link.mask_uploads();
     r["device_residual"] = plane_array(dev, ny, nx);
     r["host_residual"] = plane_array(host, ny, nx);
     r["mx"] = mx; r["mn"] = mn; r["kmx"] = kmx; r["kmn"] = kmn; r["v00"] = v00;
@@ -575,6 +729,539 @@ py::dict sum_check(const py::array& plane, const Box4& box) {
     throw std::invalid_argument("plane must be float32 or float64");
 }
 
+// ---------------------------------------------------------------- stage 2
+py::list pass_kernels() {
+    py::list names;
+    for (const std::string& name : aspdev::pass_kernel_names()) names.append(name);
+    return names;
+}
+
+std::vector<aspdev::Pass> passes_of(const std::vector<std::string>& names, const char* entry) {
+    std::vector<aspdev::Pass> passes;
+    for (const std::string& name : names) {
+        const int p = aspdev::pass_index(name);
+        if (p < 0)
+            throw std::invalid_argument(std::string(entry) + ": no pass '" + name + "' (passes: " + pass_list() + ")");
+        passes.push_back(static_cast<aspdev::Pass>(p));
+    }
+    return passes;
+}
+
+int plane_side(py::ssize_t n, const char* entry) {
+    if (n < 1 || n > INT_MAX) throw std::invalid_argument(std::string(entry) + ": a side must be 1 to 2^31 - 1 pixels");
+    return static_cast<int>(n);
+}
+
+// The stage-2 buffers of a slot for planes of ny x nx pixels of `dtype` with `passes` placed (row_blocks: the
+// global row kernels' resident blocks; shared_bytes: the shared layout's limit), and every pass's grid (rows,
+// columns), whether the engine supports it and why not.
+py::dict stage2_sizes(const py::object& dtype, py::ssize_t ny, py::ssize_t nx, const std::vector<std::string>& names,
+                      std::int64_t row_blocks, std::size_t shared_bytes, py::ssize_t box_rows, py::ssize_t box_cols) {
+    const py::dtype dt = py::dtype::from_args(dtype);
+    if (!dt.equal(py::dtype::of<float>()) && !dt.equal(py::dtype::of<double>()))
+        throw std::invalid_argument("_stage2_sizes: the dtype must be float32 or float64");
+    const int iny = plane_side(ny, "_stage2_sizes"), inx = plane_side(nx, "_stage2_sizes");
+    const std::vector<aspdev::Pass> passes = passes_of(names, "_stage2_sizes");
+    if (row_blocks < 0) throw std::invalid_argument("_stage2_sizes: row_blocks is negative");
+    if (box_rows < 0 || box_cols < 0) throw std::invalid_argument("_stage2_sizes: a box side is negative");
+    // the largest scale-0 box (0: the plane's), the residual phase's grid
+    const int bh = box_rows > 0 ? static_cast<int>(std::min<py::ssize_t>(box_rows, iny)) : iny;
+    const int bw = box_cols > 0 ? static_cast<int>(std::min<py::ssize_t>(box_cols, inx)) : inx;
+    const aspdev::Stage2Sizes z = aspdev::stage2_sizes(inx, iny, passes, aspdev::RowLimits{shared_bytes, row_blocks,
+                                                                                          row_blocks},
+                                                       static_cast<int>(dt.itemsize()), bh, bw);
+    py::dict buffers, grids, supported, reasons;
+    if (z.model) buffers["model"] = z.model;
+    if (z.psfXfr) buffers["psf_xfr"] = z.psfXfr;
+    if (z.scaleMasks) buffers["scale_masks"] = z.scaleMasks;
+    if (z.arena) buffers["arena"] = z.arena;
+    if (z.cutouts) buffers["cutouts"] = z.cutouts;
+    if (z.noiseIdx) buffers["noise_idx"] = z.noiseIdx;
+    for (std::size_t p = 0; p < aspdev::kPassCount; ++p) {
+        const auto pass = static_cast<aspdev::Pass>(p);
+        const char* name = aspdev::kPassNames[p];
+        const bool padded = aspdev::padded_pass(pass), box = pass == aspdev::Pass::kResidualPhase;
+        if (box)
+            grids[name] = py::make_tuple(aspdev::box_grid_size(bh), aspdev::box_grid_size(bw));
+        else
+            grids[name] =
+                py::make_tuple(padded ? aspdev::padded_size(iny) : iny, padded ? aspdev::padded_size(inx) : inx);
+        std::string why;
+        supported[name] = aspdev::pass_grid_supported(pass, box ? bw : inx, box ? bh : iny, &why);
+        reasons[name] = why;
+    }
+    py::dict r;
+    r["buffers"] = buffers;
+    r["grids"] = grids;
+    r["supported"] = supported;
+    r["reasons"] = reasons;
+    return r;
+}
+
+// The calling thread's table's slot `held` as the executor sees it, the context made current.
+aspdev::ExecSlot exec_slot(const HeldSlot& held, aspdev::Transfers& moved) {
+    aspdev::DeviceTable& t = held.table();
+    const cudadrv::CUresult made = t.driver->ctx_set_current(t.context);
+    if (made != cudadrv::kSuccess)
+        throw aspdev::DeviceFailure("asp device: cuCtxSetCurrent failed: " + t.driver->error_name(made));
+    const aspdev::Slot& s = t.slots.at(static_cast<std::size_t>(held.slot()));
+    aspdev::ExecSlot e{t.driver, s.stream, &t.passKernels, s.stage2, &moved};
+    e.cache = s.exec.get();
+    e.residual = s.residual;
+    e.residualBytes = s.residualBytes;
+    e.result = s.result;
+    return e;
+}
+
+py::dict exec_info(const aspdev::ExecInfo& info) {
+    py::dict r;
+    r["path"] = info.device ? "launches" : "host";
+    r["reason"] = info.reason;
+    r["row_layout"] = info.rowLayout;
+    r["row_blocks"] = info.rowBlocks;
+    r["resident"] = info.resident;
+    r["row_work_bytes"] = info.rowWorkBytes;
+    r["arena_bytes"] = info.arenaBytes;
+    r["uses_work"] = info.usesWork;
+    return r;
+}
+
+// kind "rfft2_half": x float64 [ny][nx], skip None or ny flags; "irfft2_half": x complex128 [ny][nx/2 + 1] with the
+// image width nx and rows (r0, r1) (default all). "result" is the device's output, None when the grid stays on the
+// host.
+py::dict exec_check(const std::string& kind, const py::array& x, py::ssize_t nx,
+                    const std::optional<std::pair<py::ssize_t, py::ssize_t>>& rows, const py::object& skip) {
+    if (kind != "rfft2_half" && kind != "irfft2_half")
+        throw std::invalid_argument("_exec_check: kind must be 'rfft2_half' or 'irfft2_half', not '" + kind + "'");
+    if (x.ndim() != 2) throw std::invalid_argument("_exec_check: x must be a 2-D array");
+    const int iny = plane_side(x.shape(0), "_exec_check");
+    if (kind == "rfft2_half") {
+        if (!x.dtype().equal(py::dtype::of<double>()))
+            throw std::invalid_argument("_exec_check: rfft2_half takes float64");
+        const auto a = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(x);
+        const int inx = plane_side(x.shape(1), "_exec_check");
+        std::vector<unsigned char> flags;
+        if (!skip.is_none()) {
+            const auto s = py::array_t<std::uint8_t, py::array::c_style | py::array::forcecast>::ensure(skip);
+            if (!s || s.ndim() != 1 || s.shape(0) != iny)
+                throw std::invalid_argument("_exec_check: skip must hold one flag per row");
+            flags.assign(s.data(), s.data() + iny);
+        }
+        HeldSlot held;
+        aspdev::Transfers moved;
+        py::array_t<std::complex<double>> out({static_cast<py::ssize_t>(iny), static_cast<py::ssize_t>(inx / 2 + 1)});
+        const aspdev::ExecInfo info = aspdev::exec_rfft2_half(exec_slot(held, moved), a.data(), inx, iny,
+                                                              flags.empty() ? nullptr : flags.data(), out.mutable_data());
+        py::dict r = exec_info(info);
+        r["result"] = info.device ? py::object(out) : py::none();
+        return r;
+    }
+    if (!x.dtype().equal(py::dtype::of<std::complex<double>>()))
+        throw std::invalid_argument("_exec_check: irfft2_half takes complex128");
+    const int inx = plane_side(nx, "_exec_check");
+    if (x.shape(1) != inx / 2 + 1) throw std::invalid_argument("_exec_check: x must have nx/2 + 1 columns");
+    const auto a = py::array_t<std::complex<double>, py::array::c_style | py::array::forcecast>::ensure(x);
+    const py::ssize_t r0 = rows ? rows->first : 0, r1 = rows ? rows->second : iny;
+    if (!(0 <= r0 && r0 < r1 && r1 <= iny))
+        throw std::invalid_argument("_exec_check: rows must be (r0, r1) with 0 <= r0 < r1 <= ny");
+    HeldSlot held;
+    aspdev::Transfers moved;
+    py::array_t<double> out({r1 - r0, static_cast<py::ssize_t>(inx)});
+    const aspdev::ExecInfo info = aspdev::exec_irfft2_half(exec_slot(held, moved), a.data(), inx, iny,
+                                                           static_cast<int>(r0), static_cast<int>(r1),
+                                                           out.mutable_data());
+    py::dict r = exec_info(info);
+    r["result"] = info.device ? py::object(out) : py::none();
+    return r;
+}
+
+// A table's placement for the scope of one check (the check's thread is the table's only user).
+class PlacementScope {
+public:
+    PlacementScope(aspdev::DeviceTable& table, const aspdev::Placement& placement)
+        : table_(table), saved_(table.placement) {
+        table_.placement = placement;
+    }
+    PlacementScope(const PlacementScope&) = delete;
+    PlacementScope& operator=(const PlacementScope&) = delete;
+    ~PlacementScope() { table_.placement = saved_; }
+
+private:
+    aspdev::DeviceTable& table_;
+    aspdev::Placement saved_;
+};
+
+py::array_t<double> doubles(const std::vector<double>& v) {
+    py::array_t<double> a(static_cast<py::ssize_t>(v.size()));
+    if (!v.empty()) std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(double));
+    return a;
+}
+
+py::array_t<std::int64_t> ints(const std::vector<int>& v) {
+    py::array_t<std::int64_t> a(static_cast<py::ssize_t>(v.size()));
+    for (std::size_t k = 0; k < v.size(); ++k) a.mutable_at(static_cast<py::ssize_t>(k)) = v[k];
+    return a;
+}
+
+py::dict pass_counts(const aspdev::DeviceStats& s) {
+    py::dict passes;
+    for (std::size_t q = 0; q < aspdev::kPassCount; ++q)
+        if (s.passes[q] > 0) passes[aspdev::kPassNames[q]] = s.passes[q];
+    return passes;
+}
+
+// A probe arm's counts (its plane's DeviceStats).
+void stats_fields(py::dict& a, const aspdev::DeviceStats& s) {
+    a["passes"] = pass_counts(s);
+    a["upload_bytes"] = s.upload_bytes;
+    a["download_bytes"] = s.download_bytes;
+    a["lazy_sums"] = s.lazy_sums;
+    a["residual_uploads"] = s.residual_uploads;
+    a["psf_uploads"] = s.psf_uploads;
+    a["mask_uploads"] = s.mask_uploads;
+    a["index_uploads"] = s.index_uploads;
+    a["spectra_reused"] = s.spectra_reused;
+    a["upload_s"] = s.upload_s;
+    a["step_s"] = s.step_s;
+    a["download_s"] = s.download_s;
+    a["pass_s"] = s.pass_s;
+    a["pass_nested_s"] = s.pass_nested_s;
+}
+
+py::dict probe_arm(const aspdev::SetupProbe& p, py::ssize_t ny, py::ssize_t nx) {
+    py::dict a;
+    a["pad"] = py::make_tuple(p.padNy, p.padNx);
+    a["scales"] = p.scales;
+    a["no_clean"] = p.noClean;
+    a["psf_device"] = p.psfDevice;
+    a["masks_device"] = p.masksDevice;
+    a["psf_host_copy"] = p.psfHostCopy;
+    a["masks_host_copy"] = p.masksHostCopy;
+    const py::ssize_t hp = p.padNx / 2 + 1;
+    py::array_t<std::complex<double>> xfr({static_cast<py::ssize_t>(p.padNy), hp});
+    if (static_cast<py::ssize_t>(p.psfXfr.size()) != xfr.size())
+        throw std::runtime_error("asp device: the probe's padded PSF spectrum has another size");
+    if (!p.psfXfr.empty()) std::memcpy(xfr.mutable_data(), p.psfXfr.data(), p.psfXfr.size() * sizeof(std::complex<double>));
+    a["psf_xfr"] = xfr;
+    const py::ssize_t S = static_cast<py::ssize_t>(p.masks.size());
+    py::array_t<double> masks({S, ny, nx});
+    for (py::ssize_t s = 0; s < S; ++s) {
+        if (static_cast<py::ssize_t>(p.masks[s].size()) != ny * nx)
+            throw std::runtime_error("asp device: the probe's scale mask has another size");
+        std::memcpy(masks.mutable_data(s), p.masks[s].data(), p.masks[s].size() * sizeof(double));
+    }
+    a["masks"] = masks;
+    py::array_t<std::int64_t> boxes({static_cast<py::ssize_t>(p.boxes.size()), static_cast<py::ssize_t>(4)});
+    for (std::size_t s = 0; s < p.boxes.size(); ++s)
+        for (std::size_t c = 0; c < 4; ++c) boxes.mutable_at(s, c) = p.boxes[s][c];
+    a["boxes"] = boxes;
+    stats_fields(a, p.stats);
+    a["noise"] = doubles(p.noise);
+    py::list samples;
+    for (const std::vector<double>& v : p.noiseSamples) samples.append(doubles(v));
+    a["noise_samples"] = samples;
+    a["maxima"] = doubles(p.maxima);
+    a["pos_i"] = ints(p.posI);
+    a["pos_j"] = ints(p.posJ);
+    return a;
+}
+
+aspdev::ProbeOptions probe_options(const py::object& options) {
+    aspdev::ProbeOptions o;
+    if (options.is_none()) return o;
+    for (const auto item : options.cast<py::dict>()) {
+        const std::string key = py::cast<std::string>(item.first);
+        if (key == "asp_psf_width") o.psfWidth = py::cast<double>(item.second);
+        else if (key == "asp_largest_scale") o.largestScale = py::cast<int>(item.second);
+        else if (key == "asp_min_mask_coverage") o.minMaskCoverage = py::cast<double>(item.second);
+        else if (key == "asp_scale_significance") o.scaleSignificance = py::cast<bool>(item.second);
+        else if (key == "processing_function_threads") o.threads = py::cast<int>(item.second);
+        else if (key == "threshold_per_cycle") o.threshold = py::cast<double>(item.second);
+        else if (key == "max_iter_per_cycle_updated") o.maxIter = py::cast<int>(item.second);
+        else if (key == "asp_residual_component_positive_only") o.positiveOnly = py::cast<bool>(item.second);
+        else throw std::invalid_argument("_pass_check: no option '" + key + "'");
+    }
+    aspclean_fast::check_controls(o.psfWidth, o.largestScale, -1, 1, o.minMaskCoverage);
+    return o;
+}
+
+// The placement of the check's device arm: "all", a pass, or a list of passes, each from 0 pixels.
+aspdev::Placement check_placement(const py::object& passes, const char* entry) {
+    std::vector<std::string> names;
+    if (py::isinstance<py::str>(passes)) {
+        const std::string name = py::cast<std::string>(passes);
+        if (name == "all")
+            names.assign(aspdev::kPassNames.begin(), aspdev::kPassNames.end());
+        else
+            names.push_back(name);
+    } else {
+        names = py::cast<std::vector<std::string>>(passes);
+    }
+    aspdev::Placement placement;
+    for (const aspdev::Pass p : passes_of(names, entry)) placement.least[aspdev::pass_slot_index(p)] = 0;
+    return placement;
+}
+
+py::dict update_arm(const aspdev::UpdateProbe& p, const py::dtype& dt, py::ssize_t ny, py::ssize_t nx) {
+    py::dict a;
+    a["peak"] = doubles(p.peak);
+    a["peak_signed"] = doubles(p.peakSigned);
+    a["sum"] = doubles(p.sum);
+    a["radius"] = doubles(p.radius);
+    const py::ssize_t k = static_cast<py::ssize_t>(p.maxima.size());
+    const py::ssize_t S = k > 0 ? static_cast<py::ssize_t>(p.maxima[0].size()) : 0;
+    py::array_t<double> maxima({k, S});
+    py::array_t<std::int64_t> posI({k, S}), posJ({k, S});
+    for (py::ssize_t c = 0; c < k; ++c)
+        for (py::ssize_t s = 0; s < S; ++s) {
+            maxima.mutable_at(c, s) = p.maxima[static_cast<std::size_t>(c)][static_cast<std::size_t>(s)];
+            posI.mutable_at(c, s) = p.posI[static_cast<std::size_t>(c)][static_cast<std::size_t>(s)];
+            posJ.mutable_at(c, s) = p.posJ[static_cast<std::size_t>(c)][static_cast<std::size_t>(s)];
+        }
+    a["maxima"] = maxima;
+    a["pos_i"] = posI;
+    a["pos_j"] = posJ;
+    a["device_at_end"] = p.deviceAtEnd;
+    a["bbox_sum"] = p.bboxSum;
+    py::array residual(dt, {ny, nx}), model(dt, {ny, nx});
+    std::memcpy(residual.mutable_data(), p.residual.data(), p.residual.size());
+    std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
+    a["residual"] = residual;
+    a["model"] = model;
+    stats_fields(a, p.stats);
+    return a;
+}
+
+template <typename T>
+py::dict update_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                        const py::object& mask, const aspdev::ProbeOptions& o,
+                        const std::vector<std::array<double, 4>>& components) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_update_check"), iny = plane_side(ny, "_update_check");
+    for (const std::array<double, 4>& c : components)
+        if (!(c[0] >= 0 && c[0] < inx && c[1] >= 0 && c[1] < iny && c[2] >= 0.4 && std::isfinite(c[3])))
+            throw std::invalid_argument("_update_check: a component is (posI, posJ, scale >= 0.4, factor) on the plane");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::UpdateProbe host =
+        aspclean_fast::probe_update<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr, components);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::UpdateProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_update<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table,
+                                                components);
+    }
+    const py::dtype dt = py::dtype::of<T>();
+    py::dict r;
+    r["host"] = update_arm(host, dt, ny, nx);
+    r["device"] = update_arm(device, dt, ny, nx);
+    return r;
+}
+
+// The update probe of one plane on the host and with `passes` on the device (T16: the scale update, its measure, the
+// search after it, the lazy bounding-box sum); components: (posI, posJ, scale, factor) rows.
+py::dict update_check(const py::object& passes, const py::array& residual, const py::array& psf,
+                      const py::object& mask, const py::object& options,
+                      const std::vector<std::array<double, 4>>& components) {
+    const aspdev::Placement placement = check_placement(passes, "_update_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return update_check_t<float>(placement, residual, psf, mask, o, components);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return update_check_t<double>(placement, residual, psf, mask, o, components);
+    throw std::invalid_argument("residual must be float32 or float64");
+}
+
+py::dict phase_arm(const aspdev::PhaseProbe& p, const py::dtype& dt, py::ssize_t ny, py::ssize_t nx) {
+    py::dict a;
+    a["status"] = p.status;
+    a["iterations"] = p.iterations;
+    a["components"] = p.components;
+    a["evaluations"] = p.evaluations;
+    a["fits"] = doubles(p.fits);
+    a["peak"] = p.peak;
+    a["peak_signed"] = p.peakSigned;
+    a["sum"] = p.sum;
+    a["radius"] = p.radius;
+    a["bbox_sum"] = p.bboxSum;
+    a["device_at_end"] = p.deviceAtEnd;
+    py::array residual(dt, {ny, nx}), model(dt, {ny, nx});
+    std::memcpy(residual.mutable_data(), p.residual.data(), p.residual.size());
+    std::memcpy(model.mutable_data(), p.model.data(), p.model.size());
+    a["residual"] = residual;
+    a["model"] = model;
+    stats_fields(a, p.stats);
+    return a;
+}
+
+template <typename T>
+py::dict phase_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                       const py::object& mask, const aspdev::ProbeOptions& o) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_phase_check"), iny = plane_side(ny, "_phase_check");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::PhaseProbe host =
+        aspclean_fast::probe_phase<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::PhaseProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_phase<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table);
+    }
+    const py::dtype dt = py::dtype::of<T>();
+    py::dict r;
+    r["host"] = phase_arm(host, dt, ny, nx);
+    r["device"] = phase_arm(device, dt, ny, nx);
+    return r;
+}
+
+// The phase probe of one plane on the host and with `passes` on the device (T16: the residual phase).
+py::dict phase_check(const py::object& passes, const py::array& residual, const py::array& psf,
+                     const py::object& mask, const py::object& options) {
+    const aspdev::Placement placement = check_placement(passes, "_phase_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return phase_check_t<float>(placement, residual, psf, mask, o);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return phase_check_t<double>(placement, residual, psf, mask, o);
+    throw std::invalid_argument("residual must be float32 or float64");
+}
+
+py::dict objective_arm(const aspdev::ObjectiveProbe& p) {
+    py::dict a;
+    a["value"] = doubles(p.value);
+    a["grad0"] = doubles(p.grad0);
+    a["grad1"] = doubles(p.grad1);
+    py::array_t<std::uint8_t> padded(static_cast<py::ssize_t>(p.padded.size()));
+    for (std::size_t k = 0; k < p.padded.size(); ++k) padded.mutable_at(static_cast<py::ssize_t>(k)) = p.padded[k];
+    a["padded"] = padded;
+    a["position"] = py::make_tuple(p.posI, p.posJ);
+    a["psf_host_copy"] = p.psfHostCopy;
+    stats_fields(a, p.stats);
+    return a;
+}
+
+template <typename T>
+py::dict objective_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                           const py::object& mask, const aspdev::ProbeOptions& o,
+                           const std::vector<std::array<double, 2>>& points) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_objective_check"), iny = plane_side(ny, "_objective_check");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::ObjectiveProbe host =
+        aspclean_fast::probe_objective<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr, points);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::ObjectiveProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_objective<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table,
+                                                   points);
+    }
+    py::dict r;
+    r["host"] = objective_arm(host);
+    r["device"] = objective_arm(device);
+    return r;
+}
+
+// The objective probe of one plane on the host and with `passes` on the device (T16: the objective and its cutout
+// cache); points: (amp, scale) rows.
+py::dict objective_check(const py::object& passes, const py::array& residual, const py::array& psf,
+                         const py::object& mask, const py::object& options,
+                         const std::vector<std::array<double, 2>>& points) {
+    const aspdev::Placement placement = check_placement(passes, "_objective_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    for (const std::array<double, 2>& x : points)
+        if (!std::isfinite(x[0]) || !std::isfinite(x[1]))
+            throw std::invalid_argument("_objective_check: a point is (amp, scale), both finite");
+    if (residual.dtype().equal(py::dtype::of<float>()))
+        return objective_check_t<float>(placement, residual, psf, mask, o, points);
+    if (residual.dtype().equal(py::dtype::of<double>()))
+        return objective_check_t<double>(placement, residual, psf, mask, o, points);
+    throw std::invalid_argument("residual must be float32 or float64");
+}
+
+template <typename T>
+py::dict pass_check_t(const aspdev::Placement& placement, const py::array& residual, const py::array& psf,
+                      const py::object& mask, const aspdev::ProbeOptions& o) {
+    py::ssize_t ny = 0, nx = 0, pny = 0, pnx = 0;
+    const std::vector<T> input = plane_copy<T>(residual, "residual", ny, nx);
+    const std::vector<T> psfT = plane_copy<T>(psf, "psf", pny, pnx);
+    if (pny != ny || pnx != nx) throw std::invalid_argument("residual and psf differ in shape");
+    std::vector<T> maskT;
+    if (!mask.is_none() && py::cast<py::array>(mask).size() > 0) {
+        py::ssize_t mny = 0, mnx = 0;
+        maskT = plane_copy<T>(py::cast<py::array>(mask), "mask", mny, mnx);
+        if (mny != ny || mnx != nx) throw std::invalid_argument("residual and mask differ in shape");
+    }
+    const int inx = plane_side(nx, "_pass_check"), iny = plane_side(ny, "_pass_check");
+    const std::shared_ptr<aspdev::DeviceTable> table = aspdev::thread_table();
+    if (!table) throw std::runtime_error("asp device: no table is set (_set_device)");
+    const T* m = maskT.empty() ? nullptr : maskT.data();
+    std::vector<T> work = input, model(input.size(), T(0));
+    const aspdev::SetupProbe host =
+        aspclean_fast::probe_setup<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, nullptr);
+    work = input;
+    model.assign(input.size(), T(0));
+    aspdev::SetupProbe device;
+    {
+        const PlacementScope scope(*table, placement);
+        device = aspclean_fast::probe_setup<T>(work.data(), model.data(), psfT.data(), m, inx, iny, o, table);
+    }
+    py::dict r;
+    r["host"] = probe_arm(host, ny, nx);
+    r["device"] = probe_arm(device, ny, nx);
+    return r;
+}
+
+// passes: "all", a pass, or a list of passes: placed on the device (from 0 pixels) in the device arm only.
+py::dict pass_check(const py::object& passes, const py::array& residual, const py::array& psf, const py::object& mask,
+                    const py::object& options) {
+    const aspdev::Placement placement = check_placement(passes, "_pass_check");
+    const aspdev::ProbeOptions o = probe_options(options);
+    if (residual.dtype().equal(py::dtype::of<float>())) return pass_check_t<float>(placement, residual, psf, mask, o);
+    if (residual.dtype().equal(py::dtype::of<double>())) return pass_check_t<double>(placement, residual, psf, mask, o);
+    throw std::invalid_argument("residual must be float32 or float64");
+}
+
 }  // namespace device_check
 
 #endif
@@ -588,9 +1275,7 @@ template <typename T>
 static py::buffer_info check_array(py::array& arr, const char* name, int ndim,
                                    const std::vector<py::ssize_t>& shape,
                                    bool writable) {
-    if (!arr.dtype().equal(py::dtype::of<T>()))
-        throw std::runtime_error(std::string(name) + " has wrong dtype; expected " +
-                                 py::cast<std::string>(py::dtype::of<T>().attr("name")));
+    astroviper::require_dtype<T>(arr, name);
     if (!(arr.flags() & py::array::c_style))
         throw std::runtime_error(std::string(name) +
                                  " must be C-contiguous (no copy is made)");
@@ -949,7 +1634,7 @@ static py::dict clean_dispatch(py::array residual, py::array psf, py::array mode
                                   divergence_rms_factor, divergence_peak_factor,
                                   processing_function_threads, asp_stop_after_hogbom_run, options,
                                   arguments);
-    throw std::runtime_error("residual must be float32 or float64");
+    throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
 }
 
 template <typename T, typename Arguments>
@@ -972,8 +1657,7 @@ static py::dict cube_impl(py::array residual, py::array psf, py::array model,
     py::buffer_info ri = check_array<T>(residual, "residual", 5, shp, true);
     py::buffer_info mi = check_array<T>(model, "model", 5, shp, true);
 
-    if (!psf.dtype().equal(py::dtype::of<T>()))
-        throw std::runtime_error("psf has wrong dtype");
+    astroviper::require_dtype<T>(psf, "psf");
     if (psf.ndim() != 5)
         throw std::runtime_error("psf must be a 5D array");
     if (psf.shape(0) != nt || psf.shape(1) != nf || psf.shape(3) != ny ||
@@ -1208,7 +1892,7 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
                                  asp_scale_normalization_method, processing_function_threads,
                                  max_iter_divergence, divergence_rms_factor,
                                  divergence_peak_factor, asp_stop_after_hogbom_run, options, arguments);
-    throw std::runtime_error("residual must be float32 or float64");
+    throw std::runtime_error(astroviper::dtype_error(residual, "residual", "float32 or float64"));
 }
 
 // Lane U1, tests only: the private entries of the fast module (defined in its own branch of the module below; never
@@ -1374,9 +2058,9 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("residual"), py::arg("mask0"), py::arg("box"), py::arg("bbox"), py::arg("threads") = 1,
           py::arg("byte_mask") = false);
 #endif
-    // Every fast module reads ASTROVIPER_KERNELS_ISA at its import (an unknown
-    // value fails it); this one has the baseline routines only.
-    static_cast<void>(astroviper::fast::select_isa());
+    // The baseline routines only: what isa "best" and "generic" both select
+    // (the isa option is taken by bind() of __init__.py, so that these entries
+    // keep the reference's parameters, docstrings and exceptions).
     m.attr("ISA") = "generic";
 
     m.def("clean", &clean_dispatch,
@@ -1475,6 +2159,7 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("asp_min_mask_coverage") = 0.995);
 #if ASP_DEVICE
 
+    add_pocketfft_entries(m);
     m.def("_stop_test_trace", &stop_trace::trace,
           "Tests: aspdev::CertifiedStopTest on (peaks, values, radii) and "
           "deconvolvers::PlaneStopTest<double> on (peaks, exact), with the "
@@ -1484,15 +2169,18 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           py::arg("peaks"), py::arg("values"), py::arg("radii"), py::arg("exact"),
           py::arg("max_iter_divergence"), py::arg("rms_factor"), py::arg("peak_factor"));
     m.def("_parse_test_knobs", &stop_trace::parse_knobs,
-          "Tests: the ASTROVIPER_KERNELS_TEST_ASP_<KNOB> overrides read from "
-          "the dict `environ`, as the module reads them from the environment.",
-          py::arg("environ"));
+          "Tests: the test knobs `force` (gpu/aspclean.py's bind(_force=...): "
+          "None, or a dict of radius_scale, nonfinite_at, fail_at and poison) "
+          "as _set_device reads them, a dict of all four; TypeError or "
+          "ValueError naming _force.",
+          py::arg("force"));
     m.def("_set_device", &device_check::set_device,
           "The calling thread's device table (astroviper._kernels.gpu.aspclean "
           "builds it): a dict of the CUDA context, the kernels' CUfunction "
-          "handles, the floor and the slots with their streams and device "
-          "buffers; None clears it. RuntimeError when the CUDA driver is not "
-          "loaded, ValueError for an invalid table or test knob.",
+          "handles, the floor, the test knobs and the slots with their streams "
+          "and device buffers; None clears it. RuntimeError when the CUDA "
+          "driver is not loaded, ValueError for an invalid table or test knob "
+          "(TypeError for a test knob of another type).",
           py::arg("table"));
     m.def("_take_device_stats", &device_check::take_device_stats,
           "The counts of the clean and clean_cube calls made with the calling "
@@ -1502,7 +2190,9 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
           "that the thread's MXCSR kept on the host), failed (a device "
           "failure) and failure (its message, \"\" without one), declined (a "
           "call ran the reference), and the seconds of uploads, steps and "
-          "downloads, summed over the planes; None without a table.");
+          "downloads, summed over the planes; stage 2's passes (the device "
+          "passes run, by pass), pass_s, and the bytes moved (upload_bytes, "
+          "download_bytes); None without a table.");
     m.def("_fp_state_default", &aspdev::fp_state_default,
           "Whether the calling thread's floating-point state is the default "
           "one (MXCSR: flush-to-zero, denormals-are-zero and the rounding bits "
@@ -1527,5 +2217,61 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
     m.attr("_DEVICE_LAYOUT") = py::dict(
         py::arg("row_bytes") = aspdev::kRowBytes, py::arg("result_bytes") = aspdev::kResultBytes,
         py::arg("step_threads") = aspdev::kStepThreads, py::arg("finish_threads") = aspdev::kFinishThreads);
+    m.def("_pass_kernels", &device_check::pass_kernels,
+          "The name expressions of stage 2's pass kernels (cuda/asp_exact.cu), which a device table holds with the "
+          "exact pocketfft port's (pass_kernels).");
+    m.def("_stage2_sizes", &device_check::stage2_sizes,
+          "The stage-2 buffers of one slot (a dict \"buffers\" of their bytes: psf_xfr, scale_masks, arena) for "
+          "planes of ny x nx pixels of `dtype` with `passes` placed on the device (a pass whose grid the engine does "
+          "not support takes none), row_blocks the global row kernels' resident blocks and shared_bytes the shared "
+          "row layout's limit; and per pass its grid (rows, columns), whether the engine supports it (\"supported\") "
+          "and why not (\"reasons\"); box_rows x box_cols: the largest scale-0 box (0: the plane), whose grid is "
+          "residual_phase's. ValueError for an unknown pass or dtype.",
+          py::arg("dtype"), py::arg("ny"), py::arg("nx"), py::arg("passes") = std::vector<std::string>{},
+          py::arg("row_blocks") = 0, py::arg("shared_bytes") = pocketfft_plans::kRowSharedBytes,
+          py::arg("box_rows") = 0, py::arg("box_cols") = 0);
+    m.def("_exec_check", &device_check::exec_check,
+          "Tests: aspfft::rfft2_half (kind \"rfft2_half\", x float64 [ny][nx], skip: None or a flag per row of +0) "
+          "or irfft2_half (\"irfft2_half\", x complex128 [ny][nx/2 + 1], the image width nx, rows (r0, r1)) by the "
+          "C++ executor on a slot of the calling thread's table: a dict of the path (\"launches\", or \"host\" for a "
+          "grid the slot or the engine cannot take, with the reason), the result (None on the host), the row "
+          "layout, the row launch's blocks, the row kernel's resident blocks, the global rows' work bytes, the "
+          "arena taken and whether a work spectrum was used.",
+          py::arg("kind"), py::arg("x"), py::arg("nx") = 0, py::arg("rows") = py::none(),
+          py::arg("skip") = py::none());
+    m.def("_pass_check", &device_check::pass_check,
+          "Tests (T16): one fast cleaner's setup with every pass on the host and one with `passes` (\"all\", a pass "
+          "or a list) on the device of the calling thread's table, on copies of the plane (residual, psf, mask: None "
+          "for none) with clean's defaults but for `options` (asp_psf_width, asp_largest_scale, "
+          "asp_min_mask_coverage, asp_scale_significance, processing_function_threads): a dict \"host\" and "
+          "\"device\" of what the passes made as the host holds it after the setup (psf_xfr, masks per scale, "
+          "boxes), the pad, scales, no_clean, whether each pass ran on the device and whether the setup made the "
+          "host copies, the passes run and the bytes moved.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none());
+    m.def("_update_check", &device_check::update_check,
+          "Tests (T16): one fast cleaner's setup and then, per component (posI, posJ, scale >= 0.4, factor), "
+          "aspclean's scale update, its peakResidualMasked and a search of every initial scale, with every pass on "
+          "the host and with `passes` (as _pass_check's) on the device; then the exact bounding-box sum and the "
+          "residual and model at the end: a dict \"host\" and \"device\" of the values (peak, peak_signed, sum, "
+          "radius, maxima, pos_i, pos_j per component; device_at_end, bbox_sum, residual, model), the passes run, "
+          "the bytes moved and the lazy sums made.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none(), py::arg("components") = std::vector<std::array<double, 4>>{});
+    m.def("_phase_check", &device_check::phase_check,
+          "Tests (T16): one fast cleaner's setup and residualComponentPhase (the residual components and "
+          "record_components on; options as _pass_check's and threshold_per_cycle, max_iter_per_cycle_updated, "
+          "asp_residual_component_positive_only) with every pass on the host and with `passes` on the device: a dict "
+          "\"host\" and \"device\" of the phase's status, iterations, components, fit evaluations, residual fits, "
+          "the residual and model after its write-back, the passes run and the bytes moved.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none());
+    m.def("_objective_check", &device_check::objective_check,
+          "Tests (T16): one fast cleaner's setup, then the setup search's objective (its position, rescale 1) at "
+          "each point (amp, scale), with every pass on the host and with `passes` on the device: a dict \"host\" and "
+          "\"device\" of the values, the gradients, whether each evaluation took the padded branch, the position, the "
+          "passes run and the bytes moved.",
+          py::arg("passes"), py::arg("residual"), py::arg("psf"), py::arg("mask") = py::none(),
+          py::arg("options") = py::none(), py::arg("points") = std::vector<std::array<double, 2>>{});
 #endif
 }

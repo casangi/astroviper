@@ -1,74 +1,48 @@
 """
-``python -m astroviper._kernels --check``: validate ``ASTROVIPER_KERNELS``.
+``python -m astroviper._kernels --check KERNELS``: validate a ``kernels`` value.
 
-Parses the variable, imports the module of every selected implementation, runs
-the module's own ``check_environment()`` where it has one (``hogbom=gpu``: its
-variables, CuPy, NVRTC and the CUDA headers; ``fft=gpu``: those and cuFFT;
-``asp=gpu``: those and its host module ``_aspclean_dev_ext``; no device is
-touched) and, when
-``ASTROVIPER_KERNELS_TRACE`` is set, checks that its directory can be written,
-so that a typo, a missing module or an unwritable trace fails before a long
-run starts (a driver may import the hooked shims only late, in its workers).
-Exits with status 1 and the reason on standard error when the selection is
-not usable. Warns when the trace is set without a selection: the shims are
-then not hooked and write no trace.
+``KERNELS`` is a selection string (``fast,hogbom=gpu``) or the dict form as a
+JSON object (``{"selection": "hogbom=gpu", "gpu_memory_limit": "25%"}``).
+Runs :func:`astroviper._kernels.check`: validates the value, imports the
+module of every selected implementation, runs the module's own
+``check_environment()`` where it has one (``hogbom=gpu``: CuPy, NVRTC and the
+CUDA headers; ``fft=gpu``: those and cuFFT; ``asp=gpu``: those and its host
+module ``_aspclean_dev_ext``; no device is touched) and, when the value sets a
+trace, checks that its directory can be written, so that a
+typo, a missing module or an unwritable trace fails before a long run starts
+(a driver may import the kernels only late, in its workers). Prints the
+selection, or exits with status 1 and the reason on standard error.
 """
 
 import argparse
-import os
 import sys
-import tempfile
 
-from astroviper._kernels._switch import (
-    _ENTRIES,
-    _REGISTRY,
-    ENV,
-    TRACE_ENV,
-    impl,
-    selected,
-)
-
-
-def _check_trace_dir(trace_dir):
-    """Raise ``OSError`` unless a trace file can be created in ``trace_dir``."""
-    os.makedirs(trace_dir, exist_ok=True)
-    with tempfile.TemporaryFile(dir=trace_dir, prefix="kernels-check-"):
-        pass
+from astroviper._kernels._switch import check, kernels_argument
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m astroviper._kernels")
     parser.add_argument(
         "--check",
-        action="store_true",
         required=True,
-        help=f"validate {ENV} and import every selected implementation",
+        metavar="KERNELS",
+        help="validate KERNELS (a selection string, or the dict form as a JSON "
+        "object) and import every implementation it selects",
     )
-    parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    return _check_value(args.check)
 
-    value = os.environ.get(ENV, "")
-    trace_dir = os.environ.get(TRACE_ENV)
+
+def _check_value(text):
+    """``--check KERNELS``: 0 and the selection on standard output, or 1 and
+    the reason on standard error."""
     try:
-        selection = selected()
-        for kernel, name in selection.items():
-            for entry in _ENTRIES[kernel]:
-                impl(kernel, entry, name)
-            module = sys.modules[_REGISTRY[kernel][name]]
-            getattr(module, "check_environment", lambda: None)()
-        if trace_dir:
-            _check_trace_dir(trace_dir)
-    except (ValueError, ImportError, OSError, RuntimeError) as e:
-        print(f"{ENV} check failed: {e}", file=sys.stderr)
+        choice = check(kernels_argument(text))
+    except (TypeError, ValueError, ImportError, OSError, RuntimeError) as e:
+        print(f"kernels check failed: {e}", file=sys.stderr)
         return 1
-    if trace_dir and not value:
-        print(
-            f"warning: {TRACE_ENV} is set but {ENV} is not: the shims are not "
-            "hooked and no call is traced",
-            file=sys.stderr,
-        )
-    choices = ", ".join(f"{kernel}={name}" for kernel, name in selection.items())
-    state = "hooked" if value else "unset: shims not hooked"
-    print(f"{ENV}={value!r} ({state}): {choices}")
+    choices = ", ".join(f"{k}={n}" for k, n in sorted(choice.selection.items()))
+    print(f"kernels={text!r}: {choices}")
     return 0
 
 

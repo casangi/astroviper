@@ -1,4 +1,4 @@
-# Fast CPU kernels selected at run time by ASTROVIPER_KERNELS (see
+# Fast CPU kernels selected at run time by the kernels parameter (see
 # cmake/AstroviperKernels.cmake). Each kernel is a subdirectory whose
 # CMakeLists.txt calls astroviper_add_fast_kernel_module(); register it with one
 # add_subdirectory() line below. With ASTROVIPER_BUILD_FAST_KERNELS=OFF nothing
@@ -11,4 +11,5 @@ if(NOT ASTROVIPER_BUILD_FAST_KERNELS)
 endif()
 add_subdirectory(aspclean)
 add_subdirectory(dft)
+add_subdirectory(grid)
 add_subdirectory(hogbom)

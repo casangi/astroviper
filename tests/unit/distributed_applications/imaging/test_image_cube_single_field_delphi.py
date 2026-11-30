@@ -182,7 +182,7 @@ def test_image_cube_single_field_signature_keeps_required_arguments():
     assert parameters["ps_store"].default is inspect.Parameter.empty
     assert parameters["input_checked"].default is False
     assert parameters["input_checked"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert list(parameters)[-2:] == ["parameters_file", "input_checked"]
+    assert list(parameters)[-3:] == ["parameters_file", "kernels", "input_checked"]
 
 
 def test_read_parameters_file_json_round_trip(tmp_path):

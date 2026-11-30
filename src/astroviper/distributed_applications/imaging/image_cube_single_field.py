@@ -173,6 +173,7 @@ def image_cube_single_field(
     find_continuum_first_round: bool = False,
     parameters_file: str | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):  # -> Tuple[xr.Dataset, ImagingDict]:
     """
@@ -878,6 +879,25 @@ def image_cube_single_field(
         An argument passed in the call replaces the file's value as a whole
         (an ``image_params`` given replaces the file's ``image_params``).
         ``None`` (default): every argument comes from the call.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the Hogbom and Asp model updates (``hogbom``, ``asp``), the uv <-> lm
+        FFTs (``fft``), the gridder (``grid``) and the imaging-weight gridder
+        (``weights``); not the gridding convolution kernel. ``None`` (default)
+        calls the reference kernels, as without this parameter. A string
+        selects implementations: an optional leading ``<impl>`` for every
+        kernel that has it, then ``<kernel>=<impl>`` tokens, such as
+        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
+        ``fast`` and ``gpu`` give the reference's results bit for bit except
+        ``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``
+        and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the
+        reference gridder at one thread, whose grids do not change from run to
+        run. A dict holds the string under ``"selection"`` with the options
+        ``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the
+        CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,
+        of the device memory; a ``gpu`` call that does not fit in it or in the
+        free device memory runs on the CPU) and ``"trace"`` (a directory for
+        one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1168,6 +1188,12 @@ def image_cube_single_field(
     )
 
     # Make Parallel Coords
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_frequency_boundaries,
+    )
+
+    frequency_boundaries = calculate_frequency_boundaries(img_xds.frequency.values)
+
     parallel_coords = {}
     parallel_coords["frequency"] = make_parallel_coord(
         coord=img_xds.frequency, n_chunks=n_frequency_chunks
@@ -1194,8 +1220,8 @@ def image_cube_single_field(
     zarr_meta = {}
 
     input_params = {}
-    # Cube nodes obtain their frequency slice from task_coords. Keep the full
-    # axis on the driver instead of copying it into every task's configuration.
+    # Cube nodes obtain their frequency slice and precomputed
+    # channel boundaries in task_coords, not the full axis in each payload.
     input_params["image_params"] = {
         name: value
         for name, value in image_params.items()
@@ -1227,6 +1253,7 @@ def image_cube_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["restoration_output"] = restoration_output
     input_params["restoring_beam"] = (
@@ -1268,9 +1295,32 @@ def image_cube_single_field(
         ]
 
     start = time.time()
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_observation_frequency_boundaries,
+    )
+
+    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
+        img_xds.frequency.values, ps_xdt
+    )
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
         parallel_coords, ps_xdt
     )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        select_frequency_boundaries,
+    )
+
+    for task in node_task_data_mapping.values():
+        coordinate = task["task_coords"]["frequency"]
+        coordinate["frequency_boundaries"] = select_frequency_boundaries(
+            frequency_boundaries, coordinate["data"]
+        )
+        if observation_frequency_boundaries:
+            coordinate["observation_frequency_boundaries"] = {
+                name: observation_frequency_boundaries[name]
+                for name, selection in task["data_selection"].items()
+                if selection is not None
+            }
+
     timing_distributed_application["T_interpolate_data_coords"] = time.time() - start
 
     # Load only the correlations that are needed: their index positions are
