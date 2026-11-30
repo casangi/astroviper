@@ -543,6 +543,9 @@ auto with_model_type(Element element, Function&& function) {
     return function(std::complex<double>{});
 }
 
+// A layout as _analyse returns it (below).
+py::dict layout_dict(const dft_fast::PlaneLayout& layout);
+
 py::object analyse_entry(const py::object& plane_object, const py::object& pol_map_object,
                          const py::object& m_object, int threads, const std::string& isa) {
     static_cast<void>(astroviper::fast::parse_isa(isa));  // the same generic code for both values
@@ -566,6 +569,11 @@ py::object analyse_entry(const py::object& plane_object, const py::object& pol_m
         });
     }
     if (!analysed) return py::none();
+    return layout_dict(layout);
+}
+
+// A layout as _analyse returns it (a dict of NumPy values).
+py::dict layout_dict(const dft_fast::PlaneLayout& layout) {
     py::tuple components(layout.components.size());
     for (std::size_t c = 0; c < layout.components.size(); ++c)
         components[c] = py::make_tuple(layout.components[c].pol, layout.components[c].part);
@@ -873,7 +881,21 @@ PYBIND11_MODULE(_dft_fast_ext, module) {
     py::class_<KeptDecisionObject>(
         module, "_Decision",
         "A decision that decide(..., _keep=True) kept for dft_predict's _decision: path B's "
-        "engines and engine O's counting passes, for the same arguments. Made by decide only.");
+        "engines and engine O's counting passes, for the same arguments. Made by decide only.")
+        .def(
+            "_layouts",
+            [](const KeptDecisionObject& decision) {
+                const std::vector<dft_fast::PlaneLayout>& layouts =
+                    dft_fast::kept_layouts(*decision.kept);
+                py::tuple result(layouts.size());
+                for (std::size_t p = 0; p < layouts.size(); ++p)
+                    result[p] = layout_dict(layouts[p]);
+                return result;
+            },
+            "_layouts() -> the layouts of decide's analysis of the planes with samples of a "
+            "path S decision, in their order (a_time, then a_chan; () for path B), each the "
+            "dict that _analyse returns: for a router (dft=gpu's gpu_s), which then analyses "
+            "no plane again.");
     module.def("dft_predict", &dft_predict,
                "dft_predict(*args, isa='best', _core='auto', _engine='auto', _decision=None, "
                "**kwargs) with the reference's arguments: writes the visibilities and returns 'S' "

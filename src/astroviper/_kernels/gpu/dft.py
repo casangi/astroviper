@@ -1010,7 +1010,7 @@ def _call_s(fast, options, args, kwargs, decision):
     reason, plan = _route(call, options, 0)  # the fill rule is path S's (_dft_s)
     planes = None
     if reason is None:
-        reason, planes = _dft_s.plan(fast, call, plan, options)
+        reason, planes = _dft_s.plan(fast, call, plan, options, decision)
     if reason is None:
         reason = _on_gpu_s(fast, call, plan, planes, options, args, kwargs)
     if reason is not None:

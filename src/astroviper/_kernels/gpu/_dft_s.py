@@ -261,7 +261,7 @@ def _values(call, a_time, a_chan):
     return values if values.flags.aligned else values.copy()
 
 
-def plan(fast, call, plan, options):
+def plan(fast, call, plan, options, decision=None):
     """``(None, planes)``: the :class:`Plane` of each of ``plan.planes``
     (dft.py's ``_Plan`` of a call that ``decide()`` sends to path S), or
     ``(reason, None)``: the reason that the CPU runs the call, ``"layout"``
@@ -269,7 +269,10 @@ def plan(fast, call, plan, options):
     run the same analysis) or ``"fill"`` (with ``gpu_min_size`` > 0, fewer
     multiply-adds than :data:`_MIN_SECONDS` of the CPU's threads, at most the
     physical cores (dft.py's ``_cpu_threads``): first by :func:`_shape_mac`,
-    with no plane analysed, then by the planes')."""
+    with no plane analysed, then by the planes'). The layouts are those of
+    ``decision`` (the one that ``decide(..., _keep=True)`` kept for the call:
+    its analysis, ``_Decision._layouts()``), so that no plane is analysed
+    again; without one, ``_analyse``'s of each plane."""
     least = None
     if options.min_size:
         threads = _dft()._cpu_threads(min(plan.threads, os.cpu_count() or 1))
@@ -280,17 +283,27 @@ def plan(fast, call, plan, options):
     used = plan.used.reshape(-1)
     time_of_row = np.repeat(call.time_map, call.uvw.shape[1])
     planes, rows_of = [], {}  # rows_of: model time -> its used rows, shared
-    for p in plan.planes:
-        a_time, a_chan = divmod(p, m_chan)
+    kept = None
+    if decision is not None:
         t0 = time.perf_counter()
-        layout = fast._analyse(
-            _values(call, a_time, a_chan),
-            call.pol_map,
-            call.m,
-            call.threads,
-            isa=options.cpu_isa,
-        )
-        analyse_s = time.perf_counter() - t0
+        kept = decision._layouts()
+        kept_s = (time.perf_counter() - t0) / max(len(kept), 1)
+        if len(kept) != len(plan.planes):
+            kept = None  # not this call's planes: analyse them
+    for k, p in enumerate(plan.planes):
+        a_time, a_chan = divmod(p, m_chan)
+        if kept is not None:
+            layout, analyse_s = kept[k], kept_s
+        else:
+            t0 = time.perf_counter()
+            layout = fast._analyse(
+                _values(call, a_time, a_chan),
+                call.pol_map,
+                call.m,
+                call.threads,
+                isa=options.cpu_isa,
+            )
+            analyse_s = time.perf_counter() - t0
         if layout is None:
             return LAYOUT, None
         rows = rows_of.get(a_time)

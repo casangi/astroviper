@@ -739,11 +739,11 @@ def _isa_spy(calls):
 
 #: name: (factory, bind options, route, the calls of the extension in order)
 ISA_ROUTES = {
-    "S": (  # gpu_s (the recorder): the decision, then each plane's analysis
+    "S": (  # gpu_s (the recorder): the decision, whose layouts gpu_s takes
         fc.DECIDE_CASES["S-invariance"][0],
         {"gpu_min_size": 0},
         ON_GPU,
-        ("decide", "_analyse", "_analyse"),
+        ("decide",),
     ),
     "floor": (  # below the default floor by its shape: no decide
         fc.DECIDE_CASES["B-planes_and_maps"][0],

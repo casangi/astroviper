@@ -27,7 +27,7 @@ first of 28 (the twin); the second of 28, the second of 30 and 31 run on
 it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
 and the second of 35 use the twin); the second of 37 runs on it. Test 38
 is the kernels parameter's conversion (the twin), 39 D-M28's and 40 B2's (no
-device); 41 (step 5's follow-up D2) runs on it.
+device); of step 5's follow-up D2, 41 runs on it, 42 needs none.
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -188,9 +188,9 @@ device); 41 (step 5's follow-up D2) runs on it.
     path ``"gpu"`` (engine R by L3b's rule, w != 0); B-sparse_95 on the
     device, shared with the CPU and at the EMU mask 15, dft=fast's bytes.
 38. ``_cpu_isa`` is the ``isa`` of every call of the fast extension on
-    gpu_s's route (the call's ``decide``, each plane's ``_analyse`` and
-    ``_pack``, the CPU share's ``decide`` and ``dft_predict``), at both
-    values in process, with dft=fast's bytes.
+    gpu_s's route (the call's ``decide``, each plane's ``_pack``, the CPU
+    share's ``decide`` and ``dft_predict``; no ``_analyse``, test 42), at
+    both values in process, with dft=fast's bytes.
 39. D-M28: the CPU-rate model holds to the physical cores and the factors
     are keyed by the kind and the threads: at threads 0 (24 logical CPUs, 12
     cores) one GPU wall at D2's warm factor 0.485 leaves the call shared
@@ -203,6 +203,10 @@ device); 41 (step 5's follow-up D2) runs on it.
     launch (shared and unshared): gpu_s's error, ``samples_written``, the
     samples written dft=fast's bytes, the rest untouched; past the planes,
     nothing.
+42. One analysis per gpu_s call: the kept decision's ``_layouts()`` are
+    ``_analyse``'s (every route case), ``_dft_s.plan`` given it makes the same
+    planes, and through ``gpu.bind`` gpu_s calls ``_analyse`` never (the
+    twin), with dft=fast's bytes.
 """
 
 import functools
@@ -3230,10 +3234,10 @@ def test_cpu_isa_reaches_every_call_of_the_fast_extension(
     route, outcome = _route(bound, make, reports)
     assert route[0] == "gpu_s" and route[1]["cpu_rows"] > 0
     assert outcome == _fast(make)
-    entries = ["decide", "_analyse", "_analyse", "decide", "_pack", "_pack"]
-    entries.append("dft_predict")
+    # no _analyse: gpu_s takes the layouts of the call's decision (test 42)
+    entries = ["decide", "decide", "_pack", "_pack", "dft_predict"]
     assert sorted(spy.calls) == sorted((e, cpu_isa) for e in entries)
-    assert spy.calls[:3] == [(e, cpu_isa) for e in entries[:3]]
+    assert spy.calls[:2] == [("decide", cpu_isa)] * 2
 
 
 # ---------------------------------------------------------------------------------------------- 39. D-M28
@@ -3360,3 +3364,49 @@ def test_fail_plane_beyond_the_planes_changes_nothing(device, reports):
     make = fc._given(_three_planes)
     route, outcome = _route(_on_device(_share="off", _fail_plane=4), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
+
+
+# ---------------------------------------------------------------------------------------------- 42. one analysis
+@pytest.mark.parametrize("name", S_PLAN_CASES)
+def test_the_decision_keeps_the_layouts_of_its_analysis(name):
+    """``decide(..., _keep=True)`` keeps its analysis: ``_Decision._layouts()``
+    are ``_analyse``'s layouts of the planes with samples, in their order,
+    at both ISAs, and ``_dft_s.plan`` given the decision makes the planes it
+    makes from ``_analyse``."""
+    args, kwargs = _s_make(name)()
+    path, engines, decision = ext.decide(*args, _keep=True, **kwargs)
+    assert path == "S"
+    layouts = decision._layouts()
+    call, plan, planes = _plan(args, kwargs)
+    assert len(layouts) == len(planes) == len(plan.planes)
+    for layout, q in zip(layouts, planes, strict=True):
+        _same_layout(layout, q.layout)
+    options = gpu._options(0, None, "auto", "auto", "best", None)
+    reason, kept = _dft_s.plan(ext, call, plan, options, decision)
+    assert reason is None and len(kept) == len(planes)
+    for a, b in zip(kept, planes, strict=True):
+        assert (a.index, a.n, a.C, a.R, a.F, a.mac) == (
+            b.index,
+            b.n,
+            b.C,
+            b.R,
+            b.F,
+            b.mac,
+        )
+        _same_layout(a.layout, b.layout)
+        np.testing.assert_array_equal(a.rows, b.rows)
+
+
+@pytest.mark.parametrize("share", ("off", 0.5), ids=str)
+def test_gpu_s_analyses_no_plane_again(monkeypatch, twin, reports, share):
+    """Step 5 D2 (the second analysis per S call): through ``gpu.bind`` the
+    gpu_s route runs ``decide()`` once and ``_analyse`` never (it takes the
+    decision's layouts; before, once per plane), with dft=fast's bytes."""
+    seen = []
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: _counting(seen))
+    make = _s_make("invariance")
+    route, outcome = _route(
+        gpu.bind("dft_predict", gpu_min_size=0, _share=share), make, reports
+    )
+    assert route[0] == "gpu_s" and outcome == _fast(make)
+    assert seen == []
