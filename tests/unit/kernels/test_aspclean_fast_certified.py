@@ -20,8 +20,9 @@ pass. The outputs stay the reference's bits at every thread count.
   0 and -1, and the call's counts (``_with_force({}, ...)``) show the box pass,
   its cached searches and its restores at run ends, the same at every thread
   count; stops inside runs, the divergence test on box-pass sums included.
-* T7u: the forced fallbacks (``_force``: ``radius_scale``, ``replay_at``) and
-  the refused knobs.
+* T7u: the forced fallbacks (bind's test option ``_force``: ``radius_scale``,
+  ``replay_at``), the double mask rows (``byte_mask``), and the refused knobs,
+  by ``impl("asp", entry, "fast", _force=...)`` and by ``_with_force``.
 * T8u: planes that keep the serial bookkeeping (the history, the stop after a
   Hogbom run, no Hogbom runs, the model as the residual, no budget, no search
   region, another floating-point state, a snapshot that cannot be allocated)
@@ -30,7 +31,9 @@ pass. The outputs stay the reference's bits at every thread count.
 * T1u: the lane changed no device code (the ``#if ASP_DEVICE`` branches and
   the device-only files are L5's).
 
-Small planes (at most 384^2), but T12u's 1024^2.
+Every whole call runs through ``_with_force`` (the counts) at each thread count,
+and through ``impl("asp", entry, "fast", isa=<--kernels-isa>, _force=...)`` at
+the first: the same bits. Small planes (at most 384^2), but T12u's 1024^2.
 """
 
 import json
@@ -43,7 +46,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from astroviper._kernels import impl
 from tests.unit.kernels import test_aspclean_fast as fast_suite
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = fast_suite.ext
 FAST, REFERENCE = fast_suite.FAST, fast_suite.REFERENCE
@@ -56,6 +61,7 @@ L5 = "48dc46c9"
 STATS = (
     "planes",
     "certified_planes",
+    "byte_mask_planes",
     "snapshots",
     "box_passes",
     "cached_searches",
@@ -139,10 +145,9 @@ KERNEL = fast_suite.KERNEL | {"record_components": True}
 # ---------------------------------------------------------------- calls
 def _forced(force, entry, inputs, threads, options):
     """``entry`` through ``_with_force`` on fresh copies of the residual and
-    the model: ``((residual, model, result) or (exception, message), stats)``."""
-    # params: at the conversion (WAVE2 §1.5 #1) a test that needs only the result
-    # calls fast.aspclean.bind(entry, _force=force); the counts stay on the private
-    # _with_force, which this helper and the direct calls below keep using.
+    the model: ``((residual, model, result) or (exception, message), stats)``.
+    The counts are only the private entry's (bind's ``_force`` wrapper returns
+    the result alone)."""
     arguments = inputs | {k: inputs[k].copy() for k in ("residual", "model")}
     try:
         result, stats = ext._with_force(
@@ -153,9 +158,19 @@ def _forced(force, entry, inputs, threads, options):
     return (arguments["residual"], arguments["model"], result), stats
 
 
+def _bound(entry, force=None):
+    """``entry`` of asp=fast by the kernel switch's direct API, in process at
+    the session's ``--kernels-isa``, with ``force`` as bind's test option
+    ``_force`` (None: the module's entry itself)."""
+    options = {} if force is None else {"_force": force}
+    return impl("asp", entry, "fast", isa=OPTIONS["isa"], **options)
+
+
 def _check(inputs, entry="clean", force=None, threads=THREADS, **options):
     """The forced or unforced fast entry gives the reference's outcome at each
-    thread count, with the same counts at each; returns (reference, counts)."""
+    thread count, with the same counts at each, and so does the entry that
+    ``impl(..., _force=force)`` binds, at the first; returns (reference,
+    counts)."""
     expected = fast_suite._call(
         REFERENCE[entry], inputs, fast_suite.REFERENCE_THREADS, options
     )
@@ -165,6 +180,8 @@ def _check(inputs, entry="clean", force=None, threads=THREADS, **options):
         fast_suite._assert_same(got, expected, f"{entry} at {n} threads")
         assert counts is None or stats == counts, (n, stats, counts)
         counts = stats
+    got = fast_suite._call(_bound(entry, force), inputs, threads[0], options)
+    fast_suite._assert_same(got, expected, f"{entry} bound at {threads[0]} threads")
     return expected, counts
 
 
@@ -639,15 +656,94 @@ def test_wide_radii_with_a_factor_of_one_are_the_references(scale, replays):
         ({"replay_at": 2**63}, f"replay_at={2**63}: expected an int >= 0"),
         ({"radius_scale": 10**400}, "radius_scale=10{400}: expected a finite number"),
         ({"snapshot_fails": 1}, "snapshot_fails=1: expected True or False"),
+        ({"byte_mask": 0}, "byte_mask=0: expected True or False"),
+        ({"byte_mask": None}, "byte_mask=None: expected True or False"),
         ({1: 2}, "keys are knob names"),
     ],
 )
-def test_the_knobs_are_checked(force, message):
+def test_the_forced_values_are_checked(force, message):
+    """T7u: a knob that asp=fast does not take, or a value it refuses, raises
+    a ValueError naming it: from bind (``impl``'s ``_force``, before any
+    call), from ``_parse_force`` and from ``_with_force``."""
     inputs, _ = _scene(64, "ones", 10)
+    for entry in ("clean", "clean_cube"):
+        with pytest.raises(ValueError, match=message):
+            impl("asp", entry, "fast", isa=OPTIONS["isa"], _force=force)
+    with pytest.raises(ValueError, match=message):
+        ext._parse_force(force)
     with pytest.raises(ValueError, match=message):
         ext._with_force(force, "clean", **inputs)
     with pytest.raises(ValueError, match="expected 'clean' or 'clean_cube'"):
         ext._with_force({}, "dispatch", **inputs)
+
+
+def test_bind_takes_force_as_its_test_option(monkeypatch):
+    """T7u: ``bind(entry, *, isa="best", _force=None)``: without ``_force`` the
+    module's entry; with a dict a function with the entry's name and
+    docstring that runs ``_with_force`` with the knobs as ``_parse_force``
+    reads them (every one, defaults included) and returns the result alone;
+    another ``_force`` type is a TypeError, another entry or ``isa`` a
+    ValueError, both from bind."""
+    fast_aspclean = fast_suite.fast_aspclean
+    defaults = {
+        "radius_scale": 1.0,
+        "replay_at": 0,
+        "snapshot_fails": False,
+        "byte_mask": True,
+    }
+    assert ext._parse_force({}) == defaults
+    knobs = {"radius_scale": 4, "replay_at": 3, "byte_mask": False}
+    parsed = ext._parse_force(knobs)
+    assert parsed == defaults | knobs and type(parsed["radius_scale"]) is float
+    calls = []
+
+    def spy(force, entry, *args, **kwargs):
+        calls.append((force, entry, args, kwargs))
+        return "result", {"planes": 0}
+
+    for entry in ("clean", "clean_cube"):
+        plain = getattr(ext, entry)
+        assert fast_aspclean.bind(entry) is plain
+        for isa in ("best", "generic"):
+            assert impl("asp", entry, "fast", isa=isa, _force=None) is plain
+            forced = impl("asp", entry, "fast", isa=isa, _force=knobs)
+            assert forced is not plain and forced.__wrapped__ is plain
+            assert (forced.__name__, forced.__doc__) == (plain.__name__, plain.__doc__)
+            with monkeypatch.context() as m:
+                m.setattr(ext, "_with_force", spy)
+                assert forced(1, psf=2) == "result"
+            assert calls.pop() == (parsed, entry, (1,), {"psf": 2})
+        for bad in ([("replay_at", 1)], "replay_at=1", 3):
+            with pytest.raises(TypeError) as raised:
+                fast_aspclean.bind(entry, _force=bad)
+            assert str(raised.value) == (
+                f"_force must be a dict or None, not {type(bad).__name__}"
+            )
+        with pytest.raises(ValueError, match="^isa='avx2': expected 'best'"):
+            fast_aspclean.bind(entry, isa="avx2", _force={})
+    with pytest.raises(ValueError, match="'dispatch' is not an entry of"):
+        fast_aspclean.bind("dispatch", _force={})
+    assert not calls
+
+
+@pytest.mark.parametrize("entry", ["clean", "clean_cube"])
+def test_the_double_mask_rows_are_the_references(entry):
+    """T7u: ``byte_mask=False`` keeps every box pass on the scale-0 mask's
+    double rows, which no production plane reads (its scale-0 mask holds only
+    1.0 and +0.0, so the box pass reads it as bytes, U1.2): the reference's
+    bits at threads 1, 3, 6, 0 and -1, no certified plane on the bytes; by
+    default every one, with the same other counts."""
+    if entry == "clean":
+        inputs, fused = _scene(128, "disk", 120, seed=1)
+        options, planes = PRODUCTION | {"asp_fused_threshold": fused}, 1
+    else:
+        inputs, fused = _cube()
+        options, planes = fast_suite.CORAL | {"asp_fused_threshold": fused}, 3
+    _, doubles = _check(inputs, entry, force={"byte_mask": False}, **options)
+    assert doubles["certified_planes"] == planes and doubles["box_passes"] > 0, doubles
+    assert doubles["byte_mask_planes"] == 0, doubles
+    _, default = _check(inputs, entry, threads=(1,), **options)
+    assert default == doubles | {"byte_mask_planes": planes}, (default, doubles)
 
 
 # ---------------------------------------------------------------- T8u
@@ -835,6 +931,9 @@ def test_the_floating_point_control_bits_are_the_device_routes():
 # ---------------------------------------------------------------- T12u
 MEMORY = """
 import ctypes, json
+# glibc: every block of 128 KiB or more is a mapping of its own, from its malloc to its
+# free (M_MMAP_THRESHOLD = -3, set: no dynamic raise of the threshold); 1 = done
+MALLOPT = ctypes.CDLL(None).mallopt(-3, 128 * 1024)
 import numpy as np
 from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as ext
 
@@ -885,7 +984,7 @@ def call(threads, divergence):
 
 for t in (1, 6):  # warm-up: the pools, the plans
     call(t, 1), call(t, -1)
-out = {}
+out = {"mallopt": MALLOPT}
 for t in (1, 3, 6, 0, -1):
     rows = [call(t, d) for d in (1, -1, 1, -1)]
     out[t] = {"on": [r[0] for r in rows[0::2]], "off": [r[0] for r in rows[1::2]],
@@ -904,16 +1003,32 @@ def test_the_snapshots_are_one_per_plane_cleaned_at_once(run_python):
     with the divergence test on (a snapshot of residual and model per
     certified plane, 2 b N = 16 MiB) exceeds the peak with it off (no
     snapshot) by at least one snapshot and at most one per plane cleaned at
-    once, within 10 %: never more snapshots than running workers."""
+    once, within 10 %: never more snapshots than running workers.
+
+    The bounds, derived. The child fixes glibc's mmap threshold at 128 KiB
+    (``mallopt``), so every large block is a mapping of its own, resident from
+    its first write to its free, and the resident memory is at each instant
+    the live large blocks plus the small heap; the peak reset trims the heap.
+    The two calls run the same code, but for the snapshot. Every large block
+    of the call is a plane's (the cube driver's own are per-plane scalars),
+    so the call without the test peaks while some plane runs; in the call
+    with it, that plane holds its snapshot from its start to its end, so its
+    peak is at least one snapshot higher. At no instant are more snapshots
+    live than planes cleaned at once. So one snapshot <= extra <= at_once
+    snapshots, within the small heap (the 10 %). Without the fixed threshold
+    the lower bound does not follow: glibc raises its threshold at each free
+    of a mapped block, and a later 8 MiB block (b N, half a snapshot) then
+    lands in a new mapping or in heap memory freed earlier in the call; the
+    peak without the test moved by one such block from run to run (131.6 or
+    140.0 MB against 148.4 MB with it, so extra was 16.8 or 8.4 MB:
+    eval/phase4/impl/u1/fixr1_t12u_*.log, NOTES_u1 "§1.5 conversion")."""
     out = json.loads(run_python("-c", MEMORY, timeout=600).rpartition("RESULT ")[2])
+    assert out.pop("mallopt") == 1, "glibc's mallopt(M_MMAP_THRESHOLD) refused"
     plane = 2 * 8 * 1024 * 1024
     for t, at_once in (("1", 1), ("3", 3), ("6", 3), ("0", 1), ("-1", 1)):
         row = out[t]
         assert row["certified"] == 3 and row["snapshots"] == 3, (t, row)
         assert row["snapshots_off"] == 0, (t, row)
-        # a certified plane holds its snapshot from its start to its end, so the peak
-        # gains at least one snapshot and at most one per plane cleaned at once (the
-        # planes' own peaks need not coincide)
         extra = min(row["on"]) - min(row["off"])
         assert 0.9 * plane <= extra <= 1.1 * at_once * plane, (t, row, extra)
 
@@ -987,8 +1102,10 @@ def test_the_lane_changed_no_device_code():
 def test_only_the_fast_module_has_the_test_entries():
     """The private entries are the fast module's, and ``_with_force``'s counts
     are ``STATS``; the dev module (asp=gpu's host side, where the box pass
-    never runs) has neither entry."""
-    assert callable(ext._with_force) and callable(ext._pass_check)
+    never runs) has none of them: its ``_pass_check`` is asp=gpu's own (L6b's
+    T16 setup passes), not the box pass's."""
+    assert callable(ext._with_force) and callable(ext._parse_force)
+    assert "Tests (lane U1): the box pass on residual" in ext._pass_check.__doc__
     inputs, _ = _scene(64, "ones", 10)
     _, stats = _forced({}, "clean", inputs, 1, KERNEL)
     assert tuple(stats) == STATS, stats
@@ -996,4 +1113,7 @@ def test_only_the_fast_module_has_the_test_entries():
         from astroviper._kernels.fast.aspclean import _aspclean_dev_ext as dev
     except ImportError:
         return
-    assert not hasattr(dev, "_with_force") and not hasattr(dev, "_pass_check")
+    assert not hasattr(dev, "_with_force") and not hasattr(dev, "_parse_force")
+    if hasattr(dev, "_pass_check"):
+        assert "lane U1" not in dev._pass_check.__doc__
+        assert "the box pass" not in dev._pass_check.__doc__

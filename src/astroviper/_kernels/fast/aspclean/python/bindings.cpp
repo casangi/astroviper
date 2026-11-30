@@ -1896,13 +1896,14 @@ static py::dict clean_cube_dispatch(py::array residual, py::array psf,
 }
 
 // Lane U1, tests only: the private entries of the fast module (defined in its own branch of the module below; never
-// kernel-switch entries). _with_force runs `entry` with the test knobs (the dict form of asp=gpu's _force) and returns
-// its result with the call's counts; _pass_check runs the box pass beside the reference's serial lines.
+// kernel-switch entries). _parse_force checks the test knobs (bind's _force, the dict form of asp=gpu's), _with_force
+// runs `entry` with them and returns its result with the call's counts; _pass_check runs the box pass beside the
+// reference's serial lines.
 namespace certified_entries {
 
 inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
     aspclean_fast::CertifiedForce f;
-    const std::string takes = " (asp=fast takes radius_scale, replay_at and snapshot_fails)";
+    const std::string takes = " (asp=fast takes radius_scale, replay_at, snapshot_fails and byte_mask)";
     for (const auto& item : force) {
         if (!py::isinstance<py::str>(item.first))
             throw py::value_error("_force: keys are knob names" + takes + ", not " +
@@ -1943,6 +1944,10 @@ inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
             if (!py::isinstance<py::bool_>(v))
                 throw py::value_error("_force: snapshot_fails=" + value + ": expected True or False");
             f.snapshot_fails = v.cast<bool>();
+        } else if (key == "byte_mask") {
+            if (!py::isinstance<py::bool_>(v))
+                throw py::value_error("_force: byte_mask=" + value + ": expected True or False");
+            f.byte_mask = v.cast<bool>();
         } else if (key == "nonfinite_at" || key == "fail_at" || key == "poison") {
             throw py::value_error("_force: " + key + " is a device knob of asp=gpu" + takes);
         } else {
@@ -1950,6 +1955,17 @@ inline aspclean_fast::CertifiedForce parse_force(const py::dict& force) {
         }
     }
     return f;
+}
+
+// The knobs of `force` as parse_force reads them, every one: {radius_scale, replay_at, snapshot_fails, byte_mask}.
+inline py::dict parsed_force(const py::dict& force) {
+    const aspclean_fast::CertifiedForce f = parse_force(force);
+    py::dict d;
+    d["radius_scale"] = f.radius_scale;
+    d["replay_at"] = f.replay_at;
+    d["snapshot_fails"] = f.snapshot_fails;
+    d["byte_mask"] = f.byte_mask;
+    return d;
 }
 
 inline py::tuple with_force(const py::module_& m, const py::dict& force, const std::string& entry,
@@ -1967,6 +1983,7 @@ inline py::tuple with_force(const py::module_& m, const py::dict& force, const s
     py::dict stats;
     stats["planes"] = s.planes.load();
     stats["certified_planes"] = s.certified_planes.load();
+    stats["byte_mask_planes"] = s.byte_mask_planes.load();
     stats["snapshots"] = s.snapshots.load();
     stats["box_passes"] = s.box_passes.load();
     stats["cached_searches"] = s.cached_searches.load();
@@ -2035,10 +2052,13 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
     m.doc() =
         "Fast Asp model update: clean and clean_cube of the reference "
         "(deconvolvers.aspclean), with its arguments and results, bit for bit.";
-    // Lane U1, tests only: private entries of this module (asp_clean_fast.hpp's CertifiedCall, PassCheck).
-    // params: _force joins fast.aspclean.bind(entry, *, isa="best", _force=None) at the conversion (WAVE2 §1.5 #1),
-    // which then returns a wrapper of _with_force (the result only); _with_force stays a private attribute of this
-    // module (the tests' counts), never an impl() entry (WAVE2 §2.0).
+    // Lane U1, tests only: private attributes of this module (asp_clean_fast.hpp's CertifiedCall, PassCheck), never
+    // impl() entries or kernels values (WAVE2 §2.0). bind(entry, _force={...}) of __init__.py checks the knobs with
+    // _parse_force and returns a wrapper of _with_force (the result only); the tests read the counts from _with_force.
+    m.def("_parse_force", &certified_entries::parsed_force,
+          "Tests (lane U1): the test knobs of force (bind's _force) as _with_force reads them, every one: a dict of "
+          "radius_scale, replay_at, snapshot_fails and byte_mask; ValueError naming a key or value it refuses.",
+          py::arg("force"));
     m.def(
         "_with_force",
         [m](const py::dict& force, const std::string& entry, const py::args& args, const py::kwargs& kwargs) {
@@ -2046,11 +2066,10 @@ PYBIND11_MODULE(_aspclean_fast_ext, m) {
         },
         "Tests (lane U1): run clean or clean_cube (entry) with the test knobs force, a dict of radius_scale (a "
         "number >= 1 that multiplies every box pass's radius), replay_at (the k-th divergence decision on a "
-        "box pass's sum replays the plane; 0 off) and snapshot_fails (True: every replay snapshot's allocation "
-        "fails); returns (the entry's result, the call's counts).",
+        "box pass's sum replays the plane; 0 off), snapshot_fails (True: every replay snapshot's allocation "
+        "fails) and byte_mask (False: the box pass reads the scale-0 mask's double rows, not its bytes); returns "
+        "(the entry's result, the call's counts).",
         py::arg("force"), py::arg("entry"));
-    // params: _pass_check stays a private attribute of this module at the conversion (never an impl() entry or a
-    // bind keyword; WAVE2 §2.0).
     m.def("_pass_check", &certified_entries::pass_check,
           "Tests (lane U1): the box pass on residual with the scale-0 mask mask0 over box {i0, j0, i1, j1} (or "
           "{nx, ny, -1, -1}) at threads, beside the reference's serial lines over bbox; a dict of both. byte_mask: the "

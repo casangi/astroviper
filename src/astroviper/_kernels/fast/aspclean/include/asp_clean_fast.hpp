@@ -98,18 +98,22 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
 // ---------------------------------------------------------------------------
 // Lane U1, tests only. The box pass of a Hogbom-mode iteration hands the
 // divergence test a sum of squares with a radius (asp_clean_fast.cpp); these
-// let the tests force its two fallbacks and count what a call did, through
-// the private entry _aspclean_fast_ext._with_force (no environment variable).
+// let the tests force its fallbacks and count what a call did: bind's test
+// option _force (fast/aspclean/__init__.py; impl("asp", entry, "fast",
+// _force={...})) and the private entry _aspclean_fast_ext._with_force, which
+// also returns the counts. No environment variable.
 // ---------------------------------------------------------------------------
 struct CertifiedForce {
     double radius_scale = 1.0;   // every box pass's radius times this (>= 1)
     std::int64_t replay_at = 0;  // the k-th decision on a box pass's sum replays the plane (0: never)
     bool snapshot_fails = false; // a plane's replay snapshot is not allocated (as when memory runs out)
+    bool byte_mask = true;       // the box pass reads the scale-0 mask as bytes where they stand for it (false: doubles)
 };
 
 struct CertifiedStats {
     std::atomic<std::int64_t> planes{0};             // planes the fast cleaner ran
     std::atomic<std::int64_t> certified_planes{0};   // of them, with the box pass
+    std::atomic<std::int64_t> byte_mask_planes{0};   // of them, whose box passes read the scale-0 mask as bytes
     std::atomic<std::int64_t> snapshots{0};          // replay snapshots taken
     std::atomic<std::int64_t> box_passes{0};         // box passes made
     std::atomic<std::int64_t> cached_searches{0};    // scale-0 searches served by a box pass

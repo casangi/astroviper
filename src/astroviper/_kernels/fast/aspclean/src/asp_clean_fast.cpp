@@ -2523,7 +2523,10 @@ private:
         const Box& box = initScaleMaskBoxes_[0];
         if (rowExtrema_.empty()) rowExtrema_.resize(1);
         const Mat& w = initScaleMasks_[0];
-        if (mask0BytesState_ == 0) mask0BytesState_ = byte_mask(w, box, mask0Bytes_) ? 1 : -1;
+        if (mask0BytesState_ == 0) {  // the plane's first box pass (a test's _force byte_mask=False: the double rows)
+            mask0BytesState_ = (!call_ || call_->force.byte_mask) && byte_mask(w, box, mask0Bytes_) ? 1 : -1;
+            if (mask0BytesState_ > 0) count(&CertifiedStats::byte_mask_planes);
+        }
         const BoxPass p =
             mask0BytesState_ > 0
                 ? box_pass(residual_, [&](int j) { return mask0Bytes_.row(j); }, nx_, ny_, box, nthreads(),
