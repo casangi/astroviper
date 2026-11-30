@@ -632,20 +632,29 @@ def test_the_kernels_pass_the_ptx_audit(arch):
     assert ptx_audit.violations(ptx, cvt=()) == []
 
 
+def _recorded(patch, device, recorded):
+    """Patch the device's ``module`` with ``recorded`` on the instance, which
+    the calls reach whatever an earlier test left there: a monkeypatch of a
+    method on the shared device instance (another module's test) leaves the
+    bound method as an instance attribute when it is undone, which a patch of
+    the class no longer reaches."""
+    patch.setattr(device, "module", recorded)
+
+
 @pytest.fixture(scope="module")
 def prewarm_instances(device):
     """Every ``(source, kernels, prelude)`` that ``prewarm_call()`` asks of
     the device (through the built fast imager, as a process prewarms)."""
     _built_fast()
     asked = []
-    module = type(device).module
+    module = type(device).module  # the class's: _recorded patches the instance
 
-    def recorded(self, name, name_expressions, *args, **kwargs):
+    def recorded(name, name_expressions, *args, **kwargs):
         asked.append((name, tuple(name_expressions), kwargs.get("prelude")))
-        return module(self, name, name_expressions, *args, **kwargs)
+        return module(device, name, name_expressions, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(type(device), "module", recorded)
+        _recorded(patch, device, recorded)
         gpu.prewarm_call()
     return asked
 
@@ -664,6 +673,28 @@ def test_every_prewarm_call_instance_passes_the_ptx_audit(prewarm_instances, arc
     assert set(names) <= set(_audited())
     ptx = ptx_audit.module_ptx("dft_image", tuple(names), arch, ptx_audit.DFT_PRELUDES)
     assert ptx_audit.violations(ptx, cvt=()) == []
+
+
+def test_the_prewarm_runs_on_the_gpu_within_its_limit_or_raises(device):
+    """``prewarm_call(limit)`` (``gpu/prewarm.py``'s ``dft_image`` branch,
+    with the prewarm's ``gpu_memory_limit``) raises ``RuntimeError`` when its
+    call would not run on the GPU (here: it does not fit within 4096 bytes),
+    as the prewarm of ``python -m astroviper._kernels.gpu.prewarm
+    --kernels`` does then; without a limit it runs on the GPU."""
+    _built_fast()
+    from astroviper._kernels.gpu import prewarm
+
+    message = (
+        "dft_image=gpu: the prewarm's dft_image call (complex64) did not run on "
+        "the GPU (fit)"
+    )
+    with pytest.raises(RuntimeError) as raised:
+        gpu.prewarm_call(limit=("bytes", 4096))
+    assert str(raised.value) == message
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        prewarm.prewarm({"selection": "dft_image=gpu", "gpu_memory_limit": 4096})
+    timings = prewarm.prewarm({"selection": "dft_image=gpu"})
+    assert timings["kernels"] == ["dft_image"]
 
 
 #: Calls of the memo's size (160 x 160 pixels, one band) of each image kind
@@ -705,15 +736,15 @@ def test_prewarm_compiled_the_kernels_of_a_memo_size_call(
     asked, runs = [], []
     module, prepare = type(device).module, gpu._Run.prepare
 
-    def recorded(self, source, expressions, *args, **kwargs):
+    def recorded(source, expressions, *args, **kwargs):
         asked.extend(expressions)
-        return module(self, source, expressions, *args, **kwargs)
+        return module(device, source, expressions, *args, **kwargs)
 
     def keep(self):
         runs.append(self)
         return prepare(self)
 
-    monkeypatch.setattr(type(device), "module", recorded)
+    _recorded(monkeypatch, device, recorded)
     monkeypatch.setattr(gpu._Run, "prepare", keep)
     call.run(gpu.bind(entry, gpu_min_size=0))
     (run,) = runs
@@ -1691,7 +1722,8 @@ def test_the_routes_are_the_designs():
     assert reasons == ("floor", "fill", "fit", "device_busy", "resources")
     source = Path(gpu.__file__).read_text(encoding="utf-8")
     assert "cpu_engine" not in source
-    assert re.findall(r"\bengine=(\w+)", source) == ["_IR"] * 3
+    # decide, _cpu's _image_part, and the prewarm's decide (_prewarm_run)
+    assert re.findall(r"\bengine=(\w+)", source) == ["_IR"] * 4
     assert gpu._IR == "I"
 
 

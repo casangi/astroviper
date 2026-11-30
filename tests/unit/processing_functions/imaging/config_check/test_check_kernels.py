@@ -142,7 +142,7 @@ INVALID = [
         {"gpu_min_size": {"weights": 0}},
         ValueError,
         "kernels['gpu_min_size']: kernel 'weights' has no gpu implementation; "
-        "kernels with one: asp, dft, fft, grid, hogbom",
+        "kernels with one: asp, dft, dft_image, fft, grid, hogbom",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},

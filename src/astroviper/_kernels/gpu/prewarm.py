@@ -15,8 +15,10 @@ Hogbom run on the device (its floor at 0), each gridder entry in each
 production signature, on a small grid (``grid._prewarm_calls``), and the DFT's
 ``dft_predict`` at each cos/sin variant that its "auto" rule can choose on the
 device, for a real and a complex model of 64 x 64 pixels with w != 0
-(``dft.prewarm_call``), then prints the timings as one JSON line. Without
-``--kernels`` every available GPU
+(``dft.prewarm_call``), and the DFT imager's two entries for each image
+dtype, on 64 x 64 pixels with w != 0, then the kernels that its "auto" rule
+chooses for 160 x 160 pixels (``dft_image.prewarm_call``), then prints the
+timings as one JSON line. Without ``--kernels`` every available GPU
 implementation is prewarmed, with no memory limit but CuPy's. Exits with
 status 1 and the reason on standard error when the GPU cannot run them (an
 invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, asp=gpu's host
@@ -44,14 +46,30 @@ from astroviper._kernels._switch import (
     memory_limit,
     parse_kernels,
 )
-from astroviper._kernels.gpu import _runtime, aspclean, dft, fft, grid, hogbom
+from astroviper._kernels.gpu import (
+    _runtime,
+    aspclean,
+    dft,
+    dft_image,
+    fft,
+    grid,
+    hogbom,
+)
 
 #: The GPU implementation of each kernel that has one. Each imports with
 #: neither CuPy nor a fast module; one that needs a compiled extension says
 #: whether it is there with ``available()`` (hogbom's, fft's and grid's need
 #: none: grid=gpu runs without grid=fast; asp's needs ``_aspclean_dev_ext``;
-#: dft's says whether CuPy is installed).
-MODULES = {"hogbom": hogbom, "fft": fft, "asp": aspclean, "grid": grid, "dft": dft}
+#: dft's says whether CuPy is installed; dft_image's whether CuPy is installed
+#: and the fast imager, ``_dft_image_fast_ext``, is built).
+MODULES = {
+    "hogbom": hogbom,
+    "fft": fft,
+    "asp": aspclean,
+    "grid": grid,
+    "dft": dft,
+    "dft_image": dft_image,
+}
 
 
 def prewarm_kernels(kernels=None):
@@ -171,6 +189,8 @@ def prewarm(kernels=None):
                 )
     if "dft" in kernels:
         dft.prewarm_call(limit=limit)  # RuntimeError unless on the GPU
+    if "dft_image" in kernels:
+        dft_image.prewarm_call(limit=limit)  # RuntimeError unless on the GPU
     t2 = time.perf_counter()
     return {
         "kernels": kernels,

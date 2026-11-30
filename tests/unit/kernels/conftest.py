@@ -178,6 +178,34 @@ def tiny_dft(kernels=None):
 """
 
 
+#: Source of ``tiny_dft_image(kernels=None)``: one ``dft_image`` call through the
+#: shim (or through ``resolve``, as ``tiny_hogbom``) of 4 x 4 pixels and two
+#: samples with w != 0 (dft_image=gpu's route to the GPU at a floor of 0; its 32
+#: terms, kept samples x pixels, are below its default floor).
+TINY_DFT_IMAGE = """
+def tiny_dft_image(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders import (
+        direct_fourier_transform_cpp as shim,
+    )
+
+    dft_image = shim.dft_image
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_image = resolve(kernels, "dft_image", "dft_image")
+    l = (np.arange(4) - 2) * 1.0e-3
+    image = np.zeros((1, 1, 1, 4, 4), np.complex128)
+    vis = np.ones((1, 2, 1, 1), np.complex128)
+    uvw = np.array([[[10.0, 20.0, 5.0], [-30.0, 15.0, 2.5]]])
+    maps = [np.zeros(1, np.int64)] * 3  # the frequency, time and pol maps
+    weight = np.ones((1, 2, 1, 1))
+    dft_image(image, np.zeros((1, 1, 1)), vis, uvw, np.array([1.0e9]), *maps, weight, l, l)
+    return image
+"""
+
+
 #: Source of ``tiny_grid(kernels=None)``: one call of each gridder entry
 #: through the shim (or through ``resolve``, as ``tiny_hogbom``), of one sample
 #: at the centre of a 16 x 16 grid.

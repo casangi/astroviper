@@ -108,7 +108,7 @@ def test_registry_holds_the_reference_pairs():
         "fft": {"ref", "gpu"},
         "grid": {"ref", "fast", "gpu", "ref1"},
         "weights": {"ref"},
-        "dft_image": {"ref", "fast"},
+        "dft_image": {"ref", "fast", "gpu"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -546,10 +546,10 @@ INVALID_VALUES = [
         "'gpu'; its implementations: ref",
     ),
     (
-        "dft_image=gpu",
+        "dft_image=ref1",
         ValueError,
-        "kernels='dft_image=gpu', token 'dft_image=gpu': 'dft_image' has no "
-        "implementation 'gpu'; its implementations: fast, ref",
+        "kernels='dft_image=ref1', token 'dft_image=ref1': 'dft_image' has no "
+        "implementation 'ref1'; its implementations: fast, gpu, ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -601,7 +601,7 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, dft, fft, grid, hogbom",
+            "kernels with one: asp, dft, dft_image, fft, grid, hogbom",
         )
         for kernel in ("weights", "hogbum")
     ],
@@ -687,13 +687,13 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image")
     [
         ("ref", "ref ref ref ref ref ref ref"),
         ("fast", "fast fast fast ref fast ref fast"),
-        ("gpu", "gpu gpu gpu gpu gpu ref ref"),
-        ("gpu,fft=ref", "gpu gpu gpu ref gpu ref ref"),
+        ("gpu", "gpu gpu gpu gpu gpu ref gpu"),
+        ("gpu,fft=ref", "gpu gpu gpu ref gpu ref gpu"),
         ("asp=gpu", "ref ref gpu ref ref ref ref"),
         ("fast,asp=gpu", "fast fast gpu ref fast ref fast"),
-        ("gpu,asp=fast", "gpu gpu fast gpu gpu ref ref"),
+        ("gpu,asp=fast", "gpu gpu fast gpu gpu ref gpu"),
         ("dft=gpu", "gpu ref ref ref ref ref ref"),
-        ("gpu,dft=fast", "fast gpu gpu gpu gpu ref ref"),
+        ("gpu,dft=fast", "fast gpu gpu gpu gpu ref gpu"),
         ("fast,dft=gpu", "gpu fast fast ref fast ref fast"),
         ("fast,hogbom=gpu", "fast gpu fast ref fast ref fast"),
         ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast ref fast"),
@@ -706,17 +706,20 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image")
         ("ref1", "ref ref ref ref ref1 ref ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref ref"),
         ("fast,grid=ref1", "fast fast fast ref ref1 ref fast"),
-        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 ref ref"),
+        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 ref gpu"),
         ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref fast"),
         ("weights=ref", "ref ref ref ref ref ref ref"),
         ("grid=fast", "ref ref ref ref fast ref ref"),
         ("fast,grid=ref", "fast fast fast ref ref ref fast"),
         ("grid=gpu", "ref ref ref ref gpu ref ref"),
-        ("gpu,grid=ref", "gpu gpu gpu gpu ref ref ref"),
+        ("gpu,grid=ref", "gpu gpu gpu gpu ref ref gpu"),
         ("dft_image=fast", "ref ref ref ref ref ref fast"),
         ("fast,dft_image=ref", "fast fast fast ref fast ref ref"),
         ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast"),
         ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu ref fast"),
+        ("dft_image=gpu", "ref ref ref ref ref ref gpu"),
+        ("gpu,dft_image=ref", "gpu gpu gpu gpu gpu ref ref"),
+        ("fast,dft_image=gpu", "fast fast fast ref fast ref gpu"),
     ],
     ids=str,
 )
@@ -897,6 +900,7 @@ def test_the_real_gpu_modules_take_their_options(fresh):
         ("fft", ("ifft_uv_to_lm",)),
         ("grid", ("anti_alias_grid",)),
         ("dft", ("dft_predict",)),
+        ("dft_image", ("dft_image", "dft_image_uv_sampling")),
     ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:

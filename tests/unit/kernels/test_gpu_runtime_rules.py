@@ -350,7 +350,7 @@ def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation():
             parse_kernels({"gpu_min_size": {kernel: 0}})
         assert str(raised.value) == (
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, dft, fft, grid, hogbom"
+            "kernels with one: asp, dft, dft_image, fft, grid, hogbom"
         )
 
 
@@ -359,18 +359,22 @@ def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     """Without a selection of a ``gpu`` kernel, the modules whose extension is
     available; a selection is prewarmed whatever it is (no device is
     touched here)."""
-    # asp's host module; dft's CuPy
+    # asp's host module; dft's CuPy; dft_image's CuPy and fast imager
     asp = ["asp"] if prewarm.MODULES["asp"].available() else []
     dft = ["dft"] if prewarm.MODULES["dft"].available() else []
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *asp, "grid", *dft]
-    assert prewarm.prewarm_kernels("dft=fast") == ["hogbom", "fft", *asp, "grid", *dft]
+    image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
+    every = ["hogbom", "fft", *asp, "grid", *dft, *image]
+    assert prewarm.prewarm_kernels() == every
+    assert prewarm.prewarm_kernels("dft=fast") == every
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
     monkeypatch.setitem(prewarm.MODULES, "dft", missing)
+    monkeypatch.setitem(prewarm.MODULES, "dft_image", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
     assert prewarm.prewarm_kernels() == ["hogbom", "grid"]
     assert prewarm.prewarm_kernels("fft=gpu") == ["fft"]
     assert prewarm.prewarm_kernels("dft=gpu,fft=gpu") == ["dft", "fft"]
+    assert prewarm.prewarm_kernels("dft_image=gpu") == ["dft_image"]
     assert prewarm.prewarm_kernels({"selection": "fft=gpu"}) == ["fft"]
     with pytest.raises(ValueError, match="kernels='fft=fast', token 'fft=fast'"):
         prewarm.prewarm_kernels("fft=fast")

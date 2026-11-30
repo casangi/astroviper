@@ -13,10 +13,15 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
                         anti_alias_degrid (cuda/grid_exact.cu, bit for bit)
     gpu/dft.py          dft=gpu: dft_predict (the exact direct sum on the device,
                         dft=fast's bytes; dft=fast runs the calls it routes)
+    gpu/dft_image.py    dft_image=gpu: dft_image, dft_image_uv_sampling (the
+                        exact DFT imaging on the device, the fast imager's
+                        engine IR bytes; needs that imager, whose engine IR
+                        runs the calls it routes)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
     gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact
-                        IEEE helpers (Device.module(..., prelude=...))
+                        IEEE helpers, and dft_phasor.cuh, the DFT's cos/sin of
+                        turns (Device.module(..., prelude=...))
 
 Importing this package imports neither CuPy nor any CUDA library: CuPy is
 imported at the first call that runs on the GPU (``_runtime.require_device``),
