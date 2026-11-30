@@ -120,6 +120,27 @@ A degrid call allocates ``24 C + 8 n_pol_out`` bytes. Both come from malloc
 and are freed when the call returns. There are no copies of the arrays and
 no per-thread grids, and nothing is kept from one call to the next.
 
+Speed, measured on one machine (12 cores, 24 threads), best of 5 or 7 calls,
+warm grids, float64 data weights (``eval/phase4/impl/l7/bench``):
+
+* the Cygnus A Briggs call (631,260 samples, a 4000 x 4000 float64 grid):
+  ``grid_imaging_weights`` 7.3 ms on one thread against the reference's 7.4
+  ms, 3.8 ms on 6 threads, 4.0 to 4.6 ms on 12 or 24; ``degrid_imaging_weights``
+  7.5 ms (9.9 ms), 1.5 ms on 6 threads, 1.0 to 1.2 ms on 12;
+* 102.4 M samples (64 channels on 8 planes of 2048 x 2048): the gridder 2.6
+  s on one thread against 3.3 s, 0.93 s on 6 and 0.84 s on 12 threads; the
+  degrid 2.9 s (3.0 s), 0.47 s on 6 and 0.28 s on 12;
+* 10**9 samples in 20 calls into one grid: the gridder 10.3 s on 6 threads
+  against the reference's 32.5 s, the degrid 5.5 s against 33.7 s.
+
+The gridder gains little on one thread and little past 6 threads: its work
+is two scattered read-modify-writes a sample on a grid larger than the
+caches, plus the sum_weight chain, which one thread adds per block (bucketing
+each band's updates, which spares each band ticket its scan of the block's
+records, was measured no faster at 102.4 M samples and slower on the Cygnus
+call at 6 threads, so it is not done). Calls of fewer than 2**16 samples run
+on one thread (the cap above).
+
 ``ISA`` is ``"generic"``: the module has the baseline routines only, which
 both values of the ``isa`` option of :func:`bind` select. The extension's
 private entries ``_weights_blocked`` (the same rules and drivers with a given
