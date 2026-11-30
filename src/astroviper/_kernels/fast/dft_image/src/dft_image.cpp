@@ -38,6 +38,7 @@
 
 #include "../../dft/include/dft_fast.hpp"
 #include "dft_image_fast.hpp"
+#include "isa.hpp"
 #include "strict_fp.hpp"
 
 namespace dft_image_fast {
@@ -1028,14 +1029,6 @@ const Kernels& kernels(Isa isa) {
     static_cast<void>(isa);  // read in a build with the AVX2 routines only
     static const Kernels generic = generic_kernels();
     return generic;
-}
-
-// params: replaced by best_isa() of fast/common/isa.hpp at the merge
-Isa best_isa() {
-#if defined(DFT_IMAGE_FAST_AVX2)
-    if (__builtin_cpu_supports("avx2")) return Isa::avx2;
-#endif
-    return Isa::generic;
 }
 
 }  // namespace dft_image_fast

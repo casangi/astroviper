@@ -42,6 +42,7 @@
 #include <utility>
 
 #include "dft_image_fast.hpp"
+#include "isa.hpp"
 #include "pyaccept.hpp"
 #include "strict_fp.hpp"
 
@@ -80,14 +81,9 @@ Entry parse_entry(const std::string& name) {
                                 "': expected 'dft_image' or 'dft_image_uv_sampling'");
 }
 
-// params: astroviper::fast::parse_isa (fast/common/isa.hpp) at the merge
-Isa parse_isa(const std::string& isa) {
-    if (isa == "best") return dft_image_fast::best_isa();
-    if (isa == "generic") return Isa::generic;
-    throw std::invalid_argument("isa='" + isa +
-                                "': expected 'best' (the best instruction set of the CPU) or "
-                                "'generic' (the baseline routines)");
-}
+// The isa option of the entries: "best" (best_isa()) or "generic", else
+// std::invalid_argument (ValueError), the fast modules' parse_isa (isa.hpp).
+using astroviper::fast::parse_isa;
 
 Engine parse_engine(const std::string& engine) {
     if (engine == "auto") return Engine::automatic;
@@ -422,7 +418,7 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
         "with its small-angle series replaced by the function it truncates (mode P), "
         "declining every call outside its domain to the reference";
     // The routines that isa="best" selects in this process.
-    module.attr("ISA") = dft_image_fast::kernels(dft_image_fast::best_isa()).isa;
+    module.attr("ISA") = dft_image_fast::kernels(astroviper::fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     module.attr("SMALL_ANGLE") = dft_image_fast::kSmallAngleMode;
     module.def(

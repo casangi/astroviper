@@ -77,7 +77,7 @@ def rebind_shim(trace_dir):
     ``dft_image=fast`` in this process (``bind(entry)``), each call traced to
     ``trace_dir``; their callers import them from the shim at call time.
     Returns the process id."""
-    # params: kernels="dft_image=fast" at R1
+    # R1i: the drivers' kernels={"selection": "dft_image=fast"} replaces this
     import importlib
     import os
 
