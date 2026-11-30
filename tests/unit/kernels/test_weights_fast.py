@@ -53,8 +53,10 @@ def entry_of(case, isa=ISA):
 
 
 def reference_run(case):
-    """The reference's outcome and bytes for a fresh case."""
-    outcome = wc.outcome(getattr(reference, case.entry), case)
+    """The reference's outcome and bytes for a fresh case, under the error
+    policy of the implementations' calls (every NumPy error ignored)."""
+    with np.errstate(all="ignore"):
+        outcome = wc.outcome(getattr(reference, case.entry), case)
     return outcome, case.snapshot()
 
 
