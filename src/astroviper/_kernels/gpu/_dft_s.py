@@ -547,12 +547,14 @@ def _share_arguments(call, r_s, t):
 
 class _Share:
     """The CPU's share of a path S call: the flat rows [r_s, n_rows), run by
-    ``dft=fast``'s extension (``dft_predict(*args)``) in a worker thread
-    while the GPU computes its rows; ``rows``, ``samples`` and ``mac`` are
-    the share's used rows, samples and multiply-adds."""
+    ``dft=fast``'s extension (``dft_predict(*args, isa=isa)``, ``isa`` the
+    call's ``_cpu_isa``) in a worker thread while the GPU computes its rows;
+    ``rows``, ``samples`` and ``mac`` are the share's used rows, samples and
+    multiply-adds."""
 
-    def __init__(self, fast, args, r_s, n_rows, rows, samples, mac):
-        self.fast, self.args, self.r_s, self.n_rows = fast, args, r_s, n_rows
+    def __init__(self, fast, args, isa, r_s, n_rows, rows, samples, mac):
+        self.fast, self.args, self.isa = fast, args, isa
+        self.r_s, self.n_rows = r_s, n_rows
         self.rows, self.samples, self.mac = rows, samples, mac
         self.thread = None
         self.path = self.error = None
@@ -567,8 +569,7 @@ class _Share:
         clock = _dft()._clock
         t0 = clock()
         try:
-            # params: pass isa=_cpu_isa to _dft_fast_ext.dft_predict at the merge (the process's ISA until then)
-            self.path = self.fast.dft_predict(*self.args)
+            self.path = self.fast.dft_predict(*self.args, isa=self.isa)
         except BaseException as e:  # raised after the GPU's rows
             self.error = e
         self.seconds = clock() - t0
@@ -592,13 +593,14 @@ class _Share:
         return None, None
 
 
-def _share(fast, call, planes, sizes, available, used, r_s, n_rows, t, n_pol):
+def _share(fast, call, planes, sizes, available, used, r_s, n_rows, t, n_pol, isa):
     """``(share, rule)``: the CPU's share of the flat rows [r_s, n_rows)
     (:class:`_Share`, not started), or None: the GPU computes every row,
     because the share has no used row (``rule`` None), the planes' weights do
     not all fit on the device with the block buffers (``"memory"``) or
     ``decide()`` would not send the share to path S on the call's planes
-    (``"decide"``: such a share never runs on the CPU)."""
+    (``"decide"``: such a share never runs on the CPU); ``isa``: the call's
+    ``_cpu_isa``, that of the share's ``decide`` and ``dft_predict``."""
     cpu_rows = used.size - int(np.searchsorted(used, r_s))
     if cpu_rows == 0:
         return None, None
@@ -614,13 +616,12 @@ def _share(fast, call, planes, sizes, available, used, r_s, n_rows, t, n_pol):
     m_time, m_chan = call.model.shape[:2]
     indices = {q.index for q in planes}
     engines = tuple("S" if p in indices else None for p in range(m_time * m_chan))
-    # params: pass isa=_cpu_isa to _dft_fast_ext.decide at the merge (the process's ISA until then)
-    path, share_engines = fast.decide(*args)
+    path, share_engines = fast.decide(*args, isa=isa)
     if path != "S" or tuple(share_engines) != engines:
         return None, DECIDE
     samples = cpu_rows * sum(q.chans.size for q in planes)
     mac = sum(q.mac for q in planes) * cpu_rows // used.size
-    return _Share(fast, args, r_s, n_rows, cpu_rows, samples, mac), None
+    return _Share(fast, args, isa, r_s, n_rows, cpu_rows, samples, mac), None
 
 
 def _write(vis3, rows, chans, out):
@@ -871,7 +872,17 @@ def run(executor, fast, call, planes, options, stats):
         vis3 = call.vis.reshape(-1, call.vis.shape[2], n_pol)
         if r_s < n_rows:
             share, refused = _share(
-                fast, call, planes, sizes, available, used, r_s, n_rows, t, n_pol
+                fast,
+                call,
+                planes,
+                sizes,
+                available,
+                used,
+                r_s,
+                n_rows,
+                t,
+                n_pol,
+                options.cpu_isa,
             )
             stats["share_rule"] = refused or rule
         if share is None:

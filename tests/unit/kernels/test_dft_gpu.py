@@ -696,9 +696,10 @@ def test_bind_names_its_entry_and_wraps_it():
 
 # ---------------------------------------------------------------------------------------------- 2. _cpu_isa
 def _isa_spy(calls):
-    """The fast extension, its ``decide`` and ``dft_predict`` recording the
-    ``isa`` that each call gives them (a keyword without a default here, so
-    that a call without one raises); path S's private entries passed on."""
+    """The fast extension, its ``decide`` and ``dft_predict`` and path S's
+    private entries ``_analyse`` and ``_pack`` recording the ``isa`` that each
+    call gives them (a keyword without a default here, so that a call
+    without one raises)."""
 
     def decide(*args, isa, **kwargs):
         calls.append(("decide", isa))
@@ -708,23 +709,31 @@ def _isa_spy(calls):
         calls.append(("dft_predict", isa))
         return ext.dft_predict(*args, isa=isa, **kwargs)
 
+    def _analyse(*args, isa):
+        calls.append(("_analyse", isa))
+        return ext._analyse(*args, isa=isa)
+
+    def _pack(*args, isa):
+        calls.append(("_pack", isa))
+        return ext._pack(*args, isa=isa)
+
     return types.SimpleNamespace(
         DECLINED=ext.DECLINED,
         ISA=ext.ISA,
         dft_predict=dft_predict,
         decide=decide,
-        _analyse=ext._analyse,
-        _pack=ext._pack,
+        _analyse=_analyse,
+        _pack=_pack,
     )
 
 
 #: name: (factory, bind options, route, the calls of the extension in order)
 ISA_ROUTES = {
-    "S": (  # gpu_s (the recorder)
+    "S": (  # gpu_s (the recorder): the decision, then each plane's analysis
         fc.DECIDE_CASES["S-invariance"][0],
         {"gpu_min_size": 0},
         ON_GPU,
-        ("decide",),
+        ("decide", "_analyse", "_analyse"),
     ),
     "floor": (  # below the default floor by its shape: no decide
         fc.DECIDE_CASES["B-planes_and_maps"][0],
@@ -765,10 +774,11 @@ def test_cpu_isa_reaches_every_call_of_the_fast_extension(
     name, cpu_isa, monkeypatch, reports, recorder
 ):
     """``_cpu_isa`` is the ``isa`` of each call of the fast extension (the
-    call's decision and its CPU route), in process at both values, and the
-    bytes are ``dft=fast``'s. A keyword ``isa`` of the call itself (not a
-    parameter of the reference) reaches no call of the extension: the
-    reference runs it, as for ``dft=fast``. (The share's calls: test 48.)"""
+    call's decision, path S's analysis and its CPU route), in process at both
+    values, and the bytes are ``dft=fast``'s. A keyword ``isa`` of the call
+    itself (not a parameter of the reference) reaches no call of the
+    extension: the reference runs it, as for ``dft=fast``. (The share's
+    calls: test 48; gpu_s's packing and share: test_dft_gpu_s.py 38.)"""
     make, options, expected, entries = ISA_ROUTES[name]
     calls = []
     monkeypatch.setattr(gpu, "_fast_ext", lambda: _isa_spy(calls))

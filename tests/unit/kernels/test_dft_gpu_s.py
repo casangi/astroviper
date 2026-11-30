@@ -17,14 +17,16 @@ of ``_dft_s.executor``, a stub device in place of
 ``_runtime.require_device`` and a large ``_dft_s._available``. Tests 8-13
 run on the device (``_runtime.require_device()``, or they skip), the entry
 bound as ``gpu.bind("dft_predict", gpu_min_size=0,
-gpu_memory_limit=6442450944)``; 14-16 need no device. Tests 17-25 are the
+gpu_memory_limit=6442450944, _cpu_isa=<the session's --kernels-isa>)``;
+14-16 need no device. Tests 17-25 are the
 shares of path S's rows with ``dft=fast`` (``_share``) and the zero-tile skip:
 17 and 25 need no device (25 uses the twin), 18-24 run on it. Tests 26-31 are
 step 4's, after the merges of L3b (engine O) and L4 (the path ``"gpu"``):
 26, 27, 29 and the first of 30 need no device (29 uses the twin), nor the
 first of 28 (the twin); the second of 28, the second of 30 and 31 run on
 it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
-and the second of 35 use the twin); the second of 37 runs on it.
+and the second of 35 use the twin); the second of 37 runs on it. Test 38
+is the kernels parameter's conversion (the twin).
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -38,8 +40,8 @@ and the second of 35 use the twin); the second of 37 runs on it.
 3. C3 with the twin, through ``gpu.bind("dft_predict", gpu_min_size=0)``:
    every case of ``fc.S_CASES`` gives ``dft=fast``'s bytes, on the path
    ``"gpu_s"`` with its trace fields (the empty trivial cases are routed,
-   ``"empty"``), at threads 1, 3, 0 and -1, every ``_cpu_isa`` of the
-   process, blocks of 8 and 256 samples, bands of 6 and 64 packed rows and
+   ``"empty"``), at threads 1, 3, 0 and -1, both ``_cpu_isa`` values (in
+   process), blocks of 8 and 256 samples, bands of 6 and 64 packed rows and
    both cos/sin variants.
 4. Extra path S calls, each with ``dft=fast``'s bytes: an all-zero model
    plane (no components: +0.0 written, NaN kept), NaN visibilities kept and
@@ -184,6 +186,10 @@ and the second of 35 use the twin); the second of 37 runs on it.
 37. The real rule (no engine-R world): fc.DECIDE_CASES keep calls of the
     path ``"gpu"`` (engine R by L3b's rule, w != 0); B-sparse_95 on the
     device, shared with the CPU and at the EMU mask 15, dft=fast's bytes.
+38. ``_cpu_isa`` is the ``isa`` of every call of the fast extension on
+    gpu_s's route (the call's ``decide``, each plane's ``_analyse`` and
+    ``_pack``, the CPU share's ``decide`` and ``dft_predict``), at both
+    values in process, with dft=fast's bytes.
 """
 
 import functools
@@ -206,6 +212,7 @@ from astroviper._kernels.gpu import dft as gpu
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_dft_fast as fc
 from tests.unit.kernels import test_dft_fast_o as fo
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
@@ -222,8 +229,10 @@ FAST_SOURCES = Path(__file__).parents[3] / "src/astroviper/_kernels/fast/dft"
 #: pool limit in the gates' sessions).
 LIMIT = 6442450944
 
-#: The CPU ISAs of the routes this process can run (``_cpu_isa``).
-CPU_ISAS = ("best", "generic") if ext.ISA == "generic" else ("best",)
+#: The ``_cpu_isa`` of the device tests' entries (the session's
+#: ``--kernels-isa``), and the two that the routes are tested at in process.
+ISA = OPTIONS["isa"]
+CPU_ISAS = ("best", "generic")
 #: The cases of fc.S_CASES with nothing to compute.
 EMPTY = {
     "trivial_no_polarization",
@@ -998,11 +1007,11 @@ def device():
 
 
 def _on_device(**options):
-    """The entry bound as the device tests call it: ``gpu_min_size=0`` and
-    the tests' device memory limit, with ``options``."""
-    return gpu.bind(
-        "dft_predict", **({"gpu_min_size": 0, "gpu_memory_limit": LIMIT} | options)
-    )
+    """The entry bound as the device tests call it: ``gpu_min_size=0``, the
+    tests' device memory limit and the session's ``_cpu_isa``, with
+    ``options``."""
+    defaults = {"gpu_min_size": 0, "gpu_memory_limit": LIMIT, "_cpu_isa": ISA}
+    return gpu.bind("dft_predict", **(defaults | options))
 
 
 def _assert_bitwise(got, want):
@@ -3153,3 +3162,56 @@ def test_the_path_gpu_under_the_real_rule(device, reports, options):
     else:
         assert fields["cpu_rows"] > 0 and fields["share_refused"] is None
         assert fields["cpu_path"] == "B"
+
+
+# ---------------------------------------------------------------------------------------------- 38. the isa
+class _IsaSpy:
+    """The fast extension, each of its entries that gpu_s's route calls
+    recording the ``isa`` it is given (a keyword without a default here, so
+    that a call without one raises)."""
+
+    def __init__(self):
+        self.DECLINED, self.ISA, self.calls = ext.DECLINED, ext.ISA, []
+        self._lock = threading.Lock()
+
+    def _record(self, entry, isa):
+        with self._lock:  # the share's dft_predict runs in its thread
+            self.calls.append((entry, isa))
+
+    def decide(self, *args, isa, **kwargs):
+        self._record("decide", isa)
+        return ext.decide(*args, isa=isa, **kwargs)
+
+    def dft_predict(self, *args, isa, **kwargs):
+        self._record("dft_predict", isa)
+        return ext.dft_predict(*args, isa=isa, **kwargs)
+
+    def _analyse(self, *args, isa):
+        self._record("_analyse", isa)
+        return ext._analyse(*args, isa=isa)
+
+    def _pack(self, *args, isa):
+        self._record("_pack", isa)
+        return ext._pack(*args, isa=isa)
+
+
+@pytest.mark.parametrize("cpu_isa", CPU_ISAS)
+def test_cpu_isa_reaches_every_call_of_the_fast_extension(
+    cpu_isa, monkeypatch, twin, reports
+):
+    """``_cpu_isa`` is the ``isa`` of each call of the fast extension on
+    gpu_s's route, in process at both values: the call's ``decide``, each
+    plane's ``_analyse`` and ``_pack``, and its CPU share's ``decide`` and
+    ``dft_predict`` (the invariance call, 2 planes, half its rows shared);
+    dft=fast's bytes."""
+    spy = _IsaSpy()
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: spy)
+    make = _s_make("invariance")
+    bound = gpu.bind("dft_predict", gpu_min_size=0, _share=0.5, _cpu_isa=cpu_isa)
+    route, outcome = _route(bound, make, reports)
+    assert route[0] == "gpu_s" and route[1]["cpu_rows"] > 0
+    assert outcome == _fast(make)
+    entries = ["decide", "_analyse", "_analyse", "decide", "_pack", "_pack"]
+    entries.append("dft_predict")
+    assert sorted(spy.calls) == sorted((e, cpu_isa) for e in entries)
+    assert spy.calls[:3] == [(e, cpu_isa) for e in entries[:3]]
