@@ -866,7 +866,15 @@ def test_an_ndarray_subclass(twin, reports):
 
 
 def test_no_layout(monkeypatch, twin, reports):
-    fast = _fast_with(_analyse=lambda *a, **k: None)
+    """Without a kept decision (a decide that keeps none: gpu_s then analyses
+    the planes itself), ``_analyse`` giving no layout routes ``"layout"``,
+    dft=fast's bytes. (With the decision gpu_s takes its layouts: test 42.)"""
+
+    def decide(*args, _keep=False, **kwargs):
+        path, engines = ext.decide(*args, **kwargs)
+        return (path, engines, None) if _keep else (path, engines)
+
+    fast = _fast_with(_analyse=lambda *a, **k: None, decide=decide)
     monkeypatch.setattr(gpu, "_fast_ext", lambda: fast)
     make = _s_make("invariance")
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
