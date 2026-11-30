@@ -242,6 +242,11 @@ Tests from 48 on (the conversion to the kernels parameter):
     calls at 24 threads (L4's G9 extra's Cygnus walls), a 2-thread call of
     the same kind (its HL Tau task) still shares, where the 24-thread factors
     gave it the GPU alone; ``_physical_cores`` and ``_cpu_threads``.
+51. The cost model of path B (step 5 D2): B2's points go to their faster
+    route, the GPU only when predicted 10 % faster, the calibration of the
+    call's key read; ``_kept_pixels`` gives the footprint's kept terms; a
+    floor brings the model in (a small call: ``"fill"``), and
+    ``gpu_min_size=0`` forces the GPU, with the same bytes.
 """
 
 import ast
@@ -3875,3 +3880,114 @@ def test_the_cpu_rate_model_holds_to_the_physical_cores(monkeypatch):
         gpu._physical_cores.cache_clear()
     monkeypatch.setattr(gpu, "_physical_cores", lambda: 12)
     assert [gpu._cpu_threads(t) for t in (1, 6, 12, 13, 24)] == [1, 6, 12, 12, 12]
+
+
+# ---------------------------------------------------------------------------------------------- 51. cost model
+#: B2's points (``impl/l4b/b2/``, M: median walls of 3 fresh processes, the GPU route vs dft=fast): name: (kept
+#: pixels of the plane, samples per plane, threads, the faster route and the measured GPU/CPU ratio).
+COST_POINTS = {
+    "hltau1024_T1_r768": (275732, 768, 1, "gpu", 0.92),
+    "hltau1024_T6_r3072": (275732, 3072, 6, "cpu", 1.71),
+    "hltau1024_T12_r9216": (275732, 9216, 12, "cpu", 1.25),
+    "hltau1024_T12_r12288": (275732, 12288, 12, "gpu", 0.71),
+    "hltau128_T1_r12250": (4273, 12250, 1, "gpu", 0.21),
+    "hltau128_T12_r12250": (4273, 12250, 12, "cpu", 1.29),
+    "hltau512_T12_r12250": (68943, 12250, 12, "cpu", 1.20),
+    "cygnus_T6_r3072": (5309352, 3072, 6, "cpu", 1.25),
+    "cygnus_T6_r4608": (5309352, 4608, 6, "gpu", 0.85),
+}
+
+
+def _cost_stubs(monkeypatch, kept, samples, threads):
+    """A one-plane call of ``samples`` used rows (one model time, one
+    channel) with ``kept`` kept pixels at ``threads`` threads, on the RTX
+    3090 (82 multiprocessors, 8.6) of a machine of 24 logical CPUs on 12
+    cores: ``(device, call, plan, chains)`` for ``gpu._cpu_is_faster``."""
+    monkeypatch.setattr(os, "cpu_count", lambda: 24)
+    monkeypatch.setattr(gpu, "_physical_cores", lambda: 12)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    monkeypatch.setattr(gpu, "_kept_pixels", lambda call, plan, chains: [kept])
+    device = types.SimpleNamespace(sm_count=82)
+    plan = types.SimpleNamespace(
+        used=np.ones((1, samples), bool),
+        total=samples,
+        samples=(samples,),
+        planes=(0,),
+        threads=threads,
+    )
+    call = types.SimpleNamespace(time_map=np.zeros(1, np.int64))
+    chains = (types.SimpleNamespace(chains=(0,), cplx=False),)
+    return device, call, plan, chains
+
+
+@pytest.mark.parametrize("name", COST_POINTS)
+def test_the_cost_model_routes_b2s_points(monkeypatch, calibration, name):
+    """The cost model (fresh calibration, the default "auto" share) sends
+    each of these B2 points to the route that was faster there, by margins
+    from x0.71 to x1.71 (the points the old rule misrouted among them)."""
+    kept, samples, threads, faster, _ = COST_POINTS[name]
+    stubs = _cost_stubs(monkeypatch, kept, samples, threads)
+    cpu = gpu._cpu_is_faster(*stubs, gpu._DEFAULT)
+    assert ("cpu" if cpu else "gpu") == faster
+
+
+@pytest.mark.parametrize("ratio, cpu", ((0.90, False), (0.91, True), (1.0, True)))
+def test_the_cost_model_s_hysteresis(monkeypatch, calibration, ratio, cpu):
+    """The GPU takes a call only when its route is predicted at least
+    ``_HYSTERESIS`` (10 %) faster than the CPU."""
+    assert gpu._HYSTERESIS == 0.1
+    stubs = _cost_stubs(monkeypatch, 1000, 4096, 6)
+    monkeypatch.setattr(gpu, "_cpu_seconds", lambda plan, kept, rate, scale=1.0: 1.0)
+    monkeypatch.setattr(
+        gpu, "_gpu_seconds", lambda device, plan, kept, factor, scale=1.0: ratio
+    )
+    assert (
+        gpu._cpu_is_faster(*stubs, gpu._options(1, None, "auto", "off", "best", None))
+        is cpu
+    )
+
+
+def test_the_cost_model_follows_the_calibration(monkeypatch, calibration):
+    """The model reads the calibration of the call's key: Cygnus's plane at
+    6 threads and 3,072 samples per plane goes to the CPU by the estimates,
+    to the GPU once the CPU factor of its key is measured at a third (a CPU
+    three times slower than engine R's estimate), and to the CPU again for
+    another thread count (its own key)."""
+    kept, samples, threads, _, _ = COST_POINTS["cygnus_T6_r3072"]
+    stubs = _cost_stubs(monkeypatch, kept, samples, threads)
+    assert gpu._cpu_is_faster(*stubs, gpu._DEFAULT)
+    calibration.measure(gpu._key((1, False), threads), None, 1 / 3, rated=True)
+    calibration.measure(gpu._key((1, False), threads), None, 1 / 3, rated=True)
+    assert calibration.get(gpu._key((1, False), threads))[1] == pytest.approx(1 / 3)
+    assert not gpu._cpu_is_faster(*stubs, gpu._DEFAULT)
+    other = _cost_stubs(monkeypatch, kept, samples, 5)
+    assert gpu._cpu_is_faster(*other, gpu._DEFAULT)
+
+
+def test_the_kept_pixels_are_the_footprints():
+    """``_kept_pixels`` counts each plane's kept pixels as the GPU's
+    footprint does band by band: the same kept terms."""
+    for name in ("planes_and_maps", "many_rows_96x2ch", "complex_negated", "yy_zero"):
+        args, kwargs = fc._given(fc.B_CASES[name])()
+        call = gpu._bind(args, kwargs)[0]
+        plan = gpu._plan(call)
+        chains = gpu._domain(call, plan)[1]
+        kept = gpu._kept_pixels(call, plan, chains)
+        terms = sum(plan.samples[p] * k for p, k in zip(plan.planes, kept, strict=True))
+        bands = ((0, call.l.size),)
+        assert terms == gpu._footprint(call, plan, chains, bands)[2], name
+
+
+def test_a_floor_brings_in_the_cost_model(device, reports):
+    """With a floor (here ``gpu_min_size=1``) a small call that passes the
+    fill rule runs on the CPU by the cost model (``"fill"``, dft=fast's
+    bytes); at ``gpu_min_size=0`` (no floor, no fill rule, no cost model) it
+    runs on the GPU, the same bytes."""
+    make = fc._given(functools.partial(_fill_call, 512), threads=1)
+    want = fc._outcome(fastdft.dft_predict, make)
+    path, fields, got = _ran(_on_device(gpu_min_size=1), make, reports)
+    assert (path, fields["reason"], fields["cpu_path"]) == ("routed", "fill", "B")
+    _check_same(got, want)
+    path, _, got = _ran(_on_device(gpu_min_size=0), make, reports)
+    assert path == "gpu"
+    _check_same(got, want)

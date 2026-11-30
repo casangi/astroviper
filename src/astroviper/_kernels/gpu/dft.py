@@ -131,9 +131,14 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         fewer terms than ``gpu_min_size`` (the shape bound first, then the
         samples);
     ``"fill"``
-        too few samples per model plane for the GPU to be faster than the
-        CPU's threads (path S: too few multiply-adds, below about 0.3 s of
-        the CPU's threads, at most its physical cores);
+        the CPU's threads predicted faster: path B, fewer than 512 samples
+        per model plane per thread (tested without CuPy), else the cost
+        model (:func:`_cpu_is_faster`: the GPU's and the CPU's predicted
+        seconds from the kept pixels, the samples per plane, the threads at
+        most the physical cores and the calibration, the GPU taking a call
+        only when predicted at least 10 % faster); path S, too few
+        multiply-adds, below about 0.3 s of the CPU's threads, at most its
+        physical cores;
     ``"layout"``
         path S: ``dft=fast``'s analysis gave a plane no layout (it cannot
         follow ``decide()``'s S, which runs the same analysis);
@@ -184,7 +189,7 @@ Options (:func:`bind`)
 ``gpu_min_size``
     The calls with fewer terms (samples x n_l n_m) run on the CPU. ``None``:
     :data:`DEFAULT_MIN_SIZE`; 0 sends every call the GPU can take to the GPU
-    (no floor and no fill rule). The shape bound n_time n_baseline n_chan
+    (no floor, no fill rule and no cost model). The shape bound n_time n_baseline n_chan
     n_l n_m is tested first, so that small calls cost no pass over their
     samples (nor ``decide()``).
 ``gpu_memory_limit``
@@ -331,7 +336,27 @@ DEFAULT_MIN_SIZE = 10**9
 #: 12,288 (the GPU x0.70), 510-512 a thread, while at 6 threads a Cygnus plane
 #: of 4,608 samples, 768 a thread, is x0.85 on the GPU: no other value, per
 #: logical thread or per physical core, routes every swept call as fast.
+#: Since L4b's step-5 D2 it is, on path B with the fast extension, the test
+#: before the cost model, which needs the device: below it the CPU runs the
+#: call without CuPy (no B2 point below it had the GPU faster but Cygnus's
+#: plane at threads 0 and 9,216 samples, x0.90, where the uncalibrated model
+#: picks the CPU too).
 _FILL_PER_THREAD = {"fast": 512, "ref": 128}
+#: The cost model of path B's calls that pass the fill rule (L4b step-5 D2,
+#: M: fitted on B2's 72 points, ``impl/l4b/b2/``, validated on held-out ones):
+#: the GPU's seconds of a call, ``_CALL_S[0]`` plus per plane its kept pixels
+#: times :data:`_HOST_PX_S` (the host's packing) and n / rate(n), n its
+#: samples but at least :data:`_FLAT_SAMPLES` (below about one warp per
+#: multiprocessor the device's wall no longer falls with the samples: 0.25 s
+#: on 276 k kept pixels from 256 to 2,304 samples, M), rate the table's
+#: (:func:`_gpu_rate`) times the GPU factor; the CPU's, ``_CALL_S[1]`` plus
+#: the kept terms at engine R's rate (:func:`_rates`) times the CPU factor;
+#: the GPU taking the call only when its route (with the "auto" share's
+#: split, if it would share) is predicted :data:`_HYSTERESIS` faster.
+_CALL_S = (0.005, 0.003)
+_HOST_PX_S = 0.2e-6
+_FLAT_SAMPLES = 1024
+_HYSTERESIS = 0.1
 #: Distinct chains per plane at most; the bound of the scaled (|u| + |v|) + |w|
 #: (turns), below which every phase is below 2^51 turns (the reference's
 #: large_phases bound, kTwoTo50, main #480); the overflow bound of the values
@@ -1063,12 +1088,17 @@ def _device():
 
 def _on_gpu(fast, call, plan, chains, options, args, kwargs):
     """Run the call on the GPU and return None, or return the reason the CPU
-    runs it (``_runtime.DEVICE_BUSY``: another call holds the device;
-    ``"fit"``: it needs more device memory than it may use). Raises
-    ``RuntimeError`` (with ``samples_written`` 0 and a note) when CuPy or a
-    usable device is missing or the process was forked after its parent
-    opened the device: no CPU retry."""
+    runs it (``"fill"``: with a floor and the fast extension, the cost model
+    predicts the CPU faster, :func:`_cpu_is_faster`;
+    ``_runtime.DEVICE_BUSY``: another call holds the device; ``"fit"``: it
+    needs more device memory than it may use). Raises ``RuntimeError`` (with
+    ``samples_written`` 0 and a note) when CuPy or a usable device is
+    missing or the process was forked after its parent opened the device:
+    no CPU retry."""
     device = _device()
+    if options.min_size and fast is not None:
+        if _cpu_is_faster(device, call, plan, chains, options):
+            return FILL
     with _runtime.claim(device, KERNEL) as held:
         if not held:
             return _runtime.DEVICE_BUSY
@@ -1753,6 +1783,78 @@ def _calibrate_kind(
     gpu = None if loaded else _measured(gpu_work, gpu_s, r_gpu)
     cpu = None if cpu_s is None else _measured(cpu_work, cpu_s, r_cpu)
     _calibration.measure(kind, gpu, cpu, _rated(device))
+
+
+# ---------------------------------------------------------------------------------------------- the cost model
+def _kept_pixels(call, plan, chains):
+    """The kept pixels of each plane with samples (``plan.planes``' order):
+    those of its image where a value of one of its chains is not +-0
+    (:func:`_kept`'s, over the whole image)."""
+    m_chan = call.model.shape[1]
+    kept = []
+    for p, plane in zip(plan.planes, chains, strict=True):
+        values = call.model[p // m_chan, p % m_chan]
+        kept.append(int(np.count_nonzero(_kept(values, plane, 0, values.shape[1]))))
+    return kept
+
+
+def _gpu_seconds(device, plan, kept, factor, scale=1.0):
+    """The cost model's seconds of the GPU alone on ``scale`` of each plane's
+    samples (:data:`_CALL_S`, :data:`_HOST_PX_S`, :data:`_FLAT_SAMPLES`),
+    ``factor`` the GPU's calibration factor."""
+    capability, sm_count = _capability(device), device.sm_count
+    seconds = _CALL_S[0]
+    for p, pixels in zip(plan.planes, kept, strict=True):
+        n = max(plan.samples[p] * scale, _FLAT_SAMPLES)
+        emu = _auto_variant(capability, sm_count, min(n, _S_BLK))[1] != 0
+        rate = _gpu_rate(n * 82 / sm_count, emu) * sm_count / 82 * factor
+        seconds += pixels * (_HOST_PX_S + n / rate)
+    return seconds
+
+
+def _cpu_seconds(plan, kept, rate, scale=1.0):
+    """The cost model's seconds of the CPU (``rate``: kept terms per second)
+    on ``scale`` of the call's kept terms."""
+    terms = sum(
+        plan.samples[p] * pixels for p, pixels in zip(plan.planes, kept, strict=True)
+    )
+    return _CALL_S[1] + scale * terms / rate
+
+
+def _cpu_is_faster(device, call, plan, chains, options):
+    """The cost model's route of a path B call (engine R) that passed the
+    fill rule: whether the CPU (``dft=fast``'s path B at the call's threads)
+    is predicted faster than the GPU's route, which the GPU must beat by
+    :data:`_HYSTERESIS` to take the call. The GPU's route is the GPU alone,
+    or, where the "auto" (or a forced) share would split the call
+    (:func:`_split` on :func:`_rates` and the calibration factors), the
+    slower of its two parts. The rates are those of the call's key
+    (:func:`_key`), so that the rule follows the calibration; timing only."""
+    kept = _kept_pixels(call, plan, chains)
+    key = _key(_kind(chains), plan.threads)
+    factors = _calibration.get(key)
+    rates = _rates(device, plan)
+    cpu_rate = rates[1] * factors[1]
+    t_cpu = _cpu_seconds(plan, kept, cpu_rate)
+    share = options.share
+    if share == "auto" and not (_rated(device) or _calibration.measured(key)):
+        share = "off"
+    units = _unit(call, plan)[0]
+    terms = sum(
+        plan.samples[p] * pixels for p, pixels in zip(plan.planes, kept, strict=True)
+    )
+    g = _split(share, units, terms, rates, factors)[0]
+    if 0 < g < units:
+        part = g / units
+        t_gpu = max(
+            _gpu_seconds(device, plan, kept, factors[0], part),
+            _cpu_seconds(plan, kept, cpu_rate, 1.0 - part),
+        )
+    elif g <= 0:
+        t_gpu = _CALL_S[0] + t_cpu
+    else:
+        t_gpu = _gpu_seconds(device, plan, kept, factors[0])
+    return t_gpu * (1.0 + _HYSTERESIS) >= t_cpu
 
 
 # ---------------------------------------------------------------------------------------------- the run
