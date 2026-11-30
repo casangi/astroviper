@@ -4,10 +4,10 @@
 // routes a call to its CPU path unless its own floating-point state is the default one), and NaNs as SSE2 makes them
 // (sse_nan, mul_rn, add_rn).
 //
-// A chunk is `count` samples s = first + i (i < 2^20) of whole rows (time x baseline), rows r = s / n_vis_chan from
-// row0; uvw holds the chunk's rows, `weights` the call's data weights from sample `weights_first` on (n_pol per
-// sample, polarization 0 read; float64, or float32 widened exactly as read, weight_f64), the per-channel uv scales
-// and grid planes are the host's (the reference's expressions).
+// A chunk is `count` samples s = first + i (i < 2^20) of whole rows (time x baseline): sample i of the chunk lies in
+// its row i / n_vis_chan (uvw holds the chunk's rows only), `weights` the call's data weights from sample
+// `weights_first` on (n_pol per sample, polarization 0 read; float64, or float32 widened exactly as read,
+// weight_f64), the per-channel uv scales and grid planes are the host's (the reference's expressions).
 //
 // NaNs are x86's (SSE2's default NaN has its sign set): the host routes every call to its CPU path on any other
 // architecture.

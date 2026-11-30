@@ -29,7 +29,8 @@
 //    values of that copy; n_uv and delta_lm as the reference's forcecast
 //    casters make them;
 //    processing_function_threads and truncate_uv_cells as its int and bool
-//    casters take them (with their conversions, as pybind11's second pass);
+//    casters take them (with conversions: pybind11 makes one pass, with
+//    conversions, over the reference's single overload);
 // 3. the reference binding's checks (bindings.cpp:113-178, 236-311): the
 //    dimensions, C-contiguity (require_c_contiguous on the requested buffer,
 //    which is NumPy's C-contiguity), element counts within int64,
