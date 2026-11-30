@@ -793,7 +793,8 @@ def test_the_prewarm_takes_a_kernels_value(device, capsys):
     ``gpu_memory_limit``; an invalid value fails it."""
     assert prewarm.prewarm({"selection": "hogbom=gpu"})["kernels"] == ["hogbom"]
     built = ["asp"] if prewarm.MODULES["asp"].available() else []  # its host module
-    assert prewarm.prewarm("ref")["kernels"] == ["hogbom", "fft", *built, "grid"]
+    fast = ["weights"] if prewarm.MODULES["weights"].available() else []  # weights=fast
+    assert prewarm.prewarm("ref")["kernels"] == ["hogbom", "fft", *built, "grid", *fast]
     with pytest.raises(RuntimeError, match="hogbom=gpu: the call needs"):
         prewarm.prewarm({"selection": "hogbom=gpu", "gpu_memory_limit": 4096})
     assert prewarm.main(["--kernels", "asp=ref1"]) == 1

@@ -106,7 +106,7 @@ def test_registry_holds_the_reference_pairs():
         "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
         "grid": {"ref", "fast", "gpu", "ref1"},
-        "weights": {"ref"},
+        "weights": {"ref", "fast", "gpu"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -537,10 +537,10 @@ INVALID_VALUES = [
         "its implementations: gpu, ref",
     ),
     (
-        "weights=gpu",
+        "weights=ref1",
         ValueError,
-        "kernels='weights=gpu', token 'weights=gpu': 'weights' has no implementation "
-        "'gpu'; its implementations: ref",
+        "kernels='weights=ref1', token 'weights=ref1': 'weights' has no implementation "
+        "'ref1'; its implementations: fast, gpu, ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -592,7 +592,7 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, fft, grid, hogbom",
+            "kernels with one: asp, fft, grid, hogbom, weights",
         )
         for kernel in ("dft", "hogbum")
     ],
@@ -677,30 +677,34 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights")
     "value, selection",
     [
         ("ref", "ref ref ref ref ref ref"),
-        ("fast", "fast fast fast ref fast ref"),
-        ("gpu", "ref gpu gpu gpu gpu ref"),
-        ("gpu,fft=ref", "ref gpu gpu ref gpu ref"),
+        ("fast", "fast fast fast ref fast fast"),
+        ("gpu", "ref gpu gpu gpu gpu gpu"),
+        ("gpu,fft=ref", "ref gpu gpu ref gpu gpu"),
         ("asp=gpu", "ref ref gpu ref ref ref"),
-        ("fast,asp=gpu", "fast fast gpu ref fast ref"),
-        ("gpu,asp=fast", "ref gpu fast gpu gpu ref"),
-        ("fast,hogbom=gpu", "fast gpu fast ref fast ref"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast ref"),
+        ("fast,asp=gpu", "fast fast gpu ref fast fast"),
+        ("gpu,asp=fast", "ref gpu fast gpu gpu gpu"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast fast"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast"),
         ("dft=fast", "fast ref ref ref ref ref"),
         ("ref,hogbom=fast", "ref fast ref ref ref ref"),
         ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref"),
         ({}, "ref ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast"),
         ("grid=ref1", "ref ref ref ref ref1 ref"),
         ("ref1", "ref ref ref ref ref1 ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref"),
-        ("fast,grid=ref1", "fast fast fast ref ref1 ref"),
-        ("gpu,grid=ref1", "ref gpu gpu gpu ref1 ref"),
-        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref"),
+        ("fast,grid=ref1", "fast fast fast ref ref1 fast"),
+        ("gpu,grid=ref1", "ref gpu gpu gpu ref1 gpu"),
+        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref fast"),
         ("weights=ref", "ref ref ref ref ref ref"),
         ("grid=fast", "ref ref ref ref fast ref"),
-        ("fast,grid=ref", "fast fast fast ref ref ref"),
+        ("fast,grid=ref", "fast fast fast ref ref fast"),
+        ("weights=fast", "ref ref ref ref ref fast"),
+        ("fast,weights=ref", "fast fast fast ref fast ref"),
         ("grid=gpu", "ref ref ref ref gpu ref"),
-        ("gpu,grid=ref", "ref gpu gpu gpu ref ref"),
+        ("gpu,grid=ref", "ref gpu gpu gpu ref gpu"),
+        ("weights=gpu", "ref ref ref ref ref gpu"),
+        ("gpu,weights=fast", "ref gpu gpu gpu gpu fast"),
     ],
     ids=str,
 )
@@ -880,6 +884,7 @@ def test_the_real_gpu_modules_take_their_options(fresh):
         ("hogbom", ("clean_cube",)),
         ("fft", ("ifft_uv_to_lm",)),
         ("grid", ("anti_alias_grid",)),
+        ("weights", ("grid_imaging_weights",)),
     ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:

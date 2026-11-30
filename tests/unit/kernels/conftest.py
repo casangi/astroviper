@@ -179,6 +179,35 @@ def tiny_grid(kernels=None):
 """
 
 
+#: Source of ``tiny_weights(kernels=None)``: one call of each imaging-weight
+#: entry through the shim (or through ``resolve``, as ``tiny_hogbom``), of one
+#: sample at the centre of a 16 x 16 grid (below weights=gpu's sample floor).
+TINY_WEIGHTS = """
+def tiny_weights(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.imaging_weighting import (
+        grid_imaging_weights_cpp as shim,
+    )
+
+    names = ("grid_imaging_weights", "degrid_imaging_weights")
+    grid_weights, degrid_weights = (getattr(shim, name) for name in names)
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        grid_weights, degrid_weights = (resolve(kernels, "weights", n) for n in names)
+    grid, sum_weight = np.zeros((1, 1, 16, 16)), np.zeros((1, 1))
+    # uvw, the frequency, its map, and the data weights
+    axes = (np.zeros((1, 1, 3)), np.array([1.0e9]), np.zeros(1, np.int64))
+    weights = np.ones((1, 1, 1, 1))
+    plane = (np.array([16, 16]), np.array([1.0e-3, 1.0e-3]))  # n_uv, delta_lm
+    grid_weights(grid, sum_weight, *axes, weights, *plane)
+    out, briggs = np.zeros((1, 1, 1, 1)), np.array([[[0.5]], [[1.0]]])
+    degrid_weights(out, grid, briggs, *axes, np.zeros(1, np.int64), weights, *plane)
+    return grid, sum_weight, out
+"""
+
+
 @pytest.fixture
 def run_python():
     """Run a fresh interpreter: ``run_python(*args, check=True, timeout=300, **env)``.

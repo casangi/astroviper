@@ -81,6 +81,8 @@ _REGISTRY = {
     "weights": {
         "ref": f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp"
         "._grid_imaging_weights_ext",
+        "fast": "astroviper._kernels.fast.weights",
+        "gpu": "astroviper._kernels.gpu.weights",
     },
 }
 
@@ -91,6 +93,7 @@ GPU_MIN_SIZE_UNITS = {
     "fft": "pixels per plane",
     "asp": "pixels per plane",
     "grid": "stencil updates",
+    "weights": "samples",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")
