@@ -121,17 +121,21 @@ and are freed when the call returns. There are no copies of the arrays and
 no per-thread grids, and nothing is kept from one call to the next.
 
 Speed, measured on one machine (12 cores, 24 threads), best of 5 or 7 calls,
-warm grids, float64 data weights (``eval/phase4/impl/l7/bench``):
+warm grids, float64 data weights, the range of two runs
+(``eval/phase4/impl/l7/bench``, d5 and d7):
 
 * the Cygnus A Briggs call (631,260 samples, a 4000 x 4000 float64 grid):
-  ``grid_imaging_weights`` 7.3 ms on one thread against the reference's 7.4
-  ms, 3.8 ms on 6 threads, 4.0 to 4.6 ms on 12 or 24; ``degrid_imaging_weights``
-  7.5 ms (9.9 ms), 1.5 ms on 6 threads, 1.0 to 1.2 ms on 12;
-* 102.4 M samples (64 channels on 8 planes of 2048 x 2048): the gridder 2.6
-  s on one thread against 3.3 s, 0.93 s on 6 and 0.84 s on 12 threads; the
-  degrid 2.9 s (3.0 s), 0.47 s on 6 and 0.28 s on 12;
-* 10**9 samples in 20 calls into one grid: the gridder 10.3 s on 6 threads
-  against the reference's 32.5 s, the degrid 5.5 s against 33.7 s.
+  ``grid_imaging_weights`` 7.3 ms on one thread against the reference's 7.3
+  to 7.4 ms, 3.8 to 5.1 ms on 6 threads, 4.5 to 4.6 ms on 12 or 24;
+  ``degrid_imaging_weights`` 7.5 ms (9.4 to 9.9 ms), 1.5 to 1.6 ms on 6
+  threads, 1.1 ms on 12;
+* 102.4 M samples (64 channels on 8 planes of 2048 x 2048): the gridder 2.4
+  to 2.6 s on one thread against 2.8 to 3.3 s, 0.86 to 0.93 s on 6 and 0.84 s
+  on 12 threads; the degrid 2.6 to 2.9 s on one thread, as the reference's
+  2.6 to 3.0 s, 0.46 to 0.47 s on 6 and 0.26 to 0.28 s on 12;
+* 10**9 samples in 20 calls into one grid: the gridder 8.8 to 10.3 s on 6
+  threads against the reference's 28.0 to 32.5 s, the degrid 5.2 to 5.5 s
+  against 28.9 to 33.7 s.
 
 The gridder gains little on one thread and little past 6 threads: its work
 is two scattered read-modify-writes a sample on a grid larger than the
