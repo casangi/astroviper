@@ -341,7 +341,7 @@ std::optional<Accepted> accept(const py::args& args, const py::kwargs& kwargs,
 std::optional<Accepted> accept_with(const py::args& args, const py::kwargs& kwargs,
                                     const std::string& isa, const std::string& core,
                                     const std::string& engine) {
-    const astroviper::fast::Isa routines = dft_fast::parse_isa(isa);
+    const astroviper::fast::Isa routines = astroviper::fast::parse_isa(isa);
     const dft_fast::Core core_option = dft_fast::parse_core(core);
     const dft_fast::EngineChoice engine_option = dft_fast::parse_engine(engine);
     std::optional<Accepted> accepted = accept(args, kwargs, routines);
@@ -429,7 +429,7 @@ py::tuple cos_sin_turns_staged(
 
 py::tuple cos_sin_turns_core(py::array_t<double, py::array::c_style | py::array::forcecast> turns,
                              const std::string& isa) {
-    const dft_fast::Kernels& routines = dft_fast::kernels(dft_fast::parse_isa(isa));
+    const dft_fast::Kernels& routines = dft_fast::kernels(astroviper::fast::parse_isa(isa));
     const double* values = turns.data();
     const auto count = static_cast<i64>(turns.size());
     for (i64 k = 0; k < count; ++k) {
@@ -545,7 +545,7 @@ auto with_model_type(Element element, Function&& function) {
 
 py::object analyse_entry(const py::object& plane_object, const py::object& pol_map_object,
                          const py::object& m_object, int threads, const std::string& isa) {
-    static_cast<void>(dft_fast::parse_isa(isa));  // the same generic code for both values
+    static_cast<void>(astroviper::fast::parse_isa(isa));  // the same generic code for both values
     const PlaneArgument plane = plane_argument(plane_object);
     const py::array pol_map = vector_argument<i64>(pol_map_object, "pol_map", "int64");
     const py::array m = vector_argument<double>(m_object, "m", "float64", plane.n_m, "n_m");
@@ -698,7 +698,7 @@ dft_fast::PlaneLayout layout_argument(const py::object& object, const PlaneArgum
 py::tuple pack_entry(const py::object& plane_object, const py::object& layout_object,
                      const py::object& l_object, const py::object& m_object, int threads,
                      const std::string& isa) {
-    static_cast<void>(dft_fast::parse_isa(isa));  // the same generic code for both values
+    static_cast<void>(astroviper::fast::parse_isa(isa));  // the same generic code for both values
     const PlaneArgument plane = plane_argument(plane_object);
     const py::array l = vector_argument<double>(l_object, "l", "float64", plane.n_l, "n_l");
     const py::array m = vector_argument<double>(m_object, "m", "float64", plane.n_m, "n_m");

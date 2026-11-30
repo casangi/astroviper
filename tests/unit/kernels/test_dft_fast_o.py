@@ -1,31 +1,11 @@
 """Tests of ``dft=fast``'s stage 2 (path B's engine O) and of the private
-entries ``_analyse`` and ``_pack``, path S's layout of a model plane, * The oracle bounds (FW test 9, ``_violations_o``; FW section 2.3 as its
-  erratum E1 of 2026-11-28 corrects it), per sample, polarization and real
-  component: (1_O) against the long-double oracle, (1t_O) against V_sh, the
-  exact sum with every rounding that engine O shares with the reference (its
-  W, n - 1 and fl(w (n - 1)): ``oracles.predict``'s ``kernel_weights``,
-  ``kernel_n_minus_one`` and ``kernel_w_product``), (2'_O) engine O's error
-  against V_sh at most the reference's, and (c64) for complex64 outputs;
-  with ``C_O`` measured on these cases. On test 8's O grids, a wide centred
-  field (the full function, |w (n - 1)| up to about 380 turns), full Stokes
-  (4 components), a complex 4-polarization model (8: chunks), u = v = 0,
-  near-horizon pixels, a subnormal model, the float32 overflow edge (two 1 x
-  n strips, forced), every dtype pair, and two R grids forced to engine O.
-  The (2_O) first stated, against the long-double oracle, fails on correct
-  output at large |w (n - 1)|, where (2'_O) holds (the erratum's reason).
-* Negative controls (FW test 10): a slot weight perturbed by 64 sample
-  budgets, two slots swapped, an oracle with a record's n - 1 moved by
-  2^-30, NaN, infinite and largest values, and an error of (L_O + 16) eps
-  sum|W| at the largest |w| fail (1t_O) (the last (1t_O) only); a w phase
-  off by one relative rounding at one pixel fails (1t_O), where the first
-  statement's 2 pi T_w slack passed it; an error of twice (2'_O)'s allowance
-  at one component fails (2'_O), where (1_O) passes it.
-hich
+entries ``_analyse`` and ``_pack``, path S's layout of a model plane, which
 ``dft=gpu``'s path S packs with.
 
 This file is the home of every stage-2 test; ``test_dft_fast.py`` (stage 1)
-is unchanged, and its input helpers are imported from it. Small inputs only:
-planes of at most 64 x 64 pixels, and one of 7 x 131.
+runs its path B tests with engine R (``_engine="R"``) and the default engine,
+and its input helpers are imported from it. Small inputs only: planes of at
+most 64 x 64 pixels, and one of 7 x 131.
 
 * ``_analyse`` is path S's analysis: its kept rows, folded columns, ``m_a``
   and non-zero pixels are those of an independent NumPy reconstruction on
@@ -103,10 +83,12 @@ Engine O, where the engine rule chooses it (the default) and forced with
 * Routing and options: ``decide`` names ``"O"`` or ``"R"`` as forced on every
   plane of path B (D-B2 included), the NumPy rule's by default (engine R on
   every plane of a D-B2 call), ``"S"`` for path S;
-  ``bind``'s identity and closures; bad values raise ``ValueError`` naming the
-  option; a public keyword ``isa``, ``_core``, ``_engine`` or ``_decision`` is
-  declined to the reference's ``TypeError``, through the module and through
-  the hooked shim.
+  ``bind``'s identity and closures, and ``impl()``'s options (``bind``'s;
+  ``_keep`` and ``_decision`` are the extension's per-call options, not
+  ``bind``'s); bad values raise ``ValueError`` naming the option; a public
+  keyword ``isa``, ``_core``, ``_engine`` or ``_decision`` is declined to the
+  reference's ``TypeError``, through the module and through the entry that
+  ``resolve`` gives.
 * A router's decision (review r1, R3): ``decide(..., _keep=True)``'s decision
   makes ``dft_predict(..., _decision=...)`` take its path, engines and
   counting passes with the bits of the call without it (O, R, mixed, forced,
@@ -127,6 +109,7 @@ import time
 import numpy as np
 import pytest
 
+from astroviper._kernels import impl
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference_ext,
 )
@@ -137,6 +120,7 @@ from tests.unit.kernels import oracles
 from tests.unit.kernels.test_dft_fast import (
     B_CASES,
     EPS,
+    ISA,
     PARAMETERS,
     REPO,
     _axes,
@@ -1280,13 +1264,25 @@ def _substitute(tree, old, new):
 
 
 def _reference_core():
-    """The trees of the reference's x, z, sin_x and cos_x (cos_sin_of_turns),
-    with its reduced angle, ``reduced - 0.25 * quarter``, as the leaf t."""
+    """The trees of the reference's x, z, sin_x and cos_x in its
+    cos_sin_of_turns, as main's #480 writes it (the template whose first
+    reduction is reduce_turns' with AnyTurns, the form of the binding's
+    cos_sin_turns, else round_to_integer's; its reduced and quarter lines are
+    checked as text), with its reduced angle, ``reduced - 0.25 * quarter``,
+    as the leaf t: for |t| <= 1/8, the core's domain, both reductions give
+    reduced = t exactly and quarter = 0, so the core is the rest of the
+    function on t."""
     text = REFERENCE_SOURCE.read_text()
     (function,) = re.findall(
-        r"^inline void cos_sin_of_turns\(.*?^\}", text, re.M | re.S
+        r"^template <bool AnyTurns = false>\ninline void cos_sin_of_turns\(.*?^\}",
+        text,
+        re.M | re.S,
     )
     lines = dict(re.findall(r"const double (\w+) =\s*([^;]+);", function))
+    assert " ".join(lines["reduced"].split()) == (
+        "AnyTurns ? reduce_turns(turns) : turns - round_to_integer(turns)"
+    )
+    assert lines["quarter"] == "round_to_integer(4.0 * reduced)"
     reduced = _expression("reduced - 0.25 * quarter", {})
     x = _expression(lines["x"], {})
     assert x == ("Mult", "kTwoPi", reduced)  # x = kTwoPi * (the reduced angle)
@@ -1320,7 +1316,8 @@ def _core_matches(text, reference):
 def test_the_core_is_the_reference_s_expression_node_for_node():
     """FW test 7's text test. Method: the right-hand sides of the reference's
     x, z, sin_x and cos_x lines (direct_fourier_transform.cpp, its
-    cos_sin_of_turns) and the statements of the core (o_core_staged in
+    cos_sin_of_turns template since main's #480, whose reduced and quarter
+    lines are checked as text) and the statements of the core (o_core_staged in
     dft_o_kernels.inc) are parsed into expression trees by Python's ast (whose
     precedence and left associativity of +, - and * are C's), the reference's
     reduced angle replaced by the core's unreduced t and the core's statements
@@ -1409,10 +1406,11 @@ def _o_args(call, vis):
 
 def _o_run(call, threads=3, vis=None, **options):
     """(path, vis) of the extension's call, engine O forced unless options
-    give another _engine (options: isa, _core, _engine; an option None is not
-    passed, so that _engine=None runs the default engine)."""
+    give another _engine, with the suite's isa (``ISA``, --kernels-isa)
+    unless options give another (options: isa, _core, _engine; an option None
+    is not passed, so that _engine=None runs the default engine)."""
     vis = call["vis_data"].copy() if vis is None else vis
-    options = {"_engine": "O"} | options
+    options = {"isa": ISA, "_engine": "O"} | options
     options = {k: v for k, v in options.items() if v is not None}
     args = _o_args(call, vis)
     return ext.dft_predict(*args, processing_function_threads=threads, **options), vis
@@ -1494,17 +1492,20 @@ def _core_tests(call):
 
 @ENGINES
 def test_the_core_and_the_full_function_give_the_same_bits(engine):
-    """_core='full' against the default 'auto', end to end: on a centred small
-    field where every (group, tile) takes the core, and on a wide field of
-    two tile rows (dense, one polarization) where some (group, tile) do not
-    (|w (n - 1)| up to about 2 turns) and others do; by default, the rule
-    gives both engine O."""
+    """_core='full' against the default 'auto', end to end, through the
+    extension and through the entry that ``impl("dft", "dft_predict", "fast",
+    _core=...)`` gives (FW test 11's _core arm in the parameter form):
+    on a centred small field where every (group, tile) takes the core, and on
+    a wide field of two tile rows (dense, one polarization) where some (group,
+    tile) do not (|w (n - 1)| up to about 2 turns) and others do; by default,
+    the rule gives both engine O."""
     small = _o_call("centred_64x64_dense", w_scale=0.1)
     wide = _o_call(
         (_sky(58, (1, 131, 7)), np.arange(1), *_lm(131, 7, 1e-3)), w_scale=0.002
     )
     assert _core_tests(small) == {True}
     assert _core_tests(wide) == {True, False}
+    options = {"isa": ISA} | ({"_engine": engine} if engine else {})
     for call in (small, wide):
         assert _decided(call, engine) == ("O",)
         path, auto = _o_run(call, _engine=engine)
@@ -1512,6 +1513,11 @@ def test_the_core_and_the_full_function_give_the_same_bits(engine):
         np.testing.assert_array_equal(
             _words(_o_run(call, _core="full", _engine=engine)[1]), _words(auto)
         )
+        for core in ("auto", "full"):
+            vis = call["vis_data"].copy()
+            entry = impl("dft", "dft_predict", "fast", _core=core, **options)
+            entry(*_o_args(call, vis), processing_function_threads=3)
+            np.testing.assert_array_equal(_words(vis), _words(auto), err_msg=core)
 
 
 def _o_split_call():
@@ -2862,6 +2868,35 @@ def test_bind_returns_the_entry_or_a_wrapper_with_its_options():
         dft.bind("dft_predict", "generic")
 
 
+def test_impl_reaches_bind_s_options():
+    """The parameter form (D-D1): ``impl("dft", "dft_predict", "fast", ...)``
+    passes isa, _core and _engine to bind (the defaults give dft_predict
+    itself, other values bind's wrapper with the extension's bits for them)
+    and refuses _keep and _decision, the extension's per-call options for a
+    router (decide, then dft_predict), which bind does not take, as it does
+    every other option."""
+    from astroviper._kernels.fast import dft
+
+    defaults = {"isa": "best", "_core": "auto", "_engine": "auto"}
+    assert impl("dft", "dft_predict", "fast", **defaults) is dft.dft_predict
+    call = _o_call("centred_48x64_other_cells", n_baseline=20)
+    for options in (
+        {"_engine": "R"},
+        {"isa": "generic", "_core": "full", "_engine": "O"},
+    ):
+        entry = impl("dft", "dft_predict", "fast", **options)
+        assert entry.__wrapped__ is dft.dft_predict
+        vis = call["vis_data"].copy()
+        assert entry(*_o_args(call, vis), processing_function_threads=2) is None
+        expected = _o_run(call, threads=2, **(defaults | options))[1]
+        assert vis.tobytes() == expected.tobytes(), options
+    for option, value in (("_keep", True), ("_decision", None), ("gpu_min_size", 0)):
+        message = f"^dft=fast has no option '{option}'; its options: "
+        with pytest.raises(TypeError, match=message) as raised:
+            impl("dft", "dft_predict", "fast", **{option: value})
+        assert all(name in str(raised.value) for name in ("isa", "_core", "_engine"))
+
+
 CORE_OPTION_ERROR = (
     "_core='fast': expected 'auto' (the core where |w (n - 1)| <= 1/8 in a tile) "
     "or 'full' (the full function everywhere)"
@@ -2952,47 +2987,51 @@ def test_a_public_option_keyword_is_declined_to_the_reference_s_type_error(
     assert not call["vis_data"].any()
 
 
-SHIM_OPTIONS = """
+SELECTED_OPTIONS = """
 import json
 import sys
 import numpy as np
-from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper._kernels import resolve
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import _direct_fourier_transform_ext as ref
+
+# the entry that the call sites resolve for this kernels value
+entry = resolve(json.loads(sys.argv[1]), "dft", "dft_predict")
 names = ("model", "vis_data", "uvw", "frequency_coord", "frequency_map", "time_map", "pol_map", "l", "m")
-arrays = np.load(sys.argv[1])
+arrays = np.load(sys.argv[2])
 arguments = [arrays[k] for k in names]
 rows = []
-for keyword, value in json.loads(sys.argv[2]):
+for keyword, value in json.loads(sys.argv[3]):
     row = []
-    for function in (shim.dft_predict, ref.dft_predict):
+    for function in (entry, ref.dft_predict):
         try:
             function(*arguments, **{keyword: value})
             row.append(None)
         except Exception as error:
             row.append([type(error).__name__, str(error)])
     rows.append(row)
-hooked = shim.dft_predict is not ref.dft_predict
-print(json.dumps({"hooked": hooked, "rows": rows, "written": bool(arguments[1].any())}))
+fast = getattr(entry, "__wrapped__", entry).__module__ == "astroviper._kernels.fast.dft"
+print(json.dumps({"fast": fast, "rows": rows, "written": bool(arguments[1].any())}))
 """
 
 
-def test_a_public_option_keyword_through_the_hooked_shim_is_the_reference_s(
+def test_a_public_option_keyword_through_a_selected_entry_is_the_reference_s(
     run_python, tmp_path
 ):
-    """The same through the hooked shim (ASTROVIPER_KERNELS=dft=fast, in a
-    fresh interpreter; the keywords through argv): the reference's TypeError,
+    """The same through the entry that ``resolve`` gives for
+    ``{"selection": "dft=fast"}`` (a call site's), in a fresh interpreter with
+    the value and the keywords in its arguments: the reference's TypeError,
     nothing written."""
     call = _o_call("centred_48x64_other_cells", n_baseline=4, n_chan=1)
     np.savez(tmp_path / "call.npz", **call)
     out = run_python(
         "-c",
-        SHIM_OPTIONS,
+        SELECTED_OPTIONS,
+        json.dumps({"selection": "dft=fast"}),
         str(tmp_path / "call.npz"),
         json.dumps(OPTION_KEYWORDS),
-        ASTROVIPER_KERNELS="dft=fast",
     )
     result = json.loads(out.strip().splitlines()[-1])
-    assert result["hooked"] and not result["written"]
+    assert result["fast"] and not result["written"]
     assert len(result["rows"]) == len(OPTION_KEYWORDS)
     for fast_error, reference_error in result["rows"]:
         assert fast_error == reference_error and fast_error[0] == "TypeError"
