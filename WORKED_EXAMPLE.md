@@ -106,7 +106,9 @@ public symbols, except `calculate_per_cycle_limits`,
 `per_plane_threshold_per_cycle`, `reset`, `reset_stopcode`, `get_state` and
 `update_parameters`, which are imported from `utils.cycle_control`).
 
-Runs the CLEAN loop of **imaging cycles**, each one **residual update**
+`image_cube_single_field` checks its configuration and calls `imaging_cycle`
+(`processing_functions/imaging/imaging_cycle.py`), which runs the CLEAN loop
+of **imaging cycles**, each one **residual update**
 followed by one **model update** (the CASA names in brackets are for
 orientation only: `max_cycles` [CASA `nmajor`], `max_iter` [CASA `niter`]),
 via the cycle control functions on `cycle_control_state`:

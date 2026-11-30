@@ -402,13 +402,13 @@ def test_equals_the_image_sized_kernel_on_an_embedded_image(
 
 def test_asp_is_refused_before_any_imaging(monkeypatch):
     pf = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_cube_single_field"
+        "astroviper.processing_functions.imaging.imaging_cycle"
     )
 
     def no_imaging(*args, **kwargs):
         raise AssertionError("imaging started")
 
-    monkeypatch.setattr(pf, "imaging_preparation_single_field", no_imaging)
+    monkeypatch.setattr(pf, "imaging_cycle", no_imaging)
     with pytest.raises(ValueError, match="exact_psf_subtraction is supported"):
         _run({"exact_psf_subtraction": True}, deconvolver="asp")
     with pytest.raises(TypeError, match="exact_psf_subtraction must be a bool"):
