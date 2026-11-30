@@ -330,17 +330,20 @@ def _records(trace_dir, since):
 #: executes on the path named after it. A ``dft=fast`` call executes it on
 #: path ``"S"`` or ``"B"``; one that ``declined`` ran the reference behind the
 #: fast entry's checks: parity evidence, not an execution of the fast kernel.
-#: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu`` or ``grid=gpu`` call that was
-#: ``routed`` or ``declined`` ran on the CPU (an ``asp=gpu`` call is ``"gpu"``
-#: only when a plane ran device steps, INTEGRATION P5; a ``grid=gpu`` degrid
-#: whose later rows the CPU ran is still ``"gpu"``). ``grid=ref1`` reports no
-#: path: each of its calls executes it, on path ``"ref1"``.
+#: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu``, ``grid=gpu`` or ``dft=gpu`` call
+#: that was ``routed`` or ``declined`` ran on the CPU (an ``asp=gpu`` call is
+#: ``"gpu"`` only when a plane ran device steps, INTEGRATION P5; a ``grid=gpu``
+#: degrid whose later rows the CPU ran is still ``"gpu"``; a ``dft=gpu`` call on
+#: ``"S"`` or ``"B"`` was run by ``dft=fast``, on path S or with a plane on
+#: another engine than R). ``grid=ref1`` reports no path: each of its calls
+#: executes it, on path ``"ref1"``.
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
     ("asp", "gpu"): ("gpu",),
     ("grid", "gpu"): ("gpu",),
+    ("dft", "gpu"): ("gpu",),
 }
 
 

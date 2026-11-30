@@ -1094,15 +1094,16 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "kernel that has it, then ``<kernel>=<impl>`` tokens, such as\n"
         '``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.\n'
         "``fast`` and ``gpu`` give the reference's results bit for bit except\n"
-        "``dft=fast`` and ``fft=gpu``, which agree to rounding, and ``grid=fast``\n"
-        "and ``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the\n"
-        "reference gridder at one thread, whose grids do not change from run to\n"
-        'run. A dict holds the string under ``"selection"`` with the options\n'
-        '``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the\n'
-        'CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,\n'
-        "of the device memory; a ``gpu`` call that does not fit in it or in the\n"
-        'free device memory runs on the CPU) and ``"trace"`` (a directory for\n'
-        "one JSON line per kernel call); see :mod:`astroviper._kernels`."
+        "``dft=fast``, ``dft=gpu`` and ``fft=gpu``, which agree to rounding, and\n"
+        "``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;\n"
+        "``grid=ref1`` is the reference gridder at one thread, whose grids do not\n"
+        'change from run to run. A dict holds the string under ``"selection"``\n'
+        'with the options ``"gpu_min_size"`` (the size below which a ``gpu``\n'
+        'call runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage\n'
+        'such as ``"50%"``, of the device memory; a ``gpu`` call that does not\n'
+        'fit in it or in the free device memory runs on the CPU) and ``"trace"``\n'
+        "(a directory for one JSON line per kernel call); see\n"
+        ":mod:`astroviper._kernels`."
     ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'

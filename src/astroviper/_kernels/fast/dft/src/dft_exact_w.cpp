@@ -1,5 +1,6 @@
-// Path B of the fast dft_predict, engine R (dft_exact_w.hpp): the reference's own arithmetic,
-// vectorised across samples.
+// Path B of the fast dft_predict (dft_exact_w.hpp): its driver, and engine R, the reference's
+// own arithmetic, vectorised across samples (engine O's planes, those that the call's decision
+// gives engine O, are packed and summed by dft_orbits.cpp).
 //
 // The reference (processing_functions/imaging/gridders/direct_fourier_transform_cpp/src/
 // direct_fourier_transform.cpp) predicts a sample by one sequential sum per visibility
@@ -19,15 +20,18 @@
 //   kPixelBlock pixels, carried in memory from block to block, then writes its samples as path
 //   S does (write_samples, which narrows the sums as the reference does and keeps NaN values).
 //
-// So every value written is the reference's, bit for bit, and a sample's bits do not depend
-// on the threads, the items or the ISA, nor on how the rows and channels are split between
-// calls that take path B. Every buffer is allocated, the team started and every plane's pixels
-// counted (and checked against its layout) before the first write, so that a call that cannot
-// have them declines with vis_data untouched, and after it nothing can fail.
+// So every value written on engine R's planes is the reference's, bit for bit, and a sample's
+// bits do not depend on the threads, the items or the ISA, nor on how the rows and channels are
+// split between calls that take path B (a plane's engine is a function of the plane, l, m and
+// pol_map). Every buffer is allocated (engine O's after its counting pass, in the decision), the
+// team started and every plane's pixels counted (and checked against its layout) before the
+// first write, so that a call that cannot have them declines with vis_data untouched, and after
+// it nothing can fail (but a bug: engine O's packing checks itself against its count).
 
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <limits>
 #include <stdexcept>
 
 #include "dft_exact_w.hpp"
@@ -42,22 +46,8 @@ namespace {
 constexpr i64 kItemSamples = kLanes;
 constexpr i64 kPixelBlock = 64;
 
-template <typename T>
-constexpr bool kComplex = false;
-template <typename T>
-constexpr bool kComplex<std::complex<T>> = true;
+}  // namespace
 
-// Part 0 (real) or 1 (imaginary) of a model value, as the reference reads it (read_model).
-template <typename ModelT>
-double part_of(const ModelT& value, int part) {
-    if constexpr (kComplex<ModelT>) {
-        return static_cast<double>(part == 0 ? value.real() : value.imag());
-    } else {
-        return static_cast<double>(value);
-    }
-}
-
-// The chains of a plane (Chains), in the order of their first visibility polarization.
 Chains chains_of(const PlaneLayout& layout, const i64* pol_map, i64 n_pol) {
     Chains chains;
     chains.correlations.assign(static_cast<std::size_t>(n_pol), {});
@@ -81,20 +71,10 @@ Chains chains_of(const PlaneLayout& layout, const i64* pol_map, i64 n_pol) {
     return chains;
 }
 
-// Whether a pixel of a plane is one of its layout's: non-zero in a referenced component.
-template <typename ModelT>
-bool kept(const ModelT* plane, i64 n_pixels, i64 pixel, const PlaneLayout& layout) {
-    for (const PlaneLayout::Component& c : layout.components) {
-        if (part_of(plane[c.pol * n_pixels + pixel], c.part) != 0.0) return true;
-    }
-    return false;
-}
-
-}  // namespace
-
 template <typename ModelT, typename VisT>
 void predict_exact_w(const Call& call, const Samples& samples, const std::vector<Plane>& planes,
-                     const double* scale) {
+                     const double* scale, const std::vector<BEngine>& engines,
+                     const std::vector<OCounts>& counts) {
     constexpr int kParts = kComplex<ModelT> ? 2 : 1;
     const Kernels& routines = kernels(call.isa);
     const auto* model = static_cast<const ModelT*>(call.model);
@@ -103,26 +83,52 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
     auto n_items = [](const Plane& plane) {
         return round_up(plane.n_samples, kItemSamples) / kItemSamples;
     };
+    auto values_of = [&](const Plane& plane) {
+        return model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
+    };
+    const std::size_t n_planes = planes.size();
+    auto is_o = [&](std::size_t index) { return engines[index] == BEngine::O; };
 
-    // Everything that can fail first: the chains and the row starts of every plane, the packed
-    // pixels of the largest plane (m, n - 1 and W per chain and part), the buffers of every
-    // worker, then the team: processing_function_threads resolved as the reference resolves it,
-    // against the most work of a plane (its items, or its kept rows for the packing), as path S
-    // does. A call of fewer rows than threads can so have more workers than the reference
-    // starts (one per row at most), but never more than processing_function_threads (for
-    // <= 0, the hardware concurrency).
-    std::vector<Chains> chains;
-    std::vector<std::vector<i64>> row_start;  // per plane: its kept rows' first packed pixels
-    chains.reserve(planes.size());
-    row_start.reserve(planes.size());
-    i64 max_pixels = 0, max_chains = 0;
+    // Everything that can fail first (std::bad_alloc, std::system_error), before the first
+    // write (the counting pass of every plane of engine O ran in the decision, before this):
+    // the chains and the row starts of every plane of engine R, the packed pixels of its largest
+    // plane (m, n - 1 and W per chain and part), the room of engine O's layout for its largest
+    // plane, the buffers of every worker, and the team: processing_function_threads resolved as
+    // the reference resolves it, against the most work of a plane (its items, or for its
+    // packing its kept rows (R) or tile rows (O)), as path S does. A call of fewer rows than
+    // threads can so have more workers than the reference starts (one per row at most), but
+    // never more than processing_function_threads (for <= 0, the hardware concurrency). Engine
+    // O's items are sized per plane for the threads requested (orbit_item_samples), which selects
+    // no bit.
+    bool any_o = false;
+    for (std::size_t index = 0; index < n_planes; ++index) any_o = any_o || is_o(index);
+    std::vector<Chains> chains(n_planes);               // engine R's planes: their chains
+    std::vector<std::vector<i64>> row_start(n_planes);  // and their kept rows' first pixels
+    std::vector<i64> item_samples(n_planes, 0);         // engine O's planes: their item size
+    const int requested = resolve_threads(call.threads, std::numeric_limits<i64>::max());
+    OLayout packed;
+    i64 max_pixels = 0, max_chains = 0, max_components = 0;
     int workers = 1;
-    for (const Plane& plane : planes) {
+    bool any_r = false;
+    for (std::size_t index = 0; index < n_planes; ++index) {
+        const Plane& plane = planes[index];
+        if (is_o(index)) {
+            const OCounts& plane_counts = counts[index];
+            packed.reserve(plane_counts);
+            max_components = std::max(max_components, plane_counts.n_components);
+            item_samples[index] = orbit_item_samples(plane.n_samples, requested);
+            workers = std::max(
+                workers, resolve_threads(call.threads,
+                                         std::max(orbit_items(plane, item_samples[index]),
+                                                  plane_counts.n_tile_rows)));
+            continue;
+        }
+        any_r = true;
         const auto n_rows = static_cast<i64>(plane.layout.rows.size());
-        chains.push_back(chains_of(plane.layout, call.pol_map, call.n_pol));
-        row_start.emplace_back(static_cast<std::size_t>(n_rows + 1), 0);
+        chains[index] = chains_of(plane.layout, call.pol_map, call.n_pol);
+        row_start[index].assign(static_cast<std::size_t>(n_rows + 1), 0);
         max_pixels = std::max(max_pixels, plane.layout.nonzero_pixels);
-        max_chains = std::max(max_chains, static_cast<i64>(chains.back().pols.size()));
+        max_chains = std::max(max_chains, static_cast<i64>(chains[index].pols.size()));
         workers =
             std::max(workers, resolve_threads(call.threads, std::max(n_items(plane), n_rows)));
     }
@@ -130,7 +136,7 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
     double* const m_q = m_buffer.get(max_pixels);
     double* const nm1_q = nm1_buffer.get(max_pixels);
     double* const weight = weight_buffer.get(max_pixels * max_chains * kParts);
-    std::vector<BScratch> scratch(static_cast<std::size_t>(workers));
+    std::vector<BScratch> scratch(any_r ? static_cast<std::size_t>(workers) : 0);
     for (BScratch& room : scratch) {
         room.u.get(kLanes);
         room.v.get(kLanes);
@@ -140,12 +146,15 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
         room.cos_block.get(kPixelBlock * kLanes);
         room.sin_block.get(kPixelBlock * kLanes);
     }
+    std::vector<OScratch> o_scratch(any_o ? static_cast<std::size_t>(workers) : 0);
+    for (OScratch& room : o_scratch) reserve(room, max_components);
     Team team(workers);
 
-    // Pass 1 of every plane's packing, before anything is written: the kept pixels of each
-    // kept row (one item per row), then the rows' starts. Their number must be the layout's,
-    // for which the packed buffers are sized.
-    for (std::size_t index = 0; index < planes.size(); ++index) {
+    // Pass 1 of the packing of every plane of engine R, before anything is written: the kept
+    // pixels of each kept row (one item per row), then the rows' starts. Their number must be
+    // the layout's, for which the packed buffers are sized.
+    for (std::size_t index = 0; index < n_planes; ++index) {
+        if (is_o(index)) continue;
         const Plane& plane = planes[index];
         const PlaneLayout& layout = plane.layout;
         const ModelT* values = model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
@@ -162,10 +171,20 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
             throw std::logic_error("dft_fast: path B counted other pixels than the layout's");
     }
 
-    // Then one plane at a time: pass 2 of its packing, then its items, each writing its samples
-    // of vis_data.
+    // Then one plane at a time: its packing (engine R's pass 2, or engine O's records, parallel
+    // over its tile rows), then its items, each writing its samples of vis_data.
     for (std::size_t index = 0; index < planes.size(); ++index) {
         const Plane& plane = planes[index];
+        if (is_o(index)) {
+            pack_orbits(values_of(plane), call.n_l, call.n_m, plane.layout, call.l, call.m,
+                        counts[index], team, packed);
+            const i64 size = item_samples[index];
+            team.run(orbit_items(plane, size), [&](int worker, i64 item) {
+                orbit_item<VisT>(call, samples, plane, scale, packed, routines,
+                                 o_scratch[static_cast<std::size_t>(worker)], size, item);
+            });
+            continue;
+        }
         const PlaneLayout& layout = plane.layout;
         const Chains& chain = chains[index];
         const ModelT* values = model + (plane.a_time * call.m_chan + plane.a_chan) * plane_size;
@@ -254,9 +273,11 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
 
 #define DFT_EXACT_W_INSTANTIATE(MODELT)                                                          \
     template void predict_exact_w<MODELT, std::complex<float>>(                                  \
-        const Call&, const Samples&, const std::vector<Plane>&, const double*);                  \
+        const Call&, const Samples&, const std::vector<Plane>&, const double*,                   \
+        const std::vector<BEngine>&, const std::vector<OCounts>&);                               \
     template void predict_exact_w<MODELT, std::complex<double>>(                                 \
-        const Call&, const Samples&, const std::vector<Plane>&, const double*);
+        const Call&, const Samples&, const std::vector<Plane>&, const double*,                   \
+        const std::vector<BEngine>&, const std::vector<OCounts>&);
 
 DFT_EXACT_W_INSTANTIATE(float)
 DFT_EXACT_W_INSTANTIATE(double)

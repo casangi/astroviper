@@ -7,27 +7,13 @@
 #include <cstdint>
 #include <unordered_map>
 
+#include "dft_call.hpp"
 #include "dft_fast.hpp"
 #include "strict_fp.hpp"
 
 namespace dft_fast {
 
 namespace {
-
-template <typename T>
-constexpr bool kComplex = false;
-template <typename T>
-constexpr bool kComplex<std::complex<T>> = true;
-
-// Part 0 (real) or 1 (imaginary) of a model value, as the reference reads it.
-template <typename ModelT>
-double part_of(const ModelT& value, int part) {
-    if constexpr (kComplex<ModelT>) {
-        return static_cast<double>(part == 0 ? value.real() : value.imag());
-    } else {
-        return static_cast<double>(value);
-    }
-}
 
 // n = sqrt(1 - l^2 - m^2) exactly as the reference's direction_n forms it.
 double direction_n(double l, double m) {

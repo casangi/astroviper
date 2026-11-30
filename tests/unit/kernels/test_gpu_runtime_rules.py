@@ -341,15 +341,16 @@ def test_bind_options_names_the_option_it_refuses(floor, limit, error, message):
 
 def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation():
     """``kernels["gpu_min_size"]`` takes the kernels that have ``gpu``; the
-    DFT's floor comes with its ``gpu`` module."""
+    imaging weights' floor comes with their ``gpu`` module."""
     choice = parse_kernels({"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 0}})
     assert dict(choice.gpu_min_size) == {"hogbom": 0}
-    for kernel in ("dft",):
+    assert dict(parse_kernels({"gpu_min_size": {"dft": 0}}).gpu_min_size) == {"dft": 0}
+    for kernel in ("weights",):
         with pytest.raises(ValueError) as raised:
             parse_kernels({"gpu_min_size": {kernel: 0}})
         assert str(raised.value) == (
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, fft, grid, hogbom"
+            "kernels with one: asp, dft, fft, grid, hogbom"
         )
 
 
@@ -358,14 +359,18 @@ def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     """Without a selection of a ``gpu`` kernel, the modules whose extension is
     available; a selection is prewarmed whatever it is (no device is
     touched here)."""
-    built = ["asp"] if prewarm.MODULES["asp"].available() else []  # its host module
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *built, "grid"]
-    assert prewarm.prewarm_kernels("dft=fast") == ["hogbom", "fft", *built, "grid"]
+    # asp's host module; dft's CuPy
+    asp = ["asp"] if prewarm.MODULES["asp"].available() else []
+    dft = ["dft"] if prewarm.MODULES["dft"].available() else []
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *asp, "grid", *dft]
+    assert prewarm.prewarm_kernels("dft=fast") == ["hogbom", "fft", *asp, "grid", *dft]
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
+    monkeypatch.setitem(prewarm.MODULES, "dft", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
     assert prewarm.prewarm_kernels() == ["hogbom", "grid"]
     assert prewarm.prewarm_kernels("fft=gpu") == ["fft"]
+    assert prewarm.prewarm_kernels("dft=gpu,fft=gpu") == ["dft", "fft"]
     assert prewarm.prewarm_kernels({"selection": "fft=gpu"}) == ["fft"]
     with pytest.raises(ValueError, match="kernels='fft=fast', token 'fft=fast'"):
         prewarm.prewarm_kernels("fft=fast")
