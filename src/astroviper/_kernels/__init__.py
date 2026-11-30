@@ -117,20 +117,25 @@ a JSON object) runs :func:`check`.
 
 With ``hogbom=fast`` a call may put several threads on one plane, where the
 reference ``clean_cube`` runs one per plane, and it never starts more threads
-than the CPUs it may run on. ``hogbom=gpu`` (CuPy, see ``_kernels.gpu.hogbom``)
-runs the calls below its ``gpu_min_size`` or that do not fit in device memory
-with ``hogbom=fast`` (the reference when that is not built), and a call that
-fails on the GPU may have cleaned its first planes. ``fft=gpu`` (CuPy's
-cuFFT, see ``_kernels.gpu.fft``) runs on the CPU, with the reference, the
-calls below its ``gpu_min_size`` or that do not fit in device memory. It keeps
-the cuFFT plans of its last plane shapes on the device, which a GPU call (of
-another kernel) that would not fit otherwise drops first. ``asp=gpu`` (see
-``_kernels.gpu.aspclean``) runs the Hogbom runs of the fast Asp model update
-on the GPU, bit for bit the reference: the calls whose planes have fewer pixels
-than its ``gpu_min_size``, that no device slot fits, and the others it routes
-(the iteration history, a busy device, a floating-point state other than the
-default, ...) run with ``asp=fast``. Its host module, ``_aspclean_dev_ext``, is
-built with the fast kernels on Linux x86-64 only.
+than the CPUs it may run on. ``asp=fast`` (see ``_kernels.fast.aspclean``)
+runs a call's transforms, its elementwise passes and, in its Hogbom runs, the
+masked peak, the next scale-0 search and the sum of squares of the divergence
+test on at most the call's ``processing_function_threads`` threads, with the
+reference's bits at any thread count. ``hogbom=gpu`` (CuPy, see
+``_kernels.gpu.hogbom``) runs the calls below its ``gpu_min_size`` or that do
+not fit in device memory with ``hogbom=fast`` (the reference when that is not
+built), and a call that fails on the GPU may have cleaned its first planes.
+``fft=gpu`` (CuPy's cuFFT, see ``_kernels.gpu.fft``) runs on the CPU, with the
+reference, the calls below its ``gpu_min_size`` or that do not fit in device
+memory. It keeps the cuFFT plans of its last plane shapes on the device, which
+a GPU call (of another kernel) that would not fit otherwise drops first.
+``asp=gpu`` (see ``_kernels.gpu.aspclean``) runs the Hogbom runs of the fast
+Asp model update and, by its placement table, FFT passes of the model update
+on the GPU, bit for bit the reference: the calls whose planes have fewer
+pixels than its ``gpu_min_size``, that no device slot fits, and the others it
+routes (the iteration history, a busy device, a floating-point state other
+than the default, ...) run with ``asp=fast``. Its host module,
+``_aspclean_dev_ext``, is built with the fast kernels on Linux x86-64 only.
 ``grid=gpu`` (see ``_kernels.gpu.grid``) runs on its CPU path the calls that
 it routes there (``_kernels.gpu.grid`` lists the reasons: below the floor, a
 ``pol_map`` other than ``arange`` of 1, 2 or 4, a support above 32, too many
