@@ -31,8 +31,8 @@ its mode ``"R"`` (``test_dft_image_twin.py``). Small inputs only.
   TypeErrors, converted arguments, aliased outputs, the range and value
   checks); n_m = 0 declines without running the reference (a subprocess);
   a keyword ``isa`` or a private option of a public call is refused as the
-  reference refuses it; the trace line names the path and the small-angle
-  mode.
+  reference refuses it; the trace line of a call that ``resolve`` gives for
+  ``dft_image=fast`` names the path and the small-angle mode.
 * ``bind``, the constants, ``_pack`` (the reference's stored samples),
   ``_image_part`` (any partition of the rows into parts starting on a
   reference tile is the whole call, every one for three cases of at most 20
@@ -76,7 +76,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from astroviper._kernels import _switch
+from astroviper._kernels import resolve
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference,
 )
@@ -821,18 +821,13 @@ def test_a_public_call_with_a_private_option_is_refused_as_the_reference_does(
     "name, path", [("complex64_small", "I"), ("weight_inf", "declined")]
 )
 def test_the_trace_names_the_path_and_the_small_angle_mode(name, path, tmp_path):
+    """A call that ``resolve`` gives for ``dft_image=fast`` with a trace
+    writes its path and the small-angle mode (the kernels parameter's route,
+    as a call site resolves it)."""
     call = cases.case(name) if name in cases.CORPUS else cases.decline(name)[0]
-    target = fast.bind(call.entry, isa=ISA)
+    kernels = {"selection": "dft_image=fast", "trace": str(tmp_path)}
     with np.errstate(all="ignore"):
-        _switch._call_traced(
-            str(tmp_path),
-            "dft_image",
-            call.entry,
-            "fast",
-            target,
-            call.args,
-            call.kwargs,
-        )
+        resolve(kernels, "dft_image", call.entry)(*call.args, **call.kwargs)
     (trace,) = tmp_path.glob("kernels-*.jsonl")
     record = json.loads(trace.read_text().splitlines()[-1])
     assert (record["kernel"], record["entry"], record["impl"]) == (
