@@ -29,7 +29,7 @@ pass. The outputs stay the reference's bits at every thread count.
   and the divergence test off (no snapshot).
 * T12u: the snapshot's memory, one per plane cleaned at once.
 * T1u: the lane changed no device code (the ``#if ASP_DEVICE`` branches and
-  the device-only files are L5's).
+  the device-only files are those of asp=gpu's head that it merged, L6b's).
 
 Every whole call runs through ``_with_force`` (the counts) at each thread count,
 and through ``impl("asp", entry, "fast", isa=<--kernels-isa>, _force=...)`` at
@@ -56,8 +56,21 @@ FAST, REFERENCE = fast_suite.FAST, fast_suite.REFERENCE
 THREADS = (1, 3, 6, 0, -1)
 REPO = Path(__file__).parents[3]
 DIRECTORY = REPO / "src/astroviper/_kernels/fast/aspclean"
-#: L5's gated head: the device code this lane must leave as it is.
-L5 = "48dc46c9"
+#: The device code this lane must leave as it is: that of asp=gpu's last head it
+#: merged (L6b's handed-off head, c8d5d30a; L5's gated 48dc46c9 before that
+#: merge). It moves with each merge of a lane that changes device code.
+DEVICE_BASE = "c8d5d30a"
+#: The device-only files (check_device_blocks.py's DEVICE_ONLY, but
+#: asp_device.hpp, compared below, and the tool itself), byte for byte.
+DEVICE_FILES = (
+    "include/cuda_driver.hpp",
+    "probe_dev.cpp",
+    "dev_exports.map",
+    "include/asp_gpu_exec.hpp",
+    "src/asp_gpu_exec.cpp",
+    "include/pocketfft_plans.hpp",
+    "python/pocketfft_entries.hpp",
+)
 STATS = (
     "planes",
     "certified_planes",
@@ -1042,15 +1055,15 @@ def _git(*args):
     ).stdout.decode()
 
 
-def _l5():
+def _device_base():
     if shutil.which("git") is None:
         pytest.skip("git is not installed")
     found = subprocess.run(
-        ["git", "-C", str(REPO), "cat-file", "-e", f"{L5}^{{commit}}"],
+        ["git", "-C", str(REPO), "cat-file", "-e", f"{DEVICE_BASE}^{{commit}}"],
         capture_output=True,
     )
     if found.returncode != 0:
-        pytest.skip(f"not a git checkout with revision {L5}")
+        pytest.skip(f"not a git checkout with revision {DEVICE_BASE}")
 
 
 def _device_branches(text):
@@ -1070,18 +1083,19 @@ def _device_branches(text):
 
 def test_the_lane_changed_no_device_code():
     """T1u: the device branches of the two sources with device sites, in
-    order, and the device-only files are L5's byte for byte; asp_device.hpp is
-    L5's with its part 1 moved verbatim into asp_certified.hpp."""
-    _l5()
+    order, and the device-only files are ``DEVICE_BASE``'s byte for byte;
+    asp_device.hpp is its with part 1 moved verbatim into asp_certified.hpp."""
+    _device_base()
+    where = DIRECTORY.relative_to(REPO)
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
-        base = _git("show", f"{L5}:{DIRECTORY.relative_to(REPO)}/{path}")
+        base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
         now = (DIRECTORY / path).read_text()
         assert _device_branches(now) == _device_branches(base), path
         assert _device_branches(base), path
-    for path in ("include/cuda_driver.hpp", "probe_dev.cpp", "dev_exports.map"):
-        base = _git("show", f"{L5}:{DIRECTORY.relative_to(REPO)}/{path}")
+    for path in DEVICE_FILES:
+        base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
         assert (DIRECTORY / path).read_text() == base, path
-    base = _git("show", f"{L5}:{DIRECTORY.relative_to(REPO)}/include/asp_device.hpp")
+    base = _git("show", f"{DEVICE_BASE}:{where}/include/asp_device.hpp")
     device = (DIRECTORY / "include/asp_device.hpp").read_text()
     certified = (DIRECTORY / "include/asp_certified.hpp").read_text()
     moved = certified.split("namespace aspdev {\n\n", 1)[1].rsplit(
