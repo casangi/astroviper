@@ -3016,6 +3016,71 @@ def test_a_table_that_fails_halfway_leaves_no_block_in_the_pool(
         assert len(made) == at and pool.total_bytes() == held, (reason, held)
 
 
+def test_a_d2_table_that_fails_halfway_leaves_no_block_in_the_pool(
+    gpu, device, monkeypatch
+):
+    """The same at the placement table (the default), whose slots are D2 (the
+    objective's buffers placed on these 128^2 planes): the pool refuses the
+    second slot's first buffer, and the call's next layout (L6b review r1
+    R8/NC2: the pass set without the objective, D1) runs it on the device; or
+    the second slot's stream raises a CUDA error (``"device_failed"``). The
+    buffers each failing table had made are freed, not kept in CuPy's pool, and
+    the call has the reference's bits."""
+    inputs, fused = _point_cube(planes=2)  # a PSF per plane
+    options = KERNEL_CUBE | {"asp_fused_threshold": fused}
+    expected = fast_suite._call(fast_suite.REFERENCE["clean_cube"], inputs, 2, options)
+    cp, pool = device.cp, device.pool
+    assert gpu_asp.prepare(device, np.float64) is not None
+    written = {k: inputs[k].copy() for k in ("residual", "model")}
+    call = gpu_asp._bind("clean_cube", (), inputs | written | options)
+    boxes = gpu_asp._boxes(call)
+    placed = gpu_asp._placed(call, gpu_asp._placement("auto"), boxes)
+    assert placed == ("objective",), placed
+    sizes = gpu_asp._sizes(call, boxes, placed, gpu_asp.stage2_kernels(device))
+    # a D2 slot's buffers: D1's five, then its stage-2 buffers of a size above 0
+    per_slot = 5 + sum(int(sizes.get(name, 0)) > 0 for name in gpu_asp.STAGE2_BUFFERS)
+    cases = {
+        "no_slot": (
+            cp,
+            "empty",
+            per_slot + 1,
+            lambda: cp.cuda.memory.OutOfMemoryError(1, 0, 0),
+        ),
+        "device_failed": (
+            cp.cuda,
+            "Stream",
+            2,
+            lambda: cp.cuda.runtime.CUDARuntimeError(700),
+        ),
+    }
+    for reason, (owner, name, at, error) in cases.items():
+        real, made = getattr(owner, name), []
+
+        def failing(*args, real=real, made=made, at=at, error=error, **kwargs):
+            made.append(None)
+            if len(made) == at:
+                raise error()
+            return real(*args, **kwargs)
+
+        pool.free_all_blocks()
+        held = pool.total_bytes()  # in use: the module's table fixture
+        gpu.clear()
+        gpu_asp._failure = None  # the gpu fixture restores it
+        with monkeypatch.context() as patched:
+            patched.setattr(owner, name, failing)
+            got = fast_suite._call(GPU["clean_cube"], inputs, 2, options)
+        fast_suite._assert_same(got, expected, reason)
+        (r,) = gpu
+        if reason == "no_slot":  # the next layout ran the call
+            assert (r["path"], r["slots"], r["replays"]) == ("gpu", 2, 0), r
+            assert "objective" not in r["device_passes"], r
+            assert len(made) > at, (reason, len(made))
+        else:
+            assert r == {"path": "routed", "reason": reason}, r
+            assert len(made) == at, (reason, len(made))
+        assert pool.total_bytes() == held, (reason, held)
+
+
 @pytest.mark.parametrize(
     "value, kind",
     [("1", TypeError), (True, TypeError), (1.0, TypeError), (-1, ValueError)],
@@ -3390,6 +3455,24 @@ CALLS = {
 functions = {(e, k): impl("asp", e, k) for e in CALLS for k in ("fast", "ref")}
 functions |= {(e, "gpu"): aspclean.bind(e, gpu_min_size=0) for e in CALLS}  # the placement table's passes
 functions |= {(e, "gpu_host"): aspclean.bind(e, gpu_min_size=0, _place="host") for e in CALLS}  # stage 1's
+stage2 = aspclean.stage2_kernels(device)
+ROWS = {"row_blocks": max(stage2.row_blocks.values(), default=0), "shared_bytes": stage2.shared_bytes}
+
+
+def slot_bytes(entry):
+    # A slot of the call: D1 (slot_sizes, no pass) and, at the placement table, D2 (slot_sizes with the passes the
+    # table puts on this call's grids, for its largest scale-0 box): their bytes, and D2's PSF buffer's
+    arguments = dict(CALLS[entry], asp_fused_threshold=fused, **OPTIONS)
+    arguments["residual"], arguments["model"] = arguments["residual"].copy(), arguments["model"].copy()
+    call = aspclean._bind(entry, (), arguments)
+    boxes = aspclean._boxes(call)
+    placed = aspclean._placed(call, aspclean._placement("auto"), boxes)
+    box = {"box_pixels": max(b[1] for b in boxes), "box_rows": max(b[0] for b in boxes),
+           "box_cols": max(b[2] for b in boxes)}
+    d1 = aspclean.slot_sizes(np.float64, N, N, **box)
+    d2 = aspclean.slot_sizes(np.float64, N, N, passes=placed, **box, **ROWS)
+    return {"passes": list(placed), "d1": sum(d1.values()), "d2": sum(d2.values()), "d2_psf": d2["psf"],
+            "d2_sizes": d2}
 
 
 def call(entry, kernel, measure=True):
@@ -3413,7 +3496,7 @@ def call(entry, kernel, measure=True):
     return {"added": added, "pool_peak": hook.peak, "wall": wall, "digest": digest, "path": path, **report}
 
 
-out = {"layout": aspclean.dev()._DEVICE_LAYOUT}
+out = {"layout": aspclean.dev()._DEVICE_LAYOUT, "slots": {entry: slot_bytes(entry) for entry in CALLS}}
 for entry in CALLS:
     reference = call(entry, "ref", measure=False)["digest"]
     for kernel in ("gpu", "gpu_host", "fast"):  # the warm-up
@@ -3450,10 +3533,13 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
     replay, with the reference's bits, in under 10 s. The cube also runs with
     one slot for its two planes (W cut below the planes cleaned at once): one
     snapshot, so one 2 b N, and one D1. D1 is stage 1's slot: the calls with
-    every stage-2 pass on the host (``_place="host"``) have it; the calls at
-    the placement table (the default, whose stage-2 passes on these planes, the
-    residual phase's and the objective's, take D2 slots, DESIGN §10 and
-    ``slot_sizes``) are held to every bound but the pool's.
+    every stage-2 pass on the host (``_place="host"``) have it (and
+    ``slot_sizes`` without a pass gives this D1). The calls at the placement
+    table (the default) place the residual phase's and the objective's passes
+    on these planes: the same bounds, but the pool's high-water is W D2 (+ 5 %
+    at most; the PSF buffer counted once in the cube of one PSF plane), D2 =
+    ``slot_sizes`` with those passes for the call's grids and largest scale-0
+    box (DESIGN §10, D1 + the placed passes' buffers).
 
     asp=fast's host memory is per plane, that of ``clean`` at one thread (the
     same within 0.1 MB in every call); the cube's two planes, one thread each,
@@ -3487,6 +3573,17 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
                 assert c["added"] <= bound, (entry, c["added"], fast_added, bound)
         for c in calls["gpu_host"]:
             assert pool <= c["pool_peak"] <= 1.05 * pool, (entry, c["pool_peak"], pool)
+        # the slots at the placement table: D2 (slot_sizes with its passes), one PSF buffer for every slot
+        slot = result["slots"]["clean_cube" if entry == "one_slot" else entry]
+        assert slot["d1"] == d1, (entry, slot, d1)
+        assert slot["passes"] == ["residual_phase", "objective"], slot
+        pool2 = slots * slot["d2"] - (slots - 1) * slot["d2_psf"]
+        for c in calls["gpu"]:
+            assert pool2 <= c["pool_peak"] <= 1.05 * pool2, (
+                entry,
+                c["pool_peak"],
+                pool2,
+            )
         for c in calls.get("fast", []):
             assert c["digest"] == calls["reference"], entry
             assert c["pool_peak"] == 0, c
