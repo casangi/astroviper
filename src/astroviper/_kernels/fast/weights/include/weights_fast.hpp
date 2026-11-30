@@ -36,6 +36,12 @@
 // Threads. A call runs on T threads, the caller as worker 0 and T - 1
 // threads started for the call (each in the caller's floating-point control
 // state), after its scratch exists, and joined before it returns.
+//
+// Signalling NaNs. A float32 data-weight array is scanned for a signalling NaN
+// by the team before anything is written (each worker an equal part, then a
+// barrier: the gridder's first, the degrid's own); with one, the call
+// declines (Decline::signalling_nan), so that the reference binding's float64
+// copy reports it as NumPy's error policy says.
 
 #include <cstdint>
 
@@ -44,12 +50,17 @@ namespace weights_fast {
 using i64 = std::int64_t;
 
 // The path of a call: the fast kernel ran, or nothing was written and the
-// caller runs the reference (its scratch could not be allocated, or a thread
-// of its team could not be started).
+// caller runs the reference (its scratch could not be allocated, a thread of
+// its team could not be started, or its float32 data weights hold a
+// signalling NaN).
 enum class Path { fast, declined };
 
-// Why a driver declined (rule 6 of the binding).
-enum class Decline { none, scratch, thread_start };
+// Why a driver declined: rule 6 of the binding (scratch, thread_start), or
+// the row of rule 4 that the drivers check (signalling_nan: a float32
+// data-weight array holding a signalling NaN, which the reference binding's
+// float64 copy reports as an invalid operation: a RuntimeWarning under
+// NumPy's default policy, a TypeError under "raise").
+enum class Decline { none, scratch, thread_start, signalling_nan };
 
 // The element type of a weight-density grid.
 enum class Element { float32, float64 };
@@ -120,7 +131,9 @@ struct Tuning {
 // length (the degrid: its chunk), the blocks (chunks), the bands per block,
 // the bytes of its scratch, worker 0's time in phase A, in the band tickets
 // and in the sum ticket summed over the blocks (the degrid: its whole time in
-// phase_b_ns), and why it declined.
+// phase_b_ns), worker 0's time in the signalling-NaN scan of a float32
+// data-weight array (with the wait for the team's scans, at T > 1), and why
+// it declined.
 struct Stats {
     int threads = 0;
     i64 block = 0;
@@ -130,8 +143,19 @@ struct Stats {
     i64 phase_a_ns = 0;
     i64 phase_b_ns = 0;
     i64 sum_ns = 0;
+    i64 scan_ns = 0;
     Decline decline = Decline::none;
 };
+
+// Whether any of the n float32 words at `data` (any alignment) is a
+// signalling NaN: exponent all ones, quiet bit clear, fraction nonzero.
+bool any_signalling_nan(const unsigned char* data, i64 n) noexcept;
+
+// any_signalling_nan on up to the hardware's threads, one per 2^20 words
+// (thread_count(0, n >> 5, true)), the caller one of them (serially when a
+// thread cannot be started): for weights=gpu, whose calls do not run the
+// drivers.
+bool any_signalling_nan_parallel(const unsigned char* data, i64 n) noexcept;
 
 // The bytes of one gridder record: the u rows of its two cells (int32), the
 // cells (int64) and the weight (double).

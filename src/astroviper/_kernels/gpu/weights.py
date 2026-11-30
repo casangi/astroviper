@@ -66,8 +66,11 @@ Each call takes one path, reported to the kernel switch for its trace line:
     not run exactly as given or to its end (it raises, converts an argument
     other than a float32 ``data_weights`` into a copy, or would raise
     mid-call on a NaN Briggs factor), a written array that shares memory
-    with another argument, floating-point exceptions unmasked. The reference
-    runs it as given (``cpu_path`` ``"ref"``).
+    with another argument, floating-point exceptions unmasked; and, among
+    the calls that the GPU would run, a float32 ``data_weights`` holding a
+    signalling NaN (``weights=fast``'s rule 4, scanned on the host's
+    threads), whose float64 copy NumPy reports. The reference runs it as
+    given (``cpu_path`` ``"ref"``).
 
 The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE``, 6,000,000 samples:
 1.2 times the degrid's break-even with ``weights=fast`` at 6 threads on one
@@ -161,6 +164,8 @@ _KEY_CELLS = (
 )  # box cells a key holds (21 bits for the sample and the cell's side)
 _F32, _F64 = np.dtype(np.float32), np.dtype(np.float64)
 _TYPE = {_F32: "float", _F64: "double"}
+#: weights=fast's rule 4 for a float32 data-weight array with a signalling NaN.
+_SIGNALLING_NAN = "rule 4: signalling NaN weights"
 
 
 def grid_imaging_weights(*args, **kwargs):
@@ -266,7 +271,21 @@ def _call(entry, floor, limit, args, kwargs):
     reason = _routing(entry, call, floor, fast)
     if reason is not None:
         return _on_cpu(entry, args, kwargs, ROUTED, reason)
+    reason = _declines(entry, call, fast)
+    if reason is not None:
+        return _on_cpu(entry, args, kwargs, DECLINED, reason)
     _run(entry, call, args, kwargs, limit)
+    return None
+
+
+def _declines(entry, call, fast):
+    """Rule 4's row that ``_accept`` leaves to weights=fast's drivers, for a
+    call that the GPU would run: a float32 data-weight array holding a
+    signalling NaN (scanned on the host's threads), or None. (A call that
+    ``_routing`` sends to weights=fast is declined there.)"""
+    weights = call["data_weights" if entry == "grid_imaging_weights" else "data_weight"]
+    if weights.dtype == _F32 and fast._signalling_nan(weights):
+        return _SIGNALLING_NAN
     return None
 
 
@@ -978,7 +997,7 @@ def _prewarm(limit=None):
     for entry, kwargs in _prewarm_calls():
         reason, call = fast._accept(entry, **kwargs)
         if reason is None:
-            reason = _routing(entry, call, 0, fast)
+            reason = _routing(entry, call, 0, fast) or _declines(entry, call, fast)
         if reason is None:
             path, reason = _run(entry, call, (), kwargs, limit)
         if reason is not None:

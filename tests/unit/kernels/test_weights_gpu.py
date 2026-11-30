@@ -94,7 +94,11 @@ def test_declined_calls_are_the_reference(
         got = wc.outcome(gpu_weights.bind(case.entry, **ON_GPU), case)
     assert got == expected
     assert wc.same_bytes(case.snapshot(), oracle) == []
-    assert _final(reports) == ("declined", {"reason": rule, "cpu_path": "ref"})
+    if rule == wc.SIGNALLING_NAN and name.endswith("no output pol"):
+        # an empty call is routed to weights=fast, whose driver declines it
+        assert _final(reports) == ("routed", {"reason": "empty", "cpu_path": "ref"})
+    else:
+        assert _final(reports) == ("declined", {"reason": rule, "cpu_path": "ref"})
 
 
 @pytest.mark.parametrize("name,build", TAKEN, ids=[n for n, _ in TAKEN])
@@ -133,6 +137,28 @@ def test_routing_rules(monkeypatch):
     empty = wc.random_case(70, "degrid_imaging_weights", n_pol_out=0)
     reason, call = fast._accept(empty.entry, **empty.kwargs)
     assert gpu_weights._routing(empty.entry, call, 0, fast) == "empty"
+
+
+@pytest.mark.parametrize("policy", wc.POLICIES)
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_signalling_nan_follows_numpys_error_policy(
+    entry, policy, reports, no_device_run
+):
+    """Review round 1, C1: a call that the GPU would run whose float32 weights
+    hold a signalling NaN is declined (rule 4, the host's scan), so the
+    reference runs it: its warning, its TypeError and its bytes under each
+    NumPy error policy."""
+    case = wc.signalling_case(entry)
+    expected, warned = wc.outcome_under(policy, getattr(reference, entry), case)
+    oracle = case.snapshot()
+    case = wc.signalling_case(entry)
+    got = wc.outcome_under(policy, gpu_weights.bind(entry, **ON_GPU), case)
+    assert got == (expected, warned)
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    assert _final(reports) == (
+        "declined",
+        {"reason": wc.SIGNALLING_NAN, "cpu_path": "ref"},
+    )
 
 
 def test_without_weights_fast_every_call_is_the_reference(

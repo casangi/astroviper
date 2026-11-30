@@ -18,8 +18,10 @@ same corpus, labelled from main's #460 binding of the reference
 * :data:`DECLINES` holds the calls that an implementation must decline, each
   with the rule it breaks (the reason of ``_weights_blocked``) and what the
   reference does with it (``"raises"``, ``"converts"`` an argument into a
-  copy, ``"writes and raises"`` for a NaN Briggs factor, or ``"runs"`` with
-  memory shared between a written array and another argument);
+  copy, ``"writes and raises"`` for a NaN Briggs factor, ``"runs"`` with
+  memory shared between a written array and another argument, or
+  ``"warns"``: a float32 weights array with a signalling NaN, whose float64
+  copy NumPy reports as its error policy says);
 * every array of a case lives in a parent byte buffer with guard bytes on
   both sides (:attr:`Case.storage`), so that a test compares everything the
   call may touch: :func:`same_bytes`.
@@ -92,6 +94,7 @@ SHAPE = "rule 3: shapes"
 MAP_VALUE = "rule 3: map values"
 BRIGGS = "rule 4: NaN Briggs factor"
 TRAPS = "rule 4: floating-point traps"
+SIGNALLING_NAN = "rule 4: signalling NaN weights"
 OVERLAP = "rule 5: overlap"
 SCRATCH = "rule 6: scratch"
 THREAD_START = "rule 6: thread start"
@@ -172,6 +175,7 @@ def random_case(
     n_pol_out=1,
     accumulate=True,
     weights_dtype=np.float64,
+    signalling=False,
 ):
     """A call of ``entry`` with random positions over ``spread`` times the
     half grid (so that some fall off it), weights in [0.5, 2), and with
@@ -221,10 +225,12 @@ def random_case(
         with np.errstate(over="ignore"):
             weights = weights.astype(weights_dtype)
         if special and np.dtype(weights_dtype) == np.float32:
-            # NaNs with payloads (a signalling one, a negative quiet one), which
-            # the reference's float64 copy widens with their bits kept
+            # NaNs with payloads (quiet ones of both signs, which the reference's
+            # float64 copy widens with their bits kept; with `signalling`, a
+            # signalling one, whose widening NumPy reports: declined, rule 4)
+            first = 0x7FA00001 if signalling else 0x7FC0ABCD
             bits = weights.view(np.uint32).reshape(-1)
-            bits[rng.choice(bits.size, 6, replace=False)] = [0x7FA00001, 0xFFC12345] * 3
+            bits[rng.choice(bits.size, 6, replace=False)] = [first, 0xFFC12345] * 3
     case = Case(entry, {}, name=f"random {seed} {entry}")
     off = (
         (lambda n: offsets.get(n, 0))
@@ -939,6 +945,22 @@ def _declines(entry):
             "raises",
             lambda: _map_value(entry, "chan_map", np.iinfo(np.int64).max),
         ),
+        # rule 4: a float32 weights array with a signalling NaN, whose float64
+        # copy NumPy reports (a RuntimeWarning by default; here ignored)
+        (
+            f"{weights} float32 signalling NaN",
+            SIGNALLING_NAN,
+            "warns",
+            lambda: random_case(
+                45, entry, weights_dtype=np.float32, special=True, signalling=True
+            ),
+        ),
+        (
+            f"{weights} float32 signalling NaN in pol 1",
+            SIGNALLING_NAN,
+            "warns",
+            lambda: _signalling_nan_in_pol_1(entry, weights),
+        ),
         # rule 5
     ]
     if grid_entry:
@@ -1078,6 +1100,19 @@ def _declines(entry):
                 lambda: _nan_briggs_unread(entry),
             ),
             (
+                "data_weight float32 signalling NaN, no output pol",
+                SIGNALLING_NAN,
+                "warns",
+                lambda: random_case(
+                    48,
+                    entry,
+                    n_pol_out=0,
+                    weights_dtype=np.float32,
+                    special=True,
+                    signalling=True,
+                ),
+            ),
+            (
                 "imaging_weight is data_weight",
                 OVERLAP,
                 "runs",
@@ -1174,6 +1209,14 @@ def _no_grid_pol(entry):
     return case
 
 
+def _signalling_nan_in_pol_1(entry, name):
+    """A float32 weights array whose one signalling NaN is in polarization 1,
+    which neither entry reads here (the reference's copy casts all of it)."""
+    case = random_case(46, entry, weights_dtype=np.float32)
+    case.kwargs[name].view(np.uint32)[0, 0, 0, 1] = 0x7FA00001
+    return case
+
+
 def _nan_briggs_unread(entry):
     """A NaN in a Briggs factor of a plane that no channel maps to: the
     reference runs to its end, the fast entries still decline (rule 4 reads
@@ -1210,3 +1253,36 @@ def outcome(function, case):
     except Exception as e:  # the outcome itself is compared
         return ("raise", (type(e).__name__, str(e)))
     return ("ok", None)
+
+
+#: NumPy error policies under which a call's outcome is compared.
+POLICIES = ("default", "errstate raise", "warnings error")
+
+
+def outcome_under(policy, function, case):
+    """The outcome of a call under a NumPy error policy (``POLICIES``: the
+    defaults, ``np.errstate(invalid="raise")``, or a warnings filter
+    ``"error"``), and the messages of the RuntimeWarnings it emitted."""
+    import warnings
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("error" if policy == "warnings error" else "always")
+        if policy == "errstate raise":
+            with np.errstate(invalid="raise"):
+                got = outcome(function, case)
+        else:
+            got = outcome(function, case)
+    return got, [str(w.message) for w in seen if issubclass(w.category, RuntimeWarning)]
+
+
+def signalling_case(entry, where="last"):
+    """A call with float32 data weights holding one signalling NaN at flat
+    word ``where`` (``"first"``, ``"last"``; ``"none"``: no such NaN), of
+    4 x 300 x 4 samples (enough for teams)."""
+    case = random_case(47, entry, n_time=4, n_baseline=300, weights_dtype=np.float32)
+    name = "data_weights" if entry == "grid_imaging_weights" else "data_weight"
+    if where != "none":
+        case.kwargs[name].view(np.uint32).reshape(-1)[0 if where == "first" else -1] = (
+            0x7FA00001
+        )
+    return case

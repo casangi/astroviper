@@ -79,10 +79,17 @@ Each call takes one of two paths:
     4. the reference would run the call to its end with defined results:
        no NaN in ``briggs_factors`` (degrid: the reference raises
        ``ValueError`` at the first one it reads, after writing the elements
-       before it, which it then does as before); and every floating-point
+       before it, which it then does as before); every floating-point
        exception masked on the calling thread, as NumPy leaves them (the
        fast path makes the reference's operations in another order across
-       samples, so an unmasked exception would trap elsewhere);
+       samples, so an unmasked exception would trap elsewhere); and no
+       signalling NaN in a float32 ``data_weights`` (``data_weight``): the
+       reference's float64 copy is NumPy's cast, which reports widening one
+       as an invalid operation (a ``RuntimeWarning`` by default, a
+       ``TypeError`` under ``np.errstate(invalid="raise")`` or a warnings
+       filter ``"error"``), so such a call is the reference's. This row is
+       checked by the call's threads, each scanning an equal part of the
+       array before anything is written;
     5. memory: no written array (``grid`` and ``sum_weight``;
        ``imaging_weight``) sharing memory with another array argument;
     6. resources: the call's scratch allocated and its threads started,
@@ -94,8 +101,9 @@ Conversions stay the reference's, with one exception (decision D-L7-11, as
 reference binding converts into a float64 copy before it runs (the equalized
 WEIGHT data of the unit tests' cube imaging are float32), is read in place
 and each value widened exactly as it is read. The bits are those of the
-reference's run on its copy (NaN payloads included: x86's widening, as
-NumPy's cast), without the copy (8 bytes per sample and polarization).
+reference's run on its copy (quiet NaN payloads included: the host's
+widening, as NumPy's cast; a signalling NaN declines, rule 4), without the
+copy (8 bytes per sample and polarization).
 
 Every array is read (and written) at any alignment, as the reference reads
 it, so that the arrays that Dask hands its workers at arbitrary offsets run
@@ -107,7 +115,8 @@ hardware concurrency), the CPUs of the process's affinity mask, and one
 thread per 2**15 samples (at least one), so that small calls run on one. The
 caller's thread is one of them; the others are started for the call, in the
 caller's floating-point control state, and joined before it returns. They
-wait for each other (twice per block of the gridder) by polling a bounded
+wait for each other (twice per block of the gridder, and once after their
+scans of a float32 data-weight array in the degrid) by polling a bounded
 number of times and then sleeping. Which thread takes which band or chunk
 changes no bits. The kernel runs without the GIL.
 
@@ -150,8 +159,8 @@ both values of the ``isa`` option of :func:`bind` select. The extension's
 private entries ``_weights_blocked`` (the same rules and drivers with a given
 block length, bands per thread, thread cap and injected faults; it returns
 the path and the stats, with the rule that a declined call breaks),
-``_accept``, ``_fold_sums`` and ``_fp_default`` are for the tests and for
-``weights=gpu``.
+``_accept``, ``_signalling_nan``, ``_fold_sums`` and ``_fp_default`` are for
+the tests and for ``weights=gpu``.
 """
 
 # The extension by its module path: when it is not built, the import raises

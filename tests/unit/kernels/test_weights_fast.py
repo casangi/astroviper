@@ -192,10 +192,78 @@ def test_every_rule_has_a_decline_row():
         wc.SHAPE,
         wc.MAP_VALUE,
         wc.OVERLAP,
+        wc.SIGNALLING_NAN,
     }
     for entry in wc.ENTRIES:
         rules = {rule for name, rule, _, _ in wc.DECLINES if name.startswith(entry[:4])}
         assert rules == common | ({wc.BRIGGS} if entry.startswith("degrid") else set())
+
+
+# ----------------------------------------------------------------- rule 4: signalling NaNs
+@pytest.mark.parametrize("where", ["first", "last", "none"])
+@pytest.mark.parametrize("threads", [1, 2, 5])
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_team_scans_for_a_signalling_nan(entry, threads, where):
+    """Each worker scans its part of a float32 weights array before anything
+    is written: a signalling NaN in any part declines the call with nothing
+    written; without one the call runs and its scan time is reported."""
+    case = _with_threads(wc.signalling_case(entry, where), threads)
+    before = case.snapshot()
+    with np.errstate(all="ignore"):
+        path, stats = ext._weights_blocked(entry, work_cap=False, **case.kwargs)
+    assert stats["threads"] == min(threads, _cpus())
+    if where == "none":
+        assert (path, stats["reason"]) == ("fast", None)
+        assert stats["scan_ns"] > 0
+    else:
+        assert (path, stats["reason"]) == ("declined", wc.SIGNALLING_NAN)
+        assert wc.same_bytes(case.snapshot(), before) == []
+
+
+@pytest.mark.parametrize("policy", wc.POLICIES)
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_signalling_nan_follows_numpys_error_policy(entry, policy):
+    """Review round 1, C1: the reference's float64 copy of float32 weights
+    holding a signalling NaN warns (default), or fails with TypeError before
+    writing (np.errstate(invalid="raise"), a warnings filter "error");
+    weights=fast declines the call, so its outcome, warnings and bytes are the
+    reference's under each policy."""
+    case = wc.signalling_case(entry)
+    expected, warned = wc.outcome_under(policy, getattr(reference, entry), case)
+    oracle = case.snapshot()
+    case = wc.signalling_case(entry)
+    assert wc.outcome_under(policy, entry_of(case), case) == (expected, warned)
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    if policy == "default":
+        assert expected == ("ok", None) and warned
+    else:
+        assert expected[0] == "raise" and expected[1][0] == "TypeError"
+
+
+def test_signalling_nan_entry():
+    """The private scan of weights=gpu: any signalling NaN, whatever its
+    sign, payload or place; never a quiet NaN or an infinity; a float32
+    C-contiguous native array only."""
+    words = np.full(200_003, 1.0, np.float32)
+    assert not ext._signalling_nan(words)
+    bits = words.view(np.uint32)
+    for quiet in (0x7FC00000, 0xFFC12345, 0x7F800000, 0xFF800000, 0x7FFFFFFF):
+        bits[-1] = quiet
+        assert not ext._signalling_nan(words)
+    for at in (0, 4095, 4096, 100_000, words.size - 1):
+        for value in (0x7F800001, 0xFFA00001, 0x7FBFFFFF):
+            bits[:] = 0x3F800000
+            bits[at] = value
+            assert ext._signalling_nan(words), (at, hex(value))
+    assert not ext._signalling_nan(np.empty(0, np.float32))
+    ones = np.ones(8, np.float32)
+    for bad in (
+        ones.astype(np.float64),
+        ones[::2],
+        ones.byteswap().view(ones.dtype.newbyteorder()),
+    ):
+        with pytest.raises(ValueError, match="C-contiguous native float32"):
+            ext._signalling_nan(bad)
 
 
 # ----------------------------------------------------------------- rule 6
