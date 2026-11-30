@@ -243,13 +243,15 @@ Tests from 48 on (the conversion to the kernels parameter):
     the same kind (its HL Tau task) still shares, where the 24-thread factors
     gave it the GPU alone; ``_physical_cores`` and ``_cpu_threads``.
 51. The cost model of path B (step 5 D2): B2's points go to their faster
-    route, the GPU only when predicted 10 % faster, the calibration of the
-    call's key read; ``_kept_pixels`` gives the footprint's kept terms; a
-    floor brings the model in (a small call: ``"fill"``), and
-    ``gpu_min_size=0`` forces the GPU, with the same bytes.
+    route, the GPU only when predicted 10 % faster, the CPU calibration of
+    the call's key read once measured, else the prior of its threads; the
+    model routes on the RTX 3090's FP64 class only; ``_kept_pixels`` gives
+    the footprint's kept terms; a floor brings the model in (a small call:
+    ``"fill"``), and ``gpu_min_size=0`` forces the GPU, with the same bytes.
 """
 
 import ast
+import contextlib
 import functools
 import importlib
 import importlib.resources
@@ -3939,7 +3941,7 @@ def test_the_cost_model_s_hysteresis(monkeypatch, calibration, ratio, cpu):
     stubs = _cost_stubs(monkeypatch, 1000, 4096, 6)
     monkeypatch.setattr(gpu, "_cpu_seconds", lambda plan, kept, rate, scale=1.0: 1.0)
     monkeypatch.setattr(
-        gpu, "_gpu_seconds", lambda device, plan, kept, factor, scale=1.0: ratio
+        gpu, "_gpu_seconds", lambda device, plan, kept, scale=1.0: ratio
     )
     assert (
         gpu._cpu_is_faster(*stubs, gpu._options(1, None, "auto", "off", "best", None))
@@ -3948,20 +3950,61 @@ def test_the_cost_model_s_hysteresis(monkeypatch, calibration, ratio, cpu):
 
 
 def test_the_cost_model_follows_the_calibration(monkeypatch, calibration):
-    """The model reads the calibration of the call's key: Cygnus's plane at
-    6 threads and 3,072 samples per plane goes to the CPU by the estimates,
-    to the GPU once the CPU factor of its key is measured at a third (a CPU
-    three times slower than engine R's estimate), and to the CPU again for
-    another thread count (its own key)."""
+    """The model reads the CPU calibration of the call's key: Cygnus's plane
+    at 6 threads and 3,072 samples per plane goes to the CPU by the prior
+    (1 / (1 + _CPU_SCALING (T - 1))), to the GPU once a share has measured
+    the CPU factor of its key at a third (a CPU three times slower than
+    engine R's estimate); a call at other threads (its own key, unmeasured)
+    is routed as with a fresh calibration."""
     kept, samples, threads, _, _ = COST_POINTS["cygnus_T6_r3072"]
     stubs = _cost_stubs(monkeypatch, kept, samples, threads)
+    key = gpu._key((1, False), threads)
     assert gpu._cpu_is_faster(*stubs, gpu._DEFAULT)
-    calibration.measure(gpu._key((1, False), threads), None, 1 / 3, rated=True)
-    calibration.measure(gpu._key((1, False), threads), None, 1 / 3, rated=True)
-    assert calibration.get(gpu._key((1, False), threads))[1] == pytest.approx(1 / 3)
+    calibration.measure(key, None, 1 / 3, rated=True)
+    calibration.measure(key, None, 1 / 3, rated=True)
+    assert calibration.cpu_measured(key) and not calibration.measured(key)
+    assert calibration.get(key)[1] == pytest.approx(1 / 3)
     assert not gpu._cpu_is_faster(*stubs, gpu._DEFAULT)
     other = _cost_stubs(monkeypatch, kept, samples, 5)
-    assert gpu._cpu_is_faster(*other, gpu._DEFAULT)
+    measured = gpu._cpu_is_faster(*other, gpu._DEFAULT)
+    monkeypatch.setattr(gpu, "_calibration", gpu._Calibration())
+    assert gpu._cpu_is_faster(*other, gpu._DEFAULT) is measured
+
+
+def test_the_cost_model_s_cpu_prior_and_device(monkeypatch, calibration):
+    """The CPU's prior factor falls with the threads, at most the physical
+    cores (1 at one thread, 1 / 1.2 at 6, 1 / 1.44 at 12 and at 24 logical
+    CPUs of 12 cores); the model routes only on the RTX 3090's FP64 class
+    (elsewhere the floor and the fill rule alone: _on_gpu does not call it)."""
+    assert gpu._CPU_SCALING == 0.04
+    seen = []
+    monkeypatch.setattr(
+        gpu,
+        "_cpu_seconds",
+        lambda plan, kept, rate, scale=1.0: seen.append(rate) or 1.0,
+    )
+    rates = {}
+    for threads in (1, 6, 12, 24):
+        stubs = _cost_stubs(monkeypatch, 10**6, 10**5, threads)
+        seen.clear()
+        gpu._cpu_is_faster(*stubs, gpu._options(1, None, "auto", "off", "best", None))
+        rates[threads] = seen[0]
+    r = gpu._CPU_RATE_R
+    assert rates[1] == pytest.approx(r) and rates[6] == pytest.approx(r * 6 / 1.2)
+    assert rates[12] == pytest.approx(r * 12 / 1.44) == pytest.approx(rates[24])
+    device, call, plan, chains = _cost_stubs(monkeypatch, 10**6, 10**5, 6)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "75")
+    monkeypatch.setattr(gpu, "_cpu_is_faster", lambda *a: pytest.fail("the model ran"))
+    monkeypatch.setattr(gpu, "_device", lambda: device)
+
+    @contextlib.contextmanager
+    def busy(device, kernel):
+        yield False  # another call holds the device: nothing runs
+
+    monkeypatch.setattr(gpu._runtime, "claim", busy)
+    options = gpu._options(1, None, "auto", "auto", "best", None)
+    route = gpu._on_gpu(object(), call, plan, chains, options, (), {})
+    assert route == gpu._runtime.DEVICE_BUSY
 
 
 def test_the_kept_pixels_are_the_footprints():

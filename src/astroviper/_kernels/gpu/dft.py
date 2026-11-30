@@ -132,11 +132,12 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         samples);
     ``"fill"``
         the CPU's threads predicted faster: path B, fewer than 512 samples
-        per model plane per thread (tested without CuPy), else the cost
-        model (:func:`_cpu_is_faster`: the GPU's and the CPU's predicted
-        seconds from the kept pixels, the samples per plane, the threads at
-        most the physical cores and the calibration, the GPU taking a call
-        only when predicted at least 10 % faster); path S, too few
+        per model plane per thread (tested without CuPy), else, on the RTX
+        3090's FP64 class, the cost model (:func:`_cpu_is_faster`: the
+        GPU's and the CPU's predicted seconds from the kept pixels, the
+        samples per plane, the threads at most the physical cores and the
+        CPU's calibration, the GPU taking a call only when predicted at
+        least 10 % faster); path S, too few
         multiply-adds, below about 0.3 s of the CPU's threads, at most its
         physical cores;
     ``"layout"``
@@ -344,21 +345,27 @@ DEFAULT_MIN_SIZE = 10**9
 #: plane at threads 0 and 9,216 samples, x0.90, where the uncalibrated model
 #: picks the CPU too).
 _FILL_PER_THREAD = {"fast": 512, "ref": 128}
-#: The cost model of path B's calls that pass the fill rule (L4b step-5 D2,
-#: M: fitted on B2's 72 points, ``impl/l4b/b2/``, validated on held-out ones):
-#: the GPU's seconds of a call, ``_CALL_S[0]`` plus per plane its kept pixels
-#: times :data:`_HOST_PX_S` (the host's packing) and n / rate(n), n its
-#: samples but at least :data:`_FLAT_SAMPLES` (below about one warp per
-#: multiprocessor the device's wall no longer falls with the samples: 0.25 s
-#: on 276 k kept pixels from 256 to 2,304 samples, M), rate the table's
-#: (:func:`_gpu_rate`) times the GPU factor; the CPU's, ``_CALL_S[1]`` plus
-#: the kept terms at engine R's rate (:func:`_rates`) times the CPU factor;
-#: the GPU taking the call only when its route (with the "auto" share's
-#: split, if it would share) is predicted :data:`_HYSTERESIS` faster.
+#: The cost model of path B's calls that pass the fill rule, on the RTX 3090's
+#: FP64 class (:data:`_RATED_FP64`, where it was fitted; elsewhere the floor
+#: and the fill rule alone route) (L4b step-5 D2, M: fitted on B2's 72 points,
+#: ``impl/l4b/b2/``, validated on held-out ones): the GPU's seconds of a call,
+#: ``_CALL_S[0]`` plus per plane its kept pixels times :data:`_HOST_PX_S` (the
+#: host's packing) and n / rate(n), n its samples but at least
+#: :data:`_FLAT_SAMPLES` (below about one warp per multiprocessor the device's
+#: wall no longer falls with the samples: 0.25 s on 276 k kept pixels from 256
+#: to 2,304 samples, M), rate the table's (:func:`_gpu_rate`); the CPU's,
+#: ``_CALL_S[1]`` plus the kept terms at engine R's rate (:func:`_rates`)
+#: times the CPU factor of the call's key once a share measured it, else the
+#: prior 1 / (1 + :data:`_CPU_SCALING` (T - 1)) (T the threads, at most the
+#: physical cores: engine R's rate per thread falls with them, M: 0.80, 0.73
+#: and 0.57 G kept terms/s a thread at 1, 6 and 12 threads); the GPU taking
+#: the call only when its route (with the "auto" share's split, if it would
+#: share) is predicted :data:`_HYSTERESIS` faster.
 _CALL_S = (0.005, 0.003)
 _HOST_PX_S = 0.2e-6
 _FLAT_SAMPLES = 1024
 _HYSTERESIS = 0.1
+_CPU_SCALING = 0.04
 #: Distinct chains per plane at most; the bound of the scaled (|u| + |v|) + |w|
 #: (turns), below which every phase is below 2^51 turns (the reference's
 #: large_phases bound, kTwoTo50, main #480); the overflow bound of the values
@@ -1090,15 +1097,15 @@ def _device():
 
 def _on_gpu(fast, call, plan, chains, options, args, kwargs):
     """Run the call on the GPU and return None, or return the reason the CPU
-    runs it (``"fill"``: with a floor and the fast extension, the cost model
-    predicts the CPU faster, :func:`_cpu_is_faster`;
+    runs it (``"fill"``: with a floor, the fast extension and the RTX 3090's
+    FP64 class, the cost model predicts the CPU faster, :func:`_cpu_is_faster`;
     ``_runtime.DEVICE_BUSY``: another call holds the device; ``"fit"``: it
     needs more device memory than it may use). Raises ``RuntimeError`` (with
     ``samples_written`` 0 and a note) when CuPy or a usable device is
     missing or the process was forked after its parent opened the device:
     no CPU retry."""
     device = _device()
-    if options.min_size and fast is not None:
+    if options.min_size and fast is not None and _rated(device):
         if _cpu_is_faster(device, call, plan, chains, options):
             return FILL
     with _runtime.claim(device, KERNEL) as held:
@@ -1604,6 +1611,12 @@ class _Calibration:
         with self.lock:
             return key in self.gpu
 
+    def cpu_measured(self, key):
+        """Whether a share of a call of the key ``key`` has measured the CPU's
+        rate."""
+        with self.lock:
+            return key in self.cpu
+
     def measure(self, key, gpu, cpu, rated):
         """Record the measured factors ``gpu`` and ``cpu`` (None: not
         measured) of the key ``key``, on a device whose FP64 class is
@@ -1800,16 +1813,19 @@ def _kept_pixels(call, plan, chains):
     return kept
 
 
-def _gpu_seconds(device, plan, kept, factor, scale=1.0):
+def _gpu_seconds(device, plan, kept, scale=1.0):
     """The cost model's seconds of the GPU alone on ``scale`` of each plane's
-    samples (:data:`_CALL_S`, :data:`_HOST_PX_S`, :data:`_FLAT_SAMPLES`),
-    ``factor`` the GPU's calibration factor."""
+    samples (:data:`_CALL_S`, :data:`_HOST_PX_S`, :data:`_FLAT_SAMPLES`): the
+    constants fitted on the RTX 3090, whose FP64 class alone the model routes
+    (:func:`_on_gpu`); no calibration factor (the GPU factor measures a call's
+    rate against the table at its samples, which in the flat regime below
+    :data:`_FLAT_SAMPLES` and with the host's packing is not the model's)."""
     capability, sm_count = _capability(device), device.sm_count
     seconds = _CALL_S[0]
     for p, pixels in zip(plan.planes, kept, strict=True):
         n = max(plan.samples[p] * scale, _FLAT_SAMPLES)
         emu = _auto_variant(capability, sm_count, min(n, _S_BLK))[1] != 0
-        rate = _gpu_rate(n * 82 / sm_count, emu) * sm_count / 82 * factor
+        rate = _gpu_rate(n * 82 / sm_count, emu) * sm_count / 82
         seconds += pixels * (_HOST_PX_S + n / rate)
     return seconds
 
@@ -1829,33 +1845,38 @@ def _cpu_is_faster(device, call, plan, chains, options):
     is predicted faster than the GPU's route, which the GPU must beat by
     :data:`_HYSTERESIS` to take the call. The GPU's route is the GPU alone,
     or, where the "auto" (or a forced) share would split the call
-    (:func:`_split` on :func:`_rates` and the calibration factors), the
-    slower of its two parts. The rates are those of the call's key
-    (:func:`_key`), so that the rule follows the calibration; timing only."""
+    (:func:`_split` on :func:`_rates` and the calibration factors, as
+    :func:`_share` splits it), the slower of its two parts. The CPU's rate is
+    :func:`_rates`' times the CPU factor of the call's key (:func:`_key`)
+    once a share has measured it, else times the prior 1 / (1 +
+    :data:`_CPU_SCALING` (T - 1)), T the threads at most the physical cores;
+    timing only."""
     kept = _kept_pixels(call, plan, chains)
     key = _key(_kind(chains), plan.threads)
     factors = _calibration.get(key)
     rates = _rates(device, plan)
-    cpu_rate = rates[1] * factors[1]
+    if _calibration.cpu_measured(key):
+        cpu_factor = factors[1]
+    else:
+        threads = _cpu_threads(min(plan.threads, os.cpu_count() or 1))
+        cpu_factor = 1.0 / (1.0 + _CPU_SCALING * (threads - 1))
+    cpu_rate = rates[1] * cpu_factor
     t_cpu = _cpu_seconds(plan, kept, cpu_rate)
-    share = options.share
-    if share == "auto" and not (_rated(device) or _calibration.measured(key)):
-        share = "off"
     units = _unit(call, plan)[0]
     terms = sum(
         plan.samples[p] * pixels for p, pixels in zip(plan.planes, kept, strict=True)
     )
-    g = _split(share, units, terms, rates, factors)[0]
+    g = _split(options.share, units, terms, rates, factors)[0]
     if 0 < g < units:
         part = g / units
         t_gpu = max(
-            _gpu_seconds(device, plan, kept, factors[0], part),
+            _gpu_seconds(device, plan, kept, part),
             _cpu_seconds(plan, kept, cpu_rate, 1.0 - part),
         )
     elif g <= 0:
         t_gpu = _CALL_S[0] + t_cpu
     else:
-        t_gpu = _gpu_seconds(device, plan, kept, factors[0])
+        t_gpu = _gpu_seconds(device, plan, kept)
     return t_gpu * (1.0 + _HYSTERESIS) >= t_cpu
 
 
