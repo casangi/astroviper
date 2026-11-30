@@ -65,6 +65,12 @@ DEVICE_ONLY = (
     "probe_dev.cpp",
     "dev_exports.map",
     "tools/check_device_blocks.py",
+    # asp=gpu stage 2 (lane L6b): included by asp_device.hpp, compiled into the dev
+    # module only (CMakeLists.txt), included in a device block of bindings.cpp
+    "include/asp_gpu_exec.hpp",
+    "src/asp_gpu_exec.cpp",
+    "include/pocketfft_plans.hpp",
+    "python/pocketfft_entries.hpp",
 )
 
 DIRECTIVE = re.compile(r"^\s*#\s*(\w+)")
