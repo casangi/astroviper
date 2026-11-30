@@ -215,8 +215,6 @@ def test_fast_module_lists_are_complete():
         m for m, avx2 in declared.items() if not avx2
     )
     packages = {impls["fast"] for impls in _REGISTRY.values() if "fast" in impls}
-    # R1i: dft_image joins _REGISTRY (W2P §1.5 #5); these two lines go then
-    packages |= {"astroviper._kernels.fast.dft_image"}
     assert packages == {
         "astroviper." + module.rpartition("/")[0].replace("/", ".")
         for module in declared
