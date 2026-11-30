@@ -1,0 +1,463 @@
+"""``weights=gpu``: the GPU imaging-weight gridder and degridder.
+
+The module is called directly (``astroviper._kernels.gpu.weights``, through
+its ``bind``), with the corpus of ``weights_cases``, against the reference
+binding called with the same arguments in the same process, every byte of
+every buffer compared (guards and NaN payloads included).
+
+* Routing, no device needed: the decline corpus takes path ``"declined"``
+  with ``weights=fast``'s rule, and the reference's outcome; the default
+  floor routes the corpus's small calls (``"floor"``, ``cpu_path`` fast);
+  ``"empty"``, ``"shape"``, ``"fp_environment"`` (a fresh interpreter whose
+  calling thread rounds toward zero, or flushes to zero), ``"no
+  weights=fast"``; the options of ``bind``; importing the module imports
+  neither CuPy nor a fast module.
+* On the GPU (skipped without CuPy or a device): every taken call of the
+  corpus at a floor of 0 runs on the GPU (path ``"gpu"``) with the
+  reference's bytes at ``processing_function_threads`` 1, 6, 0 and -1; chunks
+  of a few rows change no bit; a busy device routes the call to the CPU path
+  (``"device_busy"``) when the runtime routes busy ``weights`` calls; a
+  memory limit that holds nothing routes it ``"does not fit"``; a failing
+  launch raises with nothing written; the pool holds nothing after a call;
+  the prewarm runs its calls on the GPU; and the PTX of every signature is
+  exact at each architecture.
+"""
+
+import json
+import sys
+import threading
+
+import numpy as np
+import pytest
+
+from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import weights as gpu_weights
+from tests.unit.kernels import ptx_audit
+from tests.unit.kernels import weights_cases as wc
+
+pytest.importorskip(
+    "astroviper._kernels.fast.weights._weights_fast_ext",
+    reason="fast imaging-weight module not built (the GPU path needs it)",
+)
+
+from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
+    _grid_imaging_weights_ext as reference,
+)
+
+LIMIT = 6442450944
+ON_GPU = {"gpu_min_size": 0, "gpu_memory_limit": LIMIT}
+TAKEN = wc.taken_cases()
+THREADS = (1, 6, 0, -1)
+
+
+@pytest.fixture
+def reports(monkeypatch):
+    """The module's ``report_path`` calls, as ``(kernel, path, fields)``."""
+    seen = []
+    monkeypatch.setattr(
+        gpu_weights,
+        "report_path",
+        lambda kernel, path, **fields: seen.append((kernel, path, fields)),
+    )
+    return seen
+
+
+@pytest.fixture
+def no_device_run(monkeypatch):
+    def reached(*args, **kwargs):
+        raise AssertionError("the GPU ran a call")
+
+    monkeypatch.setattr(gpu_weights, "_run", reached)
+
+
+def _final(reports):
+    kernel, path, fields = reports[-1]
+    assert kernel == "weights"
+    return path, fields
+
+
+def _reference(case):
+    return wc.outcome(getattr(reference, case.entry), case), case.snapshot()
+
+
+# ---------------------------------------------------------------- routing
+@pytest.mark.parametrize(
+    "name,rule,effect,build", wc.DECLINES, ids=[r[0] for r in wc.DECLINES]
+)
+def test_declined_calls_are_the_reference(
+    name, rule, effect, build, reports, no_device_run
+):
+    with np.errstate(all="ignore"):
+        expected, oracle = _reference(build())
+        case = build()
+        got = wc.outcome(gpu_weights.bind(case.entry, **ON_GPU), case)
+    assert got == expected
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    assert _final(reports) == ("declined", {"reason": rule, "cpu_path": "ref"})
+
+
+@pytest.mark.parametrize("name,build", TAKEN, ids=[n for n, _ in TAKEN])
+def test_the_default_floor_routes_small_calls_to_weights_fast(
+    name, build, reports, no_device_run
+):
+    with np.errstate(all="ignore"):
+        _, oracle = _reference(build())
+        case = build()
+        assert wc.outcome(getattr(gpu_weights, case.entry), case) == ("ok", None)
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    path, fields = _final(reports)
+    samples = (
+        case.kwargs["uvw"].shape[0]
+        * case.kwargs["uvw"].shape[1]
+        * case.kwargs["frequency_coord"].size
+    )
+    pols = case.kwargs["pol_map"].size if case.entry.startswith("degrid") else 1
+    reason = "empty" if samples == 0 or pols == 0 else "floor"
+    assert (path, fields) == ("routed", {"reason": reason, "cpu_path": "fast"})
+
+
+def test_routing_rules(monkeypatch):
+    fast = gpu_weights._fast_entries()
+    case = wc.random_case(70, "grid_imaging_weights")
+    reason, call = fast._accept(case.entry, **case.kwargs)
+    assert reason is None
+    assert gpu_weights._routing(case.entry, call, 0, fast) is None
+    assert gpu_weights._routing(case.entry, call, 3 * 40 * 4, fast) is None
+    assert gpu_weights._routing(case.entry, call, 3 * 40 * 4 + 1, fast) == "floor"
+    monkeypatch.setattr(gpu_weights, "CHUNK_SAMPLES", 3)
+    assert gpu_weights._routing(case.entry, call, 0, fast) == "shape"
+    monkeypatch.setattr(gpu_weights, "CHUNK_SAMPLES", 4)
+    monkeypatch.setattr(gpu_weights, "_KEY_CELLS", 2 * 64 * 60 - 1)
+    assert gpu_weights._routing(case.entry, call, 0, fast) == "shape"
+    empty = wc.random_case(70, "degrid_imaging_weights", n_pol_out=0)
+    reason, call = fast._accept(empty.entry, **empty.kwargs)
+    assert gpu_weights._routing(empty.entry, call, 0, fast) == "empty"
+
+
+def test_without_weights_fast_every_call_is_the_reference(
+    monkeypatch, reports, no_device_run
+):
+    monkeypatch.setitem(sys.modules, gpu_weights.FAST_EXTENSION, None)
+    monkeypatch.setattr(gpu_weights, "_fast", None)
+    for entry in wc.ENTRIES:
+        _, oracle = _reference(wc.random_case(71, entry))
+        case = wc.random_case(71, entry)
+        gpu_weights.bind(entry, **ON_GPU)(**case.kwargs)
+        assert wc.same_bytes(case.snapshot(), oracle) == []
+        assert _final(reports) == (
+            "routed",
+            {"reason": "no weights=fast", "cpu_path": "ref"},
+        )
+
+
+def test_bind_options():
+    for entry in wc.ENTRIES:
+        assert gpu_weights.bind(entry) is getattr(gpu_weights, entry)
+        assert gpu_weights.bind(entry, gpu_min_size=0) is not getattr(
+            gpu_weights, entry
+        )
+    with pytest.raises(ValueError, match="not an entry"):
+        gpu_weights.bind("anti_alias_grid")
+    with pytest.raises(ValueError, match="gpu_min_size=-1"):
+        gpu_weights.bind("grid_imaging_weights", gpu_min_size=-1)
+    with pytest.raises(TypeError, match="gpu_min_size=1.5"):
+        gpu_weights.bind("grid_imaging_weights", gpu_min_size=1.5)
+    with pytest.raises(TypeError, match="gpu_min_size=True"):
+        gpu_weights.bind("grid_imaging_weights", gpu_min_size=True)
+    with pytest.raises((TypeError, ValueError), match="gpu_memory_limit"):
+        gpu_weights.bind("grid_imaging_weights", gpu_memory_limit=-1)
+    with pytest.raises(TypeError):
+        gpu_weights.bind("grid_imaging_weights", isa="best")
+    assert gpu_weights.DEFAULT_MIN_SIZE == 10**8
+    assert gpu_weights.available() is True
+
+
+IMPORTS = """
+import json, sys
+import astroviper._kernels
+before = set(sys.modules)  # the modules that AstroVIPER's own imports bring (zarr may import CuPy)
+import astroviper._kernels.gpu.weights as w
+new = set(sys.modules) - before
+print("RESULT", json.dumps({
+    "cupy": sorted(m for m in new if m.split(".")[0] == "cupy"),
+    "fast": sorted(m for m in new if m.startswith("astroviper._kernels.fast")),
+}))
+"""
+
+
+def test_importing_the_module_imports_no_cupy_and_no_fast_module(run_python):
+    out = json.loads(run_python("-c", IMPORTS).rpartition("RESULT ")[2])
+    assert out == {"cupy": [], "fast": []}
+
+
+FP_ENVIRONMENT = """
+import ctypes, json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+from tests.unit.kernels import weights_cases as wc
+from astroviper._kernels.gpu import weights as w
+from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (
+    _grid_imaging_weights_ext as reference,
+)
+
+libm = ctypes.CDLL("libm.so.6")
+mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
+
+
+def mxcsr(value=None):
+    libm.fegetmode(mode)
+    if value is not None:
+        mode[4:8] = value.to_bytes(4, "little")
+        libm.fesetmode(mode)
+    return int.from_bytes(mode.raw[4:8], "little")
+
+
+reports = []
+w.report_path = lambda kernel, path, **fields: reports.append((path, fields))
+w._run = None  # never reached
+default = mxcsr()
+out = {}
+for name, bits in (("toward zero", 0x6000), ("flush to zero", 0x8000), ("denormals are zero", 0x40)):
+    for entry in wc.ENTRIES:
+        case, oracle = wc.random_case(72, entry, special=True), wc.random_case(72, entry, special=True)
+        mxcsr(default | bits)
+        try:
+            w.bind(entry, gpu_min_size=0)(**case.kwargs)
+            getattr(reference, entry)(**oracle.kwargs)
+        finally:
+            mxcsr(default)
+        out[f"{name} {entry}"] = [reports[-1], wc.same_bytes(case.snapshot(), oracle.snapshot())]
+print("RESULT", json.dumps(out))
+"""
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="sets MXCSR through glibc's femode_t"
+)
+def test_a_thread_that_does_not_round_to_nearest_runs_on_the_cpu_path(run_python):
+    """Rounding toward zero, flush-to-zero or denormals-are-zero on the calling
+    thread: the call runs on weights=fast (routed ``"fp_environment"``), in
+    that environment, with the reference's bytes in it."""
+    from pathlib import Path
+
+    root = str(Path(__file__).parents[3])
+    out = json.loads(run_python("-c", FP_ENVIRONMENT, root).rpartition("RESULT ")[2])
+    assert len(out) == 6
+    for key, (report, differ) in out.items():
+        assert report == ["routed", {"reason": "fp_environment", "cpu_path": "fast"}], (
+            key
+        )
+        assert differ == [], key
+
+
+# ---------------------------------------------------------------- on the GPU
+@pytest.fixture(scope="module")
+def device():
+    """The CUDA device: the tests that use it skip without CuPy or a device."""
+    try:
+        return _runtime.require_device()
+    except RuntimeError as e:
+        pytest.skip(f"no GPU: {e}")
+
+
+def _on_gpu(case, threads=None):
+    if (
+        threads is not None
+        and type(case.kwargs.get("processing_function_threads")) is int
+        and case.kwargs["processing_function_threads"] == 1
+    ):
+        case.kwargs["processing_function_threads"] = threads
+    with np.errstate(all="ignore"):
+        return wc.outcome(gpu_weights.bind(case.entry, **ON_GPU), case)
+
+
+def _works(case):
+    samples = (
+        case.kwargs["uvw"].shape[0]
+        * case.kwargs["uvw"].shape[1]
+        * case.kwargs["frequency_coord"].size
+    )
+    pols = case.kwargs["pol_map"].size if case.entry.startswith("degrid") else 1
+    return samples > 0 and pols > 0
+
+
+@pytest.mark.parametrize("threads", THREADS)
+@pytest.mark.parametrize("name,build", TAKEN, ids=[n for n, _ in TAKEN])
+def test_taken_calls_run_on_the_gpu_with_the_reference_bytes(
+    name, build, threads, device, reports
+):
+    if threads != 1 and "threads" in name:
+        pytest.skip("the row sets its own processing_function_threads")
+    with np.errstate(all="ignore"):
+        _, oracle = _reference(build())
+    case = build()
+    assert _on_gpu(case, threads) == ("ok", None)
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    path, fields = _final(reports)
+    if not _works(case):
+        assert (path, fields) == ("routed", {"reason": "empty", "cpu_path": "fast"})
+    else:
+        assert path == "gpu" and "reason" not in fields
+        assert (
+            fields["chunks"] >= 1
+            and fields["device_s"] > 0
+            and fields["box_bytes"] >= 0
+        )
+
+
+@pytest.mark.parametrize("rows", (1, 3, 7))
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_chunks_change_no_bit(entry, rows, device, reports, monkeypatch):
+    """Chunks of ``rows`` rows (2,000 to 5,000 rows a call) give the
+    reference's bytes, the hot spot's included."""
+    for build in (
+        lambda: wc.random_case(73, entry, special=True, n_baseline=300),
+        lambda: wc.hot_spot(entry),
+    ):
+        _, oracle = _reference(build())
+        case = build()
+        monkeypatch.setattr(
+            gpu_weights, "CHUNK_SAMPLES", rows * case.kwargs["frequency_coord"].size
+        )
+        assert _on_gpu(case) == ("ok", None)
+        assert wc.same_bytes(case.snapshot(), oracle) == []
+        assert _final(reports)[0] == "gpu"
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_busy_device_routes_the_call_to_its_cpu_path(
+    entry, device, reports, monkeypatch
+):
+    monkeypatch.setattr(
+        _runtime, "ROUTE_WHEN_BUSY", _runtime.ROUTE_WHEN_BUSY | {"weights"}
+    )
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with device.lock:
+            held.set()
+            release.wait(60)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(60)
+        _, oracle = _reference(wc.random_case(74, entry))
+        case = wc.random_case(74, entry)
+        assert _on_gpu(case) == ("ok", None)
+    finally:
+        release.set()
+        holder.join()
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    assert _final(reports) == ("routed", {"reason": "device_busy", "cpu_path": "fast"})
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_call_that_does_not_fit_runs_on_the_cpu_path(entry, device, reports):
+    _, oracle = _reference(wc.random_case(75, entry))
+    case = wc.random_case(75, entry)
+    with np.errstate(all="ignore"):
+        gpu_weights.bind(entry, gpu_min_size=0, gpu_memory_limit=4096)(**case.kwargs)
+    assert wc.same_bytes(case.snapshot(), oracle) == []
+    assert _final(reports) == ("routed", {"reason": "does not fit", "cpu_path": "fast"})
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_failing_launch_raises_with_nothing_written(entry, device, monkeypatch):
+    case = wc.random_case(76, entry)
+    before = case.snapshot()
+    launch = gpu_weights._launch
+
+    def failing(kernel, count, dev, args):
+        if "walk" in kernel.name or "weights_degrid" in kernel.name:
+            raise dev.errors[0](700)
+        return launch(kernel, count, dev, args)
+
+    monkeypatch.setattr(gpu_weights, "_launch", failing)
+    with pytest.raises(RuntimeError, match="weights=gpu: CUDA error") as error:
+        gpu_weights.bind(entry, **ON_GPU)(**case.kwargs)
+    assert any(
+        "wrote nothing" in note for note in getattr(error.value, "__notes__", [])
+    )
+    assert wc.same_bytes(case.snapshot(), before) == []
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_a_call_frees_its_device_memory(entry, device, reports):
+    used = device.pool.used_bytes()
+    case = wc.random_case(77, entry, n_baseline=500)
+    assert _on_gpu(case) == ("ok", None)
+    assert device.pool.used_bytes() == used
+    path, fields = _final(reports)
+    assert path == "gpu" and fields["device_bytes"] > 0
+    assert set(fields) >= {
+        "init_s",
+        "device_s",
+        "versions",
+        "chunks",
+        "box_bytes",
+        "device_bytes",
+    }
+
+
+def test_the_prewarm_runs_its_calls_on_the_gpu(device, reports):
+    gpu_weights._prewarm(("bytes", LIMIT))  # as prewarm passes it (memory_limit's form)
+    calls = gpu_weights._prewarm_calls()
+    assert len(calls) == 8
+    gpu = [path for _, path, _ in reports if path == "gpu"]
+    assert len(gpu) == 2 * len(
+        calls
+    )  # each call reports before and after its device run
+
+
+# ---------------------------------------------------------------- the PTX
+EXACT_CVT = (
+    "cvt.rn.f32.f64",
+    "cvt.f64.f32",
+    "cvt.rmi.f64.f64",
+    "cvt.rzi.f64.f64",
+    "cvt.rzi.s32.f64",
+    "cvt.rn.f64.s32",
+)
+SIGNATURES = [f"weights_extents<{t}>" for t in ("false", "true")]
+SIGNATURES += [f"weights_keys<{t}>" for t in ("false", "true")]
+SIGNATURES += [f"weights_walk<{g}>" for g in ("float", "double")]
+SIGNATURES += [f"degrid_extents<{t}>" for t in ("false", "true")]
+SIGNATURES += [
+    f"weights_degrid<{g}, {t}>" for g in ("float", "double") for t in ("false", "true")
+]
+
+
+def test_the_module_names_every_signature():
+    names = set()
+    for entry in wc.ENTRIES:
+        for truncate in (False, True):
+            for dtype in (np.float32, np.float64):
+                case = wc.random_case(78, entry, truncate=truncate, grid_dtype=dtype)
+                _, call = gpu_weights._fast_entries()._accept(entry, **case.kwargs)
+                worker = (
+                    gpu_weights._Grid
+                    if entry.startswith("grid")
+                    else gpu_weights._Degrid
+                )
+                names |= set(worker.names(type("W", (), {"call": call})()))
+    assert names == set(SIGNATURES)
+
+
+@pytest.mark.parametrize("arch", ptx_audit.ARCHS)
+def test_the_ptx_is_exact(arch):
+    """No ``.ftz``, ``fma`` or ``mad``; add, mul only ``.rn``; ``div`` only
+    ``div.rn.f64``; the float conversions only ``EXACT_CVT``; no float
+    ``abs``, ``neg``, ``min`` or ``max``, as CuPy compiles the module."""
+    ptx = ptx_audit.module_ptx(
+        "weights_exact", SIGNATURES, arch, prelude="exact_fp.cuh"
+    )
+    assert ptx_audit.violations(ptx, allow=("div.rn.f64",), cvt=EXACT_CVT) == []
+    ops = {".".join(op) for op in ptx_audit.float_ops(ptx)}
+    assert {"add.rn.f64", "mul.rn.f64", "div.rn.f64"} <= ops
+    assert {
+        "cvt.rn.f32.f64",
+        "cvt.f64.f32",
+        "cvt.rmi.f64.f64",
+        "cvt.rzi.f64.f64",
+    } <= ops
