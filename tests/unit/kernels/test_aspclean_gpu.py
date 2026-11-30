@@ -2797,9 +2797,9 @@ def test_the_default_prewarm_set_has_asp_where_its_module_is_built(monkeypatch):
 
     assert prewarm.MODULES["asp"] is gpu_asp
     dft = ["dft"] if prewarm.MODULES["dft"].available() else []  # CuPy
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "asp", *dft]
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "asp", "grid", *dft]
     monkeypatch.setattr(gpu_asp, "available", lambda: False)
-    assert prewarm.prewarm_kernels() == ["hogbom", "fft", *dft]
+    assert prewarm.prewarm_kernels() == ["hogbom", "fft", "grid", *dft]
     assert prewarm.prewarm_kernels("asp=gpu") == ["asp"]
 
 

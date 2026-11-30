@@ -114,6 +114,10 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
 
 
 ASP_FILE = "tests/unit/processing_functions/imaging/test_aspclean.py"
+#: A gridder file of the MANIFEST and the entry it lists.
+GRID_FILE = (
+    "tests/unit/processing_functions/imaging/gridders/test_anti_alias_degrid_cpp.py"
+)
 
 
 @pytest.mark.parametrize(
@@ -178,6 +182,22 @@ def test_asp_gpu_files_routed_by_design_need_a_call_that_reached_it(error, satis
         [record], selection, selection, [(10.0, 20.0, HISTORY_FILE)], {HISTORY_FILE}
     )
     assert (missing == []) is satisfied
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_grid_gpu_executes_on_path_gpu_only(path, executed):
+    """A routed or declined grid=gpu call ran on the CPU path (grid=fast,
+    ref1 or the reference)."""
+    assert MANIFEST[GRID_FILE] == {"grid": ("anti_alias_degrid",)}
+    record = _record(15.0, impl="gpu", path=path, entry="anti_alias_degrid")
+    record["kernel"] = "grid"
+    selection = {"grid": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    intervals = [(10.0, 20.0, GRID_FILE)]
+    _, missing, _ = summarize([record], selection, selection, intervals, {GRID_FILE})
+    assert (missing == []) is executed
 
 
 @pytest.mark.parametrize(
@@ -428,6 +448,12 @@ def test_bare_defaults_are_refused(value):
         # grid=ref1 is not a gpu implementation: no floor
         ("grid=ref1,hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
         ("grid=ref1", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
+        ("grid=gpu", {}, {"gpu_min_size": {"grid": 0}}),
+        (
+            "grid=gpu,hogbom=gpu",
+            {"gpu_min_size": 4096},
+            {"gpu_min_size": {"grid": 4096, "hogbom": 4096}},
+        ),
     ],
 )
 def test_the_session_value(text, options, expected):

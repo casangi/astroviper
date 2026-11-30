@@ -13,9 +13,10 @@ import: the finder lets it through (before zarr has imported CuPy, as in a
 ``--check`` of ``dft=gpu``, the first registered kernel, it reaches the
 finder). A process given a ``kernels`` value (in its arguments) then checks it
 (``python -m astroviper._kernels --check``), imports every shim and the
-production modules that call them, and calls a Hogbom, the FFT, an Asp and
-the DFT entry through ``resolve`` with that value, as the call sites do. A positive
-control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
+production modules that call them, and calls a Hogbom, the FFT, an Asp, the
+gridder and the DFT entries through ``resolve`` with that value, as the call
+sites do. A positive control, an AstroVIPER-path ``import cupy`` made after
+zarr's, must be caught.
 The FFT module defines its own entries: it is imported with the shims, and
 feather.py, which imports them by name, with the callers. The prewarm module
 imports where ``click`` is missing too (only its Dask preload hook needs it).
@@ -38,6 +39,7 @@ from tests.unit.kernels.conftest import (
     TINY_ASP,
     TINY_DFT,
     TINY_FFT,
+    TINY_GRID,
     TINY_HOGBOM,
 )
 
@@ -120,9 +122,16 @@ for module in {HOOKED!r} + {CALLERS!r}:
 {TINY_HOGBOM}
 {TINY_FFT}
 {TINY_ASP}
+{TINY_GRID}
 {TINY_DFT}
 errors = {{}}
-calls = (("hogbom", tiny_hogbom), ("fft", tiny_fft), ("asp", tiny_asp), ("dft", tiny_dft))
+calls = (
+    ("hogbom", tiny_hogbom),
+    ("fft", tiny_fft),
+    ("asp", tiny_asp),
+    ("grid", tiny_grid),
+    ("dft", tiny_dft),
+)
 for kernel, call in calls:
     try:
         call(KERNELS)
@@ -175,12 +184,21 @@ FAST_ASP = pytest.param(
         reason="fast Asp module not built",
     ),
 )
+FAST_GRID = pytest.param(
+    "grid=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/grid/_grid_fast_ext"),
+        reason="fast gridder module not built",
+    ),
+)
 
 # A hogbom=gpu or fft=gpu call of 8 x 8 pixels, an asp=gpu call of 32 x 32
-# pixels, and a dft=gpu call of 32 terms run on the CPU (below the floor).
+# pixels and a dft=gpu call of 32 terms run on the CPU (below the floor), and
+# so does a grid=gpu call of one visibility (below the stencil-update floor).
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
 GPU_ASP = "asp=gpu"
+GPU_GRID = "grid=gpu"
 GPU_DFT = "dft=gpu"
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
@@ -210,9 +228,11 @@ def _gpu_check(kernels):
         FAST_DFT,
         FAST_HOGBOM,
         FAST_ASP,
+        FAST_GRID,
         GPU_HOGBOM,
         GPU_FFT,
         GPU_ASP,
+        GPU_GRID,
         GPU_DFT,
         "gpu",
     ],
@@ -227,10 +247,10 @@ def test_a_selecting_process_never_imports_cupy(run_python, selection):
         assert result["cached"] is True, "the control was not a cached import"
 
 
-@pytest.mark.parametrize("kernel", ["hogbom", "fft", "asp", "dft"])
+@pytest.mark.parametrize("kernel", ["hogbom", "fft", "asp", "grid", "dft"])
 def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
-    """The same process with its Hogbom, FFT, Asp or DFT calls on the GPU (a
-    ``gpu_min_size`` of 0): the one AstroVIPER import of CuPy is the GPU
+    """The same process with its Hogbom, FFT, Asp, gridder or DFT calls on the
+    GPU (a ``gpu_min_size`` of 0): the one AstroVIPER import of CuPy is the GPU
     runtime's, at that call, which then raises RuntimeError (here because the
     import is refused)."""
     kernels = {"selection": f"{kernel}=gpu", "gpu_min_size": {kernel: 0}}

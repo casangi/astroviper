@@ -5,8 +5,8 @@
 JSON object (``{"selection": "hogbom=gpu", "gpu_memory_limit": "25%"}``).
 Runs :func:`astroviper._kernels.check`: validates the value, imports the
 module of every selected implementation, runs the module's own
-``check_environment()`` where it has one (``hogbom=gpu``: CuPy, NVRTC and the
-CUDA headers; ``fft=gpu``: those and cuFFT; ``asp=gpu``: those and its host
+``check_environment()`` where it has one (``hogbom=gpu`` and ``dft=gpu``: CuPy,
+NVRTC and the CUDA headers; ``fft=gpu``: those and cuFFT; ``asp=gpu``: those and its host
 module ``_aspclean_dev_ext``; no device is touched) and, when the value sets a
 trace, checks that its directory can be written, so that a
 typo, a missing module or an unwritable trace fails before a long run starts
