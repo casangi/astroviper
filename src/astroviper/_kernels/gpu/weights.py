@@ -617,6 +617,8 @@ class _Grid(_Worker):
         n_pol = data_weights.shape[3]
         n, C = self.samples, self.n_vis_chan
         chunk = self.chunk_rows * C
+        m = min(chunk, n)  # a chunk's samples at most
+        per_chunk = 16 * m + _sort_bytes(2 * m)  # its keys and their sort's buffers
         scale_u, scale_v, plane = _scales(call, m_u, m_v)
         self.fit(
             self.rows * 24
@@ -624,8 +626,7 @@ class _Grid(_Worker):
             + n
             + 24 * C
             + 48 * n_chan_g
-            + 16 * min(chunk, n)
-            + _sort_bytes(2 * min(chunk, n))
+            + per_chunk
             + 8 * _runtime.POOL_UNIT
         )
         uvw_d = self.empty((self.rows, 3), _F64)
@@ -685,12 +686,13 @@ class _Grid(_Worker):
             table, total = self.boxes(extents, [p for p, _ in planes])
             item = grid.dtype.itemsize
             self.stats["box_bytes"] = total * item
-            self.fit(total * item + 32 * n_chan_g + 2 * _runtime.POOL_UNIT)
+            # the boxes, their table and the per-chunk buffers still to come
+            self.fit(total * item + 32 * n_chan_g + per_chunk + 3 * _runtime.POOL_UNIT)
             box_d = self.empty(max(total, 1), np.dtype(grid.dtype.type))
             table_d = self.empty(table.shape, np.int64)
             self.up(table_d, table)
             self.copy_boxes(table, box_d, grid, planes, extents, "up")
-            keys_d = self.empty(2 * min(chunk, n), np.uint64)
+            keys_d = self.empty(2 * m, np.uint64)
             for r0 in range(0, self.rows, self.chunk_rows):
                 r1 = min(self.rows, r0 + self.chunk_rows)
                 s0, count = r0 * C, (r1 - r0) * C
@@ -741,7 +743,12 @@ class _Grid(_Worker):
         """``keys.sort()`` on the device (a method, so that tests can make a
         sort fail). CuPy's thrust allocator throws ``std::bad_alloc`` when the
         pool cannot give the sort its buffers, which reaches Python as a plain
-        ``MemoryError``: the call is then routed ``"does not fit"``."""
+        ``MemoryError``: the call is then routed ``"does not fit"``. The
+        call's own count of its device memory includes the sort's buffers
+        (``_sort_bytes``)."""
+        self.stats["device_bytes"] = max(
+            self.stats.get("device_bytes", 0), self.allocated + _sort_bytes(keys.size)
+        )
         try:
             keys.sort()
         except self.cp.cuda.memory.OutOfMemoryError:
@@ -879,7 +886,13 @@ class _Degrid(_Worker):
         table, total = self.boxes(extents, planes)
         item = grid.dtype.itemsize
         self.stats["box_bytes"] = total * item
-        self.fit(total * item + table.nbytes + 2 * _runtime.POOL_UNIT)
+        # the boxes, their table and the chunk buffers still to come
+        self.fit(
+            total * item
+            + table.nbytes
+            + chunk * n_pol * (data_weight.itemsize + 8)
+            + 4 * _runtime.POOL_UNIT
+        )
         box_d = self.empty(max(total, 1), np.dtype(grid.dtype.type))
         table_d = self.empty(table.shape, np.int64)
         self.up(table_d, table)

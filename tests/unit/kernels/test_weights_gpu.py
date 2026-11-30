@@ -397,6 +397,60 @@ def test_a_call_that_does_not_fit_runs_on_the_cpu_path(entry, device, reports):
     assert _final(reports) == ("routed", {"reason": "does not fit", "cpu_path": "fast"})
 
 
+def _fit_case(entry):
+    """24,000 samples over 0.95 of the half grid of two 256 x 256 planes:
+    boxes of most of each plane, about as large as a chunk's buffers."""
+    return wc.random_case(80, entry, n_baseline=2000, plane=(256, 256), spread=0.95)
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_the_second_fit_counts_the_buffers_still_to_come(
+    entry, device, reports, monkeypatch
+):
+    """Review round 1, R1: the fit before the boxes counts them, their table
+    and the per-chunk buffers allocated after them (the gridder's keys and
+    their sort's buffers, the degrid's chunk of data and imaging weights). A
+    limit that holds the call's resident buffers and its boxes but not its
+    chunk buffers routes it ``"does not fit"`` at that fit, having written
+    nothing; at the limit that holds them all it runs on the GPU within it."""
+    seen = []
+    fit = gpu_weights._Worker.fit
+
+    def recording(self, nbytes):
+        seen.append((nbytes, device.pool.used_bytes()))
+        return fit(self, nbytes)
+
+    monkeypatch.setattr(gpu_weights._Worker, "fit", recording)
+    base = device.pool.used_bytes()
+    assert _on_gpu(_fit_case(entry)) == ("ok", None)  # within LIMIT: the sizes
+    (_, _), (second, used) = seen
+    box = _final(reports)[1]["box_bytes"]
+    rest = second - box  # the table, the chunk buffers, the pool's rounding
+    assert rest > 2**16 and box > rest // 2
+    for limit, expected in (
+        (used + box + rest // 2, "does not fit"),
+        (used + second, None),
+    ):
+        seen.clear()
+        with np.errstate(all="ignore"):
+            _, oracle = _reference(_fit_case(entry))
+            case = _fit_case(entry)
+            gpu_weights.bind(entry, gpu_min_size=0, gpu_memory_limit=limit)(
+                **case.kwargs
+            )
+        assert wc.same_bytes(case.snapshot(), oracle) == []
+        path, fields = _final(reports)
+        assert len(seen) == 2, seen  # the first fit passes either way
+        if expected is None:
+            assert path == "gpu"
+            assert base + fields["device_bytes"] <= limit
+        else:
+            assert (path, fields) == (
+                "routed",
+                {"reason": expected, "cpu_path": "fast"},
+            )
+
+
 @pytest.mark.parametrize("entry", wc.ENTRIES)
 def test_a_failing_launch_raises_with_nothing_written(entry, device, monkeypatch):
     case = wc.random_case(76, entry)
