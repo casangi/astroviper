@@ -105,6 +105,73 @@ def test_taken_calls_are_the_reference(name, build, threads):
     assert wc.same_bytes(case.snapshot(), oracle) == []
 
 
+#: The taken rows whose builder places special values (random_case's ``special``).
+SPECIAL_ROWS = [
+    (name, build)
+    for name, build in TAKEN
+    if name.endswith(
+        (
+            " special",
+            " misaligned",
+            " large",
+            " spread past the grid",
+            " spread past the grid, truncate",
+            " float32 data weights",
+            " float32 data weights misaligned",
+        )
+    )
+]
+
+
+def _largest_reach(case):
+    """The largest |u| and |v| of the case's samples, in cells, over half the
+    grid's side (> 1: some samples lie past the grid)."""
+    k = case.kwargs
+    density = k[
+        "grid" if case.entry == "grid_imaging_weights" else "grid_imaging_weight"
+    ]
+    m_u, m_v = density.shape[2:]
+    f, dl = np.asarray(k["frequency_coord"]), np.asarray(k["delta_lm"])
+    uvw = np.asarray(k["uvw"])
+    with np.errstate(all="ignore"):
+        u = np.nanmax(np.abs(uvw[..., None, 0] * (f * dl[0] * m_u / wc.C)))
+        v = np.nanmax(np.abs(uvw[..., None, 1] * (f * dl[1] * m_v / wc.C)))
+    return max(u / (m_u / 2), v / (m_v / 2))
+
+
+@pytest.mark.parametrize("name,build", SPECIAL_ROWS, ids=[n for n, _ in SPECIAL_ROWS])
+def test_the_corpus_reaches_its_special_values(name, build):
+    """Review round 1, H1: the random rows spread over the grid (past it at a
+    spread of 1.2), and their special grid words (NaN payloads, -0) and
+    densities (NaN, infinite, subnormal) lie on cells that the samples reach,
+    where the reference adds to or reads them."""
+    case = build()
+    reach = _largest_reach(case)
+    assert reach > (1.0 if "past the grid" in name else 0.3), reach
+    k = case.kwargs
+    if case.entry == "grid_imaging_weights":
+        reached = wc.reached_cells(case)
+        assert reached.size > 100
+        grid = k["grid"]
+        flat = grid.reshape(-1)
+        bits = flat.view(np.uint64 if grid.dtype == np.float64 else np.uint32)
+        nan = wc.QNAN_PAYLOAD if grid.dtype == np.float64 else 0x7FC0ABCD
+        negative_zeros = np.flatnonzero((flat == 0) & np.signbit(flat))
+        assert np.isin(np.flatnonzero(bits == nan), reached).sum() >= 4
+        assert np.isin(negative_zeros, reached).sum() >= 4
+        before = bits[negative_zeros].copy()
+        with np.errstate(all="ignore"):
+            wc.call(reference.grid_imaging_weights, case)
+        assert (bits[negative_zeros] != before).any(), "no -0 cell received a weight"
+    else:
+        density = k["grid_imaging_weight"].reshape(-1)
+        reached = wc.reached_cells(case, tuple(sorted(set(k["pol_map"].tolist()))))
+        assert reached.size > 100
+        tiny = density.dtype.type(1e-45)
+        for special in (np.isnan(density), np.isinf(density), density == tiny):
+            assert np.isin(np.flatnonzero(special), reached).any(), name
+
+
 #: The rows of the team test: each gridder row at 1, 2 and 5 bands per thread, each
 #: degrid row once (it has no bands).
 TEAM_ROWS = [

@@ -6,11 +6,13 @@ same corpus, labelled from main's #460 binding of the reference
 (``imaging_weighting/grid_imaging_weights_cpp/python/bindings.cpp``):
 
 * :func:`random_case` builds a call of either entry (:class:`Case`) from a
-  seed and its shape: random uv positions over and past the grid, the
-  continuum (all channels on one plane) or cube maps, float32 or float64
-  grids, either cell rule, special values (NaN positions and weights,
-  infinities, signed zeros, subnormals, NaN cells with payloads) and arrays
-  at misaligned addresses;
+  seed and its shape: random uv positions over the grid (``spread`` times
+  the half grid; past it above 1), the continuum (all channels on one plane)
+  or cube maps, float32 or float64 grids, either cell rule, special values
+  (NaN positions and weights, infinities, signed zeros, subnormals, NaN
+  cells with payloads and -0 cells on cells that the samples reach, NaN,
+  infinite and subnormal densities on cells that the degrid reads, quiet NaN
+  payloads in float32 weights) and arrays at misaligned addresses;
 * :func:`exact_case` places samples on chosen positions exactly (the uv scale
   is a power of two, so ``u = uvw * scale`` is exact): cell edges at
   ``k + 0.5`` and ``k``, the grid's first and last cells and just past them,
@@ -22,6 +24,8 @@ same corpus, labelled from main's #460 binding of the reference
   memory shared between a written array and another argument, or
   ``"warns"``: a float32 weights array with a signalling NaN, whose float64
   copy NumPy reports as its error policy says);
+* :func:`reached_cells` gives the cells that a case's samples reach, where
+  the special values are placed;
 * every array of a case lives in a parent byte buffer with guard bytes on
   both sides (:attr:`Case.storage`), so that a test compares everything the
   call may touch: :func:`same_bytes`.
@@ -154,6 +158,56 @@ def _put(case, name, array, offset):
     case.storage[name] = parent
 
 
+def reached_cells(case, pols=(0,)):
+    """The flat indices into the density grid of ``case`` of the cells its
+    samples reach, by the reference's expressions in NumPy (a guide for
+    placing special values and for the corpus's self-checks, not an oracle):
+    the gridder's cells that receive a weight (both cells of a sample under
+    nearest, each one in bounds under truncation; NaN weights not excluded),
+    or the degrid's density cells that it reads (the direct cell, on
+    polarizations ``pols``)."""
+    k = case.kwargs
+    grid_entry = case.entry == "grid_imaging_weights"
+    density = k["grid" if grid_entry else "grid_imaging_weight"]
+    _, n_pol_g, m_u, m_v = density.shape
+    frequency = np.asarray(k["frequency_coord"], np.float64)
+    delta = np.asarray(k["delta_lm"], np.float64)
+    uvw = np.asarray(k["uvw"], np.float64)
+    truncate = bool(k["truncate_uv_cells"])
+    with np.errstate(all="ignore"):
+        u = uvw[:, :, None, 0] * (-(frequency * delta[0] * m_u) / C)
+        v = uvw[:, :, None, 1] * (-(frequency * delta[1] * m_v) / C)
+        plane = np.broadcast_to(np.asarray(k["chan_map"], np.int64), u.shape)
+        placed = []
+        for pu, pv in ((u, v), (-u, -v)):
+            pu, pv = pu + m_u // 2, pv + m_v // 2
+            if truncate:
+                ui, vi = np.trunc(pu), np.trunc(pv)
+                ok = (ui > 0) & (ui < m_u) & (vi > 0) & (vi < m_v)
+            else:
+                ui, vi = np.floor(pu + 0.5), np.floor(pv + 0.5)
+                ok = (ui >= 0) & (ui < m_u) & (vi >= 0) & (vi < m_v)
+            placed.append((ui, vi, ok & ~(np.isnan(u) | np.isnan(v))))
+    (ud, vd, okd), (uc, vc, okc) = placed
+    if not truncate:  # nearest: both cells or neither
+        okd = okc = okd & okc
+    sets = [(ud, vd, okd)] if not grid_entry else [(ud, vd, okd), (uc, vc, okc)]
+    cells = [
+        ((plane[ok] * n_pol_g + p) * m_u + ui[ok].astype(np.int64)) * m_v
+        + vi[ok].astype(np.int64)
+        for ui, vi, ok in sets
+        for p in pols
+    ]
+    return np.unique(np.concatenate(cells)) if cells else np.empty(0, np.int64)
+
+
+def _on_reached(rng, case, count, pols=(0,)):
+    """``count`` distinct cells that ``case``'s samples reach (fewer when
+    fewer are reached), in random order."""
+    reached = reached_cells(case, pols)
+    return rng.permutation(reached)[: min(count, reached.size)]
+
+
 def random_case(
     seed,
     entry="grid_imaging_weights",
@@ -178,9 +232,11 @@ def random_case(
     signalling=False,
 ):
     """A call of ``entry`` with random positions over ``spread`` times the
-    half grid (so that some fall off it), weights in [0.5, 2), and with
-    ``special`` the special values of the module docstring. ``offsets`` is
-    the byte offset of every array (an int) or a dict of offsets by name.
+    half grid (past it, so that some fall off, above 1), weights in [0.5, 2),
+    and with ``special`` the special values of the module docstring (with
+    ``signalling``, the float32 weights' NaN payloads include a signalling
+    NaN, which the implementations decline: rule 4). ``offsets`` is the byte
+    offset of every array (an int) or a dict of offsets by name.
     ``continuum`` maps every channel to plane 0; otherwise channel c maps to
     plane ``c % n_chan_g``. ``accumulate``: the grid (or the degrid's
     ``imaging_weight``) starts with nonzero values."""
@@ -188,9 +244,9 @@ def random_case(
     m_u, m_v = plane
     frequency = np.linspace(1.0e9, 1.4e9, n_vis_chan)
     delta_lm = np.array([-1.0 / m_u, 1.0 / m_v]) * 2.0e-3
-    # |u_pix| = |uvw| * f * |dl| * m / c, up to spread * m / 2
+    # |u_pix| = |uvw| * f * |dl| * m / c, up to spread * m / 2 (|dl| = 2e-3 / m)
     f_max = frequency.max() if frequency.size else 1.0e9
-    reach = spread * 0.5 * C / (f_max * np.abs(delta_lm) * np.array(plane))
+    reach = spread * 0.5 * C / (f_max * np.abs(delta_lm))
     uvw = rng.uniform(-1.0, 1.0, (n_time, n_baseline, 3))
     uvw[..., :2] *= reach
     weights = rng.uniform(0.5, 2.0, (n_time, n_baseline, n_vis_chan, n_pol))
@@ -237,6 +293,23 @@ def random_case(
         if isinstance(offsets, dict)
         else (lambda n: offsets)
     )
+    density_name = "grid" if entry == "grid_imaging_weights" else "grid_imaging_weight"
+
+    def reached(density, count, pols=(0,)):
+        """``count`` cells (at most) that the samples reach, for special values."""
+        where = Case(
+            entry,
+            {
+                density_name: density,
+                "uvw": uvw,
+                "frequency_coord": frequency,
+                "delta_lm": delta_lm,
+                "chan_map": chan_map,
+                "truncate_uv_cells": truncate,
+            },
+        )
+        return _on_reached(rng, where, count, pols)
+
     if entry == "grid_imaging_weights":
         grid = np.zeros((n_chan_g, n_pol_g, m_u, m_v), grid_dtype)
         sum_weight = np.zeros((n_chan_g, n_pol_g))
@@ -244,10 +317,13 @@ def random_case(
             grid[...] = rng.uniform(0.0, 3.0, grid.shape)
             sum_weight[...] = rng.uniform(0.0, 10.0, sum_weight.shape)
         if special:
+            # NaN cells with payloads and -0 cells where samples add (H1 of
+            # review round 1: so that their propagation is exercised)
             bits = grid.view(np.uint64 if grid.dtype == np.float64 else np.uint32)
             nan = QNAN_PAYLOAD if grid.dtype == np.float64 else 0x7FC0ABCD
-            bits.reshape(-1)[rng.choice(grid.size, 8, replace=False)] = nan
-            grid.reshape(-1)[rng.choice(grid.size, 8, replace=False)] = -0.0
+            cells = reached(grid, 16)
+            bits.reshape(-1)[cells[::2]] = nan
+            grid.reshape(-1)[cells[1::2]] = -0.0
             sum_weight.reshape(-1)[0] = -0.0
         arrays = dict(
             grid=grid,
@@ -270,14 +346,17 @@ def random_case(
                 rng.uniform(0.5, 2.0, (n_chan_g, n_pol_g)),
             ]
         )
+        pol_map = (np.arange(n_pol_out, dtype=np.int64) * 7 + seed) % max(n_pol_g, 1)
         if special:
-            density.reshape(-1)[rng.choice(density.size, 12, replace=False)] = np.nan
-            density.reshape(-1)[rng.choice(density.size, 6, replace=False)] = np.inf
-            density.reshape(-1)[rng.choice(density.size, 6, replace=False)] = 1e-45
+            # NaN, infinite and subnormal densities where the degrid reads
+            cells = reached(density, 24, tuple(sorted(set(pol_map.tolist()))))
+            density.reshape(-1)[cells[0::4]] = np.nan
+            density.reshape(-1)[cells[1::4]] = np.nan
+            density.reshape(-1)[cells[2::4]] = np.inf
+            density.reshape(-1)[cells[3::4]] = 1e-45
             briggs[0].reshape(-1)[0] = np.inf
             briggs[1].reshape(-1)[-1] = -0.0
         out = np.full(weights.shape, -7.0) if accumulate else np.zeros(weights.shape)
-        pol_map = (np.arange(n_pol_out, dtype=np.int64) * 7 + seed) % max(n_pol_g, 1)
         arrays = dict(
             imaging_weight=out,
             grid_imaging_weight=density,
@@ -535,6 +614,16 @@ def taken_cases():
                     n_vis_chan=8,
                     plane=(128, 128),
                     special=True,
+                ),
+            ),
+            (
+                f"{entry[:4]} spread past the grid",
+                lambda e=entry: random_case(38, e, spread=1.2, special=True),
+            ),
+            (
+                f"{entry[:4]} spread past the grid, truncate",
+                lambda e=entry: random_case(
+                    39, e, spread=1.2, special=True, truncate=True, n_baseline=200
                 ),
             ),
         ]
