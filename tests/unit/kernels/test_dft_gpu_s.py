@@ -3254,14 +3254,15 @@ def _cpu_alone(call, planes):
 def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, cores):
     """D-M28 for gpu_s (fix round 1's open point 1): at threads 0 on 24
     logical CPUs the CPU-rate model was linear (f_cpu 0.82 uncalibrated), so
-    that one GPU wall at D2's warm factor 0.485 put f_cpu above 0.9: every
-    later "auto" call of the kind ran on the CPU alone and none measured
-    again. The model now holds to the physical cores (``cores_12``, this
-    machine: f_cpu 0.70, then 0.83 after the same wall: still shared), and
-    the factors are keyed by the kind and the threads: a CPU-alone state
-    (``cores_24``, the linear model, after that wall; ``cores_12`` after a
-    second slow wall) is that of its threads only, and a call of the kind at
-    6 threads shares by its own estimates."""
+    that one GPU wall at D2's warm factor 0.485 (kept as 0.5: one wall moves
+    a factor by at most 2) put f_cpu above 0.9: every later "auto" call of
+    the kind ran on the CPU alone and none measured again. The model now
+    holds to the physical cores (``cores_12``, this machine: f_cpu 0.70, then
+    0.82 after the same wall: still shared), and the factors are keyed by the
+    kind and the threads: a CPU-alone state (``cores_24``, the linear model,
+    after that wall; ``cores_12`` after a second slow wall) is that of its
+    threads only, and a call of the kind at 6 threads shares by its own
+    estimates."""
     monkeypatch.setattr(os, "cpu_count", lambda: 24)
     monkeypatch.setattr(gpu, "_physical_cores", lambda: cores)
     monkeypatch.setattr(gpu, "_capability", lambda device: "86")
@@ -3272,8 +3273,9 @@ def test_the_cpu_alone_route_is_left_at_other_threads(monkeypatch, calibration, 
     assert not _cpu_alone(call_0, planes)  # fresh: f_cpu 0.70 (0.82 linear)
     _measure_gpu(call_0, planes, D2_GPU_FACTOR, 0)
     key_0 = _key(planes, 0)
-    assert calibration.get(key_0) == (pytest.approx(D2_GPU_FACTOR), 1.0)
-    f_cpu = r_cpu / (r_cpu + D2_GPU_FACTOR * r_gpu)
+    factor = gpu._stepped(None, D2_GPU_FACTOR)
+    assert factor == 0.5 and calibration.get(key_0) == (factor, 1.0)
+    f_cpu = r_cpu / (r_cpu + factor * r_gpu)
     assert _cpu_alone(call_0, planes) is (f_cpu > 0.9) is (cores == 24)
     if cores == 12:
         _measure_gpu(call_0, planes, D2_GPU_FACTOR / 2, 0)  # a second slow wall
