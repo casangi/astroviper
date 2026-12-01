@@ -1,4 +1,5 @@
-// The fast DFT imager's front end and engine IR's driver (dft_image_fast.hpp).
+// The fast DFT imager's front end and the drivers of engines IR and XA
+// (dft_image_fast.hpp).
 //
 // A call runs in this order, so that everything that can fail comes before
 // the first write and a failed call declines with both outputs untouched:
@@ -7,8 +8,9 @@
 //              walks them (cpp:266-279): the kept samples per plane, and the
 //              checks of the domain (range; decide() alone also the values);
 //              then the geometry (every pixel's n; where a kept sample has
-//              w != 0, n - 1 and the reference's tiles' max |n - 1|), and the
-//              path. Nothing is written.
+//              w != 0, n - 1 and the reference's tiles' max |n - 1|; the axis
+//              classes where the call is routed), and the path. Nothing is
+//              written.
 //   allocate   the samples, the units, the padded column grid (m, and n - 1
 //              where a term reads it), the scratch of the workers, a copy of
 //              the normalization, and the team (std::bad_alloc,
@@ -24,16 +26,24 @@
 //              blocks (the routines' ir_block: the fused path-0 kernel for a
 //              block whose samples all have w == 0, else stage P and stage
 //              A), writing its own pixels after its last block, with the
-//              reference's write (cpp:443-454).
+//              reference's write (cpp:443-454); or engine XA's units (FD
+//              3.3.7, run_xa), each one (plane, band of row classes, tile of
+//              column classes), its plane's w == 0 samples in blocks of
+//              kXaBlock (the routines' xa_z_block) into its C tile and its
+//              w != 0 samples in blocks of kXaBlockN (xa_n_block) into its
+//              C_N tile, then the combination of its slots S = C_Z + C_N
+//              into its pixels, with the same write.
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
 #include <numeric>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include "../../dft/include/dft_fast.hpp"
@@ -101,26 +111,60 @@ inline bool finite_row(const double* uvw) {
     return std::isfinite(uvw[0]) && std::isfinite(uvw[1]) && std::isfinite(uvw[2]);
 }
 
-// The number of classes of an axis: pairs of entries with bitwise opposite
-// non-zero values (matched in index order among equal magnitudes) count once,
-// every other entry once.
-i64 axis_classes(const double* x, i64 n) {
-    std::vector<i64> order(static_cast<std::size_t>(n));
-    std::iota(order.begin(), order.end(), i64{0});
-    std::stable_sort(order.begin(), order.end(),
-                     [&](i64 a, i64 b) { return std::abs(x[a]) < std::abs(x[b]); });
-    i64 pairs = 0;
-    for (i64 begin = 0; begin < n;) {
-        i64 end = begin + 1;
-        while (end < n && std::abs(x[order[end]]) == std::abs(x[order[begin]])) ++end;
-        if (x[order[begin]] != 0.0) {
-            i64 positive = 0;
-            for (i64 i = begin; i < end; ++i) positive += x[order[i]] > 0.0;
-            pairs += std::min(positive, end - begin - positive);
+// The classes of an image axis (FD 3.3.1), engine XA's fold: entries i and
+// i' form a pair when x[i'] is -x[i] bit for bit and x[i] != 0, matched in
+// index order among the entries of equal magnitude (the k-th positive with
+// the k-th negative), the positive one representing the pair; every other
+// entry (+0, -0, an unmatched one) is a class of its own, mirror -1. The
+// classes are in the order of their representatives (as
+// tests/unit/kernels/dft_image_cases.py's axis_classes gives them). Mirror
+// pixels share n and n - 1 bit for bit ((-x)^2 = x^2).
+struct Classes {
+    std::vector<i64> representative, mirror;
+};
+
+Classes axis_classes(const double* x, i64 n) {
+    // the bit patterns of |x| with their index: a total order whose equal
+    // patterns are equal magnitudes (the axis is finite), in index order
+    std::vector<std::pair<std::uint64_t, i64>> order(static_cast<std::size_t>(n));
+    for (i64 i = 0; i < n; ++i) {
+        std::uint64_t word;
+        std::memcpy(&word, x + i, sizeof word);
+        order[static_cast<std::size_t>(i)] = {word & 0x7fffffffffffffffULL, i};
+    }
+    std::sort(order.begin(), order.end());
+    std::vector<std::pair<i64, i64>> classes;  // (representative, mirror)
+    classes.reserve(static_cast<std::size_t>(n));
+    std::vector<i64> positive, negative;
+    for (std::size_t begin = 0; begin < order.size();) {
+        std::size_t end = begin + 1;
+        while (end < order.size() && order[end].first == order[begin].first) ++end;
+        positive.clear();
+        negative.clear();
+        for (std::size_t i = begin; i < end; ++i) {
+            const i64 index = order[i].second;
+            if (order[begin].first == 0) {
+                classes.push_back({index, -1});  // +0 and -0: their own classes
+            } else {
+                (x[index] > 0.0 ? positive : negative).push_back(index);
+            }
         }
+        const std::size_t pairs = std::min(positive.size(), negative.size());
+        for (std::size_t k = 0; k < positive.size(); ++k) {
+            classes.push_back({positive[k], k < pairs ? negative[k] : -1});
+        }
+        for (std::size_t k = pairs; k < negative.size(); ++k) classes.push_back({negative[k], -1});
         begin = end;
     }
-    return n - pairs;
+    std::sort(classes.begin(), classes.end());
+    Classes c;
+    c.representative.reserve(classes.size());
+    c.mirror.reserve(classes.size());
+    for (const auto& [representative, mirror] : classes) {
+        c.representative.push_back(representative);
+        c.mirror.push_back(mirror);
+    }
+    return c;
 }
 
 // Pass 1 (no write): the kept samples per plane and the checks of the domain.
@@ -225,22 +269,28 @@ std::vector<double> tile_max(const Call& call, const Tiling& tiles, const Kernel
 }
 
 // What decide_call forms for run_call beside the decision: every pixel's n,
-// and n - 1 with the tile maxima where a term reads them (w_terms).
+// and n - 1 with the tile maxima where a term reads them (w_terms); the axis
+// classes where it routes (engine XA's).
 struct Formed {
     dft_fast::Buffer n, n_minus_one;
     std::vector<double> maxima;
     bool w_terms = false;
+    Classes rows, columns;
 };
 
 // The decision, and for the caller the plane starts and (formed given) the
 // geometry. decide() reports everything (values, fold); engine IR checks the
-// values in pass 2 and does not use the fold (the axis classes), so run_call
-// asks for neither.
+// values in pass 2, so run_call does not ask for them, and the fold (the axis
+// classes) is formed where the engine option routes (not "I") or decide()
+// asks for it. Routing (FD 2.4 (3)): engine XA iff F >= kFoldMin and the
+// call has at least its entry's floor (kXaMinSamplesImage, kXaMinSamplesUv)
+// of kept samples per plane with a kept sample (or the option "X"), else
+// engine IR; a call without a kept sample takes the engine of its grid (it
+// writes nothing). Neither depends on the threads or the instruction set.
 Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Kernels& routines,
                      Formed* formed, bool values, bool fold) {
-    static_cast<void>(engine);  // stage 1 has one engine, IR
     Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
-    if (call.n_l * call.n_m == 0) return d;  // n_m = 0: the reference's SIGFPE, kept
+    if (call.n_l * call.n_m == 0) return d;  // no pixel: the reference runs it (main's #479)
     const i64 planes = n_planes(call);
     std::vector<i64> counts(static_cast<std::size_t>(planes + 1));
     std::vector<double> min_two_pi_w(static_cast<std::size_t>(planes));
@@ -271,12 +321,25 @@ Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Ke
     }
     for (i64 plane = 0; plane < planes; ++plane) counts[plane + 1] += counts[plane];
     d.n_samples = counts[planes];
-    if (fold) {
-        d.fold = static_cast<double>(call.n_l * call.n_m) /
-                 static_cast<double>(axis_classes(call.l, call.n_l) *
-                                     axis_classes(call.m, call.n_m));
-    }
     d.path = Path::ir;
+    if (fold || engine != Engine::ir) {
+        Classes rows = axis_classes(call.l, call.n_l);
+        Classes columns = axis_classes(call.m, call.n_m);
+        d.fold = static_cast<double>(call.n_l * call.n_m) /
+                 static_cast<double>(static_cast<i64>(rows.representative.size()) *
+                                     static_cast<i64>(columns.representative.size()));
+        const i64 xa_floor =
+            call.entry == Entry::image ? kXaMinSamplesImage : kXaMinSamplesUv;
+        if (engine == Engine::xa ||
+            (engine == Engine::automatic && d.fold >= kFoldMin &&
+             d.n_samples >= xa_floor * d.planes_with_samples)) {
+            d.path = Path::xa;
+        }
+        if (formed != nullptr) {
+            formed->rows = std::move(rows);
+            formed->columns = std::move(columns);
+        }
+    }
     if (plane_start != nullptr) std::copy(counts.begin(), counts.end(), plane_start);
     if (formed != nullptr) {
         formed->maxima = std::move(maxima);
@@ -781,6 +844,597 @@ unsigned char* bytes(dft_fast::Buffer& buffer, i64 count) {
     return reinterpret_cast<unsigned char*>(buffer.get((count + 7) / 8));
 }
 
+// ------------------------------------------------------------- engine XA
+// (FD 3.3): a call whose grid folds. Per plane with samples, units of
+// (plane, band of row classes, tile of column classes) on the team, each
+// running its plane's w == 0 samples in blocks of kXaBlock (the routines'
+// xa_z_block) into its C tile and its w != 0 samples in blocks of kXaBlockN
+// (xa_n_block) into its C_N tile, then combining the slots into its pixels
+// and writing them with engine IR's write.
+
+// One unit of engine XA (FD 3.3.7): a plane with samples, the row classes
+// row_list[band_begin .. band_end - 1] (the classes with a member among the
+// part's rows) and the column classes tile_begin .. tile_end - 1.
+struct XaWork {
+    i64 plane, band_begin, band_end, tile_begin, tile_end;
+};
+
+// Per worker: the scratch of a unit (XaUnit), its C and C_N tiles, the
+// representatives' l and m of its classes and n - 1 at their pairs.
+struct XaScratch {
+    dft_fast::Buffer u_split, v_split, row_table, column_table, a_panel, c, l, m;
+    dft_fast::Buffer c_n, nu, n_rows, n_columns, n_stage;
+};
+
+// The slots of the N part per (row class, chain): 8 for dft_image, 4 for
+// the uv sampling (FD 3.3.4).
+constexpr i64 xa_slots(bool image_entry) {
+    return image_entry ? 8 : 4;
+}
+
+// The cuts of n classes into parts (FD 3.3.7): `size` classes each (the
+// last part the rest) when size > 0 (the knob), else `parts` parts as even
+// as integers allow.
+std::vector<i64> xa_cuts(i64 n, i64 parts, i64 size) {
+    std::vector<i64> cuts;
+    if (size > 0) {
+        for (i64 at = 0; at < n; at += size) cuts.push_back(at);
+    } else {
+        for (i64 part = 0; part < parts; ++part) cuts.push_back(part * n / parts);
+    }
+    cuts.push_back(n);
+    return cuts;
+}
+
+// The production numbers of bands and tiles (FD 3.3.7): bands of at most
+// max_band row classes and tiles of at most kXaMaxTile column classes, then
+// narrowed until the planes with samples have at least `units` units (2 per
+// worker; with shared tables, xa_units per worker): the larger of a band's
+// and a tile's classes first (bands_first: the bands first, as with shared
+// tables, where a narrower band costs no table and a narrower tile rebuilds
+// every band's A panels once more), a band only while the largest band of
+// the next split keeps at least 2 classes and a tile while the largest tile
+// keeps at least 3 (one panel of 6 GEMM columns). xa_cuts then cuts as
+// evenly as integers allow, so the narrowed bands hold at least 1 class
+// each and the narrowed tiles at least 2.
+std::pair<i64, i64> xa_split(i64 row_classes, i64 column_classes, i64 max_band, i64 planes,
+                             i64 units, bool bands_first) {
+    const auto ceiling = [](i64 a, i64 b) { return (a + b - 1) / b; };
+    i64 bands = ceiling(row_classes, max_band), tiles = ceiling(column_classes, kXaMaxTile);
+    while (planes * bands * tiles < units) {
+        const bool band_narrows = ceiling(row_classes, bands + 1) >= 2;
+        const bool tile_narrows = ceiling(column_classes, tiles + 1) >= 3;
+        const bool band_wider =
+            bands_first || ceiling(row_classes, bands) >= ceiling(column_classes, tiles);
+        if (band_narrows && (band_wider || !tile_narrows)) {
+            ++bands;
+        } else if (tile_narrows) {
+            ++tiles;
+        } else {
+            break;
+        }
+    }
+    return {bands, tiles};
+}
+
+// IR's add of one pixel (add_to_pixel, cpp:178-187, at any alignment): the
+// values n re (and n im) narrowed to the image's part type, then added part
+// by part.
+template <typename Scalar, int Parts>
+inline void add_pixel(unsigned char* out, double n, double re, double im) {
+    Scalar x[Parts];
+    std::memcpy(x, out, sizeof x);
+    x[0] += static_cast<Scalar>(n * re);
+    if constexpr (Parts == 2) x[1] += static_cast<Scalar>(n * im);
+    std::memcpy(out, x, sizeof x);
+}
+
+// A unit's two tiles after its last block: C_Z (c, by GEMM columns, ldc) when
+// its plane has w == 0 samples, else null, and C_N (c_n, ldn = 4 quads) when
+// it has w != 0 samples, else null (XaUnit's layouts).
+struct XaTiles {
+    const double* c;
+    i64 ldc;
+    const double* c_n;
+    i64 ldn;
+};
+
+// The slots S = C_Z + C_N of row class i, chain h and column class j of a
+// unit (FD 3.3.5), for the parts the plane has (C_Z alone, C_N alone, or
+// their sum), in the N part's order: dft_image S1c, S2c, S3s, S4s, S3c, S4c,
+// S1s, S2s, whose C_Z elements are the GEMM's (part, cos | sin) = (0, cos),
+// (1, cos), (2, sin), (3, sin), (2, cos), (3, cos), (0, sin), (1, sin); the uv
+// sampling U1 = (0, cos), U2 = (1, sin) and U3, U4 (C_N's alone, formed only
+// when the plane has w != 0 samples).
+template <bool Image>
+inline void xa_slots_of(const XaTiles& tiles, i64 i, i64 h, i64 n_chains, i64 j, double* slot) {
+    constexpr i64 kParts = Image ? 4 : 2;
+    constexpr i64 kSlots = xa_slots(Image);
+    // (part, sin) of the C_Z element of each slot (the uv sampling's: (s, s))
+    constexpr i64 kPart[8] = {0, 1, 2, 3, 2, 3, 0, 1};
+    constexpr i64 kSin[8] = {0, 0, 1, 1, 0, 0, 1, 1};
+    constexpr i64 kZSlots = Image ? 8 : 2;
+    const double* z = tiles.c == nullptr ? nullptr : tiles.c + (i * n_chains + h) * kParts;
+    const double* nn = tiles.c_n == nullptr ? nullptr
+                                            : tiles.c_n + (i * n_chains + h) * kSlots * tiles.ldn + j;
+    for (i64 s = 0; s < kSlots; ++s) {
+        if (s < kZSlots && z != nullptr) {
+            const i64 part = Image ? kPart[s] : s;
+            const i64 sin = Image ? kSin[s] : s;
+            slot[s] = z[(2 * j + sin) * tiles.ldc + part];
+            if (nn != nullptr) slot[s] = slot[s] + nn[s * tiles.ldn];
+        } else if (nn != nullptr) {
+            slot[s] = nn[s * tiles.ldn];
+        } else {
+            slot[s] = 0.0;  // the uv sampling's U3, U4 without an N part: never read
+        }
+    }
+}
+
+// The combination and write of a unit (FD 3.3.5), after its last block: for
+// every visibility polarization p in order, every pixel (sigma l_a, tau m_b)
+// of the unit's class pairs among the part's rows (sigma, tau = +1 at the
+// representative, -1 at the mirror; +1 alone for a class of one entry) gets
+// n times the combination of its chain's slots (xa_slots_of), left to right,
+//     dft_image: Re = (S1c + sigma S2c) + tau (S3s - sigma S4s),
+//                Im = (S3c - sigma S4c) - tau (S1s + sigma S2s),
+//     the uv sampling: Re = (U1 - (sigma tau) U2) + (sigma U3 + tau U4)
+//                      with an N part, else U1 - (sigma tau) U2,
+// added with IR's write; a polarization without a chain gets n (+0) added
+// (the combination of +0 slots is +0 for every sign).
+template <typename Scalar, int Parts, bool Image>
+void xa_write_unit(const Call& call, const Formed& formed, const i64* row_list,
+                   const XaWork& unit, const Part& part, const i64* pol_chain, i64 n_chains,
+                   const XaTiles& tiles, const double* n) {
+    constexpr i64 kSize = Parts * sizeof(Scalar);
+    const i64 n_pixels = call.n_l * call.n_m;
+    auto* image = static_cast<unsigned char*>(call.image);
+    double s[8];
+    for (i64 p = 0; p < call.n_pol; ++p) {
+        const i64 chain = pol_chain[p];
+        unsigned char* out = image + (unit.plane * call.m_pol + call.pol_map[p]) * n_pixels * kSize;
+        for (i64 i = 0; i < unit.band_end - unit.band_begin; ++i) {
+            const i64 a = row_list[unit.band_begin + i];
+            for (int sg = 0; sg < 2; ++sg) {
+                const i64 row = sg == 0 ? formed.rows.representative[a] : formed.rows.mirror[a];
+                if (row < part.row_begin || row >= part.row_end) continue;  // mirror -1 too
+                const double sigma = sg == 0 ? 1.0 : -1.0;
+                for (i64 j = 0; j < unit.tile_end - unit.tile_begin; ++j) {
+                    const i64 b = unit.tile_begin + j;
+                    if (chain >= 0) xa_slots_of<Image>(tiles, i, chain, n_chains, j, s);
+                    for (int tg = 0; tg < 2; ++tg) {
+                        const i64 column =
+                            tg == 0 ? formed.columns.representative[b] : formed.columns.mirror[b];
+                        if (column < 0) continue;
+                        const double tau = tg == 0 ? 1.0 : -1.0;
+                        double re = 0.0, im = 0.0;
+                        if (chain >= 0) {
+                            if constexpr (Image) {
+                                re = (s[0] + sigma * s[1]) + tau * (s[2] - sigma * s[3]);
+                                im = (s[4] - sigma * s[5]) - tau * (s[6] + sigma * s[7]);
+                            } else {
+                                re = s[0] - (sigma * tau) * s[1];
+                                if (tiles.c_n != nullptr) re = re + (sigma * s[2] + tau * s[3]);
+                            }
+                        }
+                        const i64 pixel = row * call.n_m + column;
+                        add_pixel<Scalar, Parts>(out + pixel * kSize, n[pixel], re, im);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool Image>
+void xa_write_typed(const Call& call, const Formed& formed, const i64* row_list,
+                    const XaWork& unit, const Part& part, const i64* pol_chain, i64 n_chains,
+                    const XaTiles& tiles, const double* n) {
+    switch (call.image_type) {
+        case Element::float32:
+            return xa_write_unit<float, 1, Image>(call, formed, row_list, unit, part, pol_chain,
+                                                  n_chains, tiles, n);
+        case Element::float64:
+            return xa_write_unit<double, 1, Image>(call, formed, row_list, unit, part, pol_chain,
+                                                   n_chains, tiles, n);
+        case Element::complex64:
+            return xa_write_unit<float, 2, Image>(call, formed, row_list, unit, part, pol_chain,
+                                                  n_chains, tiles, n);
+        case Element::complex128:
+            return xa_write_unit<double, 2, Image>(call, formed, row_list, unit, part, pol_chain,
+                                                   n_chains, tiles, n);
+    }
+}
+
+// How the units of a call get their Z part's tables (FD 3.3.7, bit-neutral:
+// a table's values are those of its class and sample whoever computes them):
+// each unit its own (xa_z_block, per block), or, where the units were
+// narrowed for the workers (each would recompute its band's and tile's
+// tables), once per (plane, block) for every class in a first Team.run
+// (xa_z_table) that the units' GEMMs (xa_z_gemm) share in a second, in
+// rounds of blocks, each unit's C tile kept between the rounds. Shared where
+// the C tiles of a plane's units fit workers x kXaSharedBytes, and the
+// rounds' tables the same; the knob forces either.
+constexpr i64 kXaSharedBytes = i64{1} << 20;
+// The classes of one item of the shared tables' Team.run.
+constexpr i64 kXaTableChunk = 16;
+
+// Engine XA's call (decide_call has formed n, n - 1 where a kept sample has
+// w != 0, the classes and the plane starts). As engine IR's: everything that
+// can fail before the first write (declined on a failure), then pass 2 into
+// the samples and a copy of the normalization (declined if the values fail
+// their checks), the Z and N lists, the shared tables' buffers (declined if
+// they cannot be allocated), the copy written, the chains, and the units on
+// the team: in one Team.run (each unit its own tables), or plane by plane in
+// rounds (the shared tables, then the units' GEMMs) and a last Team.run (the
+// units' N parts and writes).
+Path run_xa(const Call& call, const Part& part, const Knobs& knobs, const Kernels& routines,
+            const Decision& d, const std::vector<i64>& plane_start, Formed& formed) {
+    const i64 planes = n_planes(call);
+    const bool image_entry = call.entry == Entry::image;
+    const int components = image_entry ? 2 : 1;
+    const i64 parts = 2 * components;  // GEMM rows per (row class, chain)
+    std::vector<i64> cursor, z_index, z_count, row_list;
+    std::vector<double> scale, sums;
+    std::vector<unsigned char> normalization_copy;
+    dft_fast::Buffer u_buffer, v_buffer, w_buffer, values_buffer;
+    double *u = nullptr, *v = nullptr, *w = nullptr, *values = nullptr;
+    std::vector<XaWork> units;
+    std::vector<XaScratch> scratch;
+    Chains chains;
+    std::unique_ptr<dft_fast::Team> team;
+    i64 max_band = 0, max_tile = 0, row_classes = 0, column_classes = 0;
+    i64 units_per_plane = 0, c_stride = 0;
+    bool shared = false;
+    try {
+        u = u_buffer.get(d.n_samples);
+        v = v_buffer.get(d.n_samples);
+        w = w_buffer.get(d.n_samples);
+        values = values_buffer.get(d.n_samples * call.n_pol * components);
+        scale.resize(static_cast<std::size_t>(call.n_vis_chan));
+        cursor.resize(static_cast<std::size_t>(planes));
+        sums.assign(static_cast<std::size_t>(planes * call.n_pol), 0.0);
+        if (part.write_normalization) {
+            normalization_copy.resize(
+                static_cast<std::size_t>(planes * call.m_pol) * sizeof(double));
+        }
+        chains.count.resize(static_cast<std::size_t>(planes));
+        chains.chain_pol.resize(static_cast<std::size_t>(planes * call.n_pol));
+        chains.pol_chain.resize(chains.chain_pol.size());
+        z_index.resize(static_cast<std::size_t>(d.n_samples));
+        z_count.assign(static_cast<std::size_t>(planes), 0);
+        // the row classes with a member among the part's rows, in class order
+        const Classes& rows = formed.rows;
+        for (std::size_t a = 0; a < rows.representative.size(); ++a) {
+            const auto in_part = [&](i64 row) {
+                return row >= part.row_begin && row < part.row_end;
+            };
+            if (in_part(rows.representative[a]) || in_part(rows.mirror[a])) {
+                row_list.push_back(static_cast<i64>(a));
+            }
+        }
+        row_classes = static_cast<i64>(row_list.size());
+        column_classes = static_cast<i64>(formed.columns.representative.size());
+        const i64 workers =
+            call_workers(call.threads, d.n_samples, (part.row_end - part.row_begin) * call.n_m);
+        if (d.planes_with_samples > 0 && row_classes > 0) {
+            // at most kXaMaxRows GEMM rows a unit, the chains bounded by n_pol
+            const i64 band_limit =
+                std::clamp<i64>(kXaMaxRows / (parts * call.n_pol), 1, kXaMaxTile);
+            const auto ceiling = [](i64 a, i64 b) { return (a + b - 1) / b; };
+            const bool narrowed = d.planes_with_samples * ceiling(row_classes, band_limit) *
+                                      ceiling(column_classes, kXaMaxTile) <
+                                  2 * workers;
+            // shared tables: the plane's units on their own (planes in turn)
+            shared = knobs.xa_tables == XaTables::shared ||
+                     (knobs.xa_tables == XaTables::automatic && narrowed);
+            // shared tables: finer units, so that the dynamic loop balances
+            // workers of unequal speed (S2.6)
+            const i64 per_worker = knobs.xa_units > 0 ? knobs.xa_units : kXaSharedUnitsPerWorker;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const auto [bands, tiles] =
+                    xa_split(row_classes, column_classes, band_limit,
+                             shared ? 1 : d.planes_with_samples,
+                             (shared ? per_worker : 2) * workers, shared);
+                const std::vector<i64> band_cuts = xa_cuts(row_classes, bands, knobs.xa_tile);
+                const std::vector<i64> tile_cuts = xa_cuts(column_classes, tiles, knobs.xa_tile);
+                max_band = max_tile = 0;
+                for (std::size_t b = 0; b + 1 < band_cuts.size(); ++b) {
+                    max_band = std::max(max_band, band_cuts[b + 1] - band_cuts[b]);
+                }
+                for (std::size_t t = 0; t + 1 < tile_cuts.size(); ++t) {
+                    max_tile = std::max(max_tile, tile_cuts[t + 1] - tile_cuts[t]);
+                }
+                units_per_plane = static_cast<i64>((band_cuts.size() - 1) * (tile_cuts.size() - 1));
+                c_stride = (max_band * call.n_pol * parts + 7) / 8 * 8 * 6 * ((max_tile + 2) / 3);
+                const i64 limit = workers * kXaSharedBytes / static_cast<i64>(sizeof(double));
+                if (shared && knobs.xa_tables == XaTables::automatic &&
+                    (units_per_plane * c_stride > limit ||
+                     (row_classes + column_classes) * 2 * kXaBlock > limit)) {
+                    shared = false;  // the C tiles or one block's tables do not fit: own tables
+                    continue;
+                }
+                units.clear();
+                for (i64 plane = 0; plane < planes; ++plane) {
+                    if (plane_start[plane + 1] == plane_start[plane]) continue;
+                    for (std::size_t b = 0; b + 1 < band_cuts.size(); ++b) {
+                        for (std::size_t t = 0; t + 1 < tile_cuts.size(); ++t) {
+                            units.push_back({plane, band_cuts[b], band_cuts[b + 1], tile_cuts[t],
+                                             tile_cuts[t + 1]});
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        const int team_workers =
+            dft_fast::resolve_threads(static_cast<int>(workers), static_cast<i64>(units.size()));
+        scratch.resize(static_cast<std::size_t>(team_workers));
+        const i64 ldc_max = (max_band * call.n_pol * parts + 7) / 8 * 8;
+        const i64 b_panels_max = (max_tile + 2) / 3;
+        const i64 quads_max = (max_tile + 3) / 4;
+        for (XaScratch& s : scratch) {
+            if (units.empty()) break;
+            s.u_split.get(3 * kXaBlock);
+            s.v_split.get(3 * kXaBlock);
+            s.a_panel.get(kXaBlock * 8);
+            s.l.get(max_band);
+            s.m.get(max_tile);
+            if (!shared) {  // the unit's own tables and C tile
+                s.row_table.get(max_band * kXaBlock * 2);
+                s.column_table.get(max_tile * kXaBlock * 2);
+                s.c.get(ldc_max * 6 * b_panels_max);
+            }
+            if (formed.w_terms) {  // a plane has w != 0 samples: the N part's
+                s.c_n.get(max_band * call.n_pol * xa_slots(image_entry) * 4 * quads_max);
+                s.nu.get(max_band * quads_max * 4);
+                s.n_rows.get(max_band * kXaBlockN * 2);
+                s.n_columns.get(quads_max * kXaBlockN * 8);
+                s.n_stage.get(kXaBlockN * 24);
+            }
+        }
+        team = std::make_unique<dft_fast::Team>(team_workers);
+    } catch (const std::bad_alloc&) {
+        return Path::declined;
+    } catch (const std::system_error&) {
+        return Path::declined;
+    }
+
+    // Pass 2, as engine IR's (run_call): the copy of the normalization is the
+    // first write, once the values passed their checks.
+    unsigned char* normalization = nullptr;
+    if (part.write_normalization) {
+        std::memcpy(normalization_copy.data(), call.normalization, normalization_copy.size());
+        normalization = normalization_copy.data();
+    }
+    if (!fill<true>(call, plane_start.data(), u, v, w, values, normalization, scale, cursor,
+                    sums.data())) {
+        return Path::declined;
+    }
+    for (const double sum : sums) {
+        if (sum > kSumLimit) return Path::declined;
+    }
+    // The Z and N lists of each plane: its w == 0 samples (-0 included), then
+    // its w != 0 samples, each in stored order, by their index among the
+    // plane's samples (8 N_s bytes in all).
+    i64 max_z = 0;
+    for (i64 plane = 0; plane < planes; ++plane) {
+        const i64 k0 = plane_start[plane], k1 = plane_start[plane + 1];
+        i64* list = z_index.data() + k0;
+        for (i64 k = k0; k < k1; ++k) {
+            if (w[k] == 0.0) list[z_count[plane]++] = k - k0;
+        }
+        i64 next = z_count[plane];
+        for (i64 k = k0; k < k1; ++k) {
+            if (w[k] != 0.0) list[next++] = k - k0;
+        }
+        max_z = std::max(max_z, z_count[plane]);
+    }
+    // The shared tables' buffers, where a plane has a Z part: the C tiles of
+    // a plane's units, and the tables of a round of blocks (all classes),
+    // with the representatives' l and m in class order.
+    dft_fast::Buffer unit_c, round_tables, row_l, column_m;
+    i64 round_blocks = 0;
+    const i64 table_doubles = (row_classes + column_classes) * 2 * kXaBlock;  // one block's
+    if (shared && max_z > 0) {
+        try {
+            const i64 limit = static_cast<i64>(scratch.size()) * kXaSharedBytes /
+                              static_cast<i64>(sizeof(double));
+            // the knob "shared" (tests): a block a round, every round's boundary taken
+            round_blocks = knobs.xa_tables == XaTables::shared
+                               ? 1
+                               : std::clamp<i64>(limit / table_doubles, 1,
+                                                 (max_z + kXaBlock - 1) / kXaBlock);
+            unit_c.get(units_per_plane * c_stride);
+            round_tables.get(round_blocks * table_doubles);
+            double* l = row_l.get(row_classes);
+            double* m = column_m.get(column_classes);
+            for (i64 i = 0; i < row_classes; ++i) {
+                l[i] = call.l[formed.rows.representative[row_list[i]]];
+            }
+            for (i64 j = 0; j < column_classes; ++j) {
+                m[j] = call.m[formed.columns.representative[j]];
+            }
+        } catch (const std::bad_alloc&) {
+            return Path::declined;
+        }
+    }
+    if (part.write_normalization) {
+        std::memcpy(call.normalization, normalization_copy.data(), normalization_copy.size());
+    }
+
+    if (units.empty()) return Path::xa;
+    find_chains(call, plane_start.data(), values, components, knobs.share_chains, chains);
+    const double* n = formed.n.get(0);
+    const double* n_minus_one = formed.w_terms ? formed.n_minus_one.get(0) : nullptr;
+    const i64 slots = xa_slots(image_entry);
+
+    // A unit's view (XaUnit): its plane's samples, chains and classes, the
+    // worker's scratch; the Z part's tables and C tile are set by the caller.
+    const auto unit_view = [&](const XaWork& unit, XaScratch& s) {
+        const i64 k0 = plane_start[unit.plane];
+        const i64 rows = unit.band_end - unit.band_begin;
+        const i64 columns = unit.tile_end - unit.tile_begin;
+        XaUnit view{};
+        view.u = u + k0;
+        view.v = v + k0;
+        view.w = w + k0;
+        view.values = values + k0 * call.n_pol * components;
+        view.z_index = z_index.data() + k0;
+        view.n_index = z_index.data() + k0 + z_count[unit.plane];
+        view.n_pol = call.n_pol;
+        view.chains = chains.count[unit.plane];
+        view.chain_pol = chains.chain_pol.data() + unit.plane * call.n_pol;
+        view.components = components;
+        view.core = knobs.core;
+        view.rows = rows;
+        view.columns = columns;
+        view.ldc = (rows * view.chains * parts + 7) / 8 * 8;  // <= the scratch's
+        view.quads = (columns + 3) / 4;
+        view.u_split = s.u_split.get(0);
+        view.v_split = s.v_split.get(0);
+        view.a_panel = s.a_panel.get(0);
+        double* l = s.l.get(0);
+        double* m = s.m.get(0);
+        for (i64 i = 0; i < rows; ++i) {
+            l[i] = call.l[formed.rows.representative[row_list[unit.band_begin + i]]];
+        }
+        for (i64 j = 0; j < columns; ++j) {
+            m[j] = call.m[formed.columns.representative[unit.tile_begin + j]];
+        }
+        view.l = l;
+        view.m = m;
+        return view;
+    };
+    // A unit after its Z part (c: its C tile, null without one): its N part,
+    // then the combination and write.
+    const auto finish_unit = [&](const XaWork& unit, XaScratch& s, XaUnit& view,
+                                 const double* c) {
+        const i64 k0 = plane_start[unit.plane];
+        const i64 n_part = plane_start[unit.plane + 1] - k0 - z_count[unit.plane];
+        XaTiles tiles{c, view.ldc, nullptr, 4 * view.quads};
+        if (view.chains > 0 && n_part > 0) {
+            // n - 1 at the representatives of the band's row classes and
+            // the tile's quads of column classes (+0 past the last)
+            double* nu = s.nu.get(0);
+            for (i64 i = 0; i < view.rows; ++i) {
+                const i64 row = formed.rows.representative[row_list[unit.band_begin + i]];
+                for (i64 j = 0; j < 4 * view.quads; ++j) {
+                    nu[4 * i * view.quads + j] =
+                        j < view.columns
+                            ? n_minus_one[row * call.n_m +
+                                          formed.columns.representative[unit.tile_begin + j]]
+                            : 0.0;
+                }
+            }
+            view.nu = nu;
+            view.c_n = s.c_n.get(0);
+            view.n_rows = s.n_rows.get(0);
+            view.n_columns = s.n_columns.get(0);
+            view.n_stage = s.n_stage.get(0);
+            std::fill(view.c_n, view.c_n + view.rows * view.chains * slots * 4 * view.quads, 0.0);
+            for (i64 first = 0; first < n_part; first += kXaBlockN) {
+                routines.xa_n_block(view, first, std::min(kXaBlockN, n_part - first));
+            }
+            tiles.c_n = view.c_n;
+        }
+        const i64* pol_chain = chains.pol_chain.data() + unit.plane * call.n_pol;
+        if (image_entry) {
+            xa_write_typed<true>(call, formed, row_list.data(), unit, part, pol_chain,
+                                 view.chains, tiles, n);
+        } else {
+            xa_write_typed<false>(call, formed, row_list.data(), unit, part, pol_chain,
+                                  view.chains, tiles, n);
+        }
+    };
+
+    if (!shared) {  // one Team.run: each unit its own tables, per block
+        team->run(static_cast<i64>(units.size()), [&](int worker, i64 item) {
+            const XaWork& unit = units[static_cast<std::size_t>(item)];
+            XaScratch& s = scratch[static_cast<std::size_t>(worker)];
+            XaUnit view = unit_view(unit, s);
+            const i64 z = z_count[unit.plane];
+            const double* c = nullptr;
+            if (view.chains > 0 && z > 0) {
+                view.c = s.c.get(0);
+                view.row_table = s.row_table.get(0);
+                view.row_stride = 2 * kXaBlock;
+                view.column_table = s.column_table.get(0);
+                view.column_stride = 2 * kXaBlock;
+                std::fill(view.c, view.c + view.ldc * 6 * ((view.columns + 2) / 3), 0.0);
+                for (i64 first = 0; first < z; first += kXaBlock) {
+                    routines.xa_z_block(view, first, std::min(kXaBlock, z - first));
+                }
+                c = view.c;
+            }
+            finish_unit(unit, s, view, c);
+        });
+        return Path::xa;
+    }
+    // The shared tables, plane by plane (units are in plane order).
+    const i64 chunks = (row_classes + kXaTableChunk - 1) / kXaTableChunk +
+                       (column_classes + kXaTableChunk - 1) / kXaTableChunk;
+    for (std::size_t begin = 0; begin < units.size(); begin += static_cast<std::size_t>(units_per_plane)) {
+        const i64 plane = units[begin].plane;
+        const i64 k0 = plane_start[plane];
+        const i64 z = z_count[plane];
+        const XaWork* plane_units = units.data() + begin;
+        const bool z_part = chains.count[plane] > 0 && z > 0;
+        if (z_part) {
+            std::fill(unit_c.get(0), unit_c.get(0) + units_per_plane * c_stride, 0.0);
+        }
+        const i64 blocks = z_part ? (z + kXaBlock - 1) / kXaBlock : 0;
+        for (i64 first_block = 0; first_block < blocks; first_block += round_blocks) {
+            const i64 in_round = std::min(round_blocks, blocks - first_block);
+            // the round's tables: per block, every row class's (u), then every column class's (v)
+            team->run(in_round * chunks, [&](int worker, i64 item) {
+                XaScratch& s = scratch[static_cast<std::size_t>(worker)];
+                const i64 block = item / chunks, chunk = item % chunks;
+                const i64 first = (first_block + block) * kXaBlock;
+                const i64 count = std::min(kXaBlock, z - first);
+                double* table = round_tables.get(0) + block * table_doubles;
+                const i64* index = z_index.data() + k0 + first;
+                const i64 row_chunks = (row_classes + kXaTableChunk - 1) / kXaTableChunk;
+                if (chunk < row_chunks) {
+                    const i64 a = chunk * kXaTableChunk;
+                    routines.xa_z_table(u + k0, index, count, row_l.get(0) + a,
+                                        std::min(kXaTableChunk, row_classes - a),
+                                        table + a * 2 * kXaBlock, 2 * kXaBlock, s.u_split.get(0));
+                } else {
+                    const i64 b = (chunk - row_chunks) * kXaTableChunk;
+                    routines.xa_z_table(v + k0, index, count, column_m.get(0) + b,
+                                        std::min(kXaTableChunk, column_classes - b),
+                                        table + (row_classes + b) * 2 * kXaBlock, 2 * kXaBlock,
+                                        s.v_split.get(0));
+                }
+            });
+            // the units' GEMMs of the round's blocks, into their kept C tiles
+            team->run(units_per_plane, [&](int worker, i64 item) {
+                const XaWork& unit = plane_units[item];
+                XaScratch& s = scratch[static_cast<std::size_t>(worker)];
+                XaUnit view = unit_view(unit, s);
+                view.c = unit_c.get(0) + item * c_stride;
+                view.row_stride = view.column_stride = 2 * kXaBlock;
+                for (i64 block = 0; block < in_round; ++block) {
+                    const i64 first = (first_block + block) * kXaBlock;
+                    double* table = round_tables.get(0) + block * table_doubles;
+                    view.row_table = table + unit.band_begin * 2 * kXaBlock;
+                    view.column_table = table + (row_classes + unit.tile_begin) * 2 * kXaBlock;
+                    routines.xa_z_gemm(view, first, std::min(kXaBlock, z - first));
+                }
+            });
+        }
+        // the units' N parts and writes
+        team->run(units_per_plane, [&](int worker, i64 item) {
+            const XaWork& unit = plane_units[item];
+            XaScratch& s = scratch[static_cast<std::size_t>(worker)];
+            XaUnit view = unit_view(unit, s);
+            finish_unit(unit, s, view, z_part ? unit_c.get(0) + item * c_stride : nullptr);
+        });
+    }
+    return Path::xa;
+}
+
 Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const Knobs& knobs) {
     const Kernels& routines = kernels(isa);
     const i64 planes = n_planes(call);
@@ -809,11 +1463,23 @@ Path run_call(const Call& call, Engine engine, Isa isa, const Part& part, const 
     std::unique_ptr<dft_fast::Team> team;
     Tiling tiles{};
     i64 band = 4, max_vectors = 0, max_tiles = 0;
+    Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
     try {
         plane_start.resize(static_cast<std::size_t>(planes + 1));
-        const Decision d =
-            decide_call(call, engine, plane_start.data(), routines, &formed, false, false);
-        if (d.path == Path::declined) return Path::declined;  // n_l n_m = 0 among them
+        d = decide_call(call, engine, plane_start.data(), routines, &formed, false, false);
+    } catch (const std::bad_alloc&) {
+        return Path::declined;
+    } catch (const std::system_error&) {
+        return Path::declined;
+    }
+    if (d.path == Path::declined) return Path::declined;  // n_l n_m = 0 among them
+    // Engine XA after the catch clauses, as engine IR's code from its first
+    // write on: run_xa declines its own allocation failures before it writes,
+    // and an exception after its first write propagates (the binding's error)
+    // instead of declining a call already written, which the wrapper would
+    // then run again by the reference.
+    if (d.path == Path::xa) return run_xa(call, part, knobs, routines, d, plane_start, formed);
+    try {
         tiles = tiling(call.n_l, call.n_m);
         u = u_buffer.get(d.n_samples);
         v = v_buffer.get(d.n_samples);

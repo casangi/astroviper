@@ -36,6 +36,46 @@ field ``small_angle``:
     An element's bits do not depend on the threads, the instruction set or
     the rows a call writes (``_image_part``); as in the reference, splitting
     the samples (rows, channels, Dask chunks) changes the sums.
+``"X"``
+    Engine XA, where the image grid folds: the entries of l (and of m) pair
+    into classes of bitwise opposite values (xradio's grids, and every
+    centred grid), and a call takes engine XA when the fold factor
+    F = n_l n_m / (row classes x column classes) is at least 3 (a centred
+    square grid: F ~ 3.9) and the call has at least
+    ``XA_MIN_SAMPLES[entry]`` kept samples per plane with a kept sample (128
+    for ``dft_image``, 256 for ``dft_image_uv_sampling``: below them engine
+    IR, which has no fixed work over the classes, is the faster), else
+    engine IR; neither depends on the threads or the instruction set, and
+    there is no option. Per plane,
+    its w = 0 samples are one real GEMM over the classes' representatives
+    (its Z part), and its w != 0 samples share, per sample, the w term
+    cos_sin_of_turns(fl(w (n - 1))) of the four mirror pixels of a class
+    pair (its N part: no expansion of the w term), with the phases u l and
+    v m exact before one rounding (the fast DFT's ``reduced_turns``), the
+    reference's ``cos_sin_of_turns`` of them, every sum in blocks of 256 (Z)
+    or 128 (N) samples (each a sequential sum from +0, the block sums added
+    in order), the slots S = C_Z + C_N combined into the four mirror pixels
+    of a class pair, and engine IR's write. So:
+
+    * the normalization is the reference's, bit for bit;
+    * every element is that of ``tests/unit/kernels/dft_image_twin.py``'s
+      ``xa_twin`` (this frozen order), bit for bit, not the reference's
+      (complex128 images differ from it at the level of rounding; an exact
+      zero sum can be written as -0.0 where the reference writes +0.0);
+    * every element is within n (L_X + c_X + 2 pi (6 + kappa) T_w + kappa)
+      eps A_p of the exact sum, plus the output's rounding
+      (``tests/unit/kernels/oracles_image.py``'s ``xa_bound``, (1_X):
+      L_X = 256 + ceil(K_Z / 256) + g (128 + ceil(K_N / 128)) + 6 for a
+      plane of K_Z kept samples with w = 0 and K_N with w != 0, where
+      g = min(1 + 2 pi T_w, sqrt(2)) is the growth of the w != 0 samples'
+      rotated values, c_X its constant, T_w the largest |w (n - 1)| in
+      turns over the plane's samples at the pixel, kappa = r^2 / (1 - r^2)
+      at the pixel, A_p the sum of |re| + |im| of the plane's values of
+      polarization p, eps = 2**-53), within the reference's own error.
+
+    An element's bits do not depend on the threads, the instruction set, the
+    units of classes, the evaluation of the w term by the core or the full
+    function, or the rows a call writes (``_image_part``).
 ``"declined"``
     Nothing is written, and the reference binding runs with the same
     arguments: its result, bit for bit, and its exceptions. A call is
@@ -68,6 +108,7 @@ from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     DECLINED,
     ISA,
     SMALL_ANGLE,
+    XA_MIN_SAMPLES,
 )
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as _reference,
@@ -78,6 +119,7 @@ __all__ = [
     "ISA",
     "RATES",
     "SMALL_ANGLE",
+    "XA_MIN_SAMPLES",
     "bind",
     "decide",
     "dft_image",
@@ -86,10 +128,15 @@ __all__ = [
 
 #: The entries of this module, the reference's names.
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
-#: The values of the private ``engine`` option: the routing rule, or engine IR.
+#: The values of the private ``engine`` option of ``decide`` and
+#: ``_image_part``: the routing rule, or engine IR.
 ENGINES = ("auto", "I")
+#: The values of ``_image``'s ``engine`` (tests only): also engine XA.
+IMAGE_ENGINES = ("auto", "I", "X")
 #: The values of ``_image``'s ``core`` option.
 CORES = ("auto", "full")
+#: The values of ``_image``'s ``tables`` option (engine XA's Z part tables).
+TABLES = ("auto", "unit", "shared")
 #: Engine IR's measured rates, terms (kept samples x pixels) per second and
 #: thread, by the reference's w evaluation of the terms: (path 0: w = 0,
 #: path 1: the small-angle tiles, path 2: the full phase), for each entry
@@ -108,20 +155,33 @@ CORES = ("auto", "full")
 #: true w 0.89, 0.67, 0.33; the float32 PSF 0.71, 0.52, 0.26. So T times these
 #: rates overstates T threads by up to x1.9 (the PSF at T = 12) within the
 #: cores, and T = 24 runs no faster than T = 12.
+#: Engine XA's (``{"X": {entry: (Z part, N part)}}``): terms per second and
+#: thread of its w = 0 samples (the real GEMM) and of its w != 0 samples (the
+#: slots), measured (M) at one thread, isa "best" (AVX2), on the same machine:
+#: L9 S2.3's probe on memo A2 (451,500 rows, 160^2, F = 3.90; complex64
+#: image and float32 PSF, w zeroed and true w, every term of a call in one
+#: part), eval/phase4/impl/l9b/probe_s2_3_3.json; S2.4's G9 measures them
+#: again. Per thread at T = 6 the complex64 w-zeroed rate is 0.82 of T = 1's
+#: (M, the same probe). Routing only (the GPU imager reads ``RATES["I"]``):
+#: no bit depends on them.
 RATES = {
     "I": {
         "dft_image": (1.21e9, 4.93e8, 3.93e8),
         "dft_image_uv_sampling": (5.96e9, 6.76e8, 5.00e8),
-    }
+    },
+    "X": {
+        "dft_image": (3.29e9, 1.18e9),
+        "dft_image_uv_sampling": (1.43e10, 2.54e9),
+    },
 }
 
 
 def dft_image(*args, **kwargs):
     """``dft_image`` of the reference, with the same arguments and contract.
 
-    Adds to ``image`` and ``normalization`` in place by engine IR or, when
-    the call declines it, by the reference binding (which also raises the
-    reference's exceptions).
+    Adds to ``image`` and ``normalization`` in place by engine XA or engine
+    IR (the routing rule) or, when the call declines it, by the reference
+    binding (which also raises the reference's exceptions).
     """
     _run("dft_image", "best", args, kwargs)
 
@@ -185,8 +245,11 @@ def decide(entry, *args, engine="auto", **kwargs):
     declined (``None``, ``"args"``, ``"overlap"``, ``"empty"``, ``"range"``,
     ``"values"`` or ``"resources"``; those of
     ``tests/unit/kernels/dft_image_cases.py``'s ``decline_reason`` but the
-    last). ``engine="I"`` (engine IR) is the GPU imager's choice for its CPU
-    routes; in this stage both values give engine IR.
+    last). The path of a call that is taken is ``"X"`` (engine XA) where F is
+    at least 3 and ``"samples"`` is at least ``XA_MIN_SAMPLES[entry]`` times
+    ``"planes_with_samples"``, else ``"I"``, whatever its w; ``engine="I"``
+    (engine IR whatever the grid) is the GPU imager's choice for its CPU
+    routes.
     """
     _check_entry(entry)
     return _ext.decide(entry, args, kwargs, _check_engine(engine))
@@ -199,11 +262,13 @@ def _check_entry(entry):
         )
 
 
-def _check_engine(engine):
-    if type(engine) is not str or engine not in ENGINES:
-        raise ValueError(
-            f"engine={engine!r}: expected 'auto' (the routing rule) or 'I' (engine IR)"
-        )
+def _check_engine(engine, engines=ENGINES):
+    if type(engine) is not str or engine not in engines:
+        if engines == IMAGE_ENGINES:
+            expected = "'auto' (the routing rule), 'I' (engine IR) or 'X' (engine XA)"
+        else:
+            expected = "'auto' (the routing rule) or 'I' (engine IR)"
+        raise ValueError(f"engine={engine!r}: expected {expected}")
     return engine
 
 
@@ -245,7 +310,9 @@ def _image_part(
     """The path of the call, writing only image rows ``rows = (r0, r1)``
     (``r0`` a multiple of 4, ``r1 <= n_l``) and the normalization if
     ``write_normalization``: each element with the bits it has in the whole
-    call, which is ``rows=(0, n_l), write_normalization=True``. Not reported
+    call, which is ``rows=(0, n_l), write_normalization=True`` (engine IR
+    with the whole call's reference tiles, engine XA with the whole grid's
+    classes, computing those with a member among the rows). Not reported
     to the switch. For the GPU imager: its CPU routes run
     ``rows=(0, n_l), write_normalization=True, engine="I"``, its share of a
     call ``rows=(r_s, n_l), write_normalization=False, engine="I"``."""
@@ -273,10 +340,12 @@ def _image(
     c_tile=0,
     core="auto",
     isa="best",
+    tables="auto",
+    units=0,
     **kwargs,
 ):
     """The path of the whole call, as ``bind(entry, isa=isa)`` runs it (not
-    reported to the switch), with engine IR's work cut by the options, none
+    reported to the switch), with the engine's work cut by the options, none
     of which changes a bit (tests only). 0 and ``"auto"`` are the production
     rule.
 
@@ -300,22 +369,51 @@ def _image(
         its sums being +0), one for polarizations whose stored values are
         bitwise equal on every sample; ``False``: a chain per polarization.
     c_tile : int
-        In this stage, the width of engine IR's column ranges in vectors of 4
-        columns, 1 .. 64, the ranges also cut at every reference column
-        tile's boundary (so ``c_tile=6`` cuts a 64-column grid, one reference
-        tile of 16 vectors, into ranges of 6, 6 and 4 vectors); 0: ranges of
-        whole reference column tiles of at most min(256, 4096 / band rows)
-        padded columns (at least one tile) when they give the planes with
-        samples at least 2 units per worker, else every reference column
-        tile in two ranges. Stage 2 gives the name to engine XA's C tile.
+        1 .. 64. For engine IR, the width of its column ranges in vectors of
+        4 columns, the ranges also cut at every reference column tile's
+        boundary (so ``c_tile=6`` cuts a 64-column grid, one reference tile
+        of 16 vectors, into ranges of 6, 6 and 4 vectors); 0: ranges of whole
+        reference column tiles of at most min(256, 4096 / band rows) padded
+        columns (at least one tile) when they give the planes with samples
+        at least 2 units per worker, else every reference column tile in two
+        ranges. For engine XA, its C tile: a unit's band of row classes and
+        tile of column classes have ``c_tile`` classes each (the last the
+        rest); 0: bands of at most 64 row classes (at most 1024 GEMM rows of
+        (class, polarization, part)) and tiles of at most 64 column classes,
+        narrowed, the larger first, until the planes with samples have at
+        least 2 units per worker (where the tables are shared: a plane, the
+        bands first, ``units`` per worker); a band is narrowed only while the
+        largest band of the next split keeps at least 2 classes, a tile while
+        the largest tile keeps at least 3, the classes cut as evenly as
+        integers allow (so a band can hold a single class, a tile two).
     core : str
-        How the w term is evaluated on the reference's small-angle tiles:
-        ``"auto"``, the reduction-free core of ``cos_sin_of_turns`` (there
-        |w (n - 1)| < 1/8 turn, where the core is the full function bit for
-        bit), or ``"full"``, the full function.
-    engine, isa
-        As ``_image_part``'s (``engine="X"`` is refused: engine XA is not in
-        this build).
+        How the engines evaluate the w term where the reduction-free core
+        of ``cos_sin_of_turns`` is the full function bit for bit (|t| <= 1/8
+        turn): ``"auto"``, the core, engine IR's on the reference's
+        small-angle tiles (there |w (n - 1)| < 1/8 turn) and engine XA's for
+        a sample whose quad of column classes all have |w (n - 1)| <= 1/8;
+        or ``"full"``, the full function everywhere.
+    engine : str
+        ``"auto"`` (the routing rule), ``"I"`` (engine IR) or ``"X"`` (engine
+        XA whatever the grid's fold).
+    isa
+        As ``_image_part``'s.
+    tables : str
+        How engine XA's units get the phasor tables of their w = 0 samples:
+        ``"unit"``, each its own, per block of 256 samples; ``"shared"``,
+        once per (plane, block) for every class, in a first parallel loop
+        whose tables the units' GEMMs read in a second, one block a round
+        (the units' C tiles kept between the rounds; the planes in turn, each
+        with units of its own, bands narrowed first); ``"auto"``, shared
+        where the units were narrowed for the workers and the C tiles of a
+        plane's units and a block's tables fit 1 MiB per worker, in rounds of
+        as many blocks as 1 MiB per worker holds, else each its own.
+    units : int
+        1 .. 64: where engine XA's tables are shared, its bands are narrowed
+        (while the largest band of the next split keeps at least 2 classes)
+        until a plane has at least ``units`` units per worker, so that the
+        parallel loops, which hand the units to whichever worker is free,
+        balance workers of unequal speed; 0: the production rule, 4.
 
     Raises ValueError naming the option for a value outside its range.
     """
@@ -324,13 +422,15 @@ def _image(
         entry,
         args,
         kwargs,
-        _check_engine(engine),
+        _check_engine(engine, IMAGE_ENGINES),
         _check_count("band_rows", band_rows, _BAND_ROWS),
         _check_count("block", block, _BLOCK),
         _check_flag("share_chains", share_chains),
         _check_count("c_tile", c_tile, _C_TILE),
         _check_core(core),
         check_isa(isa),
+        tables=_check_tables(tables),
+        units=_check_count("units", units, _UNITS),
     )
 
 
@@ -346,6 +446,10 @@ _BLOCK = (
 _C_TILE = (
     set(range(65)),
     "expected 0 (the production rule) or a column range of 1 to 64 vectors of 4 columns",
+)
+_UNITS = (
+    set(range(65)),
+    "expected 0 (the production rule) or 1 to 64 units per worker",
 )
 
 
@@ -369,6 +473,15 @@ def _check_core(core):
             "small-angle tiles) or 'full' (the full cos_sin_of_turns)"
         )
     return core
+
+
+def _check_tables(tables):
+    if type(tables) is not str or tables not in TABLES:
+        raise ValueError(
+            f"tables={tables!r}: expected 'auto' (the production rule), 'unit' "
+            "(each unit its own tables) or 'shared' (once per plane and block)"
+        )
+    return tables
 
 
 def _cos_sin_turns(turns, isa="best"):

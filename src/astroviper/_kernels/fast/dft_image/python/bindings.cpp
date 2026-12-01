@@ -2,9 +2,10 @@
 //
 // dft_image(*args, isa="best", **kwargs) and dft_image_uv_sampling(*args,
 // isa="best", **kwargs) take the reference's arguments and return the path
-// they took: "I" (engine IR wrote the image and the normalization) or
-// "declined" (nothing was written, and the caller runs the reference binding
-// with the same arguments). isa names the routines (dft_image_fast.hpp):
+// they took: "I" or "X" (engine IR or engine XA wrote the image and the
+// normalization) or "declined" (nothing was written, and the caller runs the
+// reference binding with the same arguments). isa names the routines
+// (dft_image_fast.hpp):
 // "best" or "generic", which give the same bits; any other value raises
 // ValueError. For their other arguments they never raise: they decline every
 // call that the reference binding would not run exactly as given, so that
@@ -60,10 +61,12 @@ using dft_image_fast::Isa;
 using dft_image_fast::Knobs;
 using dft_image_fast::Path;
 using dft_image_fast::Reason;
+using dft_image_fast::XaTables;
 
 namespace {
 
 constexpr const char* kIr = "I";
+constexpr const char* kXa = "X";
 constexpr const char* kDeclined = "declined";
 
 // The reference's parameters, in order; the last one has a default (1).
@@ -85,9 +88,17 @@ Entry parse_entry(const std::string& name) {
 // std::invalid_argument (ValueError), the fast modules' parse_isa (isa.hpp).
 using astroviper::fast::parse_isa;
 
-Engine parse_engine(const std::string& engine) {
+// The engine option: "auto" or "I" for decide and image_part (the GPU
+// imager's), and also "X" for the tests' image entry (xa).
+Engine parse_engine(const std::string& engine, bool xa = false) {
     if (engine == "auto") return Engine::automatic;
     if (engine == "I") return Engine::ir;
+    if (xa && engine == "X") return Engine::xa;
+    if (xa) {
+        throw std::invalid_argument("engine='" + engine +
+                                    "': expected 'auto' (the routing rule), 'I' (engine IR) or "
+                                    "'X' (engine XA)");
+    }
     throw std::invalid_argument("engine='" + engine +
                                 "': expected 'auto' (the routing rule) or 'I' (engine IR)");
 }
@@ -121,11 +132,31 @@ Knobs parse_knobs(i64 band_rows, i64 block, bool share_chains, i64 c_tile,
                                     "': expected 'auto' (the reduction-free core on the "
                                     "small-angle tiles) or 'full' (the full cos_sin_of_turns)");
     }
-    return {band_rows, block, share_chains, c_tile, evaluation};
+    // c_tile: engine IR's column ranges (vectors) and engine XA's C tile
+    // (classes), whichever engine the call takes
+    return {band_rows, block, share_chains, c_tile, evaluation, c_tile};
+}
+
+// Engine XA's tables option of the private image entry (Knobs::xa_tables).
+XaTables parse_tables(const std::string& tables) {
+    if (tables == "auto") return XaTables::automatic;
+    if (tables == "unit") return XaTables::unit;
+    if (tables == "shared") return XaTables::shared;
+    throw std::invalid_argument("tables='" + tables +
+                                "': expected 'auto' (the production rule), 'unit' (each unit "
+                                "its own tables) or 'shared' (once per plane and block)");
 }
 
 const char* path_name(Path path) {
-    return path == Path::ir ? kIr : kDeclined;
+    switch (path) {
+        case Path::ir:
+            return kIr;
+        case Path::xa:
+            return kXa;
+        case Path::declined:
+            return kDeclined;
+    }
+    return kDeclined;
 }
 
 const char* reason_name(Reason reason) {
@@ -381,10 +412,17 @@ py::str image_part_entry(const std::string& entry, const py::tuple& args, const 
 
 py::str image_knobs_entry(const std::string& entry, const py::tuple& args, const py::dict& kwargs,
                           const std::string& engine, i64 band_rows, i64 block, bool share_chains,
-                          i64 c_tile, const std::string& core, const std::string& isa) {
+                          i64 c_tile, const std::string& core, const std::string& isa,
+                          const std::string& tables, i64 units) {
     const Entry which = parse_entry(entry);
-    const Engine selected = parse_engine(engine);
-    const Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
+    const Engine selected = parse_engine(engine, true);
+    Knobs knobs = parse_knobs(band_rows, block, share_chains, c_tile, core);
+    knobs.xa_tables = parse_tables(tables);
+    if (units < 0 || units > dft_image_fast::kXaMaxUnitsPerWorker)
+        throw std::invalid_argument("units=" + std::to_string(units) +
+                                    ": expected 0 (the production rule) or 1 to 64 units per "
+                                    "worker");
+    knobs.xa_units = units;
     const Isa routines = parse_isa(isa);
     const auto [accepted, reason] = accept(which, args, kwargs);
     if (!accepted) return kDeclined;
@@ -415,19 +453,26 @@ py::tuple turns_entry(py::array_t<double, py::array::c_style | py::array::forcec
 PYBIND11_MODULE(_dft_image_fast_ext, module) {
     module.doc() =
         "Fast DFT imager: the reference's arithmetic vectorised across pixels (engine IR), "
-        "with its small-angle series replaced by the function it truncates (mode P), "
-        "declining every call outside its domain to the reference";
+        "with its small-angle series replaced by the function it truncates (mode P), or "
+        "the exact algebra of a grid folded into mirror classes (engine XA), declining every "
+        "call outside its domain to the reference";
     // The routines that isa="best" selects in this process.
     module.attr("ISA") = dft_image_fast::kernels(astroviper::fast::best_isa()).isa;
     module.attr("DECLINED") = kDeclined;
     module.attr("SMALL_ANGLE") = dft_image_fast::kSmallAngleMode;
+    // The routing rule's sample floors for engine XA, per entry: kept samples
+    // per plane with a kept sample.
+    py::dict floors;
+    floors["dft_image"] = dft_image_fast::kXaMinSamplesImage;
+    floors["dft_image_uv_sampling"] = dft_image_fast::kXaMinSamplesUv;
+    module.attr("XA_MIN_SAMPLES") = floors;
     module.def(
         "dft_image",
         [](const py::args& args, const std::string& isa, const py::kwargs& kwargs) {
             return image_entry(Entry::image, args, isa, kwargs);
         },
         "dft_image(*args, isa='best', **kwargs) with the reference's arguments: writes the "
-        "image and the normalization and returns 'I', or writes nothing and returns "
+        "image and the normalization and returns 'I' or 'X', or writes nothing and returns "
         "'declined' (the caller then runs the reference). isa: the routines, 'best' (those "
         "of ISA) or 'generic' (the baseline ones, the same bits).",
         py::arg("isa") = "best");
@@ -455,11 +500,13 @@ PYBIND11_MODULE(_dft_image_fast_ext, module) {
                py::arg("isa"));
     module.def("image", &image_knobs_entry,
                "image(entry, args, kwargs, engine, band_rows, block, share_chains, c_tile, core, "
-               "isa) -> path: the whole call as the entry runs it, its work cut by the knobs "
-               "(0 and 'auto': the production rule), with the same bits. Tests only.",
+               "isa, tables='auto', units=0) -> path: the whole call as the entry runs it, its "
+               "work cut by the knobs (0 and 'auto': the production rule), with the same bits. "
+               "Tests only.",
                py::arg("entry"), py::arg("args"), py::arg("kwargs"), py::arg("engine"),
                py::arg("band_rows"), py::arg("block"), py::arg("share_chains"),
-               py::arg("c_tile"), py::arg("core"), py::arg("isa"));
+               py::arg("c_tile"), py::arg("core"), py::arg("isa"), py::arg("tables") = "auto",
+               py::arg("units") = 0);
     module.def(
         "cos_sin_turns",
         [](py::array_t<double, py::array::c_style | py::array::forcecast> turns,

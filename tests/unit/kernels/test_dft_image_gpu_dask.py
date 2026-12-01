@@ -9,7 +9,10 @@ drivers: the wide-field point source of
 6 times, the w term on) and the two-channel point source of
 ``tests/unit/processing_functions/imaging/test_continuum_dft.py`` (w on).
 It runs their products in the driver with the reference shim's two imager
-entries rebound to engine IR (``fast.bind(entry)``: the in-process IR), then
+entries rebound to the fast imager's engine IR (the in-process IR, as the
+GPU's CPU routes run it: ``_image_part(rows=(0, n_l),
+write_normalization=True, engine="I")``, since ``bind(entry)`` takes engine
+XA on folding grids, and ``dft_image=gpu`` writes IR's bytes), then
 starts a ``LocalCluster`` of 2 workers x 2 threads, threads (in the driver's
 process) or processes (spawned). The workers' selection is a ``kernels``
 value, ``{"selection": "dft_image=gpu", "gpu_min_size": {"dft_image": 0},
@@ -88,18 +91,32 @@ def _traced(entry, reference, impl, target, trace_dir):
 def rebind_shim(impl, options, trace_dir):
     """Make the shim's ``dft_image`` and ``dft_image_uv_sampling``
     ``dft_image=<impl>`` in this process (``bind(entry, **options)`` of the
-    fast or the GPU imager), each call traced to ``trace_dir``; their callers
-    import them from the shim at call time (the driver's in-process IR, a
-    test oracle, not a selection). Returns the process id."""
+    GPU imager; for ``"fast"``, its engine IR with ``options``' ``isa``
+    whatever the grid's fold, as the GPU's CPU routes run it (U-I2 (b),
+    ``cases.engine_i``: ``_image_part(rows=(0, n_l), write_normalization=True,
+    engine="I")``), its path reported to the trace and the reference run
+    for a call it declines), each call traced to ``trace_dir``; their
+    callers import them from the shim at call time (the driver's in-process
+    IR, a test oracle, not a selection). Returns the process id."""
+    import functools
     import importlib
     import os
+
+    from astroviper._kernels import _switch
+    from tests.unit.kernels import dft_image_cases as cases
 
     module = importlib.import_module(MODULES[impl])
     shim = importlib.import_module(SHIM)
     extension = importlib.import_module(f"{SHIM}._direct_fourier_transform_ext")
+    report = functools.partial(_switch.report_path, "dft_image")
     for entry in ENTRIES:
-        target = module.bind(entry, **options)
         reference = getattr(extension, entry)
+        if impl == "fast":
+            target = cases.engine_i(
+                module, entry, on_decline=reference, report=report, **options
+            )
+        else:
+            target = module.bind(entry, **options)
         setattr(shim, entry, _traced(entry, reference, impl, target, trace_dir))
     return os.getpid()
 
@@ -332,7 +349,7 @@ ARGS = json.loads(sys.argv[1])
 KERNELS = ARGS["kernels"]
 stores = helpers.simulate(Path(ARGS["work"]))
 out = {"driver": os.getpid()}
-# in this process: engine IR (the fast imager's own entries)
+# in this process: engine IR (the fast imager's _image_part(engine="I"), U-I2 (b))
 helpers.rebind_shim("fast", {}, ARGS["trace_ir"])
 try:
     out["ir"] = {p: helpers.PRODUCTS[p](stores[p]) for p in helpers.PRODUCTS}
