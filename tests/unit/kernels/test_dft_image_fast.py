@@ -39,8 +39,8 @@ tests engine XA) and its engine's twin.
   TypeErrors, converted arguments, aliased outputs, the range and value
   checks); n_m = 0 declines without running the reference (a subprocess);
   a keyword ``isa`` or a private option of a public call is refused as the
-  reference refuses it; the trace line names the path and the small-angle
-  mode.
+  reference refuses it; the trace line of a call that ``resolve`` gives for
+  ``dft_image=fast`` names the path and the small-angle mode.
 * ``bind``, the constants, ``_pack`` (the reference's stored samples),
   ``_image_part`` (any partition of the rows into parts starting on a
   reference tile is the whole call, every one for three cases of at most 20
@@ -65,6 +65,10 @@ tests engine XA) and its engine's twin.
   without importing CuPy, and one without the extension: the package's
   import raises ``ModuleNotFoundError`` naming it, which
   ``pytest.importorskip`` skips.
+
+The bitwise cases run both instruction sets in this process (``ISAS``); the
+fast calls that name no ``isa`` run the session's ``--kernels-isa``
+(``conftest.OPTIONS``).
 """
 
 import dataclasses
@@ -80,13 +84,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from astroviper._kernels import _switch
+from astroviper._kernels import resolve
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference,
 )
 from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import dft_image_twin as twin
 from tests.unit.kernels import oracles, oracles_image
+from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
@@ -99,8 +104,11 @@ MODULE = REPO / "src/astroviper/_kernels/fast/dft_image"
 #: The instruction sets of the bitwise cases: "generic" only where "best"
 #: selects other routines.
 ISAS = ["best", "generic"] if fast.ISA == "avx2" else ["best"]
+#: The isa of the fast calls that name none (--kernels-isa).
+ISA = OPTIONS["isa"]
 ERRORS = {"RuntimeError": RuntimeError, "TypeError": TypeError}
-#: The declines that are run (n_m = 0 kills the process in the reference).
+#: The declines that are run: every one since main's #479 (n_m = 0 killed the
+#: reference before it).
 RUN_DECLINES = sorted(k for k, d in cases.DECLINES.items() if d.label != cases.CRASHES)
 
 
@@ -132,7 +140,7 @@ def _run(call, function):
     return result, *_outputs(call)
 
 
-def _fast_path(call, isa="best"):
+def _fast_path(call, isa=ISA):
     """The path of engine IR on the whole call, which writes the call's
     outputs: the extension's ``image_part(rows=(0, n_l),
     write_normalization=True, engine="I")``, the GPU imager's CPU route,
@@ -144,7 +152,7 @@ def _fast_path(call, isa="best"):
         )
 
 
-def _entry_path(call, isa="best"):
+def _entry_path(call, isa=ISA):
     """The path of the extension's entry (the routing rule), which writes the
     call's outputs."""
     entry = getattr(ext, call.entry)
@@ -829,7 +837,7 @@ def test_a_call_failing_the_range_and_the_values_is_a_range_decline(
     for array, initial in zip(_outputs(call), before, strict=True):
         assert _same_bits(array, initial)
     expected = _outcome(call, getattr(reference, entry))
-    got = _outcome(_range_and_values(entry, values_first), fast.bind(entry))
+    got = _outcome(_range_and_values(entry, values_first), fast.bind(entry, isa=ISA))
     assert got[0] == expected[0] == "runs"
     assert _same_bits(got[1], expected[1]) and _same_bits(got[2], expected[2])
 
@@ -849,8 +857,8 @@ print(fast._pack(call.entry, *call.args, **call.kwargs))
 
 
 def test_n_m_zero_declines_without_running_the_reference(run_python):
-    """The reference dies of SIGFPE on n_m = 0 (a recorded reference bug):
-    the fast entries decline the call and divide by nothing."""
+    """n_m = 0 (the reference died of SIGFPE on it before main's #479, the fix
+    of #473): the fast entries decline the call and divide by nothing."""
     out = run_python("-c", N_M_ZERO, "n_m_zero").split("\n")
     assert out[:4] == ["declined empty", "declined", "declined", "None"]
 
@@ -879,18 +887,13 @@ def test_a_public_call_with_a_private_option_is_refused_as_the_reference_does(
     "name, path", [("complex64_small", "I"), ("weight_inf", "declined")]
 )
 def test_the_trace_names_the_path_and_the_small_angle_mode(name, path, tmp_path):
+    """A call that ``resolve`` gives for ``dft_image=fast`` with a trace
+    writes its path and the small-angle mode (the kernels parameter's route,
+    as a call site resolves it)."""
     call = cases.case(name) if name in cases.CORPUS else cases.decline(name)[0]
-    target = fast.bind(call.entry)
+    kernels = {"selection": "dft_image=fast", "trace": str(tmp_path)}
     with np.errstate(all="ignore"):
-        _switch._call_traced(
-            str(tmp_path),
-            "dft_image",
-            call.entry,
-            "fast",
-            target,
-            call.args,
-            call.kwargs,
-        )
+        resolve(kernels, "dft_image", call.entry)(*call.args, **call.kwargs)
     (trace,) = tmp_path.glob("kernels-*.jsonl")
     record = json.loads(trace.read_text().splitlines()[-1])
     assert (record["kernel"], record["entry"], record["impl"]) == (

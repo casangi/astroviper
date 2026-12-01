@@ -71,6 +71,7 @@ def add_uv_sampling_grid_continuum_single_field(
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     complex_dtype=None,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ) -> None:
     """Accumulate Taylor-weighted UV-sampling grids for one measurement set.
@@ -120,6 +121,9 @@ def add_uv_sampling_grid_continuum_single_field(
         Threads supplied to the C++ gridder.
     complex_dtype : numpy.dtype or None, optional
         Complex dtype of the accumulated UV grids.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Notes
     -----
@@ -272,6 +276,14 @@ def add_uv_sampling_grid_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
         anti_alias_grid_uv_sampling,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_grid_uv_sampling = resolve(
+            kernels, "grid", "anti_alias_grid_uv_sampling"
+        )
+
     from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
         as_gridding_kernel,
     )
@@ -338,6 +350,8 @@ def make_point_spread_function_mvc_single_field(
     processing_function_threads=1,
     complex_dtype=None,
     input_checked: bool = False,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Grid a frequency-resolved PSF cube for an MVC map partition.
 
@@ -440,6 +454,26 @@ def make_point_spread_function_mvc_single_field(
     complex_dtype : numpy.dtype or None, optional
         Complex dtype of the UV-sampling grids.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
+        runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -471,6 +505,7 @@ def make_point_spread_function_mvc_single_field(
     )
     from astroviper.processing_functions.imaging.utils import drop_auto_correlations
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_boundaries,
         map_visibility_frequencies_to_image,
     )
 
@@ -479,6 +514,10 @@ def make_point_spread_function_mvc_single_field(
         map_visibility_frequencies_to_image(
             ms_xdt.frequency.values,
             img_xds.frequency.values,
+            full_image_frequencies=img_xds.frequency.attrs.get(
+                "full_image_frequencies"
+            ),
+            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
         )
 
     if complex_dtype is None:
@@ -513,6 +552,7 @@ def make_point_spread_function_mvc_single_field(
             fft_padding=image_params["fft_padding"],
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
         )
         T_uv_sampling_grid += time.time() - start
 
@@ -543,6 +583,8 @@ def make_point_spread_function_continuum_single_field(
     fft_backend="pyfftw",
     complex_dtype=None,
     input_checked: bool = False,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Build the MT-MFS Taylor UV-sampling stack for one continuum-imaging chunk.
 
@@ -668,6 +710,26 @@ def make_point_spread_function_continuum_single_field(
     complex_dtype : numpy.dtype or None, optional
         Complex dtype of the UV-sampling grids.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
+        runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -734,6 +796,7 @@ def make_point_spread_function_continuum_single_field(
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
             input_checked=True,
         )
 
@@ -768,6 +831,7 @@ def make_point_spread_function_continuum_single_field(
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             input_checked=True,
+            kernels=kernels,
         )
         T_uv_sampling_grid += time.time() - start
 

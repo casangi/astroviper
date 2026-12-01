@@ -81,8 +81,8 @@ field ``small_angle``:
     arguments: its result, bit for bit, and its exceptions. A call is
     declined when the reference binding would convert an argument or raise;
     when the image or the normalization shares memory with the other or with
-    an input; with no pixel (n_l n_m = 0: for n_m = 0 the reference dies of
-    SIGFPE, as without this module); when a kept sample has
+    an input; with no pixel (n_l n_m = 0: the reference writes the
+    normalization alone, since main's #479); when a kept sample has
     (|u| + |v|) + |w| >= 2**50 wavelengths (NaN included: every phase the
     reference reduces then stays below 2**51 turns, where its cos_sin_of_turns
     is exact); when a kept weighted value is not finite or a plane and
@@ -103,6 +103,7 @@ import functools
 # raise a plain ImportError, which ``pytest.importorskip`` does not skip).
 import astroviper._kernels.fast.dft_image._dft_image_fast_ext as _ext
 from astroviper._kernels._switch import report_path
+from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     DECLINED,
     ISA,
@@ -127,8 +128,6 @@ __all__ = [
 
 #: The entries of this module, the reference's names.
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
-#: The values of the ``isa`` option.
-ISAS = ("best", "generic")
 #: The values of the private ``engine`` option of ``decide`` and
 #: ``_image_part``: the routing rule, or engine IR.
 ENGINES = ("auto", "I")
@@ -217,7 +216,7 @@ def bind(entry, *, isa="best"):
     """
     _check_entry(entry)
     function = dft_image if entry == "dft_image" else dft_image_uv_sampling
-    if _check_isa(isa) == "best":
+    if check_isa(isa) == "best":
         return function
 
     @functools.wraps(function)
@@ -261,16 +260,6 @@ def _check_entry(entry):
         raise ValueError(
             f"{entry!r} is not an entry of {__name__}: {', '.join(ENTRIES)}"
         )
-
-
-def _check_isa(isa):
-    # params: astroviper._kernels.fast.check_isa at the merge
-    if type(isa) is not str or isa not in ISAS:
-        raise ValueError(
-            f"isa={isa!r}: expected 'best' (the best instruction set of the CPU) "
-            "or 'generic' (the baseline routines)"
-        )
-    return isa
 
 
 def _check_engine(engine, engines=ENGINES):
@@ -337,7 +326,7 @@ def _image_part(
         r1,
         bool(write_normalization),
         _check_engine(engine),
-        _check_isa(isa),
+        check_isa(isa),
     )
 
 
@@ -439,7 +428,7 @@ def _image(
         _check_flag("share_chains", share_chains),
         _check_count("c_tile", c_tile, _C_TILE),
         _check_core(core),
-        _check_isa(isa),
+        check_isa(isa),
         tables=_check_tables(tables),
         units=_check_count("units", units, _UNITS),
     )
@@ -498,7 +487,7 @@ def _check_tables(tables):
 def _cos_sin_turns(turns, isa="best"):
     """``(cos, sin)`` of 2 pi ``turns`` by engine IR's vector
     ``cos_sin_of_turns`` (tests only)."""
-    return _ext.cos_sin_turns(turns, isa=_check_isa(isa))
+    return _ext.cos_sin_turns(turns, isa=check_isa(isa))
 
 
 def _core(turns, isa="best"):
@@ -508,4 +497,4 @@ def _core(turns, isa="best"):
     |t| < 1/8 this is the full function's value bit for bit (tests only;
     engine IR evaluates it on the reference's small-angle tiles, where
     |fl(w (n - 1))| < 1/8)."""
-    return _ext.core(turns, isa=_check_isa(isa))
+    return _ext.core(turns, isa=check_isa(isa))

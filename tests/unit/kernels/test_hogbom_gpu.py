@@ -1,4 +1,4 @@
-"""Tests of the GPU Hogbom minor cycle (``ASTROVIPER_KERNELS=hogbom=gpu``).
+"""Tests of the GPU Hogbom model update (``kernels="hogbom=gpu"``).
 
 The implementation is called directly (``astroviper._kernels.impl``), so these
 tests run in any session; those that need the GPU skip without CuPy or a CUDA
@@ -30,23 +30,26 @@ both entries and both dtypes (the NaN-payload tests).
 * Failures: a forced watchdog abort and a failing launch raise RuntimeError,
   leave the plane they hit and the later ones unchanged, say how many planes
   they wrote, hold no device memory while the exception is kept, and the next
-  call is right; ``CUPY_GPU_MEMORY_LIMIT`` is validated and a call that does
-  not fit raises RuntimeError having written nothing, after dropping the cuFFT
-  plans that ``fft=gpu`` keeps (a call that fits once they are dropped runs on
-  the GPU); without a device the
+  call is right; a call that does not fit in its ``gpu_memory_limit``, or
+  whose buffers the free device memory does not hold, runs on the CPU
+  (``hogbom=fast``, path ``routed``) having written nothing on the GPU, after
+  dropping the cuFFT plans that ``fft=gpu`` keeps (a call that fits once they
+  are dropped runs on the GPU); without a device the
   first GPU call raises RuntimeError and routed calls still run; in a process
   forked during a GPU call the GPU call raises RuntimeError at once; a missing
   kernel source raises RuntimeError; ``--check`` and the prewarm validate the
-  variables and find NVRTC and the CUDA headers (the subprocesses import this
-  module from the repository root).
+  ``kernels`` value and find NVRTC and the CUDA headers (the subprocesses
+  import this module from the repository root).
 * The generated code: the PTX of the module, compiled as CuPy compiles it, has
   no fused or flushed operation, and the host's constants mirror the source's.
 * Resources: launches stay short, and host memory within the inputs + 10 %.
 """
 
+import collections
 import importlib.resources
 import importlib.util
 import json
+import logging
 import os
 import re
 import socket
@@ -57,9 +60,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from astroviper._kernels import impl
+from astroviper._kernels import _switch, impl, resolve
 from astroviper._kernels.__main__ import main as check_main
-from astroviper._kernels._switch import ENV, TRACE_ENV, dispatch
 from astroviper._kernels.gpu import _runtime, fft, hogbom, prewarm
 from tests.unit.kernels.test_hogbom_fast import (
     DECLINED,
@@ -87,7 +89,9 @@ ROOT = str(Path(__file__).resolve().parents[3])
 PYTHONPATH = os.pathsep.join(filter(None, [ROOT, os.environ.get("PYTHONPATH")]))
 
 ENTRIES = ("clean_cube", "clean_cube_many_threads")
-GPU = {entry: impl("hogbom", entry, "gpu") for entry in ENTRIES}
+#: The GPU entries with a pixel floor of 0: every plane they can clean in short
+#: launches runs on the GPU.
+GPU = {entry: impl("hogbom", entry, "gpu", gpu_min_size=0) for entry in ENTRIES}
 REFERENCE = {entry: impl("hogbom", entry, "ref") for entry in ENTRIES}
 
 
@@ -101,13 +105,13 @@ def device():
 
 @pytest.fixture
 def gpu(device, monkeypatch):
-    """Every plane on the GPU; the list of the entries of the calls it ran."""
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, "0")
+    """The list of the entries of the calls that the GPU ran (``GPU``'s
+    entries put every plane on it)."""
     runs, run = [], hogbom._run
 
-    def counted(call, stats=None):
+    def counted(call, stats=None, limit=None):
         runs.append(call.entry)
-        return run(call, stats)
+        return run(call, stats, limit)
 
     monkeypatch.setattr(hogbom, "_run", counted)
     return runs
@@ -407,6 +411,40 @@ def test_misaligned_arrays_run_on_the_gpu(gpu, entry):
     _assert_same(expected, (result, residual, model))
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_each_unaligned_array_runs_on_the_gpu(gpu, entry, dtype, unaligned_array):
+    """Each array of a masked call (the residual, PSF and model cubes, the
+    thresholds and the budgets; the mask, a bool, cannot be misaligned) at
+    every offset below its dtype's alignment, one array at a time, as Dask
+    hands a worker its frames: the GPU runs the call and gives the
+    reference's bits, and the bytes around the array (0xA5) are untouched."""
+    case = _case(40, 44, dtype, planes=(1, 2, 1), niter=30, seed=66)
+    assert case["kwargs"]["mask_cube"] is not None
+    expected = _run(REFERENCE[entry], case)
+    arrays = {
+        "residual_cube": case["residual"],
+        "psf_cube": case["psf"],
+        "model_cube": case["model"],
+        "threshold_per_cycle": case["kwargs"]["threshold_per_cycle"],
+        "max_iter_per_cycle_updated": case["kwargs"]["max_iter_per_cycle_updated"],
+    }
+    for name, value in arrays.items():
+        for offset in range(1, value.dtype.alignment):
+            trial = {k: v.copy() for k, v in arrays.items()}
+            trial[name] = unaligned_array(value, offset)
+            assert not trial[name].flags.aligned
+            runs = len(gpu)
+            result = GPU[entry](**(case["kwargs"] | trial))
+            assert len(gpu) == runs + 1, (name, offset)
+            _assert_same(
+                expected, (result, trial["residual_cube"], trial["model_cube"])
+            )
+            backing = trial[name].base
+            assert backing[:offset] == bytearray([0xA5]) * offset, (name, offset)
+            assert backing[-1] == 0xA5, (name, offset)
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -435,12 +473,16 @@ def test_converted_arguments_run_on_the_gpu(gpu, changes):
 
 
 # ---------------------------------------------------------------- paths
-def _trace(monkeypatch, tmp_path):
-    """The hooked entries with hogbom=gpu and a trace into tmp_path, and a
-    function that returns the records of the traced calls."""
-    monkeypatch.setenv(ENV, "hogbom=gpu")
-    monkeypatch.setenv(TRACE_ENV, str(tmp_path))
-    wrappers = {entry: dispatch("hogbom", REFERENCE[entry]) for entry in ENTRIES}
+def _trace(tmp_path):
+    """``traced(entry, floor=None)``, the entry that ``resolve`` gives for
+    hogbom=gpu with that ``gpu_min_size`` (None: the default) and a trace into
+    tmp_path, and a function that returns the records of the traced calls."""
+
+    def traced(entry, floor=None):
+        value = {"selection": "hogbom=gpu", "trace": str(tmp_path)}
+        if floor is not None:
+            value["gpu_min_size"] = {"hogbom": floor}
+        return resolve(value, "hogbom", entry)
 
     def records():
         (path,) = tmp_path.glob(f"kernels-{socket.gethostname()}-*.jsonl")
@@ -448,7 +490,7 @@ def _trace(monkeypatch, tmp_path):
         assert {r["impl"] for r in records} == {"gpu"}
         return records
 
-    return wrappers, records
+    return traced, records
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -456,37 +498,34 @@ def _trace(monkeypatch, tmp_path):
 def test_declined_calls_are_the_reference(monkeypatch, entry, name):
     """Calls that the reference rejects, or that share memory: its outcome
     (result or exception, and every array's bytes), and the GPU does not run."""
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, "0")
     monkeypatch.setattr(hogbom, "_run", None)  # the GPU must not run
     make = DECLINED[name]
     _same_outcome(_outcome(REFERENCE[entry], make), _outcome(GPU[entry], make))
 
 
-def test_the_trace_names_each_calls_path(device, monkeypatch, tmp_path):
+def test_the_trace_names_each_calls_path(device, tmp_path):
     """The paths, and the GPU call's first-use and device times and versions;
     the floor counts the pixels a plane searches, those of its mask."""
-    wrappers, records = _trace(monkeypatch, tmp_path)
+    traced, records = _trace(tmp_path)
     small = _case(40, 44, np.float64, planes=(1, 1, 2), niter=30, seed=62)
     searched = int(np.count_nonzero(small["kwargs"]["mask_cube"][0, 0, 0]))
     assert searched < 40 * 44
-    monkeypatch.delenv(hogbom.MIN_PIXELS_ENV, raising=False)  # on the CPU
     expected = _run(REFERENCE["clean_cube"], small)
-    _assert_same(expected, _run(wrappers["clean_cube"], small))
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, str(searched + 1))  # on the CPU
-    _assert_same(expected, _run(wrappers["clean_cube"], small))
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, str(searched))  # at the floor: on the GPU
-    _assert_same(expected, _run(wrappers["clean_cube"], small))
+    _assert_same(expected, _run(traced("clean_cube"), small))  # the default: on the CPU
+    _assert_same(
+        expected, _run(traced("clean_cube", searched + 1), small)
+    )  # on the CPU
+    at_floor = traced("clean_cube", searched)
+    _assert_same(expected, _run(at_floor, small))  # at the floor: on the GPU
     subclass = small | {"residual": small["residual"].view(np.memmap)}  # on the CPU
-    _assert_same(expected, _run(wrappers["clean_cube"], subclass))
+    _assert_same(expected, _run(at_floor, subclass))
     gain = small | {
         "kwargs": small["kwargs"] | {"gain": np.float128(0.1)}
     }  # on the CPU
-    _assert_same(
-        _run(REFERENCE["clean_cube"], gain), _run(wrappers["clean_cube"], gain)
-    )
+    _assert_same(_run(REFERENCE["clean_cube"], gain), _run(at_floor, gain))
     args, kwargs = DECLINED["float32 psf, float64 residual"]()
     with pytest.raises(RuntimeError, match="psf_cube has wrong dtype"):
-        wrappers["clean_cube_many_threads"](*args, **kwargs)
+        traced("clean_cube_many_threads", searched)(*args, **kwargs)
     traced = records()
     assert [(r["entry"], r["path"], r["error"]) for r in traced] == [
         ("clean_cube", "routed", None),
@@ -500,14 +539,6 @@ def test_the_trace_names_each_calls_path(device, monkeypatch, tmp_path):
     assert record["init_s"] >= 0 and record["device_s"] > 0
     assert record["versions"] == json.loads(json.dumps(device.versions))
     assert not any("device_s" in r for r in traced[:2] + traced[3:])
-
-
-def test_the_pixel_floor_is_validated(monkeypatch):
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, "4GiB")
-    with pytest.raises(ValueError, match="ASTROVIPER_KERNELS_GPU_MIN_PIXELS='4GiB'"):
-        GPU["clean_cube"](**_arguments())
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, " 288 ")
-    assert hogbom.min_pixels() == 288
 
 
 def test_the_floor_counts_what_the_planes_with_a_budget_search():
@@ -529,6 +560,252 @@ def test_the_floor_counts_what_the_planes_with_a_budget_search():
     assert on_gpu == [True, True, False]
     call = hogbom._bind("clean_cube", arrays, kwargs | {"mask_cube": np.array([])})
     assert hogbom._searched(call, 10**9) == 26 * 30  # the clean box
+
+
+# ---------------------------------------------------------------- options of a call
+def _counting(monkeypatch):
+    """The entries of the calls that the GPU runs (``hogbom._run`` spied)."""
+    runs, run = [], hogbom._run
+
+    def counted(call, stats=None, limit=None):
+        runs.append(call.entry)
+        return run(call, stats, limit)
+
+    monkeypatch.setattr(hogbom, "_run", counted)
+    return runs
+
+
+def test_the_options_of_bind_are_validated():
+    for entry in ENTRIES:
+        assert hogbom.bind(entry) is getattr(hogbom, entry)
+    with pytest.raises(ValueError, match="'clean' is not an entry of"):
+        hogbom.bind("clean")
+    for options, error, message in [
+        (
+            {"gpu_min_size": -1},
+            ValueError,
+            "gpu_min_size=-1: expected an integer >= 0",
+        ),
+        (
+            {"gpu_min_size": "0"},
+            TypeError,
+            "gpu_min_size='0': expected an integer >= 0, not str",
+        ),
+        (
+            {"gpu_memory_limit": -1},
+            ValueError,
+            "gpu_memory_limit=-1: expected a byte count > 0",
+        ),
+        ({"gpu_memory_limit": "4GiB"}, ValueError, "gpu_memory_limit='4GiB': expected"),
+        (
+            {"gpu_memory_limit": True},
+            TypeError,
+            "gpu_memory_limit must be None, an int or a str, not bool",
+        ),
+    ]:
+        with pytest.raises(error, match=re.escape(message)):
+            hogbom.bind("clean_cube", **options)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_gpu_min_size_sets_the_floor_of_a_call(device, monkeypatch, entry):
+    """``impl(..., "gpu", gpu_min_size=n)`` and ``kernels["gpu_min_size"]``:
+    a floor above the pixels the planes search runs the call on the CPU, one
+    at them or 0 on the GPU, whatever the module's default (which runs these
+    planes on the CPU); the results are the reference's."""
+    runs = _counting(monkeypatch)
+    case = _case(40, 44, np.float64, planes=(1, 1, 2), niter=30, seed=62)
+    searched = int(np.count_nonzero(case["kwargs"]["mask_cube"][0, 0, 0]))
+    expected = _run(REFERENCE[entry], case)
+    floors = [(None, False), (searched + 1, False), (searched, True), (0, True)]
+    for floor, on_gpu in floors:
+        options = {} if floor is None else {"gpu_min_size": floor}
+        count = len(runs)
+        _assert_same(expected, _run(impl("hogbom", entry, "gpu", **options), case))
+        assert len(runs) == count + on_gpu, floor
+    value = {"selection": "fast,hogbom=gpu", "gpu_min_size": {"hogbom": 0}}
+    count = len(runs)
+    _assert_same(expected, _run(resolve(value, "hogbom", entry), case))
+    assert len(runs) == count + 1
+
+
+def test_the_call_limit_caps_what_the_pool_may_hold(device):
+    """``Device.available(limit)``: the smaller of the pool's own limit and
+    the call's, which is only read; a percentage is at least one byte."""
+    pool = device.pool
+    pool_limit = pool.get_limit()
+    _, total = device.cp.cuda.runtime.memGetInfo()
+    assert device.available()[1] == (pool_limit or None)
+    assert device.available(("bytes", 4096))[1] == 4096
+    assert device.available(("bytes", total))[1] == min(pool_limit or total, total)
+    half = int(0.5 * total)
+    assert device.available(("fraction", 0.5))[1] == min(pool_limit or half, half)
+    available, cap = device.available(("bytes", 1))
+    assert cap == 1 and available == max(0, 1 - pool.used_bytes())
+    assert device.available(("fraction", 1e-15))[1] == 1
+    assert pool.get_limit() == pool_limit
+
+
+class _StubPool:
+    def __init__(self, limit, used=0, free=0):
+        self.limit, self.used, self.free = limit, used, free
+
+    def get_limit(self):
+        return self.limit
+
+    def used_bytes(self):
+        return self.used
+
+    def free_bytes(self):
+        return self.free
+
+
+def _stub_device(pool_limit, used=0, free=24 * 2**30, total=24 * 2**30):
+    """A stand-in for ``Device`` with ``available`` alone: a device of
+    ``total`` bytes, ``free`` of them free, and a pool (no GPU needed)."""
+    stub = type("StubDevice", (), {"available": _runtime.Device.available})()
+    runtime = type("Runtime", (), {"memGetInfo": staticmethod(lambda: (free, total))})
+    stub.cp = type("CuPy", (), {"cuda": type("Cuda", (), {"runtime": runtime})})
+    stub.pool = _StubPool(pool_limit, used)
+    return stub
+
+
+@pytest.mark.parametrize("pool_limit", [0, 6 * 2**30], ids=["no pool limit", "6 GiB"])
+def test_a_percentage_below_one_byte_is_the_strictest_limit(pool_limit):
+    """A ``gpu_memory_limit`` percentage whose bytes round down to 0 caps the
+    call at one byte, never lifts the cap (``None`` alone means no limit),
+    and keeps the pool's own limit in the decision."""
+    device = _stub_device(pool_limit)
+    total = 24 * 2**30
+    limit = _switch.memory_limit("0.000000001%", "gpu_memory_limit")
+    assert limit[0] == "fraction" and int(limit[1] * total) == 0
+    assert device.available(limit) == (1, 1)
+    assert device.available(("fraction", 0.01)) == (int(0.01 * total),) * 2
+    assert device.available(None) == (
+        (total, None) if pool_limit == 0 else (pool_limit, pool_limit)
+    )
+    assert _runtime.limit_text(None).startswith("no limit set by gpu_memory_limit")
+    assert _runtime.limit_text(1).startswith("a limit of 1 bytes")
+
+
+def _reported(monkeypatch):
+    """The paths ``hogbom=gpu`` reports, as (path, fields) in call order."""
+    reported = []
+    monkeypatch.setattr(
+        hogbom, "report_path", lambda kernel, path, **f: reported.append((path, f))
+    )
+    return reported
+
+
+def test_gpu_memory_limit_caps_a_call(device, monkeypatch, caplog):
+    """A call whose device buffers do not fit in its ``gpu_memory_limit`` runs
+    on the CPU (``hogbom=fast``, the reference's bits), decided before the GPU
+    writes anything, with path ``routed`` and the reason, logged once: 1 MiB,
+    as a byte count and as a percentage of the device's memory, holds the call
+    of 32 x 32 planes but not that of 256 x 256 planes. Without the option it
+    runs on the GPU; the pool's own limit never changes."""
+    monkeypatch.setattr(hogbom, "_warned_fit", False, raising=False)
+    reported, runs = _reported(monkeypatch), _counting(monkeypatch)
+    pool_limit = device.pool.get_limit()
+    _, total = device.cp.cuda.runtime.memGetInfo()
+    small = _case(32, 32, np.float64, planes=(1, 1, 2), niter=20, seed=63)
+    large = _case(256, 256, np.float64, planes=(1, 1, 2), niter=20, seed=63)
+    limited = [
+        hogbom.bind("clean_cube", gpu_min_size=0, gpu_memory_limit=2**20),
+        hogbom.bind(
+            "clean_cube", gpu_min_size=0, gpu_memory_limit=f"{100 * 2**20 / total:.6f}%"
+        ),
+        resolve(
+            {
+                "selection": "hogbom=gpu",
+                "gpu_min_size": {"hogbom": 0},
+                "gpu_memory_limit": 2**20,
+            },
+            "hogbom",
+            "clean_cube",
+        ),
+    ]
+    expected = {"small": _run(REFERENCE["clean_cube"], small)}
+    expected["large"] = _run(REFERENCE["clean_cube"], large)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for bound in limited:
+            count = len(runs)
+            _assert_same(expected["small"], _run(bound, small))
+            assert reported[-1][0] == "gpu"
+            _assert_same(expected["large"], _run(bound, large))
+            path, fields = reported[-1]
+            assert path == "routed", reported
+            assert fields["reason"].startswith("hogbom=gpu: the call needs ")
+            assert (
+                "the smaller of gpu_memory_limit and CuPy's pool limit"
+                in (fields["reason"])
+            )
+            assert len(runs) == count + 2  # both tried the GPU's fit
+            assert device.pool.get_limit() == pool_limit
+    logged = [r for r in caplog.records if "the CPU runs such calls" in r.getMessage()]
+    assert len(logged) == 1
+    unlimited = impl("hogbom", "clean_cube", "gpu", gpu_min_size=0)
+    _assert_same(expected["large"], _run(unlimited, large))
+    assert reported[-1][0] == "gpu" and device.pool.get_limit() == pool_limit
+
+
+def _out_of_memory(cp):
+    """CuPy's ``OutOfMemoryError`` of an allocation."""
+    for args in ((512, 0, 0), (512, 0)):
+        try:
+            return cp.cuda.memory.OutOfMemoryError(*args)
+        except TypeError:
+            continue
+    pytest.skip("cannot make CuPy's OutOfMemoryError")
+
+
+def test_buffers_that_the_free_device_memory_does_not_hold_run_on_the_cpu(
+    device, monkeypatch
+):
+    """An allocation that runs out of device memory after the fit check (CuPy's
+    ``OutOfMemoryError`` at a buffer) is a call that does not fit: the kept
+    cuFFT plans are dropped and the buffers tried again, and when that fails
+    too ``hogbom=fast`` runs the call (path ``routed``), which the GPU has not
+    changed: the reference's bits."""
+    reported = _reported(monkeypatch)
+    case = _case(32, 32, np.float64, planes=(1, 1, 2), niter=20, seed=64)
+    expected = _run(REFERENCE["clean_cube"], case)
+    plans = collections.OrderedDict(kept=None)  # one kept cuFFT plan, to drop
+    monkeypatch.setattr(fft, "_plans", plans)
+    cp, attempts = device.cp, []
+
+    def failing(*args, **kwargs):
+        attempts.append(args)
+        raise _out_of_memory(cp)
+
+    monkeypatch.setattr(cp, "empty", failing)
+    actual = _run(GPU["clean_cube"], case)
+    monkeypatch.undo()
+    _assert_same(expected, actual)
+    assert len(attempts) == 2 and not plans  # before and after dropping the plan
+    path, fields = reported[-1]
+    assert path == "routed" and "hogbom=gpu: the call needs" in fields["reason"]
+
+
+def test_the_prewarm_takes_a_kernels_value(device, capsys):
+    """``prewarm(kernels)`` and ``--kernels``: the GPU kernels the value
+    selects (all of them when it selects none), within its
+    ``gpu_memory_limit``; an invalid value fails it."""
+    assert prewarm.prewarm({"selection": "hogbom=gpu"})["kernels"] == ["hogbom"]
+    # asp's host module; dft's CuPy; dft_image's CuPy and fast imager
+    asp = ["asp"] if prewarm.MODULES["asp"].available() else []
+    dft = ["dft"] if prewarm.MODULES["dft"].available() else []
+    dft += ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
+    assert prewarm.prewarm("ref")["kernels"] == ["hogbom", "fft", *asp, "grid", *dft]
+    with pytest.raises(RuntimeError, match="hogbom=gpu: the call needs"):
+        prewarm.prewarm({"selection": "hogbom=gpu", "gpu_memory_limit": 4096})
+    assert prewarm.main(["--kernels", "asp=ref1"]) == 1
+    assert capsys.readouterr().err.startswith(
+        "GPU prewarm failed: kernels='asp=ref1', token 'asp=ref1': 'asp' has no "
+    )
+    assert prewarm.main(["--kernels", '{"selection": "hogbom=gpu"}']) == 0
+    out = capsys.readouterr().out.splitlines()[-1]
+    assert json.loads(out)["kernels"] == ["hogbom"]
 
 
 @pytest.mark.parametrize(
@@ -589,7 +866,6 @@ def test_a_forced_abort_raises_and_the_next_call_is_right(gpu, device, monkeypat
         case["model"], model, 1
     )
     monkeypatch.undo()
-    monkeypatch.setenv(hogbom.MIN_PIXELS_ENV, "0")
     _assert_same(expected, _run(GPU["clean_cube"], case))
 
 
@@ -612,50 +888,6 @@ def test_a_failing_launch_raises_and_the_next_call_is_right(gpu, device, monkeyp
     _check(gpu, "clean_cube_many_threads", case, threads=(1,))
 
 
-LIMITED = """
-import json, numpy as np
-from astroviper._kernels.gpu import hogbom
-from tests.unit.kernels.test_hogbom_fast import _case, _run, _bits
-
-out = {}
-for n in (32, 256):
-    case = _case(n, n, np.float64, planes=(1, 1, 2), niter=20, seed=63)
-    reference = _run(hogbom.impl("hogbom", "clean_cube", "ref"), case)
-    residual, model = case["residual"].copy(), case["model"].copy()
-    try:
-        hogbom.clean_cube(residual, case["psf"], model, **case["kwargs"])
-        out[n] = all(np.array_equal(_bits(a), _bits(b)) for a, b in zip(reference[1:], (residual, model)))
-    except (RuntimeError, ValueError) as e:
-        unchanged = np.array_equal(_bits(residual), _bits(case["residual"])) and not model.any()
-        out[n] = f"{type(e).__name__}: {e}" + ("" if unchanged else " (arrays written)")
-print("RESULT", json.dumps(out))
-"""
-
-
-@pytest.mark.parametrize("limit", ["1048576", " 50%", "4GiB", "-1", "101%", "", "50% "])
-def test_the_memory_limit_is_validated_and_kept(device, run_python, limit):
-    """A byte count or a percentage; anything else raises ValueError at the
-    first GPU call. 1 MiB holds the call of 32 x 32 planes but not that of
-    256 x 256 planes, which raises RuntimeError having written nothing."""
-    out = run_python(
-        "-c",
-        LIMITED,
-        CUPY_GPU_MEMORY_LIMIT=limit,
-        ASTROVIPER_KERNELS_GPU_MIN_PIXELS="0",
-        PYTHONPATH=PYTHONPATH,
-    )
-    result = json.loads(out.rpartition("RESULT ")[2])
-    assert not any("(arrays written)" in str(v) for v in result.values()), result
-    if limit in ("4GiB", "-1", "101%", "", "50% "):
-        message = f"ValueError: CUPY_GPU_MEMORY_LIMIT={limit!r}: expected a byte count"
-        assert result["32"].startswith(message) and result["256"].startswith(message)
-    elif limit == "1048576":
-        assert result["32"] is True
-        assert result["256"].startswith("RuntimeError: hogbom=gpu: the call needs")
-    else:
-        assert result == {"32": True, "256": True}
-
-
 EVICTS = """
 import json, numpy as np
 from astroviper._kernels.gpu import _runtime, fft, hogbom
@@ -664,7 +896,7 @@ from tests.unit.kernels.test_hogbom_fast import _case, _run, _bits
 device = _runtime.require_device()
 # cuFFT 12 gives the plans of the first two a work area, not those of the primes.
 for shape in ((500, 500), (1000, 1000), (199, 211), (181, 191)):
-    fft.ifft_uv_to_lm(np.ones(shape, np.complex128), fft_backend="scipy")
+    fft.bind("ifft_uv_to_lm", gpu_min_size=0)(np.ones(shape, np.complex128), fft_backend="scipy")
 kept = device.pool.used_bytes()  # the work areas of the kept cuFFT plans
 areas = sum(p.work_area.mem.size for p in fft._plans.values() if p.work_area is not None)
 case = _case(64, 64, np.float64, planes=(1, 1, 2), niter=20, seed=65)
@@ -676,11 +908,11 @@ needed = stats["device_bytes"]
 # Fits once the plans are dropped, not beside them.
 device.pool.set_limit(size=needed + kept // 2)
 runs, run = [], hogbom._run
-hogbom._run = lambda call, stats=None: runs.append(call.entry) or run(call, stats)
+hogbom._run = lambda call, *args: runs.append(call.entry) or run(call, *args)
 out = {"kept": kept, "areas": areas, "needed": needed, "plans": len(fft._plans)}
 residual, model = case["residual"].copy(), case["model"].copy()
 try:
-    hogbom.clean_cube(residual, case["psf"], model, **case["kwargs"])
+    hogbom.bind("clean_cube", gpu_min_size=0)(residual, case["psf"], model, **case["kwargs"])
     out["same"] = all(
         np.array_equal(_bits(a), _bits(b)) for a, b in zip(reference[1:], (residual, model))
     )
@@ -695,13 +927,7 @@ def test_a_call_that_fits_once_the_fft_plans_are_dropped_runs(device, run_python
     """The cuFFT plans that ``fft=gpu`` keeps (their work areas: device memory
     of the pool) give way to a Hogbom call that would not fit beside them,
     which then runs on the GPU and gives the reference's results."""
-    out = run_python(
-        "-c",
-        EVICTS,
-        ASTROVIPER_KERNELS_GPU_MIN_PIXELS="0",
-        ASTROVIPER_KERNELS_GPU_FFT_MIN_PIXELS="0",
-        PYTHONPATH=PYTHONPATH,
-    )
+    out = run_python("-c", EVICTS, PYTHONPATH=PYTHONPATH)
     result = json.loads(out.rpartition("RESULT ")[2])
     if result["areas"] == 0:
         pytest.skip("this cuFFT gives the plans of these planes no work area")
@@ -713,7 +939,7 @@ def test_a_call_that_fits_once_the_fft_plans_are_dropped_runs(device, run_python
 
 
 WITHOUT_DEVICE = """
-import json, os, numpy as np
+import json, numpy as np
 from astroviper._kernels.gpu import hogbom
 from tests.unit.kernels.test_hogbom_fast import _case, _run, _bits
 
@@ -721,10 +947,10 @@ case = _case(40, 44, np.float64, planes=(1, 1, 2), niter=20, seed=64)
 reference = _run(hogbom.impl("hogbom", "clean_cube", "ref"), case)
 routed = _run(hogbom.clean_cube, case)  # below the floor: on the CPU
 out = {"routed": all(np.array_equal(_bits(a), _bits(b)) for a, b in zip(reference[1:], routed[1:]))}
-os.environ[hogbom.MIN_PIXELS_ENV] = "0"
+on_gpu = hogbom.bind("clean_cube", gpu_min_size=0)
 residual = case["residual"].copy()
 try:
-    hogbom.clean_cube(residual, case["psf"], case["model"].copy(), **case["kwargs"])
+    on_gpu(residual, case["psf"], case["model"].copy(), **case["kwargs"])
 except RuntimeError as e:
     out["error"] = str(e)
 out["unchanged"] = bool(np.array_equal(_bits(residual), _bits(case["residual"])))
@@ -746,13 +972,13 @@ import json, os, signal, threading, numpy as np
 from astroviper._kernels.gpu import _runtime, hogbom
 from tests.unit.kernels.test_hogbom_fast import _case, _run, _bits
 
-os.environ[hogbom.MIN_PIXELS_ENV] = "0"
+on_gpu = hogbom.bind("clean_cube", gpu_min_size=0)
 case = _case(40, 44, np.float64, niter=10, seed=65)
 expected = _run(hogbom.impl("hogbom", "clean_cube", "ref"), case)
 
 
 def right():
-    run = _run(hogbom.clean_cube, case)
+    run = _run(on_gpu, case)
     return all(np.array_equal(_bits(a), _bits(b)) for a, b in zip(expected[1:], run[1:]))
 
 
@@ -801,30 +1027,35 @@ def test_a_process_forked_during_a_gpu_call_raises_at_its_first(device, run_pyth
 
 
 @pytest.mark.parametrize(
-    "variable, value, message",
+    "value, message",
     [
-        (hogbom.MIN_PIXELS_ENV, "abc", "ASTROVIPER_KERNELS_GPU_MIN_PIXELS='abc'"),
-        (_runtime.LIMIT_ENV, "4GiB", "CUPY_GPU_MEMORY_LIMIT='4GiB'"),
-        (None, None, "CuPy is not available"),
+        (
+            {"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": -1}},
+            "kernels['gpu_min_size']['hogbom']=-1: expected an integer >= 0",
+        ),
+        (
+            {"selection": "hogbom=gpu", "gpu_memory_limit": "4GiB"},
+            "kernels['gpu_memory_limit']='4GiB': expected a byte count",
+        ),
+        ("hogbom=gpu", "kernels: hogbom=gpu: CuPy is not available"),
     ],
 )
-def test_the_check_and_the_prewarm_validate_the_gpu_environment(
-    monkeypatch, capsys, variable, value, message
+def test_the_check_and_the_prewarm_validate_the_value_and_cupy(
+    monkeypatch, capsys, value, message
 ):
     """``--check`` (which touches no device) and the prewarm fail, naming the
     cause, on an invalid floor or memory limit and without CuPy."""
-    monkeypatch.setenv(ENV, "hogbom=gpu")
-    if variable is None:
+    if value == "hogbom=gpu":
         find_spec = importlib.util.find_spec
         monkeypatch.setattr(
             importlib.util,
             "find_spec",
             lambda name, *args: None if name == "cupy" else find_spec(name, *args),
         )
-    else:
-        monkeypatch.setenv(variable, value)
-    assert check_main(["--check"]) == 1 and prewarm.main([]) == 1
-    prefixes = ("ASTROVIPER_KERNELS check failed: ", "GPU prewarm failed: ")
+    text = value if isinstance(value, str) else json.dumps(value)
+    assert check_main(["--check", text]) == 1
+    assert prewarm.main(["--kernels", text]) == 1
+    prefixes = ("kernels check failed: ", "GPU prewarm failed: ")
     lines = capsys.readouterr().err.splitlines()
     errors = [line for line in lines if line.startswith(prefixes)]
     assert len(errors) == 2 and all(map(str.startswith, errors, prefixes))
@@ -837,7 +1068,6 @@ def test_the_check_and_the_prewarm_need_nvrtc_and_the_cuda_headers(monkeypatch, 
     environment that sees CuPy through a .pth file, without CUDA_PATH), CuPy
     could compile no kernel: ``--check`` and the prewarm fail at once."""
     pathfinder = pytest.importorskip("cuda.pathfinder")
-    monkeypatch.setenv(ENV, "hogbom=gpu")
 
     def no_library(name):
         raise pathfinder.DynamicLibNotFoundError(f"no {name}")
@@ -848,15 +1078,23 @@ def test_the_check_and_the_prewarm_need_nvrtc_and_the_cuda_headers(monkeypatch, 
     ]:
         with monkeypatch.context() as patched:
             patched.setattr(pathfinder, name, patch)
-            assert check_main(["--check"]) == 1 and prewarm.main([]) == 1
+            assert check_main(["--check", "hogbom=gpu"]) == 1
+            assert prewarm.main(["--kernels", "hogbom=gpu"]) == 1
         lines = capsys.readouterr().err.splitlines()
         message = "CuPy cannot find NVRTC and the CUDA headers"
         assert len([line for line in lines if message in line]) == 2, lines
 
 
 def test_the_dask_preload_hook_prewarms(device):
-    prewarm.dask_setup(None)  # the worker it is given is not used
+    """Dask calls the click command's callback with the worker and the
+    options its preload argv gives (``--kernels``)."""
+    context = prewarm.dask_setup.make_context(
+        "dask_setup", ["--kernels", "hogbom=gpu"], allow_extra_args=False
+    )
+    assert context.params == {"kernels": "hogbom=gpu"}
+    prewarm.dask_setup.callback(None, **context.params)  # the worker is not used
     assert ("hogbom_exact", hogbom._CHUNK_KERNELS, True) in device._modules
+    prewarm.dask_setup.callback(None, kernels=None)
 
 
 def test_a_missing_kernel_source_raises_runtime_error(device):
@@ -919,9 +1157,7 @@ print("RESULT", json.dumps({"inputs": sum(a.nbytes for a in arrays), "growth": s
 def test_host_memory_stays_within_the_inputs(device, run_python):
     """The planes go to and from the caller's arrays without host copies: the
     peak resident set of a call grows by less than 10 % of its inputs."""
-    out = run_python(
-        "-c", MEMORY, ASTROVIPER_KERNELS_GPU_MIN_PIXELS="0", PYTHONPATH=PYTHONPATH
-    )
+    out = run_python("-c", MEMORY, PYTHONPATH=PYTHONPATH)
     result = json.loads(out.rpartition("RESULT ")[2])
     assert result["growth"] <= 0.1 * result["inputs"], result
 

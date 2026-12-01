@@ -154,7 +154,7 @@ def test_each_decline_has_its_reason_and_the_reference_does_what_its_label_says(
     assert d.reason in cases.REASONS and d.label in cases.LABELS
     assert call.reason() == d.reason
     function = getattr(reference, call.entry)
-    if d.label == cases.CRASHES:  # n_m = 0: SIGFPE in the reference, never run here
+    if d.label == cases.CRASHES:  # none since main's #479 (n_m = 0 runs): never run
         assert d.reason == cases.EMPTY and call.values["image"].shape[4] == 0
     elif d.label == cases.RAISES:
         error, message = d.error
@@ -169,7 +169,7 @@ def test_each_decline_has_its_reason_and_the_reference_does_what_its_label_says(
     else:  # it runs: outside the domain, or with an output aliasing an argument
         before = call.values["normalization"].copy()
         _run(call, function)
-        if d.reason == cases.EMPTY:  # n_l = 0: the normalization alone is written
+        if d.reason == cases.EMPTY:  # n_l or n_m = 0: the normalization alone
             assert not same_bits(call.values["normalization"], before)
 
 

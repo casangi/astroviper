@@ -14,15 +14,15 @@ GPU's CPU routes run it: ``_image_part(rows=(0, n_l),
 write_normalization=True, engine="I")``, since ``bind(entry)`` takes engine
 XA on folding grids, and ``dft_image=gpu`` writes IR's bytes), then
 starts a ``LocalCluster`` of 2 workers x 2 threads, threads (in the driver's
-process) or processes (spawned). :func:`rebind_shim`, run in every worker by
-``client.run`` with the trace directory and the options as its arguments,
-makes the shim's two entries ``dft_image=gpu`` there (``bind(entry,
-gpu_min_size=0)``), each call traced (``_switch._call_traced``): no
-environment variable is read or set and no cluster starts under one
-(INTEGRATION_DFT_IMAGE_PARAMS 2.4 rule 5; the kernels parameter replaces the
-helper at R2). Each worker then runs, as tasks, one at a time (the device
-serves one call at a time; a concurrent call would route ``device_busy``,
-test 12 of the unit file):
+process) or processes (spawned). The workers' selection is a ``kernels``
+value, ``{"selection": "dft_image=gpu", "gpu_min_size": {"dft_image": 0},
+"trace": <the trace directory>}``, which the driver gets with its command
+line and hands to every task as an argument (the processing functions'
+``kernels`` parameter, or ``resolve`` for a shipped call): no environment
+variable is read or set, no cluster starts under one and no worker's entry
+is rebound (INTEGRATION_DFT_IMAGE_PARAMS 2.4 rule 5). Each worker runs, as
+tasks, one at a time (the device serves one call at a time; a concurrent
+call would route ``device_busy``, test 12 of the unit file):
 
 * :func:`cube_products`: ``imaging_setup_single_field`` (the PSF by
   ``dft_image_uv_sampling``) and ``make_dft_undeconvolved_image_single_field``
@@ -35,13 +35,15 @@ test 12 of the unit file):
   arguments, whose arrays reach the task pickled (Dask's frames) and are
   pickled again there into buffers at odd addresses.
 
-Every trace line of the workers says ``"gpu"`` (no route, no decline, no
-error), and every product and shipped output is the driver's in-process IR,
-bit for bit (``dft_image=gpu`` writes IR's bytes, C1); the misaligned image
-and normalization of a shipped call are written in place. The tests skip
-without CuPy, a CUDA device or the built fast imager (GD §8; a driver that
-fails fails every test of its cluster, run once). Cap: 4 GiB (guarded, as
-the other kernel tests).
+Every ``dft_image`` trace line of the workers says ``"gpu"`` (no route, no
+decline, no error), and every other kernel's ``ref``; the shim's entries stay
+the extension's in every worker; every product and shipped output is the
+driver's in-process IR, bit for bit (``dft_image=gpu`` writes IR's bytes,
+C1); the misaligned image and normalization of a shipped call are written in
+place. The tests skip without CuPy, a CUDA device or the built fast imager
+(GD §8), and fail without the fast imager under ``--kernels-expect-fast``; a
+driver that fails fails every test of its cluster, run once. Cap: 4 GiB
+(guarded, as the other kernel tests).
 """
 
 import importlib
@@ -50,14 +52,16 @@ from pathlib import Path
 
 import pytest
 
+from tests.unit.kernels.conftest import OPTIONS
+
 SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
 MODULES = {
     "fast": "astroviper._kernels.fast.dft_image",
     "gpu": "astroviper._kernels.gpu.dft_image",
 }
-#: The GPU imager's bind options in the workers: every call on the GPU.
-OPTIONS = {"gpu_min_size": 0}
+#: The workers' ``kernels`` value without its trace: every call on the GPU.
+KERNELS = {"selection": "dft_image=gpu", "gpu_min_size": {"dft_image": 0}}
 CLUSTERS = ("threads", "spawn")
 _UNIT = "tests.unit.processing_functions.imaging"
 #: The cube fixture's field (``test_direct_fourier_transform.FIELDS``).
@@ -92,9 +96,8 @@ def rebind_shim(impl, options, trace_dir):
     ``cases.engine_i``: ``_image_part(rows=(0, n_l), write_normalization=True,
     engine="I")``), its path reported to the trace and the reference run
     for a call it declines), each call traced to ``trace_dir``; their
-    callers import them from the shim at call time. Returns the process
-    id."""
-    # params: kernels="dft_image=gpu" (and its options) at R2
+    callers import them from the shim at call time (the driver's in-process
+    IR, a test oracle, not a selection). Returns the process id."""
     import functools
     import importlib
     import os
@@ -184,9 +187,10 @@ def _products(img_xds, ps_xdt):
     }
 
 
-def cube_products(store):
+def cube_products(store, kernels=None):
     """``make_dft_undeconvolved_image_single_field`` after the imaging setup
-    (its PSF by the DFT) on the cube fixture ``store``, loaded here."""
+    (its PSF by the DFT) on the cube fixture ``store``, loaded here, with the
+    processing functions' ``kernels``."""
     import importlib
 
     from xradio.measurement_set import load_processing_set
@@ -210,29 +214,56 @@ def cube_products(store):
         fft_backend="scipy",
         gridding_kernel_params=unit.DFT,
         processing_function_threads=THREADS,
+        kernels=kernels,
     )
     img_xds, _ = make_dft_undeconvolved_image_single_field(
         ps_xdt,
         img_xds,
         ms_data_group_in_name="base",
         processing_function_threads=THREADS,
+        kernels=kernels,
     )
     return _products(img_xds, ps_xdt)
 
 
-def continuum_products(store):
+def continuum_products(store, kernels=None):
     """The first MT-MFS residual update (two Taylor terms, its residual by
     ``make_dft_undeconvolved_image_continuum_single_field``) on the
-    continuum fixture ``store``, loaded here, normalised as the append node
-    does (the unit file's ``_residual_update``)."""
+    continuum fixture ``store``, loaded here, with the processing functions'
+    ``kernels``, normalised as the append node does (the unit file's
+    ``_residual_update``, with ``kernels``)."""
     import importlib
 
     from xradio.measurement_set import load_processing_set
 
+    from astroviper.processing_functions.imaging.direct_fourier_transform import (
+        normalize_dft_image,
+    )
+    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+        residual_update_continuum_single_field,
+    )
+
     unit = importlib.import_module(f"{_UNIT}.test_continuum_dft")
     ps_xdt = load_processing_set(store)
     frequencies = next(iter(ps_xdt.values())).frequency.values
-    img_xds = unit._residual_update(ps_xdt, unit._image_params(frequencies), THREADS)
+    image_params = unit._image_params(frequencies)
+    img_xds, _ = residual_update_continuum_single_field(
+        ps_xdt,
+        unit._empty_image(image_params["frequency_coords"]),
+        image_params,
+        {"weighting": "natural"},
+        continuum_mode="mfs",
+        processing_set_data_group_name="base",
+        single_precision_image=False,
+        processing_function_threads=THREADS,
+        fft_backend="scipy",
+        is_first_cycle=True,
+        model_uv_xds=None,
+        gridding_kernel_params=unit.DFT,
+        kernels=kernels,
+    )
+    normalize_dft_image(img_xds, "residual", uv_sampling=False)
+    normalize_dft_image(img_xds, "residual", uv_sampling=True)
     return _products(img_xds, ps_xdt)
 
 
@@ -256,26 +287,26 @@ def repickled_at_odd_address(array):
     return pickle.loads(data, buffers=views)
 
 
-def shipped_call(entry, values, positional):
-    """One call of the shim's ``entry`` with ``values`` (by parameter name,
-    as the task received them; the first ``positional`` by position, the
-    rest by keyword), each array pickled again into a buffer at an odd
-    address: ``{"pid", "misaligned", "arrays", "image", "normalization"}``
-    (digests of the arrays the call wrote in place)."""
-    import importlib
+def shipped_call(entry, values, positional, kernels):
+    """One call of ``entry`` as ``kernels`` selects it (``resolve``, as a call
+    site does) with ``values`` (by parameter name, as the task received them;
+    the first ``positional`` by position, the rest by keyword), each array
+    pickled again into a buffer at an odd address: ``{"pid", "misaligned",
+    "arrays", "image", "normalization"}`` (digests of the arrays the call
+    wrote in place)."""
     import os
 
     import numpy as np
 
+    from astroviper._kernels import resolve
     from tests.unit.kernels import dft_image_cases as cases
 
     arrays = {k for k, v in values.items() if isinstance(v, np.ndarray)}
     moved = {
         k: repickled_at_odd_address(v) if k in arrays else v for k, v in values.items()
     }
-    shim = importlib.import_module(SHIM)
     with np.errstate(all="ignore"):
-        cases.Call(entry, moved, positional).run(getattr(shim, entry))
+        cases.Call(entry, moved, positional).run(resolve(kernels, "dft_image", entry))
     return {
         "pid": os.getpid(),
         "misaligned": sorted(
@@ -315,6 +346,7 @@ from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import test_dft_image_gpu_dask as helpers
 
 ARGS = json.loads(sys.argv[1])
+KERNELS = ARGS["kernels"]
 stores = helpers.simulate(Path(ARGS["work"]))
 out = {"driver": os.getpid()}
 # in this process: engine IR (the fast imager's _image_part(engine="I"), U-I2 (b))
@@ -343,10 +375,8 @@ try:
     out["nthreads"] = [info[w]["nthreads"] for w in workers]
     before = client.run(helpers.shim_entries)
     out["before"] = [before[w] for w in workers]
-    pids = client.run(helpers.rebind_shim, "gpu", ARGS["options"], ARGS["trace"])
+    pids = client.run(os.getpid)
     out["pids"] = [pids[w] for w in workers]
-    after = client.run(helpers.shim_entries)
-    out["after"] = [after[w] for w in workers]
     out["workers"] = []
     for worker in workers:
         def task(function, *args):
@@ -358,16 +388,15 @@ try:
         for name in helpers.SHIPPED:
             call = cases.case(name)
             shipped[name] = task(
-                helpers.shipped_call, call.entry, call.values, call.positional
+                helpers.shipped_call, call.entry, call.values, call.positional, KERNELS
             )
-        done = {p: task(helpers.PRODUCTS[p], stores[p]) for p in helpers.PRODUCTS}
+        done = {p: task(helpers.PRODUCTS[p], stores[p], KERNELS) for p in helpers.PRODUCTS}
         out["workers"].append({"products": done, "shipped": shipped})
+    after = client.run(helpers.shim_entries)  # no task rebinds an entry
+    out["after"] = [after[w] for w in workers]
 finally:
-    try:
-        client.run(helpers.restore_shim)
-    finally:
-        client.close()
-        cluster.close()
+    client.close()
+    cluster.close()
 print("RESULT", json.dumps(out))
 """
 
@@ -390,13 +419,13 @@ def device():
     fast imager, whose IR is the driver's oracle and which the GPU imager
     needs (P22): its package's import raises ``ModuleNotFoundError`` naming
     the extension (L9's ``f149eb43``); a fast imager that is built but does
-    not import (any other import error) fails."""
-    # params: fail instead of skip under --kernels-expect-fast
-    # (conftest.OPTIONS["expect_fast"]) at the merge
+    not import (any other import error) fails, and so does a build without it
+    under ``--kernels-expect-fast``."""
     try:
         importlib.import_module(MODULES["fast"])
     except ModuleNotFoundError as e:
-        if e.name not in (MODULES["fast"], f"{MODULES['fast']}._dft_image_fast_ext"):
+        names = (MODULES["fast"], f"{MODULES['fast']}._dft_image_fast_ext")
+        if e.name not in names or OPTIONS["expect_fast"]:
             raise
         pytest.skip("the fast DFT imager (_dft_image_fast_ext) is not built")
     from astroviper._kernels.gpu import _runtime
@@ -418,7 +447,7 @@ def outcome(request, device, run_python, tmp_path_factory):
             "dask": str(base / "dask"),
             "trace": str(base / "trace"),
             "trace_ir": str(base / "trace_ir"),
-            "options": OPTIONS,
+            "kernels": KERNELS | {"trace": str(base / "trace")},
         }
         done = run_python("-c", SCRIPT, json.dumps(args), check=False, timeout=900)
         if done.returncode != 0:  # kept: the other tests fail without a re-run
@@ -444,12 +473,21 @@ def test_two_workers_of_two_threads_start_with_the_references_entries(outcome):
         assert outcome["driver"] not in outcome["pids"]
     else:  # in the driver's process
         assert outcome["pids"] == [outcome["driver"]] * 2
-    assert outcome["before"] == [[True, True], [True, True]]  # nothing inherited
-    assert outcome["after"] == [[False, False], [False, False]]
+    # nothing inherited, and no entry rebound: the value travels with the tasks
+    assert outcome["before"] == outcome["after"] == [[True, True], [True, True]]
+
+
+def _imager_records(records):
+    """The ``dft_image`` records of ``records``, after checking that every
+    other record (a kernel the value's trace reaches) ran its kernel's
+    reference without an error."""
+    others = {(r["impl"], r["error"]) for r in records if r["kernel"] != "dft_image"}
+    assert others <= {("ref", None)}
+    return [r for r in records if r["kernel"] == "dft_image"]
 
 
 def test_every_worker_call_runs_on_the_gpu(outcome):
-    records = outcome["records"]
+    records = _imager_records(outcome["records"])
     lines = {(r["kernel"], r["impl"], r["path"], r["error"]) for r in records}
     assert lines == {("dft_image", "gpu", "gpu", None)}
     assert {r["pid"] for r in records} == set(outcome["pids"])

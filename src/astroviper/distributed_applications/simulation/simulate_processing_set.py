@@ -117,12 +117,14 @@ def simulate_processing_set(
     check_schema: bool = True,
     monitor_resources_seconds: float | None = None,
     report: str | None = None,
+    *,
+    kernels: str | dict | None = None,
 ) -> dict:
     """Simulate the visibilities of a sky of analytic components and write them as an MSv4 processing set.
 
     Builds the time/frequency axes and all MSv4 metadata, creates the empty
-    processing set on disk (one measurement set: one spectral window, one
-    polarization setup, one or more fields), maps the
+    MSv4 (one spectral window, one polarization setup, one or more fields) in
+    a new or existing processing set on disk, maps the
     ``simulate_processing_set`` node task over ``(time, frequency)`` chunks with
     GraphVIPER (each task computes uvw, beams, the visibility DFT and noise for
     its chunk and region-writes ``VISIBILITY``, ``UVW``, ``WEIGHT``, ``FLAG``),
@@ -132,6 +134,9 @@ def simulate_processing_set(
     ----------
     ps_store : str
         Output processing-set directory (conventionally ``<name>.ps.zarr``).
+        The MSv4 is added to an existing processing set, so calls with
+        different ``ms_name`` (by default, different spectral windows) write
+        into one processing set.
     antenna_xds : xr.Dataset
         MSv4 antenna dataset describing the array, e.g. from
         :func:`astroviper.utils.telescope_layout.read_telescope_layout`.  Its
@@ -306,7 +311,8 @@ def simulate_processing_set(
         Compressor for the output Zarr arrays; ``None`` selects
         ``Blosc(cname="lz4", clevel=5)``.
     overwrite : bool
-        Replace an existing ``ps_store``.
+        Replace an MSv4 of the same name in ``ps_store`` (its other MSv4s are
+        kept), or a ``ps_store`` that is not a processing set.
     compute_backend : {"dask", "mpi"}
         Execute the GraphVIPER graph with Dask (default) or with
         :func:`graphviper.graph_tools.processes_with_mpi`.
@@ -341,6 +347,26 @@ def simulate_processing_set(
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
         the results intact. ``None`` (default): no report.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``); not the gridding
+        convolution kernel. ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
+        runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -385,6 +411,9 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
+    from astroviper.processing_functions.imaging.config_check._common import (
+        check_kernels,
+    )
     from astroviper.processing_functions.simulation.antenna_beams import (
         dish_diameters_of_beam_models,
         resolve_beam_params,
@@ -536,6 +565,7 @@ def simulate_processing_set(
         beam_model_map,
         pointing_ra_dec,
     )
+    check_kernels(kernels)
     normalized_components = normalize_sky_components(
         all_components, n_time, n_frequency, direction_frame
     )
@@ -690,6 +720,7 @@ def simulate_processing_set(
         "direction_frame": direction_frame,
         "processing_function_threads": processing_function_threads,
         "implementation": implementation,
+        "kernels": kernels,
     }
     # dish diameters are resolved here once so the node tasks never fail late
     dish_diameters_of_beam_models(beam_models)
@@ -810,6 +841,7 @@ def simulate_processing_set(
             compute_backend=compute_backend,
             mpi_cluster_setup=mpi_cluster_setup,
             thread_info=thread_info,
+            kernels=kernels,
         )
     return result
 

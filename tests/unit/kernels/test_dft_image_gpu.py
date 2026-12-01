@@ -71,13 +71,13 @@ exceptions for every call that the shared predicate
   a call below the floor's shape bound runs IR without asking ``decide``; a
   call below it by its kept samples runs IR; a keyword that is not the
   reference's is declined, and the reference raises its ``TypeError``.
-* **Declines** (GD 5): each of the 56 calls of the decline corpus that the
-  reference survives (the 13 of its ``test_binding_validation`` among them)
-  is traced ``declined`` with the predicate's reason and gives the
-  reference's exception (type and message) or bytes, without a device claim
-  or ``_pack``; n_m = 0 (the reference dies of SIGFPE on it before main's
-  #479, the fix of #473) only in a fresh interpreter
-  with the reference replaced by a recorder.
+* **Declines** (GD 5): each of the 57 calls of the decline corpus (the 13
+  of the reference's ``test_binding_validation`` among them; n_m = 0 too,
+  which the reference runs since main's #479, the fix of #473, and which
+  killed it with SIGFPE before) is traced ``declined`` with the predicate's
+  reason and gives the reference's exception (type and message) or bytes,
+  without a device claim or ``_pack``; by default n_m = 0 routes below the
+  floor to IR, which declines it, and the reference runs it.
 * **Routes** (GD 6): the thread counts {1, 3, 0, -1, True, numpy 3} change
   no byte; the floors of the shape bound and of the terms and the fill rule
   at their boundaries +-1; ``fit`` by a tiny ``gpu_memory_limit`` (bytes and
@@ -155,6 +155,7 @@ from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import dft_image_twin as twin
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_dft_phasor as phasor_tests
+from tests.unit.kernels.conftest import OPTIONS
 
 CUDA = importlib.resources.files("astroviper._kernels.gpu").joinpath("cuda")
 REPO = Path(__file__).parents[3]
@@ -237,13 +238,14 @@ def _not_built(error):
 
 
 def _real_fast():
-    """The built fast imager, or None where it is not built (:func:`_not_built`)."""
-    # params: fail instead of None under --kernels-expect-fast
-    # (conftest.OPTIONS["expect_fast"]) at the merge
+    """The built fast imager, or None where it is not built (:func:`_not_built`);
+    under ``--kernels-expect-fast`` (``OPTIONS["expect_fast"]``) a build
+    without it raises the import's error, so that the ``fast`` fixture and C1
+    fail there instead of falling back or skipping."""
     try:
         return importlib.import_module(gpu._FAST)
     except ModuleNotFoundError as e:
-        if not _not_built(e):
+        if not _not_built(e) or OPTIONS["expect_fast"]:
             raise
         return None
 
@@ -302,13 +304,11 @@ def _built_fast():
     """The built fast imager, which C1 needs. A build without it (no fast
     kernels: ``dft_image=gpu`` cannot run there, P22) skips the test, as
     #461's tests skip a module that is not built (a ``ModuleNotFoundError``
-    naming it, :func:`_not_built`); any other import error fails it, and
-    ``test_binary_isa`` fails a build that lacks the module where fast
-    kernels are expected (the lane gate's ``ASTROVIPER_EXPECT_FAST_KERNELS``).
-    ``test_without_the_fast_imager_c1_skips_and_the_stand_in_runs`` checks the
-    skip."""
-    # params: fail instead of skip under --kernels-expect-fast
-    # (conftest.OPTIONS["expect_fast"]) at the merge
+    naming it, :func:`_not_built`); any other import error fails it, and so
+    does a build without it under ``--kernels-expect-fast`` (where
+    ``test_binary_isa`` fails it too). The fresh interpreters of
+    ``test_without_the_fast_imager_c1_skips_and_the_stand_in_runs`` check the
+    skip and the failure."""
     fast = _real_fast()
     if fast is None:
         pytest.skip(NOT_BUILT)
@@ -648,20 +648,29 @@ def test_the_kernels_pass_the_ptx_audit(arch):
     assert ptx_audit.violations(ptx, cvt=()) == []
 
 
+def _recorded(patch, device, recorded):
+    """Patch the device's ``module`` with ``recorded`` on the instance, which
+    the calls reach whatever an earlier test left there: a monkeypatch of a
+    method on the shared device instance (another module's test) leaves the
+    bound method as an instance attribute when it is undone, which a patch of
+    the class no longer reaches."""
+    patch.setattr(device, "module", recorded)
+
+
 @pytest.fixture(scope="module")
 def prewarm_instances(device):
     """Every ``(source, kernels, prelude)`` that ``prewarm_call()`` asks of
     the device (through the built fast imager, as a process prewarms)."""
     _built_fast()
     asked = []
-    module = type(device).module
+    module = type(device).module  # the class's: _recorded patches the instance
 
-    def recorded(self, name, name_expressions, *args, **kwargs):
+    def recorded(name, name_expressions, *args, **kwargs):
         asked.append((name, tuple(name_expressions), kwargs.get("prelude")))
-        return module(self, name, name_expressions, *args, **kwargs)
+        return module(device, name, name_expressions, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(type(device), "module", recorded)
+        _recorded(patch, device, recorded)
         gpu.prewarm_call()
     return asked
 
@@ -680,6 +689,28 @@ def test_every_prewarm_call_instance_passes_the_ptx_audit(prewarm_instances, arc
     assert set(names) <= set(_audited())
     ptx = ptx_audit.module_ptx("dft_image", tuple(names), arch, ptx_audit.DFT_PRELUDES)
     assert ptx_audit.violations(ptx, cvt=()) == []
+
+
+def test_the_prewarm_runs_on_the_gpu_within_its_limit_or_raises(device):
+    """``prewarm_call(limit)`` (``gpu/prewarm.py``'s ``dft_image`` branch,
+    with the prewarm's ``gpu_memory_limit``) raises ``RuntimeError`` when its
+    call would not run on the GPU (here: it does not fit within 4096 bytes),
+    as the prewarm of ``python -m astroviper._kernels.gpu.prewarm
+    --kernels`` does then; without a limit it runs on the GPU."""
+    _built_fast()
+    from astroviper._kernels.gpu import prewarm
+
+    message = (
+        "dft_image=gpu: the prewarm's dft_image call (complex64) did not run on "
+        "the GPU (fit)"
+    )
+    with pytest.raises(RuntimeError) as raised:
+        gpu.prewarm_call(limit=("bytes", 4096))
+    assert str(raised.value) == message
+    with pytest.raises(RuntimeError, match=re.escape(message)):
+        prewarm.prewarm({"selection": "dft_image=gpu", "gpu_memory_limit": 4096})
+    timings = prewarm.prewarm({"selection": "dft_image=gpu"})
+    assert timings["kernels"] == ["dft_image"]
 
 
 #: Calls of the memo's size (160 x 160 pixels, one band) of each image kind
@@ -721,15 +752,15 @@ def test_prewarm_compiled_the_kernels_of_a_memo_size_call(
     asked, runs = [], []
     module, prepare = type(device).module, gpu._Run.prepare
 
-    def recorded(self, source, expressions, *args, **kwargs):
+    def recorded(source, expressions, *args, **kwargs):
         asked.extend(expressions)
-        return module(self, source, expressions, *args, **kwargs)
+        return module(device, source, expressions, *args, **kwargs)
 
     def keep(self):
         runs.append(self)
         return prepare(self)
 
-    monkeypatch.setattr(type(device), "module", recorded)
+    _recorded(monkeypatch, device, recorded)
     monkeypatch.setattr(gpu._Run, "prepare", keep)
     call.run(gpu.bind(entry, gpu_min_size=0))
     (run,) = runs
@@ -954,7 +985,8 @@ def test_without_the_fast_imager_nothing_runs():
 #: as a build without it lacks it (``test_hogbom_fast``'s ``NotBuilt``):
 #: argv[1] the repository, argv[2] the source of :class:`TwinFast`, argv[3]
 #: :data:`FAST_SETUP`, argv[4] a scratch directory, argv[5:] pytest node ids
-#: of this file and the Dask file, run by ``pytest.main`` in the interpreter.
+#: of this file and the Dask file, run by ``pytest.main`` in the interpreter,
+#: and its options (``--kernels-expect-fast``), which :data:`FAST_SETUP` gets too.
 WITHOUT_FAST = r"""
 import importlib.abc
 import json
@@ -988,15 +1020,20 @@ code = pytest.main(
     ["-p", "no:cacheprovider", "-q", f"--basetemp={scratch}", "--rootdir", repository, *nodes],
     plugins=[outcomes],
 )
-sys.argv = [sys.argv[0], repository, twin_source]
+sys.argv = [sys.argv[0], repository, twin_source, *(a for a in nodes if a[:2] == "--")]
 namespace = {}
-exec(setup, namespace)
-result = {"code": int(code), "reports": outcomes.reports, "setup": namespace["FAST"]}
+try:
+    exec(setup, namespace)
+    setup = namespace["FAST"]
+except ModuleNotFoundError as e:
+    setup = f"ModuleNotFoundError {e.name}"
+result = {"code": int(code), "reports": outcomes.reports, "setup": setup}
 print("RESULT", json.dumps(result))
 """
 
 #: The tests that :data:`WITHOUT_FAST` runs, and their outcomes there: the
-#: stand-in's two call-record tests run, C1 and the Dask tests skip.
+#: stand-in's two call-record tests run, C1 and the Dask tests skip; under
+#: ``--kernels-expect-fast`` every one of them fails.
 WITHOUT_FAST_TESTS = {
     "test_a_call_below_the_shape_bound_runs_ir_without_decide": "passed",
     "test_a_call_below_the_floor_by_its_kept_samples_runs_ir": "passed",
@@ -1008,16 +1045,22 @@ WITHOUT_FAST_TESTS = {
 }
 
 
-def test_without_the_fast_imager_c1_skips_and_the_stand_in_runs(run_python, tmp_path):
+@pytest.mark.parametrize("expect_fast", [False, True], ids=["optional", "expected"])
+def test_without_the_fast_imager_c1_skips_and_the_stand_in_runs(
+    run_python, tmp_path, expect_fast
+):
     """A build without the fast imager (H1 of review round 2): in a fresh
     interpreter whose finder blocks its extension, ``_built_fast()`` skips
     C1 (and the Dask file's fixture its tests) and the ``fast`` fixture falls
     back to :class:`TwinFast`, whose two call-record tests run and pass;
     :data:`FAST_SETUP` registers the stand-in. Before L9's ``f149eb43`` the
-    package raised a plain ``ImportError`` there, and these tests errored."""
+    package raised a plain ``ImportError`` there, and these tests errored.
+    Under ``--kernels-expect-fast`` (H2) every one of them fails instead, and
+    :data:`FAST_SETUP` raises the import's error."""
     here = Path(__file__)
     dask = here.with_name("test_dft_image_gpu_dask.py")
     nodes = [f"{dask if 'workers' in t else here}::{t}" for t in WITHOUT_FAST_TESTS]
+    flags = ["--kernels-expect-fast"] if expect_fast else []
     out = run_python(
         "-W",
         "ignore::DeprecationWarning",
@@ -1028,14 +1071,20 @@ def test_without_the_fast_imager_c1_skips_and_the_stand_in_runs(run_python, tmp_
         FAST_SETUP,
         str(tmp_path / "inner"),
         *nodes,
+        *flags,
     )
     result = json.loads(out.rpartition("RESULT ")[2])
     outcomes = {}
     for name, reports in result["reports"].items():
         bad = [outcome for _, outcome in reports if outcome != "passed"]
         outcomes[name] = bad[0] if bad else "passed"
-    assert outcomes == WITHOUT_FAST_TESTS, result
-    assert result["code"] == 0 and result["setup"] == "stand-in"
+    if expect_fast:
+        assert outcomes == dict.fromkeys(WITHOUT_FAST_TESTS, "failed"), result
+        assert result["code"] == 1
+        assert result["setup"] == f"ModuleNotFoundError {gpu._FAST_EXT}"
+    else:
+        assert outcomes == WITHOUT_FAST_TESTS, result
+        assert result["code"] == 0 and result["setup"] == "stand-in"
 
 
 # ---------------------------------------------------------------------------------------------- options and routes
@@ -1045,9 +1094,13 @@ def test_without_the_fast_imager_c1_skips_and_the_stand_in_runs(run_python, tmp_
         (
             {"gpu_min_size": -1},
             ValueError,
-            "gpu_min_size=-1: expected a term count >= 0",
+            "gpu_min_size=-1: expected an integer >= 0",
         ),
-        ({"gpu_min_size": True}, TypeError, "gpu_min_size=True"),
+        (
+            {"gpu_min_size": True},
+            TypeError,
+            "gpu_min_size=True: expected an integer >= 0, not bool",
+        ),
         ({"gpu_min_size": 1.5}, TypeError, "gpu_min_size=1.5"),
         (
             {"gpu_memory_limit": 0},
@@ -1194,8 +1247,8 @@ def _same(call, expected):
 
 # ---------------------------------------------------------------------------------------------- declines (GD 5)
 ERRORS = {"RuntimeError": RuntimeError, "TypeError": TypeError}
-#: The declines run in process (n_m = 0, which kills the reference before main's #479,
-#: runs in a fresh interpreter).
+#: The declines run in process: every one (n_m = 0, which killed the reference
+#: before main's #479, the fix of #473, among them since).
 RUN_DECLINES = sorted(k for k, d in cases.DECLINES.items() if d.label != cases.CRASHES)
 #: The imager calls of the reference's ``test_binding_validation``
 #: (``test_direct_fourier_transform_cpp.py:427-470``), in its order.
@@ -1227,7 +1280,7 @@ def _outcome(call, function):
 
 
 def test_the_decline_corpus_has_the_designs_calls():
-    assert len(cases.DECLINES) == 57 and len(RUN_DECLINES) == 56
+    assert len(cases.DECLINES) == len(RUN_DECLINES) == 57
     assert set(BINDING_VALIDATION) <= set(RUN_DECLINES)
     assert {cases.DECLINES[n].label for n in BINDING_VALIDATION} == {cases.RAISES}
     assert {cases.DECLINES[n].reason for n in RUN_DECLINES} == set(cases.REASONS)
@@ -1260,8 +1313,10 @@ def test_a_declined_call_is_the_reference(fast, monkeypatch, name):
 
 
 #: Run in a fresh interpreter: argv[1] the repository (for ``tests``),
-#: argv[2] the source of :class:`TwinFast`. The built fast imager when it
-#: imports, else the stand-in registered in ``sys.modules`` under its name.
+#: argv[2] the source of :class:`TwinFast`, ``--kernels-expect-fast`` last
+#: when the session has it (:func:`_fresh`). The built fast imager when it
+#: imports, else the stand-in registered in ``sys.modules`` under its name;
+#: with ``--kernels-expect-fast`` a build without it raises the import's error.
 FAST_SETUP = r"""
 import importlib
 import sys
@@ -1275,11 +1330,12 @@ from astroviper._kernels.gpu import dft_image as gpu
 from tests.unit.kernels import dft_image_cases as cases
 from tests.unit.kernels import dft_image_twin as twin
 
-try:  # params: fail instead of the stand-in under --kernels-expect-fast at the merge
+EXPECT_FAST = sys.argv[-1] == "--kernels-expect-fast"
+try:
     importlib.import_module(gpu._FAST)
     FAST = "built"
 except ModuleNotFoundError as e:  # not built (another import error fails the test)
-    if e.name not in (gpu._FAST, gpu._FAST_EXT):
+    if e.name not in (gpu._FAST, gpu._FAST_EXT) or EXPECT_FAST:
         raise
     namespace = {"cases": cases, "twin": twin, "np": np}
     exec(sys.argv[2], namespace)
@@ -1291,51 +1347,10 @@ except ModuleNotFoundError as e:  # not built (another import error fails the te
     FAST = "stand-in"
 """
 
-N_M_ZERO = (
-    FAST_SETUP
-    + r"""
-import json
-
-called = []
-
-
-class Recorder:  # in place of the reference (SIGFPE on n_m = 0 before main's #479)
-    def __getattr__(self, entry):
-        return lambda *args, **kwargs: called.append(entry)
-
-
-gpu._reference = Recorder
-reports = []
-gpu.report_path = lambda kernel, path, **fields: reports.append([path, fields])
-out = {"fast": FAST}
-for label, options in (("gpu_min_size=0", {"gpu_min_size": 0}), ("default", {})):
-    call, _ = cases.decline(sys.argv[3])
-    reports.clear()
-    called.clear()
-    gpu.bind(call.entry, **options)(*call.args, **call.kwargs)
-    out[label] = [list(reports), list(called), call.values["image"].shape[4]]
-if FAST == "built":  # C1: decide and the fast imager's own call, its reference recorded
-    fast = importlib.import_module(gpu._FAST)
-    fast._reference = Recorder()
-    paths = []
-    fast.report_path = lambda kernel, path, **fields: paths.append(path)
-    call, _ = cases.decline(sys.argv[3])
-    path, info = fast.decide(call.entry, *call.args, engine="I", **call.kwargs)
-    out["decide"] = [path, info["reason"], info["samples"]]
-    out["fast_calls"] = {}
-    for isa in ("best", "generic") if fast.ISA == "avx2" else ("best",):
-        call, _ = cases.decline(sys.argv[3])
-        paths.clear()
-        called.clear()
-        fast.bind(call.entry, isa=isa)(*call.args, **call.kwargs)
-        out["fast_calls"][isa] = [list(paths), list(called)]
-print("RESULT", json.dumps(out))
-"""
-)
-
 
 def _fresh(run_python, script, *argv):
-    """The ``RESULT`` of ``script`` in a fresh interpreter (argv only)."""
+    """The ``RESULT`` of ``script`` in a fresh interpreter (argv only; the
+    session's ``--kernels-expect-fast`` last, for :data:`FAST_SETUP`)."""
     out = run_python(
         "-W",
         "ignore::DeprecationWarning",
@@ -1344,35 +1359,36 @@ def _fresh(run_python, script, *argv):
         str(REPO),
         inspect.getsource(TwinFast),
         *argv,
+        *(["--kernels-expect-fast"] if OPTIONS["expect_fast"] else []),
     )
     return json.loads(out.rpartition("RESULT ")[2])
 
 
-def test_n_m_zero_is_declined_and_the_reference_never_runs(run_python):
-    result = _fresh(run_python, N_M_ZERO, "n_m_zero")
-    assert result["gpu_min_size=0"] == [
-        [["declined", {"reason": "empty"}]],
-        ["dft_image"],
-        0,
+def test_n_m_zero_runs_the_reference_by_default(fast, monkeypatch):
+    """n_m = 0 (no pixel: since main's #479, the fix of #473, the reference
+    returns after summing the normalization; before it, it died of SIGFPE),
+    by default: its shape bound (0) is below the floor, so IR takes it,
+    declines it, and the reference runs it, with the reference's bytes, no
+    ``decide``, ``_pack`` or device. At ``gpu_min_size=0`` it is declined as
+    every decline above, and C1 runs it too (``RUN_DECLINES``)."""
+    call, d = cases.decline("n_m_zero")
+    assert d.label == cases.RUNS and d.reason == "empty"
+    reference = importlib.import_module(gpu._REFERENCE)
+    expected = _outcome(call, getattr(reference, call.entry))
+    call, _ = cases.decline("n_m_zero")  # fresh arrays
+    reports = _traced(monkeypatch)
+    calls = _spy(monkeypatch, fast)
+    _untouched_device(monkeypatch)
+    got = _outcome(call, gpu.bind(call.entry))
+    assert reports == [
+        ("routed", {"reason": "floor", "cpu_path": "I"}),
+        ("routed", {"reason": "floor", "cpu_path": "ref"}),
     ]
-    # by default the shape bound (0) is below the floor: IR declines, then the reference
-    assert result["default"] == [
-        [
-            ["routed", {"reason": "floor", "cpu_path": "I"}],
-            ["routed", {"reason": "floor", "cpu_path": "ref"}],
-        ],
-        ["dft_image"],
-        0,
-    ]
+    assert calls == ["_image_part"]
+    assert got[0] == expected[0] == "runs" and call.values["image"].shape[4] == 0
+    assert _differing(got[1], expected[1]) == 0
+    assert _differing(got[2], expected[2]) == 0
     cases.check_subset(cases.decline("n_m_zero")[0], fast="declined", gpu="declined")
-    # C1: the fast imager declines it too, by decide and by its own call
-    if result["fast"] != "built":
-        pytest.skip(NOT_BUILT)
-    assert result["decide"] == ["declined", "empty", None]
-    assert result["fast_calls"] and all(
-        calls == [["declined"], ["dft_image"]]
-        for calls in result["fast_calls"].values()
-    )
 
 
 # ---------------------------------------------------------------------------------------------- C1 (GD 8)
@@ -1804,7 +1820,8 @@ def test_the_routes_are_the_designs():
     assert reasons == ("floor", "fill", "fit", "device_busy", "resources")
     source = Path(gpu.__file__).read_text(encoding="utf-8")
     assert "cpu_engine" not in source
-    assert re.findall(r"\bengine=(\w+)", source) == ["_IR"] * 3
+    # decide, _cpu's _image_part, and the prewarm's decide (_prewarm_run)
+    assert re.findall(r"\bengine=(\w+)", source) == ["_IR"] * 4
     assert gpu._IR == "I"
 
 

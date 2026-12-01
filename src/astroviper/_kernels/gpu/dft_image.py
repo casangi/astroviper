@@ -262,30 +262,6 @@ class _Options(NamedTuple):
     band_rows: int | None
 
 
-def _limit(value):
-    """The device memory limit that ``gpu_memory_limit`` sets: ``None``,
-    ``("bytes", n)`` or ``("fraction", f)``."""
-    # params: _switch.memory_limit(value, "gpu_memory_limit") at the merge
-    if value is None:
-        return None
-    if type(value) is bool or not isinstance(value, int | str):
-        raise TypeError(
-            f"gpu_memory_limit must be None, an int or a str, not {type(value).__name__}"
-        )
-    if isinstance(value, int):
-        if value > 0:
-            return ("bytes", int(value))
-    elif (
-        re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?%", value)
-        and 0.0 < float(value[:-1]) <= 100.0
-    ):
-        return ("fraction", float(value[:-1]) / 100.0)
-    raise ValueError(
-        f"gpu_memory_limit={value!r}: expected a byte count > 0 (such as 6442450944) "
-        "or a percentage of the device memory (such as '25%')"
-    )
-
-
 def _count(name, value, minimum, what):
     """``value``, an int >= ``minimum`` (bool refused), or ``None``."""
     if value is None:
@@ -308,7 +284,8 @@ def _options(
     block,
     band_rows,
 ):
-    min_size = _count("gpu_min_size", gpu_min_size, 0, "a term count >= 0")
+    # the two public options as every GPU module validates them
+    min_size, limit = _runtime.bind_options(gpu_min_size, gpu_memory_limit)
     match = _VARIANT.fullmatch(variant) if isinstance(variant, str) else None
     if variant != "auto" and match is None:
         raise ValueError(
@@ -340,7 +317,7 @@ def _options(
         raise ValueError(f"_band_rows={band_rows!r}: expected a multiple of 4")
     return _Options(
         DEFAULT_MIN_SIZE if min_size is None else min_size,
-        _limit(gpu_memory_limit),
+        limit,
         var,
         emu,
         share,
@@ -485,9 +462,8 @@ def available():
 def check_environment():
     """The checks that touch no device: the fast imager is built
     (``RuntimeError`` naming ``_dft_image_fast_ext``) in this build's
-    small-angle mode (:data:`BUILT_MODE`), ``CUPY_GPU_MEMORY_LIMIT``
-    (``ValueError``), and CuPy with NVRTC and the CUDA headers
-    (``RuntimeError``)."""
+    small-angle mode (:data:`BUILT_MODE`), and CuPy with NVRTC and the CUDA
+    headers (``RuntimeError``, ``_runtime.check_environment``)."""
     _check_mode(_fast())
     _runtime.check_environment()
 
@@ -948,23 +924,6 @@ class _DoesNotFit(Exception):
     """The call needs more device memory than it may use (nothing written)."""
 
 
-def _available(device, limit):
-    """``(bytes, cap)``: the device memory a call can still allocate, within
-    ``cap``, the smaller of CuPy's pool limit and ``limit`` (0: no cap)."""
-    # params: Device.available(limit) at the merge
-    free, total = device.cp.cuda.runtime.memGetInfo()
-    pool = device.pool
-    available = free + pool.free_bytes()
-    cap = pool.get_limit()
-    if limit is not None:
-        kind, value = limit
-        option = value if kind == "bytes" else int(value * total)
-        cap = min(cap, option) if cap else option
-    if cap:
-        available = min(available, cap - pool.used_bytes())
-    return max(available, 0), cap
-
-
 def _rounded(*sizes):
     return sum(-(-int(s) // 512) * 512 for s in sizes)
 
@@ -1077,13 +1036,14 @@ class _Run:
         )
         self.stats["module_s"] = time.perf_counter() - t0
         needed = self.need()
-        available, cap = _available(self.device, self.options.limit)
+        available, cap = self.device.available(self.options.limit)
         if needed > available and self.device.reclaim():
-            available, cap = _available(self.device, self.options.limit)
+            available, cap = self.device.available(self.options.limit)
         self.stats["device_bytes"] = needed
         if needed > available:
             raise _DoesNotFit(
-                f"needs {needed} bytes, {available} available (cap {cap})"
+                f"needs {needed} bytes, {available} available "
+                f"({_runtime.limit_text(cap)})"
             )
         cp = self.cp
         self.d_l = cp.asarray(np.array(self.call["l"], np.float64))
@@ -1458,17 +1418,40 @@ def _paths(entry, *args, **kwargs):
 _PREWARM_PIXELS = 160 * 160
 
 
-def prewarm_call():
-    """Compile and run the GPU path once (GPU-module prewarm): a 64 x 64,
-    two-plane, true-w call of each entry, for every image dtype, through the
-    entries with ``gpu_min_size=0``; then compile, without running them, the
-    kernels that "auto" chooses (:func:`_auto_variant`) for a call of the
-    memo's size (``_PREWARM_PIXELS``) of each image kind (complex, real, the
-    uv sampling) and dominant path (w = 0, small-angle, full phase), which the
-    64 x 64 calls (G1 below two warps a multiprocessor) do not ask for. Needs
-    the fast imager."""
+def _prewarm_run(fast, entry, options, values):
+    """Run one prewarm call (``values`` by name) as :func:`_call` runs it, but
+    never on the CPU: None when the GPU ran it, else why it would not have
+    (nothing written then)."""
+    path, info = fast.decide(entry, engine=_IR, **values)
+    if path == fast.DECLINED:
+        return f"declined: {info.get('reason')}"
+    call = _named(entry, (), values)
+    reason = _route(fast, call, info, options)
+    if reason is None:
+        device = _runtime.require_device()
+        with _runtime.claim(device, KERNEL) as held:
+            if not held:
+                return _runtime.DEVICE_BUSY
+            reason = _gpu(device, fast, call, info, options, (), values)
+    return reason
+
+
+def prewarm_call(limit=None):
+    """Compile and run the GPU path once (``gpu/prewarm.py``'s ``dft_image``
+    branch): a 64 x 64, two-plane, true-w call of each entry, for every image
+    dtype, on the GPU (no floor, the default share) within ``limit`` (the
+    prewarm's ``gpu_memory_limit`` as ``_runtime.Device.available`` takes it:
+    None, ``("bytes", n)`` or ``("fraction", f)``); then compile, without
+    running them, the kernels that "auto" chooses (:func:`_auto_variant`) for
+    a call of the memo's size (``_PREWARM_PIXELS``) of each image kind
+    (complex, real, the uv sampling) and dominant path (w = 0, small-angle,
+    full phase), which the 64 x 64 calls (G1 below two warps a
+    multiprocessor) do not ask for. Needs the fast imager. ``RuntimeError``
+    when a call does not run on the GPU (it does not fit within ``limit``, or
+    another call holds the device)."""
     fast = _fast()
     _check_mode(fast)
+    options = _DEFAULT._replace(min_size=0, limit=limit)
     rng = np.random.default_rng(0)
     n, rows = 64, 64
     l = (np.arange(n) - n // 2) * -1.0e-3
@@ -1489,7 +1472,6 @@ def prewarm_call():
         ("dft_image", (np.complex64, np.complex128, np.float32, np.float64)),
         ("dft_image_uv_sampling", (np.float32, np.float64)),
     ):
-        function = bind(entry, gpu_min_size=0)
         for dtype in dtypes:
             values = dict(
                 image=np.zeros((2, 1, 4, n, n), dtype),
@@ -1503,7 +1485,12 @@ def prewarm_call():
             )
             if entry != "dft_image":
                 del values["vis_data"]
-            function(**values)
+            reason = _prewarm_run(fast, entry, options, values)
+            if reason is not None:
+                raise RuntimeError(
+                    f"dft_image=gpu: the prewarm's {entry} call "
+                    f"({np.dtype(dtype).name}) did not run on the GPU ({reason})"
+                )
     device = _runtime.require_device()
     with device.lock, device.cp.cuda.Device(device.id):
         for cplx, ncomp in ((True, 2), (False, 2), (False, 1)):

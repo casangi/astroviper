@@ -7,22 +7,36 @@
 //
 //     V_k = sum_q (M_q / n_q) exp(+2 pi i (u_k l_q + v_k m_q + w_k (n_q - 1))),
 //
-// by exact algebraic refactorings only, whose results differ from the exact
-// value by rounding (no approximation of any term). A call takes one path,
-// decided from its inputs alone (all of its model planes, rows and w) before
-// anything is written (dft_separable.cpp):
+// by the reference's own arithmetic or exact algebraic refactorings of it
+// only, whose results differ from the exact value by rounding (no
+// approximation of any term). A call takes one path, decided from its inputs
+// alone (all of its model planes, rows and w) before anything is written
+// (dft_separable.cpp):
 //
-//   separable (path S)  every used row has w = 0: the sum separates into the
-//                       GEMM of dft_separable.cpp. A sample's bits depend only
-//                       on its u, v and model plane, not on the threads, the
-//                       blocking or the ISA, so they are the same however the
-//                       rows and channels are split into calls that take S;
+//   separable (path S)  every used row has w = 0 (and the cost rule holds):
+//                       the sum separates into the GEMM of dft_separable.cpp.
+//                       A sample's bits depend only on its u, v and model
+//                       plane, not on the threads, the blocking or the ISA, so
+//                       they are the same however the rows and channels are
+//                       split into calls that take S;
+//   exact_w (path B)    a used row has w != 0, or path S would cost too much
+//                       (D-B2), plane by plane by the engine that the engine
+//                       rule chooses from the plane, l, m and pol_map alone
+//                       (engine R for every plane of a D-B2 call): engine R,
+//                       the reference's own operations in its order,
+//                       vectorised across samples (dft_exact_w.cpp), so that
+//                       every value written on its planes is the reference's,
+//                       bit for bit, at any thread count and with either ISA;
+//                       or engine O, on dense mirror-symmetric planes, the sum
+//                       over the orbits of the axes' mirror symmetries
+//                       (dft_orbits.cpp), exact algebra within an oracle bound
+//                       of the exact value as path S is. A sample's bits
+//                       depend only on its u, v and w, its model plane, l, m
+//                       and pol_map (not on the threads or the ISA);
 //   declined            anything else, including a call that cannot allocate
 //                       its buffers or start its threads; nothing is written
 //                       and the caller runs the reference binding (its bits,
 //                       its exceptions).
-//
-// Path B (the exact w term, WP6) becomes a third path for calls with w != 0.
 
 #include <algorithm>
 #include <atomic>
@@ -33,26 +47,39 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "dft_s_kernels.hpp"
+#include "isa.hpp"
 
 namespace dft_fast {
 
-enum class Path { separable, declined };
+enum class Path { separable, exact_w, declined };
 
 class Team;  // the workers of a call's parallel loops, below
 
 enum class Element { float32, float64, complex64, complex128 };
 
+// Engine O's e(w (n - 1)) (the _core option, for tests and benchmarks): the core
+// of cos_sin_of_turns where |w (n - 1)| <= 1/8 in a tile, or the full function
+// everywhere; both give the same bits.
+enum class Core { automatic, full };
+
+// The engine of path B's planes (the _engine option, for tests and
+// benchmarks): the engine rule (automatic: E(p) of each plane's counting pass,
+// engine R on every plane of a D-B2 call), or engine R or engine O on every
+// plane of path B.
+enum class EngineChoice { automatic, R, O };
+
 // One call, as the reference binding sees it after its checks: C-contiguous
 // arrays with the reference's shapes, maps within their image axes and
 // direction cosines in front of the horizon (python/bindings.cpp). The inputs
-// are aligned; vis may be at any address (path S reads and writes its values
-// as bytes), and none of them may change during the call.
+// are aligned; vis may be at any address (paths S and B read and write its
+// values as bytes), and none of them may change during the call.
 struct Call {
     const void* model;  // (m_time, m_chan, m_pol, n_l, n_m) of model_type
     void* vis;          // (n_time, n_baseline, n_vis_chan, n_pol) of vis_type
@@ -67,20 +94,61 @@ struct Call {
     i64 n_time, n_baseline, n_vis_chan, n_pol;
     Element model_type, vis_type;
     int threads;  // processing_function_threads
+    astroviper::fast::Isa isa;  // the routines of paths S and B (the entry's isa option)
+    Core core = Core::automatic;                    // the entry's _core option
+    EngineChoice engine = EngineChoice::automatic;  // the entry's _engine option
 };
 
-// Decides the path of a call and, for path S, writes its visibilities: the
-// samples that the reference writes (those of the used rows whose value is
+// A decision that decide kept for a later predict of the same arguments
+// (dft_separable.cpp): the path, the engine of every plane of path B and the
+// counting pass of every plane of engine O, with the inputs they depend on, so
+// that predict takes them instead of choosing the engines and counting again
+// (a router's decide, then dft_predict). Immutable once made.
+struct KeptDecision;
+
+// Decides the path of a call and, for paths S and B, writes its visibilities:
+// the samples that the reference writes (those of the used rows whose value is
 // not NaN), and no other byte of vis. Called without the GIL. Raises nothing
 // for a resource failure: a call that cannot allocate or start its threads
-// declines with vis untouched.
-Path predict(const Call& call);
+// declines with vis untouched. With kept (decide's for the same arguments),
+// path B takes its engines and counting passes; std::invalid_argument, before
+// anything is written, if kept was decided for other arguments (another path,
+// w, _engine option, model type or shape, l, m, pol_map, or other planes or
+// kept pixels of a plane). A plane whose pixels changed since without changing
+// those can fail engine O's check of its packing against the kept counting
+// pass (std::logic_error, before that plane's first write).
+Path predict(const Call& call, const KeptDecision* kept = nullptr);
 
-// The routines of the instruction set chosen for this process
-// (astroviper::fast::select_isa of fast/common/isa.hpp), read once, at the
-// first call (the module's import). Throws std::invalid_argument for an
-// invalid ASTROVIPER_KERNELS_ISA.
-const Kernels& kernels();
+// What computes the samples of a model plane: path S's separable sum (S),
+// path B's engine R (R) or engine O (O), or nothing (none: a plane without
+// samples).
+enum class Engine { none, S, R, O };
+
+// The decision of a call: its path and, unless it declines, the engine of
+// every model plane, plane (a_time, a_chan) at a_time * m_chan + a_chan.
+struct Route {
+    Path path = Path::declined;
+    std::vector<Engine> engines;
+};
+
+// The decision that predict takes for a call (the same function), without
+// packing a plane or writing anything: predict(call) takes route.path, unless
+// it cannot allocate its buffers or start its threads (it then declines),
+// which decide cannot foresee. Called without the GIL. Raises nothing for a
+// resource failure: a decision that cannot allocate or start the threads of
+// its analysis declines. With kept, a decision of path S or B is also kept
+// there (*kept = nullptr for a declined one), for predict(call, kept).
+Route decide(const Call& call, std::shared_ptr<const KeptDecision>* kept = nullptr);
+
+// The routines of instruction set isa (fast/common/isa.hpp), which a call
+// chooses (parse_isa of its isa option). isa is avx2 only where best_isa()
+// returns it.
+const Kernels& kernels(astroviper::fast::Isa isa);
+
+// The values of the _core and _engine options: "auto" or "full", and "auto",
+// "R" or "O". Throw std::invalid_argument for any other value.
+Core parse_core(std::string_view core);
+EngineChoice parse_engine(std::string_view engine);
 
 // Path S's view of one model plane: one time and channel of the model, with
 // all of its referenced polarizations (so a polarization's bits may depend on
