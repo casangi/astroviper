@@ -14,9 +14,9 @@ import: the finder lets it through (before zarr has imported CuPy, as in a
 finder). A process given a ``kernels`` value (in its arguments) then checks it
 (``python -m astroviper._kernels --check``), imports every shim and the
 production modules that call them, and calls a Hogbom, the FFT, an Asp, the
-gridder, the DFT and the imaging-weight entries through ``resolve`` with that
-value, as the call sites do. A positive control, an AstroVIPER-path ``import
-cupy`` made after zarr's, must be caught.
+gridder, the DFT, the imaging-weight and the DFT imager's entries through
+``resolve`` with that value, as the call sites do. A positive control, an
+AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
 The FFT module defines its own entries: it is imported with the shims, and
 feather.py, which imports them by name, with the callers. The prewarm module
 imports where ``click`` is missing too (only its Dask preload hook needs it).
@@ -32,12 +32,14 @@ import pytest
 
 from astroviper._kernels import parse_kernels
 from astroviper._kernels.gpu import _runtime, aspclean
+from astroviper._kernels.gpu import dft_image as gpu_dft_image
 from tests.unit.kernels.conftest import (
     ALL_REF,
     SELF_HOOKED,
     SHIMS,
     TINY_ASP,
     TINY_DFT,
+    TINY_DFT_IMAGE,
     TINY_FFT,
     TINY_GRID,
     TINY_HOGBOM,
@@ -126,6 +128,7 @@ for module in {HOOKED!r} + {CALLERS!r}:
 {TINY_GRID}
 {TINY_DFT}
 {TINY_WEIGHTS}
+{TINY_DFT_IMAGE}
 errors = {{}}
 calls = (
     ("hogbom", tiny_hogbom),
@@ -134,6 +137,7 @@ calls = (
     ("grid", tiny_grid),
     ("dft", tiny_dft),
     ("weights", tiny_weights),
+    ("dft_image", tiny_dft_image),
 )
 for kernel, call in calls:
     try:
@@ -203,15 +207,17 @@ FAST_WEIGHTS = pytest.param(
 )
 
 # A hogbom=gpu or fft=gpu call of 8 x 8 pixels, an asp=gpu call of 32 x 32
-# pixels and a dft=gpu call of 32 terms run on the CPU (below the floor), and
-# so do a grid=gpu call of one visibility (below the stencil-update floor) and a
-# weights=gpu call of one sample (below the sample floor).
+# pixels and a dft=gpu or dft_image=gpu call of 32 terms run on the CPU (below
+# the floor), and so do a grid=gpu call of one visibility (below the
+# stencil-update floor) and a weights=gpu call of one sample (below the sample
+# floor).
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
 GPU_ASP = "asp=gpu"
 GPU_GRID = "grid=gpu"
 GPU_DFT = "dft=gpu"
 GPU_WEIGHTS = "weights=gpu"
+GPU_DFT_IMAGE = "dft_image=gpu"
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
 
@@ -219,7 +225,8 @@ CUPY = importlib.util.find_spec("cupy") is not None
 def _gpu_check(kernels):
     """--check's status for a gpu selection: 1 without CuPy, or where CuPy
     would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT; for
-    ``asp=gpu``, where its host module is not built)."""
+    ``asp=gpu``, where its host module is not built; for ``dft_image=gpu``,
+    where the fast imager is not)."""
     selection = parse_kernels(kernels).selection
     try:
         _runtime.check_environment()
@@ -228,6 +235,8 @@ def _gpu_check(kernels):
     except (RuntimeError, ValueError):
         return 1
     if selection["asp"] == "gpu" and not aspclean.available():
+        return 1
+    if selection["dft_image"] == "gpu" and not gpu_dft_image.available():
         return 1
     return 0
 
@@ -248,6 +257,7 @@ def _gpu_check(kernels):
         GPU_GRID,
         GPU_DFT,
         GPU_WEIGHTS,
+        GPU_DFT_IMAGE,
         "gpu",
     ],
 )
@@ -261,12 +271,14 @@ def test_a_selecting_process_never_imports_cupy(run_python, selection):
         assert result["cached"] is True, "the control was not a cached import"
 
 
-@pytest.mark.parametrize("kernel", ["hogbom", "fft", "asp", "grid", "dft", "weights"])
+@pytest.mark.parametrize(
+    "kernel", ["hogbom", "fft", "asp", "grid", "dft", "weights", "dft_image"]
+)
 def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
-    """The same process with its Hogbom, FFT, Asp, gridder, DFT or imaging-weight
-    calls on the GPU (a ``gpu_min_size`` of 0): the one AstroVIPER import of CuPy
-    is the GPU runtime's, at that call, which then raises RuntimeError (here
-    because the import is refused)."""
+    """The same process with its Hogbom, FFT, Asp, gridder, DFT, imaging-weight
+    or DFT imager calls on the GPU (a ``gpu_min_size`` of 0): the one
+    AstroVIPER import of CuPy is the GPU runtime's, at that call, which then
+    raises RuntimeError (here because the import is refused)."""
     kernels = {"selection": f"{kernel}=gpu", "gpu_min_size": {kernel: 0}}
     out = run_python("-c", BLOCKED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])

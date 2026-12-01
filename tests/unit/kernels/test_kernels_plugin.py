@@ -181,6 +181,26 @@ def test_dft_image_fast_executes_on_path_i(path, executed):
     assert foreign == {}
 
 
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_dft_image_gpu_executes_on_path_gpu_only(path, executed):
+    """A dft_image=gpu call executes it only on the device (path "gpu", its
+    CPU band of a shared call included); a routed call ran the fast imager's
+    engine IR on the CPU (or the reference, when IR declined it), a declined
+    one the reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="dft_image")
+    record["kernel"] = "dft_image"
+    selection = {"dft_image": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, foreign = summarize(
+        [record], selection, selection, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
+    )
+    assert (f"{BY_DESIGN}: dft_image.dft_image=gpu" not in missing) is executed
+    assert f"{BY_DESIGN}: dft_image.dft_image_uv_sampling=gpu" in missing
+    assert foreign == {}
+
+
 HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
 
 
@@ -447,6 +467,12 @@ def test_bare_defaults_are_refused(value):
         ("fft=gpu", {}, {"gpu_min_size": {"fft": 0}}),
         ("dft=gpu", {}, {"gpu_min_size": {"dft": 0}}),
         ("dft=gpu", {"gpu_min_size": 10**9}, {"gpu_min_size": {"dft": 10**9}}),
+        ("dft_image=gpu", {}, {"gpu_min_size": {"dft_image": 0}}),
+        (
+            "dft_image=gpu",
+            {"gpu_min_size": 20_000_000},
+            {"gpu_min_size": {"dft_image": 20_000_000}},
+        ),
         (
             "hogbom=gpu,fft=gpu",
             {"gpu_min_size": 4096},

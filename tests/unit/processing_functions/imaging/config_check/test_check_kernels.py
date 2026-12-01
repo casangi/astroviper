@@ -139,10 +139,10 @@ INVALID = [
         "kernels['gpu_min_size'] must be a dict {kernel: int}, not int",
     ),
     (
-        {"gpu_min_size": {"dft_image": 0}},
+        {"gpu_min_size": {"hogbum": 0}},
         ValueError,
-        "kernels['gpu_min_size']: kernel 'dft_image' has no gpu implementation; "
-        "kernels with one: asp, dft, fft, grid, hogbom, weights",
+        "kernels['gpu_min_size']: kernel 'hogbum' has no gpu implementation; "
+        "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},

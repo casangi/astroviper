@@ -21,7 +21,7 @@ One module for the tests of every implementation of the ``dft_image`` kernel
   the predicate's reason and what the reference binding does with it
   (:data:`LABELS`): it raises (type and message), converts an argument into a
   copy, runs it with an output that shares memory with an argument, runs it
-  outside the domain, or crashes (n_m = 0, never run).
+  outside the domain, or crashes (no call: n_m = 0 runs since main's #479).
 * :func:`decline_reason` is the one predicate of the domain that both lanes
   apply: ``None`` when an implementation may take the call, else why every
   implementation declines it (the reference then runs the call as given),
@@ -105,8 +105,9 @@ RAISES = "raises"
 #: An output shares memory with another argument: it runs, and the result
 #: depends on the order of its reads and writes.
 ALIASED = "aliased"
-#: It kills the process (n_m = 0: SIGFPE, ``cpp:339-340``, a recorded
-#: reference bug). Never run in a test process.
+#: It kills the process; never run in a test process. No call has this label
+#: since main's #479 (the fix of #473), where the reference returns for an
+#: image without a pixel; n_m = 0 died of SIGFPE before (``cpp:339-340``).
 CRASHES = "crashes"
 LABELS = (RUNS, CONVERTS, RAISES, ALIASED, CRASHES)
 
@@ -196,7 +197,7 @@ def direction_n(l, m):
 def reference_tiles(n_l, n_m):
     """The reference's imaging tiles (``cpp:337-342``) as ``(rows, columns)``
     slices: 4 image rows by ceil(n_m / ceil(n_m / 64)) columns; none for
-    n_m = 0 (where the reference divides by zero)."""
+    n_m = 0 (where the reference divided by zero before main's #479)."""
     if n_m <= 0:
         return []
     n_column_tiles = -(-n_m // 64)
@@ -1048,7 +1049,7 @@ DECLINES = {
     # no pixel
     "n_l_zero": Decline(_empty(3), EMPTY, RUNS),
     "uv_n_l_zero": Decline(_empty(3), EMPTY, RUNS, (), UV),
-    "n_m_zero": Decline(_empty(4), EMPTY, CRASHES),
+    "n_m_zero": Decline(_empty(4), EMPTY, RUNS),
     # the range of the kept samples
     "range_at": Decline(_range(0, (2.0**49, 2.0**48, 2.0**48)), RANGE, RUNS),
     "w_at": Decline(_range(1, (0.0, 0.0, -(2.0**50))), RANGE, RUNS),

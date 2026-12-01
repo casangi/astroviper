@@ -1094,16 +1094,16 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``\n"
         'tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named\n'
         'stay ``"ref"``. ``fast`` and ``gpu`` give the reference\'s results\n'
-        "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu`` and\n"
-        "``dft_image=fast``, which agree to rounding, and ``grid=fast`` and\n"
-        "``grid=gpu``, which give ``grid=ref1``'s bits; ``grid=ref1`` is the\n"
-        "reference gridder at one thread, whose grids do not change from run\n"
-        'to run. A dict holds the string under ``"selection"`` with the options\n'
-        '``"gpu_min_size"`` (the size below which a ``gpu`` call runs on the\n'
-        'CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``,\n'
-        "of the device memory; a ``gpu`` call that does not fit in it or in the\n"
-        'free device memory runs on the CPU) and ``"trace"`` (a directory for\n'
-        "one JSON line per kernel call); see :mod:`astroviper._kernels`."
+        "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,\n"
+        "``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and\n"
+        "``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;\n"
+        "``grid=ref1`` is the reference gridder at one thread, whose grids do\n"
+        'not change from run to run. A dict holds the string under ``"selection"``\n'
+        'with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call\n'
+        'runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as\n'
+        '``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or\n'
+        'in the free device memory runs on the CPU) and ``"trace"`` (a directory\n'
+        "for one JSON line per kernel call); see :mod:`astroviper._kernels`."
     ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'

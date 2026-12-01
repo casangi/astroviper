@@ -339,19 +339,30 @@ def test_bind_options_names_the_option_it_refuses(floor, limit, error, message):
     assert type(raised.value) is error and str(raised.value).startswith(message)
 
 
-def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation():
-    """``kernels["gpu_min_size"]`` takes the kernels that have ``gpu``; the
-    DFT imager's floor comes with its ``gpu`` module."""
+def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation(monkeypatch):
+    """``kernels["gpu_min_size"]`` takes the kernels that have ``gpu``. Every
+    registered kernel has one since ``dft_image=gpu``, so the refusal is shown
+    on a name that is not registered and on a registry whose ``fft`` has lost
+    its ``gpu`` for this test."""
     choice = parse_kernels({"selection": "hogbom=gpu", "gpu_min_size": {"hogbom": 0}})
     assert dict(choice.gpu_min_size) == {"hogbom": 0}
-    assert dict(parse_kernels({"gpu_min_size": {"dft": 0}}).gpu_min_size) == {"dft": 0}
-    for kernel in ("dft_image",):
+    for kernel in ("dft", "weights", "dft_image"):
+        floor = parse_kernels({"gpu_min_size": {kernel: 0}}).gpu_min_size
+        assert dict(floor) == {kernel: 0}
+
+    def refusal(kernel):
         with pytest.raises(ValueError) as raised:
             parse_kernels({"gpu_min_size": {kernel: 0}})
-        assert str(raised.value) == (
-            f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, dft, fft, grid, hogbom, weights"
-        )
+        return str(raised.value)
+
+    message = "kernels['gpu_min_size']: kernel {!r} has no gpu implementation; "
+    assert refusal("hogbum") == message.format("hogbum") + (
+        "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights"
+    )
+    monkeypatch.delitem(_switch._REGISTRY["fft"], "gpu")
+    assert refusal("fft") == message.format("fft") + (
+        "kernels with one: asp, dft, dft_image, grid, hogbom, weights"
+    )
 
 
 # ---------------------------------------------------------------- the prewarm
@@ -359,20 +370,23 @@ def test_the_default_prewarm_takes_the_available_modules(monkeypatch):
     """Without a selection of a ``gpu`` kernel, the modules whose extension is
     available; a selection is prewarmed whatever it is (no device is
     touched here)."""
-    # asp's host module; dft's CuPy; weights=fast
+    # asp's host module; dft's CuPy; weights=fast; dft_image's CuPy and fast imager
     asp = ["asp"] if prewarm.MODULES["asp"].available() else []
     dft = ["dft"] if prewarm.MODULES["dft"].available() else []
     fast = ["weights"] if prewarm.MODULES["weights"].available() else []
-    expected = ["hogbom", "fft", *asp, "grid", *dft, *fast]
-    assert prewarm.prewarm_kernels() == expected
-    assert prewarm.prewarm_kernels("dft=fast") == expected
+    image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
+    every = ["hogbom", "fft", *asp, "grid", *dft, *fast, *image]
+    assert prewarm.prewarm_kernels() == every
+    assert prewarm.prewarm_kernels("dft=fast") == every
     missing = SimpleNamespace(available=lambda: False)
     monkeypatch.setitem(prewarm.MODULES, "asp", missing)
     monkeypatch.setitem(prewarm.MODULES, "dft", missing)
+    monkeypatch.setitem(prewarm.MODULES, "dft_image", missing)
     monkeypatch.setattr(fft, "available", lambda: False, raising=False)
     assert prewarm.prewarm_kernels() == ["hogbom", "grid", *fast]
     assert prewarm.prewarm_kernels("fft=gpu") == ["fft"]
     assert prewarm.prewarm_kernels("dft=gpu,fft=gpu") == ["dft", "fft"]
+    assert prewarm.prewarm_kernels("dft_image=gpu") == ["dft_image"]
     assert prewarm.prewarm_kernels({"selection": "fft=gpu"}) == ["fft"]
     with pytest.raises(ValueError, match="kernels='fft=fast', token 'fft=fast'"):
         prewarm.prewarm_kernels("fft=fast")

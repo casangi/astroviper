@@ -90,6 +90,7 @@ _REGISTRY = {
         "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
         "._direct_fourier_transform_ext",
         "fast": "astroviper._kernels.fast.dft_image",
+        "gpu": "astroviper._kernels.gpu.dft_image",
     },
 }
 
@@ -102,6 +103,7 @@ GPU_MIN_SIZE_UNITS = {
     "grid": "stencil updates",
     "dft": "terms (samples x image pixels)",
     "weights": "samples",
+    "dft_image": "terms (kept samples x image pixels)",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")

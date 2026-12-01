@@ -353,7 +353,10 @@ def _records(trace_dir, since):
 #: L4b's G7, M: gpu_s in 6 of the 8 MANIFEST DFT files). ``grid=ref1`` reports no
 #: path: each of its calls executes it, on path ``"ref1"``. A ``dft_image=fast``
 #: call executes it on path ``"I"`` (engine IR); one that ``declined`` ran the
-#: reference.
+#: reference. A ``dft_image=gpu`` call executes it on the device, path
+#: ``"gpu"``; a ``routed`` one ran the fast imager's engine IR on the CPU (or
+#: the reference), a ``declined`` one the reference (R2i's G7, M: "gpu" for
+#: every entry of the 8 MANIFEST imager files).
 EXECUTED_PATHS = {
     ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
@@ -363,6 +366,7 @@ EXECUTED_PATHS = {
     ("dft", "gpu"): ("gpu", "gpu_s"),
     ("dft_image", "fast"): ("I",),
     ("weights", "gpu"): ("gpu",),
+    ("dft_image", "gpu"): ("gpu",),
 }
 
 

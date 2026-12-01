@@ -219,8 +219,8 @@ def ir_twin(entry, *args, small_angle="R", **kwargs):
     on one of the reference's small-angle tiles reached, the only elements
     where the modes can differ (see the module docstring). The arguments must
     be in the shared domain (``dft_image_cases.decline_reason`` is ``None``);
-    n_l * n_m = 0 writes the normalization only (the reference crashes for
-    n_m = 0)."""
+    n_l * n_m = 0 writes the normalization only (as the reference does since
+    main's #479; before it, it crashed for n_m = 0)."""
     if small_angle not in MODES:
         raise ValueError(f"small_angle={small_angle!r}: expected one of {MODES}")
     v = cases.named(entry, args, kwargs)
