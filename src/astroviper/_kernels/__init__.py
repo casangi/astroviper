@@ -159,8 +159,11 @@ and on its path B with every model plane on engine R (the reference's
 arithmetic), and writes ``dft=fast``'s bytes on every call: the others (a
 plane on another engine, the calls the reference must run) and the calls
 below its ``gpu_min_size``, with too few samples per model plane for their
-threads (path S: too few multiply-adds for its threads, at most the physical
-cores), that do not fit or that find the device busy run with ``dft=fast``.
+threads or, on FP64-limited GPUs (the RTX 3090's class), predicted faster on
+the CPU by its cost model (the GPU takes a call only when predicted at least
+10 % faster) (path S: too few multiply-adds for its threads, at most the
+physical cores), that do not fit or that find the device busy run with
+``dft=fast``.
 A call on the GPU may give its last rows to a CPU thread meanwhile
 (``dft=fast``'s path B or S, the same bytes). It keeps two pinned host
 buffers between calls (at most 92 MB), which a GPU call that would not fit
