@@ -28,7 +28,7 @@ from typing import NamedTuple
 #: Every implementation name the grammar knows.
 IMPLEMENTATIONS = ("ref", "fast", "gpu", "ref1")
 #: Kernel names that are planned but not switched yet; selecting one is an error.
-RESERVED = ("pol", "dft_image", "mtmfs", "vis", "ring", "psf_fit", "pb")
+RESERVED = ("pol", "mtmfs", "vis", "ring", "psf_fit", "pb")
 
 _IMAGING = "astroviper.processing_functions.imaging"
 
@@ -41,6 +41,7 @@ _ENTRIES = {
     "fft": ("ifft_uv_to_lm", "fft_lm_to_uv"),
     "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
     "weights": ("grid_imaging_weights", "degrid_imaging_weights"),
+    "dft_image": ("dft_image", "dft_image_uv_sampling"),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: defines them, which is then their shim (the others' shims are the packages
@@ -82,6 +83,11 @@ _REGISTRY = {
     "weights": {
         "ref": f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp"
         "._grid_imaging_weights_ext",
+    },
+    "dft_image": {
+        "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
+        "._direct_fourier_transform_ext",
+        "fast": "astroviper._kernels.fast.dft_image",
     },
 }
 

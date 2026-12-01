@@ -163,6 +163,24 @@ def test_dft_gpu_executes_on_the_device_only(path, executed):
     assert (f"{DFT_FILE}: dft.dft_predict=gpu" not in missing) is executed
 
 
+@pytest.mark.parametrize(
+    "path, executed", [("I", True), ("declined", False), ("fast", False)]
+)
+def test_dft_image_fast_executes_on_path_i(path, executed):
+    """A dft_image=fast call executes it on path "I" (engine IR); a declined
+    one ran the reference."""
+    record = _record(15.0, impl="fast", path=path, entry="dft_image")
+    record["kernel"] = "dft_image"
+    selection = {"dft_image": "fast"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, foreign = summarize(
+        [record], selection, selection, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
+    )
+    assert (f"{BY_DESIGN}: dft_image.dft_image=fast" not in missing) is executed
+    assert f"{BY_DESIGN}: dft_image.dft_image_uv_sampling=fast" in missing
+    assert foreign == {}
+
+
 HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
 
 
@@ -488,7 +506,9 @@ def test_the_option_values():
 def test_the_shims_are_the_switch_s():
     """``SHIMS`` names, for each kernel, the module that holds its reference
     entries: its reference extension's package (a shim), or the module itself
-    for a self-hooked kernel, with the switch's entries."""
+    for a self-hooked kernel, with the switch's entries; a module that holds
+    the entries of several kernels (the dft shim: ``dft`` and ``dft_image``)
+    lists each, in the switch's order."""
     from astroviper._kernels._switch import _ENTRIES, _PYTHON_REFERENCE, _REGISTRY
 
     expected = {}
@@ -497,8 +517,10 @@ def test_the_shims_are_the_switch_s():
         module = (
             reference if kernel in _PYTHON_REFERENCE else reference.rpartition(".")[0]
         )
-        expected[module] = (kernel, _ENTRIES[kernel])
+        expected[module] = expected.get(module, ()) + ((kernel, _ENTRIES[kernel]),)
     assert SHIMS == expected
+    shared = f"{kernels_plugin._IMAGING}.gridders.direct_fourier_transform_cpp"
+    assert [kernel for kernel, _ in SHIMS[shared]] == ["dft", "dft_image"]
 
 
 #: Public functions of the distributed applications that take ``kernels`` but
@@ -691,6 +713,8 @@ def state():
     for entry in ("clean_cube", "clean_cube_many_threads"):
         original = getattr(hogbom._hogbom_ext, entry)
         rebound[f"hogbom.{entry}"] = wraps(hogbom, entry, original)
+    for entry in ("dft_image", "dft_image_uv_sampling"):  # the same shim as dft's
+        rebound[f"dft_image.{entry}"] = wraps(dft, entry, getattr(ext, entry))
     for entry in ("ifft_uv_to_lm", "fft_lm_to_uv"):
         function = getattr(fft, entry)
         own = getattr(function, "__wrapped__", function)
@@ -747,6 +771,8 @@ def test_dask_workers():
 #: The entries that ``state()`` reports in every process.
 REBOUND = [
     "dft.dft_predict",
+    "dft_image.dft_image",
+    "dft_image.dft_image_uv_sampling",
     "asp.clean",
     "asp.clean_cube",
     "hogbom.clean_cube",
@@ -940,3 +966,16 @@ def test_the_weights_rows_were_measured_under_weights_ref():
     rows = {path: k["weights"] for path, k in MANIFEST.items() if "weights" in k}
     assert len(rows) == 12
     assert set(rows.values()) == {("grid_imaging_weights", "degrid_imaging_weights")}
+
+
+def test_the_dft_image_rows_were_measured_under_dft_image_fast():
+    """The 8 files whose calls ran the DFT imager's entries on path "I" in the
+    sharded ``dft_image=fast`` run of the unit suite and in a run of the
+    component files: both entries in each, except the point spread function
+    driver's file, which images only the uv sampling."""
+    rows = {path: k["dft_image"] for path, k in MANIFEST.items() if "dft_image" in k}
+    assert len(rows) == 8
+    psf = "tests/unit/distributed_applications/imaging/"
+    psf += "test_point_spread_function_cube_single_field.py"
+    assert rows.pop(psf) == ("dft_image_uv_sampling",)
+    assert set(rows.values()) == {("dft_image", "dft_image_uv_sampling")}

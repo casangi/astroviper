@@ -59,6 +59,11 @@ SHIMS = {
         "_grid_imaging_weights_ext",
         ("grid_imaging_weights", "degrid_imaging_weights"),
     ),
+    "dft_image": (
+        f"{_IMAGING}.gridders.direct_fourier_transform_cpp",
+        "_direct_fourier_transform_ext",
+        ("dft_image", "dft_image_uv_sampling"),
+    ),
 }
 
 #: kernel -> (module, switched entries, modules that import the entries by
@@ -73,7 +78,7 @@ SELF_HOOKED = {
 }
 
 #: Selection that names every kernel and runs the reference everywhere.
-ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref"
+ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref"
 
 #: Source of ``tiny_hogbom(kernels=None)``: one small ``hogbom.clean_cube`` call
 #: through the shim, or through the entry that ``resolve`` gives for
