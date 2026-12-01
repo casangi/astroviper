@@ -526,8 +526,8 @@ def engine_i(fast, entry, isa="best", on_decline=None, report=None, form="part")
     parameters, a private keyword such as ``engine`` or ``isa``), as the GPU
     imager does. ``report(path)`` (if given) is called once the path is
     known, then ``on_decline(*args, **kwargs)`` (if given; the reference
-    binding, for a route that runs it) for a declined call."""
-    # params: a test helper; no kernels value selects engine IR
+    binding, for a route that runs it) for a declined call. A test helper:
+    no ``kernels`` value selects engine IR."""
     if form not in ("part", "image"):
         raise ValueError(f"form={form!r}: expected 'part' or 'image'")
 

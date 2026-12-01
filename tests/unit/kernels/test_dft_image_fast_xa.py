@@ -1284,19 +1284,15 @@ def test_the_sample_floor_takes_engine_xa_from_its_value(fast, entry, row, w):
 
 @pytest.mark.parametrize("name", ["c64_zero", "odd_33x33_true"])
 def test_the_trace_names_engine_xa(fast, tmp_path, name):
-    from astroviper._kernels import _switch
+    """A call that ``resolve`` gives for ``dft_image=fast`` with a trace (as
+    a call site resolves it) writes engine XA's path and the small-angle
+    mode."""
+    from astroviper._kernels import resolve
 
     call = _at_floor(name)
+    kernels = {"selection": "dft_image=fast", "trace": str(tmp_path)}
     with np.errstate(all="ignore"):
-        _switch._call_traced(
-            str(tmp_path),
-            "dft_image",
-            call.entry,
-            "fast",
-            fast.bind(call.entry),
-            call.args,
-            call.kwargs,
-        )
+        resolve(kernels, "dft_image", call.entry)(*call.args, **call.kwargs)
     (trace,) = tmp_path.glob("kernels-*.jsonl")
     record = json.loads(trace.read_text().splitlines()[-1])
     assert (record["path"], record["small_angle"], record["error"]) == ("X", "P", None)
