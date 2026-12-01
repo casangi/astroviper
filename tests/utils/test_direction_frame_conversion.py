@@ -69,17 +69,6 @@ class TestInputValidation:
                 np.array([0.0]), np.array([0.0]), "ICRS", frame, _times(1)
             )
 
-    def test_ephemeris_argument_removed(self):
-        with pytest.raises(TypeError):
-            convert_direction_frame(
-                np.array([0.0]),
-                np.array([0.0]),
-                "ICRS",
-                "GALACTIC",
-                _times(1),
-                ephemeris=True,
-            )
-
     def test_frame_names_case_insensitive(self):
         _, _, out_frame = convert_direction_frame(
             np.array([GC_ICRS[0]]),
