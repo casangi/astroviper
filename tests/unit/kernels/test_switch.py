@@ -107,7 +107,7 @@ def test_registry_holds_the_reference_pairs():
         "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
         "grid": {"ref", "fast", "gpu", "ref1"},
-        "weights": {"ref"},
+        "weights": {"ref", "fast", "gpu"},
         "dft_image": {"ref", "fast"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
@@ -540,10 +540,10 @@ INVALID_VALUES = [
         "its implementations: gpu, ref",
     ),
     (
-        "weights=gpu",
+        "weights=ref1",
         ValueError,
-        "kernels='weights=gpu', token 'weights=gpu': 'weights' has no implementation "
-        "'gpu'; its implementations: ref",
+        "kernels='weights=ref1', token 'weights=ref1': 'weights' has no implementation "
+        "'ref1'; its implementations: fast, gpu, ref",
     ),
     (
         "dft_image=gpu",
@@ -601,9 +601,9 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: asp, dft, fft, grid, hogbom",
+            "kernels with one: asp, dft, fft, grid, hogbom, weights",
         )
-        for kernel in ("weights", "hogbum")
+        for kernel in ("dft_image", "hogbum")
     ],
     (
         {"gpu_min_size": {"hogbom": -1}},
@@ -686,37 +686,41 @@ KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image")
     "value, selection",
     [
         ("ref", "ref ref ref ref ref ref ref"),
-        ("fast", "fast fast fast ref fast ref fast"),
-        ("gpu", "gpu gpu gpu gpu gpu ref ref"),
-        ("gpu,fft=ref", "gpu gpu gpu ref gpu ref ref"),
+        ("fast", "fast fast fast ref fast fast fast"),
+        ("gpu", "gpu gpu gpu gpu gpu gpu ref"),
+        ("gpu,fft=ref", "gpu gpu gpu ref gpu gpu ref"),
         ("asp=gpu", "ref ref gpu ref ref ref ref"),
-        ("fast,asp=gpu", "fast fast gpu ref fast ref fast"),
-        ("gpu,asp=fast", "gpu gpu fast gpu gpu ref ref"),
+        ("fast,asp=gpu", "fast fast gpu ref fast fast fast"),
+        ("gpu,asp=fast", "gpu gpu fast gpu gpu gpu ref"),
         ("dft=gpu", "gpu ref ref ref ref ref ref"),
-        ("gpu,dft=fast", "fast gpu gpu gpu gpu ref ref"),
-        ("fast,dft=gpu", "gpu fast fast ref fast ref fast"),
-        ("fast,hogbom=gpu", "fast gpu fast ref fast ref fast"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast ref fast"),
+        ("gpu,dft=fast", "fast gpu gpu gpu gpu gpu ref"),
+        ("fast,dft=gpu", "gpu fast fast ref fast fast fast"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast fast fast"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast fast"),
         ("dft=fast", "fast ref ref ref ref ref ref"),
         ("ref,hogbom=fast", "ref fast ref ref ref ref ref"),
         ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref ref"),
         ({}, "ref ref ref ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast ref fast"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast fast"),
         ("grid=ref1", "ref ref ref ref ref1 ref ref"),
         ("ref1", "ref ref ref ref ref1 ref ref"),
         ("ref1,grid=ref", "ref ref ref ref ref ref ref"),
-        ("fast,grid=ref1", "fast fast fast ref ref1 ref fast"),
-        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 ref ref"),
-        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref ref fast"),
+        ("fast,grid=ref1", "fast fast fast ref ref1 fast fast"),
+        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 gpu ref"),
+        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref fast fast"),
         ("weights=ref", "ref ref ref ref ref ref ref"),
         ("grid=fast", "ref ref ref ref fast ref ref"),
-        ("fast,grid=ref", "fast fast fast ref ref ref fast"),
+        ("fast,grid=ref", "fast fast fast ref ref fast fast"),
+        ("weights=fast", "ref ref ref ref ref fast ref"),
+        ("fast,weights=ref", "fast fast fast ref fast ref fast"),
         ("grid=gpu", "ref ref ref ref gpu ref ref"),
-        ("gpu,grid=ref", "gpu gpu gpu gpu ref ref ref"),
+        ("gpu,grid=ref", "gpu gpu gpu gpu ref gpu ref"),
+        ("weights=gpu", "ref ref ref ref ref gpu ref"),
+        ("gpu,weights=fast", "gpu gpu gpu gpu gpu fast ref"),
         ("dft_image=fast", "ref ref ref ref ref ref fast"),
-        ("fast,dft_image=ref", "fast fast fast ref fast ref ref"),
+        ("fast,dft_image=ref", "fast fast fast ref fast fast ref"),
         ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast"),
-        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu ref fast"),
+        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu gpu fast"),
     ],
     ids=str,
 )
@@ -897,6 +901,7 @@ def test_the_real_gpu_modules_take_their_options(fresh):
         ("fft", ("ifft_uv_to_lm",)),
         ("grid", ("anti_alias_grid",)),
         ("dft", ("dft_predict",)),
+        ("weights", ("grid_imaging_weights",)),
     ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:

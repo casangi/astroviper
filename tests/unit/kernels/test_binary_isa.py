@@ -83,6 +83,7 @@ FAST_MODULES = [
 BASELINE_FAST_MODULES = [
     "_kernels/fast/aspclean/_aspclean_fast_ext",
     "_kernels/fast/aspclean/_aspclean_dev_ext",
+    "_kernels/fast/weights/_weights_fast_ext",
 ]
 #: Modules built again from another fast module's sources, with other code and
 #: class layouts under the same names: they export their ``PyInit_*`` alone.

@@ -467,6 +467,8 @@ def test_bare_defaults_are_refused(value):
         ("grid=ref1,hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
         ("grid=ref1", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
         ("grid=gpu", {}, {"gpu_min_size": {"grid": 0}}),
+        ("weights=gpu", {}, {"gpu_min_size": {"weights": 0}}),
+        ("weights=fast", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
         (
             "grid=gpu,hogbom=gpu",
             {"gpu_min_size": 4096},
