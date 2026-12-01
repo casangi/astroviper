@@ -274,7 +274,7 @@ def test_a_busy_device_routes_the_kernels_that_may_and_the_others_wait():
     t0 = time.monotonic()
     for kernel in sorted(_runtime.ROUTE_WHEN_BUSY):
         _held(device, kernel, out)
-    assert [held for _, held, _ in out] == [False] * 4
+    assert [held for _, held, _ in out] == [False] * len(_runtime.ROUTE_WHEN_BUSY)
     assert out[-1][2] - t0 < 0.5 and device.lock.locked()
     waiting, entered = [], threading.Event()
     thread = threading.Thread(target=_held, args=(device, "hogbom", waiting, entered))
