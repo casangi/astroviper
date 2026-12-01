@@ -49,11 +49,17 @@ imaging-weight shim, ``imaging_weighting/grid_imaging_weights_cpp``, and the
 ``dft_image`` entries (the DFT imaging) those of the DFT shim,
 ``gridders/direct_fourier_transform_cpp``, beside ``dft_predict``.
 ``dft_image=fast`` (``_kernels.fast.dft_image``) gives the reference's
-normalizations and, on every call without a kept sample with w != 0, its
-images bit for bit; on its small-angle tiles it evaluates the w term with
-the function that the reference's Taylor polynomial truncates (small-angle
-mode ``"P"``), which agrees to rounding. A call that the reference would
-not run as given, or that it cannot take, runs the reference.
+normalizations bit for bit. Where the image grid folds (its l and m
+values pair into mirror classes, as on xradio's centred grids) and a
+call has at least ``XA_MIN_SAMPLES`` kept samples per plane with a
+kept sample, it runs engine XA, whose images agree with the
+reference's to rounding (within a stated bound; not its bits). Other
+calls run engine IR, whose images are the reference's bit for bit on
+every call without a kept sample with w != 0; on its small-angle
+tiles it evaluates the w term with the function that the reference's
+Taylor polynomial truncates (small-angle mode ``"P"``), which agrees
+to rounding. A call that the reference would not run as given, or
+that it cannot take, runs the reference.
 
 ``grid=ref1`` (``_kernels.fast.grid_ref1``) runs the reference gridder with
 ``processing_function_threads=1`` wherever the binding takes the count it is
