@@ -11,7 +11,7 @@ options replace P10's variables).
   (subnormals, signed zeros, infinities; NaN where NumPy has NaN) for float
   and double (``test_dft_phasor`` compiles after the tuple).
 * The device lock (P6): :func:`_runtime.claim` lets a kernel of
-  ``ROUTE_WHEN_BUSY`` (grid, asp, dft, dft_image) take the lock or, when
+  ``ROUTE_WHEN_BUSY`` (grid, asp, dft, dft_image, weights) take the lock or, when
   another call holds it, go on at once without it; hogbom and fft wait for it.
 * The options: a ``gpu`` module's settings are its ``bind`` options
   ``gpu_min_size`` and ``gpu_memory_limit``, validated by
@@ -245,7 +245,7 @@ def _held(device, kernel, out, entered=None):
 
 
 def test_route_when_busy_names_the_kernels_with_the_gpus_bits_on_the_cpu():
-    assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft", "dft_image"}
+    assert _runtime.ROUTE_WHEN_BUSY == {"grid", "asp", "dft", "dft_image", "weights"}
     assert _runtime.DEVICE_BUSY == "device_busy"
     assert not {"hogbom", "fft"} & _runtime.ROUTE_WHEN_BUSY
 

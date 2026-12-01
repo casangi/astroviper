@@ -21,7 +21,7 @@ kernel         entries                           implementations
 ``grid``       ``anti_alias_grid``,              ``ref``, ``fast``, ``gpu``, ``ref1``
                ``anti_alias_grid_uv_sampling``,
                ``anti_alias_degrid``
-``weights``    ``grid_imaging_weights``,         ``ref``
+``weights``    ``grid_imaging_weights``,         ``ref``, ``fast``, ``gpu``
                ``degrid_imaging_weights``
 ``dft_image``  ``dft_image``,                    ``ref``, ``fast``
                ``dft_image_uv_sampling``
@@ -35,7 +35,9 @@ and ``dft_image=fast``, which agree with it to rounding, and ``grid=fast`` and
 thread change from run to run), and the reference's degridded visibilities.
 ``dft=fast`` gives the reference's bits on the planes that its path B
 computes with engine R; its path S and its engine O, which path B's engine
-rule takes for dense mirror-symmetric planes, agree to rounding. The ``fft``
+rule takes for dense mirror-symmetric planes, agree to rounding.
+``weights=fast`` and ``weights=gpu`` give the reference's bits at any
+``processing_function_threads`` (the reference ignores it). The ``fft``
 entries are the uv <-> lm transforms of
 ``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``: its
 callers there (the image, PSF and model transforms) and in ``feather.py``
@@ -70,15 +72,15 @@ a selection::
     <kernel>  := dft | hogbom | asp | fft | grid | weights | dft_image
 
 A leading bare ``<impl>`` selects it for every kernel that has it (so
-``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``
-and ``dft_image=fast``, ``"gpu"`` selects ``dft=gpu``, ``hogbom=gpu``,
-``asp=gpu``, ``fft=gpu`` and ``grid=gpu``, and ``"ref1"`` selects
-``grid=ref1``); each ``<kernel>=<impl>``
-then sets one kernel; kernels that no token names stay ``ref``. The grammar
-is strict: lowercase, no spaces, no kernel named twice, and ``""`` is
-refused. A bare token covers the kernels registered when it is read, so the
-meaning of ``"fast"`` grows as kernels gain a ``fast`` implementation; a
-selection that must stay the same names each of its kernels
+``"fast"`` selects ``dft=fast``, ``hogbom=fast``, ``asp=fast``, ``grid=fast``,
+``weights=fast`` and ``dft_image=fast``, ``"gpu"`` selects ``dft=gpu``,
+``hogbom=gpu``, ``asp=gpu``, ``fft=gpu``, ``grid=gpu`` and ``weights=gpu``,
+and ``"ref1"`` selects ``grid=ref1``); each ``<kernel>=<impl>`` then sets one
+kernel; kernels that no token names stay ``ref``. The grammar is strict:
+lowercase, no spaces, no kernel named twice, and ``""`` is refused. A bare
+token covers the kernels registered when it is read, so the meaning of
+``"fast"`` grows as kernels gain a ``fast`` implementation; a selection that
+must stay the same names each of its kernels
 (``"dft=fast,hogbom=gpu,asp=fast,fft=gpu"``). ``"ref"`` routes through the
 switch to the reference entries themselves (traced only when a trace is
 set). Examples: ``"fast"``, ``"fast,hogbom=gpu"``,
@@ -97,9 +99,10 @@ default, any other key is refused, and the dict is never modified:
     (default 16,384 = 128**2); ``asp``, the pixels of a plane (default 16,384 =
     128**2); ``grid``, the stencil updates of a call (visibilities x
     support**2; default 156,000,000); ``dft``, the terms of a call (its
-    samples x the image's pixels, n_l n_m; default 1,000,000,000 = 10**9).
-    ``0`` sends every call the GPU can take to the GPU. An entry for a kernel
-    not selected as ``gpu`` has no effect.
+    samples x the image's pixels, n_l n_m; default 1,000,000,000 = 10**9);
+    ``weights``, the samples of a call (n_time x n_baseline x n_vis_chan;
+    default 6,000,000). ``0`` sends every call the GPU can take to the GPU.
+    An entry for a kernel not selected as ``gpu`` has no effect.
 ``"gpu_memory_limit"`` (int, str or None, default None)
     The most device memory a ``gpu`` call may use, counting what CuPy's memory
     pool of the process already holds: a byte count ``> 0`` or ``"<p>%"``
@@ -111,7 +114,8 @@ default, any other key is refused, and the dict is never modified:
     ``asp`` with ``asp=fast``, its slots first cut to those that fit
     (``"no_slot"`` when none does); ``grid`` on its CPU path (``grid=fast``,
     or ``grid=ref1`` and, for the degrid, the reference when it is not built);
-    ``dft`` with ``dft=fast`` (the reference for the calls that it declines).
+    ``dft`` with ``dft=fast`` (the reference for the calls that it declines);
+    ``weights`` with ``weights=fast`` (the reference when it is not built).
     CuPy's own pool limit, when set, applies as well; the pool's limit itself
     is never changed, so other CuPy code of the process is not limited by
     this option. None: no limit beyond CuPy's.
@@ -153,6 +157,14 @@ it routes there (``_kernels.gpu.grid`` lists the reasons: below the floor, a
 ``pol_map`` other than ``arange`` of 1, 2 or 4, a support above 32, too many
 channels for a chunk, does not fit, the transfer rule, a NaN, the device busy)
 and the calls that it declines (those the reference would not run as given).
+``weights=gpu`` (see ``_kernels.gpu.weights``) runs on its CPU path,
+``weights=fast``, the calls that it routes there (below the floor, a
+floating-point state other than the default, too many channels for a chunk,
+does not fit, the device busy) and runs the reference on the calls that it
+declines (those the reference would not run as given or to its end); without
+``weights=fast`` built it runs every call on the reference. ``weights=gpu``
+runs on the GPU on x86-64 hosts only (the device makes x86's NaN results); on
+other hosts its calls run on ``weights=fast`` (routed ``"fp_environment"``).
 ``dft=gpu`` (see ``_kernels.gpu.dft``) runs on the GPU the calls that
 ``dft=fast`` runs on its path S (``gpu_s``: path S's operations, its bytes)
 and on its path B with every model plane on engine R (the reference's
