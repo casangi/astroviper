@@ -290,7 +290,7 @@ struct Formed {
 Decision decide_call(const Call& call, Engine engine, i64* plane_start, const Kernels& routines,
                      Formed* formed, bool values, bool fold) {
     Decision d{Path::declined, Reason::empty, 0, 0, 0, 0.0};
-    if (call.n_l * call.n_m == 0) return d;  // n_m = 0: the reference's SIGFPE, kept
+    if (call.n_l * call.n_m == 0) return d;  // no pixel: the reference runs it (main's #479)
     const i64 planes = n_planes(call);
     std::vector<i64> counts(static_cast<std::size_t>(planes + 1));
     std::vector<double> min_two_pi_w(static_cast<std::size_t>(planes));

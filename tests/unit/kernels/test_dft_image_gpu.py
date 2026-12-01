@@ -41,7 +41,7 @@ exceptions for every call that the shared predicate
   GPU writes IR's bytes on every call, U-I2 (b)) at ``"best"`` and, where
   that is AVX2, ``"generic"``, both checked equal to
   ``ir_twin(small_angle="P")``; on the shared corpus and every decline
-  (test 5; n_m = 0 in a fresh interpreter) ``decide(engine="I")``'s path is
+  (test 5, n_m = 0 among them since #479) ``decide(engine="I")``'s path is
   the path of fast's engine IR (of its own call, for a decline), the public
   call ``bind(entry)`` takes the routing rule's path (``"I"`` or ``"X"``,
   ``cases.expected_path``), the GPU's call has engine IR's outcome (bytes,
