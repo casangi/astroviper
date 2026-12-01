@@ -192,6 +192,11 @@ template <typename ModelT>
 bool analyse_plane(const ModelT* plane, i64 n_l, i64 n_m, const i64* pol_map, i64 n_pol,
                    const double* m, int threads, PlaneLayout& layout);
 
+// The layouts of the planes with samples that decide analysed when it kept a decision of path S,
+// in their order (a_time, then a_chan; none for another path): analyse_plane's, for a router
+// that needs them (dft=gpu's gpu_s, which then analyses no plane again).
+const std::vector<PlaneLayout>& kept_layouts(const KeptDecision& kept);
+
 // 64-byte aligned doubles, uninitialised, kept between uses: get(n) returns
 // room for n values (reallocated only when it grows).
 class Buffer {

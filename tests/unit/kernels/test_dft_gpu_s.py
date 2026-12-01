@@ -27,7 +27,7 @@ first of 28 (the twin); the second of 28, the second of 30 and 31 run on
 it. Tests 32-37 are fix round 1's (review r1): 32-36 need no device (33, 36
 and the second of 35 use the twin); the second of 37 runs on it. Test 38
 is the kernels parameter's conversion (the twin), 39 D-M28's and 40 B2's (no
-device).
+device); of step 5's follow-up D2, 41 runs on it, 42 needs none.
 
 1. Twin's cosine and sine are the fast extension's ``cos_sin_turns`` bit for
    bit on 2^16 structured turns: +-0, ties at k/8, one ulp either side of
@@ -188,9 +188,9 @@ device).
     path ``"gpu"`` (engine R by L3b's rule, w != 0); B-sparse_95 on the
     device, shared with the CPU and at the EMU mask 15, dft=fast's bytes.
 38. ``_cpu_isa`` is the ``isa`` of every call of the fast extension on
-    gpu_s's route (the call's ``decide``, each plane's ``_analyse`` and
-    ``_pack``, the CPU share's ``decide`` and ``dft_predict``), at both
-    values in process, with dft=fast's bytes.
+    gpu_s's route (the call's ``decide``, each plane's ``_pack``, the CPU
+    share's ``decide`` and ``dft_predict``; no ``_analyse``, test 42), at
+    both values in process, with dft=fast's bytes.
 39. D-M28: the CPU-rate model holds to the physical cores and the factors
     are keyed by the kind and the threads: at threads 0 (24 logical CPUs, 12
     cores) one GPU wall at D2's warm factor 0.485 leaves the call shared
@@ -199,6 +199,17 @@ device).
 40. B2: gpu_s's fill bound counts the call's threads at most the
     physical cores (threads 0 on 24 logical CPUs of 12 cores: 12 threads'
     bound).
+41. ``_fail_plane`` on gpu_s: the k-th plane begun fails at its first
+    launch (shared and unshared): gpu_s's error, ``samples_written``, the
+    samples written dft=fast's bytes, the rest untouched; past the planes,
+    nothing.
+42. One analysis per gpu_s call: the kept decision's ``_layouts()`` are
+    ``_analyse``'s (every route case), ``_dft_s.plan`` given it makes the same
+    planes, and through ``gpu.bind`` gpu_s calls ``_analyse`` never (the
+    twin), with dft=fast's bytes.
+43. The GEMM's "auto" EMU mask counts the GEMM's own warps per
+    multiprocessor: mask 15 from 6 on an FP64-starved device (3,905 samples
+    on the RTX 3090), 0 below and on a full-rate one.
 """
 
 import functools
@@ -858,7 +869,15 @@ def test_an_ndarray_subclass(twin, reports):
 
 
 def test_no_layout(monkeypatch, twin, reports):
-    fast = _fast_with(_analyse=lambda *a, **k: None)
+    """Without a kept decision (a decide that keeps none: gpu_s then analyses
+    the planes itself), ``_analyse`` giving no layout routes ``"layout"``,
+    dft=fast's bytes. (With the decision gpu_s takes its layouts: test 42.)"""
+
+    def decide(*args, _keep=False, **kwargs):
+        path, engines = ext.decide(*args, **kwargs)
+        return (path, engines, None) if _keep else (path, engines)
+
+    fast = _fast_with(_analyse=lambda *a, **k: None, decide=decide)
     monkeypatch.setattr(gpu, "_fast_ext", lambda: fast)
     make = _s_make("invariance")
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
@@ -1233,12 +1252,13 @@ def test_no_knob_changes_a_byte(
 ):
     """The block size, the band, the cos/sin variant and the GEMM's EMU mask:
     dft=fast's bytes at every value. ``_variant`` forces the variant and the
-    mask (``"g1,emu15"``, ...); ``"auto"`` takes dft.py's rule, its warp
-    bounds patched to 0 so that every block takes G2 with the mask."""
+    mask (``"g1,emu15"``, ...); ``"auto"`` takes dft.py's rule for the
+    variant, its warp bound patched to 0 so that every block takes G2, and
+    ``_dft_s._gemm_emu`` (patched to the mask) for the GEMM's."""
     _sizes(monkeypatch, n_b, b_r)
     if variant == "auto":
         monkeypatch.setattr(gpu, "_G2_WARPS", 0)
-        monkeypatch.setattr(gpu, "_EMU_WARPS", ((0, emu),))
+        monkeypatch.setattr(_dft_s, "_gemm_emu", lambda device, n: emu)
         option = "auto"
     else:
         option = f"{variant},emu{emu}"
@@ -1246,8 +1266,6 @@ def test_no_knob_changes_a_byte(
     route, outcome = _route(_on_device(_variant=option), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
     planes = _plan(*make())[2]
-    if variant == "auto" and gpu._capability(device) in gpu._FULL_RATE_FP64:
-        emu = 0  # the rule forms no product on the integer pipe there
     _check_device_stats(device, route[1], planes, n_b, b_r, emu)
     assert route[1]["var"] == (2 if variant == "auto" else int(variant[1]))
 
@@ -2667,17 +2685,19 @@ def test_a_cpu_route_takes_the_decision_that_decide_kept(monkeypatch, reports, n
 
 # ---------------------------------------------------------------------------------------------- 28. the variant
 def test_each_block_takes_dft_s_variant(monkeypatch, twin, reports):
-    """Each block's (VAR, EMU) is dft.py's ``_variant`` of its samples, given
-    to the executor's first kernel and the GEMM; the trace's ``var`` and
-    ``emu`` are the pair of the most samples."""
+    """Each block's VAR is dft.py's ``_variant`` of its samples and its EMU,
+    unless ``_variant`` forces one, ``_dft_s._gemm_emu``'s, given to the
+    executor's first kernel and the GEMM; the trace's ``var`` and ``emu`` are
+    the pair of the most samples."""
     _sizes(monkeypatch, 8, 64)
     seen = []
 
     def variant(device, options, n):
         seen.append(n)
-        return (2, 7) if n == 8 else (1, 3)
+        return (2, 0) if n == 8 else (1, 0)
 
     monkeypatch.setattr(gpu, "_variant", variant)
+    monkeypatch.setattr(_dft_s, "_gemm_emu", lambda device, n: 7 if n == 8 else 3)
     make = _s_make("invariance")
     route, outcome = _route(gpu.bind("dft_predict", gpu_min_size=0), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
@@ -2696,18 +2716,21 @@ def _long_s_call(n):
 @pytest.mark.parametrize("warps", (1, 2, 6, 16))
 def test_the_auto_emu_rule_on_the_device(device, monkeypatch, reports, warps, variant):
     """Blocks of 1, 2, 6 and 16 warps per multiprocessor (one block a call):
-    the "auto" rule's (VAR, EMU), dft.py's, on the RTX 3090's class G1 below
-    2 warps, G2, mask 3 from 6 and 15 from 16 warps; ``"g1"`` forces the
-    variant only, ``"g2,emu7"`` both. dft=fast's bytes at every one."""
+    the "auto" VAR, dft.py's rule, on the RTX 3090's class G1 below 2 warps,
+    else G2; the "auto" EMU, the GEMM's (``_dft_s._gemm_emu``: 4 GEMM warps
+    per sample warp, mask 15 from 6 GEMM warps), 0 at 1 warp and 15 from 2;
+    ``"g1"`` forces the variant only, ``"g2,emu7"`` both. dft=fast's bytes
+    at every one."""
     n = warps * 32 * device.sm_count
     monkeypatch.setattr(_dft_s, "_N_B", n)
     make = fc._given(functools.partial(_long_s_call, n))
     assert ext.decide(*make()[0])[0] == "S"
     route, outcome = _route(_on_device(_variant=variant), make, reports)
     assert route[0] == "gpu_s" and outcome == _fast(make)
-    auto = gpu._auto_variant(gpu._capability(device), device.sm_count, n)
+    var = gpu._auto_variant(gpu._capability(device), device.sm_count, n)[0]
+    auto = (var, _dft_s._gemm_emu(device, n))
     if gpu._capability(device) not in gpu._FULL_RATE_FP64:
-        assert auto == {1: (1, 0), 2: (2, 0), 6: (2, 3), 16: (2, 15)}[warps]
+        assert auto == {1: (1, 0), 2: (2, 15), 6: (2, 15), 16: (2, 15)}[warps]
     want = {"auto": auto, "g1": (1, auto[1]), "g2,emu7": (2, 7)}[variant]
     assert (route[1]["var"], route[1]["emu"], route[1]["n_b"]) == (*want, n)
 
@@ -3226,10 +3249,10 @@ def test_cpu_isa_reaches_every_call_of_the_fast_extension(
     route, outcome = _route(bound, make, reports)
     assert route[0] == "gpu_s" and route[1]["cpu_rows"] > 0
     assert outcome == _fast(make)
-    entries = ["decide", "_analyse", "_analyse", "decide", "_pack", "_pack"]
-    entries.append("dft_predict")
+    # no _analyse: gpu_s takes the layouts of the call's decision (test 42)
+    entries = ["decide", "decide", "_pack", "_pack", "dft_predict"]
     assert sorted(spy.calls) == sorted((e, cpu_isa) for e in entries)
-    assert spy.calls[:3] == [(e, cpu_isa) for e in entries[:3]]
+    assert spy.calls[:2] == [("decide", cpu_isa)] * 2
 
 
 # ---------------------------------------------------------------------------------------------- 39. D-M28
@@ -3310,3 +3333,119 @@ def test_the_fill_rule_counts_the_physical_cores(monkeypatch):
         assert reason == want, scale
         if want is None:
             assert [q.mac for q in got] == [q.mac for q in planes]
+
+
+# ---------------------------------------------------------------------------------------------- 41. _fail_plane
+@pytest.mark.parametrize("share", ("off", 0.5), ids=str)
+def test_fail_plane_injects_a_launch_failure_on_gpu_s(device, reports, share):
+    """``_fail_plane=2`` (L4's fault injection, now on gpu_s too): the second
+    plane with samples that the GPU begins fails at its first launch, before
+    any of its device work: ``RuntimeError`` with gpu_s's message and
+    ``samples_written`` (plane 1's GPU rows, and with a share the share's
+    samples once joined), those samples dft=fast's bytes and the rest
+    untouched (test 23's call: 3 planes of 48 samples)."""
+    make = fc._given(_three_planes)
+    args, kwargs = make()
+    planes = _plan(args, kwargs)[2]
+    assert [(q.index, q.n) for q in planes] == [(0, 48), (1, 48), (2, 48)]
+    want = make()[0]
+    fastdft.dft_predict(*want)
+    initial = make()[0][1]
+    threads, used = threading.active_count(), device.pool.used_bytes()
+    reports.clear()
+    with pytest.raises(RuntimeError) as e:
+        _on_device(_share=share, _fail_plane=2)(*args, **kwargs)
+    cause = e.value.__cause__
+    assert type(e.value) is RuntimeError and type(cause) is RuntimeError
+    assert str(cause) == "dft=gpu: injected launch failure at plane 2 (_fail_plane)"
+    assert str(e.value) == f"dft=gpu: gpu_s failed at plane 1 block 0: {cause}"
+    split = 48 if share == "off" else 24  # the GPU's flat rows [0, split)
+    written = split + 3 * (48 - split)
+    assert e.value.samples_written == written
+    assert threading.active_count() == threads and device.pool.used_bytes() == used
+    got, ref, prior = (
+        x.reshape(48, 3, -1) for x in map(fc._words, (args[1], want[1], initial))
+    )
+    np.testing.assert_array_equal(got[:split, 0], ref[:split, 0])  # plane 1
+    np.testing.assert_array_equal(got[:split, 1:], prior[:split, 1:])  # planes 2, 3
+    np.testing.assert_array_equal(got[split:], ref[split:])  # the share's rows
+    ((_, path, fields),) = reports
+    assert path == "gpu_s" and fields["samples_written"] == written
+
+
+def test_fail_plane_beyond_the_planes_changes_nothing(device, reports):
+    """``_fail_plane`` past the call's planes injects nothing: dft=fast's
+    bytes on gpu_s."""
+    make = fc._given(_three_planes)
+    route, outcome = _route(_on_device(_share="off", _fail_plane=4), make, reports)
+    assert route[0] == "gpu_s" and outcome == _fast(make)
+
+
+# ---------------------------------------------------------------------------------------------- 42. one analysis
+@pytest.mark.parametrize("name", S_PLAN_CASES)
+def test_the_decision_keeps_the_layouts_of_its_analysis(name):
+    """``decide(..., _keep=True)`` keeps its analysis: ``_Decision._layouts()``
+    are ``_analyse``'s layouts of the planes with samples, in their order,
+    at both ISAs, and ``_dft_s.plan`` given the decision makes the planes it
+    makes from ``_analyse``."""
+    args, kwargs = _s_make(name)()
+    path, engines, decision = ext.decide(*args, _keep=True, **kwargs)
+    assert path == "S"
+    layouts = decision._layouts()
+    call, plan, planes = _plan(args, kwargs)
+    assert len(layouts) == len(planes) == len(plan.planes)
+    for layout, q in zip(layouts, planes, strict=True):
+        _same_layout(layout, q.layout)
+    options = gpu._options(0, None, "auto", "auto", "best", None)
+    reason, kept = _dft_s.plan(ext, call, plan, options, decision)
+    assert reason is None and len(kept) == len(planes)
+    for a, b in zip(kept, planes, strict=True):
+        assert (a.index, a.n, a.C, a.R, a.F, a.mac) == (
+            b.index,
+            b.n,
+            b.C,
+            b.R,
+            b.F,
+            b.mac,
+        )
+        _same_layout(a.layout, b.layout)
+        np.testing.assert_array_equal(a.rows, b.rows)
+
+
+@pytest.mark.parametrize("share", ("off", 0.5), ids=str)
+def test_gpu_s_analyses_no_plane_again(monkeypatch, twin, reports, share):
+    """Step 5 D2 (the second analysis per S call): through ``gpu.bind`` the
+    gpu_s route runs ``decide()`` once and ``_analyse`` never (it takes the
+    decision's layouts; before, once per plane), with dft=fast's bytes."""
+    seen = []
+    monkeypatch.setattr(gpu, "_fast_ext", lambda: _counting(seen))
+    make = _s_make("invariance")
+    route, outcome = _route(
+        gpu.bind("dft_predict", gpu_min_size=0, _share=share), make, reports
+    )
+    assert route[0] == "gpu_s" and outcome == _fast(make)
+    assert seen == []
+
+
+# ---------------------------------------------------------------------------------------------- 43. the GEMM's mask
+def test_the_gemms_emu_mask_follows_its_own_warps(monkeypatch):
+    """Step 5 D2 (item 4): the "auto" EMU mask of gpu_s's GEMM counts the
+    GEMM's warps per multiprocessor (64 x 64 tiles of a band, 8 warps each),
+    not one per sample: on the RTX 3090 (82 multiprocessors, 8.6) mask 15
+    from 62 tiles (3,905 samples, 6.05 warps; d3's bench at 8,192 samples:
+    x0.78 and x0.82 against mask 0), mask 0 below and on a full-rate FP64
+    device (8.0); a band of more than 64 rows counts its row tiles."""
+    device = types.SimpleNamespace(sm_count=82)
+    monkeypatch.setattr(gpu, "_capability", lambda device: "86")
+    assert _dft_s._GEMM_EMU_WARPS == 6 and _dft_s._B_R == 64
+    assert [_dft_s._gemm_emu(device, n) for n in (1, 3904, 3905, 8192, 1 << 20)] == [
+        0,
+        0,
+        15,
+        15,
+        15,
+    ]
+    monkeypatch.setattr(_dft_s, "_B_R", 128)
+    assert [_dft_s._gemm_emu(device, n) for n in (1920, 1921)] == [0, 15]
+    monkeypatch.setattr(gpu, "_capability", lambda device: "80")
+    assert _dft_s._gemm_emu(device, 1 << 20) == 0

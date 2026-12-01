@@ -59,9 +59,10 @@
 namespace dft_fast {
 
 // A decision kept by decide (dft_fast.hpp): its path, path B's engines and engine O's counting
-// passes, and the inputs that they depend on besides the model's values (the engine rule and
-// the counts are functions of a plane's kept pixels, l, m and pol_map; the planes with samples,
-// of the rows and maps), which predict compares with its own call's before it takes them.
+// passes, its planes' layouts (kept_layouts: a router's, never predict's), and the inputs
+// that they depend on besides the model's values (the engine rule and the counts are functions
+// of a plane's kept pixels, l, m and pol_map; the planes with samples, of the rows and maps),
+// which predict compares with its own call's before it takes them.
 struct KeptDecision {
     // A plane with samples: its model time and channel, and its layout's kept pixels, kept
     // rows and components.
@@ -79,6 +80,7 @@ struct KeptDecision {
     std::vector<PlaneKey> planes;
     std::vector<BEngine> engines;  // path B: per plane
     std::vector<OCounts> counts;   // path B: per plane, its counting pass if engine O's
+    std::vector<PlaneLayout> layouts;  // path S: per plane, decide's analysis (kept_layouts)
 };
 
 namespace {
@@ -493,6 +495,10 @@ Route decide_model(const Call& call, std::shared_ptr<const KeptDecision>* kept) 
         made->m.assign(call.m, call.m + call.n_m);
         made->pol_map.assign(call.pol_map, call.pol_map + call.n_pol);
         made->planes = plane_keys(decision.planes);
+        if (decision.path == Path::separable) {  // path S's, for gpu_s (kept_layouts)
+            made->layouts.reserve(decision.planes.size());
+            for (Plane& plane : decision.planes) made->layouts.push_back(std::move(plane.layout));
+        }
         made->engines = std::move(decision.engines);
         made->counts = std::move(decision.counts);
         *kept = std::move(made);
@@ -556,6 +562,8 @@ Route decide(const Call& call, std::shared_ptr<const KeptDecision>* kept) {
     }
     return Route{};
 }
+
+const std::vector<PlaneLayout>& kept_layouts(const KeptDecision& kept) { return kept.layouts; }
 
 const Kernels& kernels(astroviper::fast::Isa isa) {
 #if defined(AV_HAVE_AVX2)
