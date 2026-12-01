@@ -164,11 +164,12 @@ def test_dft_gpu_executes_on_the_device_only(path, executed):
 
 
 @pytest.mark.parametrize(
-    "path, executed", [("I", True), ("declined", False), ("fast", False)]
+    "path, executed",
+    [("I", True), ("X", True), ("declined", False), ("fast", False)],
 )
-def test_dft_image_fast_executes_on_path_i(path, executed):
-    """A dft_image=fast call executes it on path "I" (engine IR); a declined
-    one ran the reference."""
+def test_dft_image_fast_executes_on_paths_i_and_x(path, executed):
+    """A dft_image=fast call executes it on path "I" (engine IR) or "X"
+    (engine XA, where the grid folds); a declined one ran the reference."""
     record = _record(15.0, impl="fast", path=path, entry="dft_image")
     record["kernel"] = "dft_image"
     selection = {"dft_image": "fast"}
@@ -995,10 +996,11 @@ def test_the_weights_rows_were_measured_under_weights_ref():
 
 
 def test_the_dft_image_rows_were_measured_under_dft_image_fast():
-    """The 8 files whose calls ran the DFT imager's entries on path "I" in the
-    sharded ``dft_image=fast`` run of the unit suite and in a run of the
-    component files: both entries in each, except the point spread function
-    driver's file, which images only the uv sampling."""
+    """The 8 files whose calls ran the DFT imager's entries in the sharded
+    ``dft_image=fast`` run of the unit suite and in a run of the component
+    files (on path "I"; on "I" or "X" since engine XA, L9b's G7): both
+    entries in each, except the point spread function driver's file, which
+    images only the uv sampling."""
     rows = {path: k["dft_image"] for path, k in MANIFEST.items() if "dft_image" in k}
     assert len(rows) == 8
     psf = "tests/unit/distributed_applications/imaging/"
