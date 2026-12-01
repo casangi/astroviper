@@ -454,6 +454,15 @@ def _expected_without_fast(name):
 
 
 # ---------------------------------------------------------------------------------------------- fixtures
+def _patch_device(monkeypatch, device, name, value):
+    """Patch ``device.<name>`` on the shared Device instance and leave nothing
+    on it afterwards: ``monkeypatch.setattr``'s undo would set the class's
+    bound method back as an instance attribute, which shadows every later
+    class-level patch of ``Device`` (another test file's ``type(device)``);
+    the instance dict's key is deleted instead."""
+    monkeypatch.setitem(vars(device), name, value)
+
+
 @pytest.fixture
 def reports(monkeypatch):
     """The module's reports, ``(kernel, path, fields)`` in order."""
@@ -2424,7 +2433,7 @@ def test_prewarm_call(device, monkeypatch, reports):
             asked.extend(name_expressions)
         return module(name, name_expressions, *args, **kwargs)
 
-    monkeypatch.setattr(device, "module", spy)
+    _patch_device(monkeypatch, device, "module", spy)
     writes = []
     write = gpu._write
 
@@ -3087,7 +3096,7 @@ def test_a_failure_on_the_device_is_a_runtime_error(device, reports, monkeypatch
         raise RuntimeError(f"cannot compile or load cuda/{name}.cu: a stub")
 
     if kind == "compile":
-        monkeypatch.setattr(device, "module", no_module)
+        _patch_device(monkeypatch, device, "module", no_module)
     else:
         monkeypatch.setattr(gpu, "_launch", fail)
     args, kwargs = fc._given(_three_planes)()
@@ -3198,7 +3207,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
         reclaimed.append(True)
         return reclaim()
 
-    monkeypatch.setattr(device, "reclaim", spy)
+    _patch_device(monkeypatch, device, "reclaim", spy)
     if after == "fits":  # nothing available at first, then a terabyte
         available, limits = iter([(0, None), (1 << 40, None)]), []
 
@@ -3206,7 +3215,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
             limits.append(limit)
             return next(available)
 
-        monkeypatch.setattr(device, "available", given)
+        _patch_device(monkeypatch, device, "available", given)
     else:
         monkeypatch.setattr(gpu, "_footprint", lambda *args: (1 << 62, 1, 1))
     make = fc._given(fc.B_CASES["planes_and_maps"])
