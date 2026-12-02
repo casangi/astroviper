@@ -144,8 +144,7 @@ def test_calibration_solutions(fringe_fit):
     calibration_tree = fringe_fit["calibration_tree"]
     assert len(calibration_tree) == 2  # one solution set per spectral window
     spectral_windows = sorted(
-        solution.attrs["spectral_window_name"]
-        for solution in calibration_tree.values()
+        solution.attrs["spectral_window_name"] for solution in calibration_tree.values()
     )
     assert spectral_windows == ["spw_0", "spw_1"]
     for solution in calibration_tree.values():
