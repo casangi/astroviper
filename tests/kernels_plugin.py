@@ -177,7 +177,7 @@ MANIFEST = {
     f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
     f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT | _GRID_DEGRID,
     f"{_PF}/test_serialized_buffers.py": _GRID | _WEIGHTS,
-    "tests/component/test_extended_source_simulated.py": _DFT_IMAGE,
+    "tests/component/test_extended_source_simulated.py": _DFT | _DFT_IMAGE,
     "tests/component/test_single_channel_imaging_consistency.py": _DFT
     | _DFT_IMAGE
     | _HOGBOM_CUBE,
