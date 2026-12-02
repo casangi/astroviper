@@ -46,10 +46,21 @@ pre-commit install          # installs ruff + nbstripout git hooks
 ## Fast CPU and GPU kernels
 
 The imaging, point spread function, feather and simulation drivers take an
-optional `kernels` parameter. It selects other implementations of four compute
-kernels: the DFT prediction (`dft`), the Hogbom and Asp model updates (`hogbom`,
-`asp`) and the uv <-> lm FFTs (`fft`). The default, `None`, runs the reference
-kernels, as without the parameter.
+optional `kernels` parameter. It selects other implementations of seven
+compute kernels: the DFT prediction (`dft`), the Hogbom and Asp model updates
+(`hogbom`, `asp`), the uv <-> lm FFTs (`fft`), the gridder (`grid`), the
+imaging-weight gridder (`weights`) and the DFT imaging (`dft_image`). The
+default, `None`, runs the reference kernels, as without the parameter.
+
+| kernel      | implementations              |
+|-------------|------------------------------|
+| `dft`       | `ref`, `fast`, `gpu`         |
+| `hogbom`    | `ref`, `fast`, `gpu`         |
+| `asp`       | `ref`, `fast`, `gpu`         |
+| `fft`       | `ref`, `gpu`                 |
+| `grid`      | `ref`, `fast`, `gpu`, `ref1` |
+| `weights`   | `ref`, `fast`, `gpu`         |
+| `dft_image` | `ref`, `fast`, `gpu`         |
 
 ```python
 image_cube_single_field(..., kernels="fast")  # every fast CPU kernel
@@ -65,10 +76,18 @@ image_cube_single_field(
 
 - The `fast` kernels are built with the package. The `gpu` kernels need CuPy,
   which the `gpu` extra installs on Linux x86-64: `pip install "astroviper[gpu]"`.
-- Results: bit for bit the reference's, except `dft=fast` and `fft=gpu`, which
-  agree with it to rounding.
+- Results: bit for bit the reference's, except `dft=fast`, `dft=gpu` (which
+  writes `dft=fast`'s bytes), `fft=gpu`, `dft_image=fast` (its engine XA, on
+  image grids that fold into mirror classes) and `dft_image=gpu` (which writes
+  the bytes of `dft_image=fast`'s engine IR), which agree with it to rounding.
+  `grid=fast` and `grid=gpu` give the grids of `grid=ref1`, the reference
+  gridder at one thread, bit for bit (the reference's grids at more than one
+  thread change from run to run).
 - A `gpu` call below its `gpu_min_size`, or that does not fit in its
   `gpu_memory_limit` or in the free device memory, runs on the CPU.
+- Every option is a field of the `kernels` value, a parameter of the driver
+  (the selection, `gpu_min_size`, `gpu_memory_limit` and `trace`), not an
+  environment variable.
 - `python -m astroviper._kernels --check "fast,hogbom=gpu"` checks a value
   before a long run: that it is valid, that what it selects is built, and that
   a `gpu` selection finds CuPy and its CUDA libraries (no GPU is used).
