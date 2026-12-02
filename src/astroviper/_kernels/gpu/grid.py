@@ -69,7 +69,8 @@ Each call takes one path, reported to the kernel switch for its trace line:
 ``"routed"``
     The GPU entries take the call as given, but the CPU path runs it, for the
     trace line's ``reason``: ``"empty"`` (no visibility), ``"floor"`` (fewer
-    stencil updates, visibilities x support**2, than ``gpu_min_size``, the
+    stencil updates, visibilities (n_time x n_baseline x n_chan x n_pol,
+    polarizations counted) x support**2, than ``gpu_min_size``, the
     option of :func:`bind`, ``kernels["gpu_min_size"]["grid"]``; default
     ``DEFAULT_MIN_SIZE``), ``"pol_map"`` (``pol_map``
     is not ``arange(n_pol)`` with ``n_pol`` 1, 2 or 4), ``"support"`` (more
@@ -86,8 +87,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
     The GPU entries do not take the call as given: every call that the
     reference binding would not run exactly as given (it raises, converts an
     argument into a copy or casts one with its own caster, or runs the call as
-    undefined behaviour: an access out of bounds, an ``int`` overflow, an
-    atomic add on a misaligned grid or normalization), a written array that
+    undefined behaviour: an access out of bounds, an ``int`` overflow), a
+    misaligned grid or normalization (the reference serialises its adds to
+    those through a lock), a written array that
     shares memory with another argument, an array argument that is not
     exactly a ``numpy.ndarray`` (``n_uv`` and ``delta_lm`` included), and the
     calls that ``grid=fast`` declines (``frequency_coord`` and the maps
@@ -261,7 +263,8 @@ def bind(entry, *, gpu_min_size=None, gpu_memory_limit=None):
         ``"anti_alias_grid"``, ``"anti_alias_grid_uv_sampling"`` or
         ``"anti_alias_degrid"``.
     gpu_min_size : int or None
-        The calls of fewer stencil updates (visibilities x support**2) run on
+        The calls of fewer stencil updates (visibilities, n_time x n_baseline
+        x n_chan x n_pol with the polarizations counted, x support**2) run on
         the CPU path; 0 sends every call that the GPU can take to the GPU (and
         turns the transfer rule off). None: ``DEFAULT_MIN_SIZE``.
     gpu_memory_limit : int, str or None

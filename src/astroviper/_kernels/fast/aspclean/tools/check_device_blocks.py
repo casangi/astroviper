@@ -27,7 +27,7 @@ with a base revision, byte for byte:
 * the files that are new since the base are listed, and so are the device-only
   files of a base past asp=gpu's stage 1 (``DEVICE_ONLY``: compiled into the dev
   module only, or this tool), which are not compared: their changes are device
-  changes, which this check does not judge (a later lane may change them).
+  changes, which this check does not judge.
 
 A block that is not well formed fails the check: ``#if ASP_DEVICE`` inside a
 block or inside another conditional, a conditional, ``#elif`` or a second

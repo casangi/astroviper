@@ -30,8 +30,8 @@
 // element is independent: the workers claim chunks of kDegridChunk samples
 // from one counter and write each element once, with the reference's
 // operations (grid_imaging_weights.cpp:212-279). The binding declines a call
-// whose briggs_factors hold a NaN (the reference throws mid-call on one it
-// reads, after writing earlier elements).
+// whose briggs_factors hold a NaN (the reference throws on one that it reads;
+// a declined call gets the reference's outcome).
 //
 // Threads. A call runs on T threads, the caller as worker 0 and T - 1
 // threads started for the call (each in the caller's floating-point control

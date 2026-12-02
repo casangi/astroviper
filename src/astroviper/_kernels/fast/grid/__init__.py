@@ -96,7 +96,8 @@ Each call takes one of two paths:
        polarizations that add nothing), which an unmasked exception could
        trap on where the reference completes;
     5. memory: the gridders' grid and normalization aligned (the reference
-       adds to them by atomic compare-exchange); no written array sharing
+       adds to aligned ones by atomic compare-exchange and serialises its adds
+       to misaligned ones through a lock); no written array sharing
        memory with another array argument; for a misaligned ``cgk_1D``, its
        aligned copy made;
     6. resources: the call's scratch allocated and its threads started,

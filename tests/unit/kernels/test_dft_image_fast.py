@@ -37,7 +37,9 @@ tests engine XA) and its engine's twin.
   takes; a declined call writes nothing and the entry then gives the
   reference's result or exception (the binding's errors, pybind11's
   TypeErrors, converted arguments, aliased outputs, the range and value
-  checks); n_m = 0 declines without running the reference (a subprocess);
+  checks); n_m = 0 declines without running the reference (in a subprocess,
+  where a SIGFPE, the reference's on n_m = 0 before main's #479, would not
+  end the session);
   a keyword ``isa`` or a private option of a public call is refused as the
   reference refuses it; the trace line of a call that ``resolve`` gives for
   ``dft_image=fast`` names the path and the small-angle mode.
@@ -857,8 +859,9 @@ print(fast._pack(call.entry, *call.args, **call.kwargs))
 
 
 def test_n_m_zero_declines_without_running_the_reference(run_python):
-    """n_m = 0 (the reference died of SIGFPE on it before main's #479, the fix
-    of #473): the fast entries decline the call and divide by nothing."""
+    """n_m = 0: the fast entries decline the call and divide by nothing. The
+    reference runs it since main's #479 (the fix of #473) and died of SIGFPE
+    on it before; the subprocess keeps such a crash out of the session."""
     out = run_python("-c", N_M_ZERO, "n_m_zero").split("\n")
     assert out[:4] == ["declined empty", "declined", "declined", "None"]
 

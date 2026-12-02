@@ -38,8 +38,8 @@
 //    polarization (grid), pol_map no longer than the data's polarizations
 //    (degrid), the map values inside the grid, a delta_lm of shape (2,);
 // 4. what the reference would not run to its end with defined results: a
-//    NaN in briggs_factors (degrid: the reference throws on the first one it
-//    reads, after writing the elements before it), every floating-point
+//    NaN in briggs_factors (degrid: the reference throws on one that it reads;
+//    a declined call gets the reference's outcome), every floating-point
 //    exception masked on the calling thread (fp_exceptions_masked: the fast
 //    path runs the reference's operations in another order across samples,
 //    so a trap would stop it elsewhere), and a float32 data_weights

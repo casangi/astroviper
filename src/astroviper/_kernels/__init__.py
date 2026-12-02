@@ -31,10 +31,15 @@ kernel         entries                           implementations
 ``dft=fast``, ``dft=gpu`` (which writes ``dft=fast``'s bytes), ``fft=gpu``,
 ``dft_image=fast`` and ``dft_image=gpu`` (which writes the bytes of
 ``dft_image=fast``'s engine IR), which agree with it to rounding, and
-``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s grids and
-normalizations bit for bit (the reference gridder at one thread; the
-reference's grids at more than one thread change from run to run), and the
-reference's degridded visibilities.
+``grid=fast`` and ``grid=gpu``, which give, on the calls they take,
+``grid=ref1``'s grids and normalizations bit for bit (the reference gridder
+at one thread; the reference's grids at more than one thread change from run
+to run), and the reference's degridded visibilities. A call they decline
+runs the reference as given, on ``processing_function_threads`` threads;
+imaging makes two kinds of such calls from real data, a float32 ``weight``
+(natural weighting of data converted from an MSv2) and cube imaging's
+strided per-channel ``vis_data`` (``_kernels.fast.grid`` lists the rules and
+measures them).
 ``dft=fast`` gives the reference's bits on the planes that its path B
 computes with engine R; its path S and its engine O, which path B's engine
 rule takes for dense mirror-symmetric planes, agree to rounding.
@@ -105,7 +110,8 @@ default, any other key is refused, and the dict is never modified:
     ``_switch``): ``hogbom``, the pixels that the largest plane with a budget
     searches (default 2,359,296 = 1536**2); ``fft``, the pixels of a plane
     (default 16,384 = 128**2); ``asp``, the pixels of a plane (default 16,384 =
-    128**2); ``grid``, the stencil updates of a call (visibilities x
+    128**2); ``grid``, the stencil updates of a call (its visibilities,
+    n_time x n_baseline x n_chan x n_pol, polarizations counted, x
     support**2; default 156,000,000); ``dft``, the terms of a call (its
     samples x the image's pixels, n_l n_m; default 1,000,000,000 = 10**9);
     ``weights``, the samples of a call (n_time x n_baseline x n_vis_chan;
@@ -187,7 +193,9 @@ threads or, on FP64-limited GPUs (the RTX 3090's class), predicted faster on
 the CPU by its cost model (the GPU takes a call only when predicted at least
 10 % faster) (path S: too few multiply-adds for its threads, at most the
 physical cores), that do not fit or that find the device busy run with
-``dft=fast``.
+``dft=fast``. Without ``dft=fast`` built (its module, ``_dft_fast_ext``) it
+writes the reference's bytes on every call: the calls that the GPU takes run
+on the GPU (w = 0 ones too), the others on the reference (logged once).
 A call on the GPU may give its last rows to a CPU thread meanwhile
 (``dft=fast``'s path B or S, the same bytes). It keeps two pinned host
 buffers between calls (at most 92 MB), which a GPU call that would not fit
