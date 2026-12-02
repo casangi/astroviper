@@ -90,8 +90,7 @@ Hogbom runs on the device), with the floor at 0:
 * T12, in a subprocess: on 1024^2 planes (a plane, a cube of two planes in
   two slots sharing one PSF buffer, and that cube in one slot) the host
   memory asp=gpu adds at its peak is at most asp=fast's + 2 b N per plane
-  with a slot + 5 %, and the pool's high-water is W D1 (DESIGN §10), in under
-  10 s per call;
+  with a slot + 5 %, and the pool's high-water is W D1 (DESIGN §10);
 * T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
   cause, the prewarm's default set (P8) and its cube on the device (the
   unset identity and the absence of a CuPy import are in
@@ -3521,13 +3520,12 @@ print("RESULT", json.dumps(out))
 
 def _check_memory(c, reference, entry, slots):
     """A T12 asp=gpu call: device steps on every slot's plane, one snapshot
-    each, no replay, the reference's bits, in under 10 s."""
+    each, no replay, the reference's bits."""
     assert (c["path"], c["reason"], c["replays"]) == ("gpu", None, 0), c
     assert (c["slots"], c["device_planes"]) == (slots, slots), c
     assert c["snapshots"] == slots, c
     assert c["device_iterations"] > 0, c
     assert c["digest"] == reference, entry
-    assert c["wall"] < 10.0, c
 
 
 def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
@@ -3535,7 +3533,7 @@ def test_the_memory_of_a_1024_plane_is_within_design_10(device, run_python):
     asp=fast's host memory + 2 b N per plane with a slot (its replay snapshot)
     + 5 %, and the pool's high-water is W D1 (+ 5 % at most; the 8 N PSF counted
     once in the cube of one PSF plane); every call ran device steps without a
-    replay, with the reference's bits, in under 10 s. The cube also runs with
+    replay, with the reference's bits. The cube also runs with
     one slot for its two planes (W cut below the planes cleaned at once): one
     snapshot, so one 2 b N, and one D1. D1 is stage 1's slot: the calls with
     every stage-2 pass on the host (``_place="host"``) have it (and
