@@ -26,7 +26,8 @@ the corpus's views included).
   calls are ref1 bit for bit at 1, 6, 0 and -1 threads (complex64 grids and
   visibilities included), a routed degrid and a declined call run the
   reference as given; with a stand-in for grid=fast's raw entries, the calls
-  go to it first and run the reference when it declines. The path, reason
+  go to it first and run the reference when it declines (a call with a
+  keyword ``isa`` runs the reference without it). The path, reason
   and ``cpu_path`` are reported before each stage that may raise and again
   after grid=fast's entry returns (P4), and the trace line has them.
 * A call that the GPU takes reaches the device run with the caller's own
@@ -921,6 +922,29 @@ def test_the_cpu_path_asks_grid_fast_first(
         ("grid", "routed", {"reason": "floor", "cpu_path": "fast"}),
         ("grid", "routed", {"reason": "floor", "cpu_path": "ref"}),
     ]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_keyword_isa_is_declined_to_the_reference_not_grid_fast(
+    floor_zero, no_device_run, monkeypatch, reports, resolved, entry
+):
+    """A keyword ``isa``, which the reference does not take, is declined and
+    runs the reference, which raises its ``TypeError`` and writes nothing; it
+    never reaches grid=fast's raw entries, whose own option it would be."""
+
+    def with_isa(function):
+        return lambda *args, **kwargs: function(*args, isa="generic", **kwargs)
+
+    fast = _stand_in(takes=True)
+    monkeypatch.setattr(gpu_grid, "_fast", fast)
+    got = gc.outcome(with_isa(GPU[entry]), gc.base_call(entry))
+    expected = gc.outcome(with_isa(REFERENCE[entry]), gc.base_call(entry))
+    assert got[0] is not None and got[0][0] == "TypeError"
+    _same_outcome(got, expected)
+    untouched = gc.base_call(entry).arrays()
+    assert [n for n, a in got[1].items() if not gc.same_bits(a, untouched[n])] == []
+    assert fast.calls == [] and [(e, n) for e, n, *_ in resolved] == [(entry, "ref")]
+    assert reports == [("grid", "declined", {"reason": "arguments", "cpu_path": "ref"})]
 
 
 def test_a_failing_cpu_path_keeps_its_report(
