@@ -1,10 +1,7 @@
+from collections.abc import Mapping
+
 import dask
-import numpy as np
 import xarray as xr
-
-from typing import Union, Mapping
-from astroviper.utils.coordinate_tools import split_by_solint
-
 from graphviper.graph_tools.coordinate_utils import (
     interpolate_data_coords_onto_parallel_coords,
     make_parallel_coord,
@@ -13,24 +10,19 @@ from graphviper.graph_tools.generate_dask_workflow import generate_dask_workflow
 from graphviper.graph_tools.map import map
 from xradio.measurement_set.processing_set_xdt import ProcessingSetXdt
 
-from astroviper.distributed_applications.calibration.fringe_cal_xds import (
-    make_empty_cal_xds,
+from astroviper.distributed_applications.calibration.utils import make_cal_map
+from astroviper.node_tasks.calibration.fringefit_tasks import (
+    _apply_cal_task,
+    _fringe_fft_mbd_node_task,
+    _fringe_fft_node_task,
+    _fringe_global_mbd_node_task,
+    _fringe_global_node_task,
+    get_cal_for_xds,
 )
-
 from astroviper.processing_functions.calibration.fringe_functions import (
     SingleFringeJones,
 )
-
-from astroviper.node_tasks.calibration.fringefit_tasks import (
-    _fringe_fft_node_task,
-    _fringe_fft_mbd_node_task,
-    _fringe_global_node_task,
-    _fringe_global_mbd_node_task,
-    _apply_cal_task,
-    get_cal_for_xds,
-)
-
-from .utils import make_cal_map
+from astroviper.utils.coordinate_tools import split_by_solint
 
 
 def _scatter_ps(ps):
@@ -70,17 +62,17 @@ def _distribute_ps_params(input_params, ps, selection, ps_store):
 def fringefit_fft_ps(
     ps: ProcessingSetXdt,
     ref_ant: str,
-    selection: Union[dict, None] = None,
-    options: Union[dict, None] = None,
+    selection: dict | None = None,
+    options: dict | None = None,
 ):
     """Fringefits a ProcessingSetXdt, handling each spw separately.
 
     This is the top level function!
     Currently assumes that each there will be one xdt for each spw in the ProcessingSetXdt.
     """
-    if selection == None:
+    if selection is None:
         selection = {}
-    if options == None:
+    if options is None:
         options = {}
     ps2 = ps.sel(**selection)
     # This returns *all* the xdses with that timerange filter
@@ -89,19 +81,15 @@ def fringefit_fft_ps(
     # for name, x in ps2.items():
     #     if x.VISIBILITY.size==0:
     #         del ps2[name]
-        
+
     xds_ants = ps2.xr_ps.get_combined_antenna_xds()
-    xds_fields = ps2.xr_ps.get_combined_field_and_source_xds()
-    baselines = xds_ants.baseline_id
     parallel_coords = {}
     parallel_coords["baseline_id"] = make_parallel_coord(
         coord=xds_ants.baseline_id, n_chunks=1
     )
     if "solint" in options:
-        thing = split_by_solint(ps2, options['solint'])
-        other_thing = make_parallel_coord(
-            coord=xds_fields.time, n_chunks=4)
-        parallel_coords["time"] = thing
+        time_split = split_by_solint(ps2, options["solint"])
+        parallel_coords["time"] = time_split
     multiband = options.get("combine_spw", False)
     vis_key = options.get("vis_key", "VISIBILITY")
     if multiband:
@@ -109,8 +97,7 @@ def fringefit_fft_ps(
     else:
         ps_partition = ["spectral_window_name"]
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps2, ps_partition=ps_partition,
-        skip_empty=True
+        parallel_coords, ps2, ps_partition=ps_partition, skip_empty=True
     )
     subsel = {}
     res0 = _fringefit_fft(
@@ -133,13 +120,13 @@ def fringefit_global_ps(
     ps: ProcessingSetXdt,
     ref_ant: str,
     initial_cal_tree: xr.DataTree,
-    selection: Union[dict, None] = None,
-    options: Union[dict, None] = None,
+    selection: dict | None = None,
+    options: dict | None = None,
 ):
     """Refines a fringefit calibration using an estimate from the fringefit stage"""
-    if selection == None:
+    if selection is None:
         selection = {}
-    if options == None:
+    if options is None:
         options = {}
     ps2 = ps.sel(**selection)
     # It would be very cool to do solint!
@@ -175,9 +162,9 @@ def _fringefit_fft(
     node_task_data_mapping: dict,
     sub_selection: dict,
     ref_ant: str,
-    vis_key: Union[str, None] = None,
-    options: Union[dict, None] = None,
-    selection: Union[dict, None] = None,
+    vis_key: str | None = None,
+    options: dict | None = None,
+    selection: dict | None = None,
 ):
     """Fringefits via the FFT method (only).
 
@@ -187,7 +174,7 @@ def _fringefit_fft(
     input_params["data_sub_selection"] = sub_selection
     _distribute_ps_params(input_params, ps, selection, options.get("ps_store"))
     input_params["ref_ant"] = ref_ant
-    if vis_key != None:
+    if vis_key is not None:
         input_params["vis_key"] = vis_key
     if not options.get("combine_spw", False):
         node_task = _fringe_fft_node_task
@@ -203,7 +190,7 @@ def _fringefit_fft(
     # print(f"{graph=}")
     dask_graph = generate_dask_workflow(graph)
     breakpoint()
-    dask.visualize(dask_graph, filename='dask.svg')
+    dask.visualize(dask_graph, filename="dask.svg")
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)
     return res
@@ -215,11 +202,11 @@ def _fringefit_global(
     data_sub_selection: Mapping,
     ref_ant: str,
     cal_tree: xr.DataTree,
-    options: Union[dict, None] = None,
-    selection: Union[dict, None] = None,
+    options: dict | None = None,
+    selection: dict | None = None,
 ):
     """The top level Dask routine for global fringefit."""
-    if options == None:
+    if options is None:
         options = {}
     if options.get("combine_spw", False):
         print("Combining!")
@@ -253,13 +240,13 @@ def apply_cal_ps(
     ps: ProcessingSetXdt,
     cal_tree: xr.DataTree,
     *,
-    selection: Union[None, dict] = None,
-    spw_map: Union[None, dict] = None,
+    selection: None | dict = None,
+    spw_map: None | dict = None,
     vis_key_in: str = "VISIBILITY",
     vis_key_out: str = "VISIBILITY_CORRECTED",
 ):
     """Apply a cal_tree to a processing set (or a selection from one)"""
-    if selection == None:
+    if selection is None:
         selection = {}
 
     ps2 = ps.sel(**selection)
@@ -275,9 +262,9 @@ def apply_cal_dask(
     ps: ProcessingSetXdt,
     cal_tree: xr.DataTree,
     *,
-    selection: Union[None, dict] = None,
-    spw_map: Union[None, dict] = None,
-    ps_store: Union[None, str] = None,
+    selection: None | dict = None,
+    spw_map: None | dict = None,
+    ps_store: None | str = None,
 ):
     ps2 = ps.sel(**selection) if selection else ps
 
@@ -294,7 +281,7 @@ def apply_cal_dask(
         input_params=input_params,
         # in_memory_compute=False,
     )
-    print(f"Made a graph in apply_cal_dask")
+    print("Made a graph in apply_cal_dask")
     dask_graph = generate_dask_workflow(graph)
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)
