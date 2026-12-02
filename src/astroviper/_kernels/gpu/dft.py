@@ -148,7 +148,7 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
         the device's caches were dropped; nothing was written (path B: its
         largest band of kept pixels, twice, and its largest block of samples
         and sums; path S: a plane's device buffers, even in blocks of 8
-        samples);
+        samples); the process's first such call is logged as a warning;
     ``"share"``
         path S: the ``"auto"`` share found the CPU's threads faster (more
         than 0.9 of the two rates);
@@ -477,6 +477,14 @@ UNRATED, FRACTION, UNITS, SHORT = "unrated", "fraction", "units", "short"
 _clock = time.perf_counter
 
 _logger = logging.getLogger("astroviper.kernels")
+_warned = set()  # the keys of the warnings logged (once per process each)
+
+
+def _log_once(key, message, *args):
+    """Log ``message`` as a warning, once per process for ``key``."""
+    if key not in _warned:
+        _warned.add(key)
+        _logger.warning(message, *args)
 
 
 # ---------------------------------------------------------------------------------------------- options
@@ -1133,6 +1141,14 @@ def _on_gpu_s(fast, call, plan, planes, options, args, kwargs):
         finally:
             if reason is None:
                 report_path(KERNEL, GPU_S, **stats)
+        if reason == FIT:
+            _log_once(
+                FIT,
+                "dft=gpu: a plane of a call does not fit in the device memory that "
+                "is free and allowed, even in blocks of %d samples and after a "
+                "reclaim: such calls run on the CPU (logged once)",
+                _dft_s._MIN_N_B,
+            )
         return reason
 
 
@@ -1435,11 +1451,24 @@ def _fits(device, limit, need):
     """Whether ``need`` bytes fit the device memory a call may use
     (``Device.available(limit)``, ``limit`` the call's ``gpu_memory_limit``);
     when they do not at first, after the device's caches are dropped
-    (``Device.reclaim``)."""
+    (``Device.reclaim``). The process's first call that does not fit is
+    logged."""
     if need <= device.available(limit)[0]:
         return True
     device.reclaim()
-    return need <= device.available(limit)[0]
+    available, cap = device.available(limit)
+    if need <= available:
+        return True
+    _log_once(
+        FIT,
+        "dft=gpu: a call needs %d bytes of device memory, %d are free and "
+        "allowed (%s), even after a reclaim: such calls run on the CPU "
+        "(logged once)",
+        need,
+        available,
+        _runtime.limit_text(cap),
+    )
+    return False
 
 
 # ---------------------------------------------------------------------------------------------- sharing (P1)

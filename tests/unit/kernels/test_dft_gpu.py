@@ -163,7 +163,8 @@ share.
 31. The fit route: ``gpu_memory_limit`` 4096 and ``"0.00001%"`` give
     ``"routed"``/``"fit"`` with ``dft=fast``'s bytes and no GPU write; a need
     above the memory available is checked again after ``reclaim()``: it then
-    runs on the GPU if it fits, else it is routed.
+    runs on the GPU if it fits, else it is routed. The process's first call
+    that does not fit is logged once, with its bytes and the limit.
 32. The memory of a call (GD4 test 10: 2 polarizations, 512 x 512 pixels,
     3,000 samples, w != 0, no share): the pool's high-water mark <= the
     trace's ``device_bytes`` (``_need``) <= GD4 §8's device bound D + 512 B
@@ -257,6 +258,7 @@ import importlib
 import importlib.resources
 import inspect
 import json
+import logging
 import math
 import operator
 import os
@@ -3194,6 +3196,24 @@ def test_fit(device, reports, monkeypatch, limit):
     assert (path, fields) == ("routed", {"reason": "fit", "cpu_path": "B"})
     assert writes == []
     _check_same(got, fc._outcome(fastdft.dft_predict, make))
+
+
+def test_the_first_call_that_does_not_fit_is_logged(
+    device, reports, monkeypatch, caplog
+):
+    """The process's first call that does not fit is logged once, with the
+    bytes it needs, those available and the limit (B-L4)."""
+    monkeypatch.setattr(gpu, "_warned", set())
+    make = fc._given(fc.B_CASES["planes_and_maps"])
+    function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=4096)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for _ in range(2):
+            path, fields, got = _ran(function, make, reports)
+            assert (path, fields) == ("routed", {"reason": "fit", "cpu_path": "B"})
+            _check_same(got, fc._outcome(fastdft.dft_predict, make))
+    messages = [r.getMessage() for r in caplog.records]
+    (warning,) = (m for m in messages if m.startswith("dft=gpu"))
+    assert "bytes of device memory" in warning and "a limit of 4096 bytes" in warning
 
 
 @pytest.mark.parametrize("after", ("fits", "does_not_fit"))

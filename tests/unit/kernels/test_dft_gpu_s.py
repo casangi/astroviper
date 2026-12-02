@@ -124,7 +124,8 @@ device); of step 5's follow-up D2, 41 runs on it, 42 needs none.
 23. Errors and memory: a launch failure in plane 2 of 3, shared and
     unshared (RuntimeError, ``samples_written`` with the share's samples,
     plane 1 with dft=fast's bytes, the later planes' GPU rows untouched, the
-    share's thread joined); ``gpu_memory_limit=1`` routes ``"fit"``; a limit
+    share's thread joined); ``gpu_memory_limit=1`` routes ``"fit"`` (the
+    process's first such call logged once); a limit
     between two block sizes' needs gives the smaller block; the pool's
     high-water and the host's tracemalloc peak within GD4 §8 for 2 x 512 x 512
     pixels and 3,000 samples; a forked child raises RuntimeError.
@@ -217,6 +218,7 @@ import importlib
 import importlib.resources
 import itertools
 import json
+import logging
 import os
 import re
 import threading
@@ -2123,11 +2125,19 @@ def test_a_launch_failure_in_plane_2_of_3(device, monkeypatch, reports, share):
     assert fields["share_rule"] == ("off" if share == "off" else "forced")
 
 
-def test_a_one_byte_limit_routes_fit(device, reports):
+def test_a_one_byte_limit_routes_fit(device, reports, monkeypatch, caplog):
+    """The route ``"fit"``, dft=fast's bytes; the process's first such call
+    is logged once (B-L4)."""
+    monkeypatch.setattr(gpu, "_warned", set())
     make = _s_make("invariance")
     function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=1)
-    route, outcome = _route(function, make, reports)
-    assert route == _routed("fit") and outcome == _fast(make)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for _ in range(2):
+            route, outcome = _route(function, make, reports)
+            assert route == _routed("fit") and outcome == _fast(make)
+    messages = [r.getMessage() for r in caplog.records]
+    (warning,) = (m for m in messages if m.startswith("dft=gpu"))
+    assert "even in blocks of 8 samples" in warning
 
 
 def test_a_limit_between_two_needs_gives_the_smaller_block(device, reports):

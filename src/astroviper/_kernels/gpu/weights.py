@@ -411,6 +411,16 @@ class _DoesNotFit(Exception):
     """A call's buffers do not fit in the device memory it may use."""
 
 
+_warned = set()  # the keys of the warnings logged (once per process each)
+
+
+def _log_once(key, message, *args):
+    """Log ``message`` as a warning, once per process for ``key``."""
+    if key not in _warned:
+        _warned.add(key)
+        _logger.warning(message, *args)
+
+
 def _run(entry, call, args, kwargs, limit=None):
     """Run on the GPU a call that the checks took and ``_routing`` kept there,
     within the device memory limit ``limit`` (``Device.available``'s; None:
@@ -503,9 +513,12 @@ class _Worker:
         free, _ = self.device.available(self.limit)
         if nbytes > free:
             self.device.reclaim()
-            free, _ = self.device.available(self.limit)
+            free, cap = self.device.available(self.limit)
             if nbytes > free:
-                raise _DoesNotFit()
+                raise _DoesNotFit(
+                    f"needs {nbytes} more bytes, {free} available "
+                    f"({_runtime.limit_text(cap)})"
+                )
 
     def boxes(self, extents, planes):
         """The boxes of the planes with a cell (``extents``: first u, last u,
@@ -564,9 +577,9 @@ class _Worker:
         """None: the GPU wrote the call's results; else the reason the CPU
         path runs it (``"does not fit"``: the device's memory, or before
         anything is written a host ``MemoryError`` or a thread that cannot
-        start). A CUDA error raises ``RuntimeError`` having written nothing,
-        unless it failed while the results were copied back (its note says
-        so)."""
+        start; the process's first such call is logged as a warning). A CUDA
+        error raises ``RuntimeError`` having written nothing, unless it failed
+        while the results were copied back (its note says so)."""
         names = self.names()
         t0 = time.perf_counter()
         functions = self.device.module("weights_exact", names, prelude=_PRELUDE)
@@ -577,6 +590,13 @@ class _Worker:
             return None
         except (_DoesNotFit, oom, MemoryError) as e:
             if not self.writing:  # nothing written: the CPU path runs it whole
+                _log_once(
+                    "does not fit",
+                    "weights=gpu: a call does not fit in the device memory that "
+                    "is free and allowed, or the host ran short before it wrote "
+                    "anything (%s): such calls run on the CPU path (logged once)",
+                    str(e) or repr(e.__cause__ or e),  # text: e keeps the frames
+                )
                 return "does not fit"
             _runtime.clear_frames(e)
             raise RuntimeError(
