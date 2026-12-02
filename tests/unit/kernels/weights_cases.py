@@ -20,7 +20,8 @@ same corpus, labelled from main's #460 binding of the reference
 * :data:`DECLINES` holds the calls that an implementation must decline, each
   with the rule it breaks (the reason of ``_weights_blocked``) and what the
   reference does with it (``"raises"``, ``"converts"`` an argument into a
-  copy, ``"writes and raises"`` for a NaN Briggs factor, ``"runs"`` with
+  copy, ``"writes and raises"`` for a NaN Briggs factor that it reads (it
+  raises; some main versions write earlier elements first), ``"runs"`` with
   memory shared between a written array and another argument, or
   ``"warns"``: a float32 weights array with a signalling NaN, whose float64
   copy NumPy reports as its error policy says);

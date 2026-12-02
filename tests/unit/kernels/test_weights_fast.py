@@ -14,8 +14,8 @@ after the reference's, NaN payloads included.
   lengths {1, 7, 64, the default} and 1, 2 or 5 bands per thread.
 * The calls of the decline corpus decline with their rule and write nothing;
   the module's entry then runs the reference, so that the outcome (the bytes,
-  or the exception's type and message, after the same partial writes for a
-  NaN Briggs factor) is the reference's.
+  or the exception's type and message: for a NaN Briggs factor, after
+  whatever the reference writes before it raises) is the reference's.
 * Rule 4's floating-point traps (a fresh interpreter, x86-64 Linux), rule 6's
   faults, the stats and the scratch formula, and the module's ``bind``.
 """
@@ -238,7 +238,6 @@ def test_declined_calls_are_the_reference(name, rule, effect, build):
     assert got[0] == kind, (effect, got)
     if effect == "writes and raises":
         assert got[1] == ("ValueError", "NaN in briggs_factors")
-        assert wc.same_bytes(oracle, before) != [], "the reference wrote before raising"
 
 
 def test_every_rule_has_a_decline_row():
