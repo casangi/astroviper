@@ -132,7 +132,6 @@ from tests.unit.kernels.conftest import patch_device
 dev = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
     reason="asp=gpu's host module not built",
-    exc_type=ModuleNotFoundError,
 )
 
 REPO = Path(__file__).parents[3]

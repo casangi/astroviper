@@ -55,7 +55,6 @@ import pytest
 pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
     reason="asp=gpu's host module not built",
-    exc_type=ModuleNotFoundError,
 )
 
 

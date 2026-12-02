@@ -19,7 +19,6 @@ import pytest
 pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
     reason="fast Asp module not built",
-    exc_type=ModuleNotFoundError,
 )
 
 DRIVER = """

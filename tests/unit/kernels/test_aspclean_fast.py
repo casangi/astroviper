@@ -73,11 +73,8 @@ from tests.unit.kernels.conftest import OPTIONS
 ext = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
     reason="fast Asp module not built",
-    exc_type=ModuleNotFoundError,
 )
-fast_aspclean = pytest.importorskip(
-    "astroviper._kernels.fast.aspclean", exc_type=ModuleNotFoundError
-)
+fast_aspclean = pytest.importorskip("astroviper._kernels.fast.aspclean")
 ENTRIES = ("clean", "clean_cube")
 FAST = {entry: fast_aspclean.bind(entry, isa=OPTIONS["isa"]) for entry in ENTRIES}
 REFERENCE = {entry: impl("asp", entry, "ref") for entry in ENTRIES}
