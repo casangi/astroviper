@@ -404,6 +404,7 @@ def test_the_fold_factor_and_the_path_are_the_modules_decision():
     pytest.importorskip(
         "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
         reason="fast DFT imager module not built",
+        exc_type=ModuleNotFoundError,
     )
     from astroviper._kernels.fast import dft_image as fast
 
@@ -535,6 +536,7 @@ def fast():
     pytest.importorskip(
         "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
         reason="fast DFT imager module not built",
+        exc_type=ModuleNotFoundError,
     )
     from astroviper._kernels.fast import dft_image
 

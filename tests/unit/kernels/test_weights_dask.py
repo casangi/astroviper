@@ -27,6 +27,7 @@ from astroviper._kernels.gpu import _runtime
 pytest.importorskip(
     "astroviper._kernels.fast.weights._weights_fast_ext",
     reason="fast imaging-weight module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 ROOT = str(Path(__file__).resolve().parents[3])

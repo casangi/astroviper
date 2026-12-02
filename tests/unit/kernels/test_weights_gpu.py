@@ -46,6 +46,7 @@ from tests.unit.kernels import weights_cases as wc
 pytest.importorskip(
     "astroviper._kernels.fast.weights._weights_fast_ext",
     reason="fast imaging-weight module not built (the GPU path needs it)",
+    exc_type=ModuleNotFoundError,
 )
 
 from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402

@@ -149,6 +149,7 @@ from tests.unit.kernels import ptx_audit
 ext = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
     reason="asp=gpu's dev module not built (Linux x86-64 only)",
+    exc_type=ModuleNotFoundError,
 )
 
 #: Lengths of the plan-rule scan beyond 1-8192: 9000 (a global-memory row of the
@@ -858,6 +859,7 @@ def test_only_the_dev_module_has_the_entries():
     fast = pytest.importorskip(
         "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
         reason="fast Asp module not built",
+        exc_type=ModuleNotFoundError,
     )
     names = {
         "_pocketfft_plan", "_pocketfft_constants", "_pocketfft_column_schedule",

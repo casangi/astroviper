@@ -237,7 +237,9 @@ from tests.unit.kernels import test_dft_fast_o as fo
 from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
 fastdft = importlib.import_module("astroviper._kernels.fast.dft")
 

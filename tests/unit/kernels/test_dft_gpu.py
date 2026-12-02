@@ -283,7 +283,9 @@ from tests.unit.kernels import test_dft_phasor as phasor_tests
 from tests.unit.kernels.conftest import OPTIONS, patch_device
 
 ext = pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
 fastdft = importlib.import_module("astroviper._kernels.fast.dft")
 #: The fast extension and dft=fast as imported (the fixture ``engine_r`` rebinds

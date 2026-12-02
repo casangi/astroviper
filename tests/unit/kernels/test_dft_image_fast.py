@@ -96,6 +96,7 @@ from tests.unit.kernels.conftest import OPTIONS
 ext = pytest.importorskip(
     "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
     reason="fast DFT imager module not built",
+    exc_type=ModuleNotFoundError,
 )
 from astroviper._kernels.fast import dft_image as fast  # noqa: E402
 

@@ -133,7 +133,9 @@ def test_registry_holds_the_reference_pairs():
 def test_registry_finds_the_fast_gridder():
     """``grid=fast`` is the package of the fast gridder, whose entries have
     the reference's names (skipped where the fast kernels are not built)."""
-    fast = pytest.importorskip("astroviper._kernels.fast.grid")
+    fast = pytest.importorskip(
+        "astroviper._kernels.fast.grid", exc_type=ModuleNotFoundError
+    )
     for entry in _switch._ENTRIES["grid"]:
         assert impl("grid", entry, "fast") is getattr(fast, entry)
 

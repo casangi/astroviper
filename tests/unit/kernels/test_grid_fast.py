@@ -99,6 +99,7 @@ from tests.unit.kernels.conftest import OPTIONS
 ext = pytest.importorskip(
     "astroviper._kernels.fast.grid._grid_fast_ext",
     reason="fast gridder module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 from astroviper._kernels.fast import grid as fast_grid  # noqa: E402

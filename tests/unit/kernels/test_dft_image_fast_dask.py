@@ -54,6 +54,7 @@ import pytest
 pytest.importorskip(
     "astroviper._kernels.fast.dft_image._dft_image_fast_ext",
     reason="fast DFT imager module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"

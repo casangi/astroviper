@@ -667,6 +667,7 @@ def test_what_the_gpu_takes_grid_fast_takes(entry):
     fast = pytest.importorskip(
         gpu_grid.FAST_EXTENSION,
         reason="grid=fast's raw entries are not built (lane l1): this leg waits for them",
+        exc_type=ModuleNotFoundError,
     )
 
     def fast_takes(call):

@@ -79,9 +79,13 @@ from tests.unit.kernels import oracles
 from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
-fast_dft = pytest.importorskip("astroviper._kernels.fast.dft")
+fast_dft = pytest.importorskip(
+    "astroviper._kernels.fast.dft", exc_type=ModuleNotFoundError
+)
 #: The isa of the fast calls that the tests compare (--kernels-isa).
 ISA = OPTIONS["isa"]
 fast = fast_dft.bind("dft_predict", isa=ISA)
