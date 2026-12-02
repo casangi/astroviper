@@ -93,9 +93,10 @@ image_cube_single_field(
   rules).
 - A `gpu` call below its `gpu_min_size`, or that does not fit in its
   `gpu_memory_limit` or in the free device memory, runs on the CPU.
-- Every option is a field of the `kernels` value, a parameter of the driver
+- Every option that a driver takes is a field of its `kernels` parameter
   (the selection, `gpu_min_size`, `gpu_memory_limit` and `trace`), not an
-  environment variable.
+  environment variable. The fast kernels' instruction-set option, `isa`, is
+  taken only by `astroviper._kernels.impl`, for tests and benchmarks.
 - `python -m astroviper._kernels --check "fast,hogbom=gpu"` checks a value
   before a long run: that it is valid, that what it selects is built, and that
   a `gpu` selection finds CuPy and its CUDA libraries (no GPU is used).

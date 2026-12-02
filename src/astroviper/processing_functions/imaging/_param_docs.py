@@ -1088,8 +1088,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
         "the DFT imaging (``dft_image``), the Hogbom and Asp model updates\n"
         "(``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder\n"
-        "(``grid``) and the imaging-weight gridder (``weights``); not the gridding\n"
-        "convolution kernel. ``None`` (default) calls the reference kernels, as\n"
+        "(``grid``) and the imaging-weight gridder (``weights``). It does not\n"
+        "choose the gridding convolution kernel (the table that ``grid``\n"
+        "convolves with). ``None`` (default) calls the reference kernels, as\n"
         "without this parameter. A string selects implementations: an optional\n"
         "leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``\n"
         'tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named\n'
@@ -1102,8 +1103,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "the reference as given, on ``processing_function_threads`` threads.\n"
         "``grid=ref1`` is the reference gridder at one thread, whose grids do\n"
         'not change from run to run. A dict holds the string under ``"selection"``\n'
-        'with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call\n'
-        'runs on the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as\n'
+        'with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each\n'
+        "kernel, the size, in its unit, below which a ``gpu`` call of it runs on\n"
+        'the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as\n'
         '``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or\n'
         'in the free device memory runs on the CPU) and ``"trace"`` (a directory\n'
         "for one JSON line per kernel call); see :mod:`astroviper._kernels`."
