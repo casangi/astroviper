@@ -1096,7 +1096,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'stay ``"ref"``. ``fast`` and ``gpu`` give the reference\'s results\n'
         "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,\n"
         "``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and\n"
-        "``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;\n"
+        "``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the\n"
+        "calls they take; a call they decline (a float32 ``weight`` or a strided\n"
+        "``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs\n"
+        "the reference as given, on ``processing_function_threads`` threads.\n"
         "``grid=ref1`` is the reference gridder at one thread, whose grids do\n"
         'not change from run to run. A dict holds the string under ``"selection"``\n'
         'with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call\n'

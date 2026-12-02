@@ -81,8 +81,13 @@ image_cube_single_field(
   image grids that fold into mirror classes) and `dft_image=gpu` (which writes
   the bytes of `dft_image=fast`'s engine IR), which agree with it to rounding.
   `grid=fast` and `grid=gpu` give the grids of `grid=ref1`, the reference
-  gridder at one thread, bit for bit (the reference's grids at more than one
-  thread change from run to run).
+  gridder at one thread, bit for bit on the calls they take (the reference's
+  grids at more than one thread change from run to run). A call they decline
+  runs the reference as given, on `processing_function_threads` threads.
+  Imaging makes two kinds of such calls from real data: a float32 `weight`
+  (natural weighting of data converted from an MSv2) and cube imaging's
+  strided per-channel `vis_data` (`astroviper._kernels.fast.grid` lists the
+  rules).
 - A `gpu` call below its `gpu_min_size`, or that does not fit in its
   `gpu_memory_limit` or in the free device memory, runs on the CPU.
 - Every option is a field of the `kernels` value, a parameter of the driver

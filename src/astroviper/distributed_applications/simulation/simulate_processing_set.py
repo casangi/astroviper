@@ -359,7 +359,10 @@ def simulate_processing_set(
         stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
         bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
         ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
-        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits;
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
         ``grid=ref1`` is the reference gridder at one thread, whose grids do
         not change from run to run. A dict holds the string under ``"selection"``
         with the options ``"gpu_min_size"`` (the size below which a ``gpu`` call
