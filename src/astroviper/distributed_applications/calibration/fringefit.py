@@ -3,7 +3,7 @@ import numpy as np
 import xarray as xr
 
 from typing import Union, Mapping
-
+from astroviper.utils.coordinate_tools import split_by_solint
 
 from graphviper.graph_tools.coordinate_utils import (
     interpolate_data_coords_onto_parallel_coords,
@@ -33,6 +33,40 @@ from astroviper.node_tasks.calibration.fringefit_tasks import (
 from .utils import make_cal_map
 
 
+def _scatter_ps(ps):
+    """Scatter a processing set once per worker through the distributed
+    client, if there is one, instead of embedding it in every task."""
+    if isinstance(ps, xr.DataTree):
+        # A used xr_ps/xr_ms accessor gets cached on the tree and holds
+        # a weakref, which makes the tree unpicklable; a shallow copy
+        # sheds the cache.
+        ps = ps.copy()
+    try:
+        from dask.distributed import get_client
+
+        client = get_client()
+    except (ImportError, ValueError):
+        return ps
+    return client.scatter(ps, broadcast=True, hash=False)
+
+
+def _distribute_ps_params(input_params, ps, selection, ps_store):
+    """Arrange for node tasks to get at the processing set without the
+    whole thing (and the dask graph of every lazy variable in it) being
+    serialized into each task's parameters.
+
+    If we know where the processing set lives on disk (``ps_store``),
+    the node tasks open it themselves on the workers and only read
+    their own chunk. Otherwise the ps is scattered once per worker via
+    the distributed client when one exists; as a last resort it is
+    embedded in the graph as before."""
+    if ps_store is not None:
+        input_params["ps_store"] = str(ps_store)
+        input_params["ps_selection"] = dict(selection or {})
+    else:
+        input_params["ps"] = _scatter_ps(ps)
+
+
 def fringefit_fft_ps(
     ps: ProcessingSetXdt,
     ref_ant: str,
@@ -52,7 +86,10 @@ def fringefit_fft_ps(
     # This returns *all* the xdses with that timerange filter
     # applied. Many of them will now have no entries in the time
     # dimension, but that's the ps.sel api and we deal with it.
-
+    # for name, x in ps2.items():
+    #     if x.VISIBILITY.size==0:
+    #         del ps2[name]
+        
     xds_ants = ps2.xr_ps.get_combined_antenna_xds()
     xds_fields = ps2.xr_ps.get_combined_field_and_source_xds()
     baselines = xds_ants.baseline_id
@@ -61,23 +98,19 @@ def fringefit_fft_ps(
         coord=xds_ants.baseline_id, n_chunks=1
     )
     if "solint" in options:
-        # FIXME:
-        # Seems like make_parallel_coord is about parallelisation,
-        # not really about subdividing the data, so we just split by field name for now
-        # and look sad about it.
-        pass
+        thing = split_by_solint(ps2, options['solint'])
+        other_thing = make_parallel_coord(
+            coord=xds_fields.time, n_chunks=4)
+        parallel_coords["time"] = thing
     multiband = options.get("combine_spw", False)
     vis_key = options.get("vis_key", "VISIBILITY")
     if multiband:
-        ## FIXME: we should be partitioning by field name, for sure,
-        ## But right now we only want to do a single timerange and it's
-        ## failing.
-        ## ps_partition = ["field_name"]
         ps_partition = []
     else:
         ps_partition = ["spectral_window_name"]
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps2, ps_partition=ps_partition
+        parallel_coords, ps2, ps_partition=ps_partition,
+        skip_empty=True
     )
     subsel = {}
     res0 = _fringefit_fft(
@@ -87,8 +120,9 @@ def fringefit_fft_ps(
         ref_ant=ref_ant,
         vis_key=vis_key,
         options=options,
+        selection=selection,
     )
-    # Now we collect these into a single DataTree!
+    # Now we collect these into a single DataTree.
     res_cal_tree = xr.DataTree(
         children={f"part{i}": xr.DataTree(dataset=q) for i, q in enumerate(res0)}
     )
@@ -121,7 +155,13 @@ def fringefit_global_ps(
     )
     subsel = {}
     res0 = _fringefit_global(
-        ps2, node_task_data_mapping, subsel, ref_ant, initial_cal_tree, options
+        ps2,
+        node_task_data_mapping,
+        subsel,
+        ref_ant,
+        initial_cal_tree,
+        options,
+        selection=selection,
     )
     # Now we collect these into a single DataTree!
     res_cal_tree = xr.DataTree(
@@ -137,6 +177,7 @@ def _fringefit_fft(
     ref_ant: str,
     vis_key: Union[str, None] = None,
     options: Union[dict, None] = None,
+    selection: Union[dict, None] = None,
 ):
     """Fringefits via the FFT method (only).
 
@@ -144,7 +185,7 @@ def _fringefit_fft(
 
     input_params = {}
     input_params["data_sub_selection"] = sub_selection
-    input_params["ps"] = ps
+    _distribute_ps_params(input_params, ps, selection, options.get("ps_store"))
     input_params["ref_ant"] = ref_ant
     if vis_key != None:
         input_params["vis_key"] = vis_key
@@ -157,10 +198,12 @@ def _fringefit_fft(
         node_task_data_mapping=node_task_data_mapping,
         node_task=node_task,
         input_params=input_params,
-        in_memory_compute=False,
+        # in_memory_compute=False,
     )
     # print(f"{graph=}")
     dask_graph = generate_dask_workflow(graph)
+    breakpoint()
+    dask.visualize(dask_graph, filename='dask.svg')
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)
     return res
@@ -173,6 +216,7 @@ def _fringefit_global(
     ref_ant: str,
     cal_tree: xr.DataTree,
     options: Union[dict, None] = None,
+    selection: Union[dict, None] = None,
 ):
     """The top level Dask routine for global fringefit."""
     if options == None:
@@ -186,7 +230,7 @@ def _fringefit_global(
     vis_key = options.get("vis_key", "VISIBILITY")
     input_params = {}
     input_params["data_sub_selection"] = data_sub_selection
-    input_params["ps"] = ps
+    _distribute_ps_params(input_params, ps, selection, options.get("ps_store"))
     input_params["ref_ant"] = ref_ant
     input_params["cal_map"] = make_cal_map(cal_tree)
     input_params["vis_key"] = vis_key
@@ -196,7 +240,7 @@ def _fringefit_global(
         node_task_data_mapping=node_task_data_mapping,
         node_task=node_task,
         input_params=input_params,
-        in_memory_compute=False,
+        # in_memory_compute=False,
     )
     dask_graph = generate_dask_workflow(graph)
     [res] = dask.compute(dask_graph)
@@ -212,7 +256,7 @@ def apply_cal_ps(
     selection: Union[None, dict] = None,
     spw_map: Union[None, dict] = None,
     vis_key_in: str = "VISIBILITY",
-    vis_key_out: str = "VISIBILTY_CORRECTED",
+    vis_key_out: str = "VISIBILITY_CORRECTED",
 ):
     """Apply a cal_tree to a processing set (or a selection from one)"""
     if selection == None:
@@ -233,27 +277,28 @@ def apply_cal_dask(
     *,
     selection: Union[None, dict] = None,
     spw_map: Union[None, dict] = None,
+    ps_store: Union[None, str] = None,
 ):
-    if selection != None:
-        ps2 = ps.sel(**selection)
+    ps2 = ps.sel(**selection) if selection else ps
 
     parallel_coords = {}
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
         parallel_coords, ps, ps_partition=["spectral_window_name", "scan_name"]
     )
-    input_params = {"ps": ps2, "cal_tree": cal_tree, "spw_map": spw_map}
+    input_params = {"cal_tree": cal_tree, "spw_map": spw_map}
+    _distribute_ps_params(input_params, ps2, selection, ps_store)
     graph = map(
         input_data=ps2,
         node_task_data_mapping=node_task_data_mapping,
         node_task=_apply_cal_task,
         input_params=input_params,
-        in_memory_compute=False,
+        # in_memory_compute=False,
     )
     print(f"Made a graph in apply_cal_dask")
     dask_graph = generate_dask_workflow(graph)
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)
-    # Now we collect these into a single DataTree!
+    # Now we collect these into a single DataTree
     for xds in res:
         name = xds.name
         ps2[name] = xds
