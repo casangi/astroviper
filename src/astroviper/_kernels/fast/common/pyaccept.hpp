@@ -11,7 +11,7 @@
 // and these inline functions must stay out of an *_avx2.cpp unit.
 //
 // They are the helpers of fast/dft/python/bindings.cpp, which keeps its own
-// copy until the dft lanes are done with it (a pure move, a separate item).
+// copy of them (moving that copy here would be a separate change).
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>

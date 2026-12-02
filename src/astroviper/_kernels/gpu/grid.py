@@ -87,8 +87,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
     The GPU entries do not take the call as given: every call that the
     reference binding would not run exactly as given (it raises, converts an
     argument into a copy or casts one with its own caster, or runs the call as
-    undefined behaviour: an access out of bounds, an ``int`` overflow, an
-    atomic add on a misaligned grid or normalization), a written array that
+    undefined behaviour: an access out of bounds, an ``int`` overflow), a
+    misaligned grid or normalization (the reference serialises its adds to
+    those through a lock), a written array that
     shares memory with another argument, an array argument that is not
     exactly a ``numpy.ndarray`` (``n_uv`` and ``delta_lm`` included), and the
     calls that ``grid=fast`` declines (``frequency_coord`` and the maps

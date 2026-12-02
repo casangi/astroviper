@@ -1,7 +1,8 @@
 """
-GPU Asp (Coral) model update, ``kernels="asp=gpu"`` (stage 1): the
-Hogbom-mode iterations of the fast Asp model update (``asp=fast``) run on the
-GPU, bit for bit the reference (``deconvolvers.aspclean``).
+GPU Asp (Coral) model update, ``kernels="asp=gpu"``: the Hogbom-mode
+iterations of the fast Asp model update (``asp=fast``) and, by its placement
+table, FFT passes of the model update (stage 2, below) run on the GPU, bit
+for bit the reference (``deconvolvers.aspclean``).
 
 The contract. ``clean`` and ``clean_cube`` take the reference's arguments,
 with its defaults, checks and exceptions (type and message), and give its
@@ -29,7 +30,7 @@ and model taken at its first write (see ``include/asp_device.hpp``). Any
 other access to the residual (a search of more scales, a scale update, the
 end of the model update) brings it back to the host first.
 
-Stage 2 (DESIGN §6), its passes so far: the FFT passes of the fast cleaner
+Stage 2 (DESIGN §6): the FFT passes of the fast cleaner
 can run on the GPU too, through the exact pocketfft port (``cuda/pocketfft_exact.cu``,
 pocketfft's own plans: the bits of the header the reference transforms with)
 driven from C++ (``src/asp_gpu_exec.cpp``) on the plane's slot:
