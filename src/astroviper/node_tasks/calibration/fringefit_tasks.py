@@ -1,15 +1,15 @@
 import numpy as np
-from scipy.special import iv, ive
-from scipy.optimize import root_scalar
 import xarray as xr
-from scipy.optimize import minimize
+from scipy.optimize import minimize, root_scalar
+from scipy.special import ive
 
-
-from typing import Union, Mapping
 from astroviper.distributed_applications.calibration.fringe_cal_xds import (
     make_empty_cal_xds,
 )
 from astroviper.distributed_applications.calibration.utils import combine_xdses
+from astroviper.processing_functions.calibration.fringe_functions import (
+    SingleFringeJones,
+)
 
 
 # Kring magic: scipy.special.ive is the "exponentially-scaled modified
@@ -70,7 +70,7 @@ def kring_snr(peak: float, xcount: int, sumw_: float, sumww_: float) -> float:
                 kring_f, args=(lhs,), bracket=(0, upper_k), method="bisect"
             )
             snr = np.sqrt(n) * res.root
-        except Exception as e:
+        except Exception:
             snr = 0
     return snr
 
@@ -161,19 +161,17 @@ def _fringe_fft_node_task(input_params: dict):
     # xds.polarization has polarization values along a polarization axis.
     # Your guess is as good as mine why.
     vis_pols = xds2.polarization
-    baseline_antenna1_name = xds2.baseline_antenna1_name
-    baseline_antenna2_name = xds2.baseline_antenna2_name
     # Everything after this point should work fine for single _or_
     # multiple bands It's just grovelling over the FFT! And a lot of
     # bookkeeping! Which requires quite a lot of metadata! Which is
     # going to suck when we have to aggregate it by hand for the
     # multiband case!
     ref_freq = freqs.reference_frequency["data"]
-    for p_ind, pol_hand in enumerate(pol_hands):
+    for _p_ind, pol_hand in enumerate(pol_hands):
         par_pol = pol_hand + pol_hand
         # antenna_xds.polarization_type
         pt = xds2.antenna_xds.polarization_type
-        receptor_indices = (pt == pol_hand).argmax(dim="receptor_label")
+        # receptor_indices = (pt == pol_hand).argmax(dim="receptor_label")
         receptor_labels = (pt == pol_hand).idxmax(dim="receptor_label")
         pol_index = (vis_pols == par_pol).argmax(dim="polarization")
         # Set ref_ant values:
@@ -193,7 +191,7 @@ def _fringe_fft_node_task(input_params: dict):
                 ant, sign = ant1, +1
             else:
                 ant, sign = ant2, -1
-            receptor_ind = receptor_indices.loc[ant].values
+            # receptor_ind = receptor_indices.loc[ant].values
             receptor_label = receptor_labels.loc[ant].values
 
             sumw_ = summed_w[i, pol_index]
@@ -267,9 +265,9 @@ def _fringe_global_mbd_node_task(input_params: dict):
 
 
 def get_cal_for_xds(
-    xds: xr.DataTree, cal_tree: xr.DataTree, spw_map: Union[dict, None] = None
+    xds: xr.DataTree, cal_tree: xr.DataTree, spw_map: dict | None = None
 ):
-    if spw_map == None:
+    if spw_map is None:
         spw_to_use = xds.frequency.spectral_window_name
     else:
         spw_to_use = spw_map.get(xds.frequency.spectral_window_name)
@@ -295,7 +293,6 @@ def _apply_cal_task(input_params: dict):
         raise RuntimeError("No data in ProcessingSet")
 
     xds = xdses[0]
-    name = xds.name
     cal = get_cal_for_xds(xds, cal_tree, spw_map)
     sfj = SingleFringeJones(cal)
     new_xds = sfj.apply_cal(xds)
@@ -326,7 +323,6 @@ def _fringe_global_node_task(input_params: dict):
     nvis = np.prod(xds.VISIBILITY.shape)
     if nvis == 0:
         raise ValueError("No data to process")
-    name = xds.name
     # SNR shape: time, antenna_name, frequency, recptor_label
     good_ants0 = cal.antenna_name[np.any(cal.SNR[0, :, 0, :] > 0, axis=1)]
     good_ants = [str(n) for n in good_ants0.values]
@@ -363,15 +359,15 @@ class XDSNewtonSolver:
         xds: xr.Dataset,
         cal_q: xr.Dataset,
         ref_ant: str = "",
-        ants: Union[str, None] = None,
+        ants: str | None = None,
         receptor_labels: str = "",
         vis_key: str = "VISIBILITY",
-        options: Union[dict, None] = None,
+        options: dict | None = None,
     ):
         self.xds = xds  # Just in case
         self.cal_q = cal_q
         self.ref_ant = ref_ant
-        if ants == None:
+        if ants is None:
             self.ants = set(xds.antenna_xds.antenna_name.values)
         else:
             self.ants = ants
@@ -384,7 +380,7 @@ class XDSNewtonSolver:
         else:
             self.pol_hands = receptor_labels
         self.vis_key = vis_key
-        if options == None:
+        if options is None:
             self.options = {}
         else:
             self.options = options
@@ -403,6 +399,7 @@ class XDSNewtonSolver:
                 zip(
                     self.xds.baseline_antenna1_name.values,
                     self.xds.baseline_antenna2_name.values,
+                    strict=True,
                 )
             )
             if a1 in self.ants and a2 in self.ants and a1 != a2
@@ -425,7 +422,6 @@ class XDSNewtonSolver:
         self.rtimes_shaped = self.xscale[2] * np.expand_dims(
             rtimes, (1, 2)
         )  # => (n_times, 1, 1)
-        sel_dict = {"baseline_id": self.bl_subset}
 
     def setup_for_pol_hand(self, pol_hand):
         par_pol = pol_hand + pol_hand
@@ -587,7 +583,9 @@ class XDSNewtonSolver:
         return res
 
     def callback(self, res):
-        x = np.reshape(res, (-1, 3))
+        # We used to reshape the vector and print it but we don't right now
+        # x = np.reshape(res, (-1, 3))
+        pass
 
     def do_newton_solve(self):
         q = make_empty_cal_xds(self.xds)
@@ -596,17 +594,17 @@ class XDSNewtonSolver:
         # which is used for intermediate results, shouldn't have a pol dimension
         cal = np.zeros((self.num_ants - 1, 3), np.float64)
         zero_rates = self.options.get("zerorates", False)
-        for pol_ind, pol_hand in enumerate(self.pol_hands):
+        for _pol_ind, pol_hand in enumerate(self.pol_hands):
             self.setup_for_pol_hand(pol_hand)
             pt = self.xds.antenna_xds.polarization_type
-            receptor_indices = (pt == pol_hand).argmax(dim="receptor_label")
+            # receptor_indices = (pt == pol_hand).argmax(dim="receptor_label")
             receptor_labels = (pt == pol_hand).idxmax(dim="receptor_label")
             i = 0
             for n in self.ordered_names:
                 if n == self.ref_ant:
                     continue
                 else:
-                    receptor_ind = receptor_indices.loc[n]
+                    # receptor_ind = receptor_indices.loc[n]
                     receptor_label = receptor_labels.loc[n]
                     cal[i, 0] = (
                         self.cal_q["CALPARAM_PHASE"]
@@ -670,7 +668,7 @@ class XDSNewtonSolver:
                     else:
                         q.SNR.loc[d] = 1e9
             else:
-                for i, n in enumerate(self.ordered_names):
+                for _i, n in enumerate(self.ordered_names):
                     d = dict(antenna_name=n, receptor_label=receptor_labels.loc[n])
                     q.FLAG.loc[d] = True
         return q
@@ -682,8 +680,8 @@ class XDSNewtonSolver:
         n_groups = cal.shape[0]
         # n is the number of visibilities
         n = np.sum(np.logical_not(np.isnan(self.phase_obs)))
-        sumw_ = np.sum(self.weight_obs)
-        sumww_ = np.sum(self.weight_obs * self.weight_obs)
+        # sumw_ = np.sum(self.weight_obs)
+        # sumww_ = np.sum(self.weight_obs * self.weight_obs)
         sum_sigma_squared = 2 * self.calc_residual(cal)
         H = self.calc_newt_hess(cal)
         H_inv = np.linalg.inv(H)

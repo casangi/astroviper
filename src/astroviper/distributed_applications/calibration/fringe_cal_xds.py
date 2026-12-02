@@ -12,7 +12,6 @@ def make_empty_cal_xds(xds: MeasurementSetXdt):
     """
     args: xds, the measurement set used to get the axes we need for our calibration quantum
     """
-    pols_ant = unique("".join([c for c in "".join(xds.polarization.values)]))
     coord_dict = {
         "time": [xds.time.values[0]],
         "antenna_name": xds.antenna_xds.antenna_name.values,

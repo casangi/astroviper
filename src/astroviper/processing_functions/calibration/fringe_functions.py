@@ -1,8 +1,6 @@
-import xarray as xr
 import numpy as np
-from typing import Union, Mapping
+import xarray as xr
 from xradio.measurement_set.measurement_set_xdt import MeasurementSetXdt
-from astroviper.distributed_applications.calibration.utils import power_of_two_grid
 
 
 def square_up_last_dimension(v):
@@ -82,7 +80,7 @@ class SingleFringeJones:
         bl_found = []
         unfound1, unfound2 = set(), set()
         for b, n1, n2 in zip(
-            baseline_id, baseline_antenna1_name, baseline_antenna2_name
+            baseline_id, baseline_antenna1_name, baseline_antenna2_name, strict=True
         ):
             a1 = ant_num_map.get(n1, -1)
             a2 = ant_num_map.get(n2, -1)
