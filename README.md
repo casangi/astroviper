@@ -76,8 +76,12 @@ image_cube_single_field(
 
 - The `fast` kernels are built with the package. The `gpu` kernels need CuPy,
   which the `gpu` extra installs on Linux x86-64: `pip install "astroviper[gpu]"`.
+  `asp=gpu` also needs its host module, `_aspclean_dev_ext`, and
+  `dft_image=gpu` the fast imager, `dft_image=fast`; both are built with the
+  fast kernels on Linux x86-64.
 - Results: bit for bit the reference's, except `dft=fast`, `dft=gpu` (which
-  writes `dft=fast`'s bytes), `fft=gpu`, `dft_image=fast` (its engine XA, on
+  writes `dft=fast`'s bytes, or the reference's when `dft=fast` is not
+  built), `fft=gpu`, `dft_image=fast` (its engine XA, on
   image grids that fold into mirror classes, and its engine IR on a call with
   a kept sample with w != 0, whose small-angle tiles it evaluates in
   small-angle mode "P", with the function that the reference's Taylor

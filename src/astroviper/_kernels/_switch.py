@@ -452,8 +452,11 @@ def check(kernels):
     """Validate ``kernels`` and get what it selects ready, before a long run.
 
     Imports every selected implementation (with its options), runs its
-    module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC,
-    the CUDA headers, cuFFT for ``fft``; no device is touched) and checks that
+    module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC
+    and the CUDA headers, and also cuFFT for ``fft``, the host module
+    ``_aspclean_dev_ext`` for ``asp`` and the fast imager
+    ``_dft_image_fast_ext``, in this build's small-angle mode, for
+    ``dft_image``; no device is touched) and checks that
     a trace file can be created in ``trace``, making the directory when it is
     missing (as the first trace line would). ``config_check`` and
     ``python -m astroviper._kernels --check KERNELS`` call it.
@@ -469,10 +472,12 @@ def check(kernels):
         An invalid ``kernels``; ``ValueError`` also for an invalid setting
         that a module checks.
     ImportError
-        A selected implementation is not built.
+        A selected implementation is not built (or, for ``asp=gpu``, its host
+        module ``_aspclean_dev_ext``).
     RuntimeError
         A selected implementation cannot run here (for ``gpu``: CuPy, NVRTC,
-        the CUDA headers or cuFFT is missing).
+        the CUDA headers or cuFFT is missing, or, for ``dft_image=gpu``, the
+        fast imager is not built in this build's small-angle mode).
     OSError
         The trace directory cannot be written.
     """

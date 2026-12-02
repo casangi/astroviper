@@ -13,6 +13,8 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
                         anti_alias_degrid (cuda/grid_exact.cu, bit for bit)
     gpu/dft.py          dft=gpu: dft_predict (the exact direct sum on the device,
                         dft=fast's bytes; dft=fast runs the calls it routes)
+    gpu/_dft_s.py       dft=gpu's route gpu_s: dft=fast's path S on the device,
+                        its bytes (cuda/dft_separable.cu; private)
     gpu/weights.py      weights=gpu: grid_imaging_weights, degrid_imaging_weights
                         (cuda/weights_exact.cu, bit for bit)
     gpu/dft_image.py    dft_image=gpu: dft_image, dft_image_uv_sampling (the

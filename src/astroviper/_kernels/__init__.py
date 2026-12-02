@@ -192,7 +192,9 @@ threads or, on FP64-limited GPUs (the RTX 3090's class), predicted faster on
 the CPU by its cost model (the GPU takes a call only when predicted at least
 10 % faster) (path S: too few multiply-adds for its threads, at most the
 physical cores), that do not fit or that find the device busy run with
-``dft=fast``.
+``dft=fast``. Without ``dft=fast`` built (its module, ``_dft_fast_ext``) it
+writes the reference's bytes on every call: the calls that the GPU takes run
+on the GPU (w = 0 ones too), the others on the reference (logged once).
 A call on the GPU may give its last rows to a CPU thread meanwhile
 (``dft=fast``'s path B or S, the same bytes). It keeps two pinned host
 buffers between calls (at most 92 MB), which a GPU call that would not fit

@@ -16,8 +16,10 @@ Layout, one subdirectory per kernel::
                                    and bind(entry, *, isa="best")
     fast/common/                   headers shared by the modules: strict_fp.hpp,
                                    which every unit and probe must include (the
-                                   floating-point guard), and isa.hpp (the
-                                   instruction set, chosen per call)
+                                   floating-point guard), isa.hpp (the
+                                   instruction set, chosen per call) and
+                                   pyaccept.hpp (a binding's checks that the
+                                   reference would run a call as given)
 
 The instruction set is an option of each call: ``bind(entry, isa="generic")``
 of a module gives its entry ``entry`` running the baseline routines, and

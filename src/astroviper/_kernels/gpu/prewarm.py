@@ -23,7 +23,8 @@ then prints the timings as one JSON line. Without ``--kernels`` every
 available GPU implementation is prewarmed, with no memory limit but CuPy's.
 Exits with status 1 and the reason on standard error when the GPU cannot run
 them (an invalid ``KERNELS``, no CuPy, no device, no NVRTC, no cuFFT, asp=gpu's
-host module or weights=fast not built, a compile error, a failed self-test, a
+host module, weights=fast or dft_image=gpu's fast imager, ``dft_image=fast``,
+not built, a compile error, a failed self-test, a
 plane or a gridder call that does not fit in the device memory that is free
 and allowed).
 :func:`prewarm` does the same in the calling process, which then pays none of it at its first
