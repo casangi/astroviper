@@ -100,7 +100,7 @@ GPU_MIN_SIZE_UNITS = {
     "hogbom": "pixels a plane searches",
     "fft": "pixels per plane",
     "asp": "pixels per plane",
-    "grid": "stencil updates",
+    "grid": "stencil updates (visibilities, polarizations counted, x support**2)",
     "dft": "terms (samples x image pixels)",
     "weights": "samples",
     "dft_image": "terms (kept samples x image pixels)",

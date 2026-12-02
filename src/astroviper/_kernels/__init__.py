@@ -110,7 +110,8 @@ default, any other key is refused, and the dict is never modified:
     ``_switch``): ``hogbom``, the pixels that the largest plane with a budget
     searches (default 2,359,296 = 1536**2); ``fft``, the pixels of a plane
     (default 16,384 = 128**2); ``asp``, the pixels of a plane (default 16,384 =
-    128**2); ``grid``, the stencil updates of a call (visibilities x
+    128**2); ``grid``, the stencil updates of a call (its visibilities,
+    n_time x n_baseline x n_chan x n_pol, polarizations counted, x
     support**2; default 156,000,000); ``dft``, the terms of a call (its
     samples x the image's pixels, n_l n_m; default 1,000,000,000 = 10**9);
     ``weights``, the samples of a call (n_time x n_baseline x n_vis_chan;
