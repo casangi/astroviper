@@ -69,9 +69,9 @@ Each call takes one path, reported to the kernel switch for its trace line:
 ``"declined"``
     ``weights=fast``'s checks decline the call (``reason``: the rule, as
     ``weights=fast`` names it): every call that the reference binding would
-    not run exactly as given or to its end (it raises, converts an argument
-    other than a float32 ``data_weights`` into a copy, or would raise
-    mid-call on a NaN Briggs factor), a written array that shares memory
+    not run exactly as given or to its end (it raises, as on a NaN Briggs
+    factor that it reads, or converts an argument other than a float32
+    ``data_weights`` into a copy), a written array that shares memory
     with another argument, floating-point exceptions unmasked; and, among
     the calls that the GPU would run, a float32 ``data_weights`` holding a
     signalling NaN (``weights=fast``'s rule 4, scanned on the host's

@@ -78,8 +78,8 @@ Each call takes one of two paths:
        ``delta_lm`` of shape ``(2,)``;
     4. the reference would run the call to its end with defined results:
        no NaN in ``briggs_factors`` (degrid: the reference raises
-       ``ValueError`` at the first one it reads, after writing the elements
-       before it, which it then does as before); every floating-point
+       ``ValueError`` for a NaN factor that it reads; a declined call gets
+       the reference's outcome); every floating-point
        exception masked on the calling thread, as NumPy leaves them (the
        fast path makes the reference's operations in another order across
        samples, so an unmasked exception would trap elsewhere); and no
