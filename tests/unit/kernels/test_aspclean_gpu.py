@@ -92,7 +92,9 @@ Hogbom runs on the device), with the floor at 0:
   memory asp=gpu adds at its peak is at most asp=fast's + 2 b N per plane
   with a slot + 5 %, and the pool's high-water is W D1 (DESIGN §10);
 * T13: ``--check`` and the prewarm with asp=gpu, their failures naming the
-  cause, the prewarm's default set (P8) and its cube on the device (the
+  cause (also on a build without the fast kernels, in a subprocess whose
+  import finder hides them), the prewarm's default set (P8) and its cube on
+  the device (the
   unset identity and the absence of a CuPy import are in
   ``test_unset_identity`` and ``test_no_cupy_import``);
 * stage 2 (DESIGN §6, T16-T17): the D2 slot sizes of every placed pass,
@@ -3650,6 +3652,62 @@ def test_the_check_and_the_prewarm_name_what_asp_gpu_lacks(
     errors = [line for line in lines if line.startswith(prefixes)]
     assert len(errors) == 2 and all(map(str.startswith, errors, prefixes)), lines
     assert all(message in line for line in errors), errors
+
+
+#: A build without the fast kernels, as an import finder makes it look (neither
+#: the fast Asp module nor the host module is found): ``dev()``'s outcome and,
+#: with CuPy, ``--check "asp=gpu"``'s status and standard error.
+NOT_BUILT = r"""
+import contextlib, importlib.abc, importlib.util, io, json, sys
+
+BLOCKED = (
+    "astroviper._kernels.fast.aspclean._aspclean_fast_ext",
+    "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
+)
+
+
+class NotBuilt(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name in BLOCKED:
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+        return None
+
+
+sys.meta_path.insert(0, NotBuilt())
+from astroviper._kernels.gpu import aspclean
+
+try:
+    aspclean.dev()
+    dev = None
+except ImportError as e:
+    dev = [type(e).__name__, str(e), type(e.__cause__).__name__, str(e.__cause__)]
+check = None
+if importlib.util.find_spec("cupy") is not None:
+    from astroviper._kernels.__main__ import main
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        status = main(["--check", "asp=gpu"])
+    check = [status, err.getvalue()]
+print("RESULT", json.dumps({"dev": dev, "check": check}))
+"""
+
+
+def test_without_the_fast_build_asp_gpu_names_its_host_module(run_python):
+    """T13 (D-M77): without the fast kernels the fast Asp package fails first,
+    with a plain ImportError naming itself (its ``from ... import
+    _aspclean_fast_ext``); ``dev()`` and ``--check "asp=gpu"`` refuse with the
+    missing host module's text instead."""
+    result = json.loads(run_python("-c", NOT_BUILT).rpartition("RESULT ")[2])
+    kind, message, cause, cause_message = result["dev"]
+    needs = f"asp=gpu needs {gpu_asp.DEV_MODULE}, "
+    assert kind == "ImportError" and message.startswith(needs), message
+    assert cause == "ImportError" and "partially initialized" in cause_message
+    if result["check"] is not None:
+        status, err = result["check"]
+        failed = [x for x in err.splitlines() if x.startswith("kernels check failed")]
+        assert status == 1 and len(failed) == 1 and needs in failed[0], err
+        assert "partially initialized" not in err, err
 
 
 def test_the_default_prewarm_set_has_asp_where_its_module_is_built(monkeypatch):
