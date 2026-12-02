@@ -45,7 +45,8 @@ Options (:func:`bind`)
     The most device memory a call may use, counting what CuPy's memory pool of
     the process already holds: a byte count > 0 or ``"<p>%"`` (0 < p <= 100)
     of the device's memory; a call that does not fit runs on the CPU
-    (``"fit"``). ``None``: no limit beyond CuPy's pool limit.
+    (``"fit"``; the process's first such call is logged as a warning, with
+    its bytes). ``None``: no limit beyond CuPy's pool limit.
 
 Private options, for tests and benchmarks only (no byte depends on them):
 ``_variant`` (``"auto"``, or ``"g1"``/``"g2"`` with an optional
@@ -108,6 +109,7 @@ the later ones are untouched), and a note.
 import functools
 import importlib
 import importlib.util
+import logging
 import math
 import os
 import re
@@ -184,6 +186,8 @@ _INT_MAX = 2**31 - 1
 _SPEED_OF_LIGHT = 299792458.0
 _TWO_PI = 6.28318530717958647692528676655900577
 _TILE_TEST = 0.0078125  # the reference's kSmallAngle: its tile test (cpp:378-382)
+_logger = logging.getLogger("astroviper.kernels")
+_warned = set()  # the keys of the warnings logged (once per process each)
 
 #: Pixels of a band at most; samples per upload; samples per launch at most;
 #: the phasors of a launch at most (bytes). None changes a bit.
@@ -924,6 +928,13 @@ class _DoesNotFit(Exception):
     """The call needs more device memory than it may use (nothing written)."""
 
 
+def _log_once(key, message, *args):
+    """Log ``message`` as a warning, once per process for ``key``."""
+    if key not in _warned:
+        _warned.add(key)
+        _logger.warning(message, *args)
+
+
 def _rounded(*sizes):
     return sum(-(-int(s) // 512) * 512 for s in sizes)
 
@@ -1232,7 +1243,14 @@ def _gpu(device, fast, call, info, options, args, kwargs, open_s=0.0):
             run = _Run(device, fast, call, info, options, stats)
             try:
                 run.prepare()
-            except _DoesNotFit:
+            except _DoesNotFit as e:
+                _log_once(
+                    FIT,
+                    "dft_image=gpu: a call does not fit in the device memory "
+                    "that is free and allowed (it %s): such calls run on the "
+                    "CPU (logged once)",
+                    str(e),  # its text only: the error would keep the frames
+                )
                 return FIT
             # The first write: the normalization, as the reference writes it.
             packed = fast._pack(call.entry, *args, write_normalization=True, **kwargs)

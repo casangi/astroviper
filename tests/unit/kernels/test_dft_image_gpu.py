@@ -81,7 +81,8 @@ exceptions for every call that the shared predicate
 * **Routes** (GD 6): the thread counts {1, 3, 0, -1, True, numpy 3} change
   no byte; the floors of the shape bound and of the terms and the fill rule
   at their boundaries +-1; ``fit`` by a tiny ``gpu_memory_limit`` (bytes and
-  percent) and by ``_DoesNotFit``; ``device_busy`` with the device claimed
+  percent) and by ``_DoesNotFit`` (the process's first such call logged
+  once, with its bytes); ``device_busy`` with the device claimed
   by another thread; ``resources`` when ``_pack`` returns None (then IR, or
   the reference when IR declines too); a stub ``decide`` that declines runs
   the reference and never touches the device. Each routed call has IR's
@@ -130,6 +131,7 @@ import importlib
 import importlib.resources
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -1682,6 +1684,21 @@ def test_a_call_that_does_not_fit_runs_on_ir(device, fast, monkeypatch, options,
     _check(cases.case("planes_2x3"), **options)
     assert reports == [("routed", {"reason": "fit", "cpu_path": "I"})]
     assert calls == ["decide", "_image_part"]
+
+
+def test_the_first_call_that_does_not_fit_is_logged(device, fast, monkeypatch, caplog):
+    """The process's first call that does not fit is logged once, with the
+    text of its ``_DoesNotFit``: the bytes it needs, those available and the
+    limit (B-L4)."""
+    monkeypatch.setattr(gpu, "_warned", set())
+    reports = _traced(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for _ in range(2):
+            _check(cases.case("planes_2x3"), gpu_memory_limit=1)
+    assert reports == [("routed", {"reason": "fit", "cpu_path": "I"})] * 2
+    messages = [r.getMessage() for r in caplog.records]
+    (warning,) = (m for m in messages if m.startswith("dft_image=gpu"))
+    assert "(it needs " in warning and "a limit of 1 bytes" in warning
 
 
 class _Held:

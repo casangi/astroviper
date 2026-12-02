@@ -163,7 +163,8 @@ share.
 31. The fit route: ``gpu_memory_limit`` 4096 and ``"0.00001%"`` give
     ``"routed"``/``"fit"`` with ``dft=fast``'s bytes and no GPU write; a need
     above the memory available is checked again after ``reclaim()``: it then
-    runs on the GPU if it fits, else it is routed.
+    runs on the GPU if it fits, else it is routed. The process's first call
+    that does not fit is logged once, with its bytes and the limit.
 32. The memory of a call (GD4 test 10: 2 polarizations, 512 x 512 pixels,
     3,000 samples, w != 0, no share): the pool's high-water mark <= the
     trace's ``device_bytes`` (``_need``) <= GD4 §8's device bound D + 512 B
@@ -257,6 +258,7 @@ import importlib
 import importlib.resources
 import inspect
 import json
+import logging
 import math
 import operator
 import os
@@ -278,10 +280,12 @@ from astroviper._kernels.gpu import dft as gpu
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_dft_fast as fc
 from tests.unit.kernels import test_dft_phasor as phasor_tests
-from tests.unit.kernels.conftest import OPTIONS
+from tests.unit.kernels.conftest import OPTIONS, patch_device
 
 ext = pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
 fastdft = importlib.import_module("astroviper._kernels.fast.dft")
 #: The fast extension and dft=fast as imported (the fixture ``engine_r`` rebinds
@@ -454,15 +458,6 @@ def _expected_without_fast(name):
 
 
 # ---------------------------------------------------------------------------------------------- fixtures
-def _patch_device(monkeypatch, device, name, value):
-    """Patch ``device.<name>`` on the shared Device instance and leave nothing
-    on it afterwards: ``monkeypatch.setattr``'s undo would set the class's
-    bound method back as an instance attribute, which shadows every later
-    class-level patch of ``Device`` (another test file's ``type(device)``);
-    the instance dict's key is deleted instead."""
-    monkeypatch.setitem(vars(device), name, value)
-
-
 @pytest.fixture
 def reports(monkeypatch):
     """The module's reports, ``(kernel, path, fields)`` in order."""
@@ -2433,7 +2428,7 @@ def test_prewarm_call(device, monkeypatch, reports):
             asked.extend(name_expressions)
         return module(name, name_expressions, *args, **kwargs)
 
-    _patch_device(monkeypatch, device, "module", spy)
+    patch_device(monkeypatch, device, "module", spy)
     writes = []
     write = gpu._write
 
@@ -3096,7 +3091,7 @@ def test_a_failure_on_the_device_is_a_runtime_error(device, reports, monkeypatch
         raise RuntimeError(f"cannot compile or load cuda/{name}.cu: a stub")
 
     if kind == "compile":
-        _patch_device(monkeypatch, device, "module", no_module)
+        patch_device(monkeypatch, device, "module", no_module)
     else:
         monkeypatch.setattr(gpu, "_launch", fail)
     args, kwargs = fc._given(_three_planes)()
@@ -3196,6 +3191,24 @@ def test_fit(device, reports, monkeypatch, limit):
     _check_same(got, fc._outcome(fastdft.dft_predict, make))
 
 
+def test_the_first_call_that_does_not_fit_is_logged(
+    device, reports, monkeypatch, caplog
+):
+    """The process's first call that does not fit is logged once, with the
+    bytes it needs, those available and the limit (B-L4)."""
+    monkeypatch.setattr(gpu, "_warned", set())
+    make = fc._given(fc.B_CASES["planes_and_maps"])
+    function = gpu.bind("dft_predict", gpu_min_size=0, gpu_memory_limit=4096)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for _ in range(2):
+            path, fields, got = _ran(function, make, reports)
+            assert (path, fields) == ("routed", {"reason": "fit", "cpu_path": "B"})
+            _check_same(got, fc._outcome(fastdft.dft_predict, make))
+    messages = [r.getMessage() for r in caplog.records]
+    (warning,) = (m for m in messages if m.startswith("dft=gpu"))
+    assert "bytes of device memory" in warning and "a limit of 4096 bytes" in warning
+
+
 @pytest.mark.parametrize("after", ("fits", "does_not_fit"))
 def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
     device, reports, monkeypatch, after
@@ -3207,7 +3220,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
         reclaimed.append(True)
         return reclaim()
 
-    _patch_device(monkeypatch, device, "reclaim", spy)
+    patch_device(monkeypatch, device, "reclaim", spy)
     if after == "fits":  # nothing available at first, then a terabyte
         available, limits = iter([(0, None), (1 << 40, None)]), []
 
@@ -3215,7 +3228,7 @@ def test_a_call_that_does_not_fit_is_checked_again_after_reclaim(
             limits.append(limit)
             return next(available)
 
-        _patch_device(monkeypatch, device, "available", given)
+        patch_device(monkeypatch, device, "available", given)
     else:
         monkeypatch.setattr(gpu, "_footprint", lambda *args: (1 << 62, 1, 1))
     make = fc._given(fc.B_CASES["planes_and_maps"])

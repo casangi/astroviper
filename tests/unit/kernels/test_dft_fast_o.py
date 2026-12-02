@@ -136,7 +136,9 @@ from tests.unit.kernels.test_dft_fast import (
 )
 
 ext = pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 KEYS = ("components", "correlations", "rows", "column_a", "column_b", "m_a")

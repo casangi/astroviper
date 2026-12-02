@@ -39,7 +39,9 @@ from tests.unit.kernels.test_dft_fast import EPS, C, _ulp
 from tests.unit.kernels.test_dft_fast_o import C_O, _triangle_violations
 
 pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 DRIVER = """

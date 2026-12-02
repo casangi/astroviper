@@ -20,7 +20,8 @@ every buffer compared (guards and NaN payloads included).
   (``"device_busy"``) when the runtime routes busy ``weights`` calls; a
   memory limit that holds nothing, or the call's boxes but not its chunk
   buffers, routes it ``"does not fit"`` (at the limit that holds them all it
-  runs within it); so do the boxes' OutOfMemoryError, the sort's
+  runs within it; the process's first such call is logged once); so do the
+  boxes' OutOfMemoryError, the sort's
   MemoryError, a host MemoryError and a thread that cannot start; a failing
   launch raises with nothing written, a failure while copying back with a
   note that says so; the pool holds nothing after a call; the prewarm runs
@@ -30,6 +31,7 @@ every buffer compared (guards and NaN payloads included).
 
 import itertools
 import json
+import logging
 import sys
 import threading
 
@@ -44,6 +46,7 @@ from tests.unit.kernels import weights_cases as wc
 pytest.importorskip(
     "astroviper._kernels.fast.weights._weights_fast_ext",
     reason="fast imaging-weight module not built (the GPU path needs it)",
+    exc_type=ModuleNotFoundError,
 )
 
 from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
@@ -420,6 +423,28 @@ def test_a_call_that_does_not_fit_runs_on_the_cpu_path(entry, device, reports):
         gpu_weights.bind(entry, gpu_min_size=0, gpu_memory_limit=4096)(**case.kwargs)
     assert wc.same_bytes(case.snapshot(), oracle) == []
     assert _final(reports) == ("routed", {"reason": "does not fit", "cpu_path": "fast"})
+
+
+@pytest.mark.parametrize("entry", wc.ENTRIES)
+def test_the_first_call_that_does_not_fit_is_logged(
+    entry, device, reports, monkeypatch, caplog
+):
+    """The process's first call routed ``"does not fit"`` is logged once,
+    with the bytes it needs, those available and the limit (B-L4)."""
+    monkeypatch.setattr(gpu_weights, "_warned", set())
+    function = gpu_weights.bind(entry, gpu_min_size=0, gpu_memory_limit=4096)
+    with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
+        for _ in range(2):
+            case = wc.random_case(75, entry)
+            with np.errstate(all="ignore"):
+                function(**case.kwargs)
+            assert _final(reports) == (
+                "routed",
+                {"reason": "does not fit", "cpu_path": "fast"},
+            )
+    messages = [r.getMessage() for r in caplog.records]
+    (warning,) = (m for m in messages if m.startswith("weights=gpu: a call does not"))
+    assert "(needs " in warning and "a limit of 4096 bytes" in warning
 
 
 def _fit_case(entry):

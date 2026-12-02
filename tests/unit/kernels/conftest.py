@@ -32,6 +32,15 @@ def pytest_configure(config):
     )
 
 
+def patch_device(monkeypatch, device, name, value):
+    """Patch ``device.<name>`` on the shared Device instance and leave nothing
+    on it afterwards: ``monkeypatch.setattr``'s undo would set the class's
+    bound method back as an instance attribute, which shadows every later
+    class-level patch of ``Device`` (another test file's ``type(device)``);
+    the instance dict's key is deleted instead."""
+    monkeypatch.setitem(vars(device), name, value)
+
+
 #: kernel -> (shim, its extension module, switched entries)
 SHIMS = {
     "dft": (

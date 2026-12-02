@@ -360,6 +360,7 @@ def test_a_floor_is_given_only_to_a_kernel_with_a_gpu_implementation(monkeypatch
         "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights"
     )
     monkeypatch.delitem(_switch._REGISTRY["fft"], "gpu")
+    monkeypatch.setattr(_switch, "_choices", {})  # no choice parsed before it
     assert refusal("fft") == message.format("fft") + (
         "kernels with one: asp, dft, dft_image, grid, hogbom, weights"
     )

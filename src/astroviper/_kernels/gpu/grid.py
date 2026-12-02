@@ -47,10 +47,11 @@ copy.
 The CPU path is ``grid=fast`` when it is built: its raw entries
 (``astroviper._kernels.fast.grid._grid_fast_ext``) give ref1's bits at every
 thread count, and the calls they decline (those the reference would not run
-as given) run on the reference as given. Without it (logged once), a routed
-``anti_alias_grid`` or ``anti_alias_grid_uv_sampling`` call runs ref1, a routed
-``anti_alias_degrid`` call runs the reference as given (it is deterministic),
-and a declined call runs the reference as given.
+as given) run on the reference as given, as does a call with a keyword
+``isa`` (their own option, which the reference refuses). Without it (logged
+once), a routed ``anti_alias_grid`` or ``anti_alias_grid_uv_sampling`` call
+runs ref1, a routed ``anti_alias_degrid`` call runs the reference as given
+(it is deterministic), and a declined call runs the reference as given.
 
 Each call takes one path, reported to the kernel switch for its trace line:
 
@@ -613,7 +614,9 @@ def _on_cpu(entry, args, kwargs, path, reason, **fields):
     the path it took (P4).
     """
     fast = _fast_entries()
-    if fast is not None:
+    # A keyword named isa is not one of the reference's, which refuses it;
+    # grid=fast's raw entries would take it as their own option.
+    if fast is not None and "isa" not in kwargs:
         report_path("grid", path, reason=reason, cpu_path=FAST, **fields)
         if getattr(fast, entry)(*args, **kwargs) != fast.DECLINED:
             report_path("grid", path, reason=reason, cpu_path=FAST, **fields)

@@ -42,7 +42,6 @@ import json
 import os
 import platform
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -54,6 +53,7 @@ from tests.unit.kernels.conftest import OPTIONS
 ext = pytest.importorskip(
     "astroviper._kernels.fast.grid._grid_fast_ext",
     reason="fast gridder module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 from astroviper._kernels import resolve  # noqa: E402
@@ -625,24 +625,27 @@ def test_exceeds_int_takes_shapes_only():
 
 
 # ------------------------------------------------------------ rule 6 faults
-def _process_threads():
-    """The threads of this process (Linux: /proc/self/status)."""
-    for line in Path("/proc/self/status").read_text().splitlines():
-        if line.startswith("Threads:"):
-            return int(line.split()[1])
-    raise AssertionError("no Threads line in /proc/self/status")
+def _tasks():
+    """The task (thread) ids of this process (Linux: /proc/self/task)."""
+    return {task.name for task in Path("/proc/self/task").iterdir()}
 
 
-def _threads_settled(before, timeout=2.0):
-    """The threads of this process once the joined ones are gone: the kernel
-    still counts a thread for a few milliseconds after ``pthread_join`` has
-    returned (it wakes the joiner before it removes the thread from the
-    count), so the count is read until it is ``before`` again or ``timeout``
-    seconds have passed. A thread that outlives the call never leaves it."""
-    deadline = time.monotonic() + timeout
-    while (threads := _process_threads()) != before and time.monotonic() < deadline:
-        time.sleep(0.001)
-    return threads
+def _new_live_threads(before):
+    """The tasks of this process that were not there before and have not
+    exited (a joined thread's task, while the kernel still lists it, is a
+    zombie or dead: state Z or X). Unlike a count of the process's threads,
+    a thread of another owner that ends meanwhile changes nothing."""
+    live = []
+    for task in Path("/proc/self/task").iterdir():
+        if task.name in before:
+            continue
+        try:
+            state = (task / "stat").read_text().rpartition(")")[2].split()[0]
+        except OSError:  # gone meanwhile
+            continue
+        if state not in ("Z", "X"):
+            live.append((task.name, state))
+    return live
 
 
 #: A team of 4: the first, a middle and the last of its started threads fail.
@@ -664,15 +667,15 @@ def test_rule_6_faults(entry, fault):
     (the cap by work off): a scratch allocation that fails, or the start of
     worker 1, 2 or 3 that fails (the started workers then leave the start
     barrier without working and are joined), declines with every array as it
-    was and as many threads in the process as before; the same call without
-    the fault runs fast on the 4 threads."""
+    was and no thread of the call outliving it; the same call without the
+    fault runs fast on the 4 threads."""
     call = gc.base_call(entry, threads=TEAM)
     before = {k: v.copy() for k, v in call.arrays().items()}
-    threads = _process_threads()
+    tasks = _tasks()
     path, stats = run_blocked(
         entry, *call.args, work_cap=False, **dict([fault]), **call.kwargs
     )
-    assert _threads_settled(threads) == threads
+    assert _new_live_threads(tasks) == []
     rule = SCRATCH if fault[0] == "fail_alloc" else THREAD_START
     assert (path, stats["reason"]) == ("declined", rule)
     assert _untouched(call, before) == []

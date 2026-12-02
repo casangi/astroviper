@@ -76,8 +76,11 @@ from tests.unit.kernels.conftest import OPTIONS
 ext = pytest.importorskip(
     "astroviper._kernels.fast.hogbom._hogbom_fast_ext",
     reason="fast Hogbom module not built",
+    exc_type=ModuleNotFoundError,
 )
-fast_hogbom = pytest.importorskip("astroviper._kernels.fast.hogbom")
+fast_hogbom = pytest.importorskip(
+    "astroviper._kernels.fast.hogbom", exc_type=ModuleNotFoundError
+)
 
 ENTRIES = ("clean_cube", "clean_cube_many_threads")
 FAST = {entry: fast_hogbom.bind(entry, isa=OPTIONS["isa"]) for entry in ENTRIES}

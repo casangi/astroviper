@@ -31,7 +31,9 @@ from astroviper._kernels.gpu import _runtime
 
 pytest.importorskip("distributed", reason="distributed is not installed")
 pytest.importorskip(
-    "astroviper._kernels.fast.dft._dft_fast_ext", reason="fast DFT module not built"
+    "astroviper._kernels.fast.dft._dft_fast_ext",
+    reason="fast DFT module not built",
+    exc_type=ModuleNotFoundError,
 )
 
 #: The device memory that every GPU call may use (and CuPy's pool limit in
