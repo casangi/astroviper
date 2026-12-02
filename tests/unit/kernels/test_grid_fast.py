@@ -88,7 +88,6 @@ import mmap
 import os
 import platform
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -393,24 +392,27 @@ def test_wide_stencils(stencil, entry, grid, vis, requested):
     assert changed.sum() > 100, changed.sum()  # the stencils were live
 
 
-def _process_threads():
-    """The threads of this process (Linux: /proc/self/status)."""
-    for line in Path("/proc/self/status").read_text().splitlines():
-        if line.startswith("Threads:"):
-            return int(line.split()[1])
-    raise AssertionError("no Threads line in /proc/self/status")
+def _tasks():
+    """The task (thread) ids of this process (Linux: /proc/self/task)."""
+    return {task.name for task in Path("/proc/self/task").iterdir()}
 
 
-def _threads_settled(before, timeout=2.0):
-    """The threads of this process once the joined ones are gone: the kernel
-    still counts a thread for a few milliseconds after ``pthread_join`` has
-    returned (it wakes the joiner before it removes the thread from the
-    count), so the count is read until it is ``before`` again or ``timeout``
-    seconds have passed. A thread that outlives the call never leaves it."""
-    deadline = time.monotonic() + timeout
-    while (threads := _process_threads()) != before and time.monotonic() < deadline:
-        time.sleep(0.001)
-    return threads
+def _new_live_threads(before):
+    """The tasks of this process that were not there before and have not
+    exited (a joined thread's task, while the kernel still lists it, is a
+    zombie or dead: state Z or X). Unlike a count of the process's threads,
+    a thread of another owner that ends meanwhile changes nothing."""
+    live = []
+    for task in Path("/proc/self/task").iterdir():
+        if task.name in before:
+            continue
+        try:
+            state = (task / "stat").read_text().rpartition(")")[2].split()[0]
+        except OSError:  # gone meanwhile
+            continue
+        if state not in ("Z", "X"):
+            live.append((task.name, state))
+    return live
 
 
 THREAD_DTYPES = {
@@ -427,8 +429,8 @@ def test_threads_and_cap(entry, requested):
     """The thread count with its cap by work (DESIGN section 4.3): a call of
     12,288 samples x 4 polarizations at S = 32 (24 x 2^21 cell updates) runs on
     min(T, CPUs, 24) threads (T <= 0: the hardware concurrency), a call of 300
-    samples on one; each gives the reference's bits at one thread, and the
-    process has as many threads after the call as before (none outlives it)."""
+    samples on one; each gives the reference's bits at one thread, and no
+    thread that the call started outlives it."""
     big = gc.random_case(
         20261126,
         "mixed",
@@ -454,9 +456,9 @@ def test_threads_and_cap(entry, requested):
         fast_call = case.call(entry, *THREAD_DTYPES[entry], threads=requested)
         with np.errstate(all="ignore"):
             ref_call.run(getattr(reference, entry))
-        before = _process_threads()
+        before = _tasks()
         path, stats = run_blocked(entry, *fast_call.args, **fast_call.kwargs)
-        assert _threads_settled(before) == before
+        assert _new_live_threads(before) == []
         assert path == "fast"
         assert stats["threads"] == expected_threads(requested, updates), cap
         assert_same(ref_call, fast_call)
