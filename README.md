@@ -78,8 +78,11 @@ image_cube_single_field(
   which the `gpu` extra installs on Linux x86-64: `pip install "astroviper[gpu]"`.
 - Results: bit for bit the reference's, except `dft=fast`, `dft=gpu` (which
   writes `dft=fast`'s bytes), `fft=gpu`, `dft_image=fast` (its engine XA, on
-  image grids that fold into mirror classes) and `dft_image=gpu` (which writes
-  the bytes of `dft_image=fast`'s engine IR), which agree with it to rounding.
+  image grids that fold into mirror classes, and its engine IR on a call with
+  a kept sample with w != 0, whose small-angle tiles it evaluates in
+  small-angle mode "P", with the function that the reference's Taylor
+  polynomial truncates) and `dft_image=gpu` (which writes the bytes of
+  `dft_image=fast`'s engine IR), which agree with it to rounding.
   `grid=fast` and `grid=gpu` give the grids of `grid=ref1`, the reference
   gridder at one thread, bit for bit on the calls they take (the reference's
   grids at more than one thread change from run to run). A call they decline
