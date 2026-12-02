@@ -128,6 +128,7 @@ from astroviper._kernels import resolve
 from astroviper._kernels.gpu import aspclean as gpu_asp
 from tests.unit.kernels import ptx_audit
 from tests.unit.kernels import test_aspclean_fast as fast_suite
+from tests.unit.kernels.conftest import patch_device
 
 dev = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
@@ -2940,11 +2941,12 @@ def test_no_slot_and_a_table_the_device_refuses(gpu, device, monkeypatch, caplog
     table: the device failed (one warning), and later calls are routed."""
     inputs, fused = _scene(128, "disk", 60)
     options = KERNEL | {"asp_fused_threshold": fused}
-    real = device.available
     with caplog.at_level(logging.WARNING, logger="astroviper.kernels"):
-        monkeypatch.setattr(device, "available", lambda limit=None: (1000, 2000))
-        _, runs = _check_gpu(gpu, inputs, threads=(1, 2), device_run=False, **options)
-        monkeypatch.setattr(device, "available", real)
+        with monkeypatch.context() as patch:
+            patch_device(patch, device, "available", lambda limit=None: (1000, 2000))
+            _, runs = _check_gpu(
+                gpu, inputs, threads=(1, 2), device_run=False, **options
+            )
 
         def oom(*args, **kwargs):
             raise device.cp.cuda.memory.OutOfMemoryError(1 << 40, 0, 0)

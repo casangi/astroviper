@@ -114,6 +114,7 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.kern
 )
 from tests.unit.kernels import grid_cases as gc
 from tests.unit.kernels import ptx_audit
+from tests.unit.kernels.conftest import patch_device
 
 ENTRIES = gc.ENTRIES
 GRID_ENTRIES = gc.GRID_ENTRIES
@@ -1544,8 +1545,8 @@ def test_the_chunk_plan_fits_the_device_memory(
     def available(limit=None):
         return (after if reclaims and after is not None else before), 0
 
-    monkeypatch.setattr(device, "available", available)
-    monkeypatch.setattr(device, "reclaim", reclaim)
+    patch_device(monkeypatch, device, "available", available)
+    patch_device(monkeypatch, device, "reclaim", reclaim)
     on_gpu.clear()
     _check_degrid(case, C128, C128, 1)
     path, fields = _final(on_gpu)
@@ -2618,8 +2619,8 @@ def test_the_gridders_chunk_plan_fits_the_device_memory(
     def available(limit=None):
         return (after if reclaims and after is not None else before), 0
 
-    monkeypatch.setattr(device, "available", available)
-    monkeypatch.setattr(device, "reclaim", reclaim)
+    patch_device(monkeypatch, device, "available", available)
+    patch_device(monkeypatch, device, "reclaim", reclaim)
     on_gpu.clear()
     resolved.clear()
     _check_grid(case, entry, C128, C128, 1)
