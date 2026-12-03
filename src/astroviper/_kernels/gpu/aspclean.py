@@ -377,14 +377,11 @@ def dev():
     (``ImportError`` when it is not built)."""
     try:
         return importlib.import_module(DEV_MODULE)
-    except ImportError as e:
+    except ModuleNotFoundError as e:
         # Not built: the module is missing, or the fast build is and the
-        # package that holds the module fails first, naming itself ("cannot
-        # import name '_aspclean_fast_ext' from partially initialized module").
+        # package that holds the module fails first, on its fast module.
         package = DEV_MODULE.rpartition(".")[0]
-        if e.name != package and not (
-            isinstance(e, ModuleNotFoundError) and e.name == DEV_MODULE
-        ):
+        if e.name not in (DEV_MODULE, f"{package}._aspclean_fast_ext"):
             raise
         raise ImportError(
             f"asp=gpu needs {DEV_MODULE}, which is built with the fast kernels "

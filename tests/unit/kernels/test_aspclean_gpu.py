@@ -3695,19 +3695,20 @@ print("RESULT", json.dumps({"dev": dev, "check": check}))
 
 def test_without_the_fast_build_asp_gpu_names_its_host_module(run_python):
     """T13 (D-M77): without the fast kernels the fast Asp package fails first,
-    with a plain ImportError naming itself (its ``from ... import
-    _aspclean_fast_ext``); ``dev()`` and ``--check "asp=gpu"`` refuse with the
-    missing host module's text instead."""
+    with the ModuleNotFoundError of its fast module (which it imports by its
+    module path); ``dev()`` and ``--check "asp=gpu"`` refuse with the missing
+    host module's text instead."""
     result = json.loads(run_python("-c", NOT_BUILT).rpartition("RESULT ")[2])
     kind, message, cause, cause_message = result["dev"]
     needs = f"asp=gpu needs {gpu_asp.DEV_MODULE}, "
+    fast = "astroviper._kernels.fast.aspclean._aspclean_fast_ext"
     assert kind == "ImportError" and message.startswith(needs), message
-    assert cause == "ImportError" and "partially initialized" in cause_message
+    assert cause == "ModuleNotFoundError" and fast in cause_message
     if result["check"] is not None:
         status, err = result["check"]
         failed = [x for x in err.splitlines() if x.startswith("kernels check failed")]
         assert status == 1 and len(failed) == 1 and needs in failed[0], err
-        assert "partially initialized" not in err, err
+        assert fast not in err, err
 
 
 def test_the_default_prewarm_set_has_asp_where_its_module_is_built(monkeypatch):

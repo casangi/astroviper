@@ -65,8 +65,11 @@ select.
 
 import functools
 
+# The extension by its module path: when it is not built, the import raises
+# ModuleNotFoundError naming it (``from <package> import <module>`` would
+# raise a plain ImportError, which ``pytest.importorskip`` does not skip).
+import astroviper._kernels.fast.aspclean._aspclean_fast_ext as _ext
 from astroviper._kernels.fast import check_isa
-from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as _ext
 from astroviper._kernels.fast.aspclean._aspclean_fast_ext import ISA, clean, clean_cube
 
 __all__ = ["ISA", "bind", "clean", "clean_cube"]
