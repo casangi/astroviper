@@ -143,10 +143,15 @@ print("RESULT", json.dumps({{"blocked": found, "cached": cached, "caught": caugh
 def _installed(relative):
     """Whether the extension module ``astroviper/<relative>`` is installed: its
     file, found without importing it (an import would import the reference
-    shims at collection)."""
-    package = Path(importlib.util.find_spec("astroviper").origin).parent
+    shims at collection), in any of the package's search locations (an editable
+    install's installed tree holds the compiled modules)."""
+    spec = importlib.util.find_spec("astroviper")
     suffixes = importlib.machinery.EXTENSION_SUFFIXES
-    return any((package / (relative + suffix)).is_file() for suffix in suffixes)
+    return any(
+        (Path(location) / (relative + suffix)).is_file()
+        for location in spec.submodule_search_locations
+        for suffix in suffixes
+    )
 
 
 FAST_DFT = pytest.param(
