@@ -88,6 +88,7 @@ import mmap
 import os
 import platform
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -402,18 +403,23 @@ def _new_live_threads(before):
     """The tasks of this process that were not there before and have not
     exited (a joined thread's task, while the kernel still lists it, is a
     zombie or dead: state Z or X). Unlike a count of the process's threads,
-    a thread of another owner that ends meanwhile changes nothing."""
-    live = []
-    for task in Path("/proc/self/task").iterdir():
-        if task.name in before:
-            continue
-        try:
-            state = (task / "stat").read_text().rpartition(")")[2].split()[0]
-        except OSError:  # gone meanwhile
-            continue
-        if state not in ("Z", "X"):
-            live.append((task.name, state))
-    return live
+    a thread of another owner that ends meanwhile changes nothing.
+    Re-checked every 10 ms for up to 2 s: a joined thread may still be exiting."""
+    deadline = time.monotonic() + 2.0
+    while True:
+        live = []
+        for task in Path("/proc/self/task").iterdir():
+            if task.name in before:
+                continue
+            try:
+                state = (task / "stat").read_text().rpartition(")")[2].split()[0]
+            except OSError:  # gone meanwhile
+                continue
+            if state not in ("Z", "X"):
+                live.append((task.name, state))
+        if not live or time.monotonic() >= deadline:
+            return live
+        time.sleep(0.01)
 
 
 THREAD_DTYPES = {
