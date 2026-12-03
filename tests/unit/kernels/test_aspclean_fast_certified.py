@@ -71,6 +71,8 @@ DEVICE_FILES = (
     "include/pocketfft_plans.hpp",
     "python/pocketfft_entries.hpp",
 )
+#: The first line of the pocketfft licence notice in two of ``DEVICE_FILES``.
+NOTICE_START = "// Derived from pocketfft"
 STATS = (
     "planes",
     "certified_planes",
@@ -1081,10 +1083,33 @@ def _device_branches(text):
     return bodies
 
 
+def _without_pocketfft_notice(text):
+    """``text`` without pocketfft's copyright and licence notice, which was
+    added after ``DEVICE_BASE`` to pocketfft_plans.hpp and pocketfft_entries.hpp
+    (comments only; the built modules did not change). Removed: the ``//``
+    lines from ``NOTICE_START``, the ``/*`` ... ``*/`` block and the one blank
+    line after it. Nothing else is removed, so every other byte is still
+    compared; a text without the notice is returned as it is."""
+    lines = text.splitlines(keepends=True)
+    starts = [i for i, line in enumerate(lines) if line.startswith(NOTICE_START)]
+    if not starts:
+        return text
+    assert len(starts) == 1, starts
+    first = last = starts[0]
+    while lines[last].startswith("// "):
+        last += 1
+    assert lines[last] == "/*\n", lines[last]
+    end = lines.index("*/\n", last)
+    assert not any("*/" in line for line in lines[last + 1 : end])
+    assert lines[end + 1] == "\n"
+    return "".join(lines[:first] + lines[end + 2 :])
+
+
 def test_the_lane_changed_no_device_code():
     """T1u: the device branches of the two sources with device sites, in
-    order, and the device-only files are ``DEVICE_BASE``'s byte for byte;
-    asp_device.hpp is its with part 1 moved verbatim into asp_certified.hpp."""
+    order, and the device-only files are ``DEVICE_BASE``'s byte for byte (but
+    for pocketfft's notice); asp_device.hpp is its with part 1 moved verbatim
+    into asp_certified.hpp."""
     _device_base()
     where = DIRECTORY.relative_to(REPO)
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
@@ -1094,7 +1119,8 @@ def test_the_lane_changed_no_device_code():
         assert _device_branches(base), path
     for path in DEVICE_FILES:
         base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
-        assert (DIRECTORY / path).read_text() == base, path
+        now = (DIRECTORY / path).read_text()
+        assert _without_pocketfft_notice(now) == _without_pocketfft_notice(base), path
     base = _git("show", f"{DEVICE_BASE}:{where}/include/asp_device.hpp")
     device = (DIRECTORY / "include/asp_device.hpp").read_text()
     certified = (DIRECTORY / "include/asp_certified.hpp").read_text()
