@@ -6,7 +6,12 @@ without reaching any finder. So every import route is watched: a meta-path
 finder for first imports, and wrappers of ``builtins.__import__`` and
 ``importlib.import_module`` for every import, cached or not. Each records and
 refuses an import of a ``cupy*`` package whose importing frame is AstroVIPER
-code. A process given a ``kernels`` value (in its arguments) then checks it
+code. A lookup by ``importlib.util.find_spec``, which locates a top-level
+package without importing it (``_runtime.check_environment()``'s test that
+CuPy is installed, which ``--check`` of a ``gpu`` selection runs), is not an
+import: the finder lets it through (where CuPy is not installed, or before zarr
+has imported it, the lookup reaches the finder). A process given a ``kernels``
+value (in its arguments) then checks it
 (``python -m astroviper._kernels --check``), imports every shim and the
 production modules that call them, and calls a Hogbom and the FFT entries
 through ``resolve`` with that value, as the call sites do. A positive
@@ -65,9 +70,22 @@ def check(name, frame):
         raise ModuleNotFoundError(f"{{name}} imported by AstroVIPER", name=name)
 
 
+def is_lookup(frame):
+    # importlib.util.find_spec("cupy") locates the package without importing it
+    util = ("<frozen importlib.util>", importlib.util.__file__)
+    while frame:
+        code = frame.f_code
+        if code.co_name == "find_spec" and code.co_filename in util:
+            return True
+        if not code.co_filename.startswith(IMPORT_MACHINERY):
+            return False
+        frame = frame.f_back
+    return False
+
+
 class BlockCupy(importlib.abc.MetaPathFinder):
     def find_spec(self, name, path, target=None):
-        if is_cupy(name):
+        if is_cupy(name) and not is_lookup(sys._getframe(1)):
             check(name, sys._getframe(1))
         return None
 
