@@ -1,3 +1,7 @@
+"""
+Fringefit tests written by Claude 5.something to replace the broken one small@jive.eu wrote by hand
+"""
+
 from collections.abc import Mapping
 
 import dask
@@ -59,6 +63,23 @@ def _distribute_ps_params(input_params, ps, selection, ps_store):
         input_params["ps"] = _scatter_ps(ps)
 
 
+class TreeFilterer:
+    def __init__(self, vis_key):
+        self.vis_key = vis_key
+        self.good_parents = set()
+
+    def __call__(self, dt):
+        if (self.vis_key in dt.variables) and (dt[self.vis_key].size > 0):
+            self.good_parents.add(dt.path)
+            return True
+        else:
+            for a in dt.parents:
+                if a.path in self.good_parents:
+                    return True
+            else:
+                return False
+
+
 def fringefit_fft_ps(
     ps: ProcessingSetXdt,
     ref_ant: str,
@@ -74,15 +95,15 @@ def fringefit_fft_ps(
         selection = {}
     if options is None:
         options = {}
-    ps2 = ps.sel(**selection)
+    vis_key = options.get("vis_key", "VISIBILITY")
+    ps1 = ps.sel(**selection)
+
     # This returns *all* the xdses with that timerange filter
     # applied. Many of them will now have no entries in the time
-    # dimension, but that's the ps.sel api and we deal with it.
-    # for name, x in ps2.items():
-    #     if x.VISIBILITY.size==0:
-    #         del ps2[name]
-
-    xds_ants = ps2.xr_ps.get_combined_antenna_xds()
+    # dimension, so we filter to remove those
+    fun = TreeFilterer(vis_key)
+    ps2 = ps1.filter(fun)
+    xds_ants = ps1.xr_ps.get_combined_antenna_xds()
     parallel_coords = {}
     parallel_coords["baseline_id"] = make_parallel_coord(
         coord=xds_ants.baseline_id, n_chunks=1
@@ -91,13 +112,12 @@ def fringefit_fft_ps(
         time_split = split_by_solint(ps2, options["solint"])
         parallel_coords["time"] = time_split
     multiband = options.get("combine_spw", False)
-    vis_key = options.get("vis_key", "VISIBILITY")
     if multiband:
         ps_partition = []
     else:
         ps_partition = ["spectral_window_name"]
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps2, ps_partition=ps_partition, skip_empty=True
+        parallel_coords, ps2, ps_partition=ps_partition
     )
     subsel = {}
     res0 = _fringefit_fft(
@@ -189,7 +209,6 @@ def _fringefit_fft(
     )
     # print(f"{graph=}")
     dask_graph = generate_dask_workflow(graph)
-    breakpoint()
     dask.visualize(dask_graph, filename="dask.svg")
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)
