@@ -110,17 +110,22 @@ pytestmark = [
 ]
 
 
-def _package():
-    return Path(importlib.util.find_spec("astroviper").origin).parent
+def _packages():
+    """The directories of the ``astroviper`` package, found without importing
+    it: its search locations, which an editable install (``pip install -e``)
+    makes the installed tree, where the compiled modules are, and the source
+    tree."""
+    spec = importlib.util.find_spec("astroviper")
+    return [Path(location) for location in spec.submodule_search_locations]
 
 
 def _module_file(relative):
     """Installed file of an extension module, found without importing it."""
-    package = _package()
-    for suffix in importlib.machinery.EXTENSION_SUFFIXES:
-        path = package / (relative + suffix)
-        if path.is_file():
-            return path
+    for package in _packages():
+        for suffix in importlib.machinery.EXTENSION_SUFFIXES:
+            path = package / (relative + suffix)
+            if path.is_file():
+                return path
     message = f"extension module astroviper/{relative} is not installed"
     # --kernels-expect-fast: every fast module must be installed (see above).
     if relative.startswith("_kernels/") and not OPTIONS["expect_fast"]:
@@ -168,14 +173,14 @@ def test_patterns(line, fma, wide):
 
 def test_reference_module_list_is_complete():
     """Every installed extension outside ``_kernels`` is a listed reference module."""
-    package = _package()
     suffixes = sorted(importlib.machinery.EXTENSION_SUFFIXES, key=len, reverse=True)
     found = set()
-    for path in package.rglob("*"):
-        relative = path.relative_to(package).as_posix()
-        suffix = next((s for s in suffixes if relative.endswith(s)), None)
-        if suffix and path.is_file() and not relative.startswith("_kernels/"):
-            found.add(relative.removesuffix(suffix))
+    for package in _packages():
+        for path in package.rglob("*"):
+            relative = path.relative_to(package).as_posix()
+            suffix = next((s for s in suffixes if relative.endswith(s)), None)
+            if suffix and path.is_file() and not relative.startswith("_kernels/"):
+                found.add(relative.removesuffix(suffix))
     assert sorted(found) == sorted(REFERENCE_MODULES)
 
 
