@@ -141,9 +141,11 @@ TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.p
 #: The base of T1: the last revision that changed the fast Asp sources (the
 #: base moves with each merge of a lane that changes them: lane U1, asp=fast's
 #: box pass, at its conversion to the kernels parameter after the merge of
-#: L6b, which brought the params rework's and main's changes to them). Its
-#: device-only files (the tool's DEVICE_ONLY) are listed, not compared.
-BASE = "061511b1"
+#: L6b, which brought the params rework's and main's changes to them; then the
+#: package's import of its extension by module path, so that a build without
+#: it skips its tests). Its device-only files (the tool's DEVICE_ONLY) are
+#: listed, not compared.
+BASE = "922cdaf1"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
