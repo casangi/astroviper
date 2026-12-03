@@ -164,10 +164,15 @@ print("RESULT", json.dumps({{"blocked": found, "cached": cached, "caught": caugh
 def _installed(relative):
     """Whether the extension module ``astroviper/<relative>`` is installed: its
     file, found without importing it (an import would import the reference
-    shims at collection)."""
-    package = Path(importlib.util.find_spec("astroviper").origin).parent
+    shims at collection), in any of the package's search locations (an editable
+    install's installed tree holds the compiled modules)."""
+    spec = importlib.util.find_spec("astroviper")
     suffixes = importlib.machinery.EXTENSION_SUFFIXES
-    return any((package / (relative + suffix)).is_file() for suffix in suffixes)
+    return any(
+        (Path(location) / (relative + suffix)).is_file()
+        for location in spec.submodule_search_locations
+        for suffix in suffixes
+    )
 
 
 FAST_DFT = pytest.param(
@@ -211,13 +216,35 @@ FAST_WEIGHTS = pytest.param(
 # the floor), and so do a grid=gpu call of one visibility (below the
 # stencil-update floor) and a weights=gpu call of one sample (below the sample
 # floor).
+# Without the fast build (macOS) an asp=gpu call raises ImportError (its host
+# module, and asp=fast below the floor), a dft_image=gpu call RuntimeError (the
+# fast imager) and a weights=gpu call runs on the reference: their cases skip.
+#: The module a kernel's GPU path needs, besides CuPy.
+HOST_MODULES = {
+    "asp": "_kernels/fast/aspclean/_aspclean_dev_ext",
+    "weights": "_kernels/fast/weights/_weights_fast_ext",
+    "dft_image": "_kernels/fast/dft_image/_dft_image_fast_ext",
+}
+
+
+def _gpu_selection(selection, kernels):
+    """``selection`` as a case, skipped where a module of ``kernels`` is not
+    built."""
+    missing = [k for k in kernels if not _installed(HOST_MODULES[k])]
+    reason = "not built: " + ", ".join(HOST_MODULES[k] for k in missing)
+    return pytest.param(
+        selection, marks=pytest.mark.skipif(bool(missing), reason=reason)
+    )
+
+
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
-GPU_ASP = "asp=gpu"
+GPU_ASP = _gpu_selection("asp=gpu", ["asp"])
 GPU_GRID = "grid=gpu"
 GPU_DFT = "dft=gpu"
 GPU_WEIGHTS = "weights=gpu"
-GPU_DFT_IMAGE = "dft_image=gpu"
+GPU_DFT_IMAGE = _gpu_selection("dft_image=gpu", ["dft_image"])
+GPU_ALL = _gpu_selection("gpu", ["asp", "dft_image"])
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
 
@@ -258,7 +285,7 @@ def _gpu_check(kernels):
         GPU_DFT,
         GPU_WEIGHTS,
         GPU_DFT_IMAGE,
-        "gpu",
+        GPU_ALL,
     ],
 )
 def test_a_selecting_process_never_imports_cupy(run_python, selection):
@@ -281,6 +308,8 @@ def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
     raises RuntimeError (here because the import is refused). An Asp call
     first looks CuPy up (``check_environment``): where CuPy is not installed
     it raises that RuntimeError without importing anything."""
+    if kernel in HOST_MODULES and not _installed(HOST_MODULES[kernel]):
+        pytest.skip(f"{kernel}=gpu's module {HOST_MODULES[kernel]} is not built")
     kernels = {"selection": f"{kernel}=gpu", "gpu_min_size": {kernel: 0}}
     out = run_python("-c", BLOCKED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])
