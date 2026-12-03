@@ -409,6 +409,11 @@ def _readonly():
     return x
 
 
+#: Whether ``np.clongdouble`` is a dtype of its own (x86 Linux: the 80-bit long
+#: double). Where long double is double (macOS arm64) it is complex128, which
+#: the GPU takes, so the "clongdouble" calls below are not declined there.
+WIDE_CLONGDOUBLE = np.dtype(np.clongdouble) != np.dtype(np.complex128)
+
 #: Calls the GPU entries decline: the reference runs them as given.
 DECLINED = {
     "fortran order": _args(
@@ -462,6 +467,8 @@ FORWARD_DECLINED = {
 def test_declined_calls_are_the_reference(monkeypatch, paths, entry, name):
     """Their outcome (result or exception, and the arguments' bytes) is the
     reference's, and the GPU does not run."""
+    if "clongdouble" in name and not WIDE_CLONGDOUBLE:
+        pytest.skip("np.clongdouble is complex128 here (long double is double)")
     monkeypatch.setattr(fft, "_run", None)  # the GPU must not run
     make = (DECLINED | FORWARD_DECLINED)[name]
     assert _outcome(GPU[entry], make) == _outcome(REFERENCE[entry], make)
