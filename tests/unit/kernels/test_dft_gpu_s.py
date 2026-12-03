@@ -2427,9 +2427,13 @@ class _SetWalls:
 
 def _auto_rates(monkeypatch, mac, threads, f_cpu):
     """Rates that give the CPU the fraction ``f_cpu`` and each side mac /
-    (rate sum) seconds: R_gpu + R_cpu = mac."""
+    (rate sum) seconds: R_gpu + R_cpu = mac, R_cpu at the threads that the
+    rate model counts for ``threads`` on this machine (at most its logical
+    CPUs and its physical cores), so that the share is the same on any
+    machine."""
+    counted = gpu._cpu_threads(_dft_s._threads(threads))
     monkeypatch.setattr(_dft_s, "_GPU_MAC_RATE", (1.0 - f_cpu) * mac)
-    monkeypatch.setattr(_dft_s, "_CPU_MAC_RATE", f_cpu * mac / threads)
+    monkeypatch.setattr(_dft_s, "_CPU_MAC_RATE", f_cpu * mac / counted)
 
 
 def _key(planes, threads=3):
