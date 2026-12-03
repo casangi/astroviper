@@ -278,12 +278,17 @@ def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
     """The same process with its Hogbom, FFT, Asp, gridder, DFT, imaging-weight
     or DFT imager calls on the GPU (a ``gpu_min_size`` of 0): the one
     AstroVIPER import of CuPy is the GPU runtime's, at that call, which then
-    raises RuntimeError (here because the import is refused)."""
+    raises RuntimeError (here because the import is refused). An Asp call
+    first looks CuPy up (``check_environment``): where CuPy is not installed
+    it raises that RuntimeError without importing anything."""
     kernels = {"selection": f"{kernel}=gpu", "gpu_min_size": {kernel: 0}}
     out = run_python("-c", BLOCKED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])
     runtime = "/astroviper/_kernels/gpu/_runtime.py:"
-    assert result["blocked"] and all(runtime in b for b in result["blocked"])
+    if kernel == "asp" and not CUPY:
+        assert result["blocked"] == []
+    else:
+        assert result["blocked"] and all(runtime in b for b in result["blocked"])
     assert list(result["errors"]) == [kernel]
     assert result["errors"][kernel].startswith("CuPy is not available")
     assert result["checked"] == _gpu_check(kernels) and result["caught"] is True
