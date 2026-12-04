@@ -646,8 +646,12 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path):
     assert "CPU per task" in text
     assert "Task time distribution: one task, of " in text
     assert "shortest baseline" in text and "longest baseline" in text
-    # processing (9 without I/O counters) and the 6 results figures
-    assert text.count("data:image/png;base64,") >= 9 + 6
+    # processing: the task stream, the task phase times (one task has no time
+    # distribution) and the cluster, per-slot and per-task CPU and memory
+    # figures, each with an I/O figure where the monitor recorded I/O (its
+    # counters exist on Linux only); then the 6 results figures
+    io = "read_chars" in timing and bool(timing["read_chars"].notna().any())
+    assert text.count("data:image/png;base64,") == 1 + 1 + 3 * (2 + io) + 6
     assert (
         tmp_path / "vla_sim_report_files" / "point_spread_function.img.zarr"
     ).exists()

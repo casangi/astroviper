@@ -171,9 +171,14 @@ def test_html_report_of_a_monitored_single_task_run(processing_set, tmp_path):
     assert "Cluster CPU" in text and "CPU per worker slot" in text
     assert "CPU per task" in text
     assert "No restoring beam: every plane was restored with the PSF fit" in text
-    # processing (9 without I/O counters), point spread function, 3 maxima,
+    # processing: the task stream, the task phase times (one task has no time
+    # distribution) and the cluster, per-slot and per-task CPU and memory
+    # figures, each with an I/O figure where the monitor recorded I/O (its
+    # counters exist on Linux only); then the point spread function, 3 maxima,
     # deconvolution and the image statistics drawn
-    assert text.count("data:image/png;base64,") >= 9 + 5 + sum(
+    frame = result["timing_node_tasks"]
+    io = "read_chars" in frame and bool(frame["read_chars"].notna().any())
+    assert text.count("data:image/png;base64,") == 1 + 1 + 3 * (2 + io) + 5 + sum(
         key in result["image_statistics"] for key in ("sky_residual", "sky_restored")
     )
     files = tmp_path / "cube_report_files"
@@ -595,7 +600,33 @@ def test_results_notes_without_statistics_or_record():
     assert document.calls[4][1].startswith("No deconvolution (max_iter=0")
 
 
-def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(processing_set, tmp_path):
+def _fast_is_built():
+    """Whether every ``fast`` implementation is built here (not on macOS, whose
+    builds and wheels have no fast modules)."""
+    from astroviper._kernels import check
+
+    try:
+        check("fast")
+    except ImportError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "ref",
+        pytest.param(
+            "fast",
+            marks=pytest.mark.skipif(
+                not _fast_is_built(), reason="the fast kernels are not built"
+            ),
+        ),
+    ],
+)
+def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(
+    processing_set, tmp_path, selection
+):
     """At 120" cells the longest baselines lie beyond the uv grid: the run
     warns, the timing rows count them and the report gives their share; a
     kernels selection is traced into the report files, and the report counts
@@ -623,7 +654,7 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(processing_set, tmp
         str(tmp_path / "coarse.img.zarr"),
         image_params=image_params,
         image_data_variables_keep=keep,
-        kernels="fast",
+        kernels=selection,
         report="html",
     )
     frame = result["timing_node_tasks"]
@@ -638,14 +669,14 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(processing_set, tmp
     trace = tmp_path / "coarse_report_files" / "kernels_trace"
     assert any(trace.glob("kernels-*.jsonl"))
     assert "The kernel calls of the run, from the kernel trace" in text
-    assert "<td>fast</td>" in text  # the selection table
+    assert f"<td>{selection}</td>" in text  # the selection table
     # the report and the trace change no image
     plain = _image(
         processing_set,
         str(tmp_path / "plain.img.zarr"),
         image_params=image_params,
         image_data_variables_keep=keep,
-        kernels="fast",
+        kernels=selection,
     )
     assert "uv_grid_samples" not in plain["timing_node_tasks"]
     reported = xr.open_zarr(tmp_path / "coarse.img.zarr")
