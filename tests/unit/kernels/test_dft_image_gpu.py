@@ -1885,7 +1885,9 @@ def test_the_estimates_take_irs_rates_at_the_calls_threads(monkeypatch, threads,
     """IR's one-thread rates times min(T, the process's logical CPUs), its CPU
     affinity set (T <= 0: all of them), not ``os.cpu_count()`` (review round
     2, R2)."""
-    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 5, 6, 11})
+    monkeypatch.setattr(
+        os, "sched_getaffinity", lambda pid: {0, 5, 6, 11}, raising=False
+    )
     monkeypatch.setattr(os, "cpu_count", lambda: 24)
     fast = _Rated({"I": {"dft_image": (4.0e9, 2.0e9, 1.0e9)}})
     case = cases.case("planes_2x3").replace(processing_function_threads=threads)
