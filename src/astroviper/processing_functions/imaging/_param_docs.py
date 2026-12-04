@@ -1276,7 +1276,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "makes with other distributed applications are kept in\n"
         "``<name>_report_files`` next to the output store. It is made after\n"
         "the output is written: a failure while making it is logged and leaves\n"
-        "the results intact. ``None`` (default): no report."
+        "the results intact. The reports of ``image_cube_single_field`` and\n"
+        "``simulate_processing_set`` start with the parameters of the call and\n"
+        "the kernels that ran: for them a ``kernels`` selection without a\n"
+        '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
+        "results do not change). ``None`` (default): no report."
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
     "task_coords": (

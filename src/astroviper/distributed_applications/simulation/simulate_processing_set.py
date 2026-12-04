@@ -346,7 +346,11 @@ def simulate_processing_set(
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. ``None`` (default): no report.
+        the results intact. The reports of ``image_cube_single_field`` and
+        ``simulate_processing_set`` start with the parameters of the call and
+        the kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change). ``None`` (default): no report.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -389,21 +393,26 @@ def simulate_processing_set(
 
     Notes
     -----
-    The report's results section (see
-    :func:`~astroviper.distributed_applications.simulation.simulate_processing_set_report.simulate_processing_set_report`):
-    a summary of the array and the observation (shortest and longest
-    baseline), the natural weighting point source sensitivity per channel and
+    The report (see
+    :func:`~astroviper.distributed_applications.simulation.simulate_processing_set_report.simulate_processing_set_report`)
+    starts with the parameters of the call and the kernels that ran; its
+    results section: a summary of the array and the observation (shortest
+    and longest baseline, elevation and hour angle, w, the shortest projected
+    baseline against the dish diameter), the natural weighting point source sensitivity per channel and
     Stokes plane, the antenna positions, the uv coverage at the centre
     frequency, cross sections of the point spread function (made with
     :func:`~astroviper.distributed_applications.imaging.point_spread_function_cube_single_field.point_spread_function_cube_single_field`)
-    with its fitted Gaussian, and the image and spectrum of the sky
-    components themselves, per Stokes plane.
+    with its fitted Gaussian, and the table, the image and the spectrum of
+    the sky components themselves, per Stokes plane.
 
     See Also
     --------
     astroviper.node_tasks.simulation.simulate_processing_set
     astroviper.processing_functions.simulation.simulate_processing_set
     """
+    # The call as made, for the report.
+    call_parameters = dict(locals())
+
     import time as _time
 
     import dask
@@ -727,6 +736,13 @@ def simulate_processing_set(
         "implementation": implementation,
         "kernels": kernels,
     }
+    if report is not None:
+        from astroviper.utils.report import report_kernels
+
+        # The report says which implementation ran each kernel call: a
+        # selection is traced (see report_kernels; results unchanged).
+        kernels = report_kernels(kernels, ps_store)
+        input_params["kernels"] = kernels
     # dish diameters are resolved here once so the node tasks never fail late
     dish_diameters_of_beam_models(beam_models)
 
@@ -829,11 +845,23 @@ def simulate_processing_set(
         "report": None,
     }
     if report is not None:
+        from inspect import signature
+
         from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
             simulate_processing_set_report,
         )
         from astroviper.utils.report import make_report
 
+        # The defaults of the call and the selection, which the report shows.
+        parameter_defaults = {
+            name: parameter.default
+            for name, parameter in signature(simulate_processing_set).parameters.items()
+        }
+        kernel_selection = None
+        if kernels is not None:
+            from astroviper._kernels import parse_kernels
+
+            kernel_selection = dict(parse_kernels(kernels).selection)
         result["report"] = make_report(
             simulate_processing_set_report,
             result,
@@ -847,6 +875,10 @@ def simulate_processing_set(
             mpi_cluster_setup=mpi_cluster_setup,
             thread_info=thread_info,
             kernels=kernels,
+            parameters=call_parameters,
+            parameter_defaults=parameter_defaults,
+            kernel_selection=kernel_selection,
+            uvw_params=uvw_params,
         )
     return result
 
