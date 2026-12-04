@@ -1117,12 +1117,18 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
         else [0]
     )
     units = data.attrs.get("units", "")
+    # A sum of Jy/pixel is a flux in Jy.
+    flux_unit = (
+        str(units).replace("/pixel", "")
+        if "/pixel" in str(units)
+        else (f"({units}, summed)" if units else "(the image has no units attribute)")
+    )
     document.text(
         f"The sky model image ({source}, variable {name}, predicted with "
         f"{predict or {'predict': 'dft'}}): {plane.sizes['l']} x {plane.sizes['m']} "
         f'pixels of {float(cell[0]):.4g}", {int(nonzero.sum())} nonzero pixels; '
         f"Stokes {stokes} at channel {channel} totals {np.nansum(values):.6g} "
-        + (f"{units}." if units else "(the image has no units attribute).")
+        + f"{flux_unit}."
     )
     document.figure(
         plot_stokes_images(
@@ -1156,13 +1162,15 @@ def _add_sky_model_image(document, sky_model_image, observation, predict):
                         m_axis[box_m][0],
                         m_axis[box_m][-1],
                     ],
-                    "title": f"region {number}: {np.nansum(cut):.4g} {units}",
+                    "title": f"region {number}: {np.nansum(cut):.4g} {flux_unit}",
                     "unit": str(units),
+                    "stretch": "asinh",
                 }
             ]
         )
     document.figure(
         plot_image_zooms(rows, title="The emission of the sky model image"),
         caption=f"Zooms on the {len(rows)} largest regions of nonzero pixels (joined "
-        f"within {ZOOM_JOIN_PIXELS} pixels), with their sums.",
+        f"within {ZOOM_JOIN_PIXELS} pixels), with their sums; the colour scale is "
+        "linear below a hundredth of the peak and logarithmic above.",
     )

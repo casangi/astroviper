@@ -566,3 +566,27 @@ def test_processing_section_of_tasks_shorter_than_two_samples(tmp_path):
     assert "Cluster CPU, memory and I/O: plot_cluster_resource_usage: the tasks" in text
     assert "less than two sample intervals of the resource monitor (2 s)" in text
     assert "CPU per task" in text
+
+
+def test_captured_takes_the_notes_of_a_quieter_logger():
+    """A run whose logger is set to WARNING still gives the report the INFO
+    notes of the plot functions, and the logger and its handlers keep their
+    levels."""
+    import logging
+
+    import toolviper.utils.logger as logger
+
+    target = logger.get_logger()
+    level = target.level
+    handler_levels = [handler.level for handler in target.handlers]
+    target.setLevel(logging.WARNING)
+    try:
+
+        def plot():
+            logger.info("plot: too few samples; skipping.")
+
+        assert _captured(plot) == (None, "plot: too few samples; skipping.")
+        assert target.level == logging.WARNING
+        assert [handler.level for handler in target.handlers] == handler_levels
+    finally:
+        target.setLevel(level)

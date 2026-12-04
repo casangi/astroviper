@@ -1112,7 +1112,7 @@ def _add_sources(
     names = {
         "sky_restored": "restored",
         "sky_restored_primary_beam_corrected": "restored, PB corrected",
-        "sky_model": "model",
+        "sky_model": "model (asinh)",
         "sky_residual": "residual",
     }
     table = [
@@ -1162,6 +1162,7 @@ def _add_sources(
                     if beam is None or variable in ("sky_model", "sky_residual")
                     else (beam[0] * _ARCSEC, beam[1] * _ARCSEC, np.degrees(beam[2])),
                     "marker": (l_axis[i] * _ARCSEC, m_axis[j] * _ARCSEC),
+                    "stretch": "asinh" if variable == "sky_model" else None,
                 }
         values = None
     rows = [[row[variable] for variable in zoomed if variable in row] for row in panels]
@@ -1328,9 +1329,16 @@ def _add_mask(
                         m_axis[box_m][0],
                         m_axis[box_m][-1],
                     ],
-                    "title": f"region {number + 1}: {key}",
+                    "title": f"{number + 1}: "
+                    + {
+                        "sky_restored": "restored",
+                        "sky_restored_primary_beam_corrected": "restored, PB corrected",
+                        "sky_model": "model (asinh)",
+                        "sky_residual": "residual",
+                    }[key],
                     "unit": "Jy/pixel" if key == "sky_model" else "Jy/beam",
                     "contour": mask[box_l, box_m],
+                    "stretch": "asinh" if key == "sky_model" else None,
                 }
             )
         values = None

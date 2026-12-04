@@ -571,11 +571,24 @@ def _captured(function, *args, **kwargs):
     # worker).
     target = logger.get_logger()
     handler = _Collect(logging.INFO)
+    # A run whose logger is set above INFO still gives its notes to the
+    # report: the logger lets INFO through for the call, and its own handlers
+    # keep the level they had.
+    level = target.level
+    effective = target.getEffectiveLevel()
+    handlers = [(existing, existing.level) for existing in target.handlers]
+    if effective > logging.INFO:
+        for existing, existing_level in handlers:
+            existing.setLevel(max(existing_level, effective))
+        target.setLevel(logging.INFO)
     target.addHandler(handler)
     try:
         result = function(*args, **kwargs)
     finally:
         target.removeHandler(handler)
+        target.setLevel(level)
+        for existing, existing_level in handlers:
+            existing.setLevel(existing_level)
     return result, "\n".join(messages).strip()
 
 
@@ -821,7 +834,15 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
         if rows:
             document.table(
                 pd.DataFrame(
-                    {"value": [_parameter_text(value) for value in rows.values()]},
+                    {
+                        "value": [
+                            # a derived text is shown as it is
+                            value
+                            if isinstance(value, str) and rows is derived
+                            else _parameter_text(value)
+                            for value in rows.values()
+                        ]
+                    },
                     index=pd.Index(list(rows), name=name),
                 ),
                 caption=caption,

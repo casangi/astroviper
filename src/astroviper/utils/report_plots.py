@@ -266,12 +266,16 @@ def plot_stokes_images(
     m_offset = (planes["m"].values - planes["m"].values.mean()) * RADIANS_TO_ARCSEC
     extent = [l_offset[0], l_offset[-1], m_offset[0], m_offset[-1]]
     n_stokes = planes.sizes["polarization"]
-    block = int(np.ceil(max(planes.sizes["l"], planes.sizes["m"]) / MAX_DRAWN_PIXELS))
+    blocks = _blocks(planes.sizes["l"], planes.sizes["m"])
+    # An image much longer than wide is drawn stretched to the panel.
+    elongated = max(planes.sizes["l"], planes.sizes["m"]) > 4 * min(
+        planes.sizes["l"], planes.sizes["m"]
+    )
     figure, axes = _figure(1, n_stokes, panel_size=(3.6, 3.2))
     for ax, stokes in zip(axes[0], planes["polarization"].values, strict=True):
         values = np.asarray(planes.sel(polarization=stokes).values, dtype=np.float64)
-        if block > 1:
-            values = _block_extremes(values, block)
+        if max(blocks) > 1:
+            values = _block_extremes(values, blocks)
         norm = None
         largest = np.nanmax(np.abs(values)) if np.any(np.isfinite(values)) else 0.0
         if stretch == "asinh" and largest > 0:
@@ -281,7 +285,7 @@ def plot_stokes_images(
             origin="lower",
             extent=extent,
             cmap=cmap,
-            aspect="equal",
+            aspect="auto" if elongated else "equal",
             norm=norm,
         )
         colorbar = figure.colorbar(image, ax=ax, label=colorbar_label, shrink=0.85)
@@ -289,7 +293,8 @@ def plot_stokes_images(
             colorbar.set_ticks(_asinh_ticks(norm.linear_width, values))
         ax.set_title(
             f"Stokes {stokes}"
-            + (f" ({block} x {block} pixel blocks)" if block > 1 else ""),
+            + (f" ({blocks[0]} x {blocks[1]} pixel blocks)" if max(blocks) > 1 else "")
+            + (", stretched" if elongated else ""),
             fontsize=10,
         )
         ax.set_xlabel("l offset (arcsec)")
@@ -305,11 +310,20 @@ def plot_stokes_images(
 MAX_DRAWN_PIXELS = 200
 
 
-def _block_extremes(values, block):
-    """``values`` ``[n_l, n_m]`` in blocks of ``block x block`` pixels (the
-    last ones smaller), each block its value of largest magnitude (NaN
-    ignored; NaN when the block is all NaN)."""
-    starts = [np.arange(0, n, block) for n in values.shape]
+def _blocks(n_l, n_m):
+    """The block of each axis that draws at most :data:`MAX_DRAWN_PIXELS`
+    along it."""
+    return tuple(max(1, int(np.ceil(n / MAX_DRAWN_PIXELS))) for n in (n_l, n_m))
+
+
+def _block_extremes(values, blocks):
+    """``values`` ``[n_l, n_m]`` in blocks of ``blocks`` pixels (an int for
+    square blocks; the last ones smaller), each block its value of largest
+    magnitude (NaN ignored; NaN when the block is all NaN)."""
+    blocks = (blocks, blocks) if np.isscalar(blocks) else tuple(blocks)
+    starts = [
+        np.arange(0, n, block) for n, block in zip(values.shape, blocks, strict=True)
+    ]
     with np.errstate(invalid="ignore"):
         high = np.fmax.reduceat(
             np.fmax.reduceat(values, starts[0], axis=0), starts[1], axis=1
@@ -333,9 +347,11 @@ def plot_image_zooms(rows, title=None):
         centres in arcseconds; ``"title"``; and optionally ``"unit"`` (the
         color bar label), ``"beam"`` (``(major, minor, position angle)`` in
         arcseconds and degrees, drawn as an ellipse in the lower left
-        corner), ``"marker"`` (``(l, m)`` in arcseconds, drawn as a cross) and
+        corner), ``"marker"`` (``(l, m)`` in arcseconds, drawn as a cross),
         ``"contour"`` (an array of the shape of ``"image"``, its 0.5 level drawn,
-        e.g. a mask).
+        e.g. a mask) and ``"stretch"`` (``"asinh"``: linear below a hundredth
+        of the largest absolute value, logarithmic above, so that faint
+        emission shows next to bright spots).
     title : str, optional
         Figure title.
 
@@ -343,6 +359,7 @@ def plot_image_zooms(rows, title=None):
     -------
     matplotlib.figure.Figure
     """
+    from matplotlib.colors import AsinhNorm
     from matplotlib.patches import Ellipse
 
     n_columns = max(len(row) for row in rows)
@@ -362,6 +379,10 @@ def plot_image_zooms(rows, title=None):
                 first_m - half_m,
                 last_m + half_m,
             ]
+            norm = None
+            largest = np.nanmax(np.abs(image)) if np.any(np.isfinite(image)) else 0.0
+            if panel.get("stretch") == "asinh" and largest > 0:
+                norm = AsinhNorm(linear_width=0.01 * largest)
             drawn = ax.imshow(
                 image.T,
                 origin="lower",
@@ -369,8 +390,13 @@ def plot_image_zooms(rows, title=None):
                 cmap="viridis",
                 aspect="equal",
                 interpolation="nearest",
+                norm=norm,
             )
-            figure.colorbar(drawn, ax=ax, label=panel.get("unit"), shrink=0.85)
+            colorbar = figure.colorbar(
+                drawn, ax=ax, label=panel.get("unit"), shrink=0.85
+            )
+            if norm is not None:
+                colorbar.set_ticks(_asinh_ticks(norm.linear_width, image))
             if panel.get("beam") is not None:
                 major, minor, angle = panel["beam"]
                 # The position angle is east of north and l grows to the east:
@@ -1721,6 +1747,9 @@ def plot_deconvolution_summary(
                 color=_stokes_style(label, index)["color"],
                 linestyle="--",
                 linewidth=1.0,
+                # a single channel draws a mark, not a line
+                marker="_",
+                markersize=16,
                 label=f"threshold, Stokes {label}",
             )
     if np.any(np.concatenate([peaks["start"].ravel(), peaks["final"].ravel()]) > 0):
@@ -1743,7 +1772,10 @@ def plot_deconvolution_summary(
                 )
         ax.set_ylim(bottom=floor)
     ax.set_ylabel("|peak residual|")
-    ax.set_title("peak residual: start of the first model update, final", fontsize=10)
+    ax.set_title(
+        "peak residual in the mask: start of the first model update, final",
+        fontsize=10,
+    )
     ax.grid(True, **_GRID)
     ax.legend(fontsize=7)
 
