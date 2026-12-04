@@ -173,6 +173,7 @@ def image_cube_single_field(
     find_continuum_first_round: bool = False,
     parameters_file: str | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):  # -> Tuple[xr.Dataset, ImagingDict]:
     """
@@ -846,7 +847,11 @@ def image_cube_single_field(
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. ``None`` (default): no report.
+        the results intact. The reports of ``image_cube_single_field`` and
+        ``simulate_processing_set`` start with the parameters of the call and
+        the kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change). ``None`` (default): no report.
     find_continuum_first_round : bool, optional
         Also make findContinuum's first round of the Stokes I cube as each
         chunk is written, into a store next to the image store
@@ -878,6 +883,31 @@ def image_cube_single_field(
         An argument passed in the call replaces the file's value as a whole
         (an ``image_params`` given replaces the file's ``image_params``).
         ``None`` (default): every argument comes from the call.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -937,19 +967,25 @@ def image_cube_single_field(
 
     Notes
     -----
-    The report's results section (see
-    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_report.image_cube_single_field_report`):
-    cross sections of the point spread function (Stokes I, centre channel)
-    with the fitted Gaussian; with a ``restoring_beam``, that beam, the axes
-    of the PSF fit of every channel against it and the channels whose
+    The report (see
+    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_report.image_cube_single_field_report`)
+    starts with the parameters of the call and the kernels that ran; its
+    results section: cross sections of the point spread function (Stokes I,
+    centre channel) with the fitted Gaussian and the pixels across its beam;
+    the samples beyond the uv grid, which the gridders leave out (a run with
+    a report counts them in its node task timing, ``uv_grid_*``; every run
+    logs a warning about them); with a ``restoring_beam``, that beam, the
+    axes of the PSF fit of every channel against it and the channels whose
     residual was left unconvolved and unscaled; the maximum over frequency
     (``moments``) of the residual, the model and the primary beam corrected
-    restored image per Stokes plane, every per-plane statistic of the
-    residual and of the restored image, and per channel the cycle control
-    stop codes, the occurrences of the model update stop codes, the
-    iterations, the imaging cycles, the peak residual at the start of the
-    first model update and at the end, the final residual entropy and the
-    residual RMS. With a report and a kept
+    restored image per Stokes plane; the brightest sources with zooms; every
+    per-plane statistic of the residual, the model and the restored images,
+    and per channel the cycle control stop codes, the occurrences of the
+    model update stop codes, the iterations, the imaging cycles, the peak
+    residual at the start of the first model update and at the end, the
+    final residual entropy and the residual RMS; every imaging cycle; and
+    the first residual (the dirty image) against the final one. With a
+    report and a kept
     ``point_spread_function``, or a report and a ``restoring_beam``,
     ``beam_fit_params_point_spread_function`` is kept too. With
     ``restore=True``, ``beam_fit_params_sky_restored`` is kept: the beams the
@@ -975,6 +1011,8 @@ def image_cube_single_field(
     first (:func:`xradio.measurement_set.convert_msv2_to_processing_set`) or
     using fewer, wider tasks is faster.
     """
+    # The call as made, for the report.
+    call_parameters = dict(locals())
 
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -1233,6 +1271,7 @@ def image_cube_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["restoration_output"] = restoration_output
     input_params["restoring_beam"] = (
@@ -1427,6 +1466,13 @@ def image_cube_single_field(
     input_params["find_continuum_first_round_params"] = first_round_params
     # Preflight diagnostics belong to the output metadata and driver result;
     # cube nodes do not consume them.
+    if report is not None:
+        from astroviper.utils.report import report_kernels
+
+        # The report says which implementation ran each kernel call: a
+        # selection is traced (see report_kernels; results unchanged).
+        kernels = report_kernels(kernels, image_store)
+        input_params["kernels"] = kernels
 
     # Sharded output: dispatch the tasks in shard-interleaved "waves" (each wave
     # touches every shard file once) so the concurrently running tasks write to
@@ -1598,6 +1644,7 @@ def image_cube_single_field(
         imaging_dict["timing_node_tasks"] = _with_resource_usage(
             imaging_dict["timing_node_tasks"], usage
         )
+    _log_uv_grid_coverage(imaging_dict["timing_node_tasks"])
 
     timing_distributed_application["T_find_continuum_first_round_write"] = 0.0
     timing_distributed_application["T_find_continuum_first_round_drain"] = 0.0
@@ -1751,11 +1798,23 @@ def image_cube_single_field(
 
     imaging_dict["report"] = None
     if report is not None:
+        from inspect import signature
+
         from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
             image_cube_single_field_report,
         )
         from astroviper.utils.report import make_report
 
+        # The defaults of the call and the selection, which the report shows.
+        parameter_defaults = {
+            name: parameter.default
+            for name, parameter in signature(image_cube_single_field).parameters.items()
+        }
+        kernel_selection = None
+        if kernels is not None:
+            from astroviper._kernels import parse_kernels
+
+            kernel_selection = dict(parse_kernels(kernels).selection)
         imaging_dict["report"] = make_report(
             image_cube_single_field_report,
             imaging_dict,
@@ -1766,6 +1825,10 @@ def image_cube_single_field(
             thread_info=thread_info,
             restoring_beam=restoring_beam,
             planes_without_fit=planes_without_fit,
+            parameters=call_parameters,
+            parameter_defaults=parameter_defaults,
+            kernel_selection=kernel_selection,
+            kernels=kernels,
         )
     return imaging_dict
 
@@ -1778,6 +1841,31 @@ def _with_resource_usage(timing, usage):
     for key, value in usage.items():
         timing[key] = [value] if isinstance(value, list) else value
     return timing
+
+
+def _log_uv_grid_coverage(timing_node_tasks):
+    """Warn when samples lie beyond the uv grid, from the counts of the node
+    tasks of a run with a report (their ``uv_grid_*`` columns)."""
+    import toolviper.utils.logger as logger
+
+    columns = [
+        "uv_grid_samples",
+        "uv_grid_samples_outside",
+        "uv_grid_weight",
+        "uv_grid_weight_outside",
+    ]
+    if not set(columns) <= set(timing_node_tasks.columns):
+        return
+    samples, outside, weight, weight_outside = (
+        timing_node_tasks[columns].sum().to_numpy(dtype=float)
+    )
+    if outside > 0:
+        logger.warning(
+            f"{int(outside)} of {int(samples)} samples ({outside / samples:.3%}), "
+            f"{weight_outside / weight:.3%} of the imaging weight, lie beyond the "
+            "uv grid and were left out of the image and the point spread "
+            "function: a smaller cell keeps them (see the report)."
+        )
 
 
 @contextlib.contextmanager

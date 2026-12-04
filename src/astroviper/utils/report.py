@@ -2,12 +2,15 @@
 
 A distributed application called with ``report="html"``, ``"pdf"`` or
 ``"notebook"`` makes a compact report of its run once its output is written.
-Every report has a processing section common to all distributed applications
+Every report starts with the run's parameters and the kernels that ran
+(:func:`add_parameters_section`, :func:`add_kernels_section`), has a
+processing section common to all distributed applications
 (:func:`add_processing_section`: the performance measures, the timing of the
 application's steps and of its node tasks, the task stream, the task times
 and, for a monitored run, the CPU, memory and I/O of the cluster, of every
 worker slot and of the tasks) and a results section of the application's own,
-assembled from text, tables and figures with :class:`Report`.
+assembled from text, tables and figures with :class:`Report`, and ends with
+the time the report itself took (:func:`add_report_time`).
 
 The report of an output store ``cube.img.zarr`` is ``cube_report.html`` (or
 ``.pdf``) next to it, and the products a report makes with other distributed
@@ -22,13 +25,21 @@ import base64
 import html
 import io
 import os
+import time
 
 __all__ = [
     "REPORT_FORMATS",
     "Report",
+    "add_dataset_tables",
+    "add_kernels_section",
+    "add_parameters_section",
     "add_processing_section",
+    "add_report_time",
+    "add_schema_check",
+    "add_tree",
     "make_report",
     "report_files_directory",
+    "report_kernels",
     "report_path",
 ]
 
@@ -58,6 +69,7 @@ _CSS = """
 .astroviper-report figure {margin: 8px 0 16px 0;}
 .astroviper-report img {max-width: 100%; height: auto;}
 .astroviper-report figcaption {color: #57606a; font-size: 12px;}
+.astroviper-report .tree {font-size: 12px; margin: 4px 0 8px 0;}
 """
 
 
@@ -126,6 +138,7 @@ def make_report(report_function, *args, **kwargs):
 
     import toolviper.utils.logger as logger
 
+    start = time.time()
     try:
         path = report_function(*args, **kwargs)
     except Exception:
@@ -135,8 +148,47 @@ def make_report(report_function, *args, **kwargs):
         )
         return None
     if path is not None:
-        logger.info(f"Report written to {path}")
+        logger.info(f"Report written to {path} in {time.time() - start:.1f} s")
     return path
+
+
+# The directory of the kernel trace that a run with a report and a kernels
+# selection without a trace writes into its report files directory.
+_REPORT_TRACE_DIRECTORY = "kernels_trace"
+
+
+def report_kernels(kernels, store):
+    """The ``kernels`` value a run with a report passes to its tasks.
+
+    The report says which implementation ran each kernel call (a ``gpu`` call
+    routed to the CPU, a call a fast implementation declined) from the kernel
+    trace (see :mod:`astroviper._kernels`). A selection without a trace is
+    traced into ``<name>_report_files/kernels_trace`` next to ``store``
+    (:func:`report_files_directory`); the trace never changes a call's result.
+    ``None`` (the reference kernels, called directly) and a value with a
+    trace are returned as they are; the caller's dict is not modified.
+
+    Parameters
+    ----------
+    kernels : str, dict or None
+        The run's ``kernels``, already checked.
+    store : str
+        The output store of the run.
+
+    Returns
+    -------
+    str, dict or None
+    """
+    if kernels is None:
+        return None
+    if isinstance(kernels, str):
+        kernels = {"selection": kernels}
+    if kernels.get("trace") is not None:
+        return kernels
+    return {
+        **kernels,
+        "trace": os.path.join(report_files_directory(store), _REPORT_TRACE_DIRECTORY),
+    }
 
 
 def _close_figure(figure):
@@ -180,6 +232,8 @@ class Report:
         self.report = report
         self.path = path
         self.dpi = dpi
+        # Epoch seconds at which the report was started (add_report_time).
+        self.started = time.time()
         self._html = []
         self._pdf = _PdfFlow(path) if report == "pdf" else None
         self._closed = False
@@ -228,6 +282,13 @@ class Report:
         self._html.append(f"<pre>{html.escape(text)}</pre>")
         if self._pdf is not None:
             self._pdf.text(text, size=7, family="monospace", wrap=False)
+
+    def html_fragment(self, fragment, text):
+        """Add an HTML fragment (e.g. a collapsible tree), safe HTML made by the
+        caller; a PDF gets ``text`` instead, as monospace lines."""
+        self._html.append(fragment)
+        if self._pdf is not None:
+            self._pdf.text(text, size=7, family="monospace")
 
     def table(self, frame, caption=None, float_format="{:.4g}"):
         """Add a :class:`pandas.DataFrame` as a table, its index as the first column."""
@@ -510,11 +571,24 @@ def _captured(function, *args, **kwargs):
     # worker).
     target = logger.get_logger()
     handler = _Collect(logging.INFO)
+    # A run whose logger is set above INFO still gives its notes to the
+    # report: the logger lets INFO through for the call, and its own handlers
+    # keep the level they had.
+    level = target.level
+    effective = target.getEffectiveLevel()
+    handlers = [(existing, existing.level) for existing in target.handlers]
+    if effective > logging.INFO:
+        for existing, existing_level in handlers:
+            existing.setLevel(max(existing_level, effective))
+        target.setLevel(logging.INFO)
     target.addHandler(handler)
     try:
         result = function(*args, **kwargs)
     finally:
         target.removeHandler(handler)
+        target.setLevel(level)
+        for existing, existing_level in handlers:
+            existing.setLevel(existing_level)
     return result, "\n".join(messages).strip()
 
 
@@ -649,6 +723,495 @@ _RESOURCE_CAPTIONS = {
 }
 
 
+# Longest text of a parameter value in the parameters tables.
+_PARAMETER_TEXT_LIMIT = 300
+
+
+def _value_text(value):
+    """A short text of a parameter value: numbers to 10 digits, arrays and
+    long sequences summarised, data sets by their sizes."""
+    import numpy as np
+
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return str(value)
+    if isinstance(value, str):
+        return repr(value)
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        return f"{float(value):.10g}"
+    if isinstance(value, dict):
+        return (
+            "{"
+            + ", ".join(f"{key}: {_value_text(item)}" for key, item in value.items())
+            + "}"
+        )
+    if hasattr(value, "sizes") and hasattr(value, "dims"):  # an xarray object
+        sizes = ", ".join(f"{dim}: {size}" for dim, size in dict(value.sizes).items())
+        return f"{type(value).__name__} ({sizes})"
+    if isinstance(value, np.ndarray):
+        if value.size <= 8:
+            return _value_text(value.tolist())
+        text = f"array {value.shape} {value.dtype}"
+        if np.issubdtype(value.dtype, np.number) and np.isfinite(value).any():
+            text += f", {np.nanmin(value):.10g} to {np.nanmax(value):.10g}"
+        return text
+    if isinstance(value, (list, tuple)):
+        items = [_value_text(item) for item in value[:12]]
+        if len(value) > 12:
+            items = [*items[:3], "...", _value_text(value[-1])]
+            return f"{len(value)} items [" + ", ".join(items) + "]"
+        text = ", ".join(items)
+        return f"[{text}]" if isinstance(value, list) else f"({text})"
+    return repr(value)
+
+
+def _parameter_text(value):
+    """:func:`_value_text`, cut to :data:`_PARAMETER_TEXT_LIMIT` characters."""
+    text = _value_text(value)
+    if len(text) > _PARAMETER_TEXT_LIMIT:
+        text = text[: _PARAMETER_TEXT_LIMIT - 3] + "..."
+    return text
+
+
+def _is_default(value, default):
+    """Whether a parameter value equals its default (never for arrays)."""
+    import inspect
+
+    import numpy as np
+
+    if default is inspect.Parameter.empty:
+        return False
+    if value is default:
+        return True
+    try:
+        equal = value == default
+    except Exception:
+        return False
+    return bool(equal) if isinstance(equal, (bool, np.bool_)) else False
+
+
+def add_parameters_section(document, parameters, defaults=None, derived=None):
+    """Add the parameters of the run: a subsection with the parameters the
+    call set, those it left at their defaults and the values derived from
+    them.
+
+    Parameters
+    ----------
+    document : Report
+        The report.
+    parameters : dict or None
+        ``{name: value}`` of the call (the distributed application's
+        arguments). ``None`` adds a note that the report was not given them.
+    defaults : dict, optional
+        ``{name: default}`` of the distributed application's signature: a
+        parameter equal to its default is listed with the defaults.
+    derived : dict, optional
+        ``{label: value}`` worked out from the parameters (e.g. the cell in
+        arcseconds), listed in a third table.
+    """
+    import inspect
+
+    import pandas as pd
+
+    document.subsection("Parameters")
+    if parameters is None:
+        document.note("The parameters of the run were not given to the report.")
+        return
+    given, at_default = {}, {}
+    for name, value in parameters.items():
+        default = (defaults or {}).get(name, inspect.Parameter.empty)
+        (at_default if _is_default(value, default) else given)[name] = value
+    for rows, name, caption in (
+        (given, "parameter", "The parameters the call set."),
+        (at_default, "parameter (default)", "The parameters left at their defaults."),
+        (
+            derived or {},
+            "derived from the parameters",
+            "Values worked out from the parameters.",
+        ),
+    ):
+        if rows:
+            document.table(
+                pd.DataFrame(
+                    {
+                        "value": [
+                            # a derived text is shown as it is
+                            value
+                            if isinstance(value, str) and rows is derived
+                            else _parameter_text(value)
+                            for value in rows.values()
+                        ]
+                    },
+                    index=pd.Index(list(rows), name=name),
+                ),
+                caption=caption,
+            )
+    # Every dict the call set, key by key, as it was passed.
+    for name, value in given.items():
+        if isinstance(value, dict) and value:
+            document.table(
+                pd.DataFrame(
+                    {"value": [_parameter_text(item) for item in value.values()]},
+                    index=pd.Index([str(key) for key in value], name=name),
+                ),
+                caption=f"{name}, as passed.",
+            )
+
+
+def _kernel_trace_summary(directory, start=None, end=None):
+    """The calls of the kernel trace in ``directory`` that started between
+    ``start`` and ``end`` (epoch seconds), counted per kernel, entry,
+    implementation, path, reason and CPU path; ``None`` without any."""
+    import glob
+    import json
+
+    import pandas as pd
+
+    groups = {}
+    for name in sorted(glob.glob(os.path.join(directory, "kernels-*.jsonl"))):
+        with open(name, encoding="utf-8") as file:
+            for line in file:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                t_start = record.get("t_start")
+                if start is not None and (t_start is None or t_start < start):
+                    continue
+                if end is not None and t_start is not None and t_start > end:
+                    continue
+                key = tuple(
+                    str(record.get(field) or "")
+                    for field in (
+                        "kernel",
+                        "entry",
+                        "impl",
+                        "path",
+                        "reason",
+                        "cpu_path",
+                    )
+                )
+                calls, errors, wall = groups.get(key, (0, 0, 0.0))
+                groups[key] = (
+                    calls + 1,
+                    errors + (record.get("error") is not None),
+                    wall + float(record.get("wall_s") or 0.0),
+                )
+    if not groups:
+        return None
+    index = pd.MultiIndex.from_tuples(
+        list(groups),
+        names=["kernel", "entry", "implementation", "path", "reason", "CPU path"],
+    )
+    return pd.DataFrame(
+        list(groups.values()), index=index, columns=["calls", "errors", "wall (s)"]
+    ).sort_index()
+
+
+def add_kernels_section(document, kernels, return_dict, selection=None):
+    """Add the kernels of the run: the implementation the ``kernels`` value
+    selects for every kernel and, from the kernel trace, the calls that ran
+    and the path each took.
+
+    The trace is the directory ``kernels["trace"]`` (a run with a report
+    traces a selection into its report files directory, see
+    :func:`report_kernels`); its calls between the start and the end of the
+    application (``application_start_unixtime`` and
+    ``application_end_unixtime`` of its timing) are counted per kernel,
+    entry, implementation and path (``gpu``; ``routed``, run on the CPU,
+    with its ``reason`` and ``cpu_path``; ``declined``, run by the reference;
+    an engine letter of a fast implementation; or the implementation's name).
+    Without trace lines a note says that what ran is not known beyond the
+    selection.
+
+    Parameters
+    ----------
+    document : Report
+        The report.
+    kernels : str, dict or None
+        The ``kernels`` value the run's tasks were given.
+    return_dict : dict
+        The application's return dict (its ``timing_distributed_application``).
+    selection : dict, optional
+        ``{kernel: implementation}``, the selection of ``kernels`` as
+        :func:`astroviper._kernels.parse_kernels` gives it (the distributed
+        application parses it; this module imports nothing of
+        ``astroviper._kernels``). ``None``: not shown.
+    """
+    import pandas as pd
+
+    document.subsection("Kernels")
+    if kernels is None:
+        document.text(
+            "kernels=None: every kernel call ran the reference implementation, "
+            "called directly (not through the kernel switch, and not traced)."
+        )
+        return
+    options = kernels if isinstance(kernels, dict) else {}
+    trace = options.get("trace")
+    if selection:
+        floors = options.get("gpu_min_size") or {}
+        limit = options.get("gpu_memory_limit")
+        notes = []
+        for kernel, name in selection.items():
+            note = []
+            if name == "gpu":
+                if kernel in floors:
+                    note.append(f"gpu_min_size {floors[kernel]}")
+                if limit is not None:
+                    note.append(f"gpu_memory_limit {limit}")
+            notes.append(", ".join(note))
+        document.table(
+            pd.DataFrame(
+                {"selected": list(selection.values()), "options": notes},
+                index=pd.Index(list(selection), name="kernel"),
+            ),
+            caption="The implementation the kernels value selects for every kernel "
+            "(ref: the reference).",
+        )
+    timing = return_dict.get("timing_distributed_application") or {}
+    summary = (
+        None
+        if trace is None
+        else _kernel_trace_summary(
+            trace,
+            timing.get("application_start_unixtime"),
+            timing.get("application_end_unixtime"),
+        )
+    )
+    if summary is None:
+        document.note(
+            "What ran is not known beyond the selection: the kernel trace "
+            + (
+                "was not set (kernels['trace'])."
+                if trace is None
+                else f"({trace}) holds no call of this run."
+            )
+            + " A gpu call may run on the CPU (routed) and a fast one with the "
+            "reference (declined)."
+        )
+        return
+    document.table(
+        summary.reset_index(level=["reason", "CPU path"]),
+        caption="The kernel calls of the run, from the kernel trace "
+        f"({trace}): path is the path the implementation reported for "
+        "the call (gpu on the device; routed, on the CPU for the reason given, "
+        "with the CPU path; declined, by the reference; an engine of a fast "
+        "implementation; otherwise the implementation's name); wall is the "
+        "summed wall time of the calls.",
+        float_format="{:.4g}",
+    )
+
+
+def add_report_time(document, return_dict):
+    """Add the time the report took, which the run's timing does not hold.
+
+    Parameters
+    ----------
+    document : Report
+        The report, finished but for this subsection.
+    return_dict : dict
+        The application's return dict (``T_total`` of its
+        ``timing_distributed_application``).
+    """
+    elapsed = time.time() - document.started
+    total = (return_dict.get("timing_distributed_application") or {}).get("T_total")
+    document.subsection("This report")
+    document.text(
+        f"Making this report took {elapsed:.1f} s (its figures and the images it "
+        "makes), after the application"
+        + (
+            f"'s TOTAL of {total:.1f} s: the call took about {total + elapsed:.1f} s."
+            if total is not None
+            else "."
+        )
+    )
+
+
+# Longest text of a leaf of a tree (add_tree).
+_TREE_VALUE_LIMIT = 500
+
+
+def _tree_leaves(dictionary):
+    """A copy of a nested dict whose keys and leaves are escaped HTML text
+    (a string as it is, other values as :func:`_value_text` writes them), cut
+    to :data:`_TREE_VALUE_LIMIT` characters."""
+    leaves = {}
+    for key, value in dictionary.items():
+        if isinstance(value, dict):
+            leaves[html.escape(str(key))] = _tree_leaves(value)
+            continue
+        text = value if isinstance(value, str) else _value_text(value)
+        if len(text) > _TREE_VALUE_LIMIT:
+            text = text[: _TREE_VALUE_LIMIT - 3] + "..."
+        leaves[html.escape(str(key))] = html.escape(text)
+    return leaves
+
+
+def _tree_lines(leaves, indent=0):
+    """The indented ``key: value`` lines of :func:`_tree_leaves`' result."""
+    lines = []
+    for key, value in leaves.items():
+        if isinstance(value, dict):
+            lines.append("  " * indent + f"{key}:")
+            lines += _tree_lines(value, indent + 1)
+        else:
+            lines.append("  " * indent + f"{key}: {value}")
+    return lines
+
+
+def add_tree(document, dictionary, caption=None):
+    """Add a nested dict, such as the attributes of a dataset, as XRADIO's
+    tutorials display it: :meth:`toolviper.utils.display.DataDict.html`, one
+    collapsible level per nested dict (indented text in a PDF, and without
+    IPython).
+
+    Parameters
+    ----------
+    document : Report
+        The report.
+    dictionary : dict
+        The dict; its values are written as text.
+    caption : str, optional
+        A caption under it.
+    """
+    leaves = _tree_leaves(dictionary)
+    text = "\n".join(_tree_lines(leaves))
+    try:
+        from toolviper.utils.display import DataDict
+
+        fragment = DataDict.html(leaves).data
+    except ImportError:  # DataDict.html makes an IPython HTML object
+        fragment = f"<pre>{text}</pre>"
+    document.html_fragment(f'<div class="tree">{fragment}</div>', html.unescape(text))
+    if caption:
+        document._caption(caption)
+
+
+def _units_text(attrs):
+    """The ``units`` attribute as text ("" without one)."""
+    units = attrs.get("units", "")
+    if isinstance(units, (list, tuple)):
+        units = ", ".join(str(unit) for unit in units)
+    return str(units)
+
+
+def _coordinate_range(values):
+    """The values of a coordinate in short: all of up to four, else the
+    first and the last."""
+    import numpy as np
+
+    values = np.asarray(values).ravel()
+    if values.size <= 4:
+        return ", ".join(
+            f"{value:.10g}" if isinstance(value, float) else str(value)
+            for value in values.tolist()
+        )
+    first, last = values[0].item(), values[-1].item()
+    if isinstance(first, float):
+        return f"{first:.10g} to {last:.10g}"
+    return f"{first} to {last}"
+
+
+def add_dataset_tables(document, dataset, name):
+    """Add the dimensions, the coordinates and the data variables of an
+    :class:`xarray.Dataset` (lazily opened: nothing but the coordinates is
+    read) as tables, as its repr lists them: the coordinates with their
+    values in short, units and other attributes, the data variables with
+    their dtype, shape, chunks and units.
+
+    Parameters
+    ----------
+    document : Report
+        The report.
+    dataset : xarray.Dataset
+        The dataset.
+    name : str
+        What the dataset is, for the captions.
+    """
+    import pandas as pd
+
+    document.table(
+        pd.DataFrame(
+            {"size": [int(size) for size in dataset.sizes.values()]},
+            index=pd.Index([str(dim) for dim in dataset.sizes], name="dimension"),
+        ),
+        caption=f"The dimensions of {name}.",
+    )
+    rows = {}
+    for coord_name, coord in dataset.coords.items():
+        other = {key: value for key, value in coord.attrs.items() if key != "units"}
+        rows[str(coord_name)] = {
+            "dimensions": ", ".join(str(dim) for dim in coord.dims),
+            "size": int(coord.size),
+            "values": _coordinate_range(coord.values),
+            "units": _units_text(coord.attrs),
+            "attributes": _parameter_text(other) if other else "",
+        }
+    if rows:
+        document.table(
+            pd.DataFrame.from_dict(rows, orient="index").rename_axis("coordinate"),
+            caption=f"The coordinates of {name}: their values (all of up to four, "
+            "else the first and the last), units and other attributes.",
+        )
+    rows = {}
+    for variable_name, variable in dataset.data_vars.items():
+        chunks = variable.chunks
+        rows[str(variable_name)] = {
+            "dimensions": ", ".join(str(dim) for dim in variable.dims),
+            "dtype": str(variable.dtype),
+            "shape": str(tuple(int(n) for n in variable.shape)),
+            "chunks": str(tuple(int(chunk[0]) for chunk in chunks))
+            if chunks
+            else str(variable.encoding.get("chunks", "")),
+            "units": _units_text(variable.attrs),
+        }
+    if rows:
+        document.table(
+            pd.DataFrame.from_dict(rows, orient="index").rename_axis("data variable"),
+            caption=f"The data variables of {name}: dtype, shape, the chunk shape "
+            "(the first chunk along every dimension) and units.",
+        )
+
+
+def add_schema_check(document, issues, what):
+    """Add the result of an XRADIO schema check (its ``SchemaIssues``)."""
+    if not len(issues):
+        document.text(f"{what} conforms to its XRADIO schema (no schema issues).")
+        return
+    document.note(f"{what}: {len(issues)} XRADIO schema issues.")
+    document.preformatted(
+        "\n".join(repr(issue)[:300] for issue in list(issues)[:50])
+        + ("\n..." if len(issues) > 50 else "")
+    )
+
+
+# Rows of a node task timing frame shown in full; a longer frame shows its
+# first and last rows.
+MAX_TIMING_ROWS = 20
+
+
+def _timing_frame_table(frame):
+    """The scalar columns of a node task timing frame (not the resource
+    monitor's series), its first and last rows when it is long, one column
+    per task."""
+    import pandas as pd
+
+    columns = [
+        column
+        for column in frame.columns
+        if not frame[column].map(lambda value: isinstance(value, (list, tuple))).any()
+    ]
+    table = frame[columns]
+    if len(table) > MAX_TIMING_ROWS:
+        half = MAX_TIMING_ROWS // 2
+        table = pd.concat([table.head(half), table.tail(half)])
+    table = table.T
+    table.index.name = "column"
+    return table
+
+
 def add_processing_section(
     document,
     return_dict,
@@ -713,6 +1276,7 @@ def add_processing_section(
     from astroviper.utils.timing import (
         format_timing_summary,
         node_task_phase_columns,
+        node_task_phase_totals,
         node_task_timing_table,
     )
 
@@ -769,6 +1333,10 @@ def add_processing_section(
                 total_label="TOTAL (wall time)",
             )
         )
+        document.note(
+            "TOTAL is the application's own time: the report is made after it "
+            "(see This report at the end)."
+        )
     if len(frame):
         document.table(
             node_task_timing_table(
@@ -785,6 +1353,18 @@ def add_processing_section(
                 else ""
             )
             + ".",
+        )
+        document.table(
+            _timing_frame_table(frame),
+            caption='The node task timing frame (return_dict["timing_node_tasks"]), '
+            "one column per task"
+            + (
+                f" (the first and last {MAX_TIMING_ROWS // 2} of {len(frame)})"
+                if len(frame) > MAX_TIMING_ROWS
+                else ""
+            )
+            + ": every column but the series of the resource monitor.",
+            float_format="{:.6g}",
         )
 
     document.subsection("Task stream")
@@ -806,12 +1386,36 @@ def add_processing_section(
         )
 
     document.subsection("Task times")
+    if len(frame) == 1 and columns["task"] in frame.columns:
+        # One task has no distribution.
+        distribution = (
+            None,
+            f"one task, of {float(frame[columns['task']].iloc[0]):.4g} s.",
+        )
+    else:
+        distribution = _captured(
+            plot_task_time_distribution, return_dict, task_columns=task_columns
+        )
+    phase_columns = None
+    if node_task_timing_phases is not None:
+        # The phases no task spent time in are named, not drawn.
+        totals = node_task_phase_totals(frame, node_task_timing_phases)
+        phase_columns = node_task_phase_columns(frame, node_task_timing_phases)
+        idle = [title for title in phase_columns if not (totals[title] > 0).any()]
+        if len(idle) < len(phase_columns):  # else the plot draws them all
+            phase_columns = {
+                title: column
+                for title, column in phase_columns.items()
+                if title not in idle
+            }
+        if idle:
+            document.note(
+                "Task phase times: no task spent time in " + ", ".join(idle) + "."
+            )
     for title, (figure, printed), caption in (
         (
             "Task time distribution",
-            _captured(
-                plot_task_time_distribution, return_dict, task_columns=task_columns
-            ),
+            distribution,
             "Task time distribution: the fraction of the tasks that took at "
             f"most a given time ({columns['task']}); the dotted line marks 95 % "
             "of the tasks.",
@@ -821,9 +1425,7 @@ def add_processing_section(
             _captured(
                 plot_task_phase_times,
                 return_dict,
-                columns=None
-                if node_task_timing_phases is None
-                else node_task_phase_columns(frame, node_task_timing_phases),
+                columns=phase_columns,
                 statistic="median",
                 layout="grouped",
                 task_columns=task_columns,
