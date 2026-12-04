@@ -9,13 +9,14 @@ refuses an import of a ``cupy*`` package whose importing frame is AstroVIPER
 code. A lookup by ``importlib.util.find_spec``, which locates a top-level
 package without importing it (``_runtime.check_environment()``'s test that
 CuPy is installed, which ``--check`` of a ``gpu`` selection runs), is not an
-import: the finder lets it through (where CuPy is not installed, or before zarr
-has imported it, the lookup reaches the finder). A process given a ``kernels``
-value (in its arguments) then checks it
+import: the finder lets it through (before zarr has imported CuPy, as in a
+``--check`` of ``dft=gpu``, the first registered kernel, it reaches the
+finder). A process given a ``kernels`` value (in its arguments) then checks it
 (``python -m astroviper._kernels --check``), imports every shim and the
-production modules that call them, and calls a Hogbom and the FFT entries
-through ``resolve`` with that value, as the call sites do. A positive
-control, an AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
+production modules that call them, and calls a Hogbom, the FFT, an Asp, the
+gridder, the DFT, the imaging-weight and the DFT imager's entries through
+``resolve`` with that value, as the call sites do. A positive control, an
+AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
 The FFT module defines its own entries: it is imported with the shims, and
 feather.py, which imports them by name, with the callers. The prewarm module
 imports where ``click`` is missing too (only its Dask preload hook needs it).
@@ -30,13 +31,19 @@ from pathlib import Path
 import pytest
 
 from astroviper._kernels import parse_kernels
-from astroviper._kernels.gpu import _runtime
+from astroviper._kernels.gpu import _runtime, aspclean
+from astroviper._kernels.gpu import dft_image as gpu_dft_image
 from tests.unit.kernels.conftest import (
     ALL_REF,
     SELF_HOOKED,
     SHIMS,
+    TINY_ASP,
+    TINY_DFT,
+    TINY_DFT_IMAGE,
     TINY_FFT,
+    TINY_GRID,
     TINY_HOGBOM,
+    TINY_WEIGHTS,
 )
 
 #: The shims and the module that defines the FFT entries.
@@ -117,8 +124,22 @@ for module in {HOOKED!r} + {CALLERS!r}:
     importlib.import_module(module)
 {TINY_HOGBOM}
 {TINY_FFT}
+{TINY_ASP}
+{TINY_GRID}
+{TINY_DFT}
+{TINY_WEIGHTS}
+{TINY_DFT_IMAGE}
 errors = {{}}
-for kernel, call in (("hogbom", tiny_hogbom), ("fft", tiny_fft)):
+calls = (
+    ("hogbom", tiny_hogbom),
+    ("fft", tiny_fft),
+    ("asp", tiny_asp),
+    ("grid", tiny_grid),
+    ("dft", tiny_dft),
+    ("weights", tiny_weights),
+    ("dft_image", tiny_dft_image),
+)
+for kernel, call in calls:
     try:
         call(KERNELS)
     except RuntimeError as e:  # a gpu call, without CuPy
@@ -175,30 +196,97 @@ FAST_ASP = pytest.param(
         reason="fast Asp module not built",
     ),
 )
+FAST_GRID = pytest.param(
+    "grid=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/grid/_grid_fast_ext"),
+        reason="fast gridder module not built",
+    ),
+)
+FAST_WEIGHTS = pytest.param(
+    "weights=fast",
+    marks=pytest.mark.skipif(
+        not _installed("_kernels/fast/weights/_weights_fast_ext"),
+        reason="fast imaging-weight module not built",
+    ),
+)
 
-# A hogbom=gpu or fft=gpu call of 8 x 8 pixels runs on the CPU (below the
-# pixel floor).
+# A hogbom=gpu or fft=gpu call of 8 x 8 pixels, an asp=gpu call of 32 x 32
+# pixels and a dft=gpu or dft_image=gpu call of 32 terms run on the CPU (below
+# the floor), and so do a grid=gpu call of one visibility (below the
+# stencil-update floor) and a weights=gpu call of one sample (below the sample
+# floor).
+# Without the fast build (macOS) an asp=gpu call raises ImportError (its host
+# module, and asp=fast below the floor), a dft_image=gpu call RuntimeError (the
+# fast imager) and a weights=gpu call runs on the reference: their cases skip.
+#: The module a kernel's GPU path needs, besides CuPy.
+HOST_MODULES = {
+    "asp": "_kernels/fast/aspclean/_aspclean_dev_ext",
+    "weights": "_kernels/fast/weights/_weights_fast_ext",
+    "dft_image": "_kernels/fast/dft_image/_dft_image_fast_ext",
+}
+
+
+def _gpu_selection(selection, kernels):
+    """``selection`` as a case, skipped where a module of ``kernels`` is not
+    built."""
+    missing = [k for k in kernels if not _installed(HOST_MODULES[k])]
+    reason = "not built: " + ", ".join(HOST_MODULES[k] for k in missing)
+    return pytest.param(
+        selection, marks=pytest.mark.skipif(bool(missing), reason=reason)
+    )
+
+
 GPU_HOGBOM = "hogbom=gpu"
 GPU_FFT = "fft=gpu"
+GPU_ASP = _gpu_selection("asp=gpu", ["asp"])
+GPU_GRID = "grid=gpu"
+GPU_DFT = "dft=gpu"
+GPU_WEIGHTS = "weights=gpu"
+GPU_DFT_IMAGE = _gpu_selection("dft_image=gpu", ["dft_image"])
+GPU_ALL = _gpu_selection("gpu", ["asp", "dft_image"])
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
 
 
 def _gpu_check(kernels):
     """--check's status for a gpu selection: 1 without CuPy, or where CuPy
-    would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT)."""
+    would find no NVRTC or CUDA headers (or, for ``fft=gpu``, no cuFFT; for
+    ``asp=gpu``, where its host module is not built; for ``dft_image=gpu``,
+    where the fast imager is not)."""
+    selection = parse_kernels(kernels).selection
     try:
         _runtime.check_environment()
-        if parse_kernels(kernels).selection["fft"] == "gpu":
+        if selection["fft"] == "gpu":
             _runtime.check_cufft()
     except (RuntimeError, ValueError):
+        return 1
+    if selection["asp"] == "gpu" and not aspclean.available():
+        return 1
+    if selection["dft_image"] == "gpu" and not gpu_dft_image.available():
         return 1
     return 0
 
 
 @pytest.mark.parametrize(
     "selection",
-    ["ref", ALL_REF, FAST_DFT, FAST_HOGBOM, FAST_ASP, GPU_HOGBOM, GPU_FFT, "gpu"],
+    [
+        "ref",
+        ALL_REF,
+        FAST_DFT,
+        FAST_HOGBOM,
+        FAST_ASP,
+        FAST_GRID,
+        FAST_WEIGHTS,
+        GPU_HOGBOM,
+        GPU_FFT,
+        GPU_ASP,
+        GPU_GRID,
+        GPU_DFT,
+        GPU_WEIGHTS,
+        GPU_DFT_IMAGE,
+        GPU_ALL,
+    ],
 )
 def test_a_selecting_process_never_imports_cupy(run_python, selection):
     out = run_python("-c", BLOCKED, json.dumps(selection))
@@ -210,17 +298,26 @@ def test_a_selecting_process_never_imports_cupy(run_python, selection):
         assert result["cached"] is True, "the control was not a cached import"
 
 
-@pytest.mark.parametrize("kernel", ["hogbom", "fft"])
+@pytest.mark.parametrize(
+    "kernel", ["hogbom", "fft", "asp", "grid", "dft", "weights", "dft_image"]
+)
 def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
-    """The same process with its Hogbom or FFT calls on the GPU (a
-    ``gpu_min_size`` of 0): the one AstroVIPER import of CuPy is the GPU
-    runtime's, at that call, which then raises RuntimeError (here because the
-    import is refused)."""
+    """The same process with its Hogbom, FFT, Asp, gridder, DFT, imaging-weight
+    or DFT imager calls on the GPU (a ``gpu_min_size`` of 0): the one
+    AstroVIPER import of CuPy is the GPU runtime's, at that call, which then
+    raises RuntimeError (here because the import is refused). An Asp call
+    first looks CuPy up (``check_environment``): where CuPy is not installed
+    it raises that RuntimeError without importing anything."""
+    if kernel in HOST_MODULES and not _installed(HOST_MODULES[kernel]):
+        pytest.skip(f"{kernel}=gpu's module {HOST_MODULES[kernel]} is not built")
     kernels = {"selection": f"{kernel}=gpu", "gpu_min_size": {kernel: 0}}
     out = run_python("-c", BLOCKED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])
     runtime = "/astroviper/_kernels/gpu/_runtime.py:"
-    assert result["blocked"] and all(runtime in b for b in result["blocked"])
+    if kernel == "asp" and not CUPY:
+        assert result["blocked"] == []
+    else:
+        assert result["blocked"] and all(runtime in b for b in result["blocked"])
     assert list(result["errors"]) == [kernel]
     assert result["errors"][kernel].startswith("CuPy is not available")
     assert result["checked"] == _gpu_check(kernels) and result["caught"] is True

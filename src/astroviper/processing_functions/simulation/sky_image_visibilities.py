@@ -226,5 +226,6 @@ def sky_image_visibilities(
             chan_mode="cube",
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
     return np.asarray(ms_xds["VISIBILITY_MODEL"].values, dtype=np.complex128)

@@ -6,7 +6,9 @@
 // results (aspclean::AspResult), options (aspclean::AspOptions) and
 // exceptions, and outputs of the same bits.
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 
@@ -92,5 +94,68 @@ void aspclean_cube(T* residual, T* model, Unaligned<T> psf, Unaligned<T> mask, i
                    bool asp_stop_after_hogbom_run, int processing_function_threads,
                    const deconvolvers::DivergenceControl<double>& divergence, AspResult* results,
                    const AspOptions& options = AspOptions{}, const ReferencePlanes& reference = {});
+
+// ---------------------------------------------------------------------------
+// Lane U1, tests only. The box pass of a Hogbom-mode iteration hands the
+// divergence test a sum of squares with a radius (asp_clean_fast.cpp); these
+// let the tests force its fallbacks and count what a call did: bind's test
+// option _force (fast/aspclean/__init__.py; impl("asp", entry, "fast",
+// _force={...})) and the private entry _aspclean_fast_ext._with_force, which
+// also returns the counts. No environment variable.
+// ---------------------------------------------------------------------------
+struct CertifiedForce {
+    double radius_scale = 1.0;   // every box pass's radius times this (>= 1)
+    std::int64_t replay_at = 0;  // the k-th decision on a box pass's sum replays the plane (0: never)
+    bool snapshot_fails = false; // a plane's replay snapshot is not allocated (as when memory runs out)
+    bool byte_mask = true;       // the box pass reads the scale-0 mask as bytes where they stand for it (false: doubles)
+};
+
+struct CertifiedStats {
+    std::atomic<std::int64_t> planes{0};             // planes the fast cleaner ran
+    std::atomic<std::int64_t> certified_planes{0};   // of them, with the box pass
+    std::atomic<std::int64_t> byte_mask_planes{0};   // of them, whose box passes read the scale-0 mask as bytes
+    std::atomic<std::int64_t> snapshots{0};          // replay snapshots taken
+    std::atomic<std::int64_t> box_passes{0};         // box passes made
+    std::atomic<std::int64_t> cached_searches{0};    // scale-0 searches served by a box pass
+    std::atomic<std::int64_t> restores{0};           // serial loops run again to make the sums exact (all)
+    std::atomic<std::int64_t> inexact_decisions{0};  // divergence decisions on a box pass's sum
+    std::atomic<std::int64_t> resolved{0};           // of them, sent to the serial sum, once it is made (some replay)
+    std::atomic<std::int64_t> resolve_restores{0};   // of the restores, those made for them (one each)
+    std::atomic<std::int64_t> replays{0};            // planes run again without the box pass
+};
+
+struct CertifiedCall {
+    CertifiedForce force;
+    CertifiedStats stats;
+};
+
+// The calling thread's call (null: none); a scope sets it for the calls the
+// thread makes while it lives (the cube driver carries it to its workers).
+CertifiedCall* certified_call();
+class CertifiedCallScope {
+public:
+    explicit CertifiedCallScope(CertifiedCall* call);
+    ~CertifiedCallScope();
+    CertifiedCallScope(const CertifiedCallScope&) = delete;
+    CertifiedCallScope& operator=(const CertifiedCallScope&) = delete;
+
+private:
+    CertifiedCall* previous_;
+};
+
+// The box pass on given values beside the reference's serial lines on them
+// (_aspclean_fast_ext._pass_check, T5u). box and bbox are {i0, j0, i1, j1}; useBytes: the box pass
+// reads the mask as bytes (U1.2).
+struct PassCheck {
+    double peak = 0.0, peak_signed = 0.0, search = 0.0;
+    int search_i = 0, search_j = 0;
+    double sum = 0.0, radius = 0.0, terms = 0.0;
+    double serial_peak = 0.0, serial_peak_signed = 0.0, serial_sum = 0.0, serial_bbox_sum = 0.0, serial_search = 0.0;
+    int serial_search_i = 0, serial_search_j = 0;
+};
+
+template <typename T>
+PassCheck pass_check(const T* residual, const double* mask0, int nx, int ny, const int box[4], const int bbox[4],
+                     int threads, bool useBytes = false);
 
 }  // namespace aspclean_fast

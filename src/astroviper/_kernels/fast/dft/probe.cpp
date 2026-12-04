@@ -16,6 +16,9 @@
 
 #include "strict_fp.hpp"
 
+// GCC vector extensions of 4 doubles (path B's src/dft_b_kernels.inc).
+typedef double Vector __attribute__((vector_size(32)));
+
 int main() {
     std::atomic<std::int64_t> next{0};
     std::exception_ptr error;
@@ -31,5 +34,7 @@ int main() {
     ::operator delete[](aligned, std::align_val_t{64});
     std::unordered_map<std::uint64_t, std::int64_t> bits{{std::bit_cast<std::uint64_t>(-0.5), 1}};
     const std::optional<std::complex<float>> value = std::complex<float>(1.0f, 2.0f);
-    return next.load() == 1 && !error && bits.size() == 1 && std::isfinite(value->imag()) ? 0 : 1;
+    const Vector v = Vector{0.5, 1.0, 1.5, 2.0} * 2.0 + 1.0;
+    const bool ok = next.load() == 1 && !error && bits.size() == 1 && std::isfinite(value->imag());
+    return ok && v[3] == 5.0 ? 0 : 1;
 }

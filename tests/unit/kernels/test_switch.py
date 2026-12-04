@@ -33,7 +33,15 @@ from astroviper._kernels._switch import RESERVED, impl
 from astroviper.processing_functions.imaging.deconvolvers.hogbom import _hogbom_ext
 from tests.unit.kernels.conftest import ALL_REF, SELF_HOOKED, SHIMS
 
-ALL_REFERENCE = {"dft": "ref", "hogbom": "ref", "asp": "ref", "fft": "ref"}
+ALL_REFERENCE = {
+    "dft": "ref",
+    "hogbom": "ref",
+    "asp": "ref",
+    "fft": "ref",
+    "grid": "ref",
+    "weights": "ref",
+    "dft_image": "ref",
+}
 
 
 def clean_cube(*args, **kwargs):
@@ -94,10 +102,13 @@ def _traced(selection, trace_dir, kernel="hogbom", entry="clean_cube"):
 
 def test_registry_holds_the_reference_pairs():
     assert {k: set(v) for k, v in _switch._REGISTRY.items()} == {
-        "dft": {"ref", "fast"},
+        "dft": {"ref", "fast", "gpu"},
         "hogbom": {"ref", "fast", "gpu"},
-        "asp": {"ref", "fast"},
+        "asp": {"ref", "fast", "gpu"},
         "fft": {"ref", "gpu"},
+        "grid": {"ref", "fast", "gpu", "ref1"},
+        "weights": {"ref", "fast", "gpu"},
+        "dft_image": {"ref", "fast", "gpu"},
     }
     for kernel, (shim, ext, entries) in SHIMS.items():
         assert _switch._ENTRIES[kernel] == entries
@@ -114,6 +125,19 @@ def test_registry_holds_the_reference_pairs():
             assert impl(kernel, entry, "ref") is getattr(
                 reference, "__wrapped__", reference
             )
+    ref1 = import_module("astroviper._kernels.fast.grid_ref1")
+    for entry in _switch._ENTRIES["grid"]:
+        assert impl("grid", entry, "ref1") is getattr(ref1, entry)
+
+
+def test_registry_finds_the_fast_gridder():
+    """``grid=fast`` is the package of the fast gridder, whose entries have
+    the reference's names (skipped where the fast kernels are not built)."""
+    fast = pytest.importorskip(
+        "astroviper._kernels.fast.grid", exc_type=ModuleNotFoundError
+    )
+    for entry in _switch._ENTRIES["grid"]:
+        assert impl("grid", entry, "fast") is getattr(fast, entry)
 
 
 def _spy(function):
@@ -167,8 +191,8 @@ def test_impl_rejects_unhooked_entries_and_unregistered_pairs():
     message = "is not an entry of kernel .hogbom.; its entries: clean_cube, clean_cube_"
     with pytest.raises(ValueError, match=message):
         impl("hogbom", "clean", "ref")
-    with pytest.raises(ValueError, match="has no implementation 'gpu'"):
-        impl("asp", "clean", "gpu")
+    with pytest.raises(ValueError, match="has no implementation 'ref1'"):
+        impl("asp", "clean", "ref1")
 
 
 def test_trace_lines(monkeypatch, tmp_path):
@@ -389,11 +413,14 @@ def test_check_command_checks_the_trace_dir(tmp_path, capsys):
 def test_check_command(run_python):
     out = run_python("-m", "astroviper._kernels", "--check", ALL_REF)
     last = out.strip().splitlines()[-1]
-    assert last == f"kernels={ALL_REF!r}: asp=ref, dft=ref, fft=ref, hogbom=ref"
-    done = run_python("-m", "astroviper._kernels", "--check", "asp=gpu", check=False)
+    assert last == (
+        f"kernels={ALL_REF!r}: asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
+        "hogbom=ref, weights=ref"
+    )
+    done = run_python("-m", "astroviper._kernels", "--check", "asp=ref1", check=False)
     assert done.returncode == 1
     assert "kernels check failed: " in done.stderr
-    assert "'asp' has no implementation 'gpu'" in done.stderr
+    assert "'asp' has no implementation 'ref1'" in done.stderr
     done = run_python("-m", "astroviper._kernels", "--check", check=False)
     assert done.returncode == 2  # argparse: --check takes a value
     assert "--check: expected one argument" in done.stderr
@@ -468,6 +495,7 @@ INVALID_VALUES = [
             ("hogbom = gpu", "hogbom = gpu"),
             ("*=fast", "*=fast"),
             ("hogbom=gpu:g2", "hogbom=gpu:g2"),
+            ("grid=ref1:t1", "grid=ref1:t1"),
             ("FAST", "FAST"),
             ("hogbom=GPU", "hogbom=GPU"),
             (" fast", " fast"),
@@ -484,13 +512,13 @@ INVALID_VALUES = [
         "fast,hogbom=gpux",
         ValueError,
         "kernels='fast,hogbom=gpux', token 'hogbom=gpux': unknown implementation "
-        "'gpux'; implementations: fast, gpu, ref",
+        "'gpux'; implementations: fast, gpu, ref, ref1",
     ),
     (
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, fft, hogbom",
+        "kernels: asp, dft, dft_image, fft, grid, hogbom, weights",
     ),
     *[
         (
@@ -502,10 +530,10 @@ INVALID_VALUES = [
         for kernel in RESERVED
     ],
     (
-        "asp=gpu",
+        "asp=ref1",
         ValueError,
-        "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation 'gpu'; "
-        "its implementations: fast, ref",
+        "kernels='asp=ref1', token 'asp=ref1': 'asp' has no implementation 'ref1'; "
+        "its implementations: fast, gpu, ref",
     ),
     (
         "fft=fast",
@@ -514,10 +542,16 @@ INVALID_VALUES = [
         "its implementations: gpu, ref",
     ),
     (
-        "ref1",
+        "weights=ref1",
         ValueError,
-        "kernels='ref1', token 'ref1': unknown implementation 'ref1'; "
-        "implementations: fast, gpu, ref",
+        "kernels='weights=ref1', token 'weights=ref1': 'weights' has no implementation "
+        "'ref1'; its implementations: fast, gpu, ref",
+    ),
+    (
+        "dft_image=ref1",
+        ValueError,
+        "kernels='dft_image=ref1', token 'dft_image=ref1': 'dft_image' has no "
+        "implementation 'ref1'; its implementations: fast, gpu, ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -569,9 +603,9 @@ INVALID_VALUES = [
             {"gpu_min_size": {kernel: 0}},
             ValueError,
             f"kernels['gpu_min_size']: kernel {kernel!r} has no gpu implementation; "
-            "kernels with one: fft, hogbom",
+            "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights",
         )
-        for kernel in ("asp", "dft", "hogbum")
+        for kernel in ("hogbum",)
     ],
     (
         {"gpu_min_size": {"hogbom": -1}},
@@ -646,20 +680,52 @@ def test_none_is_not_parsed():
         _switch.parse_kernels(None)
 
 
+#: The registered kernels, in the order of the expected selections below.
+KERNELS = ("dft", "hogbom", "asp", "fft", "grid", "weights", "dft_image")
+
+
 @pytest.mark.parametrize(
     "value, selection",
     [
-        ("ref", "ref ref ref ref"),
-        ("fast", "fast fast fast ref"),
-        ("gpu", "ref gpu ref gpu"),
-        ("gpu,fft=ref", "ref gpu ref ref"),
-        ("fast,hogbom=gpu", "fast gpu fast ref"),
-        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu"),
-        ("dft=fast", "fast ref ref ref"),
-        ("ref,hogbom=fast", "ref fast ref ref"),
-        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref"),
-        ({}, "ref ref ref ref"),
-        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu"),
+        ("ref", "ref ref ref ref ref ref ref"),
+        ("fast", "fast fast fast ref fast fast fast"),
+        ("gpu", "gpu gpu gpu gpu gpu gpu gpu"),
+        ("gpu,fft=ref", "gpu gpu gpu ref gpu gpu gpu"),
+        ("asp=gpu", "ref ref gpu ref ref ref ref"),
+        ("fast,asp=gpu", "fast fast gpu ref fast fast fast"),
+        ("gpu,asp=fast", "gpu gpu fast gpu gpu gpu gpu"),
+        ("dft=gpu", "gpu ref ref ref ref ref ref"),
+        ("gpu,dft=fast", "fast gpu gpu gpu gpu gpu gpu"),
+        ("fast,dft=gpu", "gpu fast fast ref fast fast fast"),
+        ("fast,hogbom=gpu", "fast gpu fast ref fast fast fast"),
+        ("fast,hogbom=gpu,fft=gpu", "fast gpu fast gpu fast fast fast"),
+        ("dft=fast", "fast ref ref ref ref ref ref"),
+        ("ref,hogbom=fast", "ref fast ref ref ref ref ref"),
+        ("hogbom=ref,dft=fast,asp=fast", "fast ref fast ref ref ref ref"),
+        ({}, "ref ref ref ref ref ref ref"),
+        ({"selection": "fast,fft=gpu"}, "fast fast fast gpu fast fast fast"),
+        ("grid=ref1", "ref ref ref ref ref1 ref ref"),
+        ("ref1", "ref ref ref ref ref1 ref ref"),
+        ("ref1,grid=ref", "ref ref ref ref ref ref ref"),
+        ("fast,grid=ref1", "fast fast fast ref ref1 fast fast"),
+        ("gpu,grid=ref1", "gpu gpu gpu gpu ref1 gpu gpu"),
+        ("fast,hogbom=gpu,fft=gpu,grid=ref", "fast gpu fast gpu ref fast fast"),
+        ("weights=ref", "ref ref ref ref ref ref ref"),
+        ("grid=fast", "ref ref ref ref fast ref ref"),
+        ("fast,grid=ref", "fast fast fast ref ref fast fast"),
+        ("weights=fast", "ref ref ref ref ref fast ref"),
+        ("fast,weights=ref", "fast fast fast ref fast ref fast"),
+        ("grid=gpu", "ref ref ref ref gpu ref ref"),
+        ("gpu,grid=ref", "gpu gpu gpu gpu ref gpu gpu"),
+        ("weights=gpu", "ref ref ref ref ref gpu ref"),
+        ("gpu,weights=fast", "gpu gpu gpu gpu gpu fast gpu"),
+        ("dft_image=fast", "ref ref ref ref ref ref fast"),
+        ("fast,dft_image=ref", "fast fast fast ref fast fast ref"),
+        ("dft=fast,dft_image=fast", "fast ref ref ref ref ref fast"),
+        ("gpu,dft_image=fast", "gpu gpu gpu gpu gpu gpu fast"),
+        ("dft_image=gpu", "ref ref ref ref ref ref gpu"),
+        ("gpu,dft_image=ref", "gpu gpu gpu gpu gpu gpu ref"),
+        ("fast,dft_image=gpu", "fast fast fast ref fast fast gpu"),
     ],
     ids=str,
 )
@@ -667,9 +733,7 @@ def test_valid_selections(fresh, value, selection):
     """A leading bare implementation for every kernel that has it, then one
     kernel per token; kernels no token names stay ``ref``."""
     choice = _switch.parse_kernels(value)
-    expected = dict(
-        zip(("dft", "hogbom", "asp", "fft"), selection.split(), strict=True)
-    )
+    expected = dict(zip(KERNELS, selection.split(), strict=True))
     assert choice.selection == expected
     assert choice._fields == ("selection", "gpu_min_size", "gpu_memory_limit", "trace")
     assert (choice.gpu_min_size, choice.gpu_memory_limit, choice.trace) == (
@@ -837,15 +901,22 @@ def test_impl_options(fake_impl):
 def test_the_real_gpu_modules_take_their_options(fresh):
     """``gpu_min_size`` and ``gpu_memory_limit``, checked when bound; without
     options the module's own entry (importing them needs no CuPy)."""
-    for kernel, entries in (("hogbom", ("clean_cube",)), ("fft", ("ifft_uv_to_lm",))):
+    for kernel, entries in (
+        ("hogbom", ("clean_cube",)),
+        ("fft", ("ifft_uv_to_lm",)),
+        ("grid", ("anti_alias_grid",)),
+        ("dft", ("dft_predict",)),
+        ("weights", ("grid_imaging_weights",)),
+        ("dft_image", ("dft_image", "dft_image_uv_sampling")),
+    ):
         module = import_module(_switch._REGISTRY[kernel]["gpu"])
         for entry in entries:
             assert impl(kernel, entry, "gpu") is getattr(module, entry)
             bound = impl(kernel, entry, "gpu", gpu_min_size=0)
             assert bound is not getattr(module, entry)
             assert bound.__wrapped__ is getattr(module, entry)
-            with pytest.raises(
-                TypeError, match="its options: gpu_memory_limit, gpu_min"
+            with pytest.raises(  # the _-prefixed test options first (dft's)
+                TypeError, match=r"its options: (_\w+, )*gpu_memory_limit, gpu_min"
             ):
                 impl(kernel, entry, "gpu", isa="best")
             with pytest.raises(ValueError) as raised:
@@ -1085,17 +1156,22 @@ def test_check_of_gpu_without_cupy(fresh, monkeypatch):
 def test_check_command_of_a_value(fresh, tmp_path, capsys):
     assert check_main(["--check", "ref"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
-        "kernels='ref': asp=ref, dft=ref, fft=ref, hogbom=ref"
+        "kernels='ref': asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
+        "hogbom=ref, weights=ref"
     )
     trace = tmp_path / "trace"
     value = json.dumps({"selection": "ref", "trace": str(trace)})
     assert check_main(["--check", value]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == (
-        f"kernels={value!r}: asp=ref, dft=ref, fft=ref, hogbom=ref"
+        f"kernels={value!r}: asp=ref, dft=ref, dft_image=ref, fft=ref, grid=ref, "
+        "hogbom=ref, weights=ref"
     )
     assert trace.is_dir()
     for value, reason in [
-        ("asp=gpu", "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation"),
+        (
+            "asp=ref1",
+            "kernels='asp=ref1', token 'asp=ref1': 'asp' has no implementation",
+        ),
         ('{"selection": "ref", "trce": 1}', "kernels: unknown key 'trce'"),
         ('{"selection"', "not a JSON object"),
         ('{"trace": 5}', "kernels['trace'] must be None or a str, not int"),

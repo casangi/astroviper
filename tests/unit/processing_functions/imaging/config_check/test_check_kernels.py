@@ -80,13 +80,13 @@ INVALID = [
         "fast,hogbom=gpux",
         ValueError,
         "kernels='fast,hogbom=gpux', token 'hogbom=gpux': unknown implementation "
-        "'gpux'; implementations: fast, gpu, ref",
+        "'gpux'; implementations: fast, gpu, ref, ref1",
     ),
     (
         "hogbum=fast",
         ValueError,
         "kernels='hogbum=fast', token 'hogbum=fast': unknown kernel 'hogbum'; "
-        "kernels: asp, dft, fft, hogbom",
+        "kernels: asp, dft, dft_image, fft, grid, hogbom, weights",
     ),
     (
         "pol=fast",
@@ -95,16 +95,10 @@ INVALID = [
         "implemented yet",
     ),
     (
-        "asp=gpu",
+        "asp=ref1",
         ValueError,
-        "kernels='asp=gpu', token 'asp=gpu': 'asp' has no implementation 'gpu'; "
-        "its implementations: fast, ref",
-    ),
-    (
-        "ref1",
-        ValueError,
-        "kernels='ref1', token 'ref1': unknown implementation 'ref1'; "
-        "implementations: fast, gpu, ref",
+        "kernels='asp=ref1', token 'asp=ref1': 'asp' has no implementation 'ref1'; "
+        "its implementations: fast, gpu, ref",
     ),
     (
         "hogbom=gpu,fast",
@@ -145,10 +139,10 @@ INVALID = [
         "kernels['gpu_min_size'] must be a dict {kernel: int}, not int",
     ),
     (
-        {"gpu_min_size": {"asp": 0}},
+        {"gpu_min_size": {"hogbum": 0}},
         ValueError,
-        "kernels['gpu_min_size']: kernel 'asp' has no gpu implementation; kernels "
-        "with one: fft, hogbom",
+        "kernels['gpu_min_size']: kernel 'hogbum' has no gpu implementation; "
+        "kernels with one: asp, dft, dft_image, fft, grid, hogbom, weights",
     ),
     (
         {"gpu_min_size": {"hogbom": -1}},

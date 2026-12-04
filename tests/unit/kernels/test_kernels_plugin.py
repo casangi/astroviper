@@ -77,9 +77,10 @@ BY_DESIGN = (
 
 
 @pytest.mark.parametrize(
-    "path, executed", [("S", True), ("declined", False), ("fast", False)]
+    "path, executed",
+    [("S", True), ("B", True), ("declined", False), ("fast", False)],
 )
-def test_dft_fast_executes_on_path_s_only(path, executed):
+def test_dft_fast_executes_on_paths_s_and_b(path, executed):
     record = {"kernel": "dft", "entry": "dft_predict", "impl": "fast", "path": path}
     record |= {"error": None, "t_start": 15.0}
     selection = {"dft": "fast"}
@@ -112,6 +113,146 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
     assert kernels_plugin._executed(record, {"fft": "gpu"}) is executed
 
 
+ASP_FILE = "tests/unit/processing_functions/imaging/test_aspclean.py"
+#: A gridder file of the MANIFEST and the entry it lists.
+GRID_FILE = (
+    "tests/unit/processing_functions/imaging/gridders/test_anti_alias_degrid_cpp.py"
+)
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_asp_gpu_executes_on_path_gpu_only(path, executed):
+    """An asp=gpu call executes it only when a plane ran device steps (path
+    "gpu", INTEGRATION P5); a routed call ran asp=fast, a declined one the
+    reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="clean")
+    record["kernel"] = "asp"
+    selection = {"asp": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, ASP_FILE)], {ASP_FILE}
+    )
+    assert (f"{ASP_FILE}: asp.clean=gpu" not in missing) is executed
+
+
+@pytest.mark.parametrize(
+    "path, executed",
+    [
+        ("gpu", True),
+        ("gpu_s", True),
+        ("S", False),
+        ("B", False),
+        ("routed", False),
+        ("declined", False),
+    ],
+)
+def test_dft_gpu_executes_on_the_device_only(path, executed):
+    """A dft=gpu call executes it only on the device (path "gpu", or "gpu_s"
+    for a path S call); on "B" dft=fast ran it (a plane on another engine
+    than R; a dft=gpu call is never "S"), a routed call dft=fast's extension
+    on the CPU, a declined one the reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="dft_predict")
+    record["kernel"] = "dft"
+    selection = {"dft": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, DFT_FILE)], {DFT_FILE}
+    )
+    assert (f"{DFT_FILE}: dft.dft_predict=gpu" not in missing) is executed
+
+
+@pytest.mark.parametrize(
+    "path, executed",
+    [("I", True), ("X", True), ("declined", False), ("fast", False)],
+)
+def test_dft_image_fast_executes_on_paths_i_and_x(path, executed):
+    """A dft_image=fast call executes it on path "I" (engine IR) or "X"
+    (engine XA, where the grid folds); a declined one ran the reference."""
+    record = _record(15.0, impl="fast", path=path, entry="dft_image")
+    record["kernel"] = "dft_image"
+    selection = {"dft_image": "fast"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, foreign = summarize(
+        [record], selection, selection, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
+    )
+    assert (f"{BY_DESIGN}: dft_image.dft_image=fast" not in missing) is executed
+    assert f"{BY_DESIGN}: dft_image.dft_image_uv_sampling=fast" in missing
+    assert foreign == {}
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_dft_image_gpu_executes_on_path_gpu_only(path, executed):
+    """A dft_image=gpu call executes it only on the device (path "gpu", its
+    CPU band of a shared call included); a routed call ran the fast imager's
+    engine IR on the CPU (or the reference, when IR declined it), a declined
+    one the reference."""
+    record = _record(15.0, impl="gpu", path=path, entry="dft_image")
+    record["kernel"] = "dft_image"
+    selection = {"dft_image": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    _, missing, foreign = summarize(
+        [record], selection, selection, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
+    )
+    assert (f"{BY_DESIGN}: dft_image.dft_image=gpu" not in missing) is executed
+    assert f"{BY_DESIGN}: dft_image.dft_image_uv_sampling=gpu" in missing
+    assert foreign == {}
+
+
+HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
+
+
+@pytest.mark.parametrize("error, satisfied", [(None, True), ("ValueError", False)])
+def test_asp_gpu_files_routed_by_design_need_a_call_that_reached_it(error, satisfied):
+    """The measured asp files whose asp calls all record the iteration history
+    (routed by design under asp=gpu) need one asp=gpu call that did not
+    raise, on any path."""
+    assert set(DECLINED_BY_DESIGN["asp", "gpu"]) == {
+        HISTORY_FILE,
+        "tests/unit/processing_functions/imaging/test_max_cycles_auto.py",
+    }
+    record = _record(15.0, impl="gpu", path="routed", error=error)
+    record["kernel"] = "asp"
+    selection = {"asp": "gpu"}
+    _, missing, _ = summarize(
+        [record], selection, selection, [(10.0, 20.0, HISTORY_FILE)], {HISTORY_FILE}
+    )
+    assert (missing == []) is satisfied
+
+
+@pytest.mark.parametrize(
+    "path, executed", [("gpu", True), ("routed", False), ("declined", False)]
+)
+def test_grid_gpu_executes_on_path_gpu_only(path, executed):
+    """A routed or declined grid=gpu call ran on the CPU path (grid=fast,
+    ref1 or the reference)."""
+    assert MANIFEST[GRID_FILE] == {"grid": ("anti_alias_degrid",)}
+    record = _record(15.0, impl="gpu", path=path, entry="anti_alias_degrid")
+    record["kernel"] = "grid"
+    selection = {"grid": "gpu"}
+    assert kernels_plugin._executed(record, selection) is executed
+    intervals = [(10.0, 20.0, GRID_FILE)]
+    _, missing, _ = summarize([record], selection, selection, intervals, {GRID_FILE})
+    assert (missing == []) is executed
+
+
+@pytest.mark.parametrize(
+    "name, executed, foreign",
+    [("ref1", True, {}), ("ref", False, {("grid", "ref"): 1})],
+)
+def test_grid_ref1_executes_on_its_name(name, executed, foreign):
+    """grid=ref1 reports no path, so its calls execute on path "ref1"; a
+    grid=ref call in a grid=ref1 session ran another selection."""
+    record = _record(15.0, impl=name, entry="anti_alias_grid")
+    record["kernel"] = "grid"
+    selection = {"grid": "ref1"}
+    assert kernels_plugin._executed(record, selection) is executed
+    assert summarize([record], selection, selection, INTERVALS, set())[2] == foreign
+
+
 def _dft(path, error=None):
     """A ``dft=fast`` record of the file running at t = 15."""
     record = {"kernel": "dft", "entry": "dft_predict", "impl": "fast", "path": path}
@@ -125,14 +266,18 @@ def _dft(path, error=None):
         ([_dft("declined", "RuntimeError")], [BY_DESIGN, DFT_FILE]),
         ([_dft("declined")], [DFT_FILE]),
         ([_dft("S")], [DFT_FILE]),
+        ([_dft("B")], [DFT_FILE]),
     ],
-    ids=["no-call", "raised", "declined", "S"],
+    ids=["no-call", "raised", "declined", "S", "B"],
 )
-def test_files_declined_by_design_need_a_call_that_reached_fast(records, missing):
+def test_files_declined_by_design_need_a_call_that_reached_fast(
+    monkeypatch, records, missing
+):
     """Such a file needs no executed call but one ``dft=fast`` call that did not
     raise, on any path (its calls go through the hook); under ``dft=ref`` it
-    needs an executed call, like every listed file."""
-    assert BY_DESIGN in DECLINED_BY_DESIGN["dft", "fast"]
+    needs an executed call, like every listed file. No file is declined by
+    design now, so the rule is checked on a synthetic entry."""
+    monkeypatch.setitem(DECLINED_BY_DESIGN, ("dft", "fast"), {BY_DESIGN: "synthetic"})
     intervals = [(10.0, 20.0, BY_DESIGN), (30.0, 40.0, DFT_FILE)]
     collected = {BY_DESIGN, DFT_FILE}
     fast, ref = {"dft": "fast"}, {"dft": "ref"}
@@ -140,6 +285,24 @@ def test_files_declined_by_design_need_a_call_that_reached_fast(records, missing
     assert verdict == [f"{p}: dft.dft_predict=fast" for p in missing]
     verdict = summarize([], ref, ref, intervals, collected)[1]
     assert verdict == [f"{p}: dft.dft_predict=ref" for p in (BY_DESIGN, DFT_FILE)]
+
+
+@pytest.mark.parametrize(
+    "path, missing", [("B", []), ("S", []), ("declined", [BY_DESIGN])]
+)
+def test_the_w_term_files_must_execute_dft_fast(monkeypatch, path, missing):
+    """The files whose calls have w != 0 were declined by design until path B;
+    now a ``"B"`` call executes ``dft=fast`` there, and a declined one does
+    not count. ``dft=fast`` has no ``DECLINED_BY_DESIGN`` entry; another
+    kernel's entry (here a synthetic one, for the same file) changes
+    nothing."""
+    assert ("dft", "fast") not in DECLINED_BY_DESIGN
+    monkeypatch.setitem(DECLINED_BY_DESIGN, ("asp", "gpu"), {BY_DESIGN: "synthetic"})
+    fast = {"dft": "fast"}
+    verdict = summarize(
+        [_dft(path)], fast, fast, [(10.0, 20.0, BY_DESIGN)], {BY_DESIGN}
+    )[1]
+    assert verdict == [f"{p}: dft.dft_predict=fast" for p in missing]
 
 
 def test_an_executed_call_in_the_listed_file_passes():
@@ -267,7 +430,7 @@ def test_the_parameter_path_requires_the_files_that_call_a_driver(tmp_path):
     [
         ("hogbom=fsat", {}, "token 'hogbom=fsat': unknown implementation 'fsat'"),
         ("pol=ref", {}, "token 'pol=ref': kernel 'pol' is reserved"),
-        ("hogbom=ref,dft=gpu", {}, "'dft' has no implementation 'gpu'"),
+        ("hogbom=ref,fft=fast", {}, "'fft' has no implementation 'fast'"),
         ("Hogbom=ref", {}, "token 'Hogbom=ref': expected '<impl>' or"),
         ("hogbom =ref", {}, "lowercase, without spaces"),
         ("hogbom=ref,hogbom=fast", {}, "kernel 'hogbom' is named twice"),
@@ -303,6 +466,14 @@ def test_bare_defaults_are_refused(value):
     [
         ("hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
         ("fft=gpu", {}, {"gpu_min_size": {"fft": 0}}),
+        ("dft=gpu", {}, {"gpu_min_size": {"dft": 0}}),
+        ("dft=gpu", {"gpu_min_size": 10**9}, {"gpu_min_size": {"dft": 10**9}}),
+        ("dft_image=gpu", {}, {"gpu_min_size": {"dft_image": 0}}),
+        (
+            "dft_image=gpu",
+            {"gpu_min_size": 20_000_000},
+            {"gpu_min_size": {"dft_image": 20_000_000}},
+        ),
         (
             "hogbom=gpu,fft=gpu",
             {"gpu_min_size": 4096},
@@ -318,6 +489,17 @@ def test_bare_defaults_are_refused(value):
             "fft=gpu",
             {"gpu_memory_limit": "25%"},
             {"gpu_min_size": {"fft": 0}, "gpu_memory_limit": "25%"},
+        ),
+        # grid=ref1 is not a gpu implementation: no floor
+        ("grid=ref1,hogbom=gpu", {}, {"gpu_min_size": {"hogbom": 0}}),
+        ("grid=ref1", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
+        ("grid=gpu", {}, {"gpu_min_size": {"grid": 0}}),
+        ("weights=gpu", {}, {"gpu_min_size": {"weights": 0}}),
+        ("weights=fast", {"gpu_min_size": 4096}, {"gpu_min_size": {}}),
+        (
+            "grid=gpu,hogbom=gpu",
+            {"gpu_min_size": 4096},
+            {"gpu_min_size": {"grid": 4096, "hogbom": 4096}},
         ),
     ],
 )
@@ -353,7 +535,9 @@ def test_the_option_values():
 def test_the_shims_are_the_switch_s():
     """``SHIMS`` names, for each kernel, the module that holds its reference
     entries: its reference extension's package (a shim), or the module itself
-    for a self-hooked kernel, with the switch's entries."""
+    for a self-hooked kernel, with the switch's entries; a module that holds
+    the entries of several kernels (the dft shim: ``dft`` and ``dft_image``)
+    lists each, in the switch's order."""
     from astroviper._kernels._switch import _ENTRIES, _PYTHON_REFERENCE, _REGISTRY
 
     expected = {}
@@ -362,8 +546,10 @@ def test_the_shims_are_the_switch_s():
         module = (
             reference if kernel in _PYTHON_REFERENCE else reference.rpartition(".")[0]
         )
-        expected[module] = (kernel, _ENTRIES[kernel])
+        expected[module] = expected.get(module, ()) + ((kernel, _ENTRIES[kernel]),)
     assert SHIMS == expected
+    shared = f"{kernels_plugin._IMAGING}.gridders.direct_fourier_transform_cpp"
+    assert [kernel for kernel, _ in SHIMS[shared]] == ["dft", "dft_image"]
 
 
 #: Public functions of the distributed applications that take ``kernels`` but
@@ -556,6 +742,8 @@ def state():
     for entry in ("clean_cube", "clean_cube_many_threads"):
         original = getattr(hogbom._hogbom_ext, entry)
         rebound[f"hogbom.{entry}"] = wraps(hogbom, entry, original)
+    for entry in ("dft_image", "dft_image_uv_sampling"):  # the same shim as dft's
+        rebound[f"dft_image.{entry}"] = wraps(dft, entry, getattr(ext, entry))
     for entry in ("ifft_uv_to_lm", "fft_lm_to_uv"):
         function = getattr(fft, entry)
         own = getattr(function, "__wrapped__", function)
@@ -612,6 +800,8 @@ def test_dask_workers():
 #: The entries that ``state()`` reports in every process.
 REBOUND = [
     "dft.dft_predict",
+    "dft_image.dft_image",
+    "dft_image.dft_image_uv_sampling",
     "asp.clean",
     "asp.clean_cube",
     "hogbom.clean_cube",
@@ -783,3 +973,39 @@ def test_the_parameter_path_runs_the_selection_through_the_drivers_default(
     assert (result["rebound"], result["preloads"]) == (False, [])
     lines = [line[:5] for pid_lines in _lines(trace).values() for line in pid_lines]
     assert lines and set(lines) == {("dft", "dft_predict", "ref", "ref", None)}
+
+
+def test_the_gridder_rows_were_measured_under_grid_ref():
+    """The 31 files whose calls ran the gridder entries in the sharded
+    ``grid=ref,weights=ref`` run of the unit suite (main 3c2b3ec0), each with the
+    entries it called."""
+    rows = {path: k["grid"] for path, k in MANIFEST.items() if "grid" in k}
+    assert len(rows) == 31
+    entries = {e for listed in rows.values() for e in listed}
+    assert entries == {
+        "anti_alias_grid",
+        "anti_alias_grid_uv_sampling",
+        "anti_alias_degrid",
+    }
+
+
+def test_the_weights_rows_were_measured_under_weights_ref():
+    """The 12 files whose calls ran both imaging-weight entries in the same
+    sharded run."""
+    rows = {path: k["weights"] for path, k in MANIFEST.items() if "weights" in k}
+    assert len(rows) == 12
+    assert set(rows.values()) == {("grid_imaging_weights", "degrid_imaging_weights")}
+
+
+def test_the_dft_image_rows_were_measured_under_dft_image_fast():
+    """The 8 files whose calls ran the DFT imager's entries in the sharded
+    ``dft_image=fast`` run of the unit suite and in a run of the component
+    files (on path "I"; on "I" or "X" since engine XA, L9b's G7): both
+    entries in each, except the point spread function driver's file, which
+    images only the uv sampling."""
+    rows = {path: k["dft_image"] for path, k in MANIFEST.items() if "dft_image" in k}
+    assert len(rows) == 8
+    psf = "tests/unit/distributed_applications/imaging/"
+    psf += "test_point_spread_function_cube_single_field.py"
+    assert rows.pop(psf) == ("dft_image_uv_sampling",)
+    assert set(rows.values()) == {("dft_image", "dft_image_uv_sampling")}

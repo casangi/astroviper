@@ -283,10 +283,12 @@ def check_kernels(kernels):
     TypeError, ValueError
         A malformed value (the message names ``kernels``).
     ImportError
-        A selected implementation is not built.
+        A selected implementation is not built (or, for ``asp=gpu``, its host
+        module ``_aspclean_dev_ext``).
     RuntimeError
         A selected ``gpu`` implementation cannot find CuPy, NVRTC, the CUDA headers
-        or cuFFT (no device is touched).
+        or cuFFT, or, for ``dft_image=gpu``, the fast imager built in this
+        build's small-angle mode (no device is touched).
     OSError
         The ``trace`` directory cannot be written (it is made when it is
         missing, as the first trace line would make it).

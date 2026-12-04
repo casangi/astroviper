@@ -185,6 +185,115 @@ CHAIN = {
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
+    # the gridder (grid): the call-site functions and their callers
+    (f"{IM}/add_visibility_grid.py", "add_visibility_grid_single_field"): KEYWORD,
+    (
+        f"{IM}/add_visibility_grid_continuum.py",
+        "add_visibility_grid_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/add_visibility_grid_continuum_mvc.py",
+        "add_visibility_grid_mvc_single_field",
+    ): KEYWORD,
+    (f"{IM}/degrid_visibility_grid.py", "degrid_visibility_grid_single_field"): KEYWORD,
+    (f"{IM}/get_visibility_grid.py", "get_visibility_grid_single_field"): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function.py",
+        "add_uv_sampling_grid_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function_continuum_single_field.py",
+        "add_uv_sampling_grid_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function_continuum_single_field.py",
+        "make_point_spread_function_mvc_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_point_spread_function_continuum_single_field.py",
+        "make_point_spread_function_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_undeconvolved_image.py",
+        "make_undeconvolved_image_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_undeconvolved_image_continuum.py",
+        "make_undeconvolved_image_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/make_undeconvolved_image_continuum_mvc.py",
+        "make_undeconvolved_image_mvc_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_cycle_continuum_single_field.py",
+        "make_visibility_model_continuum_single_field",
+    ): KEYWORD,
+    (f"{IM}/residual_update.py", "make_visibility_model_single_field"): KEYWORD,
+    (
+        f"{IM}/imaging_setup_continuum_single_field.py",
+        "imaging_setup_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/image_continuum_single_field.py",
+        "imaging_preparation_continuum_single_field",
+    ): KEYWORD,
+    # the imaging-weight gridder (weights)
+    (
+        f"{DA}/imaging/image_continuum_single_field.py",
+        "prepare_continuum_imaging_weights_global",
+    ): _dict("input_params"),
+    (
+        f"{DA}/imaging/image_continuum_single_field.py",
+        "compute_continuum_imaging_weight_degrid_graph",
+    ): _dict("input_params"),
+    (
+        f"{NT}/imaging/image_continuum_single_field.py",
+        "grid_imaging_weight_density_continuum_node",
+    ): KEYWORD,
+    (
+        f"{NT}/imaging/image_continuum_single_field.py",
+        "degrid_imaging_weights_continuum_node",
+    ): KEYWORD,
+    (
+        f"{IM}/calculate_imaging_weights.py",
+        "grid_imaging_weight_density_continuum",
+    ): KEYWORD,
+    (
+        f"{IM}/calculate_imaging_weights.py",
+        "degrid_imaging_weights_continuum",
+    ): KEYWORD,
+    (f"{IM}/calculate_imaging_weights.py", "calculate_imaging_weights"): KEYWORD,
+    (
+        f"{IM}/imaging_weighting/grid_imaging_weights.py",
+        "grid_imaging_weights",
+    ): KEYWORD,
+    (
+        f"{IM}/imaging_weighting/grid_imaging_weights.py",
+        "degrid_imaging_weights",
+    ): KEYWORD,
+    # the DFT imager (dft_image): the call-site functions and their callers
+    (f"{IM}/direct_fourier_transform.py", "add_dft_image_single_field"): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "add_dft_image_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_undeconvolved_image_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_point_spread_function_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_undeconvolved_image_continuum_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/direct_fourier_transform.py",
+        "make_dft_point_spread_function_continuum_single_field",
+    ): KEYWORD,
 }
 
 #: Keyword functions that have no docstring, so no entry to check.
@@ -228,6 +337,22 @@ ENTRIES = {
     (f"{_SHIMS}.deconvolvers.aspclean", "clean_cube"): "asp",
     (f"{_SHIMS}.fft_normalize_anti_alias_gridder", "ifft_uv_to_lm"): "fft",
     (f"{_SHIMS}.fft_normalize_anti_alias_gridder", "fft_lm_to_uv"): "fft",
+    (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_grid"): "grid",
+    (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_grid_uv_sampling"): "grid",
+    (f"{_SHIMS}.gridders.anti_alias_grid_cpp", "anti_alias_degrid"): "grid",
+    (
+        f"{_SHIMS}.imaging_weighting.grid_imaging_weights_cpp",
+        "grid_imaging_weights",
+    ): "weights",
+    (
+        f"{_SHIMS}.imaging_weighting.grid_imaging_weights_cpp",
+        "degrid_imaging_weights",
+    ): "weights",
+    (f"{_SHIMS}.gridders.direct_fourier_transform_cpp", "dft_image"): "dft_image",
+    (
+        f"{_SHIMS}.gridders.direct_fourier_transform_cpp",
+        "dft_image_uv_sampling",
+    ): "dft_image",
 }
 
 #: The one module besides the CHAIN files that may import astroviper._kernels.

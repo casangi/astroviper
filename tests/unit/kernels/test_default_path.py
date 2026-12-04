@@ -2,9 +2,13 @@
 
 The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
 ``asp_clean``, ``predict_dft_visibilities_single_field``,
-``ifft_norm_img_xds``, ``fft_norm_img_xds`` and ``feather_core``) are called
-in one fresh interpreter on tiny inputs, first with their defaults, and
-``check_config`` validates a configuration whose ``kernels`` is ``None`` in
+``ifft_norm_img_xds``, ``fft_norm_img_xds``, ``feather_core``, the gridder's
+``add_visibility_grid_single_field``, ``add_uv_sampling_grid_single_field``
+and ``get_visibility_grid_single_field``, the imaging-weight wrappers
+``grid_imaging_weights`` and ``degrid_imaging_weights``, and the DFT imager's
+``add_dft_image_single_field`` and ``add_dft_image_continuum_single_field``)
+are called in one fresh interpreter on tiny inputs, first with their
+defaults, and ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
 both modes. Then ``astroviper._kernels`` has not been imported, the shims'
 entries are the extension objects, the FFT functions are the module's own and
 feather's names are the same objects. Each default result (the outputs and
@@ -12,8 +16,10 @@ the inputs the call changes in place, apart from the write dates of data
 groups) is byte-equal to the same call with ``kernels`` selecting the
 reference of every kernel with a trace: ``resolve`` then returns the
 reference entry wrapped by its trace, whose lines show that each site called
-the entries it should. A malformed value is refused at each site before the
-site changes its inputs.
+the entries it should. A malformed value is refused at each site, before the
+site changes its inputs except at the gridder's sites, which resolve their
+entry where the reference imports it, after they have added their output
+variables (the drivers check ``kernels`` before any call).
 """
 
 import json
@@ -39,14 +45,37 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
     check_config,
 )
+from astroviper.processing_functions.imaging.add_visibility_grid import (
+    add_visibility_grid_single_field,
+)
 from astroviper.processing_functions.imaging.direct_fourier_transform import (
+    add_dft_image_continuum_single_field,
+    add_dft_image_single_field,
     predict_dft_visibilities_single_field,
+)
+from astroviper.processing_functions.imaging.get_visibility_grid import (
+    get_visibility_grid_single_field,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_prolate_spheroidal import (
+    create_prolate_spheroidal_kernel_1D,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
     CASA_GRIDDING_KERNEL_PARAMS,
     make_gridding_kernel,
 )
+from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights import (
+    degrid_imaging_weights,
+    grid_imaging_weights,
+)
+from astroviper.processing_functions.imaging.make_point_spread_function import (
+    add_uv_sampling_grid_single_field,
+)
 from astroviper.utils.data_group_tools import modify_data_groups_xds
+from tests.unit.processing_functions.imaging.degrid_test_datasets import (
+    OVERSAMPLING,
+    SUPPORT,
+    build_datasets,
+)
 
 ARGS = json.loads(sys.argv[1])
 
@@ -179,6 +208,64 @@ def dft_inputs():
     return {"ms_xds": ms_xds, "img_xds": img_xds}
 
 
+def dft_image_inputs(continuum):
+    """The inputs of an imager site: 2 times x 5 baselines x 2 channels x 2
+    polarizations into an 8 x 8 image; ``continuum``: the continuum site's two
+    planes of the uv sampling (the point spread functions), else the image of
+    the visibilities."""
+
+    def make():
+        rng = np.random.default_rng(5)
+        polarization = ["XX", "YY"]
+        dims = ("time", "baseline_id", "frequency", "polarization")
+        shape = (2, 5, 2, 2)
+        visibility = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+        uvw = rng.normal(size=(2, 5, 3)) * np.array([300.0, 300.0, 30.0])
+        ms_xds = xr.Dataset(
+            {
+                "VISIBILITY": (dims, visibility),
+                "UVW": (("time", "baseline_id", "uvw_label"), uvw),
+                "WEIGHT_IMAGING": (dims, rng.uniform(0.5, 2.0, shape)),
+            },
+            coords={
+                "time": np.arange(2),
+                "baseline_id": np.arange(5),
+                "frequency": [0.99e9, 1.01e9],
+                "polarization": polarization,
+                "uvw_label": ["u", "v", "w"],
+            },
+        )
+        ms_xds.attrs["data_groups"] = {}
+        modify_data_groups_xds(
+            ms_xds,
+            data_group_out_name="base",
+            data_group_out={
+                "correlated_data": "VISIBILITY",
+                "uvw": "UVW",
+                "weight_imaging": "WEIGHT_IMAGING",
+            },
+            description="Imaging samples.",
+        )
+        l = (np.arange(8) - 4) * 1e-4
+        img_xds = xr.Dataset(
+            coords={
+                "time": [0],
+                "frequency": [1e9],
+                "polarization": polarization,
+                "l": l,
+                "m": l,
+            },
+            attrs={"type": "image_dataset", "data_groups": {"residual": {}}},
+        )
+        inputs = {"ms_xds": ms_xds, "img_xds": img_xds}
+        if continuum:
+            planes = {"n_taylor_terms": 2, "reference_frequency": 1e9}
+            return inputs | planes | {"uv_sampling": True}
+        return inputs | {"chan_mode": "continuum"}
+
+    return make
+
+
 def ifft_inputs():
     rng = np.random.default_rng(2)
     shape = (1, 1, 2, 20, 20)
@@ -288,6 +375,51 @@ def feather_inputs():
     }
 
 
+def gridder_inputs(ms_name):
+    """The inputs of a gridder site: two channels, two polarizations, 16
+    baselines (the degridder's test datasets), the prolate spheroidal kernel."""
+
+    def make():
+        ms_xds, img_xds, _ = build_datasets(n_chan=2)
+        ms_xds["VISIBILITY"].values[...] = 1.0 + 0.5j
+        # add_visibility_grid / add_uv_sampling_grid read the "residual" group
+        img_xds.attrs["data_groups"]["residual"] = {}
+        kernel = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+        return {ms_name: ms_xds, "cgk_1D": kernel, "img_xds": img_xds}
+
+    return make
+
+
+def weights_inputs(degrid):
+    """The inputs of an imaging-weight site: 4 baselines, 2 channels, a 16 x 16
+    grid of 2 planes (the inputs of the wrappers' own tests)."""
+
+    def make():
+        rng = np.random.default_rng(4)
+        uvw = np.zeros((1, 4, 3))
+        uvw[..., :2] = rng.uniform(-50.0, 50.0, (1, 4, 2))
+        common = {
+            "uvw": uvw,
+            "data_weight": rng.uniform(0.5, 2.0, (1, 4, 2, 1)),
+            "freq_chan": np.linspace(1.0e9, 1.1e9, 2),
+            "n_uv": np.array([16, 16]),
+            "delta_lm": np.array([-1.0e-5, 1.0e-5]),
+        }
+        if degrid:
+            grid = rng.uniform(0.0, 3.0, (2, 1, 16, 16))
+            return {"grid_imaging_weight": grid, "briggs_factors": np.ones((2, 2, 1))} | common
+        return {"grid": np.zeros((2, 1, 16, 16)), "sum_weight": np.zeros((2, 1))} | common
+
+    return make
+
+
+def array_peak(name):
+    def effect(inputs, result):
+        return float(np.abs(inputs[name] if result is None else result).max())
+
+    return effect
+
+
 def clean_effect(inputs, result):
     return int(np.sum(result["iterations_performed"]))
 
@@ -316,6 +448,41 @@ SITES = {
     "ifft_norm_img_xds": (fft.ifft_norm_img_xds, ifft_inputs, peak("SKY_RESIDUAL")),
     "fft_norm_img_xds": (fft.fft_norm_img_xds, fft_inputs, peak("VISIBILITY_MODEL")),
     "feather_core": (feather.feather_core, feather_inputs, peak("SKY")),
+    "add_visibility_grid_single_field": (
+        add_visibility_grid_single_field,
+        gridder_inputs("ms_xds"),
+        peak("VISIBILITY_NORMALIZATION", "img_xds"),
+    ),
+    "add_uv_sampling_grid_single_field": (
+        add_uv_sampling_grid_single_field,
+        gridder_inputs("ms_xdt"),
+        peak("UV_SAMPLING_NORMALIZATION", "img_xds"),
+    ),
+    "get_visibility_grid_single_field": (
+        get_visibility_grid_single_field,
+        gridder_inputs("ms_xds"),
+        peak("VISIBILITY_MODEL", "ms_xds"),
+    ),
+    "grid_imaging_weights": (
+        grid_imaging_weights,
+        weights_inputs(False),
+        array_peak("sum_weight"),
+    ),
+    "degrid_imaging_weights": (
+        degrid_imaging_weights,
+        weights_inputs(True),
+        array_peak("data_weight"),
+    ),
+    "add_dft_image_single_field": (
+        add_dft_image_single_field,
+        dft_image_inputs(False),
+        peak("SKY_RESIDUAL", "img_xds"),
+    ),
+    "add_dft_image_continuum_single_field": (
+        add_dft_image_continuum_single_field,
+        dft_image_inputs(True),
+        peak("POINT_SPREAD_FUNCTION", "img_xds"),
+    ),
 }
 
 
@@ -399,6 +566,13 @@ SITES = (
     "ifft_norm_img_xds",
     "fft_norm_img_xds",
     "feather_core",
+    "add_visibility_grid_single_field",
+    "add_uv_sampling_grid_single_field",
+    "get_visibility_grid_single_field",
+    "grid_imaging_weights",
+    "degrid_imaging_weights",
+    "add_dft_image_single_field",
+    "add_dft_image_continuum_single_field",
 )
 
 
@@ -408,7 +582,8 @@ def _trace(kernel, entry, count=1):
 
 #: The trace lines of each site under the all-reference selection: one per
 #: entry call (the FFT sites transform one plane per call: two variables of
-#: two polarizations, one variable of two; feather transforms whole cubes).
+#: two polarizations, one variable of two; feather transforms whole cubes; the
+#: continuum imager site transforms its two planes in two calls).
 TRACES = {
     "hogbom_clean": _trace("hogbom", "clean_cube"),
     "hogbom_clean_many_threads": _trace("hogbom", "clean_cube_many_threads"),
@@ -419,11 +594,29 @@ TRACES = {
     "feather_core": sorted(
         _trace("fft", "fft_lm_to_uv", 2) + _trace("fft", "ifft_uv_to_lm")
     ),
+    "add_visibility_grid_single_field": _trace("grid", "anti_alias_grid"),
+    "add_uv_sampling_grid_single_field": _trace("grid", "anti_alias_grid_uv_sampling"),
+    "get_visibility_grid_single_field": _trace("grid", "anti_alias_degrid"),
+    "grid_imaging_weights": _trace("weights", "grid_imaging_weights"),
+    "degrid_imaging_weights": _trace("weights", "degrid_imaging_weights"),
+    "add_dft_image_single_field": _trace("dft_image", "dft_image"),
+    "add_dft_image_continuum_single_field": _trace(
+        "dft_image", "dft_image_uv_sampling", 2
+    ),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"
 
-#: What each site raises for a malformed value, with the inputs unchanged.
+#: The gridder sites, which refuse a malformed value after they have added
+#: their output variables (see the module docstring).
+LATE_CHECK = (
+    "add_visibility_grid_single_field",
+    "add_uv_sampling_grid_single_field",
+    "get_visibility_grid_single_field",
+)
+
+#: What each site raises for a malformed value, with the inputs unchanged
+#: (for the sites of LATE_CHECK, the error only).
 REFUSED = {
     f"{site} 'Fast'": ["ValueError", f"kernels='Fast', token 'Fast': {SYNTAX}", True]
     for site in SITES
@@ -485,5 +678,10 @@ def test_resolving_rebinds_no_entry(outcome):
     assert outcome["identity_ref"] == {k: True for k in kernels}
 
 
+def _refusal(key, outcome):
+    return outcome[:2] if key.split()[0] in LATE_CHECK else outcome
+
+
 def test_a_malformed_value_is_refused_before_the_inputs_change(outcome):
-    assert outcome["refused"] == REFUSED
+    got = {k: _refusal(k, v) for k, v in outcome["refused"].items()}
+    assert got == {k: _refusal(k, v) for k, v in REFUSED.items()}

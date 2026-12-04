@@ -16,13 +16,18 @@ Layout, one subdirectory per kernel::
                                    and bind(entry, *, isa="best")
     fast/common/                   headers shared by the modules: strict_fp.hpp,
                                    which every unit and probe must include (the
-                                   floating-point guard), and isa.hpp (the
-                                   instruction set, chosen per call)
+                                   floating-point guard), isa.hpp (the
+                                   instruction set, chosen per call) and
+                                   pyaccept.hpp (a binding's checks that the
+                                   reference would run a call as given)
 
 The instruction set is an option of each call: ``bind(entry, isa="generic")``
 of a module gives its entry ``entry`` running the baseline routines, and
 ``isa="best"`` (the default, the module's own entry) the best ones the CPU
 supports, which the module's ``ISA`` names. Both give the same bits.
+
+One module here is not an extension: ``grid_ref1.py``, ``grid=ref1``, the
+reference gridder at one thread, pure Python, which needs no fast build.
 
 The modules are built only with ``ASTROVIPER_BUILD_FAST_KERNELS=ON`` (the
 default on Linux x86_64 with GCC >= 14 or Clang >= 17), and only by GCC, Clang

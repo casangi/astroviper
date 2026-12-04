@@ -792,12 +792,18 @@ def test_the_prewarm_takes_a_kernels_value(device, capsys):
     selects (all of them when it selects none), within its
     ``gpu_memory_limit``; an invalid value fails it."""
     assert prewarm.prewarm({"selection": "hogbom=gpu"})["kernels"] == ["hogbom"]
-    assert prewarm.prewarm("ref")["kernels"] == ["hogbom", "fft"]
+    # asp's host module; dft's CuPy; weights=fast; dft_image's CuPy and fast imager
+    asp = ["asp"] if prewarm.MODULES["asp"].available() else []
+    dft = ["dft"] if prewarm.MODULES["dft"].available() else []
+    fast = ["weights"] if prewarm.MODULES["weights"].available() else []
+    image = ["dft_image"] if prewarm.MODULES["dft_image"].available() else []
+    expected = ["hogbom", "fft", *asp, "grid", *dft, *fast, *image]
+    assert prewarm.prewarm("ref")["kernels"] == expected
     with pytest.raises(RuntimeError, match="hogbom=gpu: the call needs"):
         prewarm.prewarm({"selection": "hogbom=gpu", "gpu_memory_limit": 4096})
-    assert prewarm.main(["--kernels", "asp=gpu"]) == 1
+    assert prewarm.main(["--kernels", "asp=ref1"]) == 1
     assert capsys.readouterr().err.startswith(
-        "GPU prewarm failed: kernels='asp=gpu', token 'asp=gpu': 'asp' has no "
+        "GPU prewarm failed: kernels='asp=ref1', token 'asp=ref1': 'asp' has no "
     )
     assert prewarm.main(["--kernels", '{"selection": "hogbom=gpu"}']) == 0
     out = capsys.readouterr().out.splitlines()[-1]

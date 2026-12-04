@@ -26,9 +26,9 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 #: Every implementation name the grammar knows.
-IMPLEMENTATIONS = ("ref", "fast", "gpu")
+IMPLEMENTATIONS = ("ref", "fast", "gpu", "ref1")
 #: Kernel names that are planned but not switched yet; selecting one is an error.
-RESERVED = ("grid", "pol", "dft_image", "mtmfs", "vis", "ring", "psf_fit", "pb")
+RESERVED = ("pol", "mtmfs", "vis", "ring", "psf_fit", "pb")
 
 _IMAGING = "astroviper.processing_functions.imaging"
 
@@ -39,6 +39,9 @@ _ENTRIES = {
     "hogbom": ("clean_cube", "clean_cube_many_threads"),
     "asp": ("clean", "clean_cube"),
     "fft": ("ifft_uv_to_lm", "fft_lm_to_uv"),
+    "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
+    "weights": ("grid_imaging_weights", "degrid_imaging_weights"),
+    "dft_image": ("dft_image", "dft_image_uv_sampling"),
 }
 #: Kernels whose reference entries are Python functions of the module that
 #: defines them, which is then their shim (the others' shims are the packages
@@ -55,6 +58,7 @@ _REGISTRY = {
         "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
         "._direct_fourier_transform_ext",
         "fast": "astroviper._kernels.fast.dft",
+        "gpu": "astroviper._kernels.gpu.dft",
     },
     "hogbom": {
         "ref": f"{_IMAGING}.deconvolvers.hogbom._hogbom_ext",
@@ -64,10 +68,29 @@ _REGISTRY = {
     "asp": {
         "ref": f"{_IMAGING}.deconvolvers.aspclean._aspclean_ext",
         "fast": "astroviper._kernels.fast.aspclean",
+        "gpu": "astroviper._kernels.gpu.aspclean",
     },
     "fft": {
         "ref": f"{_IMAGING}.fft_normalize_anti_alias_gridder",
         "gpu": "astroviper._kernels.gpu.fft",
+    },
+    "grid": {
+        "ref": f"{_IMAGING}.gridders.anti_alias_grid_cpp._anti_alias_grid_ext",
+        "fast": "astroviper._kernels.fast.grid",
+        "gpu": "astroviper._kernels.gpu.grid",
+        "ref1": "astroviper._kernels.fast.grid_ref1",
+    },
+    "weights": {
+        "ref": f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp"
+        "._grid_imaging_weights_ext",
+        "fast": "astroviper._kernels.fast.weights",
+        "gpu": "astroviper._kernels.gpu.weights",
+    },
+    "dft_image": {
+        "ref": f"{_IMAGING}.gridders.direct_fourier_transform_cpp"
+        "._direct_fourier_transform_ext",
+        "fast": "astroviper._kernels.fast.dft_image",
+        "gpu": "astroviper._kernels.gpu.dft_image",
     },
 }
 
@@ -76,6 +99,11 @@ _REGISTRY = {
 GPU_MIN_SIZE_UNITS = {
     "hogbom": "pixels a plane searches",
     "fft": "pixels per plane",
+    "asp": "pixels per plane",
+    "grid": "stencil updates (visibilities, polarizations counted, x support**2)",
+    "dft": "terms (samples x image pixels)",
+    "weights": "samples",
+    "dft_image": "terms (kept samples x image pixels)",
 }
 #: The keys of the dict form of ``kernels``.
 KEYS = ("gpu_memory_limit", "gpu_min_size", "selection", "trace")
@@ -424,8 +452,11 @@ def check(kernels):
     """Validate ``kernels`` and get what it selects ready, before a long run.
 
     Imports every selected implementation (with its options), runs its
-    module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC,
-    the CUDA headers, cuFFT for ``fft``; no device is touched) and checks that
+    module's ``check_environment()`` where it has one (``gpu``: CuPy, NVRTC
+    and the CUDA headers, and also cuFFT for ``fft``, the host module
+    ``_aspclean_dev_ext`` for ``asp`` and the fast imager
+    ``_dft_image_fast_ext``, in this build's small-angle mode, for
+    ``dft_image``; no device is touched) and checks that
     a trace file can be created in ``trace``, making the directory when it is
     missing (as the first trace line would). ``config_check`` and
     ``python -m astroviper._kernels --check KERNELS`` call it.
@@ -441,10 +472,12 @@ def check(kernels):
         An invalid ``kernels``; ``ValueError`` also for an invalid setting
         that a module checks.
     ImportError
-        A selected implementation is not built.
+        A selected implementation is not built (or, for ``asp=gpu``, its host
+        module ``_aspclean_dev_ext``).
     RuntimeError
         A selected implementation cannot run here (for ``gpu``: CuPy, NVRTC,
-        the CUDA headers or cuFFT is missing).
+        the CUDA headers or cuFFT is missing, or, for ``dft_image=gpu``, the
+        fast imager is not built in this build's small-angle mode).
     OSError
         The trace directory cannot be written.
     """

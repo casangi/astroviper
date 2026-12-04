@@ -7,8 +7,25 @@ the fast CPU kernels (``astroviper._kernels.fast``). Layout::
     gpu/_runtime.py     CuPy, the device, its free memory, the NVRTC modules
     gpu/hogbom.py       hogbom=gpu: clean_cube, clean_cube_many_threads
     gpu/fft.py          fft=gpu: ifft_uv_to_lm, fft_lm_to_uv (CuPy's cuFFT)
+    gpu/aspclean.py     asp=gpu: clean, clean_cube (Hogbom runs on the device,
+                        driven by _aspclean_dev_ext through the CUDA driver)
+    gpu/grid.py         grid=gpu: anti_alias_grid, anti_alias_grid_uv_sampling,
+                        anti_alias_degrid (cuda/grid_exact.cu, bit for bit)
+    gpu/dft.py          dft=gpu: dft_predict (the exact direct sum on the device,
+                        dft=fast's bytes; dft=fast runs the calls it routes)
+    gpu/_dft_s.py       dft=gpu's route gpu_s: dft=fast's path S on the device,
+                        its bytes (cuda/dft_separable.cu; private)
+    gpu/weights.py      weights=gpu: grid_imaging_weights, degrid_imaging_weights
+                        (cuda/weights_exact.cu, bit for bit)
+    gpu/dft_image.py    dft_image=gpu: dft_image, dft_image_uv_sampling (the
+                        exact DFT imaging on the device, the fast imager's
+                        engine IR bytes; needs that imager, whose engine IR
+                        runs the calls it routes)
     gpu/prewarm.py      python -m astroviper._kernels.gpu.prewarm
     gpu/cuda/*.cu       the kernel sources: package data, compiled at first use
+    gpu/cuda/*.cuh      a prelude put before a source: exact_fp.cuh, the exact
+                        IEEE helpers, and dft_phasor.cuh, the DFT's cos/sin of
+                        turns (Device.module(..., prelude=...))
 
 Importing this package imports neither CuPy nor any CUDA library: CuPy is
 imported at the first call that runs on the GPU (``_runtime.require_device``),

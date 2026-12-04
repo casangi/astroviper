@@ -94,67 +94,113 @@ _ASP_CUBE = {"asp": ("clean_cube",)}
 _HOGBOM_CUBE = {"hogbom": ("clean_cube",)}
 _HOGBOM_BOTH = {"hogbom": ("clean_cube", "clean_cube_many_threads")}
 _FFT = {"fft": ("ifft_uv_to_lm", "fft_lm_to_uv")}
+_GRID = {
+    "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid")
+}
+_GRID_UV = {"grid": ("anti_alias_grid_uv_sampling",)}
+_GRID_DEGRID = {"grid": ("anti_alias_degrid",)}
+_WEIGHTS = {"weights": ("grid_imaging_weights", "degrid_imaging_weights")}
+_DFT_IMAGE = {"dft_image": ("dft_image", "dft_image_uv_sampling")}
+_DFT_IMAGE_UV = {"dft_image": ("dft_image_uv_sampling",)}
 
 #: ``{test file: {kernel: entries}}``: the files whose calls (in process or in
 #: Dask workers) execute these hooked entries, measured on the sharded
 #: ``tests/unit`` run with every kernel switched to ``ref`` (and the component
 #: file that the DFT's verification switches; for ``fft``, the files that test
-#: the FFT module and feather, measured under ``fft=gpu``). A switched session
+#: the FFT module and feather, measured under ``fft=gpu``; for ``grid`` and
+#: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
+#: 3c2b3ec0; for ``dft_image``, the sharded run with ``dft_image=fast`` and a run
+#: of the two component files that image by the DFT). A switched session
 #: fails when a collected file listed here executes none of the selected
 #: implementation of one of its entries for an explicitly selected kernel (or,
 #: for the files of ``DECLINED_BY_DESIGN``, reaches none). Other files are
 #: counted and printed, not required.
 MANIFEST = {
-    f"{_DA}/imaging/test_continuum.py": _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_continuum_cube_agreement.py": _ASP_CUBE | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_continuum_dft.py": _DFT | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_continuum_gridding_kernel.py": _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_continuum_polarization.py": _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_config_preflight.py": {
+        "grid": ("anti_alias_grid", "anti_alias_grid_uv_sampling")
+    }
+    | _WEIGHTS,
+    f"{_DA}/imaging/test_continuum.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
+    f"{_DA}/imaging/test_continuum_cube_agreement.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_continuum_dft.py": _DFT | _DFT_IMAGE | _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_continuum_gridding_kernel.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_continuum_polarization.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
+    f"{_DA}/imaging/test_early_imaging_capabilities.py": _GRID,
     f"{_DA}/imaging/test_feather.py": _FFT,
-    f"{_DA}/imaging/test_image_cube_cycle_control_record.py": _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field.py": _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field_delphi.py": _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field_dft.py": _DFT | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field_report.py": _HOGBOM_CUBE,
-    f"{_DA}/simulation/test_simulate_processing_set.py": _DFT,
+    f"{_DA}/imaging/test_image_cube_cycle_control_record.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_image_cube_single_field.py": _GRID | _HOGBOM_CUBE | _WEIGHTS,
+    f"{_DA}/imaging/test_image_cube_single_field_delphi.py": _GRID
+    | _HOGBOM_CUBE
+    | _WEIGHTS,
+    f"{_DA}/imaging/test_image_cube_single_field_dft.py": _DFT
+    | _DFT_IMAGE
+    | _GRID
+    | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_image_cube_single_field_report.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/test_point_spread_function_cube_single_field.py": _DFT_IMAGE_UV
+    | _GRID_UV,
+    f"{_DA}/imaging/test_restoring_beam.py": _GRID,
+    f"{_DA}/simulation/test_simulate_processing_set.py": _DFT | _GRID_UV,
     f"{_NT}/imaging/test_continuum.py": _ASP_CUBE,
-    f"{_NT}/imaging/test_node_task_science.py": _HOGBOM_CUBE,
-    f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _DFT,
+    f"{_NT}/imaging/test_node_task_science.py": _GRID | _HOGBOM_CUBE,
+    f"{_NT}/imaging/test_point_spread_function_cube_single_field.py": _GRID_UV,
+    f"{_PF}/imaging/config_check/test_spatial_hessian.py": _GRID_UV,
+    f"{_PF}/imaging/gridders/test_anti_alias_degrid_cpp.py": _GRID_DEGRID,
+    f"{_PF}/imaging/gridders/test_anti_alias_grid_cpp.py": {
+        "grid": ("anti_alias_grid", "anti_alias_degrid")
+    },
+    f"{_PF}/imaging/gridders/test_anti_alias_grid_uv_sampling_cpp.py": _GRID_UV,
+    f"{_PF}/imaging/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
+    f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _DFT | _DFT_IMAGE,
     f"{_PF}/imaging/test_aspclean.py": {"asp": ("clean", "clean_cube")},
-    f"{_PF}/imaging/test_continuum_dft.py": _DFT,
+    f"{_PF}/imaging/test_continuum.py": {"grid": ("anti_alias_grid",)},
+    f"{_PF}/imaging/test_continuum_dft.py": _DFT | _DFT_IMAGE,
     f"{_PF}/imaging/test_continuum_variants.py": _ASP_CUBE | _HOGBOM_CUBE,
     f"{_PF}/imaging/test_deconvolution.py": _ASP_CUBE | _HOGBOM_BOTH,
-    f"{_PF}/imaging/test_direct_fourier_transform.py": _DFT,
-    f"{_PF}/imaging/test_exact_psf_subtraction.py": _HOGBOM_BOTH,
+    f"{_PF}/imaging/test_degrid_visibility_grid.py": _GRID_DEGRID,
+    f"{_PF}/imaging/test_direct_fourier_transform.py": _DFT | _DFT_IMAGE | _GRID,
+    f"{_PF}/imaging/test_exact_psf_subtraction.py": _GRID | _HOGBOM_BOTH | _WEIGHTS,
     f"{_PF}/imaging/test_feather.py": _FFT,
     f"{_PF}/imaging/test_fft_ifft.py": _FFT,
     f"{_PF}/imaging/test_fft_plane_dimensions.py": _FFT,
+    f"{_PF}/imaging/test_get_visibility_grid.py": _GRID_DEGRID,
     f"{_PF}/imaging/test_hogbom_clean.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/test_hogbom_many_threads.py": _HOGBOM_BOTH,
     f"{_PF}/imaging/test_hogbom_stop_tests.py": _HOGBOM_BOTH,
+    f"{_PF}/imaging/test_imaging_weights.py": _WEIGHTS,
     f"{_PF}/imaging/test_iteration_history.py": _ASP_CUBE | _HOGBOM_BOTH,
-    f"{_PF}/imaging/test_max_cycles_auto.py": _ASP_CUBE | _HOGBOM_CUBE,
-    f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT,
-    "tests/component/test_single_channel_imaging_consistency.py": _DFT | _HOGBOM_CUBE,
+    f"{_PF}/imaging/test_max_cycles_auto.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
+    f"{_PF}/imaging/test_residual_update.py": _GRID,
+    f"{_PF}/imaging/test_weighting_frequency_policy.py": _WEIGHTS,
+    f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
+    f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT | _GRID_DEGRID,
+    f"{_PF}/test_serialized_buffers.py": _GRID | _WEIGHTS,
+    "tests/component/test_extended_source_simulated.py": _DFT | _DFT_IMAGE,
+    "tests/component/test_single_channel_imaging_consistency.py": _DFT
+    | _DFT_IMAGE
+    | _HOGBOM_CUBE,
 }
 
-_W_TERM = "its calls have w != 0, declined until path B (WP6)"
+_HISTORY = (
+    "its asp calls record the iteration history (record_iteration_history=True), "
+    "which asp=gpu routes to asp=fast by design: an exact sum of squares at every "
+    "iteration (asp-gpu DESIGN §9; measured under asp=gpu, L5 step 4)"
+)
 
 #: ``{(kernel, impl): {test file: reason}}``: files of ``MANIFEST`` whose calls
-#: all decline that implementation by design (measured under ``dft=fast``):
+#: all decline that implementation by design (measured under that selection;
+#: ``asp=gpu``: its calls that run no device step are routed to ``asp=fast``):
 #: their calls are parity evidence, so instead of an executed call they need
 #: one call of the implementation that did not raise (on any path, declined
 #: included), which shows that their calls go through the hook. The others
-#: must execute it.
+#: must execute it. ``dft=fast`` has none: the four files whose w != 0 calls
+#: declined it execute them on path B.
 DECLINED_BY_DESIGN = {
-    ("dft", "fast"): {
-        f"{_DA}/imaging/test_continuum_dft.py": _W_TERM + " (simulated with w)",
-        f"{_DA}/imaging/test_image_cube_single_field_dft.py": _W_TERM
-        + " (simulated with w)",
-        f"{_DA}/simulation/test_simulate_processing_set.py": _W_TERM
-        + " (the simulator's default w_term=True)",
-        f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _W_TERM
-        + " (w_term='large')",
+    ("asp", "gpu"): {
+        f"{_PF}/imaging/test_iteration_history.py": _HISTORY,
+        f"{_PF}/imaging/test_max_cycles_auto.py": _HISTORY,
     },
 }
 
@@ -166,21 +212,33 @@ PARAMETER_PATH_REQUIRED = (f"{_DA}/", "tests/component/")
 
 _IMAGING = "astroviper.processing_functions.imaging"
 
-#: ``{module: (kernel, entries)}``: the modules whose reference entries
+#: ``{module: ((kernel, entries), ...)}``: the modules whose reference entries
 #: ``--kernels-path=shims`` rebinds, which are the shims of the kernels'
 #: reference extensions and the FFT module, whose entries are its own
 #: functions (``astroviper._kernels._switch``'s ``_REGISTRY``,
-#: ``_PYTHON_REFERENCE`` and ``_ENTRIES``).
+#: ``_PYTHON_REFERENCE`` and ``_ENTRIES``), with the kernels whose entries each
+#: one holds: the dft shim holds those of ``dft`` and ``dft_image``, whose
+#: references share its extension.
 SHIMS = {
-    f"{_IMAGING}.gridders.direct_fourier_transform_cpp": ("dft", ("dft_predict",)),
-    f"{_IMAGING}.deconvolvers.hogbom": (
-        "hogbom",
-        ("clean_cube", "clean_cube_many_threads"),
+    f"{_IMAGING}.gridders.direct_fourier_transform_cpp": (
+        ("dft", ("dft_predict",)),
+        ("dft_image", ("dft_image", "dft_image_uv_sampling")),
     ),
-    f"{_IMAGING}.deconvolvers.aspclean": ("asp", ("clean", "clean_cube")),
+    f"{_IMAGING}.deconvolvers.hogbom": (
+        ("hogbom", ("clean_cube", "clean_cube_many_threads")),
+    ),
+    f"{_IMAGING}.deconvolvers.aspclean": (("asp", ("clean", "clean_cube")),),
     f"{_IMAGING}.fft_normalize_anti_alias_gridder": (
-        "fft",
-        ("ifft_uv_to_lm", "fft_lm_to_uv"),
+        ("fft", ("ifft_uv_to_lm", "fft_lm_to_uv")),
+    ),
+    f"{_IMAGING}.gridders.anti_alias_grid_cpp": (
+        (
+            "grid",
+            ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
+        ),
+    ),
+    f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp": (
+        ("weights", ("grid_imaging_weights", "degrid_imaging_weights")),
     ),
 }
 
@@ -283,15 +341,33 @@ def _records(trace_dir, since):
 
 #: The paths that execute an implementation which reports its path per call
 #: (``astroviper._kernels._switch.report_path``); any other implementation
-#: executes on the path named after it. A ``dft=fast`` call that ``declined``
-#: ran the reference behind the fast entry's checks: parity evidence, not an
-#: execution of the fast kernel (path B joins ``"S"`` here when it lands). A
-#: ``hogbom=gpu`` or ``fft=gpu`` call that was ``routed`` or ``declined`` ran
-#: on the CPU.
+#: executes on the path named after it. A ``dft=fast`` call executes it on
+#: path ``"S"`` or ``"B"``; one that ``declined`` ran the reference behind the
+#: fast entry's checks: parity evidence, not an execution of the fast kernel.
+#: A ``hogbom=gpu``, ``fft=gpu``, ``asp=gpu``, ``grid=gpu``, ``dft=gpu`` or
+#: ``weights=gpu`` call that was ``routed`` or ``declined`` ran on the CPU (an
+#: ``asp=gpu`` call is ``"gpu"`` only when a plane ran device steps, INTEGRATION
+#: P5; a ``grid=gpu`` degrid whose later rows the CPU ran is still ``"gpu"``; a
+#: ``dft=gpu`` call executes it on the device, path ``"gpu"`` or ``"gpu_s"``, and
+#: one on ``"B"`` was run by ``dft=fast``, with a plane on another engine than R;
+#: L4b's G7, M: gpu_s in 6 of the 8 MANIFEST DFT files). ``grid=ref1`` reports no
+#: path: each of its calls executes it, on path ``"ref1"``. A ``dft_image=fast``
+#: call executes it on path ``"I"`` (engine IR) or ``"X"`` (engine XA, where the
+#: grid folds; L9b's G7, M: 7 MANIFEST entries ran on "X" only); one that
+#: ``declined`` ran the reference. A ``dft_image=gpu`` call executes it on the
+#: device, path ``"gpu"``; a ``routed`` one ran the fast imager's engine IR on
+#: the CPU (or the reference), a ``declined`` one the reference (R2i's G7, M:
+#: "gpu" for every entry of the 8 MANIFEST imager files).
 EXECUTED_PATHS = {
-    ("dft", "fast"): ("S",),
+    ("dft", "fast"): ("S", "B"),
     ("hogbom", "gpu"): ("gpu",),
     ("fft", "gpu"): ("gpu",),
+    ("asp", "gpu"): ("gpu",),
+    ("grid", "gpu"): ("gpu",),
+    ("dft", "gpu"): ("gpu", "gpu_s"),
+    ("dft_image", "fast"): ("I", "X"),
+    ("weights", "gpu"): ("gpu",),
+    ("dft_image", "gpu"): ("gpu",),
 }
 
 
@@ -396,8 +472,8 @@ def _set(module, name, value):
 
 def _rebind(module, value):
     """Rebind the entries of ``module``, a module of ``SHIMS``, to wrappers that
-    run ``value``. An invalid value rebinds nothing: the session refuses it
-    after collection."""
+    run ``value``, those of each kernel that it holds. An invalid value rebinds
+    nothing: the session refuses it after collection."""
     from astroviper._kernels import parse_kernels
     from astroviper._kernels._switch import wrap
 
@@ -405,15 +481,15 @@ def _rebind(module, value):
         parse_kernels(value)
     except (TypeError, ValueError):
         return
-    kernel, entries = SHIMS[module.__name__]
-    for entry in entries:
-        original = getattr(module, entry)
-        if original in _made:
-            continue
-        wrapper = wrap(value, kernel, original)
-        _made.add(wrapper)
-        _originals[id(original)] = (original, wrapper)
-        _set(module, entry, wrapper)
+    for kernel, entries in SHIMS[module.__name__]:
+        for entry in entries:
+            original = getattr(module, entry)
+            if original in _made:
+                continue
+            wrapper = wrap(value, kernel, original)
+            _made.add(wrapper)
+            _originals[id(original)] = (original, wrapper)
+            _set(module, entry, wrapper)
 
 
 class _Loader:

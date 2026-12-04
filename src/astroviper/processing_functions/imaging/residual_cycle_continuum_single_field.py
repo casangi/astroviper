@@ -204,20 +204,29 @@ def residual_cycle_continuum_single_field(
         gridders' that sum times the kernel's stencil sums.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
-        the Hogbom and Asp model updates (``hogbom``, ``asp``) and the uv <->
-        lm FFTs (``fft``); not the gridding convolution kernel. ``None``
-        (default) calls the reference kernels, as without this parameter. A
-        string selects implementations: an optional leading ``<impl>`` for
-        every kernel that has it, then ``<kernel>=<impl>`` tokens, such as
-        ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named stay ``"ref"``.
-        ``fast`` and ``gpu`` give the reference's results bit for bit except
-        ``dft=fast`` and ``fft=gpu``, which agree to rounding. A dict holds the
-        string under ``"selection"`` with the options ``"gpu_min_size"`` (the
-        size below which a ``gpu`` call runs on the CPU),
-        ``"gpu_memory_limit"`` (bytes, or a percentage such as ``"50%"``, of
-        the device memory; a ``gpu`` call that does not fit in it or in the
-        free device memory runs on the CPU) and ``"trace"`` (a directory for
-        one JSON line per kernel call); see :mod:`astroviper._kernels`.
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -339,6 +348,7 @@ def residual_cycle_continuum_single_field(
                     processing_function_threads=processing_function_threads,
                     fft_padding=image_params["fft_padding"],
                     input_checked=True,
+                    kernels=kernels,
                 )
 
             T_degrid += time.time() - degrid_start
@@ -406,6 +416,7 @@ def residual_cycle_continuum_single_field(
                 image_data_group_in_name=(image_data_group_in_name),
                 processing_function_threads=(processing_function_threads),
                 fft_padding=image_params["fft_padding"],
+                kernels=kernels,
             )
             # MVC prepares its channel-dependent UV model locally immediately
             # before degridding, so report both prediction steps together.
@@ -448,6 +459,7 @@ def residual_cycle_continuum_single_field(
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
             input_checked=True,
         )
 
@@ -471,6 +483,7 @@ def residual_cycle_continuum_single_field(
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             input_checked=True,
+            kernels=kernels,
         )
 
     elif continuum_mode == "mvc":
@@ -491,6 +504,7 @@ def residual_cycle_continuum_single_field(
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             input_checked=True,
+            kernels=kernels,
         )
 
         if not is_first_cycle and visibility_memory_mode != "recompute":
@@ -547,6 +561,8 @@ def make_visibility_model_continuum_single_field(
     processing_function_threads=1,
     fft_padding=1.2,
     input_checked=False,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Predict channel-dependent model visibilities from a Fourier Taylor model.
 
@@ -607,6 +623,9 @@ def make_visibility_model_continuum_single_field(
     fft_padding : float, optional
         FFT padding factor used to interpret the continuum UV-grid geometry.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Whether an upper layer has validated this unchanged configuration.
         Direct calls default to False.
@@ -794,6 +813,7 @@ def make_visibility_model_continuum_single_field(
                 description=(
                     "Continuum Taylor model sampled with the standard degridder."
                 ),
+                kernels=kernels,
             )
 
             predicted_model = ms_xdt[output_visibility_name].values
