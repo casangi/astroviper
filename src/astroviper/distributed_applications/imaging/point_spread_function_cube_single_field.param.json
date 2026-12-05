@@ -18,6 +18,7 @@
         "psf_fitting_method": { "type": "string", "allowed": ["astroviper", "casa"] },
         "n_mapping_parallelism": { "type": ["dict"], "nullable": true },
         "thread_info": { "type": ["dict"], "nullable": true },
+        "kernels": { "type": ["str", "dict"], "nullable": true },
         "processing_function_threads": { "type": ["int"] },
         "overwrite": { "type": "boolean" },
         "compute_backend": { "type": ["str"], "allowed": ["dask", "mpi"] },

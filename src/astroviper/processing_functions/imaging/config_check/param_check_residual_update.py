@@ -63,6 +63,16 @@ def check_residual_update(config, *, mode, require_complete=False):
 
         check_fft_backend(config["fft_backend"])
 
+    # --- Kernel implementations ---
+    # Fail before any data is read if a selected implementation is not built
+    # or cannot run here; None selects the reference kernels and imports nothing.
+    if config.get("kernels") is not None:
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
+
+        check_kernels(config["kernels"])
+
     # --- Implemented gridder ---
     # The single-field nodes implement anti-alias gridding only; no fallback.
     if "gridder" in config and config["gridder"] != "anti_alias":

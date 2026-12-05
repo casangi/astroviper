@@ -209,6 +209,8 @@ def add_visibility_grid_single_field(
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Grid correlated visibilities for a single-field observation into an image dataset.
 
@@ -273,6 +275,9 @@ def add_visibility_grid_single_field(
         Padding factor applied to the image size when computing the UV-grid
         dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
         Values greater than ``1.0`` reduce aliasing from the FFT.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -391,6 +396,12 @@ def add_visibility_grid_single_field(
     from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
         anti_alias_grid,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_grid = resolve(kernels, "grid", "anti_alias_grid")
+
     from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
         as_gridding_kernel,
     )

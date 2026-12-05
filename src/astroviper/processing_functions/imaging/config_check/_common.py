@@ -267,3 +267,34 @@ def check_fft_backend(backend):
     return import_module(
         "scipy.fft" if backend == "scipy" else "pyfftw.interfaces.scipy_fft"
     )
+
+
+def check_kernels(kernels):
+    """Require a kernel selection whose implementations can run here.
+
+    Parameters
+    ----------
+    kernels : str, dict or None
+        Kernel implementations, as the distributed applications take them.
+        ``None`` returns at once and imports nothing.
+
+    Raises
+    ------
+    TypeError, ValueError
+        A malformed value (the message names ``kernels``).
+    ImportError
+        A selected implementation is not built (or, for ``asp=gpu``, its host
+        module ``_aspclean_dev_ext``).
+    RuntimeError
+        A selected ``gpu`` implementation cannot find CuPy, NVRTC, the CUDA headers
+        or cuFFT, or, for ``dft_image=gpu``, the fast imager built in this
+        build's small-angle mode (no device is touched).
+    OSError
+        The ``trace`` directory cannot be written (it is made when it is
+        missing, as the first trace line would make it).
+    """
+    if kernels is None:
+        return
+    from astroviper._kernels import check
+
+    check(kernels)

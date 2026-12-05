@@ -18,3 +18,12 @@ jobs:
     with:
       license-exceptions: |
         scanpydoc: GPL-3.0-or-later; docs build only, not imported by astroviper
+        cuda-toolkit: unknown (no licence in its PyPI metadata); optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-cublas: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-cuda-nvrtc: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-cuda-runtime: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-cufft: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-curand: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-cusolver: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-cusparse: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
+        nvidia-nvjitlink: LicenseRef-NVIDIA-Proprietary; optional [gpu] extra (cupy-cuda13x[ctk]); CUDA runtime libraries installed by pip on Linux x86-64, not shipped or imported by astroviper's default path
