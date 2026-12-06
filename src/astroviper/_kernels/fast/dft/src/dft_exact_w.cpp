@@ -97,7 +97,7 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
     // the reference resolves it, against the most work of a plane (its items, or for its
     // packing its kept rows (R) or tile rows (O)), as path S does. A call of fewer rows than
     // threads can so have more workers than the reference starts (one per row at most), but
-    // never more than processing_function_threads (for <= 0, the hardware concurrency). Engine
+    // never more than processing_function_threads (one for a count below 1). Engine
     // O's items are sized per plane for the threads requested (orbit_item_samples), which selects
     // no bit.
     bool any_o = false;

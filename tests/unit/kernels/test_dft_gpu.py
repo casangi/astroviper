@@ -960,8 +960,7 @@ def test_the_thread_count_changes_no_route(name, threads, reports, recorder):
     _check_bytes(route, outcome, make)
     if route == ON_GPU:
         call, plan = recorder[-1][:2]
-        cores = os.cpu_count() or 1
-        want = {1: 1, 3: 3, 0: cores, -1: cores}[int(threads)]
+        want = {1: 1, 3: 3, 0: 1, -1: 1}[int(threads)]
         assert call.threads == int(threads)
         assert plan.threads == min(want, plan.used_rows)
 
@@ -3802,7 +3801,7 @@ def test_reclaim_frees_the_kept_pinned_buffers(device, reports, monkeypatch):
 
 # ---------------------------------------------------------------------------------------------- 50. D-M28
 #: L4's G9 extra at dbc5f899 (M, ``l4/conv/g9_dbc5f899/extra.json``), one plane each, of the kind (1, real): the
-#: Cygnus true-w call (70,140 rows x 5,309,352 kept pixels, at threads 0 = the 24 logical CPUs of 12 cores) and the HL
+#: Cygnus true-w call (70,140 rows x 5,309,352 kept pixels, on the 24 logical CPUs of 12 cores) and the HL
 #: Tau task (12,250 rows x 4,194,304 kept pixels, 2 threads); engine R's measured rate at 24 threads, 6.9 G kept
 #: terms/s, and the GPU's measured factor, 0.9.
 D_M28_CALLS = {"cygnus_24": (70140, 5309352, 24), "hltau_2": (12250, 4194304, 2)}
@@ -3840,7 +3839,7 @@ def _stub_share(device, rows, threads, terms):
 def test_a_24_thread_call_leaves_a_2_thread_call_its_share(
     monkeypatch, calibration, cores
 ):
-    """D-M28 (L4's G9 extra): after two "auto" Cygnus calls at threads 0 (24
+    """D-M28 (L4's G9 extra): after two "auto" Cygnus calls at 24 threads (24
     logical CPUs) whose CPU shares ran at engine R's measured 6.9 G kept
     terms/s, the 2-thread HL Tau task of the same kind went GPU-alone
     (``"fraction"``: the 24-thread CPU factor 0.383 on 2 threads' estimate,

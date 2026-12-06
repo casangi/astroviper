@@ -515,11 +515,11 @@ class _Call:
 
     @property
     def threads(self):
-        """The call's thread count; T <= 0 (the reference's
-        ``hardware_concurrency()``) counts as :func:`_cpus`."""
+        """The call's thread count; T below 1 counts as one, as in the
+        reference."""
         value = self.values["processing_function_threads"]
         threads = int(value) if isinstance(value, bool) else int(_index(value))
-        return threads if threads > 0 else _cpus()
+        return max(threads, 1)
 
     @functools.cached_property
     def geometry(self):

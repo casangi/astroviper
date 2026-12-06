@@ -165,9 +165,8 @@ constexpr i64 kRecordBytes = 32;
 i64 block_length(i64 n);
 
 // The thread count of a call: the requested processing_function_threads
-// (<= 0: std::thread::hardware_concurrency, at least 1), at most the CPUs of
-// the process's affinity mask and, with work_cap, at most one thread per
-// 2^15 samples (at least 1).
+// (below 1: one), at most the CPUs of the process's affinity mask and, with
+// work_cap, at most one thread per 2^15 samples (at least 1).
 int thread_count(int requested, i64 n, bool work_cap);
 
 // The u rows of a histogram bin, max(1, ceil(T * m_u / 65,536)).

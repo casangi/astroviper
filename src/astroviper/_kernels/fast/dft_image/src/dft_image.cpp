@@ -694,9 +694,9 @@ i64 column_vectors(const Knobs& knobs, i64 workers, i64 planes, i64 n_l, i64 ban
 // bit depends on the workers (C-I6).
 constexpr double kTermsPerWorker = 131072.0;  // 2^17
 
-// The workers of a call (FD 4.1): the threads it asks for (<= 0: the
-// hardware concurrency), at most one per kTermsPerWorker terms (at least
-// one); column_vectors and resolve_threads(., units) take them.
+// The workers of a call (FD 4.1): the threads it asks for (below 1: one), at
+// most one per kTermsPerWorker terms (at least one); column_vectors and
+// resolve_threads(., units) take them.
 i64 call_workers(int threads, i64 n_samples, i64 part_pixels) {
     const i64 asked = dft_fast::resolve_threads(threads, std::numeric_limits<i64>::max());
     const double by_work = std::ceil(static_cast<double>(n_samples) *

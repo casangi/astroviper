@@ -635,10 +635,7 @@ match them in any new kernel:
    reads, which read up to the count of arrays at once, each with its own pool of up
    to `_READ_CONCURRENCY` threads (`utils/chunk_io/zarr_chunks.py`). Concurrent
    writes to shared grid cells use lock-free `std::atomic_ref<double>` adds (C++20) —
-   `complex<double>` is added as two `double` lanes. The alternative kernels of
-   `_kernels/` are outside the rule for a count below 1: the fast `grid`, `weights`,
-   `dft` and `dft_image` kernels and the CPU parts of `dft=gpu` and `dft_image=gpu`
-   then run one thread per CPU.
+   `complex<double>` is added as two `double` lanes.
 
 ---
 
@@ -683,8 +680,9 @@ When applicable multiple instances of map-reduce can be done in a single distrib
   warning with one application. List a new extension module there, and a new binding that
   takes the count, with a run that reaches it.
   `tests/unit/processing_functions/test_kernel_thread_counts.py` fails on a kernel source
-  under `processing_functions/`, other than the vendored pocketfft, that names
-  `hardware_concurrency`.
+  under `processing_functions/` or `_kernels/`, other than the vendored pocketfft, that
+  names `hardware_concurrency` outside the alternative kernels' `available_cpus()`, their
+  cap of a count at the process's CPUs.
 
 ### Why this design (do not regress it)
 GraphVIPER deliberately **loads data inside compute nodes** rather than as

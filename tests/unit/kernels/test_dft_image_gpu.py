@@ -1877,13 +1877,13 @@ def test_irs_rates_are_the_fast_imagers_where_it_has_them(rates, want):
 
 #: (T, the threads of IR's estimate) in a process whose CPU affinity set has 4
 #: of the machine's 24 logical CPUs (a Dask worker's or a container's set).
-AFFINITY_THREADS = ((1, 1), (2, 2), (4, 4), (6, 4), (24, 4), (0, 4), (-1, 4))
+AFFINITY_THREADS = ((1, 1), (2, 2), (4, 4), (6, 4), (24, 4), (0, 1), (-1, 1))
 
 
 @pytest.mark.parametrize("threads, used", AFFINITY_THREADS)
 def test_the_estimates_take_irs_rates_at_the_calls_threads(monkeypatch, threads, used):
     """IR's one-thread rates times min(T, the process's logical CPUs), its CPU
-    affinity set (T <= 0: all of them), not ``os.cpu_count()`` (review round
+    affinity set (T below 1: one), not ``os.cpu_count()`` (review round
     2, R2)."""
     monkeypatch.setattr(
         os, "sched_getaffinity", lambda pid: {0, 5, 6, 11}, raising=False

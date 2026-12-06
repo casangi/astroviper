@@ -110,9 +110,9 @@ it, so that the arrays that Dask hands its workers at arbitrary offsets run
 without copies.
 
 Threads. An accepted call runs on T threads, T the least of
-``processing_function_threads`` (1 when it is not given; 0 or less means the
-hardware concurrency), the CPUs of the process's affinity mask, and one
-thread per 2**15 samples (at least one), so that small calls run on one. The
+``processing_function_threads`` (1 when it is not given or below 1), the CPUs
+of the process's affinity mask, and one thread per 2**15 samples (at least
+one), so that small calls run on one. The
 caller's thread is one of them; the others are started for the call, in the
 caller's floating-point control state, and joined before it returns. They
 wait for each other (twice per block of the gridder, and once after their

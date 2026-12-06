@@ -199,8 +199,9 @@ def test_teams_blocks_and_bands_are_the_reference(name, build, bands, threads, b
             **case.kwargs,
         )
     assert (path, stats["reason"]) == ("fast", None)
-    if _works(case) and "threads" not in name:
-        assert stats["threads"] == min(threads, _cpus())
+    if _works(case):
+        given = int(case.kwargs["processing_function_threads"])
+        assert stats["threads"] == min(max(given, 1), _cpus())
     assert wc.same_bytes(case.snapshot(), oracle) == []
 
 

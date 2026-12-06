@@ -805,11 +805,7 @@ i64 block_length(i64 n, int support, i64 n_pol) {
 }
 
 int thread_count(int requested, i64 n, i64 n_pol, int support, bool work_cap) {
-    i64 threads = requested;
-    if (threads <= 0) {  // grid.cpp:205-209
-        const unsigned hardware = std::thread::hardware_concurrency();
-        threads = hardware > 0 ? static_cast<i64>(hardware) : 1;
-    }
+    i64 threads = requested < 1 ? 1 : requested;  // as parallel_for.hpp's thread_count
     threads = min64(threads, available_cpus());
     if (work_cap) {  // n * n_pol <= INT_MAX (the binding's rule 4), support <= 128
         const i64 updates = n * n_pol * support * support;

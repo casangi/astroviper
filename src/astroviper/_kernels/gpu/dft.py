@@ -822,7 +822,7 @@ class _Plan(NamedTuple):
     total: int  # samples of the call: used rows x n_vis_chan
     terms: int  # total x n_l n_m
     planes: tuple  # the planes with samples, in order
-    threads: int  # the threads (<= 0: the cores), at most the used rows
+    threads: int  # the threads (below 1: one), at most the used rows
 
 
 class _Chains(NamedTuple):
@@ -846,7 +846,7 @@ def _plan(call):
     samples = tuple(r * c for r, c in zip(rows, channels, strict=True))
     used_rows = int(np.count_nonzero(used))
     total = used_rows * call.vis.shape[2]
-    threads = call.threads if call.threads > 0 else (os.cpu_count() or 1)
+    threads = max(call.threads, 1)
     return _Plan(
         used,
         used_rows,
