@@ -89,11 +89,18 @@ class GridderDirectFourierTransform(Gridder):
         ms_data_group_in_name,
         fft_padding,
         processing_function_threads,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid` with the C++ ``dft_image``."""
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
             dft_image,
         )
+
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            dft_image = resolve(kernels, "dft_image", "dft_image")
 
         GridderDirectFourierTransform._call_kernel(
             dft_image,
@@ -120,11 +127,20 @@ class GridderDirectFourierTransform(Gridder):
         ms_data_group_in_name,
         fft_padding,
         processing_function_threads,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid_uv_sampling` with the C++ ``dft_image_uv_sampling``."""
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
             dft_image_uv_sampling,
         )
+
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            dft_image_uv_sampling = resolve(
+                kernels, "dft_image", "dft_image_uv_sampling"
+            )
 
         GridderDirectFourierTransform._call_kernel(
             dft_image_uv_sampling,
@@ -208,6 +224,8 @@ class GridderDirectFourierTransform(Gridder):
         fft_padding,
         processing_function_threads,
         description,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.degrid` with the C++ ``dft_predict``.
 
@@ -225,6 +243,10 @@ class GridderDirectFourierTransform(Gridder):
         )
         from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            dft_predict = resolve(kernels, "dft", "dft_predict")
         if ms_data_group_out_modified is None:
             ms_data_group_out_modified = {"correlated_data": "VISIBILITY_MODEL"}
         ms_data_group_in, ms_data_group_out = create_data_groups_in_and_out(
@@ -271,6 +293,8 @@ class GridderDirectFourierTransform(Gridder):
         processing_function_threads,
         fft_backend,
         complex_dtype,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.uv_to_image` by :func:`~astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform.normalize_dft_image`.
 
@@ -306,6 +330,8 @@ class GridderDirectFourierTransform(Gridder):
         data_variables_to_process,
         complex_dtype,
         new_polarization_basis,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.image_to_uv` without a transform: :meth:`degrid` reads the images.
 

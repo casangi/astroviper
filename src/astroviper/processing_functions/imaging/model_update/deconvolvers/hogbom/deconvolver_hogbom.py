@@ -21,6 +21,7 @@ class DeconvolverHogbom(Deconvolver):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        kernels: str | dict | None = None,
         input_checked=False,
     ):
         """:meth:`Deconvolver.deconvolve` by :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.hogbom_clean`."""
@@ -33,6 +34,7 @@ class DeconvolverHogbom(Deconvolver):
             deconvolve_params=deconvolve_params,
             processing_function_threads=processing_function_threads,
             mask_cube=mask_cube,
+            kernels=kernels,
             input_checked=input_checked,
         )
 

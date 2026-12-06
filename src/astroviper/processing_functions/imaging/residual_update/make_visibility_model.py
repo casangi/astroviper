@@ -9,6 +9,8 @@ def make_visibility_model_single_field(
     processing_function_threads=1,
     fft_padding=1.2,
     gridder="anti_alias",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Degrid the model image into model visibilities for every measurement set.
 
@@ -55,6 +57,9 @@ def make_visibility_model_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
         which uses neither ``gcf_xds`` nor ``fft_padding``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
         get_visibility_grid_single_field,
@@ -78,6 +83,7 @@ def make_visibility_model_single_field(
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             gridder=gridder,
+            kernels=kernels,
         )
 
 
@@ -95,6 +101,8 @@ def make_visibility_model_continuum_single_field(
     fft_padding=1.2,
     input_checked=False,
     gridder="anti_alias",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Predict channel-dependent model visibilities from a Fourier Taylor model.
 
@@ -167,6 +175,9 @@ def make_visibility_model_continuum_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` (the default) or ``"direct_fourier_transform"``,
         which uses neither ``gcf_xds`` nor ``fft_padding``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -382,6 +393,7 @@ def make_visibility_model_continuum_single_field(
                 description=(
                     "Continuum Taylor model sampled with the standard degridder."
                 ),
+                kernels=kernels,
             )
 
             predicted_model = ms_xdt[output_visibility_name].values

@@ -37,7 +37,7 @@ def feather(input_params, graph_mode=True):
         set by the driver: ``input_data_store`` (``{"sd": path, "int": path}``),
         ``image_store``, ``image_data_variables_keep`` (``["sky"]``),
         ``sdfactor``, ``axes``, ``selection``, ``fft_backend``,
-        ``processing_function_threads``, ``io_engine``,
+        ``processing_function_threads``, ``io_engine``, ``kernels``,
         ``output_image_format`` and ``input_checked`` (``True`` skips the
         configuration checks the driver made).
     graph_mode : bool, optional
@@ -103,6 +103,7 @@ def feather(input_params, graph_mode=True):
         axes=input_params["axes"],
         fft_backend=fft_backend,
         processing_function_threads=input_params.get("processing_function_threads", 1),
+        kernels=input_params.get("kernels"),
         input_checked=True,
     )
     T_feather = time.time() - start

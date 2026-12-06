@@ -46,6 +46,8 @@ def ifft_norm_img_xds(
     fft_backend="pyfftw",
     complex_dtype=np.complex128,
     gcf_xds=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Normalize and inverse-Fourier-transform gridded UV data to sky images.
 
@@ -135,6 +137,9 @@ def ifft_norm_img_xds(
         or
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
         for a bare kernel table). Required: there is no default kernel.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -161,6 +166,16 @@ def ifft_norm_img_xds(
     copy, ≈ 1.15 GB for a 12 000 × 12 000 complex128 grid.
     """
     _require_gridding_kernel(gcf_xds, "ifft_norm_img_xds")
+    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+        ifft_uv_to_lm,
+        remove_padding,
+    )
+
+    uv_to_lm = ifft_uv_to_lm
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {
             "sky": "SKY_RESIDUAL",
@@ -181,10 +196,6 @@ def ifft_norm_img_xds(
 
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         correction_1D,
-    )
-    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
-        ifft_uv_to_lm,
-        remove_padding,
     )
 
     kernel_image_1D_l = correction_1D(gcf_xds, img_xds.sizes["u"])
@@ -311,7 +322,7 @@ def ifft_norm_img_xds(
         for t in range(n_time):
             for plane_index in range(n_planes):
                 for p in range(n_pol):
-                    plane = ifft_uv_to_lm(
+                    plane = uv_to_lm(
                         np.asarray(
                             raw_grid[t, plane_index, p],
                             dtype=complex_dtype,
@@ -368,6 +379,8 @@ def fft_norm_img_xds(
     complex_dtype=np.complex128,
     gcf_xds=None,
     new_polarization_basis=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Forward-transform a model sky image into a model UV grid.
 
@@ -432,6 +445,9 @@ def fft_norm_img_xds(
         The basis whose correlations the Stokes planes of the image are
         combined into as they are padded; ``None`` (default) transforms the
         planes as they are.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     _require_gridding_kernel(gcf_xds, "fft_norm_img_xds")
     return _fft_norm_image_planes(
@@ -449,6 +465,7 @@ def fft_norm_img_xds(
         complex_dtype=complex_dtype,
         gcf_xds=gcf_xds,
         new_polarization_basis=new_polarization_basis,
+        kernels=kernels,
     )
 
 
@@ -501,6 +518,8 @@ def fft_norm_continuum_img_xds(
     data_variables_to_process=None,
     complex_dtype=np.complex128,
     gcf_xds=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Forward-transform continuum Taylor-model images into Taylor UV grids.
 
@@ -548,6 +567,9 @@ def fft_norm_continuum_img_xds(
         are degridded with (from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`).
         Required: there is no default kernel.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -574,6 +596,7 @@ def fft_norm_continuum_img_xds(
         data_variables_to_process=data_variables_to_process,
         complex_dtype=complex_dtype,
         gcf_xds=gcf_xds,
+        kernels=kernels,
     )
 
 
@@ -593,6 +616,7 @@ def _fft_norm_image_planes(
     complex_dtype,
     gcf_xds,
     new_polarization_basis=None,
+    kernels: str | dict | None = None,
 ):
     """Transform frequency or Taylor planes with shared allocation and FFT rules.
 
@@ -601,7 +625,23 @@ def _fft_norm_image_planes(
     remain unchanged until optionally removed from the returned dataset. The
     image is divided by the correction function of ``gcf_xds`` before
     the transform.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
+    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
+        add_padding,
+        fft_lm_to_uv,
+    )
+
+    lm_to_uv = fft_lm_to_uv
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
     if image_data_group_out_modified is None:
         image_data_group_out_modified = {
             "visibility": "VISIBILITY_MODEL",
@@ -623,10 +663,6 @@ def _fft_norm_image_planes(
 
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         correction_1D,
-    )
-    from astroviper.processing_functions.imaging.normalization.fourier_transform import (
-        add_padding,
-        fft_lm_to_uv,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,
@@ -774,7 +810,7 @@ def _fft_norm_image_planes(
                     centre = plane[crop_l, crop_m]
                     centre /= kernel_crop_l
                     centre /= kernel_crop_m
-                    plane[...] = fft_lm_to_uv(
+                    plane[...] = lm_to_uv(
                         plane,
                         processing_function_threads=processing_function_threads,
                         fft_backend=fft_backend,

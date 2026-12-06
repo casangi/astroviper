@@ -802,6 +802,20 @@ def _placed_on_wall_clock(df, caller):
             "and cannot be placed on the run's wall clock; skipping."
         )
         return False
+    # The wall-clock bins are whole sample intervals: a run shorter than two
+    # of them has at most one bin, which draws no line.
+    interval = float(df["sample_interval_seconds"].iloc[0])
+    starts = df["start_unixtime"].to_numpy(dtype=float)
+    ends = starts + np.array([t[-1] for t in df["time_seconds"]], dtype=float)
+    span = float(ends.max() - starts.min())
+    if span < 2.0 * interval:
+        logger.info(
+            f"{caller}: the tasks span {span:.3g} s of wall clock, less than two "
+            f"sample intervals of the resource monitor ({interval:g} s), too "
+            "few to draw on the run's wall clock (the per-task figures show "
+            "the samples); skipping."
+        )
+        return False
     return True
 
 
@@ -1282,14 +1296,19 @@ def plot_cluster_resource_usage(
     host_memory = _per(resources.get("memory_total_bytes"), 1 / 2**30)
     if host_memory is not None:
         memory_capacities.append(
-            (f"host memory ({host_memory:g} GiB)", host_memory, "--")
+            (f"host memory ({host_memory:.3g} GiB)", host_memory, "--")
         )
     worker_memory = _per(resources.get("worker_memory_limit_bytes"), 1 / 2**30)
     if worker_memory is not None and (
         host_memory is None or not np.isclose(worker_memory, host_memory)
     ):
         memory_capacities.append(
-            (f"worker memory limit ({worker_memory:g} GiB)", worker_memory, ":")
+            (
+                f"worker memory limit ({worker_memory:.3g} GiB = "
+                f"{worker_memory * 2**30 / 1e9:.3g} GB)",
+                worker_memory,
+                ":",
+            )
         )
 
     def _figure(title, ylabel, curves, capacities=(), footer=()):
@@ -1734,7 +1753,7 @@ def plot_core_resource_usage(
             if host_memory is not None:
                 references.append(
                     (
-                        f"host memory per worker slot ({host_memory:g} GiB)",
+                        f"host memory per worker slot ({host_memory:.3g} GiB)",
                         host_memory,
                         "--",
                     )
@@ -1744,7 +1763,7 @@ def plot_core_resource_usage(
             ):
                 references.append(
                     (
-                        f"worker memory limit per slot ({worker_memory:g} GiB)",
+                        f"worker memory limit per slot ({worker_memory:.3g} GiB)",
                         worker_memory,
                         ":",
                     )
@@ -4165,6 +4184,10 @@ def plot_task_stream(
         d_dur = {}
         for lbl, s, e in d_segs:
             d_dur[lbl] = d_dur.get(lbl, 0.0) + (e - s)
+        # The steps shorter than 0.05 s are not visible in the strip; more
+        # than three steps take two columns, so that the legend stays beside
+        # the strip and clear of the running-task legend below it.
+        d_dur = {lbl: dur for lbl, dur in d_dur.items() if dur >= 0.05}
         ax_d.legend(
             handles=[
                 Patch(color=d_colors[lbl], label=f"{lbl} ({dur:.1f} s)")
@@ -4176,6 +4199,7 @@ def plot_task_stream(
             frameon=False,
             labelspacing=0.3,
             handlelength=1.4,
+            ncol=1 if len(d_dur) <= 3 else 2,
         )
         ax_d.set_ylim(0, 1)
         ax_d.set_yticks([])
@@ -4307,11 +4331,12 @@ def plot_task_stream(
         right = max(right, app_end_rel)
     ax.set_xlim(left * 1.02 if left < 0 else left, right * 1.005)
     if driver is not None:
-        # Name the wide driver segments in place; every step is identified in
-        # the legend below the figure (with its duration) regardless of width.
+        # Name the driver segments in place where the name fits (a character
+        # of the 14 pt label is about 1 % of the strip's width); every step is
+        # identified in the legend beside the strip, with its duration.
         span = right - left
         for lbl, s, e in d_segs:
-            if e - s > 0.04 * span:
+            if e - s > max(0.04, 0.011 * (len(lbl) + 2)) * span:
                 ax_d.text(
                     (s + e) / 2,
                     0.5,

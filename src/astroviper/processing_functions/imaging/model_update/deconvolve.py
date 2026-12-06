@@ -679,6 +679,7 @@ def deconvolve(
     image_data_group_out_name: str = "model",
     image_data_group_out_modified: dict | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """
@@ -725,6 +726,9 @@ def deconvolve(
     image_data_group_out_modified : dict, optional
         Mapping from logical names to data-variable names for the output
         data group. Defaults to ``{"sky": "SKY_MODEL"}``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -789,11 +793,15 @@ def deconvolve(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {"deconvolver": algorithm, "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     exact_psf_subtraction = (deconvolve_params or {}).get(
         "exact_psf_subtraction", False
@@ -954,6 +962,7 @@ def deconvolve(
         deconvolve_params=deconvolve_params,
         processing_function_threads=processing_function_threads,
         mask_cube=mask_arr,
+        kernels=kernels,
         input_checked=True,
     )
 
@@ -1121,7 +1130,7 @@ def _check_cubes(residual_cube, psf_cube, model_cube, mask_cube, allow_twice_psf
 
 
 def _hogbom_clean(
-    clean_cube,
+    entry,
     deconvolver,
     residual_cube,
     psf_cube,
@@ -1130,22 +1139,34 @@ def _hogbom_clean(
     processing_function_threads,
     mask_cube,
     input_checked,
+    *,
+    kernels: str | dict | None = None,
 ):
     """The body of :func:`hogbom_clean` and :func:`hogbom_clean_many_threads`.
 
-    ``clean_cube`` is the Hogbom kernel of the function and ``deconvolver``
-    its name.
+    ``entry`` is the name of the function's Hogbom kernel in ``hogbom`` and
+    ``deconvolver`` the function's deconvolver name.
+
+    Parameters
+    ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {"deconvolver": deconvolver, "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     deconvolve_params = _validate_deconvolve_params(
         deconvolve_params, input_checked=True
@@ -1179,6 +1200,12 @@ def _hogbom_clean(
         deconvolve_params, nt, nf, npol_img, residual_cube.dtype
     )
 
+    clean_cube = getattr(hogbom, entry)
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        clean_cube = resolve(kernels, "hogbom", entry)
+
     return _run_hogbom(
         clean_cube,
         residual_cube=residual_cube,
@@ -1202,6 +1229,7 @@ def hogbom_clean(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """
@@ -1251,6 +1279,9 @@ def hogbom_clean(
         accepts the buffer directly without a copy). Pixels with mask
         value ``True`` are considered in the peak search; others are
         ignored. ``None`` disables masking.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1339,7 +1370,7 @@ def hogbom_clean(
     to the bit with and without it.
     """
     return _hogbom_clean(
-        hogbom.clean_cube,
+        "clean_cube",
         "hogbom",
         residual_cube,
         psf_cube,
@@ -1348,6 +1379,7 @@ def hogbom_clean(
         processing_function_threads,
         mask_cube,
         input_checked,
+        kernels=kernels,
     )
 
 
@@ -1359,18 +1391,22 @@ def hogbom_clean_many_threads(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Run Högbom with threads across and within image planes.
 
     Parameters
     ----------
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active.
     """
     return _hogbom_clean(
-        hogbom.clean_cube_many_threads,
+        "clean_cube_many_threads",
         "hogbom_many_threads",
         residual_cube,
         psf_cube,
@@ -1379,6 +1415,7 @@ def hogbom_clean_many_threads(
         processing_function_threads,
         mask_cube,
         input_checked,
+        kernels=kernels,
     )
 
 
@@ -1390,6 +1427,7 @@ def asp_clean(
     processing_function_threads: int = 1,
     mask_cube: np.ndarray | None = None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """
@@ -1534,6 +1572,9 @@ def asp_clean(
         convolved with each scale internally). A ``bool`` mask is
         converted to that dtype (the only place a copy may be made).
         ``None`` cleans the whole image.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1574,11 +1615,15 @@ def asp_clean(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
 
         check_model_update(
             {"deconvolver": "asp", "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
+        check_kernels(kernels)
 
     deconvolve_params = _validate_deconvolve_params(
         deconvolve_params, input_checked=True
@@ -1616,7 +1661,13 @@ def asp_clean(
         np.isnan(start_peak), 0, max_iter_per_cycle_updated
     ).astype(max_iter_per_cycle_updated.dtype)
 
-    return aspclean.clean_cube(
+    clean_cube = aspclean.clean_cube
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        clean_cube = resolve(kernels, "asp", "clean_cube")
+
+    return clean_cube(
         residual=residual_cube,
         psf=psf_cube,
         model=model_cube,

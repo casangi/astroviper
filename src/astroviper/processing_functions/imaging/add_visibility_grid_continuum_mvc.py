@@ -21,6 +21,7 @@ def add_visibility_grid_mvc_single_field(
     processing_function_threads: int = 1,
     complex_dtype=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ) -> None:
     """Grid visibilities into a frequency-resolved MVC UV cube.
@@ -88,6 +89,9 @@ def add_visibility_grid_mvc_single_field(
         Complex dtype used for the visibility grid. Defaults to
         ``numpy.complex128``.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip shared configuration checks after validation by an upper layer.
         Existing data/product checks always run.
@@ -407,6 +411,7 @@ def add_visibility_grid_mvc_single_field(
         ),
         coords=visibility_coords,
         n_frequency_planes=n_image_chan,
+        kernels=kernels,
     )
 
     # ------------------------------------------------------------------

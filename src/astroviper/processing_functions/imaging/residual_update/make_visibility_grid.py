@@ -204,6 +204,8 @@ def add_visibility_grid_single_field(
     processing_function_threads: int = 1,
     complex_dtype=None,
     gridder: str = "anti_alias",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Grid correlated visibilities for a single-field observation into an image dataset.
 
@@ -282,6 +284,9 @@ def add_visibility_grid_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
         ``gcf_xds`` nor ``fft_padding``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -320,6 +325,7 @@ def add_visibility_grid_single_field(
         gridder=gridder,
         uv_sampling=False,
         description="Added gridded visibilities to img_xds with add_visibility_grid_single_field.",
+        kernels=kernels,
     )
 
 
@@ -342,6 +348,7 @@ def _add_grid_single_field(
     description,
     coords=None,
     n_frequency_planes=None,
+    kernels: str | dict | None = None,
 ):
     """Grid the visibilities, or the weights, of one measurement set into ``img_xds``.
 
@@ -365,6 +372,9 @@ def _add_grid_single_field(
     n_frequency_planes : int, optional
         Number of frequency planes of the created arrays in cube mode;
         ``img_xds.sizes["frequency"]`` by default.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -482,6 +492,7 @@ def _add_grid_single_field(
         ms_data_group_in_name=ms_data_group_in_name,
         fft_padding=fft_padding,
         processing_function_threads=processing_function_threads,
+        kernels=kernels,
     )
 
 
@@ -500,6 +511,7 @@ def add_visibility_grid_continuum_single_field(
     processing_function_threads: int = 1,
     complex_dtype=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
     gridder: str = "anti_alias",
 ):
@@ -562,6 +574,9 @@ def add_visibility_grid_continuum_single_field(
     complex_dtype : numpy dtype, optional
         Complex precision of the visibility grid.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip shared configuration checks after validation by an upper layer.
         Existing data/product checks always run.
@@ -817,6 +832,7 @@ def add_visibility_grid_continuum_single_field(
             ms_data_group_in_name=ms_data_group_in_name,
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
 
         #
@@ -866,6 +882,8 @@ def get_visibility_grid_single_field(
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     gridder: str = "anti_alias",
+    *,
+    kernels: str | dict | None = None,
 ):
     """Degrid a UV-domain model onto measurement-set visibility coordinates.
 
@@ -942,6 +960,9 @@ def get_visibility_grid_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
         ``gcf_xds`` nor ``fft_padding``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -1027,4 +1048,5 @@ def get_visibility_grid_single_field(
         + " to ms_xds "
         + ms_data_group_out_name
         + " with get_visibility_grid_single_field.",
+        kernels=kernels,
     )

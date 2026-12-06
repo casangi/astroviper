@@ -1124,6 +1124,32 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++\n'
         "kernels' FFTs do not use it."
     ),
+    "kernels": (
+        "Implementations of the compute kernels: the DFT prediction (``dft``),\n"
+        "the DFT imaging (``dft_image``), the Hogbom and Asp model updates\n"
+        "(``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder\n"
+        "(``grid``) and the imaging-weight gridder (``weights``). It does not\n"
+        "choose the gridding convolution kernel (the table that ``grid``\n"
+        "convolves with). ``None`` (default) calls the reference kernels, as\n"
+        "without this parameter. A string selects implementations: an optional\n"
+        "leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``\n"
+        'tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named\n'
+        'stay ``"ref"``. ``fast`` and ``gpu`` give the reference\'s results\n'
+        "bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,\n"
+        "``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and\n"
+        "``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the\n"
+        "calls they take; a call they decline (a float32 ``weight`` or a strided\n"
+        "``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs\n"
+        "the reference as given, on ``processing_function_threads`` threads.\n"
+        "``grid=ref1`` is the reference gridder at one thread, whose grids do\n"
+        'not change from run to run. A dict holds the string under ``"selection"``\n'
+        'with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each\n'
+        "kernel, the size, in its unit, below which a ``gpu`` call of it runs on\n"
+        'the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as\n'
+        '``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or\n'
+        'in the free device memory runs on the CPU) and ``"trace"`` (a directory\n'
+        "for one JSON line per kernel call); see :mod:`astroviper._kernels`."
+    ),
     "image_data_variables_keep": (
         'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
         '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
@@ -1305,7 +1331,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "makes with other distributed applications are kept in\n"
         "``<name>_report_files`` next to the output store. It is made after\n"
         "the output is written: a failure while making it is logged and leaves\n"
-        "the results intact. ``None`` (default): no report."
+        "the results intact. The reports of ``image_cube_single_field`` and\n"
+        "``simulate_processing_set`` start with the parameters of the call and\n"
+        "the kernels that ran: for them a ``kernels`` selection without a\n"
+        '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
+        "results do not change). ``None`` (default): no report."
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
     "task_coords": (

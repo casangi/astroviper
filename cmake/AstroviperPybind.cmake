@@ -127,6 +127,19 @@ target_compile_options(astroviper_cpp_flags INTERFACE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-pipe>
 )
 
+# The baseline x86-64 instruction set (SSE2), whatever the compiler's own
+# default. A compiler may default to a higher level: GCC 14 on the GitHub
+# ubuntu-26.04 runners emitted AVX2 into every module, so that a wheel built
+# there would fault on an x86-64 CPU without AVX2 and the fast kernels'
+# generic routines would not be generic. The fast kernels' AVX2 units add
+# -mavx2 after this flag (cmake/AstroviperKernels.cmake), and
+# tests/unit/kernels/test_binary_isa.py checks the installed modules.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
+   AND (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64"))
+    target_compile_options(astroviper_cpp_flags INTERFACE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-march=x86-64>)
+endif()
+
 # Use libc++ with any Clang (the default on macOS; needed for a consistent
 # standard library when building with Clang on Linux).
 target_compile_options(astroviper_cpp_flags INTERFACE

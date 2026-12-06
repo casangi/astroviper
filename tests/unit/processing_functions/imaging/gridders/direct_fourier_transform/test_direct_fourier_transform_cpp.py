@@ -11,6 +11,7 @@ Coverage:
   * accumulation over calls; the NaN-skip contract of the prediction
   * results independent of the thread count (bit for bit) and repeatable
   * binding input validation; unpickled arrays (Dask) are taken in place
+  * unaligned complex images accumulate bit for bit as aligned ones
 """
 
 import pickle
@@ -620,6 +621,27 @@ def test_dft_image_native_alignment_contract(unaligned_array):
                     np.testing.assert_array_equal(trial[name], expected)
             assert trial[key].base[0] == 0xA5
             assert trial[key].base[-1] == 0xA5
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_unaligned_complex_images_accumulate_as_aligned_ones(unaligned_array, dtype):
+    """A complex image at every unaligned byte offset accumulates in place bit for
+    bit as an aligned one (each pixel's parts are updated through byte-safe
+    scalar accesses), and the bytes around it are left alone."""
+    inp = _inputs(seed=21, w_term="mixed")
+    image, normalization = _empty(inp, dtype=dtype)
+    rng = np.random.default_rng(22)
+    image.real, image.imag = rng.standard_normal((2, *image.shape))
+    expected, expected_normalization = image.copy(), normalization.copy()
+    dft_image(expected, expected_normalization, *_image_args(inp))
+    for offset in range(1, np.dtype(dtype).alignment):
+        trial = unaligned_array(image, offset)
+        trial_normalization = normalization.copy()
+        dft_image(trial, trial_normalization, *_image_args(inp))
+        assert trial.tobytes() == expected.tobytes()
+        assert trial_normalization.tobytes() == expected_normalization.tobytes()
+        assert trial.base[0] == 0xA5
+        assert trial.base[-1] == 0xA5
 
 
 def test_dft_predict_native_alignment_contract(unaligned_array):

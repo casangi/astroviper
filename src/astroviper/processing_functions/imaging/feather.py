@@ -109,6 +109,7 @@ def feather_core(
     fft_backend: str = "scipy",
     processing_function_threads: int = 1,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ) -> xr.Dataset:
     """Combine a single-dish and an interferometer image with the feather algorithm.
@@ -139,6 +140,9 @@ def feather_core(
         ``"pyfftw"`` selects the FFTW-backed backend.
     processing_function_threads : int, default 1
         Number of FFT worker threads.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip the configuration checks of ``sdfactor``, ``axes`` and
         ``fft_backend`` already made by the calling layer. Default ``False``.
@@ -173,6 +177,14 @@ def feather_core(
     if _beam not in sd_xds.data_vars:
         raise RuntimeError("Unable to find BEAM data variable in single dish image.")
 
+    lm_to_uv = fft_lm_to_uv
+    uv_to_lm = ifft_uv_to_lm
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
+        uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
+
     fft_plane = (
         sd_xds[_sky].dims.index(axes[0]),
         sd_xds[_sky].dims.index(axes[1]),
@@ -181,13 +193,13 @@ def feather_core(
     # Transform both images to the uv (aperture) plane. fft_lm_to_uv keeps the
     # full-precision complex aperture; the FFT is done in complex128 regardless
     # of the input dtype.
-    int_ap = fft_lm_to_uv(
+    int_ap = lm_to_uv(
         int_xds[_sky].values,
         fft_plane,
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
     )
-    sd_ap = fft_lm_to_uv(
+    sd_ap = lm_to_uv(
         sd_xds[_sky].values,
         fft_plane,
         processing_function_threads=processing_function_threads,
@@ -219,7 +231,7 @@ def feather_core(
     # The inverse transform is complex; the sky image is its real part (the
     # imaginary part is negligible for real emission).
     feather_npary = np.real(
-        ifft_uv_to_lm(
+        uv_to_lm(
             term,
             fft_plane,
             processing_function_threads=processing_function_threads,

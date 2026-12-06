@@ -60,6 +60,9 @@ def test_gridder_declares_no_gridder():
 def test_gridder_methods_are_static_and_not_implemented(method):
     assert isinstance(Gridder.__dict__[method], staticmethod)
     function = getattr(Gridder, method)
-    n_parameters = len(inspect.signature(function).parameters)
+    n_positional = sum(
+        parameter.kind is parameter.POSITIONAL_OR_KEYWORD
+        for parameter in inspect.signature(function).parameters.values()
+    )
     with pytest.raises(NotImplementedError):
-        function(*[None] * n_parameters)
+        function(*[None] * n_positional)

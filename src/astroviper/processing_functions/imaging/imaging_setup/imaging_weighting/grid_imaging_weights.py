@@ -41,6 +41,7 @@ def grid_imaging_weights(
     frequency_map: np.ndarray | None = None,
     *,
     truncate_uv_cells: bool = False,
+    kernels: str | dict | None = None,
 ):
     """
     Grid per-visibility *data weights* onto a UV grid.
@@ -90,6 +91,9 @@ def grid_imaging_weights(
     truncate_uv_cells : bool, default ``False``
         If True, use CASA continuum integer truncation after shifting UV
         coordinates into the grid domain. If False, use nearest-cell assignment.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -109,6 +113,11 @@ def grid_imaging_weights(
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
         grid_imaging_weights as grid_imaging_weights_cpp,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        grid_imaging_weights_cpp = resolve(kernels, "weights", "grid_imaging_weights")
 
     chan_map = _resolve_frequency_map(frequency_map, data_weight.shape[2], grid)
 
@@ -144,6 +153,7 @@ def degrid_imaging_weights(
     frequency_map: np.ndarray | None = None,
     *,
     truncate_uv_cells: bool = False,
+    kernels: str | dict | None = None,
 ):
     """
     Sample a UV *imaging weight grid* at each visibility's (u, v) to form
@@ -177,6 +187,9 @@ def degrid_imaging_weights(
     truncate_uv_cells : bool, default ``False``
         If True, sample the CASA continuum truncated UV cell. If False, sample
         the nearest UV cell used by cube and continuum weighting.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -198,6 +211,13 @@ def degrid_imaging_weights(
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
         degrid_imaging_weights as degrid_imaging_weights_cpp,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        degrid_imaging_weights_cpp = resolve(
+            kernels, "weights", "degrid_imaging_weights"
+        )
 
     # Keep the Python-to-C++ boundary zero-copy: producers must supply the
     # native, contiguous density grid expected by the kernel.

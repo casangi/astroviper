@@ -27,6 +27,7 @@ class DeconvolverMtmfs(Deconvolver):
         image_data_group_out_name,
         processing_function_threads=1,
         *,
+        kernels: str | dict | None = None,
         input_checked=False,
     ):
         """:meth:`Deconvolver.deconvolve` on the Taylor terms of ``img_xds``.
@@ -54,6 +55,9 @@ class DeconvolverMtmfs(Deconvolver):
             Data group of the model.
         processing_function_threads : int, optional
             Threads of the C++ kernel's FFTs.
+        kernels : str, dict or None, optional
+            Not used: no kernel of the MT-MFS model update has other
+            implementations (see :mod:`astroviper._kernels`).
         input_checked : bool, optional
             Skip the configuration check, which the caller has made.
 

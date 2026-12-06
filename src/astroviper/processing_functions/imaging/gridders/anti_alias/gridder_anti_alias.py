@@ -67,6 +67,8 @@ class GridderAntiAlias(Gridder):
         ms_data_group_in_name,
         fft_padding,
         processing_function_threads,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid` with the C++ ``anti_alias_grid``.
 
@@ -75,6 +77,11 @@ class GridderAntiAlias(Gridder):
         from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
             anti_alias_grid,
         )
+
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            anti_alias_grid = resolve(kernels, "grid", "anti_alias_grid")
 
         GridderAntiAlias._call_kernel(
             anti_alias_grid,
@@ -103,6 +110,8 @@ class GridderAntiAlias(Gridder):
         ms_data_group_in_name,
         fft_padding,
         processing_function_threads,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.grid_uv_sampling` with the C++ ``anti_alias_grid_uv_sampling``.
 
@@ -111,6 +120,13 @@ class GridderAntiAlias(Gridder):
         from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
             anti_alias_grid_uv_sampling,
         )
+
+        if kernels is not None:
+            from astroviper._kernels import resolve
+
+            anti_alias_grid_uv_sampling = resolve(
+                kernels, "grid", "anti_alias_grid_uv_sampling"
+            )
 
         GridderAntiAlias._call_kernel(
             anti_alias_grid_uv_sampling,
@@ -210,6 +226,8 @@ class GridderAntiAlias(Gridder):
         fft_padding,
         processing_function_threads,
         description,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.degrid` by :func:`~astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid.degrid_visibility_grid_single_field`.
 
@@ -233,6 +251,7 @@ class GridderAntiAlias(Gridder):
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             description=description,
+            kernels=kernels,
         )
 
     @staticmethod
@@ -248,6 +267,8 @@ class GridderAntiAlias(Gridder):
         processing_function_threads,
         fft_backend,
         complex_dtype,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.uv_to_image` by :func:`~astroviper.processing_functions.imaging.normalization.normalize_image.ifft_norm_img_xds`."""
         from astroviper.processing_functions.imaging.normalization.normalize_image import (
@@ -266,6 +287,7 @@ class GridderAntiAlias(Gridder):
             fft_backend=fft_backend,
             complex_dtype=complex_dtype,
             gcf_xds=gcf_xds,
+            kernels=kernels,
         )
 
     @staticmethod
@@ -284,6 +306,8 @@ class GridderAntiAlias(Gridder):
         data_variables_to_process,
         complex_dtype,
         new_polarization_basis,
+        *,
+        kernels: str | dict | None = None,
     ):
         """:meth:`Gridder.image_to_uv` by the FFT normalization functions.
 
@@ -318,6 +342,7 @@ class GridderAntiAlias(Gridder):
                 complex_dtype=complex_dtype,
                 gcf_xds=gcf_xds,
                 new_polarization_basis=new_polarization_basis,
+                kernels=kernels,
             )
         if plane_dim == "taylor_term" and new_polarization_basis is None:
             return fft_norm_continuum_img_xds(
@@ -333,6 +358,7 @@ class GridderAntiAlias(Gridder):
                 data_variables_to_process=data_variables_to_process,
                 complex_dtype=complex_dtype,
                 gcf_xds=gcf_xds,
+                kernels=kernels,
             )
         raise ValueError(
             "plane_dim must be 'frequency', or 'taylor_term' without "

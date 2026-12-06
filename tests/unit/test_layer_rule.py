@@ -5,8 +5,8 @@ functions, ``import x`` and ``from x import y``, relative ones resolved against
 the importing module. A module of a layer imports from its own layer or a lower
 one, in the order distributed_applications, node_tasks, processing_functions,
 utils, and no module outside parked/ imports from parked/. The other top-level
-packages, calibration, data and parked, are not layers: the order does not
-apply to imports from or into them.
+packages, calibration, data, parked and _kernels, are not layers: the order
+does not apply to imports from or into them.
 """
 
 import ast

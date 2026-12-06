@@ -50,7 +50,9 @@ See [README.md](README.md) for instructions.
   `deconvolvers/include/plane_stop_test.hpp`. pocketfft has one configuration
   for every kernel, set in `cmake/AstroviperPybind.cmake` (the one-definition
   rule): `fft.hpp` refuses a build without threads or with another cache
-  size, and no source defines a pocketfft macro.
+  size, and no source defines a pocketfft macro except
+  `_kernels/fast/aspclean/include/asp_fft.hpp`, a kept copy whose guarded
+  cache size the build's definition leaves unused.
 - **Build type (Release / Debug / …)**: set solely via `build-type` in
   `[tool.scikit-build.cmake]` of [`pyproject.toml`](pyproject.toml). The
   comment block above that key is the authoritative documentation: the flags
@@ -72,6 +74,10 @@ pytest --cov=astroviper tests # with coverage
   needed). A canonical example/template is `tests/utils/__template__.py`.
 - Data is fetched with `toolviper.utils.data.download(...)`.
 - **Add or update tests for any code you change**, even if not asked.
+- The kernel suite: `pytest tests/unit/kernels` (options `--kernels-isa=generic`,
+  `--kernels-build-dir=DIR`, `--kernels-expect-fast`). A whole suite under a
+  kernel selection: `pytest -p tests.kernels_plugin --kernels=hogbom=fast,...`
+  (see `tests/kernels_plugin.py`).
 
 ### Formatting / pre-commit (required before committing)
 - **Ruff** is the formatter (`ruff format`, black-compatible) and the linter
@@ -197,9 +203,9 @@ nothing outside it may import from it, and coverage leaves it out
 `tests/unit/test_layer_rule.py` checks every import statement of
 `src/astroviper`, parsed with `ast` without importing the package, and fails
 on an import from a higher layer and on an import from `parked/` by a module
-outside it. The top-level packages `calibration/` and `data/` are outside the
-layers, as `parked/` is: the layer order does not apply to imports from or into
-them. The only upward imports it accepts are four existing ones inside
+outside it. The top-level packages `calibration/`, `data/` and `_kernels/` are
+outside the layers, as `parked/` is: the layer order does not apply to imports
+from or into them. The only upward imports it accepts are four existing ones inside
 functions of `utils/`, which it lists; do not add another.
 
 ### Public API surface
@@ -629,7 +635,10 @@ match them in any new kernel:
    reads, which read up to the count of arrays at once, each with its own pool of up
    to `_READ_CONCURRENCY` threads (`utils/chunk_io/zarr_chunks.py`). Concurrent
    writes to shared grid cells use lock-free `std::atomic_ref<double>` adds (C++20) —
-   `complex<double>` is added as two `double` lanes.
+   `complex<double>` is added as two `double` lanes. The alternative kernels of
+   `_kernels/` are outside the rule for a count below 1: the fast `grid`, `weights`,
+   `dft` and `dft_image` kernels and the CPU parts of `dft=gpu` and `dft_image=gpu`
+   then run one thread per CPU.
 
 ---
 
@@ -673,8 +682,9 @@ When applicable multiple instances of map-reduce can be done in a single distrib
   Asp's plane `clean`, which no application calls), and that `0` is resolved; it tests the
   warning with one application. List a new extension module there, and a new binding that
   takes the count, with a run that reaches it.
-  `tests/unit/processing_functions/test_kernel_thread_counts.py` fails on a kernel source,
-  other than the vendored pocketfft, that names `hardware_concurrency`.
+  `tests/unit/processing_functions/test_kernel_thread_counts.py` fails on a kernel source
+  under `processing_functions/`, other than the vendored pocketfft, that names
+  `hardware_concurrency`.
 
 ### Why this design (do not regress it)
 GraphVIPER deliberately **loads data inside compute nodes** rather than as
@@ -840,6 +850,13 @@ per-variable nodes.
 - Pass `processing_function_threads` through unchanged from distributed applications (after
   they resolve `0`) to processing function kernels — the same parameter name is used at every
   layer.
+- Pass `kernels` the same way: every function on the way from a distributed
+  application to a kernel call site takes it keyword-only (default `None`) and
+  forwards `kernels=kernels` to the next one
+  (`tests/unit/kernels/test_kernels_threading.py` checks this, a new caller
+  included). A call site resolves its entry only inside `if kernels is not None:`
+  with `astroviper._kernels.resolve`, so the default calls the reference entry
+  directly and imports nothing new.
 - Keep the layering: graph code in `distributed_applications/`, I/O in `node_tasks/`,
   science in `processing_functions/`.
 - Write processing functions for the full dimensionality of the XRADIO data

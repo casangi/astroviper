@@ -20,6 +20,7 @@ from astroviper.utils.report_plots import (
     plane_maximum_detections,
     plot_antenna_positions,
     plot_continuum_selection,
+    plot_continuum_subtraction,
     plot_deconvolution_summary,
     plot_image_statistics,
     plot_plane_deconvolution_summary,
@@ -617,6 +618,32 @@ def test_continuum_selection():
     ]
 
 
+def test_continuum_subtraction():
+    frequency = 230e9 + 1e6 * np.arange(12)
+    before = np.ones((12, 2), dtype=complex)
+    before[4:7] += 2.0
+    after = before - 1.0
+    fraction = np.ones(12)
+    fraction[4:7] = 0.0
+    fraction[3] = fraction[7] = 0.5
+    figure = plot_continuum_subtraction(
+        frequency, before, after, fraction, ["XX", "YY"], title="ALMA_spw_0"
+    )
+    _assert_pyplot_free(figure, 2)
+    axes = figure.axes
+    assert axes[0].get_ylabel() == "|mean XX| (Jy)"
+    np.testing.assert_allclose(axes[1].lines[1].get_ydata(), np.abs(after[:, 1]))
+    # Shaded: the runs at every time (0-2, 8-11) and at some times (3, 7).
+    assert len(axes[0].patches) == 4
+    labels = axes[0].get_legend_handles_labels()[1]
+    assert labels == [
+        "continuum at every time",
+        "continuum at some times",
+        "before",
+        "after",
+    ]
+
+
 @pytest.mark.parametrize("not_contained", [[False, True, False], [False] * 3])
 def test_restoring_beam_axes(not_contained):
     frequency = np.array([372.7626, 372.7632, 372.7638]) * 1e9
@@ -1200,3 +1227,174 @@ def test_deconvolution_summary_lines_break_between_spectral_windows():
     np.testing.assert_array_equal(rms, [0, 1, 2, np.nan, 3, 4])
     stop_code = figure.axes[0].get_lines()[0].get_xdata()
     assert len(stop_code) == 5  # markers only
+
+
+def test_ordinal():
+    from astroviper.utils.report_plots import ordinal
+
+    assert [ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 102, 111)] == [
+        "1st",
+        "2nd",
+        "3rd",
+        "4th",
+        "11th",
+        "12th",
+        "13th",
+        "21st",
+        "22nd",
+        "102nd",
+        "111th",
+    ]
+
+
+def test_stokes_images_keep_a_one_pixel_source_of_a_large_image():
+    """A plane larger than the panel is drawn in blocks of its value of
+    largest magnitude: a source of one pixel stays at its value."""
+    from astroviper.utils.report_plots import MAX_DRAWN_PIXELS
+
+    n = 4 * MAX_DRAWN_PIXELS + 3
+    values = np.zeros((1, n, n))
+    values[0, 777, 401] = 1.0
+    values[0, 10, 20] = -2.0
+    values[0, :, :5] = np.nan
+    planes = xr.DataArray(
+        values,
+        dims=("polarization", "l", "m"),
+        coords={
+            "polarization": ["I"],
+            "l": -np.arange(n) * ARCSEC,
+            "m": np.arange(n) * ARCSEC,
+        },
+    )
+    figure = plot_stokes_images(planes)
+    drawn = np.ma.masked_invalid(figure.axes[0].get_images()[0].get_array())
+    assert drawn.shape == (np.ceil(n / 5), np.ceil(n / 5))  # blocks of 5 x 5
+    assert drawn.max() == 1.0 and drawn.min() == -2.0
+    assert "(5 x 5 pixel blocks)" in figure.axes[0].get_title()
+
+
+def test_deconvolution_summary_marks_a_zero_peak_and_the_whole_stop_code():
+    frequency = np.array([1e9])
+    shape = (1, 2)
+    description = "Reached threshold (peak residual within the mask)"
+    figure = plot_deconvolution_summary(
+        frequency,
+        ["I", "V"],
+        np.full(shape, 2.0),
+        {},
+        np.array([[100.0, 0.0]]),
+        [3],
+        np.array([[1.0, 0.0]]),
+        np.array([[1e-3, 0.0]]),
+        np.full(shape, np.nan),
+        np.array([[1e-4, 0.0]]),
+        {2: description},
+        {},
+        threshold=np.array([[1e-3, 1.0]]),
+    )
+    peak = figure.axes[4]
+    lines = _lines_by_label(peak)
+    zero = lines["0, Stokes V (on the axis floor)"]
+    assert zero.get_ydata()[0] == pytest.approx(peak.get_ylim()[0])
+    label = figure.axes[0].get_yticklabels()[0].get_text()
+    assert label.replace("\n", " ") == f"2 {description}"
+
+
+def test_image_statistics_units_and_flux():
+    """A model is in Jy/pixel and its sum is its flux; the sum of a Jy/beam
+    image over the beam area is a flux; the mask series has open markers."""
+    frequency = np.array([1e9])
+    dims = ("time", "frequency", "polarization")
+    statistics = xr.Dataset(
+        {
+            "max": (dims, np.ones((1, 1, 1))),
+            "sum": (dims, np.full((1, 1, 1), 44.0)),
+            "sum_masked": (dims, np.full((1, 1, 1), 22.0)),
+        },
+        coords={"time": [0.0], "frequency": frequency, "polarization": ["I"]},
+    )
+    return_dict = {
+        "image_statistics": {"sky_model": statistics, "sky_restored": statistics}
+    }
+    figure = plot_image_statistics(return_dict, "sky_model", unit="Jy/pixel")
+    titles = [ax.get_title() for ax in figure.axes if ax.get_visible()]
+    assert titles == ["Max", "Flux (sum over pixels)"]
+    assert figure.axes[0].get_ylabel() == "Jy/pixel"
+    assert figure.axes[1].get_ylabel() == "Jy"
+    figure = plot_image_statistics(return_dict, "sky_restored", beam_area_pixels=[4.0])
+    flux = _lines_by_label(figure.axes[1])
+    assert flux["Stokes I"].get_ydata()[0] == pytest.approx(11.0)
+    twin = flux["Stokes I inside the mask"]
+    assert twin.get_ydata()[0] == pytest.approx(5.5)
+    assert twin.get_marker() == "o" and twin.get_markerfacecolor() == "none"
+    figure = plot_image_statistics(return_dict, "sky_restored")
+    assert figure.axes[1].get_title() == "Sum over pixels"
+    assert figure.axes[1].get_ylabel() == "Jy/beam * pixels"
+
+
+def test_cycle_convergence_and_image_zooms():
+    from astroviper.utils.report_plots import plot_cycle_convergence, plot_image_zooms
+
+    planes = [
+        {
+            "label": "Stokes I, channel 0",
+            "stokes": "I",
+            "peak": [1.0, 0.17, 0.03, 0.005, 0.001],
+            "cycle_threshold": [0.18, 0.03, 0.005, 0.001],
+            "threshold": 1e-3,
+            "iterations": [31, 43, 544, 3461],
+            "model_flux": [4.28, 5.33, 5.45, 5.449],
+        }
+    ]
+    figure = plot_cycle_convergence(planes, title="t")
+    _assert_pyplot_free(figure, 3)
+    ax_peak, ax_iterations, ax_flux = figure.axes
+    assert ax_peak.get_yscale() == "log"
+    lines = _lines_by_label(ax_peak)
+    np.testing.assert_allclose(
+        lines["Stokes I, channel 0"].get_ydata(), planes[0]["peak"]
+    )
+    assert lines["threshold 0.001"].get_ydata()[0] == pytest.approx(1e-3)
+    np.testing.assert_allclose(ax_iterations.get_lines()[0].get_xdata(), [1, 2, 3, 4])
+    np.testing.assert_allclose(
+        ax_flux.get_lines()[0].get_ydata(), planes[0]["model_flux"]
+    )
+
+    image = np.zeros((9, 7))
+    image[4, 3] = 1.0
+    panel = {
+        "image": image,
+        "extent": [8.0, -8.0, -6.0, 6.0],
+        "title": "1: restored",
+        "unit": "Jy/beam",
+        "beam": (4.0, 2.0, 30.0),
+        "marker": (0.0, 0.0),
+    }
+    figure = plot_image_zooms([[panel, {**panel, "beam": None}], [panel]], title="z")
+    # three panels with their color bars, one hidden
+    assert len(figure.axes) == 4 + 3
+    first = figure.axes[0]
+    assert first.get_xlim() == pytest.approx((9.0, -9.0))  # pixel edges, east left
+    (ellipse,) = first.patches
+    assert (ellipse.width, ellipse.height, ellipse.angle) == (2.0, 4.0, -30.0)
+    assert not figure.axes[3].get_visible()
+
+
+def test_antenna_positions_name_what_is_readable():
+    """Of many antennas, the crowded ones are not named in the plane and at
+    most about 40 names label the heights."""
+    rng = np.random.default_rng(4)
+    names = [f"A{index:03d}" for index in range(148)]
+    east = np.concatenate(
+        [rng.normal(size=140) * 50.0, [5e3, -5e3, 0, 0, 7e3, -7e3, 9e3, -9e3]]
+    )
+    north = np.concatenate(
+        [rng.normal(size=140) * 50.0, [0, 0, 5e3, -5e3, 7e3, -7e3, -9e3, 9e3]]
+    )
+    figure = plot_antenna_positions(names, east, north, np.zeros(148))
+    plane, heights = figure.axes
+    assert len(plane.texts) == 8  # the outer antennas only
+    assert "(8 of 148 named)" in plane.get_title()
+    labels = [label.get_text() for label in heights.get_xticklabels()]
+    assert labels == names[::4]
+    assert heights.get_xlabel() == "antenna (every 4th named)"

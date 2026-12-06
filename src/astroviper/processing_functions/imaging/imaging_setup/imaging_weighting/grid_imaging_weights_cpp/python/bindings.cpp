@@ -3,10 +3,13 @@
 #include "scalar_buffer.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <initializer_list>
 #include <stdexcept>
+#include <vector>
 #include "../include/grid_imaging_weights.hpp"
 
 namespace py = pybind11;
@@ -70,6 +73,25 @@ static void require_map_indices(const py::array_t<int64_t, py::array::c_style>& 
             throw std::runtime_error(std::string(name) + " entry " + std::to_string(value) +
                                      " is outside [0, " + std::to_string(limit) + ")");
     }
+}
+
+// Whether chan_map and pol_map select a NaN Briggs factor, the only kind the
+// degrid kernel can read (byte-safe reads, as for the maps).
+static bool maps_select_nan_briggs_factor(
+    const py::array_t<double, py::array::c_style>& briggs_factors,
+    const py::array_t<int64_t, py::array::c_style>& chan_map,
+    const py::array_t<int64_t, py::array::c_style>& pol_map) {
+    const astroviper::ScalarBuffer<const double, false> factors(briggs_factors.data());
+    const astroviper::ScalarBuffer<const int64_t, false> chans(chan_map.data());
+    const astroviper::ScalarBuffer<const int64_t, false> pols(pol_map.data());
+    const py::ssize_t n_pol_g = briggs_factors.shape(2);
+    const py::ssize_t plane = briggs_factors.shape(1) * n_pol_g;
+    for (py::ssize_t i = 0; i < chan_map.shape(0); ++i)
+        for (py::ssize_t j = 0; j < pol_map.shape(0); ++j) {
+            const py::ssize_t k = chans[i] * n_pol_g + pols[j];
+            if (std::isnan(factors[k]) || std::isnan(factors[plane + k])) return true;
+        }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -313,6 +335,26 @@ void degrid_imaging_weights_bind(
     const void* wt_ptr = wt_info.ptr;
     const double   dl           = dlm[0];
     const double   dm           = dlm[1];
+
+    // The kernel reads a Briggs factor only for a sample on the grid whose
+    // natural weight and density are finite and non-zero, and raises on the
+    // first NaN factor it reads, after writing the elements before it. If the
+    // maps select a NaN factor, first run the kernel into one row of scratch
+    // per (time, baseline): the same calls raise, before any output is written.
+    if (maps_select_nan_briggs_factor(briggs_factors, chan_map, pol_map)) {
+        const auto degrid = grid_is_f64 ? &imaging_weighting::degrid_imaging_weights<double>
+                                        : &imaging_weighting::degrid_imaging_weights<float>;
+        const std::int64_t n_row = static_cast<std::int64_t>(n_time) * n_baseline;
+        const std::size_t row_size = static_cast<std::size_t>(n_vis_chan) * n_pol;
+        std::vector<double> scratch(n_row > 0 ? row_size : 0);
+        for (std::int64_t row = 0; row < n_row; ++row)
+            degrid(scratch.data(), grid_info.ptr, briggs_ptr,
+                   static_cast<const char*>(uvw_ptr) + row * 3 * sizeof(double), freq_ptr,
+                   chan_map_ptr, pol_map_ptr,
+                   static_cast<const char*>(wt_ptr) + row * row_size * sizeof(double),
+                   n_chan_g, n_pol_g, m_u, m_v, 1, 1, n_vis_chan, n_pol, n_pol_out,
+                   dl, dm, truncate_uv_cells);
+    }
 
     if (grid_is_f64) {
         const void* grid_ptr = grid_info.ptr;

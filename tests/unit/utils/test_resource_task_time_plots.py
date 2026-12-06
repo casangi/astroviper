@@ -219,7 +219,7 @@ def test_cluster_resource_usage_per_host_divides_sums_and_lines():
     }
     assert _axhlines(per_host["memory"]) == {
         "host memory (32 GiB)": (32.0, "--"),
-        "worker memory limit (16 GiB)": (16.0, ":"),
+        "worker memory limit (16 GiB = 17.2 GB)": (16.0, ":"),
     }
     assert per_host["cpu"].get_title() == (
         "Cluster CPU Usage per Host over the Run (2 hosts; node-task processes)"
@@ -263,7 +263,9 @@ def test_cluster_resource_usage_line_rules():
     assert _axhlines(axes["cpu"]) == {
         "worker capacity (3 slots x 2 OpenMP = 6 cores)": (6.0, ":")
     }
-    assert _axhlines(axes["memory"]) == {"worker memory limit (12 GiB)": (12.0, ":")}
+    assert _axhlines(axes["memory"]) == {
+        "worker memory limit (12 GiB = 12.9 GB)": (12.0, ":")
+    }
     assert (
         axes["cpu"].get_title()
         == "Cluster CPU Usage over the Run (node-task processes)"

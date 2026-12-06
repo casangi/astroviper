@@ -15,6 +15,8 @@ A Stokes plane keeps its color and marker in every figure
 
 from __future__ import annotations
 
+import textwrap
+
 import numpy as np
 
 __all__ = [
@@ -22,8 +24,12 @@ __all__ = [
     "plot_antenna_positions",
     "plane_maximum_detections",
     "plot_continuum_selection",
+    "plot_continuum_subtraction",
+    "plot_cycle_convergence",
     "plot_deconvolution_summary",
     "plot_image_statistics",
+    "plot_image_zooms",
+    "plot_mask",
     "plot_plane_deconvolution_summary",
     "plot_point_spread_function_cross_sections",
     "plot_restoring_beam_axes",
@@ -61,6 +67,15 @@ _COMPONENT_STYLES = {
     "point": {"color": _COLORS[0], "marker": "s"},
     "Hogbom run": {"color": _COLORS[3], "marker": "^"},
 }
+
+
+def ordinal(n):
+    """``n`` as an English ordinal: 1st, 2nd, 3rd, 4th, 11th, 21st, ..."""
+    n = int(n)
+    suffix = (
+        "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    )
+    return f"{n}{suffix}"
 
 
 def _stokes_style(stokes, index):
@@ -236,6 +251,13 @@ def plot_stokes_images(
     Returns
     -------
     matplotlib.figure.Figure
+
+    Notes
+    -----
+    A plane of more than :data:`MAX_DRAWN_PIXELS` pixels along an axis is
+    drawn in blocks of ``k x k`` pixels (the title gives ``k``), each block
+    as its value of largest magnitude, so that a source of one pixel stays
+    visible at the size of a report's figure.
     """
     from matplotlib.colors import AsinhNorm
 
@@ -244,9 +266,16 @@ def plot_stokes_images(
     m_offset = (planes["m"].values - planes["m"].values.mean()) * RADIANS_TO_ARCSEC
     extent = [l_offset[0], l_offset[-1], m_offset[0], m_offset[-1]]
     n_stokes = planes.sizes["polarization"]
+    blocks = _blocks(planes.sizes["l"], planes.sizes["m"])
+    # An image much longer than wide is drawn stretched to the panel.
+    elongated = max(planes.sizes["l"], planes.sizes["m"]) > 4 * min(
+        planes.sizes["l"], planes.sizes["m"]
+    )
     figure, axes = _figure(1, n_stokes, panel_size=(3.6, 3.2))
     for ax, stokes in zip(axes[0], planes["polarization"].values, strict=True):
         values = np.asarray(planes.sel(polarization=stokes).values, dtype=np.float64)
+        if max(blocks) > 1:
+            values = _block_extremes(values, blocks)
         norm = None
         largest = np.nanmax(np.abs(values)) if np.any(np.isfinite(values)) else 0.0
         if stretch == "asinh" and largest > 0:
@@ -256,15 +285,298 @@ def plot_stokes_images(
             origin="lower",
             extent=extent,
             cmap=cmap,
-            aspect="equal",
+            aspect="auto" if elongated else "equal",
             norm=norm,
         )
         colorbar = figure.colorbar(image, ax=ax, label=colorbar_label, shrink=0.85)
         if norm is not None:
             colorbar.set_ticks(_asinh_ticks(norm.linear_width, values))
-        ax.set_title(f"Stokes {stokes}", fontsize=10)
+        ax.set_title(
+            f"Stokes {stokes}"
+            + (f" ({blocks[0]} x {blocks[1]} pixel blocks)" if max(blocks) > 1 else "")
+            + (", stretched" if elongated else ""),
+            fontsize=10,
+        )
         ax.set_xlabel("l offset (arcsec)")
     axes[0, 0].set_ylabel("m offset (arcsec)")
+    if title:
+        figure.suptitle(title, fontsize=11)
+    return figure
+
+
+# The most pixels along an axis that plot_stokes_images draws one by one:
+# about the pixels of its panel at the report's resolution, so that drawing
+# never drops a pixel.
+MAX_DRAWN_PIXELS = 200
+
+
+def _blocks(n_l, n_m):
+    """The block of each axis that draws at most :data:`MAX_DRAWN_PIXELS`
+    along it."""
+    return tuple(max(1, int(np.ceil(n / MAX_DRAWN_PIXELS))) for n in (n_l, n_m))
+
+
+def _block_extremes(values, blocks):
+    """``values`` ``[n_l, n_m]`` in blocks of ``blocks`` pixels (an int for
+    square blocks; the last ones smaller), each block its value of largest
+    magnitude (NaN ignored; NaN when the block is all NaN)."""
+    blocks = (blocks, blocks) if np.isscalar(blocks) else tuple(blocks)
+    starts = [
+        np.arange(0, n, block) for n, block in zip(values.shape, blocks, strict=True)
+    ]
+    with np.errstate(invalid="ignore"):
+        high = np.fmax.reduceat(
+            np.fmax.reduceat(values, starts[0], axis=0), starts[1], axis=1
+        )
+        low = np.fmin.reduceat(
+            np.fmin.reduceat(values, starts[0], axis=0), starts[1], axis=1
+        )
+    return np.where(np.abs(low) > np.abs(high), low, high)
+
+
+def plot_image_zooms(rows, title=None):
+    """Cut-outs of images, one row per place (e.g. a source), one panel per
+    image, each with its own color bar.
+
+    Parameters
+    ----------
+    rows : list of list of dict
+        The panels of every row, each a dict: ``"image"``, the cut-out
+        ``[n_l, n_m]`` (drawn as ``image.T`` with ``origin="lower"``);
+        ``"extent"``, ``[l_first, l_last, m_first, m_last]`` of its pixel
+        centres in arcseconds; ``"title"``; and optionally ``"unit"`` (the
+        color bar label), ``"beam"`` (``(major, minor, position angle)`` in
+        arcseconds and degrees, drawn as an ellipse in the lower left
+        corner), ``"marker"`` (``(l, m)`` in arcseconds, drawn as a cross),
+        ``"contour"`` (an array of the shape of ``"image"``, its 0.5 level drawn,
+        e.g. a mask) and ``"stretch"`` (``"asinh"``: linear below a hundredth
+        of the largest absolute value, logarithmic above, so that faint
+        emission shows next to bright spots).
+    title : str, optional
+        Figure title.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    from matplotlib.colors import AsinhNorm
+    from matplotlib.patches import Ellipse
+
+    n_columns = max(len(row) for row in rows)
+    figure, axes = _figure(len(rows), n_columns, panel_size=(2.7, 2.3))
+    for row_axes, row in zip(axes, rows, strict=True):
+        for ax in row_axes[len(row) :]:
+            ax.set_visible(False)
+        for ax, panel in zip(row_axes, row, strict=False):
+            image = np.asarray(panel["image"], dtype=np.float64)
+            first_l, last_l, first_m, last_m = panel["extent"]
+            # The extent of the pixel edges.
+            half_l = 0.5 * (last_l - first_l) / max(image.shape[0] - 1, 1)
+            half_m = 0.5 * (last_m - first_m) / max(image.shape[1] - 1, 1)
+            extent = [
+                first_l - half_l,
+                last_l + half_l,
+                first_m - half_m,
+                last_m + half_m,
+            ]
+            norm = None
+            largest = np.nanmax(np.abs(image)) if np.any(np.isfinite(image)) else 0.0
+            if panel.get("stretch") == "asinh" and largest > 0:
+                norm = AsinhNorm(linear_width=0.01 * largest)
+            drawn = ax.imshow(
+                image.T,
+                origin="lower",
+                extent=extent,
+                cmap="viridis",
+                aspect="equal",
+                interpolation="nearest",
+                norm=norm,
+            )
+            colorbar = figure.colorbar(
+                drawn, ax=ax, label=panel.get("unit"), shrink=0.85
+            )
+            if norm is not None:
+                colorbar.set_ticks(_asinh_ticks(norm.linear_width, image))
+            if panel.get("beam") is not None:
+                major, minor, angle = panel["beam"]
+                # The position angle is east of north and l grows to the east:
+                # the major axis points along (l, m) = (sin pa, cos pa).
+                width = abs(extent[1] - extent[0])
+                height = abs(extent[3] - extent[2])
+                ax.add_patch(
+                    Ellipse(
+                        (
+                            extent[0] + np.sign(extent[1] - extent[0]) * 0.18 * width,
+                            extent[2] + np.sign(extent[3] - extent[2]) * 0.18 * height,
+                        ),
+                        minor,
+                        major,
+                        angle=-angle,
+                        facecolor="none",
+                        edgecolor="white",
+                        linewidth=1.0,
+                    )
+                )
+            if panel.get("marker") is not None:
+                ax.plot(*panel["marker"], marker="+", color="#E69F00", markersize=10)
+            if panel.get("contour") is not None:
+                ax.contour(
+                    np.asarray(panel["contour"], dtype=np.float64).T,
+                    levels=[0.5],
+                    origin="lower",
+                    extent=extent,
+                    colors="#E69F00",
+                    linewidths=0.8,
+                )
+            # The image sets the view, not the beam ellipse or the marker.
+            ax.set_xlim(extent[0], extent[1])
+            ax.set_ylim(extent[2], extent[3])
+            ax.set_title(panel["title"], fontsize=8)
+            ax.tick_params(labelsize=7)
+    for ax in axes[-1]:
+        ax.set_xlabel("l offset (arcsec)", fontsize=8)
+    for ax in axes[:, 0]:
+        ax.set_ylabel("m offset (arcsec)", fontsize=8)
+    if title:
+        figure.suptitle(title, fontsize=11)
+    return figure
+
+
+def plot_mask(image, mask, extent, title=None, colorbar_label=None):
+    """A mask (its 0.5 level, e.g. the clean boxes) drawn over an image.
+
+    Parameters
+    ----------
+    image : array_like, [n_l, n_m]
+        The image under the mask (drawn as ``image.T`` with
+        ``origin="lower"``; a large one in blocks of its value of largest
+        magnitude, as :func:`plot_stokes_images` draws it).
+    mask : array_like, [n_l, n_m]
+        The mask (0 to 1); a block is in the mask when one of its pixels is.
+    extent : sequence of float
+        ``[l_first, l_last, m_first, m_last]`` of the pixel centres,
+        arcseconds.
+    title : str, optional
+        Figure title.
+    colorbar_label : str, optional
+        Label of the image's color bar.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    image = np.asarray(image, dtype=np.float64)
+    mask = np.asarray(mask, dtype=np.float64)
+    block = int(np.ceil(max(image.shape) / MAX_DRAWN_PIXELS))
+    if block > 1:
+        image = _block_extremes(image, block)
+        mask = _block_extremes(mask, block)
+    figure, axes = _figure(1, 1, panel_size=(6.0, 5.2))
+    ax = axes[0, 0]
+    drawn = ax.imshow(
+        image.T, origin="lower", extent=extent, cmap="viridis", aspect="equal"
+    )
+    figure.colorbar(drawn, ax=ax, label=colorbar_label, shrink=0.85)
+    ax.contour(
+        mask.T,
+        levels=[0.5],
+        origin="lower",
+        extent=extent,
+        colors="#E69F00",
+        linewidths=1.0,
+    )
+    ax.set_xlabel("l offset (arcsec)")
+    ax.set_ylabel("m offset (arcsec)")
+    if block > 1:
+        ax.set_title(f"({block} x {block} pixel blocks)", fontsize=9)
+    if title:
+        figure.suptitle(title, fontsize=11)
+    return figure
+
+
+def plot_cycle_convergence(planes, title=None):
+    """The imaging cycles of a deconvolution, plane by plane: the absolute
+    peak residual at the start of every cycle and at the end with the
+    thresholds, the iterations of every model update and the model flux
+    after it.
+
+    Parameters
+    ----------
+    planes : list of dict
+        One per plane drawn: ``"label"``; ``"stokes"`` (its color and marker);
+        ``"peak"``, the absolute peak residual inside the mask at the start of
+        each model update and, last, of the final residual (cycle 0 is the
+        dirty image); ``"cycle_threshold"``, the threshold of each model
+        update (drawn as steps); ``"threshold"``, the run's threshold of the
+        plane (a dotted line, None draws none); ``"iterations"`` and
+        ``"model_flux"`` of each model update.
+    title : str, optional
+        Figure title.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    figure, axes = _figure(1, 3, panel_size=(4.4, 3.3))
+    ax_peak, ax_iterations, ax_flux = axes[0]
+    thin = len(planes) > 8
+    floor = None
+    for index, plane in enumerate(planes):
+        style = _stokes_style(plane["stokes"], index)
+        line = {
+            "color": style["color"],
+            "marker": None if thin else style["marker"],
+            "markersize": 4,
+            "linewidth": 0.8 if thin else 1.5,
+            "alpha": 0.5 if thin else 1.0,
+        }
+        label = None if thin else plane["label"]
+        peak = np.abs(np.asarray(plane["peak"], dtype=np.float64))
+        cycles = np.arange(len(peak))
+        ax_peak.plot(cycles, np.where(peak > 0, peak, np.nan), label=label, **line)
+        cycle_threshold = np.asarray(plane["cycle_threshold"], dtype=np.float64)
+        if cycle_threshold.size:
+            ax_peak.step(
+                np.arange(cycle_threshold.size + 1),
+                np.append(cycle_threshold, cycle_threshold[-1]),
+                where="post",
+                color=style["color"],
+                linestyle="--",
+                linewidth=0.8,
+                alpha=0.7,
+                label=None if thin else f"cycle threshold, {plane['label']}",
+            )
+        if plane.get("threshold") is not None and plane["threshold"] > 0:
+            ax_peak.axhline(
+                plane["threshold"],
+                color=style["color"],
+                linestyle=":",
+                linewidth=1.2,
+                label=None if thin else f"threshold {plane['threshold']:.4g}",
+            )
+        positive = peak[peak > 0]
+        if positive.size:
+            floor = positive.min() if floor is None else min(floor, positive.min())
+        updates = np.arange(1, len(plane["iterations"]) + 1)
+        ax_iterations.plot(updates, plane["iterations"], **line)
+        ax_flux.plot(updates, plane["model_flux"], **line)
+    if floor is not None:
+        ax_peak.set_yscale("log")
+    ax_peak.set_xlabel("imaging cycle (0: the dirty image)")
+    ax_peak.set_ylabel("|peak residual| in the mask")
+    ax_peak.set_title("peak residual and thresholds", fontsize=10)
+    ax_iterations.set_xlabel("model update")
+    ax_iterations.set_ylabel("iterations")
+    ax_iterations.set_yscale("symlog", linthresh=1)
+    ax_iterations.set_title("iterations per model update", fontsize=10)
+    ax_flux.set_xlabel("model update")
+    ax_flux.set_ylabel("model flux (Jy)")
+    ax_flux.set_title("model flux after each model update", fontsize=10)
+    for ax in axes[0]:
+        ax.grid(True, **_GRID)
+        ax.xaxis.get_major_locator().set_params(integer=True)
+    if not thin:
+        ax_peak.legend(fontsize=6)
     if title:
         figure.suptitle(title, fontsize=11)
     return figure
@@ -393,6 +705,91 @@ def plot_continuum_selection(
     ax.set_ylabel("spectrum")
     ax.grid(True, **_GRID)
     ax.legend(fontsize=7)
+    if title:
+        figure.suptitle(title, fontsize=11)
+    return figure
+
+
+def plot_continuum_subtraction(
+    frequency,
+    mean_input,
+    mean_output,
+    continuum_time_fraction,
+    polarization,
+    title=None,
+):
+    """The mean spectrum before and after a continuum subtraction, per polarization.
+
+    Parameters
+    ----------
+    frequency : array_like, [n_frequency]
+        Hz, at least two channels.
+    mean_input, mean_output : array_like, [n_frequency, n_polarization]
+        The weighted mean visibilities over the times and baselines before and
+        after the subtraction; their amplitudes are drawn.
+    continuum_time_fraction : array_like, [n_frequency]
+        The fraction of the times at which a channel is a continuum channel:
+        shaded where it is 1, lighter where it is between 0 and 1.
+    polarization : list of str
+        The polarization labels of the columns.
+    title : str, optional
+        Figure title.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    n_polarization = len(polarization)
+    mean_input = np.asarray(mean_input).reshape(len(frequency), n_polarization)
+    mean_output = np.asarray(mean_output).reshape(len(frequency), n_polarization)
+    fraction = np.asarray(continuum_time_fraction, dtype=np.float64)
+    figure, axes = _figure(n_polarization, 1, panel_size=(8.0, 2.6), sharex=True)
+    for index, (ax, label) in enumerate(zip(axes[:, 0], polarization, strict=True)):
+        x = _frequency_axis(ax, frequency)
+        edges = np.concatenate(
+            [
+                [1.5 * x[0] - 0.5 * x[1]],
+                (x[:-1] + x[1:]) / 2,
+                [1.5 * x[-1] - 0.5 * x[-2]],
+            ]
+        )
+        for level, alpha, legend in (
+            (fraction >= 1.0, 0.25, "continuum at every time"),
+            ((fraction > 0.0) & (fraction < 1.0), 0.1, "continuum at some times"),
+        ):
+            changes = np.diff(np.concatenate([[0], level.astype(int), [0]]))
+            for run, (start, stop) in enumerate(
+                zip(
+                    np.flatnonzero(changes == 1),
+                    np.flatnonzero(changes == -1),
+                    strict=True,
+                )
+            ):
+                ax.axvspan(
+                    edges[start],
+                    edges[stop],
+                    color=_COLORS[2],
+                    alpha=alpha,
+                    linewidth=0,
+                    label=legend if run == 0 and index == 0 else None,
+                )
+        ax.plot(
+            x,
+            np.abs(mean_input[:, index]),
+            color=_COLORS[0],
+            linewidth=1.0,
+            label="before" if index == 0 else None,
+        )
+        ax.plot(
+            x,
+            np.abs(mean_output[:, index]),
+            color=_COLORS[1],
+            linewidth=1.0,
+            label="after" if index == 0 else None,
+        )
+        ax.set_ylabel(f"|mean {label}| (Jy)")
+        ax.grid(True, **_GRID)
+    axes[0, 0].legend(fontsize=7)
     if title:
         figure.suptitle(title, fontsize=11)
     return figure
@@ -733,6 +1130,8 @@ def plot_image_statistics(
     flagged_edge_channels=0,
     spectral_window_gap_factor=3.0,
     title=None,
+    unit="Jy/beam",
+    beam_area_pixels=None,
 ):
     """The per-plane statistics of an image variable against frequency.
 
@@ -798,6 +1197,15 @@ def plot_image_statistics(
         times the median spacing. Default 3.
     title : str, optional
         Figure title.
+    unit : str, optional
+        ``"statistics"``: the unit of the image, ``"Jy/beam"`` (default) or
+        ``"Jy/pixel"`` (a model, whose sum over the pixels is drawn as its
+        flux in Jy).
+    beam_area_pixels : float or array_like, optional
+        ``"statistics"``: the pixels a beam covers, per channel
+        ``[n_frequency]`` or per plane ``[n_frequency, n_stokes]``; with it
+        the sum over the pixels of a Jy/beam image is drawn as a flux in Jy,
+        the sum over the beam area.
 
     Returns
     -------
@@ -869,16 +1277,34 @@ def plot_image_statistics(
     for index, (ax, (name, values)) in enumerate(
         zip(axes.ravel(), panels, strict=False)
     ):
-        panel_title, unit = _IMAGE_STATISTIC_PANELS.get(name, (name, ""))
-        _per_stokes_panel(ax, x, gapped(values), stokes, unit, panel_title)
+        panel_title, panel_unit = _IMAGE_STATISTIC_PANELS.get(name, (name, ""))
+        panel_unit = panel_unit.replace("Jy/beam", unit)
         twin = _plane_statistic(planes, name + "_masked") if masked else None
+        if name == "sum" and unit == "Jy/pixel":
+            panel_title, panel_unit = "Flux (sum over pixels)", "Jy"
+        elif name == "sum" and beam_area_pixels is not None:
+            # A sum of Jy/beam over pixels is a flux once divided by the
+            # pixels a beam covers.
+            area = np.asarray(beam_area_pixels, dtype=np.float64)
+            area = np.broadcast_to(
+                area[:, None] if area.ndim == 1 else area, values.shape
+            )
+            values = values / area
+            twin = None if twin is None else twin / area
+            panel_title, panel_unit = "Flux (sum / beam area)", "Jy"
+        _per_stokes_panel(ax, x, gapped(values), stokes, panel_unit, panel_title)
         for stokes_index, label in enumerate(stokes if twin is not None else ()):
+            style = _stokes_style(label, stokes_index)
+            # Open markers, so that a single channel shows the series too.
             ax.plot(
                 x,
                 gapped(twin)[:, stokes_index],
-                color=_stokes_style(label, stokes_index)["color"],
+                color=style["color"],
                 linestyle="--",
                 linewidth=1.0,
+                marker=style["marker"],
+                markersize=6,
+                markerfacecolor="none",
                 label=f"Stokes {label} inside the mask",
             )
         if ax.get_legend() is not None:
@@ -1227,8 +1653,12 @@ def plot_deconvolution_summary(
         {int(code) for code in imaging_stop_code.ravel() if np.isfinite(code)}
     )
     ax.set_yticks(codes)
+    # The whole description, wrapped (a cut one can lose its meaning).
     ax.set_yticklabels(
-        [f"{code} {imaging_stop_descriptions.get(code, '')[:30]}" for code in codes],
+        [
+            textwrap.fill(f"{code} {imaging_stop_descriptions.get(code, '')}", 24)
+            for code in codes
+        ],
         fontsize=7,
     )
     ax.set_title("cycle control stop code", fontsize=10)
@@ -1317,12 +1747,35 @@ def plot_deconvolution_summary(
                 color=_stokes_style(label, index)["color"],
                 linestyle="--",
                 linewidth=1.0,
+                # a single channel draws a mark, not a line
+                marker="_",
+                markersize=16,
                 label=f"threshold, Stokes {label}",
             )
     if np.any(np.concatenate([peaks["start"].ravel(), peaks["final"].ravel()]) > 0):
         ax.set_yscale("log")
+        # A peak of 0 (e.g. a plane with no signal) has no place on the log
+        # axis: it is marked on the axis floor instead of dropped.
+        floor = ax.get_ylim()[0]
+        for index, label in enumerate(stokes):
+            zero = (peaks["final"][:, index] == 0) | (peaks["start"][:, index] == 0)
+            if zero.any():
+                ax.plot(
+                    x[zero],
+                    np.full(int(zero.sum()), floor),
+                    linestyle="none",
+                    marker="v",
+                    markersize=6,
+                    color=_stokes_style(label, index)["color"],
+                    clip_on=False,
+                    label=f"0, Stokes {label} (on the axis floor)",
+                )
+        ax.set_ylim(bottom=floor)
     ax.set_ylabel("|peak residual|")
-    ax.set_title("peak residual: start of the first model update, final", fontsize=10)
+    ax.set_title(
+        "peak residual in the mask: start of the first model update, final",
+        fontsize=10,
+    )
     ax.grid(True, **_GRID)
     ax.legend(fontsize=7)
 
@@ -1393,26 +1846,51 @@ def plot_antenna_positions(antenna_name, east, north, up, title=None):
         1, 2, gridspec_kw={"width_ratios": [1.0, 1.4]}
     )
     ax_plane.plot(east, north, "o", color=_COLORS[0], markersize=5)
-    for name, x, y in zip(antenna_name, east, north, strict=True):
-        ax_plane.annotate(
-            name,
-            (x, y),
-            xytext=(3, 3),
-            textcoords="offset points",
-            fontsize=6,
-            color="#1f2328",
+    # A name is written only where it does not crowd: the antenna's nearest
+    # neighbour is at least 3 % of the array's extent away.
+    position = np.stack([east, north], axis=-1)
+    extent = max(float(np.ptp(east)), float(np.ptp(north)), 1e-9)
+    named = []
+    for index, (name, x, y) in enumerate(zip(antenna_name, east, north, strict=True)):
+        others = np.delete(position, index, axis=0)
+        nearest = (
+            np.min(np.hypot(others[:, 0] - x, others[:, 1] - y))
+            if len(others)
+            else np.inf
         )
+        if nearest >= 0.03 * extent:
+            named.append(name)
+            ax_plane.annotate(
+                name,
+                (x, y),
+                xytext=(3, 3),
+                textcoords="offset points",
+                fontsize=6,
+                color="#1f2328",
+            )
     ax_plane.set_aspect("equal", adjustable="datalim")
     ax_plane.set_xlabel("east (m)")
     ax_plane.set_ylabel("north (m)")
-    ax_plane.set_title("antenna positions", fontsize=10)
+    ax_plane.set_title(
+        "antenna positions"
+        + (
+            f" ({len(named)} of {len(antenna_name)} named)"
+            if len(named) < len(antenna_name)
+            else ""
+        ),
+        fontsize=10,
+    )
     ax_plane.grid(True, **_GRID)
 
     index = np.arange(len(antenna_name))
     ax_height.plot(index, up, "o", color=_COLORS[0], markersize=5)
-    ax_height.set_xticks(index)
-    ax_height.set_xticklabels(antenna_name, rotation=90, fontsize=6)
+    # At most about 40 names along the axis, every k-th antenna's.
+    every = max(1, int(np.ceil(len(antenna_name) / 40)))
+    ax_height.set_xticks(index[::every])
+    ax_height.set_xticklabels(antenna_name[::every], rotation=90, fontsize=6)
     ax_height.set_xlim(-0.5, len(antenna_name) - 0.5)
+    if every > 1:
+        ax_height.set_xlabel(f"antenna (every {ordinal(every)} named)", fontsize=8)
     ax_height.set_ylabel("up (m)")
     ax_height.set_title("antenna heights", fontsize=10)
     ax_height.grid(True, **_GRID)

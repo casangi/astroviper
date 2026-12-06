@@ -2807,6 +2807,7 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         "processing_function_threads": 1,
         "fft_backend": "pyfftw",
         "complex_dtype": np.complex64,
+        "kernels": None,
     }
     monkeypatch.setattr(
         continuum_node,

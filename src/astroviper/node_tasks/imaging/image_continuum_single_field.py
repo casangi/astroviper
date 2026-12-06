@@ -745,6 +745,7 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
             input_params.get("processing_function_threads", 1)
         ),
         "fft_backend": input_params.get("fft_backend", "pyfftw"),
+        "kernels": input_params.get("kernels"),
         "image_data_variables_keep": input_params.get(
             "image_data_variables_keep",
             [],
@@ -1128,6 +1129,7 @@ def residual_update_continuum_single_field(
     observed_visibility_grid_xds=None,
     gridding_kernel_params=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
     calculate_auto_sensitivity: bool = False,
     gridder="anti_alias",
@@ -1427,6 +1429,31 @@ def residual_update_continuum_single_field(
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
         not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
         uses no kernel: ``gridding_kernel_params`` must then be ``None``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -1738,6 +1765,7 @@ def residual_update_continuum_single_field(
         primary_beam_limit=primary_beam_limit,
         mvc_model_update_approximation=mvc_model_update_approximation,
         gridding_kernel_params=gridding_kernel_params,
+        kernels=kernels,
         input_checked=True,
         gridder=gridder,
     )
@@ -1936,6 +1964,7 @@ def grid_imaging_weight_density_continuum_node(
     input_data=None,
     task_id=0,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Grid one visibility partition's contribution to the global weight density.
@@ -2039,6 +2068,31 @@ def grid_imaging_weight_density_continuum_node(
     task_id : int, optional
         Identifier of the parallel chunk being processed.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -2179,6 +2233,7 @@ def grid_imaging_weight_density_continuum_node(
         single_precision_gridding=single_precision_gridding,
         processing_function_threads=processing_function_threads,
         input_checked=True,
+        kernels=kernels,
     )
 
     T_grid_weight_density = time.time() - start
@@ -2266,6 +2321,7 @@ def degrid_imaging_weights_continuum_node(
     input_data=None,
     task_id=0,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Create final imaging weights for one visibility partition.
@@ -2383,6 +2439,31 @@ def degrid_imaging_weights_continuum_node(
     task_id : int, optional
         Identifier of the parallel chunk being processed.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -2520,6 +2601,7 @@ def degrid_imaging_weights_continuum_node(
         overwrite=True,
         processing_function_threads=processing_function_threads,
         input_checked=True,
+        kernels=kernels,
     )
 
     T_degrid_imaging_weights = time.time() - start
@@ -2756,6 +2838,7 @@ def _prepare_continuum_image(
             fft_backend=config["fft_backend"],
             complex_dtype=config["complex_dtype"],
             gcf_xds=gridding_kernel,
+            kernels=config["kernels"],
         )
 
     if continuum_mode == "mfs" and residual_output_name not in img_xds:
@@ -2942,6 +3025,7 @@ def _prepare_continuum_image(
                 fft_backend=config["fft_backend"],
                 complex_dtype=config["complex_dtype"],
                 gcf_xds=gridding_kernel,
+                kernels=config["kernels"],
             )
 
         # register name of data group
@@ -3253,6 +3337,7 @@ def _prepare_post_update_continuum_model_state(
             ),
             fft_backend=input_params.get("fft_backend", "pyfftw"),
             gridding_kernel_params=input_params.get("gridding_kernel_params"),
+            kernels=input_params.get("kernels"),
             input_checked=input_checked or input_params.get("input_checked", False),
             gridder=input_params.get("gridder", "anti_alias"),
         )
@@ -4403,6 +4488,7 @@ def model_update_continuum_single_field(
         write_back_deconvolver_residual=(
             input_params.get("cycle_acceleration", "none") == "conjugate_gradient"
         ),
+        kernels=input_params.get("kernels"),
         input_checked=True,
         product_config=input_params,
         hessian_cache=hessian_cache,

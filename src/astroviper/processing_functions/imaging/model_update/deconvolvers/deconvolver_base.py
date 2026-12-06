@@ -39,6 +39,7 @@ class Deconvolver(metaclass=Interface):
         processing_function_threads=1,
         mask_cube=None,
         *,
+        kernels: str | dict | None = None,
         input_checked=False,
     ):
         """Run one model update: clean the residual into the model, in place.
@@ -66,6 +67,9 @@ class Deconvolver(metaclass=Interface):
             Threads of the C++ kernel.
         mask_cube : numpy.ndarray or None, optional
             Clean mask, shaped like the residual; ``None`` for none.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
         input_checked : bool, optional
             Skip the configuration check, which the caller has made.
 

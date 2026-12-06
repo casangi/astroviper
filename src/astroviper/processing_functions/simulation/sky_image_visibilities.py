@@ -31,6 +31,8 @@ def sky_image_visibilities(
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     fft_backend: str = "pyfftw",
+    *,
+    kernels: str | dict | None = None,
 ) -> np.ndarray:
     """Visibilities of a Stokes sky image on the simulated baselines.
 
@@ -66,6 +68,9 @@ def sky_image_visibilities(
         Threads of the prediction kernels.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library of ``predict="gridded"``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -183,6 +188,7 @@ def sky_image_visibilities(
             chan_mode="cube",
             processing_function_threads=processing_function_threads,
             gridder="direct_fourier_transform",
+            kernels=kernels,
         )
     else:
         from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
@@ -213,6 +219,7 @@ def sky_image_visibilities(
             complex_dtype=np.complex128,
             gcf_xds=kernel,
             fft_backend=fft_backend,
+            kernels=kernels,
         )
         get_visibility_grid_single_field(
             ms_xds,
@@ -226,5 +233,6 @@ def sky_image_visibilities(
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             gridder="anti_alias",
+            kernels=kernels,
         )
     return np.asarray(ms_xds["VISIBILITY_MODEL"].values, dtype=np.complex128)

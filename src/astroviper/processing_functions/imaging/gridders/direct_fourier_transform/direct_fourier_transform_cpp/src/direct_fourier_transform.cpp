@@ -148,7 +148,13 @@ template <typename ImageT>
 inline void add_to_pixel(ImageT* pixel, double re, double im) {
     if constexpr (is_complex<ImageT>::value) {
         using Element = typename ImageT::value_type;
-        astroviper::scalar_add(pixel, 0, ImageT(static_cast<Element>(re), static_cast<Element>(im)));
+        // The two Element additions of std::complex's +=, one byte-safe scalar
+        // access per part. A whole std::complex through scalar_add is built on
+        // the stack and read back at once on every pixel (a stalled store
+        // forward), which also keeps this loop from vectorising.
+        Element* parts = reinterpret_cast<Element*>(pixel);
+        astroviper::scalar_add(parts, 0, static_cast<Element>(re));
+        astroviper::scalar_add(parts, 1, static_cast<Element>(im));
     } else {
         (void)im;
         astroviper::scalar_add(pixel, 0, static_cast<ImageT>(re));

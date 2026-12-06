@@ -118,6 +118,8 @@ def simulate_processing_set(
     monitor_resources_seconds: float | None = None,
     report: str | None = None,
     fft_backend: str = "pyfftw",
+    *,
+    kernels: str | dict | None = None,
 ) -> dict:
     """Simulate the visibilities of a sky of analytic components and write them as an MSv4 processing set.
 
@@ -357,11 +359,40 @@ def simulate_processing_set(
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. ``None`` (default): no report.
+        the results intact. The reports of ``image_cube_single_field`` and
+        ``simulate_processing_set`` start with the parameters of the call and
+        the kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change). ``None`` (default): no report.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -379,21 +410,25 @@ def simulate_processing_set(
 
     Notes
     -----
-    The report's results section (see
-    :func:`~astroviper.distributed_applications.simulation.simulate_processing_set_report.simulate_processing_set_report`):
-    a summary of the array and the observation (shortest and longest
-    baseline), the natural weighting point source sensitivity per channel and
+    The report (see
+    :func:`~astroviper.distributed_applications.simulation.simulate_processing_set_report.simulate_processing_set_report`)
+    starts with the parameters of the call and the kernels that ran; its
+    results section: a summary of the array and the observation (shortest
+    and longest baseline, elevation and hour angle, w, the shortest projected
+    baseline against the dish diameter), the natural weighting point source sensitivity per channel and
     Stokes plane, the antenna positions, the uv coverage at the centre
     frequency, cross sections of the point spread function (made with
     :func:`~astroviper.distributed_applications.imaging.point_spread_function_cube_single_field.point_spread_function_cube_single_field`)
-    with its fitted Gaussian, and the image and spectrum of the sky
-    components themselves, per Stokes plane.
+    with its fitted Gaussian, and the table, the image and the spectrum of
+    the sky components themselves, per Stokes plane.
 
     See Also
     --------
     astroviper.node_tasks.simulation.simulate_processing_set
     astroviper.processing_functions.simulation.simulate_processing_set
     """
+    # The call as made, for the report.
+    call_parameters = dict(locals())
     from astroviper.utils.data_partitioning import resolve_processing_function_threads
 
     processing_function_threads = resolve_processing_function_threads(
@@ -412,6 +447,9 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
+    from astroviper.processing_functions.imaging.config_check._common import (
+        check_kernels,
+    )
     from astroviper.processing_functions.simulation.antenna_beams import (
         dish_diameters_of_beam_models,
         resolve_beam_params,
@@ -563,6 +601,7 @@ def simulate_processing_set(
         beam_model_map,
         pointing_ra_dec,
     )
+    check_kernels(kernels)
     normalized_components = normalize_sky_components(
         all_components, n_time, n_frequency, direction_frame
     )
@@ -718,7 +757,15 @@ def simulate_processing_set(
         "processing_function_threads": processing_function_threads,
         "implementation": implementation,
         "fft_backend": fft_backend,
+        "kernels": kernels,
     }
+    if report is not None:
+        from astroviper.utils.report import report_kernels
+
+        # The report says which implementation ran each kernel call: a
+        # selection is traced (see report_kernels; results unchanged).
+        kernels = report_kernels(kernels, ps_store)
+        input_params["kernels"] = kernels
     # dish diameters are resolved here once so the node tasks never fail late
     dish_diameters_of_beam_models(beam_models)
 
@@ -821,11 +868,23 @@ def simulate_processing_set(
         "report": None,
     }
     if report is not None:
+        from inspect import signature
+
         from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
             simulate_processing_set_report,
         )
         from astroviper.utils.report import make_report
 
+        # The defaults of the call and the selection, which the report shows.
+        parameter_defaults = {
+            name: parameter.default
+            for name, parameter in signature(simulate_processing_set).parameters.items()
+        }
+        kernel_selection = None
+        if kernels is not None:
+            from astroviper._kernels import parse_kernels
+
+            kernel_selection = dict(parse_kernels(kernels).selection)
         result["report"] = make_report(
             simulate_processing_set_report,
             result,
@@ -839,6 +898,11 @@ def simulate_processing_set(
             mpi_cluster_setup=mpi_cluster_setup,
             thread_info=thread_info,
             fft_backend=fft_backend,
+            kernels=kernels,
+            parameters=call_parameters,
+            parameter_defaults=parameter_defaults,
+            kernel_selection=kernel_selection,
+            uvw_params=uvw_params,
         )
     return result
 

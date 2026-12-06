@@ -617,14 +617,43 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path):
         "Noise",
         "Point spread function",
         "Sky components",
+        "Run",
+        "Parameters",
+        "Kernels",
+        "This report",
     ):
         assert f">{heading}</h" in text, heading
+    assert "<th>noise_params</th>" in text and "w term</th>" in text
+    assert "in the simulated phases (uvw_params w_term True)" in text
+    assert "kernels=None: every kernel call ran the reference" in text
+    for row in (
+        "w, centre frequency",
+        "elevation of the phase centre",
+        "hour angle of the phase centre",
+        "shortest projected baseline",
+    ):
+        assert f"<th>{row}</th>" in text, row
+    assert "(icrs)" in text and "wavelengths, RMS" in text
+    assert "The beam spans" in text
+    assert "The sky components at channel 1" in text and "<td>gaussian</td>" in text
+    # what the run returned and wrote
+    for heading in ("Output", "Processing set", "MSv4 VLA_SBand"):
+        assert f">{heading}</h" in text, heading
+    assert "ps_xdt.xr_ps.summary(), 1 MSv4s" in text
+    assert "The MSv4 VLA_SBand conforms to its XRADIO schema" in text
+    assert "The node task timing frame" in text
+    assert "observation_info" in text and "The dimensions of the antenna_xds." in text
+    assert "The output section could not be made" not in text
     assert "Cluster CPU" in text and "CPU per worker slot" in text
     assert "CPU per task" in text
-    assert "most a given time (T_simulate_task)" in text
+    assert "Task time distribution: one task, of " in text
     assert "shortest baseline" in text and "longest baseline" in text
-    # processing (9 without I/O counters) and the 6 results figures
-    assert text.count("data:image/png;base64,") >= 9 + 6
+    # processing: the task stream, the task phase times (one task has no time
+    # distribution) and the cluster, per-slot and per-task CPU and memory
+    # figures, each with an I/O figure where the monitor recorded I/O (its
+    # counters exist on Linux only); then the 6 results figures
+    io = "read_chars" in timing and bool(timing["read_chars"].notna().any())
+    assert text.count("data:image/png;base64,") == 1 + 1 + 3 * (2 + io) + 6
     assert (
         tmp_path / "vla_sim_report_files" / "point_spread_function.img.zarr"
     ).exists()
@@ -662,7 +691,10 @@ def test_report_of_a_spectral_window_added_to_a_processing_set(tmp_path):
     run(tmp_path, frequency_params=c_band)
     result, _ = run(tmp_path, report="html")
     text = _report_text(result["report"])
-    assert "VLA_SBand" in text and "VLA_CBand" not in text
+    observation = text.split("<h3>Observation</h3>")[1].split("<h3>")[0]
+    assert "VLA_SBand" in observation and "VLA_CBand" not in observation
+    # the summary of the processing set lists both
+    assert "ps_xdt.xr_ps.summary(), 2 MSv4s (this run wrote VLA_SBand)" in text
 
 
 def test_unknown_report_format_is_refused(tmp_path):
@@ -796,3 +828,66 @@ def test_unknown_fft_backend_is_refused(tmp_path, fft_backend):
     with pytest.raises(AssertionError, match="fft_backend"):  # the param.json schema
         run(tmp_path, fft_backend=fft_backend)
     assert not (tmp_path / "vla_sim.ps.zarr").exists()
+
+
+def test_report_parts_of_the_observation():
+    """The channels text, the w term and the truncation note of the point
+    spread function of the simulation report."""
+    from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
+        _add_psf_uv_grid_coverage,
+        _channels_text,
+    )
+
+    assert _channels_text([8e9], 5e7) == "1 of 50 MHz at 8 GHz"
+    assert _channels_text([8e9, 8.05e9], 5e7) == "2 of 50 MHz, 8 to 8.05 GHz"
+
+    class Document:
+        def __init__(self):
+            self.notes = []
+
+        def note(self, text):
+            self.notes.append(text)
+
+    arcsec = np.pi / (180 * 3600)
+    rng = np.random.default_rng(1)
+    observation = {
+        "uvw": rng.uniform(-3e3, 3e3, size=(1000, 3)),
+        "frequency": np.array([3e9]),
+        "time_stride": 2,
+    }
+    document = Document()
+    _add_psf_uv_grid_coverage(
+        document, observation, [64, 64], [-2 * arcsec, 2 * arcsec]
+    )
+    assert document.notes == []  # at most 30 of 45.8 kilo wavelengths: on the grid
+    document = Document()
+    _add_psf_uv_grid_coverage(
+        document, observation, [64, 64], [-20 * arcsec, 20 * arcsec]
+    )
+    (note,) = document.notes
+    assert note.startswith("This point spread function is truncated: ")
+    assert "of every 2nd time" in note and "keeps them all" in note
+
+
+def test_report_of_a_sky_model_image_run(tmp_path):
+    """A sky_model_image run: the report shows the image, its nonzero pixels,
+    its total flux and zooms on its emission."""
+    arcsec = np.pi / (180 * 3600)
+    sky_image_params = {
+        "image_store": str(tmp_path / "sky.img.zarr"),
+        "image_size": [64, 64],
+        "cell_size": [-10 * arcsec, 10 * arcsec],
+    }
+    run(tmp_path, sky_image_params=sky_image_params)  # the sky image to predict
+    result, _ = run(
+        tmp_path,
+        point_source_flux=None,
+        point_source_ra_dec=None,
+        sky_model_image=sky_image_params["image_store"],
+        report="html",
+    )
+    text = _report_text(result["report"])
+    assert ">Sky model image</h3>" in text
+    assert "1 nonzero pixels" in text and "totals 1 " in text
+    assert "Zooms on the 1 largest regions of nonzero pixels" in text
+    assert "The sky model image could not be shown" not in text
