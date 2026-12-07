@@ -1,0 +1,35 @@
+"""The interface class Imager declares no imager and implements nothing."""
+
+import inspect
+
+import pytest
+
+from astroviper.processing_functions.imaging.imager_base import Imager
+
+
+def test_imager_declares_no_imager():
+    assert Imager.name is None
+    assert Imager.imaging_kind is None
+    assert Imager.field_layout is None
+    assert Imager.continuum_mode is None
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "imaging_setup",
+        "residual_update",
+        "combine",
+        "model_update",
+        "imaging_conclude",
+    ],
+)
+def test_imager_methods_are_static_and_not_implemented(method):
+    assert isinstance(Imager.__dict__[method], staticmethod)
+    function = getattr(Imager, method)
+    n_positional = sum(
+        parameter.kind is parameter.POSITIONAL_OR_KEYWORD
+        for parameter in inspect.signature(function).parameters.values()
+    )
+    with pytest.raises(NotImplementedError):
+        function(*[None] * n_positional)

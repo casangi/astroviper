@@ -201,6 +201,22 @@ CHAIN = {
     ): KEYWORD,
     (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"): KEYWORD,
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): KEYWORD,
+    # the imagers: the interface and its implementations
+    (f"{IM}/imager_base.py", "Imager.imaging_setup"): KEYWORD,
+    (f"{IM}/imager_base.py", "Imager.residual_update"): KEYWORD,
+    (f"{IM}/imager_base.py", "Imager.model_update"): KEYWORD,
+    (
+        f"{IM}/imager_cube_single_field.py",
+        "ImagerCubeSingleField.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_cube_single_field.py",
+        "ImagerCubeSingleField.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_cube_single_field.py",
+        "ImagerCubeSingleField.model_update",
+    ): KEYWORD,
     # the gridders (grid, dft_image, dft): the interface, its implementations,
     # the call-site functions and their callers
     (f"{GR}/gridder_base.py", "Gridder.grid"): KEYWORD,
@@ -359,6 +375,9 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "Gridder.uv_to_image"),
     (f"{GR}/gridder_base.py", "Gridder.image_to_uv"),
     (f"{DC}/deconvolver_base.py", "Deconvolver.deconvolve"),
+    (f"{IM}/imager_base.py", "Imager.imaging_setup"),
+    (f"{IM}/imager_base.py", "Imager.residual_update"),
+    (f"{IM}/imager_base.py", "Imager.model_update"),
 }
 
 #: The registries of the interface classes: (file, name) of a module-level
@@ -366,6 +385,7 @@ INTERFACE_METHODS = {
 REGISTRIES = {
     (f"{GR}/gridder_registry.py", "GRIDDERS"),
     (f"{DC}/deconvolver_registry.py", "DECONVOLVERS"),
+    (f"{IM}/imager_registry.py", "IMAGERS"),
 }
 MAKE_REGISTRY = ("astroviper.utils.interface", ("make_registry",))
 

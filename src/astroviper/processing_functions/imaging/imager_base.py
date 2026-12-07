@@ -1,0 +1,208 @@
+"""The interface of the imagers.
+
+An imager holds the stages of one imaging mode that the imaging cycle calls:
+the setup, the residual update, the combination of its parts, the model
+update and the conclusion.
+"""
+
+from astroviper.utils.interface import Interface
+
+
+class Imager(metaclass=Interface):
+    """Base class of the imagers.
+
+    An interface class (:class:`~astroviper.utils.interface.Interface`): the
+    constants declare an imager, and its static methods are called through
+    the class. Here the methods raise ``NotImplementedError``. The arguments
+    and the return value of each method follow :attr:`imaging_kind`: those
+    listed are for ``"cube"``.
+
+    Attributes
+    ----------
+    name : str or None
+        Registry key of the imager.
+    imaging_kind : str or None
+        ``"cube"`` or ``"continuum"``.
+    field_layout : str or None
+        ``"single_field"``.
+    continuum_mode : str or None
+        The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
+    """
+
+    name = None
+    imaging_kind = None
+    field_layout = None
+    continuum_mode = None
+
+    @staticmethod
+    def imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        imaging_weights_params,
+        processing_set_data_group_name="corrected",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="pyfftw",
+        image_data_variables_keep=None,
+        image_data_group_out_name="residual",
+        psf_fitting_method="astroviper",
+        gridding_kernel_params=None,
+        primary_beam_params=None,
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
+    ):
+        """Make the once-per-chunk products before the imaging cycles.
+
+        Parameters
+        ----------
+        ps_xdt, img_xds, image_params, imaging_weights_params, processing_set_data_group_name, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_out_name, psf_fitting_method, gridding_kernel_params, primary_beam_params, input_checked, gridder
+            As for
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the setup's products.
+        timing_df : pandas.DataFrame
+            One-row timing frame of the setup.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def residual_update(
+        ps_xdt,
+        img_xds,
+        image_params,
+        model_exists,
+        processing_set_data_group_name="corrected",
+        instrument_polarization_basis="linear",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="pyfftw",
+        image_data_variables_keep=None,
+        image_data_group_in_name="model",
+        image_data_group_out_name="residual",
+        last_residual_update=False,
+        gridding_kernel_params=None,
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
+    ):
+        """Make the residual of the current model.
+
+        Parameters
+        ----------
+        ps_xdt, img_xds, image_params, model_exists, processing_set_data_group_name, instrument_polarization_basis, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_in_name, image_data_group_out_name, last_residual_update, gridding_kernel_params, input_checked, gridder
+            As for
+            :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_cube_single_field`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the residual.
+        timing_df : pandas.DataFrame
+            One-row timing frame of the residual update.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def combine(img_xds):
+        """Make the image from the products of the residual update.
+
+        Parameters
+        ----------
+        img_xds : xarray.Dataset
+            The image dataset of one residual update.
+
+        Returns
+        -------
+        xarray.Dataset
+            The image dataset; a cube has nothing to combine.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def model_update(
+        img_xds,
+        deconvolver,
+        deconvolve_params,
+        model_exists,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="model",
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+    ):
+        """Update the model from the residual.
+
+        Parameters
+        ----------
+        img_xds, deconvolver, deconvolve_params, model_exists, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_cube_single_field`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        imaging_dict : dict
+            The statistics of the model update.
+        timing_df : pandas.DataFrame
+            One-row timing frame of the model update.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def imaging_conclude(
+        img_xds,
+        cycle_control_params,
+        model_exists,
+        restore,
+        restoration_output,
+        restoring_beam,
+        image_data_variables_keep,
+        processing_function_threads,
+        fft_backend,
+        *,
+        input_checked: bool = False,
+    ):
+        """Make the products of the image after the last imaging cycle.
+
+        Without a model update, a zero model (and the mask a model update
+        would have made); with ``restore``, the restored image.
+
+        Parameters
+        ----------
+        img_xds : xarray.Dataset
+            The image dataset after the last residual update.
+        cycle_control_params : dict
+            The cycle controls of the imaging cycles.
+        model_exists : bool
+            Whether a model update ran.
+        restore, restoration_output, restoring_beam, image_data_variables_keep, processing_function_threads, fft_backend
+            As for
+            :func:`~astroviper.processing_functions.imaging.imaging_cycle.imaging_cycle`
+            (``image_data_variables_keep`` a list).
+        input_checked : bool, optional
+            Skip the configuration check of the restore.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the conclusion's products.
+        timing_df : pandas.DataFrame or None
+            One-row timing frame of the restore; ``None`` without it.
+        """
+        raise NotImplementedError

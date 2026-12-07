@@ -3,6 +3,7 @@ from astroviper.utils.param_docs import shares_param_docs
 
 @shares_param_docs
 def imaging_cycle(
+    imager,
     ps_xdt,
     img_xds,
     image_params,
@@ -48,6 +49,10 @@ def imaging_cycle(
 
     Parameters
     ----------
+    imager : str
+        Registry name of the imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
+        whose methods run the stages: ``"cube_single_field"``.
     ps_xdt : xarray.DataTree
         Visibility data for this chunk.
     img_xds : xarray.Dataset
@@ -627,7 +632,11 @@ def imaging_cycle(
             CUBE_SINGLE_FIELD,
             check_config,
         )
+        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+            check_imager,
+        )
 
+        check_imager(imager, mode=CUBE_SINGLE_FIELD)
         check_config(locals(), mode=CUBE_SINGLE_FIELD)
 
     import time
@@ -639,17 +648,9 @@ def imaging_cycle(
     from astroviper.processing_functions.image_analysis.make_auto_mask import (
         make_auto_mask,
     )
-    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-        imaging_setup_single_field,
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
         make_subtraction_point_spread_function_single_field,
-    )
-    from astroviper.processing_functions.imaging.model_update.model_update import (
-        model_update_cube_single_field,
-    )
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        residual_update_cube_single_field,
     )
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
@@ -683,7 +684,7 @@ def imaging_cycle(
     combined_imaging_dict = {}
 
     start = time.time()
-    img_xds, setup_return_df = imaging_setup_single_field(
+    img_xds, setup_return_df = IMAGERS[imager].imaging_setup(
         ps_xdt,
         img_xds,
         image_params,
@@ -749,7 +750,7 @@ def imaging_cycle(
     while True:
         # ---- Residual-update phase ----
         start = time.time()
-        img_xds, residual_return_df = residual_update_cube_single_field(
+        img_xds, residual_return_df = IMAGERS[imager].residual_update(
             ps_xdt,
             img_xds,
             image_params,
@@ -768,6 +769,7 @@ def imaging_cycle(
         t_residual_update = time.time() - start
         timing["T_residual_update"] += t_residual_update
         accumulate_timing(timing, residual_return_df)
+        img_xds = IMAGERS[imager].combine(img_xds)
         if not model_exists:
             install_clean_mask(img_xds, clean_mask)
         if auto_mask_params is not None:
@@ -878,7 +880,7 @@ def imaging_cycle(
             (
                 imaging_dict,
                 model_update_return_df,
-            ) = model_update_cube_single_field(
+            ) = IMAGERS[imager].model_update(
                 img_xds,
                 deconvolver,
                 deconvolve_params,
@@ -922,50 +924,10 @@ def imaging_cycle(
     # The PSF of twice the image size is freed before the restore.
     subtraction_psf_cube = deconvolve_params = None
 
-    if not model_exists:
-        # No model update ran. Make what one without components would have
-        # left, so that every channel of a node task holds the same
-        # variables: a zero model, as continuum imaging writes, and, when a
-        # model update could run, the mask it would have made.
-        import xarray as xr
-
-        from astroviper.processing_functions.image_analysis.make_mask import (
-            make_mask,
-        )
-        from astroviper.utils.data_group_tools import (
-            create_data_groups_in_and_out,
-            modify_data_groups_xds,
-        )
-
-        if (
-            cycle_control_params["max_iter"] > 0
-            and cycle_control_params["max_cycles"] != 0
-            and img_xds.attrs["data_groups"]["residual"].get("mask") is None
-        ):
-            make_mask(
-                img_xds,
-                primary_beam_limit=cycle_control_params.get("primary_beam_limit", 0.0),
-                image_data_group_in_name="residual",
-                image_data_group_out_name="residual",
-                combine_mask=False,
-                overwrite=False,
-            )
-        residual_group, model_group = create_data_groups_in_and_out(
-            img_xds,
-            data_group_in_name="residual",
-            data_group_out_name="model",
-            data_group_out_modified={"sky": "SKY_MODEL"},
-            overwrite=True,
-        )
-        img_xds[model_group["sky"]] = xr.zeros_like(img_xds[residual_group["sky"]])
-        modify_data_groups_xds(
-            img_xds, "model", model_group, description="Created model."
-        )
-
-    # Restore: convolve the model with the clean beam and add the residual
-    # (a zero model restores to the residual); the model/residual/beam-fit all
-    # live on img_xds at this point. restore_image self-times and returns a
-    # one-row timing frame (``T_restore``) folded in like the other steps.
+    # Conclude: the imager makes a zero model when no model update ran, then
+    # restores (the model convolved with the clean beam plus the residual).
+    # restore_image self-times and returns a one-row timing frame
+    # (``T_restore``) folded in like the other steps.
     timing["T_restore"] = 0.0
     # The primary beam corrected restored image is made in the same pass as
     # the restored image: the model is divided by the primary beam before its
@@ -973,30 +935,19 @@ def imaging_cycle(
     # restore may overwrite it. The deconvolver's primary_beam_limit is the
     # blanking cutoff when set, else the CASA pblimit default of 0.2.
     timing["T_correct_sky_by_primary_beam"] = 0.0
-    if restore:
-        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-            restore_image,
-        )
-
-        img_xds, restore_return_df = restore_image(
-            img_xds,
-            image_data_group_in_residual_name="residual",
-            image_data_group_in_model_name="model",
-            image_data_group_out_restore_name="restored",
-            processing_function_threads=processing_function_threads,
-            # The model cube is dead weight after the restore unless it is
-            # written to the output store; let the restore reuse its buffer
-            # instead of allocating a fresh restored cube.
-            consume_model="sky_model" not in image_data_variables_keep,
-            restoration_output=restoration_output,
-            restoring_beam=restoring_beam,
-            input_checked=True,
-            primary_beam_limit=(
-                cycle_control_params.get("primary_beam_limit", 0.0) or 0.2
-            ),
-            fft_backend=fft_backend,
-        )
-        accumulate_timing(timing, restore_return_df)
+    img_xds, restore_return_df = IMAGERS[imager].imaging_conclude(
+        img_xds,
+        cycle_control_params,
+        model_exists,
+        restore,
+        restoration_output,
+        restoring_beam,
+        image_data_variables_keep,
+        processing_function_threads,
+        fft_backend,
+        input_checked=True,
+    )
+    accumulate_timing(timing, restore_return_df)
 
     timing["task_id"] = task_id
     timing["n_channels"] = img_xds.sizes["frequency"]

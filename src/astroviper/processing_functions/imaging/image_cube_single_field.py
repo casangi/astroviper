@@ -634,6 +634,7 @@ def image_cube_single_field(
     from astroviper.processing_functions.imaging.imaging_cycle import imaging_cycle
 
     return imaging_cycle(
+        "cube_single_field",
         ps_xdt,
         img_xds,
         image_params,
