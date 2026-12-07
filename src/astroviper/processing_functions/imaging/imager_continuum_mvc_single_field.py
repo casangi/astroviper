@@ -7,6 +7,7 @@ import time
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.param_docs import shares_param_docs
 
 ###############################################################################
@@ -1788,3 +1789,99 @@ def make_undeconvolved_image_mvc_single_field(
     )
 
     return img_xds, return_df
+
+
+###############################################################################
+# The imager
+###############################################################################
+
+
+class ImagerContinuumMvcSingleField(Imager):
+    """Single-field continuum imaging by MVC; its methods follow the contracts of :class:`Imager`."""
+
+    name = "continuum_mvc_single_field"
+    imaging_kind = "continuum"
+    field_layout = "single_field"
+    continuum_mode = "mvc"
+
+    @staticmethod
+    def imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        n_taylor_terms,
+        reference_frequency,
+        processing_set_data_group_name,
+        ps_data_group_name,
+        image_data_group_out_name,
+        image_data_variables_keep,
+        make_primary_beam_taylor,
+        gridding_kernel_params,
+        processing_function_threads,
+        fft_backend,
+        complex_dtype,
+        float_dtype,
+        *,
+        gridder,
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`Imager.imaging_setup`: the channel PSFs and the channel primary beams."""
+        from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+            make_point_spread_function_mvc_single_field,
+        )
+        from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
+            make_continuum_primary_beam_single_field,
+        )
+
+        start = time.time()
+        (
+            img_xds,
+            point_spread_function_return_df,
+        ) = make_point_spread_function_mvc_single_field(
+            ps_xdt,
+            img_xds,
+            image_params,
+            ms_data_group_in_name=ps_data_group_name,
+            image_data_group_in_name=image_data_group_out_name,
+            image_data_group_out_name=image_data_group_out_name,
+            gridding_kernel_params=gridding_kernel_params,
+            processing_function_threads=processing_function_threads,
+            complex_dtype=complex_dtype,
+            input_checked=True,
+            kernels=kernels,
+        )
+        T_make_point_spread_function = time.time() - start
+
+        (
+            img_xds,
+            primary_beam_return_df,
+        ) = make_continuum_primary_beam_single_field(
+            img_xds,
+            image_params,
+            image_data_group_in_name=image_data_group_out_name,
+            image_data_group_out_name=image_data_group_out_name,
+            list_dish_diameters=image_params.get("list_dish_diameters"),
+            list_blockage_diameters=image_params.get("list_blockage_diameters"),
+            ipower=image_params.get("primary_beam_ipower", 2),
+            float_dtype=float_dtype,
+        )
+        # MVC requires the full channel-dependent PB cube.
+        primary_beam_name = img_xds.attrs["data_groups"][image_data_group_out_name][
+            "primary_beam"
+        ]
+
+        img_xds[primary_beam_name].attrs.update(
+            {
+                "description": (
+                    "Partition-local frequency-dependent primary beam used by MVC."
+                ),
+                "continuum_mode": "mvc",
+            }
+        )
+        T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
+        return (
+            img_xds,
+            point_spread_function_return_df,
+            T_make_point_spread_function,
+            T_primary_beam,
+        )

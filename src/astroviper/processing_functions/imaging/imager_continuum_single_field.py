@@ -1,3 +1,4 @@
+from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.continuum_cache import (
     MVC_OBSERVED_NORMALIZATION_CACHE as _MVC_OBSERVED_NORMALIZATION_CACHE,
 )
@@ -2838,3 +2839,100 @@ def install_continuum_model(img_xds, model_xds):
         description="Accumulated continuum model installed in the final image.",
     )
     return img_xds
+
+
+# -----------------------------------------------------------------------------
+# The imager
+# -----------------------------------------------------------------------------
+
+
+class ImagerContinuumSingleField(Imager):
+    """Single-field continuum imaging by MFS; its methods follow the contracts of :class:`Imager`."""
+
+    name = "continuum_single_field"
+    imaging_kind = "continuum"
+    field_layout = "single_field"
+    continuum_mode = "mfs"
+
+    @staticmethod
+    def imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        n_taylor_terms,
+        reference_frequency,
+        processing_set_data_group_name,
+        ps_data_group_name,
+        image_data_group_out_name,
+        image_data_variables_keep,
+        make_primary_beam_taylor,
+        gridding_kernel_params,
+        processing_function_threads,
+        fft_backend,
+        complex_dtype,
+        float_dtype,
+        *,
+        gridder,
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`Imager.imaging_setup`: the Taylor PSFs and the primary beam at the reference frequency."""
+        import time
+
+        import pandas as pd
+
+        from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+            _convert_primary_beam_to_reference_frequency,
+            _mfs_channel_imaging_weight_sums,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+            make_point_spread_function_continuum_single_field,
+        )
+
+        start = time.time()
+        (
+            img_xds,
+            point_spread_function_return_df,
+        ) = make_point_spread_function_continuum_single_field(
+            ps_xdt,
+            img_xds,
+            image_params,
+            n_taylor_terms=n_taylor_terms,
+            reference_frequency=reference_frequency,
+            ms_data_group_in_name=ps_data_group_name,
+            image_data_group_in_name=image_data_group_out_name,
+            image_data_group_out_name=image_data_group_out_name,
+            image_data_variables_keep=image_data_variables_keep,
+            gridding_kernel_params=gridding_kernel_params,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            complex_dtype=complex_dtype,
+            input_checked=True,
+            gridder=gridder,
+            kernels=kernels,
+        )
+        T_make_point_spread_function = time.time() - start
+
+        start = time.time()
+        channel_imaging_weight_sums = None
+        if make_primary_beam_taylor:
+            channel_imaging_weight_sums = _mfs_channel_imaging_weight_sums(
+                ps_xdt, img_xds, processing_set_data_group_name
+            )
+        img_xds = _convert_primary_beam_to_reference_frequency(
+            img_xds,
+            image_params=image_params,
+            reference_frequency=reference_frequency,
+            n_taylor_terms=n_taylor_terms,
+            float_dtype=float_dtype,
+            image_data_group_in_name=image_data_group_out_name,
+            make_primary_beam_taylor=make_primary_beam_taylor,
+            channel_imaging_weight_sums=channel_imaging_weight_sums,
+        )
+        primary_beam_return_df = pd.DataFrame({"T_primary_beam": [time.time() - start]})
+        T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
+        return (
+            img_xds,
+            point_spread_function_return_df,
+            T_make_point_spread_function,
+            T_primary_beam,
+        )

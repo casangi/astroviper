@@ -710,13 +710,15 @@ def imaging_setup_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
-        make_point_spread_function_continuum_single_field,
-        make_point_spread_function_mvc_single_field,
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
     )
-    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        make_continuum_primary_beam_single_field,
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []
@@ -826,103 +828,32 @@ def imaging_setup_continuum_single_field(
     T_weights = time.time() - start
 
     # -------------------------------------------------------------
-    # Chunk-local Taylor PSF/Hessian products
+    # Chunk-local Taylor PSF/Hessian products and the primary beam
     # -------------------------------------------------------------
-    start = time.time()
-
-    if continuum_mode == "mfs":
-        (
-            img_xds,
-            point_spread_function_return_df,
-        ) = make_point_spread_function_continuum_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            n_taylor_terms=n_taylor_terms,
-            reference_frequency=reference_frequency,
-            ms_data_group_in_name=ps_data_group_name,
-            image_data_group_in_name=image_data_group_out_name,
-            image_data_group_out_name=image_data_group_out_name,
-            image_data_variables_keep=image_data_variables_keep,
-            gridding_kernel_params=gridding_kernel_params,
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            gridder=gridder,
-            kernels=kernels,
-        )
-    elif continuum_mode == "mvc":
-        (
-            img_xds,
-            point_spread_function_return_df,
-        ) = make_point_spread_function_mvc_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            ms_data_group_in_name=ps_data_group_name,
-            image_data_group_in_name=image_data_group_out_name,
-            image_data_group_out_name=image_data_group_out_name,
-            gridding_kernel_params=gridding_kernel_params,
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            kernels=kernels,
-        )
-
-    T_make_point_spread_function = time.time() - start
-
-    # -------------------------------------------------------------
-    # Primary beam
-    # -------------------------------------------------------------
-    #
-    if continuum_mode == "mfs":
-        start = time.time()
-        channel_imaging_weight_sums = None
-        if make_primary_beam_taylor:
-            channel_imaging_weight_sums = _mfs_channel_imaging_weight_sums(
-                ps_xdt, img_xds, processing_set_data_group_name
-            )
-        img_xds = _convert_primary_beam_to_reference_frequency(
-            img_xds,
-            image_params=image_params,
-            reference_frequency=reference_frequency,
-            n_taylor_terms=n_taylor_terms,
-            float_dtype=float_dtype,
-            image_data_group_in_name=image_data_group_out_name,
-            make_primary_beam_taylor=make_primary_beam_taylor,
-            channel_imaging_weight_sums=channel_imaging_weight_sums,
-        )
-        primary_beam_return_df = pd.DataFrame({"T_primary_beam": [time.time() - start]})
-    else:
-        (
-            img_xds,
-            primary_beam_return_df,
-        ) = make_continuum_primary_beam_single_field(
-            img_xds,
-            image_params,
-            image_data_group_in_name=image_data_group_out_name,
-            image_data_group_out_name=image_data_group_out_name,
-            list_dish_diameters=image_params.get("list_dish_diameters"),
-            list_blockage_diameters=image_params.get("list_blockage_diameters"),
-            ipower=image_params.get("primary_beam_ipower", 2),
-            float_dtype=float_dtype,
-        )
-        # MVC requires the full channel-dependent PB cube.
-        primary_beam_name = img_xds.attrs["data_groups"][image_data_group_out_name][
-            "primary_beam"
-        ]
-
-        img_xds[primary_beam_name].attrs.update(
-            {
-                "description": (
-                    "Partition-local frequency-dependent primary beam used by MVC."
-                ),
-                "continuum_mode": "mvc",
-            }
-        )
-
-    T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
+    (
+        img_xds,
+        point_spread_function_return_df,
+        T_make_point_spread_function,
+        T_primary_beam,
+    ) = imager.imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        n_taylor_terms=n_taylor_terms,
+        reference_frequency=reference_frequency,
+        processing_set_data_group_name=processing_set_data_group_name,
+        ps_data_group_name=ps_data_group_name,
+        image_data_group_out_name=image_data_group_out_name,
+        image_data_variables_keep=image_data_variables_keep,
+        make_primary_beam_taylor=make_primary_beam_taylor,
+        gridding_kernel_params=gridding_kernel_params,
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+        complex_dtype=complex_dtype,
+        float_dtype=float_dtype,
+        gridder=gridder,
+        kernels=kernels,
+    )
 
     # -------------------------------------------------------------
     # Correlation -> Stokes

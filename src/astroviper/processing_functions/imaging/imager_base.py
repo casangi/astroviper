@@ -15,7 +15,8 @@ class Imager(metaclass=Interface):
     constants declare an imager, and its static methods are called through
     the class. Here the methods raise ``NotImplementedError``. The arguments
     and the return value of each method follow :attr:`imaging_kind`: those
-    listed are for ``"cube"``.
+    listed are for ``"cube"``, and a method whose ``"continuum"`` arguments
+    are others states them.
 
     Attributes
     ----------
@@ -56,6 +57,17 @@ class Imager(metaclass=Interface):
         gridder="anti_alias",
     ):
         """Make the once-per-chunk products before the imaging cycles.
+
+        For ``"continuum"``: the arguments ``ps_xdt, img_xds, image_params,
+        n_taylor_terms, reference_frequency, processing_set_data_group_name,
+        ps_data_group_name, image_data_group_out_name, image_data_variables_keep,
+        make_primary_beam_taylor, gridding_kernel_params,
+        processing_function_threads, fft_backend, complex_dtype, float_dtype, *,
+        gridder, kernels``, which
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_continuum_single_field`
+        passes under these names; it makes the PSFs and the primary beam and
+        returns ``(img_xds, point_spread_function_return_df,
+        T_make_point_spread_function, T_primary_beam)``.
 
         Parameters
         ----------

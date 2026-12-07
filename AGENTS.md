@@ -743,7 +743,11 @@ per-variable nodes.
   - a registry (`make_registry`) maps the user's string to a class; every
     public function takes the registry name (a `str` such as `"anti_alias"`),
     and the class is looked up in the registry where its methods are called;
-    drivers never name an implementation;
+    drivers never name an implementation. The cube entries pass the imager's
+    registry name to `imaging_cycle`; the continuum functions take the user's
+    `continuum_mode`, and `imager_name` finds the imager from the entry's
+    imaging mode and that value; strings, never classes, travel through the
+    public functions;
   - a method receives all its inputs as arguments, and state lives in the
     datasets it is given (`ps_xdt`, `img_xds`, `gcf_xds`), never in the class.
 - **Formatting**: **Ruff** (enforced by CI + pre-commit). Don't hand-format.

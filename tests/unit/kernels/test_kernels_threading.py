@@ -7,7 +7,8 @@ call site (the table below), the static methods of the interface classes as
 module, and through the packages' re-exports, so a call by name, by attribute
 (``pf.imaging.image_cube_single_field``, ``GridderAntiAlias.image_to_uv``) or
 by an import alias is the same function; a method read on a registry
-(``GRIDDERS[gridder].grid``) is that method of every class the registry holds.
+(``GRIDDERS[gridder].grid``, or ``imager.imaging_setup`` after
+``imager = IMAGERS[...]``) is that method of every class the registry holds.
 The tests check that:
 
 - every keyword ``CHAIN`` function takes ``kernels`` keyword-only with default
@@ -217,6 +218,14 @@ CHAIN = {
         f"{IM}/imager_cube_single_field.py",
         "ImagerCubeSingleField.model_update",
     ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_single_field.py",
+        "ImagerContinuumSingleField.imaging_setup",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_single_field.py",
+        "ImagerContinuumMvcSingleField.imaging_setup",
+    ): KEYWORD,
     # the gridders (grid, dft_image, dft): the interface, its implementations,
     # the call-site functions and their callers
     (f"{GR}/gridder_base.py", "Gridder.grid"): KEYWORD,
@@ -375,9 +384,8 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "Gridder.uv_to_image"),
     (f"{GR}/gridder_base.py", "Gridder.image_to_uv"),
     (f"{DC}/deconvolver_base.py", "Deconvolver.deconvolve"),
+    # Imager's methods that every imager implements
     (f"{IM}/imager_base.py", "Imager.imaging_setup"),
-    (f"{IM}/imager_base.py", "Imager.residual_update"),
-    (f"{IM}/imager_base.py", "Imager.model_update"),
 }
 
 #: The registries of the interface classes: (file, name) of a module-level
@@ -402,6 +410,14 @@ DOCUMENTED_BY = {
     (f"{GR}/gridder_base.py", "Gridder.grid_uv_sampling"): (
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
+    ),
+    (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField.residual_update"): (
+        ":meth:`Imager.residual_update`",
+        (f"{IM}/imager_base.py", "Imager.residual_update"),
+    ),
+    (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField.model_update"): (
+        ":meth:`Imager.model_update`",
+        (f"{IM}/imager_base.py", "Imager.model_update"),
     ),
 }
 
@@ -542,15 +558,23 @@ class Module:
             self._bind(stmt, self.bindings)
         self._collect(self.tree.body, "")
         self.scopes = {}  # qualname -> (its imports and functions, its other names)
+        self.subscripts = {}  # qualname -> {name: the subscript of its one binding}
         for qual, function in self.functions.items():
-            scope, assigned = {}, set()
+            scope, assigned, stores, subscripts = {}, set(), [], {}
             for node in _own_nodes(function):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     self._bind(node, scope)
                 elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                     assigned.add(node.id)
+                    stores.append(node.id)
                 elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     scope[node.name] = ("def", f"{qual}.{node.name}")
+                elif (
+                    isinstance(node, ast.Assign)
+                    and [type(t) for t in node.targets] == [ast.Name]
+                    and isinstance(node.value, ast.Subscript)
+                ):
+                    subscripts[node.targets[0].id] = node.value
             for node in function.body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     scope[node.name] = ("def", f"{qual}.{node.name}")
@@ -563,6 +587,11 @@ class Module:
                 if argument is not None:
                     assigned.add(argument.arg)
             self.scopes[qual] = (scope, assigned - set(scope))
+            self.subscripts[qual] = {
+                name: subscript
+                for name, subscript in subscripts.items()
+                if stores.count(name) == 1 and name not in scope
+            }
 
     def _absolute(self, node):
         if not node.level:
@@ -759,8 +788,12 @@ class Tree:
         return None
 
     def dispatch(self, module, qual, node):
-        """The methods ``node``, a read ``<registry>[...].name``, is."""
-        held = self.registries.get(self.resolve(module, qual, node.value.value))
+        """The methods ``node``, a read ``<registry>[...].name``, is; also
+        ``<name>.name`` of a ``<name>`` bound once to ``<registry>[...]``."""
+        subscript = node.value
+        if isinstance(subscript, ast.Name):
+            subscript = module.subscripts.get(qual, {})[subscript.id]
+        held = self.registries.get(self.resolve(module, qual, subscript.value))
         if held is None:
             return []
         methods = [self.method_of(cls, node.attr) for _, cls in held if cls]
@@ -769,17 +802,25 @@ class Tree:
     def references(self):
         """Every outermost name or attribute chain: (module, qual, node, target).
 
-        A method read on a registry is one reference to that method of each
-        class the registry holds.
+        A method read on a registry, or on a name bound once to a read of a
+        registry (``imager = IMAGERS[...]``), is one reference to that method
+        of each class the registry holds.
         """
         for module in self.modules.values():
+            names = {n for found in module.subscripts.values() for n in found}
             for node in ast.walk(module.tree):
                 if not isinstance(node, (ast.Name, ast.Attribute)):
                     continue
                 if not isinstance(node.ctx, ast.Load):
                     continue
-                if isinstance(node, ast.Attribute) and isinstance(
-                    node.value, ast.Subscript
+                if isinstance(node, ast.Attribute) and (
+                    isinstance(node.value, ast.Subscript)
+                    or (
+                        isinstance(node.value, ast.Name)
+                        and node.value.id in names
+                        and node.value.id
+                        in module.subscripts.get(module.enclosing(node), {})
+                    )
                 ):
                     qual = module.enclosing(node)
                     for target in self.dispatch(module, qual, node):
@@ -1528,6 +1569,15 @@ def test_the_walk_sees_every_edge(tree):
             (f"{IM}/residual_update/make_visibility_grid.py", "_add_grid_single_field"),
             (f"{GR}/direct_fourier_transform/gridder_direct_fourier_transform.py", "GridderDirectFourierTransform.grid_uv_sampling"),
         ),
+        # a method read on a name bound to a read of a registry (imager)
+        (
+            (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_continuum_single_field"),
+            (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.imaging_setup"),
+        ),
+        (
+            (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_continuum_single_field"),
+            (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.imaging_setup"),
+        ),
     ]:  # fmt: skip
         assert edge in edges
     reached = {callee for caller, callee in edges if caller != callee}
@@ -1580,6 +1630,14 @@ MUTANTS = {
         "        mask_cube=mask_arr,\n        kernels=kernels,\n",
         "        mask_cube=mask_arr,\n",
         "deconvolve -> DeconvolverHogbom.deconvolve: kernels is not passed on",
+    ),
+    "a registry read into a name, its method called without kernels": (
+        "forwards",
+        f"{IM}/imaging_setup/imaging_setup.py",
+        "        gridder=gridder,\n        kernels=kernels,\n    )\n\n",
+        "        gridder=gridder,\n    )\n\n",
+        "imaging_setup_continuum_single_field -> "
+        "ImagerContinuumSingleField.imaging_setup: kernels is not passed on",
     ),
     "a registry method read into a name, called without kernels": (
         "forwards",

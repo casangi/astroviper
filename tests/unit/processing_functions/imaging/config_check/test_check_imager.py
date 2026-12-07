@@ -24,7 +24,12 @@ def test_the_cube_imager_is_accepted_for_a_cube():
             CUBE_SINGLE_FIELD,
             "imager must be one of ('cube_single_field',).",
         ),
-        ("cube_single_field", CONTINUUM_SINGLE_FIELD, "imager must be one of ()."),
+        (
+            "cube_single_field",
+            CONTINUUM_SINGLE_FIELD,
+            "imager must be one of ('continuum_single_field', "
+            "'continuum_mvc_single_field').",
+        ),
     ],
 )
 def test_an_imager_of_another_mode_is_refused(imager, mode, message):
