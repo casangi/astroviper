@@ -9,10 +9,10 @@ import xarray as xr
 import zarr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
-import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     _create_mfs_visibility_grid_cache_store,
 )
+from astroviper.processing_functions.imaging import imager_continuum_single_field
 from astroviper.processing_functions.imaging.imaging_conclude import restore
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
@@ -324,7 +324,7 @@ def test_mfs_append_accumulates_before_preparing_fourier_model(monkeypatch):
         return expected_uv
 
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         fake_prepare,
     )
@@ -366,7 +366,7 @@ def test_mvc_append_returns_accumulated_image_model_without_global_fft(monkeypat
         raise AssertionError("MVC must not prepare a global Fourier model")
 
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         unexpected_prepare,
     )
@@ -390,7 +390,7 @@ def test_append_copies_the_model_without_an_accelerated_step(monkeypatch):
     so without an accelerated step the state is a copy of its model."""
     model = _model_dataset(2.5)
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         lambda model_xds, **kwargs: None,
     )
@@ -617,7 +617,7 @@ def auto_mask_call(monkeypatch):
         return {"planes_stopped": np.zeros((1, 1, 2), dtype=bool)}
 
     monkeypatch.setattr(
-        continuum_processing, "make_auto_mask_continuum", fake_auto_mask
+        imager_continuum_single_field, "make_auto_mask_continuum", fake_auto_mask
     )
     monkeypatch.setattr(
         continuum_node,
@@ -1768,7 +1768,7 @@ def test_later_mfs_cycle_predicts_with_all_accumulated_taylor_terms(monkeypatch)
         return predicted
 
     monkeypatch.setattr(
-        continuum_processing,
+        imager_continuum_single_field,
         "prepare_model_uv_continuum_single_field",
         prepare_model,
     )
@@ -2831,7 +2831,9 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         }
         raise LayoutChecked
 
-    monkeypatch.setattr(continuum_processing, "check_continuum_taylor_layout", check)
+    monkeypatch.setattr(
+        imager_continuum_single_field, "check_continuum_taylor_layout", check
+    )
     with pytest.raises(LayoutChecked):
         continuum_node._prepare_continuum_image(
             image, {}, initialize_static_products=True, input_checked=input_checked

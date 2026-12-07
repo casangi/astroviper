@@ -49,7 +49,11 @@ def test_direct_residual_entries_validate_before_reading_data(layer, kind):
         path = "astroviper.processing_functions.imaging.residual_update.residual_update"
         name = "residual_update_cube_single_field"
     else:
-        path = f"astroviper.{layer}.imaging.image_{kind}_single_field"
+        path = (
+            "astroviper.processing_functions.imaging.imager_continuum_single_field"
+            if layer == "processing_functions"
+            else f"astroviper.{layer}.imaging.image_{kind}_single_field"
+        )
         name = (
             f"image_{kind}_single_field"
             if kind == "cube"
@@ -129,7 +133,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
 @pytest.mark.parametrize("basis", ["invalid", "LINEAR"])
 def test_continuum_model_preparation_rejects_basis_before_reading_model(basis):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_single_field"
     )
     with pytest.raises(ValueError, match="instrument_polarization_basis"):
         module.prepare_model_uv_continuum_single_field(
@@ -141,7 +145,7 @@ def test_continuum_model_preparation_rejects_basis_before_reading_model(basis):
 
 def test_continuum_accumulation_rejects_mode_before_reading_products():
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_single_field"
     )
     with pytest.raises(ValueError, match="continuum_mode"):
         module.accumulate_continuum_model(None, None, continuum_mode="invalid")
@@ -237,7 +241,7 @@ def test_model_update_node_checks_once_then_calls_checked_processing(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_single_field"
     )
     check = Mock(wraps=config_check.check_model_update)
     monkeypatch.setattr(config_check, "check_model_update", check)

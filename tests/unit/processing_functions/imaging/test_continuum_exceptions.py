@@ -7,13 +7,13 @@ import xarray as xr
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    accumulate_continuum_model,
-    point_spread_function_gaussian_fit_continuum,
-)
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     apply_mvc_primary_beam_convention,
     make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    accumulate_continuum_model,
+    point_spread_function_gaussian_fit_continuum,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,

@@ -251,7 +251,7 @@ def continuum_products(store, kernels=None):
     from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
         normalize_dft_image,
     )
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
         residual_update_continuum_single_field,
     )
 

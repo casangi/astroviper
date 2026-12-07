@@ -417,7 +417,7 @@ def model_update_mtmfs_single_field(
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_model_products,
     )
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
         _continuum_clean_support,
         _continuum_frequency_coord,
         _continuum_plane_to_frequency,

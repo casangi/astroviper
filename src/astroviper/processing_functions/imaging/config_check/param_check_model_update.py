@@ -883,7 +883,7 @@ def check_model_products(
     # Continuum processing owns its product contract; cube validation stays here.
     model_name = groups.get(image_data_group_out_name, {}).get("sky", "SKY_MODEL")
     if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
+        from astroviper.processing_functions.imaging.imager_continuum_single_field import (
             check_continuum_model_products,
         )
 
@@ -1061,7 +1061,7 @@ def check_model_products(
     # --- Derived per-plane controls ---
     # Validate every runtime limit before the first image plane can be modified.
     if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.image_continuum_single_field import (
+        from astroviper.processing_functions.imaging.imager_continuum_single_field import (
             check_continuum_model_controls,
         )
 

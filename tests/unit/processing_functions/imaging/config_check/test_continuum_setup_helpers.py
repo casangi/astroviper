@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
     _continuum_frequency_coord,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (

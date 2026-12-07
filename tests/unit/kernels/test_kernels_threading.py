@@ -178,7 +178,7 @@ CHAIN = {
     (f"{IM}/imaging_cycle.py", "imaging_cycle"): KEYWORD,
     (f"{IM}/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (
-        f"{IM}/image_continuum_single_field.py",
+        f"{IM}/imager_continuum_single_field.py",
         "prepare_model_uv_continuum_single_field",
     ): KEYWORD,
     (
@@ -186,7 +186,7 @@ CHAIN = {
         "prepare_model_uv_mvc_single_field",
     ): KEYWORD,
     (
-        f"{IM}/image_continuum_single_field.py",
+        f"{IM}/imager_continuum_single_field.py",
         "residual_update_continuum_single_field",
     ): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
@@ -323,7 +323,7 @@ CHAIN = {
         "imaging_setup_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/image_continuum_single_field.py",
+        f"{IM}/imager_continuum_single_field.py",
         "imaging_preparation_continuum_single_field",
     ): KEYWORD,
     # the imaging-weight gridder (weights)

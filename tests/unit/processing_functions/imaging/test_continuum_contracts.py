@@ -4,13 +4,13 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    accumulate_continuum_model,
-)
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     _convert_mvc_cubes_to_taylor_normal_equations,
     finalize_mvc_taylor_normal_equations,
     make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    accumulate_continuum_model,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,

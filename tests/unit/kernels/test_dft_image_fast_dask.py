@@ -313,7 +313,7 @@ def image_products(product, store, w_zeroed, kernels):
     import numpy as np
     from xradio.measurement_set import load_processing_set
 
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
         residual_update_continuum_single_field,
     )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (

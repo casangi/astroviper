@@ -10,11 +10,11 @@ import xradio.image.image_xds  # noqa: F401
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    prepare_model_uv_continuum_single_field,
-)
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     add_visibility_grid_mvc_single_field,
+)
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    prepare_model_uv_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     _get_reference_frequency,

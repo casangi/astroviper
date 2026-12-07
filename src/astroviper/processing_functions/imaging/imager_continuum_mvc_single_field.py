@@ -1168,7 +1168,7 @@ def fit_mvc_primary_beam_taylor(contributions):
         ``(time, taylor_term, polarization, l, m)``. Pixels whose fitted
         zeroth-order PB is not above the configured PB limit are NaN.
     """
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
         _fit_primary_beam_taylor,
     )
 
