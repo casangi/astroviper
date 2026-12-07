@@ -2789,8 +2789,10 @@ def _prepare_continuum_image(
     )
     from astroviper.processing_functions.imaging.image_continuum_single_field import (
         check_continuum_taylor_layout,
-        finalize_mvc_taylor_normal_equations,
         point_spread_function_gaussian_fit_continuum,
+    )
+    from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
+        finalize_mvc_taylor_normal_equations,
     )
 
     config = _resolve_continuum_append_configuration(
@@ -3733,7 +3735,7 @@ def continuum_cycle_append_node(
                 primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
             ).to_dataset()
         elif continuum_mode == "mvc":
-            from astroviper.processing_functions.imaging.image_continuum_single_field import (
+            from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
                 fit_mvc_primary_beam_taylor,
             )
 

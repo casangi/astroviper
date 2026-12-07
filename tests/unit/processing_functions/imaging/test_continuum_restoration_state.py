@@ -7,8 +7,10 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    finalize_mvc_taylor_normal_equations,
     fit_mfs_primary_beam_taylor,
+)
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
+    finalize_mvc_taylor_normal_equations,
     make_mvc_taylor_normal_equation_contributions,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
@@ -151,7 +153,7 @@ def test_global_append_converts_counts_only_after_reduction(monkeypatch):
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
     )
     raw = _global_mvc_contributions()
     expected = raw.MVC_RESIDUAL_BEAM_CHANNEL_COUNT >= 2

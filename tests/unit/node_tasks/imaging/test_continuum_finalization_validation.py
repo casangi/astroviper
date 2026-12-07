@@ -96,7 +96,7 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
             "static_xds"
         ].PRIMARY_BEAM.expand_dims(frequency=[100.0])
         params["mvc_model_update_approximation"] = "channel_psf"
-        runtime_name = "astroviper.processing_functions.imaging.image_continuum_single_field.finalize_mvc_taylor_normal_equations"
+        runtime_name = "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field.finalize_mvc_taylor_normal_equations"
     before = dict(params)
     runtime = Mock(side_effect=RuntimeReached)
     monkeypatch.setattr(runtime_name, runtime)

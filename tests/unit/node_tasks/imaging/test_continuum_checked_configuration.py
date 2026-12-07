@@ -26,7 +26,7 @@ def test_append_checks_only_unchecked_configuration_before_beam_fitting(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
     )
     checks = {}
     for name in (
@@ -72,7 +72,7 @@ def test_preparation_checks_only_unchecked_configuration_before_finalization(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
     )
     checks = {}
     for name in (

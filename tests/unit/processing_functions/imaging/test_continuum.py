@@ -8,9 +8,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.add_visibility_grid_continuum_mvc import (
-    add_visibility_grid_mvc_single_field,
-)
 from astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid import (
     degrid_visibility_grid_single_field,
 )
@@ -19,17 +16,20 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     make_gridding_kernel,
 )
 from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    _convert_mvc_cubes_to_taylor_normal_equations,
     accumulate_continuum_model,
+    fit_mfs_primary_beam_taylor,
+    make_auto_mask_continuum,
+    prepare_model_uv_continuum_single_field,
+    residual_update_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
+    _convert_mvc_cubes_to_taylor_normal_equations,
+    add_visibility_grid_mvc_single_field,
     apply_mvc_primary_beam_convention,
     finalize_mvc_taylor_normal_equations,
-    fit_mfs_primary_beam_taylor,
     fit_mvc_primary_beam_taylor,
-    make_auto_mask_continuum,
     make_mvc_taylor_normal_equation_contributions,
-    prepare_model_uv_continuum_single_field,
     prepare_model_uv_mvc_single_field,
-    residual_update_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     NO_FIT_BEAM,
@@ -2496,7 +2496,7 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         fake_ifft,
     )
     monkeypatch.setattr(
-        module,
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "make_mvc_taylor_normal_equation_contributions",
         lambda *args, **kwargs: xr.Dataset(
             {
@@ -2565,7 +2565,7 @@ def test_residual_cycle_times_prediction_stages_once(
         fake_predict,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.image_continuum_single_field."
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "prepare_model_uv_mvc_single_field",
         fake_prepare_model,
     )
@@ -2590,7 +2590,7 @@ def test_residual_cycle_times_prediction_stages_once(
         fake_grid,
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.make_undeconvolved_image_continuum_mvc."
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "make_undeconvolved_image_mvc_single_field",
         fake_grid,
     )

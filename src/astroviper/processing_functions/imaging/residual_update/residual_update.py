@@ -750,7 +750,7 @@ def residual_update_grid_continuum_single_field(
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         make_gridding_kernel,
     )
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
         prepare_model_uv_mvc_single_field,
     )
     from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
@@ -937,7 +937,7 @@ def residual_update_grid_continuum_single_field(
         )
 
     elif continuum_mode == "mvc":
-        from astroviper.processing_functions.imaging.make_undeconvolved_image_continuum_mvc import (
+        from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
             make_undeconvolved_image_mvc_single_field,
         )
 

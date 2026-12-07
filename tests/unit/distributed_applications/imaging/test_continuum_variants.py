@@ -11,7 +11,7 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     combine_continuum_chunks,
     combine_continuum_weight_density_chunks,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     finalize_mvc_taylor_normal_equations,
     make_mvc_taylor_normal_equation_contributions,
 )

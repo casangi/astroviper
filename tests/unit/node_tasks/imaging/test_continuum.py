@@ -2144,7 +2144,7 @@ def _acceleration_image(seed, scale=1.0):
 
 def _stub_mvc_beam_diagnostic(monkeypatch):
     monkeypatch.setattr(
-        continuum_processing,
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
         "fit_mvc_primary_beam_taylor",
         lambda image: xr.DataArray(0.0, name="PRIMARY_BEAM_TAYLOR"),
     )

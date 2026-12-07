@@ -182,7 +182,7 @@ CHAIN = {
         "prepare_model_uv_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/image_continuum_single_field.py",
+        f"{IM}/imager_continuum_mvc_single_field.py",
         "prepare_model_uv_mvc_single_field",
     ): KEYWORD,
     (
@@ -279,7 +279,7 @@ CHAIN = {
         "get_visibility_grid_single_field",
     ): KEYWORD,
     (
-        f"{IM}/add_visibility_grid_continuum_mvc.py",
+        f"{IM}/imager_continuum_mvc_single_field.py",
         "add_visibility_grid_mvc_single_field",
     ): KEYWORD,
     (
@@ -307,7 +307,7 @@ CHAIN = {
         "make_undeconvolved_image_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/make_undeconvolved_image_continuum_mvc.py",
+        f"{IM}/imager_continuum_mvc_single_field.py",
         "make_undeconvolved_image_mvc_single_field",
     ): KEYWORD,
     (
@@ -1518,7 +1518,7 @@ def test_the_walk_sees_every_edge(tree):
         # a static method by its class, and a function by the attribute of
         # the module a static method imports
         (
-            (f"{IM}/image_continuum_single_field.py", "prepare_model_uv_mvc_single_field"),
+            (f"{IM}/imager_continuum_mvc_single_field.py", "prepare_model_uv_mvc_single_field"),
             (f"{GR}/anti_alias/gridder_anti_alias.py", "GridderAntiAlias.image_to_uv"),
         ),
         ((f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"), (deconvolve, "asp_clean")),
