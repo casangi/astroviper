@@ -754,7 +754,7 @@ def residual_update_grid_continuum_single_field(
         prepare_model_uv_mvc_single_field,
     )
     from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
-        calculate_residual_visibilities,
+        _residual_visibilities_to_grid,
     )
     from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
         make_visibility_model_continuum_single_field,
@@ -823,23 +823,13 @@ def residual_update_grid_continuum_single_field(
 
             T_degrid += time.time() - degrid_start
 
-            if visibility_memory_mode == "recompute":
-                residual_vis_start = time.time()
-
-                calculate_residual_visibilities(
-                    ps_xdt,
-                    ms_data_group_out_residual="residual",
-                    ms_data_group_in_model="model",
-                    ms_data_group_in_observed=ps_data_group_name,
-                )
-
-                T_residual_vis += time.time() - residual_vis_start
-                ps_data_group_name = "residual"
-            else:
-                # The globally reduced observed-data grid is retained by the
-                # append node. Grid only the predicted model contribution here;
-                # the append node forms observed minus model after reduction.
-                ps_data_group_name = "model"
+            # In the cached modes the globally reduced observed-data grid is
+            # retained by the append node. Grid only the predicted model
+            # contribution here; the append node forms observed minus model
+            # after reduction.
+            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
+                ps_xdt, ps_data_group_name, visibility_memory_mode
+            )
 
         else:
             if model_xds is None:
@@ -892,19 +882,9 @@ def residual_update_grid_continuum_single_field(
             # before degridding, so report both prediction steps together.
             T_degrid += time.time() - degrid_start
 
-            if visibility_memory_mode == "recompute":
-                residual_vis_start = time.time()
-                calculate_residual_visibilities(
-                    ps_xdt,
-                    ms_data_group_out_residual="residual",
-                    ms_data_group_in_model="model",
-                    ms_data_group_in_observed=ps_data_group_name,
-                )
-
-                T_residual_vis += time.time() - residual_vis_start
-                ps_data_group_name = "residual"
-            else:
-                ps_data_group_name = "model"
+            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
+                ps_xdt, ps_data_group_name, visibility_memory_mode
+            )
 
     # ------------------------------------------------------------
     # Grid residual

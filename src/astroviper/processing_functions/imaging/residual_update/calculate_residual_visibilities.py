@@ -71,3 +71,43 @@ def calculate_residual_visibilities(
             data_group_out=ms_data_group_residual,
             description="Calculated residual visibilities by subtracting model visibilities from observed visibilities.",
         )
+
+
+def _residual_visibilities_to_grid(ps_xdt, ps_data_group_name, visibility_memory_mode):
+    """Form the residual visibilities of a later continuum cycle in recompute mode.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        Processing set holding the observed visibilities and the predicted
+        ones in the ``"model"`` data group.
+    ps_data_group_name : str
+        Data group of the observed visibilities.
+    visibility_memory_mode : str
+        ``"recompute"`` forms the residual visibilities in the ``"residual"``
+        data group; the cached modes grid the model visibilities.
+
+    Returns
+    -------
+    ps_data_group_name : str
+        Data group to grid: ``"residual"`` or ``"model"``.
+    T_residual_vis : float
+        Seconds spent forming the residual visibilities (0.0 in the cached modes).
+    """
+    import time
+
+    T_residual_vis = 0.0
+    if visibility_memory_mode == "recompute":
+        residual_vis_start = time.time()
+        calculate_residual_visibilities(
+            ps_xdt,
+            ms_data_group_out_residual="residual",
+            ms_data_group_in_model="model",
+            ms_data_group_in_observed=ps_data_group_name,
+        )
+
+        T_residual_vis += time.time() - residual_vis_start
+        ps_data_group_name = "residual"
+    else:
+        ps_data_group_name = "model"
+    return ps_data_group_name, T_residual_vis
