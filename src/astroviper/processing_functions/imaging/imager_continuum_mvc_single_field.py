@@ -8,6 +8,10 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imager_base import Imager
+from astroviper.utils.continuum_cache import (
+    MVC_OBSERVED_NORMALIZATION_CACHE,
+    MVC_OBSERVED_VISIBILITY_CACHE,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 ###############################################################################
@@ -2033,3 +2037,134 @@ class ImagerContinuumMvcSingleField(Imager):
             T_grid,
             make_undeconvolved_image_return_df,
         )
+
+    @staticmethod
+    def prepare_combine(
+        img_xds,
+        image_params,
+        primary_beam_xds,
+        single_precision_image,
+        processing_function_threads,
+        fft_backend,
+        visibility_memory_mode,
+        is_first_cycle,
+        primary_beam_limit,
+        mvc_model_update_approximation,
+        gridding_kernel_params,
+        *,
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`Imager.prepare_combine`: the channel residual and first-cycle PSF images, the map task's Taylor normal-equation contributions, and in a cached first cycle the observed grid."""
+        from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
+            GridderAntiAlias,
+        )
+        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+            make_gridding_kernel,
+        )
+
+        mvc_observed_grid_xds = None
+        if is_first_cycle and visibility_memory_mode != "recompute":
+            residual_group = img_xds.attrs["data_groups"]["residual"]
+            visibility_name = residual_group["visibility"]
+            normalization_name = residual_group["visibility_normalization"]
+            mvc_observed_grid_xds = img_xds[[visibility_name, normalization_name]].copy(
+                deep=True
+            )
+            mvc_observed_grid_xds.attrs = img_xds.attrs.copy()
+            mvc_observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
+
+        start = time.time()
+        gridding_kernel = make_gridding_kernel(
+            gridding_kernel_params, image_params["fft_padding"]
+        )
+
+        img_xds = GridderAntiAlias.uv_to_image(
+            img_xds,
+            image_params=image_params,
+            image_data_group_in_name="residual",
+            image_data_group_out_name="residual",
+            image_data_group_out_modified={
+                "sky": "SKY_RESIDUAL_MVC_CUBE",
+            },
+            overwrite=True,
+            image_data_variables_keep=[],
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            complex_dtype=(np.complex64 if single_precision_image else np.complex128),
+            gcf_xds=gridding_kernel,
+            kernels=kernels,
+        )
+
+        if "SKY_RESIDUAL_MVC_CUBE" not in img_xds:
+            raise RuntimeError(
+                "The MVC map task did not create its channel residual image cube."
+            )
+
+        if is_first_cycle:
+            img_xds = GridderAntiAlias.uv_to_image(
+                img_xds,
+                image_params=image_params,
+                image_data_group_in_name="residual",
+                image_data_group_out_name="residual",
+                image_data_group_out_modified={
+                    "point_spread_function": "POINT_SPREAD_FUNCTION_MVC_CUBE",
+                },
+                overwrite=True,
+                image_data_variables_keep=[],
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                complex_dtype=(
+                    np.complex64 if single_precision_image else np.complex128
+                ),
+                gcf_xds=gridding_kernel,
+                kernels=kernels,
+            )
+
+            if "POINT_SPREAD_FUNCTION_MVC_CUBE" not in img_xds:
+                raise RuntimeError(
+                    "The first MVC map task did not create its channel PSF image cube."
+                )
+
+        residual_group = img_xds.attrs["data_groups"]["residual"]
+        primary_beam_name = residual_group.get("primary_beam")
+        if primary_beam_name is not None and primary_beam_name in img_xds:
+            primary_beam = img_xds[primary_beam_name]
+        elif primary_beam_xds is not None:
+            primary_beam_name = primary_beam_xds.attrs.get(
+                "primary_beam_name",
+                "PRIMARY_BEAM",
+            )
+            primary_beam = primary_beam_xds[primary_beam_name]
+        else:
+            raise RuntimeError(
+                "MVC map-local Taylor construction requires its channel primary beam."
+            )
+
+        contributions = make_mvc_taylor_normal_equation_contributions(
+            img_xds["SKY_RESIDUAL_MVC_CUBE"],
+            (img_xds["POINT_SPREAD_FUNCTION_MVC_CUBE"] if is_first_cycle else None),
+            primary_beam,
+            img_xds["VISIBILITY_NORMALIZATION"],
+            img_xds["UV_SAMPLING_NORMALIZATION"] if is_first_cycle else None,
+            n_taylor_terms=image_params.get("n_taylor_terms", 2),
+            reference_frequency=image_params["reference_frequency"],
+            primary_beam_limit=primary_beam_limit,
+            mvc_model_update_approximation=mvc_model_update_approximation,
+            include_local_beam_static=is_first_cycle,
+            input_checked=True,
+        )
+        for variable_name, data_array in contributions.data_vars.items():
+            img_xds[variable_name] = data_array
+        img_xds.attrs.update(contributions.attrs)
+
+        if mvc_observed_grid_xds is not None:
+            residual_group = mvc_observed_grid_xds.attrs["data_groups"]["residual"]
+            img_xds[MVC_OBSERVED_VISIBILITY_CACHE] = mvc_observed_grid_xds[
+                residual_group["visibility"]
+            ]
+            img_xds[MVC_OBSERVED_NORMALIZATION_CACHE] = mvc_observed_grid_xds[
+                residual_group["visibility_normalization"]
+            ]
+
+        T_local_ifft = time.time() - start
+        return img_xds, T_local_ifft

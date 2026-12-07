@@ -205,6 +205,7 @@ CHAIN = {
     # the imagers: the interface and its implementations
     (f"{IM}/imager_base.py", "Imager.imaging_setup"): KEYWORD,
     (f"{IM}/imager_base.py", "Imager.residual_update"): KEYWORD,
+    (f"{IM}/imager_base.py", "Imager.prepare_combine"): KEYWORD,
     (f"{IM}/imager_base.py", "Imager.model_update"): KEYWORD,
     (
         f"{IM}/imager_cube_single_field.py",
@@ -233,6 +234,10 @@ CHAIN = {
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
         "ImagerContinuumMvcSingleField.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_single_field.py",
+        "ImagerContinuumMvcSingleField.prepare_combine",
     ): KEYWORD,
     # the gridders (grid, dft_image, dft): the interface, its implementations,
     # the call-site functions and their callers
@@ -423,6 +428,13 @@ DOCUMENTED_BY = {
     (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField.model_update"): (
         ":meth:`Imager.model_update`",
         (f"{IM}/imager_base.py", "Imager.model_update"),
+    ),
+    (
+        f"{IM}/imager_continuum_mvc_single_field.py",
+        "ImagerContinuumMvcSingleField.prepare_combine",
+    ): (
+        ":meth:`Imager.prepare_combine`",
+        (f"{IM}/imager_base.py", "Imager.prepare_combine"),
     ),
 }
 
@@ -1590,6 +1602,10 @@ def test_the_walk_sees_every_edge(tree):
         (
             (f"{IM}/residual_update/residual_update.py", "residual_update_grid_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.residual_update"),
+        ),
+        (
+            (f"{IM}/imager_continuum_single_field.py", "residual_update_continuum_single_field"),
+            (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.prepare_combine"),
         ),
     ]:  # fmt: skip
         assert edge in edges

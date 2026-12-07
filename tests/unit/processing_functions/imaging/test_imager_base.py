@@ -19,6 +19,7 @@ def test_imager_declares_no_imager():
     [
         "imaging_setup",
         "residual_update",
+        "prepare_combine",
         "combine",
         "model_update",
         "imaging_conclude",
