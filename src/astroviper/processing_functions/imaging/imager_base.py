@@ -40,6 +40,7 @@ class Imager(metaclass=Interface):
         img_xds,
         image_params,
         imaging_weights_params,
+        cycle_control_params,
         processing_set_data_group_name="corrected",
         single_precision_image=True,
         processing_function_threads=1,
@@ -61,6 +62,10 @@ class Imager(metaclass=Interface):
         ps_xdt, img_xds, image_params, imaging_weights_params, processing_set_data_group_name, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_out_name, psf_fitting_method, gridding_kernel_params, primary_beam_params, input_checked, gridder
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
+        cycle_control_params : dict
+            The cycle controls of the imaging cycles; with
+            ``exact_psf_subtraction`` and ``max_iter > 0`` the setup also
+            makes the PSF of twice the image size.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -70,7 +75,11 @@ class Imager(metaclass=Interface):
         img_xds : xarray.Dataset
             The image dataset with the setup's products.
         timing_df : pandas.DataFrame
-            One-row timing frame of the setup.
+            One-row timing frame of the setup; its last column
+            ``T_subtraction_psf`` when the PSF of twice the image size is made.
+        setup_deconvolve_params : dict
+            Entries for the deconvolution parameters of every model update:
+            ``{"subtraction_psf_cube": ...}`` when that PSF is made, else empty.
         """
         raise NotImplementedError
 

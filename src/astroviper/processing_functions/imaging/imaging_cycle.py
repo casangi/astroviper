@@ -649,9 +649,6 @@ def imaging_cycle(
         make_auto_mask,
     )
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
-    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
-        make_subtraction_point_spread_function_single_field,
-    )
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
         build_residual_imaging_dict,
@@ -670,10 +667,6 @@ def imaging_cycle(
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []
-    exact_psf_subtraction = cycle_control_params.get("exact_psf_subtraction", False)
-    # The polarization basis of the imaging weights, which the setup below
-    # turns to Stokes on img_xds.
-    correlation_coords = img_xds.polarization.values.copy()
 
     # All once-only work -- cycle control setup, imaging weights, PSF and primary
     # beam creation -- happens before the imaging cycle loop. The dirty image and
@@ -684,11 +677,12 @@ def imaging_cycle(
     combined_imaging_dict = {}
 
     start = time.time()
-    img_xds, setup_return_df = IMAGERS[imager].imaging_setup(
+    img_xds, setup_return_df, setup_deconvolve_params = IMAGERS[imager].imaging_setup(
         ps_xdt,
         img_xds,
         image_params,
         imaging_weights_params,
+        cycle_control_params,
         processing_set_data_group_name=processing_set_data_group_name,
         single_precision_image=single_precision_image,
         processing_function_threads=processing_function_threads,
@@ -711,27 +705,6 @@ def imaging_cycle(
     # T_model_update, T_restore.
     timing = {"T_prep": T_setup}
     accumulate_timing(timing, setup_return_df, phase="prep")
-
-    # exact_psf_subtraction: the PSF of twice the image size, made once and
-    # used by the model updates only for the subtraction.
-    subtraction_psf_cube = None
-    if exact_psf_subtraction and cycle_control_params["max_iter"] > 0:
-        start = time.time()
-        subtraction_psf_cube, _ = make_subtraction_point_spread_function_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            correlation_coords,
-            ms_data_group_in_name=processing_set_data_group_name,
-            gridding_kernel_params=gridding_kernel_params,
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            complex_dtype=np.complex64 if single_precision_image else np.complex128,
-            kernels=kernels,
-            gridder=gridder,
-        )
-        timing["T_prep_subtraction_psf"] = time.time() - start
-        timing["T_prep"] += timing["T_prep_subtraction_psf"]
 
     # Phase totals plus the two model-phase leaves measured here: cycle
     # control and the convergence/merge bookkeeping run in this loop (not inside
@@ -872,9 +845,8 @@ def imaging_cycle(
                 **cycle_control_params,
                 "max_iter_per_cycle_updated": max_iter_per_cycle_updated,
                 "threshold_per_cycle": threshold_per_cycle,
+                **setup_deconvolve_params,
             }
-            if subtraction_psf_cube is not None:
-                deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
 
             start = time.time()
             (
@@ -922,7 +894,7 @@ def imaging_cycle(
             break
 
     # The PSF of twice the image size is freed before the restore.
-    subtraction_psf_cube = deconvolve_params = None
+    setup_deconvolve_params = deconvolve_params = None
 
     # Conclude: the imager makes a zero model when no model update ran, then
     # restores (the model convolved with the clean beam plus the residual).

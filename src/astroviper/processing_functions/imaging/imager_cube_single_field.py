@@ -16,6 +16,7 @@ class ImagerCubeSingleField(Imager):
         img_xds,
         image_params,
         imaging_weights_params,
+        cycle_control_params,
         processing_set_data_group_name="corrected",
         single_precision_image=True,
         processing_function_threads=1,
@@ -30,12 +31,24 @@ class ImagerCubeSingleField(Imager):
         input_checked: bool = False,
         gridder="anti_alias",
     ):
-        """:meth:`Imager.imaging_setup` by :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`."""
+        """:meth:`Imager.imaging_setup` by :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`, then the PSF of the exact PSF subtraction."""
+        import time
+
+        import numpy as np
+
         from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
             imaging_setup_single_field,
         )
+        from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+            make_subtraction_point_spread_function_single_field,
+        )
 
-        return imaging_setup_single_field(
+        exact_psf_subtraction = cycle_control_params.get("exact_psf_subtraction", False)
+        # The polarization basis of the imaging weights, which the setup below
+        # turns to Stokes on img_xds.
+        correlation_coords = img_xds.polarization.values.copy()
+
+        img_xds, timing_df = imaging_setup_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -53,6 +66,32 @@ class ImagerCubeSingleField(Imager):
             input_checked=input_checked,
             gridder=gridder,
         )
+
+        # exact_psf_subtraction: the PSF of twice the image size, made once and
+        # used by the model updates only for the subtraction.
+        setup_deconvolve_params = {}
+        if exact_psf_subtraction and cycle_control_params["max_iter"] > 0:
+            start = time.time()
+            subtraction_psf_cube, _ = (
+                make_subtraction_point_spread_function_single_field(
+                    ps_xdt,
+                    img_xds,
+                    image_params,
+                    correlation_coords,
+                    ms_data_group_in_name=processing_set_data_group_name,
+                    gridding_kernel_params=gridding_kernel_params,
+                    processing_function_threads=processing_function_threads,
+                    fft_backend=fft_backend,
+                    complex_dtype=np.complex64
+                    if single_precision_image
+                    else np.complex128,
+                    kernels=kernels,
+                    gridder=gridder,
+                )
+            )
+            timing_df["T_subtraction_psf"] = time.time() - start
+            setup_deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
+        return img_xds, timing_df, setup_deconvolve_params
 
     @staticmethod
     def residual_update(
