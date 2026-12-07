@@ -5,10 +5,12 @@ import pytest
 import xarray as xr
 
 from astroviper.node_tasks.imaging.image_continuum_single_field import (
-    _finalize_reference_primary_beam,
     _prepare_cached_mfs_residual_grid,
     continuum_finalize_node,
     model_update_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    _finalize_reference_primary_beam,
 )
 from astroviper.utils.clean_mask import install_clean_mask
 

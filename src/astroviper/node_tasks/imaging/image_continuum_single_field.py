@@ -1010,83 +1010,6 @@ def _unregister_imaging_weights_continuum(
     return ps_xdt
 
 
-def _finalize_reference_primary_beam(
-    img_xds,
-    *,
-    reference_frequency,
-    image_data_group_name="residual",
-):
-    """Install the static MFS primary beam evaluated at reference frequency."""
-    import numpy as np
-
-    reference_name = "PRIMARY_BEAM_REFERENCE"
-    if reference_name not in img_xds:
-        raise KeyError(f"MFS image is missing {reference_name!r}.")
-    primary_beam = img_xds[reference_name]
-
-    # The globally reduced continuum products use Taylor dimensions, not
-    # the chunk-local frequency dimension. Remove the stale frequency
-    # coordinate before creating the effective one-channel PB.
-    if "frequency" in img_xds.dims:
-        variables_with_frequency = [
-            name
-            for name, data_array in img_xds.data_vars.items()
-            if "frequency" in data_array.dims
-        ]
-
-        if variables_with_frequency:
-            raise ValueError(
-                "Cannot replace the chunk-local frequency dimension because "
-                "these variables still depend on it: "
-                f"{variables_with_frequency}."
-            )
-
-        img_xds = img_xds.drop_dims(
-            "frequency",
-            errors="ignore",
-        )
-
-    primary_beam = primary_beam.expand_dims(
-        frequency=np.asarray(
-            [float(reference_frequency)],
-            dtype=np.float64,
-        ),
-        axis=1,
-    )
-
-    primary_beam.attrs = img_xds[reference_name].attrs.copy()
-    primary_beam.attrs.update(
-        {
-            "description": (
-                "Continuum zeroth-order primary beam evaluated directly "
-                "at the MT-MFS reference frequency."
-            ),
-            "type": "primary_beam",
-            "continuum_pb_order": 0,
-            "effective_frequency_hz": float(reference_frequency),
-            "effective_frequency_interpretation": "direct_evaluation",
-        }
-    )
-
-    img_xds["PRIMARY_BEAM"] = primary_beam
-
-    data_groups = img_xds.attrs.setdefault("data_groups", {})
-    image_data_group = data_groups.setdefault(
-        image_data_group_name,
-        {},
-    )
-
-    image_data_group["primary_beam"] = "PRIMARY_BEAM"
-    image_data_group.pop("primary_beam_reference", None)
-
-    img_xds = img_xds.drop_vars(
-        [reference_name],
-        errors="ignore",
-    )
-
-    return img_xds
-
-
 ###############################################################################
 # Node task level functionality related to the residual update
 ###############################################################################
@@ -2791,6 +2714,7 @@ def _prepare_continuum_image(
         finalize_mvc_taylor_normal_equations,
     )
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+        _finalize_reference_primary_beam,
         check_continuum_taylor_layout,
         point_spread_function_gaussian_fit_continuum,
     )

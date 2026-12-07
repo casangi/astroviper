@@ -465,7 +465,7 @@ def test_finalize_reference_primary_beam_preserves_reference_frequency():
         coords={"frequency": [1.0e9]},
     )
 
-    result = continuum_node._finalize_reference_primary_beam(
+    result = imager_continuum_single_field._finalize_reference_primary_beam(
         image,
         reference_frequency=1.5e9,
     )
