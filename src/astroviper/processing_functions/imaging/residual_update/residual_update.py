@@ -744,22 +744,21 @@ def residual_update_grid_continuum_single_field(
     import numpy as np
     import pandas as pd
 
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         make_gridding_kernel,
     )
-    from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-        prepare_model_uv_mvc_single_field,
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
-    from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
-        _residual_visibilities_to_grid,
-    )
-    from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
-        make_visibility_model_continuum_single_field,
-        make_visibility_model_single_field,
-    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []
@@ -780,183 +779,38 @@ def residual_update_grid_continuum_single_field(
         gcf_xds = None
     T_gcf = time.time() - start
 
-    T_degrid = 0.0
-    T_residual_vis = 0.0
-
-    # ------------------------------------------------------------
-    # Later imaging cycles:
-    # predict the current model and form residual visibilities.
-    # ------------------------------------------------------------
-    if not is_first_cycle:
-        if continuum_mode == "mfs":
-            # delete an old residual if present
-            residual_data_group = img_xds.attrs.get("data_groups", {}).get(
-                image_data_group_out_name,
-                {},
-            )
-
-            residual_sky_name = residual_data_group.get("sky")
-
-            if residual_sky_name is not None and residual_sky_name in img_xds:
-                img_xds.xr_img.delete_data_variables(variables=[residual_sky_name])
-
-            degrid_start = time.time()
-
-            make_visibility_model_continuum_single_field(
-                ps_xdt,
-                model_uv_xds,
-                gcf_xds,
-                n_taylor_terms=n_taylor_terms,
-                reference_frequency=reference_frequency,
-                ms_data_group_in_name=ps_data_group_name,
-                ms_data_group_out_name="model",
-                ms_data_group_out_modified={
-                    "correlated_data": "VISIBILITY_MODEL",
-                },
-                image_data_group_in_name=image_data_group_in_name,
-                processing_function_threads=processing_function_threads,
-                fft_padding=fft_padding,
-                input_checked=True,
-                gridder=gridder,
-                kernels=kernels,
-            )
-
-            T_degrid += time.time() - degrid_start
-
-            # In the cached modes the globally reduced observed-data grid is
-            # retained by the append node. Grid only the predicted model
-            # contribution here; the append node forms observed minus model
-            # after reduction.
-            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
-                ps_xdt, ps_data_group_name, visibility_memory_mode
-            )
-
-        else:
-            if model_xds is None:
-                raise ValueError(
-                    "MVC requires the accumulated image-domain Taylor model."
-                )
-
-            if primary_beam_xds is None:
-                raise ValueError(
-                    "MVC requires the task-local frequency-dependent primary beam."
-                )
-
-            frequency_values = np.asarray(
-                img_xds.coords["frequency"].values,
-                dtype=np.float64,
-            )
-
-            degrid_start = time.time()
-            local_model_uv_xds = prepare_model_uv_mvc_single_field(
-                model_xds,
-                primary_beam_xds,
-                frequency_values,
-                image_params,
-                instrument_polarization_basis=(instrument_polarization_basis),
-                single_precision_image=(single_precision_image),
-                processing_function_threads=(processing_function_threads),
-                fft_backend=fft_backend,
-                image_data_group_in_name=image_data_group_in_name,
-                image_data_group_out_name=image_data_group_in_name,
-                gridding_kernel_params=gridding_kernel_params,
-                input_checked=True,
-                kernels=kernels,
-            )
-
-            make_visibility_model_single_field(
-                ps_xdt,
-                local_model_uv_xds,
-                gcf_xds,
-                ms_data_group_in_name=ps_data_group_name,
-                ms_data_group_out_name="model",
-                ms_data_group_out_modified={
-                    "correlated_data": "VISIBILITY_MODEL",
-                },
-                image_data_group_in_name=(image_data_group_in_name),
-                processing_function_threads=(processing_function_threads),
-                fft_padding=image_params["fft_padding"],
-                kernels=kernels,
-            )
-            # MVC prepares its channel-dependent UV model locally immediately
-            # before degridding, so report both prediction steps together.
-            T_degrid += time.time() - degrid_start
-
-            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
-                ps_xdt, ps_data_group_name, visibility_memory_mode
-            )
-
-    # ------------------------------------------------------------
-    # Grid residual
-    # ------------------------------------------------------------
-
-    start = time.time()
-
-    if continuum_mode == "mfs":
-        from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
-            make_undeconvolved_image_continuum_single_field,
-        )
-
-        (
-            img_xds,
-            make_undeconvolved_image_return_df,
-        ) = make_undeconvolved_image_continuum_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            gcf_xds,
-            n_taylor_terms=n_taylor_terms,
-            reference_frequency=reference_frequency,
-            ms_data_group_in_name=ps_data_group_name,
-            image_data_group_out_name=image_data_group_out_name,
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            gridder=gridder,
-            kernels=kernels,
-        )
-
-    elif continuum_mode == "mvc":
-        from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-            make_undeconvolved_image_mvc_single_field,
-        )
-
-        (
-            img_xds,
-            make_undeconvolved_image_return_df,
-        ) = make_undeconvolved_image_mvc_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            gcf_xds,
-            ms_data_group_in_name=ps_data_group_name,
-            image_data_group_out_name=image_data_group_out_name,
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            kernels=kernels,
-        )
-
-        if not is_first_cycle and visibility_memory_mode != "recompute":
-            if observed_visibility_grid_xds is None:
-                raise ValueError(
-                    "Cached-grid MVC cycles require a task-local observed "
-                    "visibility grid."
-                )
-            from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
-                form_residual_grid_from_cache,
-            )
-
-            img_xds = form_residual_grid_from_cache(
-                observed_visibility_grid_xds,
-                img_xds,
-                image_data_group_in_observed=image_data_group_out_name,
-                image_data_group_in_model=image_data_group_out_name,
-                grid_kind="MVC",
-            )
-            img_xds.attrs["continuum_mode"] = "mvc"
-
-    T_grid = time.time() - start
+    (
+        img_xds,
+        T_degrid,
+        T_residual_vis,
+        T_grid,
+        make_undeconvolved_image_return_df,
+    ) = imager.residual_update(
+        ps_xdt,
+        img_xds,
+        model_uv_xds,
+        image_params,
+        is_first_cycle=is_first_cycle,
+        model_xds=model_xds,
+        primary_beam_xds=primary_beam_xds,
+        instrument_polarization_basis=instrument_polarization_basis,
+        single_precision_image=single_precision_image,
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+        visibility_memory_mode=visibility_memory_mode,
+        observed_visibility_grid_xds=observed_visibility_grid_xds,
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        gridding_kernel_params=gridding_kernel_params,
+        n_taylor_terms=n_taylor_terms,
+        reference_frequency=reference_frequency,
+        complex_dtype=complex_dtype,
+        ps_data_group_name=ps_data_group_name,
+        fft_padding=fft_padding,
+        gcf_xds=gcf_xds,
+        gridder=gridder,
+        kernels=kernels,
+    )
 
     return_df = pd.DataFrame(
         {

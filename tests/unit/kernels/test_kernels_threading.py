@@ -226,6 +226,14 @@ CHAIN = {
         f"{IM}/imager_continuum_mvc_single_field.py",
         "ImagerContinuumMvcSingleField.imaging_setup",
     ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_single_field.py",
+        "ImagerContinuumSingleField.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_single_field.py",
+        "ImagerContinuumMvcSingleField.residual_update",
+    ): KEYWORD,
     # the gridders (grid, dft_image, dft): the interface, its implementations,
     # the call-site functions and their callers
     (f"{GR}/gridder_base.py", "Gridder.grid"): KEYWORD,
@@ -386,6 +394,7 @@ INTERFACE_METHODS = {
     (f"{DC}/deconvolver_base.py", "Deconvolver.deconvolve"),
     # Imager's methods that every imager implements
     (f"{IM}/imager_base.py", "Imager.imaging_setup"),
+    (f"{IM}/imager_base.py", "Imager.residual_update"),
 }
 
 #: The registries of the interface classes: (file, name) of a module-level
@@ -410,10 +419,6 @@ DOCUMENTED_BY = {
     (f"{GR}/gridder_base.py", "Gridder.grid_uv_sampling"): (
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
-    ),
-    (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField.residual_update"): (
-        ":meth:`Imager.residual_update`",
-        (f"{IM}/imager_base.py", "Imager.residual_update"),
     ),
     (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField.model_update"): (
         ":meth:`Imager.model_update`",
@@ -1577,6 +1582,14 @@ def test_the_walk_sees_every_edge(tree):
         (
             (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.imaging_setup"),
+        ),
+        (
+            (f"{IM}/residual_update/residual_update.py", "residual_update_grid_continuum_single_field"),
+            (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.residual_update"),
+        ),
+        (
+            (f"{IM}/residual_update/residual_update.py", "residual_update_grid_continuum_single_field"),
+            (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.residual_update"),
         ),
     ]:  # fmt: skip
         assert edge in edges

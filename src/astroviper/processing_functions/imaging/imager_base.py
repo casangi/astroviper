@@ -118,6 +118,20 @@ class Imager(metaclass=Interface):
     ):
         """Make the residual of the current model.
 
+        For ``"continuum"``: the arguments ``ps_xdt, img_xds, model_uv_xds,
+        image_params, is_first_cycle, model_xds, primary_beam_xds,
+        instrument_polarization_basis, single_precision_image,
+        processing_function_threads, fft_backend, visibility_memory_mode,
+        observed_visibility_grid_xds, image_data_group_in_name,
+        image_data_group_out_name, gridding_kernel_params, n_taylor_terms,
+        reference_frequency, complex_dtype, ps_data_group_name, fft_padding,
+        gcf_xds, *, gridder, kernels``, which
+        :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_grid_continuum_single_field`
+        passes under these names; in a later cycle it predicts the model
+        visibilities and forms the residual, then grids, and returns
+        ``(img_xds, T_degrid, T_residual_vis, T_grid,
+        make_undeconvolved_image_return_df)``.
+
         Parameters
         ----------
         ps_xdt, img_xds, image_params, model_exists, processing_set_data_group_name, instrument_polarization_basis, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_in_name, image_data_group_out_name, last_residual_update, gridding_kernel_params, input_checked, gridder

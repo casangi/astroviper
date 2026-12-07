@@ -2936,3 +2936,129 @@ class ImagerContinuumSingleField(Imager):
             T_make_point_spread_function,
             T_primary_beam,
         )
+
+    @staticmethod
+    def residual_update(
+        ps_xdt,
+        img_xds,
+        model_uv_xds,
+        image_params,
+        is_first_cycle,
+        model_xds,
+        primary_beam_xds,
+        instrument_polarization_basis,
+        single_precision_image,
+        processing_function_threads,
+        fft_backend,
+        visibility_memory_mode,
+        observed_visibility_grid_xds,
+        image_data_group_in_name,
+        image_data_group_out_name,
+        gridding_kernel_params,
+        n_taylor_terms,
+        reference_frequency,
+        complex_dtype,
+        ps_data_group_name,
+        fft_padding,
+        gcf_xds,
+        *,
+        gridder,
+        kernels: str | dict | None = None,
+    ):
+        """:meth:`Imager.residual_update`: in a later cycle the model visibilities and the residual, then the Taylor grids."""
+        import time
+
+        from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
+            _residual_visibilities_to_grid,
+        )
+        from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
+            make_visibility_model_continuum_single_field,
+        )
+
+        T_degrid = 0.0
+        T_residual_vis = 0.0
+
+        # ------------------------------------------------------------
+        # Later imaging cycles:
+        # predict the current model and form residual visibilities.
+        # ------------------------------------------------------------
+        if not is_first_cycle:
+            # delete an old residual if present
+            residual_data_group = img_xds.attrs.get("data_groups", {}).get(
+                image_data_group_out_name,
+                {},
+            )
+
+            residual_sky_name = residual_data_group.get("sky")
+
+            if residual_sky_name is not None and residual_sky_name in img_xds:
+                img_xds.xr_img.delete_data_variables(variables=[residual_sky_name])
+
+            degrid_start = time.time()
+
+            make_visibility_model_continuum_single_field(
+                ps_xdt,
+                model_uv_xds,
+                gcf_xds,
+                n_taylor_terms=n_taylor_terms,
+                reference_frequency=reference_frequency,
+                ms_data_group_in_name=ps_data_group_name,
+                ms_data_group_out_name="model",
+                ms_data_group_out_modified={
+                    "correlated_data": "VISIBILITY_MODEL",
+                },
+                image_data_group_in_name=image_data_group_in_name,
+                processing_function_threads=processing_function_threads,
+                fft_padding=fft_padding,
+                input_checked=True,
+                gridder=gridder,
+                kernels=kernels,
+            )
+
+            T_degrid += time.time() - degrid_start
+
+            # In the cached modes the globally reduced observed-data grid is
+            # retained by the append node. Grid only the predicted model
+            # contribution here; the append node forms observed minus model
+            # after reduction.
+            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
+                ps_xdt, ps_data_group_name, visibility_memory_mode
+            )
+
+        # ------------------------------------------------------------
+        # Grid residual
+        # ------------------------------------------------------------
+
+        start = time.time()
+
+        from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
+            make_undeconvolved_image_continuum_single_field,
+        )
+
+        (
+            img_xds,
+            make_undeconvolved_image_return_df,
+        ) = make_undeconvolved_image_continuum_single_field(
+            ps_xdt,
+            img_xds,
+            image_params,
+            gcf_xds,
+            n_taylor_terms=n_taylor_terms,
+            reference_frequency=reference_frequency,
+            ms_data_group_in_name=ps_data_group_name,
+            image_data_group_out_name=image_data_group_out_name,
+            processing_function_threads=processing_function_threads,
+            complex_dtype=complex_dtype,
+            input_checked=True,
+            gridder=gridder,
+            kernels=kernels,
+        )
+
+        T_grid = time.time() - start
+        return (
+            img_xds,
+            T_degrid,
+            T_residual_vis,
+            T_grid,
+            make_undeconvolved_image_return_df,
+        )

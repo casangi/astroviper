@@ -42,8 +42,8 @@ CONSTANTS = {
 # The methods of Imager that each imager defines.
 DEFINED = {
     "cube_single_field": METHODS,
-    "continuum_single_field": ("imaging_setup",),
-    "continuum_mvc_single_field": ("imaging_setup",),
+    "continuum_single_field": ("imaging_setup", "residual_update"),
+    "continuum_mvc_single_field": ("imaging_setup", "residual_update"),
 }
 
 
