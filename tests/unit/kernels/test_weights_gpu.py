@@ -58,6 +58,21 @@ LIMIT = 6442450944
 ON_GPU = {"gpu_min_size": 0, "gpu_memory_limit": LIMIT}
 TAKEN = wc.taken_cases()
 THREADS = (1, 6, 0, -1)
+#: Whether the host is x86-64. The device makes x86's NaNs (SSE2's default NaN
+#: has its sign set; gpu/weights.py:12-15), so elsewhere _routing returns
+#: "fp_environment" for every call past "empty" and "floor"
+#: (gpu/weights.py:331), before the "shape" rules and before _call scans for
+#: rule 4 (_declines, gpu/weights.py:294-297), and available() is False
+#: (gpu/weights.py:266): no call runs on the GPU. A follow-up PR (the device
+#: making the host's NaN convention) is to lift that routing on AArch64, and
+#: these host-dependent expectations with it.
+X86_64 = platform.machine().lower() in ("x86_64", "amd64")
+#: The route of a call that x86-64 declines by rule 4 (see X86_64).
+SIGNALLING_NAN_ROUTE = (
+    ("declined", {"reason": wc.SIGNALLING_NAN, "cpu_path": "ref"})
+    if X86_64
+    else ("routed", {"reason": "fp_environment", "cpu_path": "ref"})
+)
 
 
 @pytest.fixture
@@ -106,6 +121,9 @@ def test_declined_calls_are_the_reference(
     if rule == wc.SIGNALLING_NAN and name.endswith("no output pol"):
         # an empty call is routed to weights=fast, whose driver declines it
         assert _final(reports) == ("routed", {"reason": "empty", "cpu_path": "ref"})
+    elif rule == wc.SIGNALLING_NAN:
+        # off x86-64 routed to weights=fast first, whose driver declines it
+        assert _final(reports) == SIGNALLING_NAN_ROUTE
     else:
         assert _final(reports) == ("declined", {"reason": rule, "cpu_path": "ref"})
 
@@ -135,14 +153,16 @@ def test_routing_rules(monkeypatch):
     case = wc.random_case(70, "grid_imaging_weights")
     reason, call = fast._accept(case.entry, **case.kwargs)
     assert reason is None
-    assert gpu_weights._routing(case.entry, call, 0, fast) is None
-    assert gpu_weights._routing(case.entry, call, 3 * 40 * 4, fast) is None
+    # off x86-64 a call above the floor is routed "fp_environment" (see X86_64)
+    taken, shape = (None, "shape") if X86_64 else ("fp_environment",) * 2
+    assert gpu_weights._routing(case.entry, call, 0, fast) == taken
+    assert gpu_weights._routing(case.entry, call, 3 * 40 * 4, fast) == taken
     assert gpu_weights._routing(case.entry, call, 3 * 40 * 4 + 1, fast) == "floor"
     monkeypatch.setattr(gpu_weights, "CHUNK_SAMPLES", 3)
-    assert gpu_weights._routing(case.entry, call, 0, fast) == "shape"
+    assert gpu_weights._routing(case.entry, call, 0, fast) == shape
     monkeypatch.setattr(gpu_weights, "CHUNK_SAMPLES", 4)
     monkeypatch.setattr(gpu_weights, "_KEY_CELLS", 2 * 64 * 60 - 1)
-    assert gpu_weights._routing(case.entry, call, 0, fast) == "shape"
+    assert gpu_weights._routing(case.entry, call, 0, fast) == shape
     empty = wc.random_case(70, "degrid_imaging_weights", n_pol_out=0)
     reason, call = fast._accept(empty.entry, **empty.kwargs)
     assert gpu_weights._routing(empty.entry, call, 0, fast) == "empty"
@@ -184,10 +204,7 @@ def test_a_signalling_nan_follows_numpys_error_policy(
     got = wc.outcome_under(policy, gpu_weights.bind(entry, **ON_GPU), case)
     assert got == (expected, warned)
     assert wc.same_bytes(case.snapshot(), oracle) == []
-    assert _final(reports) == (
-        "declined",
-        {"reason": wc.SIGNALLING_NAN, "cpu_path": "ref"},
-    )
+    assert _final(reports) == SIGNALLING_NAN_ROUTE
 
 
 def test_without_weights_fast_every_call_is_the_reference(
@@ -225,7 +242,7 @@ def test_bind_options():
     with pytest.raises(TypeError):
         gpu_weights.bind("grid_imaging_weights", isa="best")
     assert gpu_weights.DEFAULT_MIN_SIZE == 6_000_000
-    assert gpu_weights.available() is True
+    assert gpu_weights.available() is X86_64  # see X86_64
 
 
 IMPORTS = """
@@ -310,7 +327,10 @@ def test_a_thread_that_does_not_round_to_nearest_runs_on_the_cpu_path(run_python
 # ---------------------------------------------------------------- on the GPU
 @pytest.fixture(scope="module")
 def device():
-    """The CUDA device: the tests that use it skip without CuPy or a device."""
+    """The CUDA device: the tests that use it skip without CuPy or a device,
+    and off x86-64, where no call runs on the GPU (see X86_64)."""
+    if not X86_64:
+        pytest.skip("weights=gpu runs every call on the CPU path off x86-64")
     try:
         return _runtime.require_device()
     except RuntimeError as e:

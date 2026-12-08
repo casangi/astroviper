@@ -826,27 +826,20 @@ def test_nan_payloads_are_nan_where_the_reference_has_nan(entry, dtype, gain):
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
-def test_mask_bytes_other_than_one_change_only_the_history_rms(entry):
+def test_mask_bytes_other_than_one_count_as_one(entry):
     """A mask of the bytes 0, 1, 2, 128 and 255 seen as bool (NumPy never makes
-    one): both kernels search the pixels whose byte is not 0, so every result
-    is the reference's but the history RMS, which the reference divides by the
-    sum of the raw bytes (a bool that is not 0 or 1 is undefined behaviour);
-    the fast kernel's is that of the same mask in 0 and 1."""
+    one): the fast kernel searches the pixels whose byte is not 0, exactly as
+    with the same mask in 0 and 1. The reference is not compared: it reads the
+    mask through scalar_load(const bool*), and a bool byte other than 0 and 1 is
+    undefined behaviour, which x86-64 and AArch64 builds resolve differently."""
     rng = np.random.default_rng(72)
     raw = rng.choice(np.array([0, 1, 2, 128, 255], np.uint8), size=(1, 1, 2, 40, 44))
     case = _case(40, 44, np.float64, planes=(1, 1, 2), niter=60, seed=72)
     case["kwargs"]["mask_cube"] = raw.view(bool)
     plain = case | {"kwargs": case["kwargs"] | {"mask_cube": raw != 0}}
     for threads in (1, 2):
-        fast = _run(FAST[entry], case, threads)
-        _assert_same(_run(FAST[entry], plain, threads), fast)
         _assert_same(
-            _run(REFERENCE[entry], case), fast, skip=("iteration_residual_rms",)
-        )
-        quiet = {"record_iteration_history": False}
-        _assert_same(
-            _run(REFERENCE[entry], case, **quiet),
-            _run(FAST[entry], case, threads, **quiet),
+            _run(FAST[entry], plain, threads), _run(FAST[entry], case, threads)
         )
 
 

@@ -919,9 +919,14 @@ def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
         assert r[f"{state} fast 1"][1] == r[f"{state} fast 4"][1] == 0, state
         assert r[f"{state} fast 1"][0] == r[f"{state} fast 4"][0], state
     assert r["ftz_daz fast 1"][0] == r["ftz_daz ref 1"][0]
-    # no exception is raised, so the bits are the default state's
-    assert r["overflow_trap fast 1"][0] == r["default ref 4"][0]
-    assert r["overflow_trap ref 1"][0] == r["default ref 4"][0]
+    # The overflow-trap state runs only where the core keeps FPCR.OFE set
+    # (FP_STATE's settable()): AArch64 makes FP exception trapping optional,
+    # and a core without it reads its trap-enable bits as 0, as the arm64 CI
+    # runner's did (the state was left out).
+    if "overflow_trap fast 1" in r:
+        # no exception is raised, so the bits are the default state's
+        assert r["overflow_trap fast 1"][0] == r["default ref 4"][0]
+        assert r["overflow_trap ref 1"][0] == r["default ref 4"][0]
 
 
 def test_the_floating_point_control_bits_are_the_device_routes():

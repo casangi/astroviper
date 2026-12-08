@@ -677,6 +677,15 @@ def rss_anon_kb():
 
 libc = ctypes.CDLL(None)
 libc.malloc_trim.argtypes = (ctypes.c_size_t,)
+# Base pages only (prctl PR_SET_THP_DISABLE = 41). Where transparent huge pages
+# back the heap (THP "always", or "madvise" with glibc.malloc.hugetlb=1), the
+# first touch of an empty 2 MB-aligned range (never touched, or a whole huge
+# page that malloc_trim gave back) maps a 2 MB page, and RssAnon counts it
+# all. The arm64 CI runner's first call rose 2.4 MB, then the next three not
+# at all: the pattern x86-64 shows with glibc.malloc.hugetlb=1 (2.2 to 2.6 MB
+# in 3 runs of 10, as the heap falls), and never with THP off (1.0 MB, the
+# scratch; 8 runs of 8 with glibc.malloc.hugetlb=1 and this prctl).
+assert libc.prctl(41, *(ctypes.c_ulong(v) for v in (1, 0, 0, 0))) == 0
 case = gc.random_case(
     20261130, "base", support=13, oversampling=100, interpolation=1,
     plane=(256, 256), rows=(4, 2500, 2, 2),
@@ -710,12 +719,13 @@ def test_scratch_is_not_kept_between_calls(run_python):
     polarizations, at one thread) is allocated per call and freed at its end:
     in a fresh process whose malloc has raised its mmap threshold above that
     size (so that it serves the scratch from its heap and may keep it there,
-    resident, as free memory once it is freed), and whose heaps' free pages
-    were given back (``malloc_trim``), the first of four calls of each gridder
-    entry leaves the resident anonymous memory (``RssAnon``) at most the
-    scratch's size (plus 256 kB) above where it was, and the next three leave
-    it within 256 kB of where the first left it: nothing accumulates from one
-    call to the next."""
+    resident, as free memory once it is freed), with transparent huge pages
+    off (so that the resident memory grows by the pages a call touches), and
+    whose heaps' free pages were given back (``malloc_trim``), the first of
+    four calls of each gridder entry leaves the resident anonymous memory
+    (``RssAnon``) at most the scratch's size (plus 256 kB) above where it was,
+    and the next three leave it within 256 kB of where the first left it:
+    nothing accumulates from one call to the next."""
     root = str(Path(__file__).parents[3])
     result = json.loads(run_python("-c", HEAP_RUN, root, ISA).rpartition("RESULT ")[2])
     for entry, run in result.items():
