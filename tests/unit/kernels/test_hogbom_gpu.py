@@ -1246,7 +1246,10 @@ def test_off_x86_a_call_with_non_finite_inputs_runs_on_the_cpu(monkeypatch):
     the reference's there: the device's exact arithmetic makes x86's default NaN
     for an invalid operation, which an AArch64 reference does not. The decision
     needs no device. With finite inputs the call is not routed for that reason."""
-    pytest.importorskip("astroviper._kernels.fast.hogbom._hogbom_fast_ext", reason="fast kernels not built")
+    pytest.importorskip(
+        "astroviper._kernels.fast.hogbom._hogbom_fast_ext",
+        reason="fast kernels not built",
+    )
     monkeypatch.setattr(hogbom, "_X86_64", False)
     reported = _reported(monkeypatch)
     from tests.unit.kernels.test_hogbom_fast import _dirty, _psf

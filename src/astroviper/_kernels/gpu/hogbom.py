@@ -270,7 +270,9 @@ def _all_finite(call):
     """Whether every value a call reads is finite (only then can it not reach an invalid operation)."""
     arrays = (call.residual, call.psf, call.model, call.threshold)
     scalars = np.array([call.gain, call.speedup, call.peak_factor], dtype=np.float64)
-    return bool(np.isfinite(scalars).all()) and all(bool(np.isfinite(a).all()) for a in arrays if a is not None)
+    return bool(np.isfinite(scalars).all()) and all(
+        bool(np.isfinite(a).all()) for a in arrays if a is not None
+    )
 
 
 def _call(entry, floor, limit, args, kwargs):

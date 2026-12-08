@@ -45,9 +45,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.unit.kernels import fp_env
 
 from astroviper._kernels import impl
+from tests.unit.kernels import fp_env
 from tests.unit.kernels import test_aspclean_fast as fast_suite
 from tests.unit.kernels.conftest import OPTIONS
 
@@ -852,13 +852,16 @@ def test_a_failed_snapshot_runs_the_plane_off_the_box_pass():
     assert counts["snapshots"] == counts["box_passes"] == 0, counts
 
 
-FP_STATE = """
+FP_STATE = (
+    """
 import ctypes, hashlib, json
 import numpy as np
 from astroviper._kernels import impl
 from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as ext
 
-""" + fp_env.SOURCE + """
+"""
+    + fp_env.SOURCE
+    + """
 
 
 n = 128
@@ -896,6 +899,7 @@ if settable(with_overflow_trap(default)):  # AArch64 cores without trapping keep
 print("RESULT", json.dumps({f"{s} {k} {t}": run(t, v, k) for s, v in states.items()
                            for k in ("fast", "ref") for t in (1, 4)}))
 """
+)
 
 
 @pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
@@ -935,8 +939,12 @@ def test_the_floating_point_control_bits_are_the_device_routes():
     assert len(ours) == len(theirs) == 1, (ours, theirs)
     assert int(ours[0], 16) == int(theirs[0], 16) == 0xE040
     # AArch64 FPCR: FZ, RMode, DN, AH and FIZ (kFpcrControlBits / aspdev::kFpcrStateBits)
-    ours = re.findall(r"constexpr std::uint64_t kFpcrControlBits = (0x[0-9A-F]+)u;", fast)
-    theirs = re.findall(r"constexpr std::uint64_t kFpcrStateBits = (0x[0-9A-F]+)u;", device)
+    ours = re.findall(
+        r"constexpr std::uint64_t kFpcrControlBits = (0x[0-9A-F]+)u;", fast
+    )
+    theirs = re.findall(
+        r"constexpr std::uint64_t kFpcrStateBits = (0x[0-9A-F]+)u;", device
+    )
     assert len(ours) == len(theirs) == 1, (ours, theirs)
     assert int(ours[0], 16) == int(theirs[0], 16) == 0x03C00003
 

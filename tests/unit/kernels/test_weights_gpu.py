@@ -289,7 +289,7 @@ print("RESULT", json.dumps(out))
 
 @pytest.mark.skipif(
     sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
-    reason="sets x86-64 MXCSR through glibc's femode_t"
+    reason="sets x86-64 MXCSR through glibc's femode_t",
 )
 def test_a_thread_that_does_not_round_to_nearest_runs_on_the_cpu_path(run_python):
     """Rounding toward zero, flush-to-zero or denormals-are-zero on the calling

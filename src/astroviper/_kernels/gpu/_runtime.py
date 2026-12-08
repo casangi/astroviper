@@ -470,7 +470,8 @@ def check_environment():
         _said_no_driver = True
         _logger.info(
             "no NVIDIA driver found on this host: a GPU kernel's first call will fail here "
-            "(python -m astroviper._kernels --report)")
+            "(python -m astroviper._kernels --report)"
+        )
     try:
         from cuda import pathfinder
     except ImportError:

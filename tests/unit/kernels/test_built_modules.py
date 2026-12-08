@@ -17,7 +17,12 @@ import pytest
 from astroviper._kernels.__main__ import DEV_MODULE, FAST_MODULES, main, report
 
 MACHINE = platform.machine().lower()
-LINUX = sys.platform.startswith("linux") and MACHINE in ("x86_64", "amd64", "aarch64", "arm64")
+LINUX = sys.platform.startswith("linux") and MACHINE in (
+    "x86_64",
+    "amd64",
+    "aarch64",
+    "arm64",
+)
 MACOS_ARM = sys.platform == "darwin" and MACHINE == "arm64"
 
 
@@ -49,8 +54,13 @@ def test_report_names_every_kernel_module(capsys):
 def test_the_manifest_matches_what_is_installed():
     info = _info()
     if info is None:
-        pytest.skip("no build manifest (_build_info): a build from before #499, or not by CMake")
-    names = {module.rpartition(".")[2]: module for module in [*FAST_MODULES.values(), DEV_MODULE]}
+        pytest.skip(
+            "no build manifest (_build_info): a build from before #499, or not by CMake"
+        )
+    names = {
+        module.rpartition(".")[2]: module
+        for module in [*FAST_MODULES.values(), DEV_MODULE]
+    }
     assert not set(info.BUILT) & set(info.SKIPPED), "a module is both built and skipped"
     for name in info.BUILT:
         importlib.import_module(names[name])  # built: it imports
@@ -64,9 +74,14 @@ def test_every_module_of_the_platform_is_built(request):
     if not request.config.getoption("--kernels-expect-fast"):
         pytest.skip("only with --kernels-expect-fast (the CI jobs)")
     if not (LINUX or MACOS_ARM):
-        pytest.skip(f"{sys.platform} {MACHINE} is not a platform the fast kernels are built for by default")
+        pytest.skip(
+            f"{sys.platform} {MACHINE} is not a platform the fast kernels are built for by default"
+        )
     expected = list(FAST_MODULES.values()) + ([DEV_MODULE] if LINUX else [])
     missing = [module for module in expected if not _found(module)]
     info = _info()
     reasons = dict(info.SKIPPED) if info else {}
-    assert not missing, [f"{m}: {reasons.get(m.rpartition('.')[2], 'no reason recorded')}" for m in missing]
+    assert not missing, [
+        f"{m}: {reasons.get(m.rpartition('.')[2], 'no reason recorded')}"
+        for m in missing
+    ]

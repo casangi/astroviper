@@ -92,26 +92,37 @@ def report():
         version = metadata.version("astroviper")
     except metadata.PackageNotFoundError:
         version = "(not installed)"
-    lines = [f"astroviper {version} on {platform.system()} {platform.machine()}, Python {platform.python_version()}"]
+    lines = [
+        f"astroviper {version} on {platform.system()} {platform.machine()}, Python {platform.python_version()}"
+    ]
     try:
         from astroviper._kernels import _build_info as info
     except ImportError:
         info, skipped = None, {}
-        lines.append("build: no manifest (_build_info is written by the CMake build of this version and later)")
+        lines.append(
+            "build: no manifest (_build_info is written by the CMake build of this version and later)"
+        )
     else:
         skipped = dict(info.SKIPPED)
-        lines.append(f"build: {info.PLATFORM}, {info.COMPILER}, {info.BUILD_TYPE or 'no build type'}; "
-                     f"fast kernels {'on' if info.FAST_KERNELS else 'off'}")
+        lines.append(
+            f"build: {info.PLATFORM}, {info.COMPILER}, {info.BUILD_TYPE or 'no build type'}; "
+            f"fast kernels {'on' if info.FAST_KERNELS else 'off'}"
+        )
     for kernel, module in FAST_MODULES.items():
         lines.append(f"  {kernel}=fast: {_module_state(module, skipped)}")
     lines.append(f"  asp=gpu host module: {_module_state(DEV_MODULE, skipped)}")
     driver = _runtime.nvidia_driver()
     problems = []
     if importlib.util.find_spec("cupy") is None:
-        problems.append("CuPy is not installed (pip install 'astroviper[gpu]', on Linux x86-64 or aarch64)")
+        problems.append(
+            "CuPy is not installed (pip install 'astroviper[gpu]', on Linux x86-64 or aarch64)"
+        )
         lines.append("GPU: CuPy not installed")
     else:
-        for name, check_ in (("NVRTC and CUDA headers", _runtime.check_environment), ("cuFFT", _runtime.check_cufft)):
+        for name, check_ in (
+            ("NVRTC and CUDA headers", _runtime.check_environment),
+            ("cuFFT", _runtime.check_cufft),
+        ):
             try:
                 check_()
                 lines.append(f"GPU: {name} found")
@@ -124,8 +135,10 @@ def report():
     if problems:
         lines.append("GPU kernels: not available here (" + "; ".join(problems) + ")")
     else:
-        lines.append("GPU kernels: CuPy, NVRTC, cuFFT and a driver are present; "
-                     "python -m astroviper._kernels --check gpu checks a selection")
+        lines.append(
+            "GPU kernels: CuPy, NVRTC, cuFFT and a driver are present; "
+            "python -m astroviper._kernels --check gpu checks a selection"
+        )
     return lines
 
 

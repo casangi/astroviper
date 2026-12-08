@@ -56,9 +56,7 @@ import json
 import math
 import os
 import pickle
-import platform
 import re
-import sys
 import threading
 import time
 from functools import cache
@@ -66,9 +64,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.unit.kernels import fp_env
 
 from astroviper._kernels import impl, resolve
+from tests.unit.kernels import fp_env
 from tests.unit.kernels.conftest import OPTIONS
 
 ext = pytest.importorskip(
@@ -1710,12 +1708,15 @@ def test_a_call_at_one_thread_starts_no_thread(run_python):
     assert after == before
 
 
-FP_STATE = """
+FP_STATE = (
+    """
 import ctypes, hashlib, json
 import numpy as np
 from astroviper._kernels import impl
 
-""" + fp_env.SOURCE + """
+"""
+    + fp_env.SOURCE
+    + """
 
 
 # a source near a corner: the Gaussian profiles of its scale components, and
@@ -1751,6 +1752,7 @@ states = {"default": default, "ftz_daz": default | FLUSH, "toward_zero": default
 print("RESULT", json.dumps({f"{s} {k} {e} {t}": run(k, e, t, v) for s, v in states.items()
                            for k in ("fast", "ref") for e in inputs for t in (1, 4)}))
 """
+)
 
 
 @pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)

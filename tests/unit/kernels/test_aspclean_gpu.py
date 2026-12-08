@@ -115,10 +115,10 @@ import io
 import json
 import logging
 import math
+import platform
 import re
 import shutil
 import subprocess
-import platform
 import sys
 import types
 from pathlib import Path
@@ -3201,7 +3201,7 @@ print("RESULT", json.dumps({f"{s} {k} {t}": run(k, t, v) for s, v in states.item
 
 @pytest.mark.skipif(
     sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
-    reason="sets x86-64 MXCSR through glibc's femode_t"
+    reason="sets x86-64 MXCSR through glibc's femode_t",
 )
 def test_a_thread_with_flush_to_zero_or_directed_rounding_is_routed(device, run_python):
     """T8 (DESIGN §5): the calling thread's MXCSR with flush-to-zero and

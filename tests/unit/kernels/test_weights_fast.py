@@ -21,15 +21,14 @@ after the reference's, NaN payloads included.
 """
 
 import json
-import platform
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.unit.kernels import fp_env
 
+from tests.unit.kernels import fp_env
 from tests.unit.kernels import weights_cases as wc
 from tests.unit.kernels.conftest import OPTIONS
 
@@ -449,7 +448,8 @@ def test_an_isa_keyword_is_the_reference():
 
 
 # ------------------------------------------- rule 4: floating-point traps
-FP_TRAPS_RUN = """
+FP_TRAPS_RUN = (
+    """
 import ctypes, json, sys
 import numpy as np
 sys.path.insert(0, sys.argv[1])
@@ -460,7 +460,9 @@ from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weig
     _grid_imaging_weights_ext as reference,
 )
 
-""" + fp_env.SOURCE + """
+"""
+    + fp_env.SOURCE
+    + """
 
 
 def unmasked(bit, function, *args, **kwargs):
@@ -487,6 +489,7 @@ for entry in wc.ENTRIES:
     out["wrapper"][entry] = wc.same_bytes(case.snapshot(), oracle.snapshot())
 print("RESULT", json.dumps(out))
 """
+)
 
 
 @pytest.mark.skipif(

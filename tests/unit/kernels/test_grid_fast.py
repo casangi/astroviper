@@ -93,8 +93,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from tests.unit.kernels import fp_env
 
+from tests.unit.kernels import fp_env
 from tests.unit.kernels import grid_cases as gc
 from tests.unit.kernels.conftest import OPTIONS
 
@@ -1208,7 +1208,8 @@ def test_the_isa_option():
                 assert gc.same_bits(fast_arrays[name], array), (entry, isa, name)
 
 
-FP_STATE_RUN = """
+FP_STATE_RUN = (
+    """
 import ctypes, json, os, sys
 import numpy as np
 sys.path.insert(0, sys.argv[1])
@@ -1218,7 +1219,9 @@ from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import
     _anti_alias_grid_ext as reference,
 )
 
-""" + fp_env.SOURCE + """
+"""
+    + fp_env.SOURCE
+    + """
 
 
 def in_state(state, function, call):
@@ -1273,6 +1276,7 @@ with np.errstate(all="ignore"):
                         mismatches.append(f"{seed} {entry} {grid_dtype.__name__} {name} {threads}")
 print("RESULT", json.dumps({"mismatches": mismatches, "sensitive": sensitive, "rows": rows}))
 """
+)
 
 
 @pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
