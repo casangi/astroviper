@@ -1106,8 +1106,10 @@ def _without_pocketfft_notice(text):
 def test_the_lane_changed_no_device_code():
     """T1u: the device branches of the two sources with device sites, in
     order, and the device-only files are ``DEVICE_BASE``'s byte for byte (but
-    for pocketfft's notice); asp_device.hpp is its with part 1 moved verbatim
-    into asp_certified.hpp."""
+    for pocketfft's notice), and so are asp_device.hpp and asp_certified.hpp.
+    (Up to c8d5d30a the base had part 1 of asp_device.hpp, which 29b41c33 moved
+    verbatim into asp_certified.hpp; since #499's b5084819 the base has the
+    moved form, so both headers are compared as they are.)"""
     _device_base()
     where = DIRECTORY.relative_to(REPO)
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
@@ -1119,22 +1121,9 @@ def test_the_lane_changed_no_device_code():
         base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
         now = (DIRECTORY / path).read_text()
         assert _without_pocketfft_notice(now) == _without_pocketfft_notice(base), path
-    base = _git("show", f"{DEVICE_BASE}:{where}/include/asp_device.hpp")
-    device = (DIRECTORY / "include/asp_device.hpp").read_text()
-    certified = (DIRECTORY / "include/asp_certified.hpp").read_text()
-    moved = certified.split("namespace aspdev {\n\n", 1)[1].rsplit(
-        "\n}  // namespace aspdev\n", 1
-    )[0]
-    include = '#include "asp_certified.hpp"'
-    lines = [
-        line
-        for line in device.splitlines(keepends=True)
-        if not line.startswith(include)
-    ]
-    rebuilt = "".join(lines).replace(
-        "namespace aspdev {\n\n", "namespace aspdev {\n\n" + moved + "\n", 1
-    )
-    assert rebuilt == base
+    for path in ("include/asp_device.hpp", "include/asp_certified.hpp"):
+        base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
+        assert (DIRECTORY / path).read_text() == base, path
 
 
 def test_only_the_fast_module_has_the_test_entries():

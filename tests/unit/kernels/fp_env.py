@@ -36,10 +36,12 @@ _libm = _ctypes.CDLL("libm.so.6")
 _mode = _ctypes.create_string_buffer(16)
 if _platform.machine().lower() in ("aarch64", "arm64"):
     _OFFSET = 0  # glibc AArch64 femode_t: FPCR
+    _FLAGS = 0  # FPCR holds no exception flags (FPSR does)
     FLUSH, FLUSH_RESULTS, FLUSH_INPUTS = 1 << 24, 1 << 24, None
     TOWARD_ZERO, UP = 3 << 22, 1 << 22
 else:
     _OFFSET = 4  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
+    _FLAGS = 0x3F  # MXCSR's sticky exception flags (IE, DE, ZE, OE, UE, PE): status, not control
     FLUSH, FLUSH_RESULTS, FLUSH_INPUTS = 0x8040, 0x8000, 0x0040
     TOWARD_ZERO, UP = 0x6000, 0x4000
 
@@ -60,9 +62,10 @@ def with_overflow_trap(word):
 
 
 def settable(word):
-    """Whether this core keeps ``word`` (AArch64 cores without trapping ignore the trap enables)."""
+    """Whether this core keeps ``word``'s control bits (AArch64 cores without trapping ignore the trap enables).
+    x86-64's MXCSR also holds sticky exception flags, which any arithmetic may set: they are not compared."""
     before = mxcsr()
-    kept = mxcsr(word) == word
+    kept = (mxcsr(word) & ~_FLAGS) == (word & ~_FLAGS)
     mxcsr(before)
     return kept
 '''
