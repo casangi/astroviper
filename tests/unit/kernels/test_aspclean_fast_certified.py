@@ -59,8 +59,9 @@ REPO = Path(__file__).parents[3]
 DIRECTORY = REPO / "src/astroviper/_kernels/fast/aspclean"
 #: The device code this lane must leave as it is: that of asp=gpu's last head it
 #: merged (L6b's handed-off head, c8d5d30a; L5's gated 48dc46c9 before that
-#: merge). It moves with each merge of a lane that changes device code.
-DEVICE_BASE = "c8d5d30a"
+#: merge), then #499's AArch64 floating-point state (b5084819). It moves with
+#: each merge of a lane that changes device code.
+DEVICE_BASE = "b5084819"
 #: The device-only files (check_device_blocks.py's DEVICE_ONLY, but
 #: asp_device.hpp, compared below, and the tool itself), byte for byte.
 DEVICE_FILES = (

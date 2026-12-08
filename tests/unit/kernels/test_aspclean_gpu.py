@@ -144,9 +144,9 @@ TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.p
 #: box pass, at its conversion to the kernels parameter after the merge of
 #: L6b, which brought the params rework's and main's changes to them; then the
 #: package's import of its extension by module path, so that a build without
-#: it skips its tests). Its device-only files (the tool's DEVICE_ONLY) are
-#: listed, not compared.
-BASE = "922cdaf1"
+#: it skips its tests; then #499's AArch64 floating-point state, b5084819).
+#: Its device-only files (the tool's DEVICE_ONLY) are listed, not compared.
+BASE = "b5084819"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
