@@ -2168,3 +2168,70 @@ class ImagerContinuumMvcSingleField(Imager):
 
         T_local_ifft = time.time() - start
         return img_xds, T_local_ifft
+
+    @staticmethod
+    def imaging_conclude(
+        img_xds,
+        image_data_group_in_residual_name,
+        processing_function_threads,
+        primary_beam_limit,
+        primary_beam_key,
+        restoration_output,
+        restoring_beam,
+        fft_backend,
+        restoration_residual_da,
+        image_dims,
+        residual_ordered,
+        model_ordered,
+        taylor_coord,
+        beam_taylor,
+        pixel_size,
+    ):
+        """:meth:`Imager.imaging_conclude`: the Taylor terms restored and divided by the common primary beam."""
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+            _repeat_for_taylor,
+            _restore_taylor_terms,
+            resolve_restoration_product,
+        )
+
+        primary_beam_name = resolve_restoration_product(
+            img_xds, image_data_group_in_residual_name, primary_beam_key
+        )
+        primary_beam_plane = img_xds[primary_beam_name]
+        for plane_dimension in ("frequency", "taylor_term"):
+            if plane_dimension in primary_beam_plane.dims:
+                if primary_beam_plane.sizes[plane_dimension] != 1:
+                    raise ValueError(
+                        "MVC restoration requires one common primary-beam "
+                        f"plane along {plane_dimension!r}."
+                    )
+                primary_beam_plane = primary_beam_plane.isel(
+                    {plane_dimension: 0}, drop=True
+                )
+        common_primary_beam_taylor = _repeat_for_taylor(
+            primary_beam_plane, taylor_coord
+        ).transpose(*image_dims)
+
+        products, array_timing = _restore_taylor_terms(
+            residual_ordered,
+            model_ordered,
+            beam_taylor,
+            pixel_size,
+            processing_function_threads=processing_function_threads,
+            primary_beam=common_primary_beam_taylor,
+            primary_beam_limit=primary_beam_limit,
+            restoration_output=restoration_output,
+            restoring_beam=restoring_beam,
+            fft_backend=fft_backend,
+        )
+        primary_beam_inside = (
+            np.isfinite(common_primary_beam_taylor)
+            & (common_primary_beam_taylor > 0.0)
+            & (common_primary_beam_taylor >= primary_beam_limit)
+        )
+        spectral_residual_da = (
+            (residual_ordered / common_primary_beam_taylor)
+            .where(primary_beam_inside)
+            .transpose(*restoration_residual_da.dims)
+        )
+        return products, array_timing, spectral_residual_da, common_primary_beam_taylor

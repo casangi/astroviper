@@ -2977,3 +2977,93 @@ class ImagerContinuumSingleField(Imager):
     ):
         """:meth:`Imager.prepare_combine`: nothing to prepare; the reduction combines the Taylor grids."""
         return img_xds, 0.0
+
+    @staticmethod
+    def imaging_conclude(
+        img_xds,
+        image_data_group_in_residual_name,
+        processing_function_threads,
+        primary_beam_limit,
+        primary_beam_key,
+        restoration_output,
+        restoring_beam,
+        fft_backend,
+        restoration_residual_da,
+        image_dims,
+        residual_ordered,
+        model_ordered,
+        taylor_coord,
+        beam_taylor,
+        pixel_size,
+    ):
+        """:meth:`Imager.imaging_conclude`: the Taylor terms divided by the primary-beam Taylor polynomial, then restored."""
+        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+            _divide_taylor_polynomials,
+            _require_backend_product,
+            _restore_image_arrays,
+            resolve_restoration_product,
+        )
+
+        primary_beam_taylor_name = resolve_restoration_product(
+            img_xds,
+            image_data_group_in_residual_name,
+            "primary_beam_taylor",
+            fallback="PRIMARY_BEAM_TAYLOR",
+        )
+        mfs_primary_beam_taylor = img_xds[primary_beam_taylor_name].transpose(
+            *image_dims
+        )
+        intrinsic_model_da = _divide_taylor_polynomials(
+            model_ordered,
+            mfs_primary_beam_taylor,
+            primary_beam_limit,
+            outside_value=0.0,
+        )
+        intrinsic_residual_da = _divide_taylor_polynomials(
+            residual_ordered,
+            mfs_primary_beam_taylor,
+            primary_beam_limit,
+        )
+
+        products = {}
+        array_timing = {"apparent": 0.0, "primary_beam_corrected": 0.0}
+        if restoration_output in {"apparent", "both"}:
+            apparent_products, apparent_timing = _restore_image_arrays(
+                residual_ordered.values,
+                model_ordered.values,
+                beam_taylor.values,
+                pixel_size,
+                processing_function_threads=processing_function_threads,
+                output="apparent",
+                restoring_beam=restoring_beam,
+                fft_backend=fft_backend,
+            )
+            products["apparent"] = _require_backend_product(
+                apparent_products,
+                "apparent",
+            )
+            array_timing["apparent"] = apparent_timing["apparent"]
+
+        # With a target the divided residual terms, NaN outside the cutoff, are
+        # convolved after the division, as the divided model terms are.
+        corrected_products, corrected_timing = _restore_image_arrays(
+            intrinsic_residual_da.values,
+            intrinsic_model_da.values,
+            beam_taylor.values,
+            pixel_size,
+            processing_function_threads=processing_function_threads,
+            output="apparent",
+            restoring_beam=restoring_beam,
+            fft_backend=fft_backend,
+        )
+        products["primary_beam_corrected"] = _require_backend_product(
+            corrected_products,
+            "apparent",
+        )
+        array_timing["primary_beam_corrected"] = corrected_timing["apparent"]
+        return (
+            products,
+            array_timing,
+            intrinsic_residual_da.transpose(*restoration_residual_da.dims),
+            mfs_primary_beam_taylor,
+        )

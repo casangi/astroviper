@@ -49,11 +49,17 @@ DEFINED = {
         "model_update",
         "imaging_conclude",
     ),
-    "continuum_single_field": ("imaging_setup", "residual_update", "prepare_combine"),
+    "continuum_single_field": (
+        "imaging_setup",
+        "residual_update",
+        "prepare_combine",
+        "imaging_conclude",
+    ),
     "continuum_mvc_single_field": (
         "imaging_setup",
         "residual_update",
         "prepare_combine",
+        "imaging_conclude",
     ),
 }
 

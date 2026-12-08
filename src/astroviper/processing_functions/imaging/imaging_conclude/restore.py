@@ -1584,6 +1584,65 @@ def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     return continuum_mode
 
 
+def _repeat_for_taylor(data_array, taylor_coord):
+    """Repeat one continuum plane across the Taylor coordinate."""
+    axis = data_array.dims.index("time") + 1 if "time" in data_array.dims else 0
+    return data_array.expand_dims(
+        taylor_term=taylor_coord.values,
+        axis=axis,
+    )
+
+
+def _require_backend_product(backend_products, product_name):
+    if product_name not in backend_products:
+        raise RuntimeError(
+            f"The shared restoration backend did not create {product_name!r}."
+        )
+    return backend_products[product_name]
+
+
+def _restore_taylor_terms(
+    residual_ordered,
+    model_ordered,
+    beam_taylor,
+    pixel_size,
+    processing_function_threads,
+    primary_beam,
+    primary_beam_limit,
+    restoration_output,
+    restoring_beam,
+    fft_backend,
+):
+    """Restore the continuum Taylor terms in one call of the shared restoration.
+
+    With ``primary_beam`` (a ``(time, taylor_term, polarization, l, m)``
+    array) the corrected terms divide by it; the products that
+    ``restoration_output`` asks for are required. Returns the products and
+    their timing.
+    """
+    products, array_timing = _restore_image_arrays(
+        residual_ordered.values,
+        model_ordered.values,
+        beam_taylor.values,
+        pixel_size,
+        processing_function_threads=processing_function_threads,
+        primary_beam=(primary_beam.values if primary_beam is not None else None),
+        primary_beam_limit=primary_beam_limit,
+        output=restoration_output,
+        restoring_beam=restoring_beam,
+        fft_backend=fft_backend,
+    )
+    for required_product in (
+        {"apparent"} if restoration_output in {"apparent", "both"} else set()
+    ) | (
+        {"primary_beam_corrected"}
+        if restoration_output in {"primary_beam_corrected", "both"}
+        else set()
+    ):
+        _require_backend_product(products, required_product)
+    return products, array_timing
+
+
 @shares_param_docs
 def restore_continuum_image(
     img_xds,
@@ -1775,9 +1834,15 @@ def restore_continuum_image(
                 ],
             )
 
-    import numpy as np
     import pandas as pd
 
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
     )
@@ -1818,6 +1883,7 @@ def restore_continuum_image(
         residual_da,
         continuum_mode,
     )
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
 
     # ------------------------------------------------------------------
     # Resolve the PSF.
@@ -1869,19 +1935,11 @@ def restore_continuum_image(
     model_ordered = model_da.transpose(*image_dims)
     taylor_coord = residual_ordered.taylor_term
 
-    def _repeat_for_taylor(data_array):
-        """Repeat one continuum plane across the Taylor coordinate."""
-        axis = data_array.dims.index("time") + 1 if "time" in data_array.dims else 0
-        return data_array.expand_dims(
-            taylor_term=taylor_coord.values,
-            axis=axis,
-        )
-
     beam_plane = beam_da
     for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
         if plane_dimension in beam_plane.dims:
             beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
-    beam_taylor = _repeat_for_taylor(beam_plane)
+    beam_taylor = _repeat_for_taylor(beam_plane, taylor_coord)
     expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
     missing_beam_dims = [
         dim for dim in expected_beam_dims if dim not in beam_taylor.dims
@@ -1893,122 +1951,45 @@ def restore_continuum_image(
         )
     beam_taylor = beam_taylor.transpose(*expected_beam_dims)
 
-    common_primary_beam_taylor = None
-    mfs_primary_beam_taylor = None
-    intrinsic_model_da = None
-    intrinsic_residual_da = None
-    if needs_primary_beam:
-        if continuum_mode == "mfs":
-            primary_beam_taylor_name = resolve_restoration_product(
-                img_xds,
-                image_data_group_in_residual_name,
-                "primary_beam_taylor",
-                fallback="PRIMARY_BEAM_TAYLOR",
-            )
-            mfs_primary_beam_taylor = img_xds[primary_beam_taylor_name].transpose(
-                *image_dims
-            )
-            intrinsic_model_da = _divide_taylor_polynomials(
-                model_ordered,
-                mfs_primary_beam_taylor,
-                primary_beam_limit,
-                outside_value=0.0,
-            )
-            intrinsic_residual_da = _divide_taylor_polynomials(
-                residual_ordered,
-                mfs_primary_beam_taylor,
-                primary_beam_limit,
-            )
-        else:
-            primary_beam_name = resolve_restoration_product(
-                img_xds, image_data_group_in_residual_name, primary_beam_key
-            )
-            primary_beam_plane = img_xds[primary_beam_name]
-            for plane_dimension in ("frequency", "taylor_term"):
-                if plane_dimension in primary_beam_plane.dims:
-                    if primary_beam_plane.sizes[plane_dimension] != 1:
-                        raise ValueError(
-                            "MVC restoration requires one common primary-beam "
-                            f"plane along {plane_dimension!r}."
-                        )
-                    primary_beam_plane = primary_beam_plane.isel(
-                        {plane_dimension: 0}, drop=True
-                    )
-            common_primary_beam_taylor = _repeat_for_taylor(
-                primary_beam_plane
-            ).transpose(*image_dims)
-
     pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
 
-    def _require_backend_product(backend_products, product_name):
-        if product_name not in backend_products:
-            raise RuntimeError(
-                f"The shared restoration backend did not create {product_name!r}."
-            )
-        return backend_products[product_name]
-
-    if continuum_mode == "mfs" and needs_primary_beam:
-        products = {}
-        array_timing = {"apparent": 0.0, "primary_beam_corrected": 0.0}
-        if restoration_output in {"apparent", "both"}:
-            apparent_products, apparent_timing = _restore_image_arrays(
-                residual_ordered.values,
-                model_ordered.values,
-                beam_taylor.values,
-                pixel_size,
-                processing_function_threads=processing_function_threads,
-                output="apparent",
-                restoring_beam=restoring_beam,
-                fft_backend=fft_backend,
-            )
-            products["apparent"] = _require_backend_product(
-                apparent_products,
-                "apparent",
-            )
-            array_timing["apparent"] = apparent_timing["apparent"]
-
-        # With a target the divided residual terms, NaN outside the cutoff, are
-        # convolved after the division, as the divided model terms are.
-        corrected_products, corrected_timing = _restore_image_arrays(
-            intrinsic_residual_da.values,
-            intrinsic_model_da.values,
-            beam_taylor.values,
-            pixel_size,
+    if needs_primary_beam:
+        (
+            products,
+            array_timing,
+            corrected_spectral_residual,
+            correction_primary_beam,
+        ) = imager.imaging_conclude(
+            img_xds,
+            image_data_group_in_residual_name=image_data_group_in_residual_name,
             processing_function_threads=processing_function_threads,
-            output="apparent",
-            restoring_beam=restoring_beam,
-            fft_backend=fft_backend,
-        )
-        products["primary_beam_corrected"] = _require_backend_product(
-            corrected_products,
-            "apparent",
-        )
-        array_timing["primary_beam_corrected"] = corrected_timing["apparent"]
-    else:
-        products, array_timing = _restore_image_arrays(
-            residual_ordered.values,
-            model_ordered.values,
-            beam_taylor.values,
-            pixel_size,
-            processing_function_threads=processing_function_threads,
-            primary_beam=(
-                common_primary_beam_taylor.values
-                if common_primary_beam_taylor is not None
-                else None
-            ),
             primary_beam_limit=primary_beam_limit,
-            output=restoration_output,
+            primary_beam_key=primary_beam_key,
+            restoration_output=restoration_output,
+            restoring_beam=restoring_beam,
+            fft_backend=fft_backend,
+            restoration_residual_da=restoration_residual_da,
+            image_dims=image_dims,
+            residual_ordered=residual_ordered,
+            model_ordered=model_ordered,
+            taylor_coord=taylor_coord,
+            beam_taylor=beam_taylor,
+            pixel_size=pixel_size,
+        )
+    else:
+        products, array_timing = _restore_taylor_terms(
+            residual_ordered,
+            model_ordered,
+            beam_taylor,
+            pixel_size,
+            processing_function_threads=processing_function_threads,
+            primary_beam=None,
+            primary_beam_limit=primary_beam_limit,
+            restoration_output=restoration_output,
             restoring_beam=restoring_beam,
             fft_backend=fft_backend,
         )
-        for required_product in (
-            {"apparent"} if restoration_output in {"apparent", "both"} else set()
-        ) | (
-            {"primary_beam_corrected"}
-            if restoration_output in {"primary_beam_corrected", "both"}
-            else set()
-        ):
-            _require_backend_product(products, required_product)
+        corrected_spectral_residual = correction_primary_beam = None
 
     apparent_name = "SKY_RESTORED_FLAT_NOISE"
     corrected_name = "SKY_RESTORED_FLAT_SKY"
@@ -2070,21 +2051,7 @@ def restore_continuum_image(
     if corrected_da is not None:
         # The corrected Taylor stack is the best estimate of the intrinsic sky.
         spectral_restored_da = corrected_da
-        if continuum_mode == "mfs":
-            spectral_residual_da = intrinsic_residual_da.transpose(
-                *restoration_residual_da.dims
-            )
-        else:
-            primary_beam_inside = (
-                np.isfinite(common_primary_beam_taylor)
-                & (common_primary_beam_taylor > 0.0)
-                & (common_primary_beam_taylor >= primary_beam_limit)
-            )
-            spectral_residual_da = (
-                (residual_ordered / common_primary_beam_taylor)
-                .where(primary_beam_inside)
-                .transpose(*restoration_residual_da.dims)
-            )
+        spectral_residual_da = corrected_spectral_residual
 
     flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
     flat_noise_restored_zero_da = None
@@ -2092,11 +2059,9 @@ def restore_continuum_image(
         if apparent_da is not None:
             flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
         elif corrected_da is not None:
-            correction_beam_zero = (
-                mfs_primary_beam_taylor
-                if continuum_mode == "mfs"
-                else common_primary_beam_taylor
-            ).isel(taylor_term=0, drop=True)
+            correction_beam_zero = correction_primary_beam.isel(
+                taylor_term=0, drop=True
+            )
             # Corrected-only output deliberately avoids constructing another
             # full restored Taylor stack; only its tt0 flat-noise proxy is
             # needed for the spectral-product validity mask.

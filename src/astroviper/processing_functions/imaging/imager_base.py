@@ -258,6 +258,18 @@ class Imager(metaclass=Interface):
         Without a model update, a zero model (and the mask a model update
         would have made); with ``restore``, the restored image.
 
+        For ``"continuum"``: the arguments ``img_xds,
+        image_data_group_in_residual_name, processing_function_threads,
+        primary_beam_limit, primary_beam_key, restoration_output,
+        restoring_beam, fft_backend, restoration_residual_da, image_dims,
+        residual_ordered, model_ordered, taylor_coord, beam_taylor,
+        pixel_size``, which
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`
+        passes under these names when it corrects for the primary beam; it
+        restores the Taylor terms with that correction and returns
+        ``(products, array_timing, corrected_spectral_residual,
+        correction_primary_beam)``.
+
         Parameters
         ----------
         img_xds : xarray.Dataset
