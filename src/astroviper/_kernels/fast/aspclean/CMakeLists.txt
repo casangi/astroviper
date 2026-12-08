@@ -13,12 +13,13 @@ astroviper_add_fast_kernel_module(
 # compiled again with their ASP_DEVICE blocks (include/asp_device.hpp), and the
 # executor of stage 2's device passes (src/asp_gpu_exec.cpp); CUDA is
 # reached at run time through the driver that CuPy has loaded, so no CUDA
-# toolkit is needed to build it. Linux x86-64 only. The two modules define
+# toolkit is needed to build it. Linux x86-64 and AArch64 (macOS has no CUDA:
+# the module is not built there, which _build_info records). The two modules define
 # the same names (template instantiations, the std::thread state types of the
 # cube driver, which libstdc++ keeps public) with other code and layouts, so
 # the dev module's dynamic symbol table exports PyInit_* alone
 # (dev_exports.map): no definition of one can bind to a call of the other.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64)$")
     astroviper_add_fast_kernel_module(
         NAME _aspclean_dev_ext
         PROBE probe_dev.cpp

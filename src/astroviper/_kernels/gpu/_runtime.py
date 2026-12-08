@@ -433,7 +433,7 @@ class Device:
 
 _NO_CUPY = (
     "CuPy is not available (install the gpu extra, "
-    "pip install 'astroviper[gpu]', on Linux x86-64): "
+    "pip install 'astroviper[gpu]', on Linux x86-64 or aarch64): "
 )
 
 

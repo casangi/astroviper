@@ -28,6 +28,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.unit.kernels import fp_env
 
 from tests.unit.kernels import weights_cases as wc
 from tests.unit.kernels.conftest import OPTIONS
@@ -459,16 +460,7 @@ from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weig
     _grid_imaging_weights_ext as reference,
 )
 
-libm = ctypes.CDLL("libm.so.6")
-mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
-
-
-def mxcsr(value=None):
-    libm.fegetmode(mode)
-    if value is not None:
-        mode[4:8] = value.to_bytes(4, "little")
-        libm.fesetmode(mode)
-    return int.from_bytes(mode.raw[4:8], "little")
+""" + fp_env.SOURCE + """
 
 
 def unmasked(bit, function, *args, **kwargs):
@@ -498,9 +490,8 @@ print("RESULT", json.dumps(out))
 
 
 @pytest.mark.skipif(
-    platform.machine().lower() not in ("x86_64", "amd64")
-    or not sys.platform.startswith("linux"),
-    reason="sets MXCSR through glibc's femode_t",
+    not (fp_env.SUPPORTED and fp_env.X86_64),
+    reason="unmasks x86-64 MXCSR exceptions (AArch64 cores need not support trapping)",
 )
 def test_floating_point_traps_decline(run_python):
     """With any one of the six exceptions unmasked in MXCSR on the calling
@@ -520,8 +511,10 @@ FP_TEAMS_RUN = (
     + """
 default = mxcsr()
 out = {}
-for name, bits in (("toward zero", 0x6000), ("up", 0x4000), ("flush to zero", 0x8000),
-                   ("denormals are zero", 0x40)):
+for name, bits in (("toward zero", TOWARD_ZERO), ("up", UP), ("flush to zero", FLUSH_RESULTS),
+                   ("denormals are zero", FLUSH_INPUTS)):
+    if bits is None:  # AArch64 without FEAT_AFP: no separate input flush
+        continue
     for entry in wc.ENTRIES:
         for wdtype in (np.float64, np.float32):
             cases = []
@@ -550,20 +543,16 @@ print("RESULT", json.dumps(out))
 )
 
 
-@pytest.mark.skipif(
-    platform.machine().lower() not in ("x86_64", "amd64")
-    or not sys.platform.startswith("linux"),
-    reason="sets MXCSR through glibc's femode_t",
-)
+@pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
 def test_a_team_in_another_floating_point_state_is_the_reference(run_python):
     """Review round 1, H3 (a): a team of 4 threads (blocks of 97 samples) in
-    MXCSR's toward-zero and upward rounding, flush-to-zero and
-    denormals-are-zero, with subnormal weights and grid words, float64 and
+    toward-zero and upward rounding, flush-to-zero and denormals-are-zero
+    (x86-64 MXCSR; AArch64 FPCR has no separate input flush without FEAT_AFP), with subnormal weights and grid words, float64 and
     float32 weights: the reference's bytes in the same state (each started
     thread takes the caller's MXCSR)."""
     root = str(Path(__file__).parents[3])
     result = json.loads(run_python("-c", FP_TEAMS_RUN, root).rpartition("RESULT ")[2])
-    assert len(result) == 4 * 2 * 2
+    assert len(result) == (4 if fp_env.X86_64 else 3) * 2 * 2
     for key, (got, path, threads, differ) in result.items():
         assert (got, path, differ) == ("ok", "fast", []), key
         assert threads == min(4, _cpus()), key

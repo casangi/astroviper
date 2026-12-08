@@ -169,7 +169,10 @@ on the GPU, bit for bit the reference: the calls whose planes have fewer
 pixels than its ``gpu_min_size``, that no device slot fits, and the others it
 routes (the iteration history, a busy device, a floating-point state other
 than the default, ...) run with ``asp=fast``. Its host module,
-``_aspclean_dev_ext``, is built with the fast kernels on Linux x86-64 only.
+``_aspclean_dev_ext``, is built with the fast kernels on Linux (x86-64 and
+AArch64; macOS has no CUDA). On a host other than x86-64, ``hogbom=gpu`` runs
+the calls whose inputs are not all finite on ``hogbom=fast`` (routed
+``"fp_environment"``: the device makes x86's NaN results).
 ``grid=gpu`` (see ``_kernels.gpu.grid``) runs on its CPU path the calls that
 it routes there (``_kernels.gpu.grid`` lists the reasons: below the floor, a
 ``pol_map`` other than ``arange`` of 1, 2 or 4, a support above 32, too many

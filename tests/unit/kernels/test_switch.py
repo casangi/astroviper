@@ -1149,7 +1149,7 @@ def test_check_of_gpu_without_cupy(fresh, monkeypatch):
         check("hogbom=gpu")
     assert str(raised.value) == (
         "kernels: hogbom=gpu: CuPy is not available (install the gpu extra, pip "
-        "install 'astroviper[gpu]', on Linux x86-64): no module named 'cupy'"
+        "install 'astroviper[gpu]', on Linux x86-64 or aarch64): no module named 'cupy'"
     )
 
 

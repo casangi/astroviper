@@ -16,12 +16,12 @@ include_guard(GLOBAL)
 include(AstroviperPybind)
 include(CheckCXXSourceCompiles)
 
-# Default ON only where the fast kernels are tested: Linux x86_64 with the
-# repo's GCC / Clang floors. aarch64 and macOS stay OFF until their CI has run
-# the fast-kernel tests; -DASTROVIPER_BUILD_FAST_KERNELS=ON overrides.
+# Default ON where the fast kernels are tested: Linux x86_64 and aarch64 with
+# the repo's GCC / Clang floors (both run the fast-kernel tests in CI); other
+# targets stay OFF, and -DASTROVIPER_BUILD_FAST_KERNELS=ON overrides.
 set(_av_fast_default OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64)$")
     if((CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
         AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL AV_MIN_GNU_VERSION)
        OR (CMAKE_CXX_COMPILER_ID STREQUAL "Clang"

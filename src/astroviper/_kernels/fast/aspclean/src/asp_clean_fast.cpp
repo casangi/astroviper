@@ -428,16 +428,26 @@ BoxPass box_pass(const V* a, RowOf rowOf, int nx, int ny, const Box& box, std::s
 // nearest, no flush to zero, no denormals-are-zero; x86-64 MXCSR) and every
 // exception is masked (the box pass's own arithmetic, the radius and the
 // interval ends, then never traps where the reference's serial bookkeeping
-// would not). Elsewhere the box pass is not used. kFpControlBits (FTZ 0x8000,
+// would not). On other hosts the box pass is not used. kFpControlBits (FTZ 0x8000,
 // RC 0x6000, DAZ 0x0040) is aspdev::kFpStateBits of asp_device.hpp, the dev
 // module's device route, which this module cannot include (a test pins the two
 // equal); kFpExceptionMasks are PM, UM, OM, ZM, DM and IM (0x1000 to 0x0080).
+// On AArch64 the same holds with FPCR: kFpcrControlBits (FZ, RMode, DN, and
+// FEAT_AFP's AH and FIZ) clear, which is aspdev::kFpcrStateBits (a test pins
+// the two equal), and no trap enabled (kFpcrTrapEnables: IOE, DZE, OFE, UFE,
+// IXE, IDE).
 constexpr unsigned int kFpControlBits = 0xE040u;
 constexpr unsigned int kFpExceptionMasks = 0x1F80u;
+constexpr std::uint64_t kFpcrControlBits = 0x03C00003u;
+constexpr std::uint64_t kFpcrTrapEnables = 0x9F00u;
 inline bool default_fp_state() {
 #if defined(__x86_64__) || defined(_M_X64)
     const unsigned int csr = aspfft2::fp_state();
     return (csr & kFpControlBits) == 0 && (csr & kFpExceptionMasks) == kFpExceptionMasks;
+#elif defined(__aarch64__)
+    std::uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return (fpcr & kFpcrControlBits) == 0 && (fpcr & kFpcrTrapEnables) == 0;
 #else
     return false;
 #endif

@@ -36,7 +36,7 @@ def pytest_addoption(parser):
         action="store_true",
         default=False,
         help="fail, instead of skip, the tests of test_binary_isa.py on a fast "
-        "module that is not installed (as a Linux x86-64 CI job should)",
+        "module that is not installed (as the Linux x86-64 and aarch64 CI jobs should)",
     )
 
 

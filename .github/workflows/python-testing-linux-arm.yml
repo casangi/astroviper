@@ -1,0 +1,71 @@
+# Linux aarch64 tests (NVIDIA Grace, AWS Graviton, ...): the reference and fast kernels built on arm64 and
+# tested there, with every expected compiled module required (--kernels-expect-fast). Repo-local because the
+# shared Linux template runs on ubuntu-latest only. Pull requests and pushes to main: Python 3.13; other branch
+# pushes skip it (the x86-64 template job covers them).
+name: Linux arm64 Tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - '**.rst'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 330
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        fetch-depth: 0  # the frozen-base tests compare sources against earlier commits
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Install GCC 14
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y gcc-14 g++-14
+        echo "CC=gcc-14" >> "$GITHUB_ENV"
+        echo "CXX=g++-14" >> "$GITHUB_ENV"
+        g++-14 --version
+
+    - name: Install
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -v ".[all]" > build.log 2>&1 || { tail -150 build.log; exit 1; }
+        grep -E "AstroVIPER: " build.log || true
+
+    - name: Kernels built
+      run: |
+        python -m astroviper._kernels --check fast
+        python -c "import platform; print(platform.machine(), platform.platform())"
+
+    - name: Kernel tests
+      run: pytest -q -rs tests/unit/kernels --kernels-expect-fast -p no:cacheprovider
+
+    - name: Other tests
+      run: pytest -q -rs tests --ignore=tests/unit/kernels -p no:cacheprovider
+
+    - name: Upload the build log
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: build-log-arm64
+        path: build.log

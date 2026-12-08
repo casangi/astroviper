@@ -66,6 +66,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.unit.kernels import fp_env
 
 from astroviper._kernels import impl, resolve
 from tests.unit.kernels.conftest import OPTIONS
@@ -1714,16 +1715,7 @@ import ctypes, hashlib, json
 import numpy as np
 from astroviper._kernels import impl
 
-libm = ctypes.CDLL("libm.so.6")
-mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
-
-
-def mxcsr(value=None):
-    libm.fegetmode(mode)
-    if value is not None:
-        mode[4:8] = value.to_bytes(4, "little")
-        libm.fesetmode(mode)
-    return int.from_bytes(mode.raw[4:8], "little")
+""" + fp_env.SOURCE + """
 
 
 # a source near a corner: the Gaussian profiles of its scale components, and
@@ -1755,17 +1747,13 @@ def run(kernel, entry, threads, state):
 default = mxcsr()
 for kernel in ("fast", "ref"):  # both pools start in the default state
     run(kernel, "clean", 4, default)
-states = {"default": default, "ftz_daz": default | 0x8040, "toward_zero": default | 0x6000}
+states = {"default": default, "ftz_daz": default | FLUSH, "toward_zero": default | TOWARD_ZERO}
 print("RESULT", json.dumps({f"{s} {k} {e} {t}": run(k, e, t, v) for s, v in states.items()
                            for k in ("fast", "ref") for e in inputs for t in (1, 4)}))
 """
 
 
-@pytest.mark.skipif(
-    platform.machine() not in ("x86_64", "AMD64")
-    or not sys.platform.startswith("linux"),
-    reason="sets MXCSR through glibc's femode_t",
-)
+@pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
 def test_floating_point_state_of_the_calling_thread(run_python):
     """Flush-to-zero and denormals-are-zero, or rounding toward zero, set on
     the calling thread after the pools have started (whose threads keep the

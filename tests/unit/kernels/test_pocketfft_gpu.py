@@ -148,7 +148,7 @@ from tests.unit.kernels import ptx_audit
 
 ext = pytest.importorskip(
     "astroviper._kernels.fast.aspclean._aspclean_dev_ext",
-    reason="asp=gpu's dev module not built (Linux x86-64 only)",
+    reason="asp=gpu's dev module not built (Linux x86-64 and aarch64)",
 )
 
 #: Lengths of the plan-rule scan beyond 1-8192: 9000 (a global-memory row of the

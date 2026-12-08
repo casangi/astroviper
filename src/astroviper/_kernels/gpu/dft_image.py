@@ -435,7 +435,7 @@ def _fast():
         raise RuntimeError(
             f"dft_image=gpu needs the fast DFT imager, {_FAST_EXT}, which is not "
             "available (not built, or skipped at configure time; the gpu extra is "
-            f"for Linux x86-64, where it is built by default): {e}"
+            f"for Linux x86-64 and aarch64, where it is built by default): {e}"
         ) from e
 
 

@@ -93,6 +93,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.unit.kernels import fp_env
 
 from tests.unit.kernels import grid_cases as gc
 from tests.unit.kernels.conftest import OPTIONS
@@ -1217,16 +1218,7 @@ from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import
     _anti_alias_grid_ext as reference,
 )
 
-libm = ctypes.CDLL("libm.so.6")
-mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
-
-
-def mxcsr(value=None):
-    libm.fegetmode(mode)
-    if value is not None:
-        mode[4:8] = value.to_bytes(4, "little")
-        libm.fesetmode(mode)
-    return int.from_bytes(mode.raw[4:8], "little")
+""" + fp_env.SOURCE + """
 
 
 def in_state(state, function, call):
@@ -1242,7 +1234,7 @@ def same(a, b, entry):
 
 
 default = mxcsr()
-states = {"default": default, "ftz_daz": default | 0x8040, "toward_zero": default | 0x6000}
+states = {"default": default, "ftz_daz": default | FLUSH, "toward_zero": default | TOWARD_ZERO}
 cpus = len(os.sched_getaffinity(0))
 c64, c128 = np.complex64, np.complex128
 GRID, UV, DEGRID = gc.ENTRIES
@@ -1283,11 +1275,7 @@ print("RESULT", json.dumps({"mismatches": mismatches, "sensitive": sensitive, "r
 """
 
 
-@pytest.mark.skipif(
-    platform.machine().lower() not in ("x86_64", "amd64")
-    or not sys.platform.startswith("linux"),
-    reason="sets MXCSR through glibc's femode_t",
-)
+@pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
 def test_floating_point_state_of_the_calling_thread(run_python):
     """The contract's floating-point control state: flush-to-zero with
     denormals-are-zero, or rounding toward zero, set on the calling thread

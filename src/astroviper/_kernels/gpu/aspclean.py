@@ -359,8 +359,8 @@ _reports = threading.local()  # .value = (path, fields): this thread's last repo
 
 
 def available():
-    """Whether ``_aspclean_dev_ext`` is built (Linux x86-64 builds with the
-    fast kernels), found without importing it or the fast module."""
+    """Whether ``_aspclean_dev_ext`` is built (Linux x86-64 and aarch64 builds
+    with the fast kernels), found without importing it or the fast module."""
     spec = importlib.util.find_spec("astroviper._kernels.fast")
     if spec is None or not spec.submodule_search_locations:
         return False
@@ -385,7 +385,7 @@ def dev():
             raise
         raise ImportError(
             f"asp=gpu needs {DEV_MODULE}, which is built with the fast kernels "
-            "on Linux x86-64 only (not in this installation)",
+            "on Linux x86-64 and aarch64 (not in this installation)",
             name=DEV_MODULE,
         ) from e
 

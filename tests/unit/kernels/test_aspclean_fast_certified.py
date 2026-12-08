@@ -45,6 +45,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from tests.unit.kernels import fp_env
 
 from astroviper._kernels import impl
 from tests.unit.kernels import test_aspclean_fast as fast_suite
@@ -856,16 +857,7 @@ import numpy as np
 from astroviper._kernels import impl
 from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as ext
 
-libm = ctypes.CDLL("libm.so.6")
-mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
-
-
-def mxcsr(value=None):
-    libm.fegetmode(mode)
-    if value is not None:
-        mode[4:8] = value.to_bytes(4, "little")
-        libm.fesetmode(mode)
-    return int.from_bytes(mode.raw[4:8], "little")
+""" + fp_env.SOURCE + """
 
 
 n = 128
@@ -897,18 +889,15 @@ def run(threads, state, kernel):
 
 default = mxcsr()
 run(4, default, "fast"), run(4, default, "ref")  # both pools start in the default state
-states = {"default": default, "ftz_daz": default | 0x8040, "toward_zero": default | 0x6000,
-          "overflow_trap": default & ~0x400}
+states = {"default": default, "ftz_daz": default | FLUSH, "toward_zero": default | TOWARD_ZERO}
+if settable(with_overflow_trap(default)):  # AArch64 cores without trapping keep the enables clear
+    states["overflow_trap"] = with_overflow_trap(default)
 print("RESULT", json.dumps({f"{s} {k} {t}": run(t, v, k) for s, v in states.items()
                            for k in ("fast", "ref") for t in (1, 4)}))
 """
 
 
-@pytest.mark.skipif(
-    fast_suite.platform.machine() not in ("x86_64", "AMD64")
-    or not fast_suite.sys.platform.startswith("linux"),
-    reason="sets MXCSR through glibc's femode_t",
-)
+@pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
 def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
     """T8u: with flush-to-zero and denormals-are-zero, or rounding toward
     zero, on the calling thread the box pass's radius is not proved: the
@@ -920,6 +909,8 @@ def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
     assert r["default fast 1"] == [r["default ref 4"][0], 1]
     assert r["default fast 4"] == [r["default ref 4"][0], 1]
     for state in ("ftz_daz", "toward_zero", "overflow_trap"):
+        if f"{state} fast 1" not in r:
+            continue
         assert r[f"{state} fast 1"][1] == r[f"{state} fast 4"][1] == 0, state
         assert r[f"{state} fast 1"][0] == r[f"{state} fast 4"][0], state
     assert r["ftz_daz fast 1"][0] == r["ftz_daz ref 1"][0]
@@ -930,9 +921,10 @@ def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
 
 def test_the_floating_point_control_bits_are_the_device_routes():
     """The control bits that must be clear for the box pass (asp_clean_fast.cpp's
-    kFpControlBits: flush-to-zero, rounding, denormals-are-zero) are asp=gpu's
-    aspdev::kFpStateBits (asp_device.hpp, which the fast module cannot
-    include): one definition of the default state for the two modules."""
+    kFpControlBits: flush-to-zero, rounding, denormals-are-zero; on AArch64
+    kFpcrControlBits) are asp=gpu's aspdev::kFpStateBits and kFpcrStateBits
+    (asp_device.hpp, which the fast module cannot include): one definition of
+    the default state for the two modules."""
     fast = (DIRECTORY / "src/asp_clean_fast.cpp").read_text()
     device = (DIRECTORY / "include/asp_device.hpp").read_text()
     ours = re.findall(r"constexpr unsigned int kFpControlBits = (0x[0-9A-F]+)u;", fast)
@@ -941,6 +933,11 @@ def test_the_floating_point_control_bits_are_the_device_routes():
     )
     assert len(ours) == len(theirs) == 1, (ours, theirs)
     assert int(ours[0], 16) == int(theirs[0], 16) == 0xE040
+    # AArch64 FPCR: FZ, RMode, DN, AH and FIZ (kFpcrControlBits / aspdev::kFpcrStateBits)
+    ours = re.findall(r"constexpr std::uint64_t kFpcrControlBits = (0x[0-9A-F]+)u;", fast)
+    theirs = re.findall(r"constexpr std::uint64_t kFpcrStateBits = (0x[0-9A-F]+)u;", device)
+    assert len(ours) == len(theirs) == 1, (ours, theirs)
+    assert int(ours[0], 16) == int(theirs[0], 16) == 0x03C00003
 
 
 # ---------------------------------------------------------------- T12u
