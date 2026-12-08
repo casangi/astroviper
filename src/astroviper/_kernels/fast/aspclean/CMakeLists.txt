@@ -35,7 +35,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
         target_link_options(_aspclean_dev_ext PRIVATE "LINKER:--version-script=${_av_dev_exports}")
         set_property(TARGET _aspclean_dev_ext APPEND PROPERTY LINK_DEPENDS "${_av_dev_exports}")
     endif()
-elseif(ASTROVIPER_BUILD_FAST_KERNELS)
+else()
     message(STATUS "AstroVIPER: _aspclean_dev_ext (asp=gpu's host module) is not built: "
                    "no CUDA on ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}")
+    _av_record_skipped(_aspclean_dev_ext "no CUDA on ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}")
 endif()

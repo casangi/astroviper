@@ -41,6 +41,34 @@ endif()
 option(ASTROVIPER_BUILD_FAST_KERNELS
     "Build the fast kernels that the kernels parameter selects"
     ${_av_fast_default})
+# For CI and packagers (the wheel builds set them): a fast module, or asp=gpu's
+# host module, that is not built stops the build instead of being skipped.
+option(ASTROVIPER_REQUIRE_FAST_KERNELS
+    "Stop the build when a fast kernel module is not built" OFF)
+option(ASTROVIPER_REQUIRE_GPU_HOST
+    "Stop the build when asp=gpu's host module (_aspclean_dev_ext) is not built" OFF)
+
+# The build manifest (cmake/AstroviperBuildInfo.cmake writes it into
+# astroviper/_kernels/_build_info.py): each fast module built, or skipped with
+# its reason, which `python -m astroviper._kernels --report` prints.
+function(_av_record_built name)
+    set_property(GLOBAL APPEND PROPERTY _AV_BUILT_MODULES "${name}")
+endfunction()
+
+function(_av_record_skipped name)
+    string(CONCAT _reason ${ARGN})
+    set_property(GLOBAL APPEND PROPERTY _AV_SKIPPED_MODULES "${name}")
+    set_property(GLOBAL PROPERTY _AV_SKIPPED_REASON_${name} "${_reason}")
+    if(name STREQUAL "_aspclean_dev_ext")
+        if(ASTROVIPER_REQUIRE_GPU_HOST)
+            message(FATAL_ERROR "AstroVIPER: ${name} is not built (${_reason}), and "
+                "ASTROVIPER_REQUIRE_GPU_HOST is ON")
+        endif()
+    elseif(ASTROVIPER_REQUIRE_FAST_KERNELS)
+        message(FATAL_ERROR "AstroVIPER: ${name} is not built (${_reason}), and "
+            "ASTROVIPER_REQUIRE_FAST_KERNELS is ON")
+    endif()
+endfunction()
 
 # AVX2 translation units are added only when the target is x86_64.
 # CMAKE_SYSTEM_PROCESSOR names the host when cross-compiling for macOS, so a
@@ -306,6 +334,7 @@ function(astroviper_add_fast_kernel_module)
         _av_skip_fast_kernels("${CMAKE_CXX_COMPILER_ID} is not given -ffp-contract=off "
             "(cmake/AstroviperPybind.cmake gives it to GNU, Clang and AppleClang only), so "
             "its floating-point operations could be contracted")
+        _av_record_skipped(${FK_NAME} "${CMAKE_CXX_COMPILER_ID} is not given -ffp-contract=off")
         return()
     endif()
 
@@ -336,6 +365,8 @@ function(astroviper_add_fast_kernel_module)
                 "is their last -O option, and link it when -ffast-math or "
                 "-funsafe-math-optimizations comes after their last -fno-fast-math and "
                 "-fno-unsafe-math-optimizations")
+            _av_record_skipped(${FK_NAME} "Clang ${CMAKE_CXX_COMPILER_VERSION} links crtfastmath.o "
+                "with the flags of ${_av_failed_where}")
             return()
         endif()
     endif()
@@ -374,6 +405,8 @@ function(astroviper_add_fast_kernel_module)
             "-freciprocal-math, -fno-signed-zeros, -ffinite-math-only, "
             "-fsingle-precision-constant and excess precision such as -mfpmath=387 (its "
             "error is check ${_av_failed} in ${_log})")
+        _av_record_skipped(${FK_NAME} "fast/common/strict_fp.hpp refuses the flags of "
+            "${_av_failed_where} (${_av_failed_flags})")
         return()
     endif()
 
@@ -388,6 +421,8 @@ function(astroviper_add_fast_kernel_module)
             "${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} and the flags of "
             "${_av_failed_where} (${_av_failed_flags}; its error is check ${_av_failed} in "
             "${_log}); selecting it with the kernels parameter will raise ImportError")
+        _av_record_skipped(${FK_NAME} "its compile probe failed with ${CMAKE_CXX_COMPILER_ID} "
+            "${CMAKE_CXX_COMPILER_VERSION} (check ${_av_failed} in ${_log})")
         return()
     endif()
 
@@ -401,4 +436,5 @@ function(astroviper_add_fast_kernel_module)
             -mavx2 -fno-lto $<$<CONFIG:Debug>:-Og>)
         target_compile_definitions(${FK_NAME} PRIVATE AV_HAVE_AVX2=1)
     endif()
+    _av_record_built(${FK_NAME})
 endfunction()

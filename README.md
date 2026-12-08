@@ -27,12 +27,36 @@ and which has wheels for Linux and macOS:
 pip install "astroviper[casacore]"
 ```
 
+### Platforms and kernels
+
+| Platform | reference kernels | fast CPU kernels | GPU kernels |
+|---|---|---|---|
+| Linux x86_64 | yes | yes | with the `gpu` extra and an NVIDIA GPU |
+| Linux aarch64 (e.g. NVIDIA Grace) | yes | yes | with the `gpu` extra and an NVIDIA GPU |
+| macOS arm64 | yes | yes | no (no CUDA) |
+
+Wheels are published for CPython 3.12-3.14 on these platforms. Elsewhere pip builds the package from the
+sdist, which needs a C++23 compiler: GCC >= 14, Clang >= 19 or Apple Clang >= 17 (Xcode 16.3). NVHPC (`nvc++`) is
+not supported for the C++ build. Install the GPU kernels' dependencies only where a GPU is used:
+
+```
+pip install "astroviper[gpu]"                  # CuPy and its CUDA libraries (Linux x86_64 and aarch64)
+python -m astroviper._kernels --report         # what this installation's kernels and this host offer
+python -m astroviper._kernels --check gpu      # checks a selection before a long run
+```
+
+pip cannot show anything when it installs a wheel, so `--report` is how to see whether the fast and GPU kernels
+are available on a machine: it lists each kernel module (built, or skipped with the reason), CuPy, NVRTC, cuFFT
+and the NVIDIA driver, touching no device. A `kernels` selection that needs something missing fails at its start
+with the reason.
+
 ### Developer Setup
 
 ```bash
 git clone git@github.com:casangi/astroviper.git
 cd astroviper
 pip install -e '.[all]'     # builds the C++ extensions; '[all]' adds test/docs/interactive deps
+                            # (on Ubuntu 24.04, whose default GCC is 13: CXX=g++-14 pip install -e '.[all]')
 pre-commit install          # installs ruff + nbstripout git hooks
 ```
 - **After editing any `.cpp` / `.hpp` / `CMakeLists.txt`** you must rebuild for
@@ -74,11 +98,11 @@ image_cube_single_field(
 )
 ```
 
-- The `fast` kernels are built with the package. The `gpu` kernels need CuPy,
-  which the `gpu` extra installs on Linux x86-64: `pip install "astroviper[gpu]"`.
+- The `fast` kernels are built with the package (Linux x86_64 and aarch64, macOS arm64). The `gpu` kernels need
+  CuPy, which the `gpu` extra installs on Linux x86_64 and aarch64: `pip install "astroviper[gpu]"`.
   `asp=gpu` also needs its host module, `_aspclean_dev_ext`, and
   `dft_image=gpu` the fast imager, `dft_image=fast`; both are built with the
-  fast kernels on Linux x86-64.
+  fast kernels on Linux. `python -m astroviper._kernels --report` shows what an installation holds.
 - Results: bit for bit the reference's, except `dft=fast`, `dft=gpu` (which
   writes `dft=fast`'s bytes, or the reference's when `dft=fast` is not
   built), `fft=gpu`, `dft_image=fast` (its engine XA, on
