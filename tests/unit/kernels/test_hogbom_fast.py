@@ -828,19 +828,19 @@ def test_nan_payloads_are_nan_where_the_reference_has_nan(entry, dtype, gain):
 @pytest.mark.parametrize("entry", ENTRIES)
 def test_mask_bytes_other_than_one_count_as_one(entry):
     """A mask of the bytes 0, 1, 2, 128 and 255 seen as bool (NumPy never makes
-    one): the fast kernel searches the pixels whose byte is not 0, exactly as
-    with the same mask in 0 and 1. The reference is not compared: it reads the
-    mask through scalar_load(const bool*), and a bool byte other than 0 and 1 is
-    undefined behaviour, which x86-64 and AArch64 builds resolve differently."""
+    one): both kernels take every byte other than 0 as true (the reference
+    reads the byte, scalar_load(const bool*)), so the reference gives exactly
+    its results for the same mask in 0 and 1, and the fast kernel the
+    reference's."""
     rng = np.random.default_rng(72)
     raw = rng.choice(np.array([0, 1, 2, 128, 255], np.uint8), size=(1, 1, 2, 40, 44))
     case = _case(40, 44, np.float64, planes=(1, 1, 2), niter=60, seed=72)
     case["kwargs"]["mask_cube"] = raw.view(bool)
     plain = case | {"kwargs": case["kwargs"] | {"mask_cube": raw != 0}}
+    reference = _run(REFERENCE[entry], case)
+    _assert_same(_run(REFERENCE[entry], plain), reference)
     for threads in (1, 2):
-        _assert_same(
-            _run(FAST[entry], plain, threads), _run(FAST[entry], case, threads)
-        )
+        _assert_same(reference, _run(FAST[entry], case, threads))
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
