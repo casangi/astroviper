@@ -17,15 +17,24 @@ include(AstroviperPybind)
 include(CheckCXXSourceCompiles)
 
 # Default ON where the fast kernels are tested: Linux x86_64 and aarch64 with
-# the repo's GCC / Clang floors (both run the fast-kernel tests in CI); other
-# targets stay OFF, and -DASTROVIPER_BUILD_FAST_KERNELS=ON overrides.
+# the repo's GCC / Clang floors, and macOS arm64 with Apple Clang or Clang
+# (each runs the fast-kernel tests in CI); other targets stay OFF, and
+# -DASTROVIPER_BUILD_FAST_KERNELS=ON overrides. On macOS the target is
+# CMAKE_OSX_ARCHITECTURES when it is set (a cross build), else the host.
 set(_av_fast_default OFF)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64)$")
+set(_av_target_processor "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    set(_av_target_processor "${CMAKE_OSX_ARCHITECTURES}")
+endif()
+if((CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND _av_target_processor MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64)$")
+   OR (CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND _av_target_processor STREQUAL "arm64"))
     if((CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
         AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL AV_MIN_GNU_VERSION)
        OR (CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
-           AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL AV_MIN_CLANG_VERSION))
+           AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL AV_MIN_CLANG_VERSION)
+       OR (CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang"
+           AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL AV_MIN_APPLECLANG_VERSION))
         set(_av_fast_default ON)
     endif()
 endif()
