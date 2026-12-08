@@ -2704,19 +2704,16 @@ def _prepare_continuum_image(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
-    from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-        finalize_mvc_taylor_normal_equations,
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
     )
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-        _finalize_reference_primary_beam,
         check_continuum_taylor_layout,
         point_spread_function_gaussian_fit_continuum,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
 
     config = _resolve_continuum_append_configuration(
@@ -2730,6 +2727,7 @@ def _prepare_continuum_image(
     image_data_group_name = config["image_data_group_in_name"]
 
     continuum_mode = input_params.get("continuum_mode", "mfs")
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
     mvc_model_update_approximation = input_params.get(
         "mvc_model_update_approximation",
         "local_beam_moments",
@@ -2742,192 +2740,19 @@ def _prepare_continuum_image(
     residual_output_name = "SKY_RESIDUAL"
     gridder = config["gridder"]
 
-    if continuum_mode == "mfs":
-        gridding_kernel = (
-            make_gridding_kernel(
-                config["gridding_kernel_params"], image_params["fft_padding"]
-            )
-            if "anti_alias" in GRIDDERS[gridder].gcf_terms
-            else None
-        )
-        img_xds = GRIDDERS[gridder].uv_to_image(
-            img_xds,
-            image_params=image_params,
-            image_data_group_in_name=image_data_group_name,
-            image_data_group_out_name=image_data_group_name,
-            image_data_group_out_modified={
-                "sky": residual_output_name,
-            },
-            overwrite=True,
-            image_data_variables_keep=config["image_data_variables_keep"],
-            processing_function_threads=config["processing_function_threads"],
-            fft_backend=config["fft_backend"],
-            complex_dtype=config["complex_dtype"],
-            gcf_xds=gridding_kernel,
-            kernels=config["kernels"],
-        )
-
-    if continuum_mode == "mfs" and residual_output_name not in img_xds:
-        raise RuntimeError(
-            f"The global residual inverse FFT did not create {residual_output_name!r}."
-        )
-
-    # ------------------------------------------------------------------
-    # Direct MFS: the inverse-FFT result is already a Taylor stack.
-    # Store validated scalar values as Python numbers for Zarr serialization.
-    # ------------------------------------------------------------------
-    if continuum_mode == "mfs":
-        residual = img_xds["SKY_RESIDUAL"]
-
-        check_continuum_taylor_layout(
-            residual,
-            name="SKY_RESIDUAL",
-            term_dimension="taylor_term",
-            expected_count=n_taylor_terms,
-        )
-
-        residual.attrs.update(
-            {
-                "description": "Continuum residual Taylor products.",
-                "continuum_mode": "mfs",
-                "n_taylor_terms": int(n_taylor_terms),
-                "reference_frequency": float(reference_frequency),
-                "placeholder": False,
-            }
-        )
-
-    elif continuum_mode == "mvc":
-        if (
-            initialize_static_products
-            and mvc_model_update_approximation == "local_beam_moments"
-        ):
-            # Counts must remain additive through every reduce level. Once the
-            # global reduction is complete, later cycles only need count >= N.
-            img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"] = (
-                img_xds["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"] >= n_taylor_terms
-            )
-            img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"].attrs = {
-                "n_taylor_terms": n_taylor_terms,
-                "description": "At least n_taylor_terms positive-weight channels above the PB cutoff.",
-            }
-            img_xds = img_xds.drop_vars("MVC_RESIDUAL_BEAM_CHANNEL_COUNT")
-        effective_primary_beam = None
-        if not initialize_static_products:
-            if "static_xds" not in input_params:
-                raise KeyError(
-                    "static_xds must be supplied when static products are "
-                    "not initialized in this node."
-                )
-            static_xds = input_params["static_xds"]
-            static_primary_beam = static_xds["PRIMARY_BEAM"]
-            effective_primary_beam = static_primary_beam.isel(
-                frequency=0,
-                drop=True,
-            ).transpose("time", "polarization", "l", "m")
-
-            if mvc_model_update_approximation == "local_beam_moments":
-                missing = [
-                    name
-                    for name in MVC_LOCAL_BEAM_STATIC_VARIABLES
-                    if name not in static_xds
-                ]
-                if missing:
-                    raise KeyError(
-                        f"The cached MVC local-beam state is missing {missing}."
-                    )
-                for name in MVC_LOCAL_BEAM_STATIC_VARIABLES:
-                    # Reattach shallow views of the first-cycle global moments;
-                    # finalization reads but does not modify their backing arrays.
-                    img_xds[name] = static_xds[name].copy(deep=False)
-
-        (
-            residual_taylor,
-            psf_taylor,
-            effective_primary_beam,
-        ) = finalize_mvc_taylor_normal_equations(
-            img_xds,
-            effective_primary_beam=effective_primary_beam,
-        )
-
-        img_xds["SKY_RESIDUAL"] = residual_taylor
-        img_xds.attrs["data_groups"][image_data_group_name]["sky"] = "SKY_RESIDUAL"
-
-        if initialize_static_products:
-            if psf_taylor is None:
-                raise RuntimeError(
-                    "The first MVC reduction did not contain Taylor PSF contributions."
-                )
-            img_xds["POINT_SPREAD_FUNCTION"] = psf_taylor
-            img_xds.attrs["data_groups"][image_data_group_name][
-                "point_spread_function"
-            ] = "POINT_SPREAD_FUNCTION"
-
-        # ----------------------------------------------------------
-        # Construct the effective PB used only by the model update.
-        # ----------------------------------------------------------
-
-        contribution_variables = [
-            name for name in img_xds.data_vars if name.startswith("MVC_")
-        ]
-        if initialize_static_products:
-            contribution_variables = [
-                name
-                for name in contribution_variables
-                if name not in MVC_LOCAL_BEAM_STATIC_VARIABLES
-            ]
-        img_xds = img_xds.drop_vars(contribution_variables, errors="ignore")
-
-        # ----------------------------------------------------------
-        # Recreate the weighted common PB as a singleton-frequency image.
-        # ----------------------------------------------------------
-
-        if "time" in effective_primary_beam.dims:
-            frequency_axis = effective_primary_beam.dims.index("time") + 1
-        else:
-            frequency_axis = 0
-
-        effective_primary_beam = effective_primary_beam.expand_dims(
-            frequency=np.asarray(
-                [reference_frequency],
-                dtype=np.float64,
-            ),
-            axis=frequency_axis,
-        )
-
-        effective_primary_beam.attrs.update(
-            {
-                "description": "Effective MVC primary beam",
-                "type": "primary_beam",
-                "continuum_mode": "mvc",
-                "primary_beam_usage": "common_taylor_convention",
-                "method": "airy_disk",
-            }
-        )
-
-        if "frequency" in img_xds.dims:
-            frequency_users = [
-                variable_name
-                for variable_name, variable in img_xds.data_vars.items()
-                if "frequency" in variable.dims
-            ]
-            if frequency_users:
-                raise ValueError(
-                    "Cannot install the effective MVC primary beam while "
-                    f"variables still use the chunk frequency: {frequency_users}."
-                )
-            img_xds = img_xds.drop_dims("frequency")
-
-        img_xds["PRIMARY_BEAM"] = effective_primary_beam
-
-        residual_group = img_xds.attrs.setdefault(
-            "data_groups",
-            {},
-        ).setdefault(
-            image_data_group_name,
-            {},
-        )
-
-        residual_group["primary_beam"] = "PRIMARY_BEAM"
+    img_xds = imager.combine(
+        img_xds,
+        input_params=input_params,
+        config=config,
+        image_params=image_params,
+        n_taylor_terms=n_taylor_terms,
+        reference_frequency=reference_frequency,
+        image_data_group_name=image_data_group_name,
+        mvc_model_update_approximation=mvc_model_update_approximation,
+        residual_output_name=residual_output_name,
+        gridder=gridder,
+        initialize_static_products=initialize_static_products,
+    )
 
     psf_fit_return_df = None
 
@@ -2936,24 +2761,6 @@ def _prepare_continuum_image(
     # ------------------------------------------------------------------
 
     if initialize_static_products:
-        if continuum_mode == "mfs":
-            img_xds = GRIDDERS[gridder].uv_to_image(
-                img_xds,
-                image_params=image_params,
-                image_data_group_in_name=image_data_group_name,
-                image_data_group_out_name=image_data_group_name,
-                image_data_group_out_modified={
-                    "point_spread_function": "POINT_SPREAD_FUNCTION",
-                },
-                overwrite=True,
-                image_data_variables_keep=config["image_data_variables_keep"],
-                processing_function_threads=config["processing_function_threads"],
-                fft_backend=config["fft_backend"],
-                complex_dtype=config["complex_dtype"],
-                gcf_xds=gridding_kernel,
-                kernels=config["kernels"],
-            )
-
         # register name of data group
         psf_name = img_xds.attrs["data_groups"][image_data_group_name][
             "point_spread_function"
@@ -3021,43 +2828,6 @@ def _prepare_continuum_image(
         # Construct or validate the PB used by the model-update/static API.
         # ----------------------------------------------------------
 
-        if continuum_mode == "mfs":
-            # Install the static PB evaluated at the Taylor reference frequency.
-            img_xds = _finalize_reference_primary_beam(
-                img_xds,
-                reference_frequency=reference_frequency,
-                image_data_group_name=image_data_group_name,
-            )
-
-        elif continuum_mode == "mvc":
-            # MVC already constructed PRIMARY_BEAM immediately after the
-            # frequency-cube-to-Taylor conversion.
-            if "PRIMARY_BEAM" not in img_xds:
-                raise RuntimeError(
-                    "MVC image preparation did not construct PRIMARY_BEAM."
-                )
-
-            primary_beam = img_xds["PRIMARY_BEAM"]
-
-            expected_dims = (
-                "time",
-                "frequency",
-                "polarization",
-                "l",
-                "m",
-            )
-
-            if primary_beam.dims != expected_dims:
-                raise ValueError(
-                    "MVC PRIMARY_BEAM has unexpected dimensions: "
-                    f"{primary_beam.dims}; expected {expected_dims}."
-                )
-
-            if primary_beam.sizes["frequency"] != 1:
-                raise ValueError(
-                    "MVC PRIMARY_BEAM must have exactly one effective frequency plane."
-                )
-
         # Static variables shared with the model-update controls.
         static_image_variable_names = (
             "POINT_SPREAD_FUNCTION",
@@ -3067,16 +2837,16 @@ def _prepare_continuum_image(
             "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
             "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
-        if continuum_mode == "mfs" and "uv_sampling" in input_params.get(
-            "image_data_variables_keep", ()
-        ):
-            static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
-        static_variable_names = static_image_variable_names
-        if (
-            continuum_mode == "mvc"
-            and mvc_model_update_approximation == "local_beam_moments"
-        ):
-            static_variable_names += MVC_LOCAL_BEAM_STATIC_VARIABLES
+        img_xds, static_image_variable_names, static_variable_names = (
+            imager.static_products(
+                img_xds,
+                input_params=input_params,
+                reference_frequency=reference_frequency,
+                image_data_group_name=image_data_group_name,
+                mvc_model_update_approximation=mvc_model_update_approximation,
+                static_image_variable_names=static_image_variable_names,
+            )
+        )
 
         missing = [name for name in static_variable_names if name not in img_xds]
 
@@ -3646,26 +3416,22 @@ def continuum_cycle_append_node(
 
     restoration_xds = None
     if is_first_cycle:
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+        )
+        from astroviper.processing_functions.imaging.imager_registry import (
+            IMAGERS,
+            imager_name,
+        )
+
         continuum_mode = input_params.get("continuum_mode", "mfs")
-        if continuum_mode == "mfs" and input_params.get(
-            "make_primary_beam_taylor", False
-        ):
-            from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-                fit_mfs_primary_beam_taylor,
-            )
-
-            restoration_xds = fit_mfs_primary_beam_taylor(
-                input_data["image"],
-                primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
-            ).to_dataset()
-        elif continuum_mode == "mvc":
-            from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-                fit_mvc_primary_beam_taylor,
-            )
-
-            restoration_xds = fit_mvc_primary_beam_taylor(
-                input_data["image"]
-            ).to_dataset()
+        try:
+            imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+        except ValueError:
+            # _prepare_continuum_image refuses a mode that names no imager.
+            pass
+        else:
+            restoration_xds = imager.fit_primary_beam_taylor(input_data, input_params)
 
     (
         img_xds,

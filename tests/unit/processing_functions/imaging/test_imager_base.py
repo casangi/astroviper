@@ -21,6 +21,8 @@ def test_imager_declares_no_imager():
         "residual_update",
         "prepare_combine",
         "combine",
+        "static_products",
+        "fit_primary_beam_taylor",
         "model_update",
         "imaging_conclude",
     ],

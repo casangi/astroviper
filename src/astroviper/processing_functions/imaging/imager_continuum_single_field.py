@@ -3067,3 +3067,129 @@ class ImagerContinuumSingleField(Imager):
             intrinsic_residual_da.transpose(*restoration_residual_da.dims),
             mfs_primary_beam_taylor,
         )
+
+    @staticmethod
+    def combine(
+        img_xds,
+        input_params,
+        config,
+        image_params,
+        n_taylor_terms,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        residual_output_name,
+        gridder,
+        *,
+        initialize_static_products,
+    ):
+        """:meth:`Imager.combine`: the residual Taylor images of the reduced products, and in the first cycle the Taylor PSFs."""
+        from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+            GRIDDERS,
+        )
+        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+            make_gridding_kernel,
+        )
+
+        gridding_kernel = (
+            make_gridding_kernel(
+                config["gridding_kernel_params"], image_params["fft_padding"]
+            )
+            if "anti_alias" in GRIDDERS[gridder].gcf_terms
+            else None
+        )
+        img_xds = GRIDDERS[gridder].uv_to_image(
+            img_xds,
+            image_params=image_params,
+            image_data_group_in_name=image_data_group_name,
+            image_data_group_out_name=image_data_group_name,
+            image_data_group_out_modified={
+                "sky": residual_output_name,
+            },
+            overwrite=True,
+            image_data_variables_keep=config["image_data_variables_keep"],
+            processing_function_threads=config["processing_function_threads"],
+            fft_backend=config["fft_backend"],
+            complex_dtype=config["complex_dtype"],
+            gcf_xds=gridding_kernel,
+            kernels=config["kernels"],
+        )
+
+        if residual_output_name not in img_xds:
+            raise RuntimeError(
+                f"The global residual inverse FFT did not create {residual_output_name!r}."
+            )
+
+        # ------------------------------------------------------------------
+        # Direct MFS: the inverse-FFT result is already a Taylor stack.
+        # Store validated scalar values as Python numbers for Zarr serialization.
+        # ------------------------------------------------------------------
+        residual = img_xds["SKY_RESIDUAL"]
+
+        check_continuum_taylor_layout(
+            residual,
+            name="SKY_RESIDUAL",
+            term_dimension="taylor_term",
+            expected_count=n_taylor_terms,
+        )
+
+        residual.attrs.update(
+            {
+                "description": "Continuum residual Taylor products.",
+                "continuum_mode": "mfs",
+                "n_taylor_terms": int(n_taylor_terms),
+                "reference_frequency": float(reference_frequency),
+                "placeholder": False,
+            }
+        )
+
+        if initialize_static_products:
+            img_xds = GRIDDERS[gridder].uv_to_image(
+                img_xds,
+                image_params=image_params,
+                image_data_group_in_name=image_data_group_name,
+                image_data_group_out_name=image_data_group_name,
+                image_data_group_out_modified={
+                    "point_spread_function": "POINT_SPREAD_FUNCTION",
+                },
+                overwrite=True,
+                image_data_variables_keep=config["image_data_variables_keep"],
+                processing_function_threads=config["processing_function_threads"],
+                fft_backend=config["fft_backend"],
+                complex_dtype=config["complex_dtype"],
+                gcf_xds=gridding_kernel,
+                kernels=config["kernels"],
+            )
+        return img_xds
+
+    @staticmethod
+    def static_products(
+        img_xds,
+        input_params,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        static_image_variable_names,
+    ):
+        """:meth:`Imager.static_products`: the primary beam at the reference frequency, and the UV sampling when kept."""
+        # Install the static PB evaluated at the Taylor reference frequency.
+        img_xds = _finalize_reference_primary_beam(
+            img_xds,
+            reference_frequency=reference_frequency,
+            image_data_group_name=image_data_group_name,
+        )
+        if "uv_sampling" in input_params.get("image_data_variables_keep", ()):
+            static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
+        static_variable_names = static_image_variable_names
+        return img_xds, static_image_variable_names, static_variable_names
+
+    @staticmethod
+    def fit_primary_beam_taylor(input_data, input_params):
+        """:meth:`Imager.fit_primary_beam_taylor`: with ``make_primary_beam_taylor``, the fit of the reduced MFS contributions."""
+        restoration_xds = None
+        if input_params.get("make_primary_beam_taylor", False):
+            restoration_xds = fit_mfs_primary_beam_taylor(
+                input_data["image"],
+                primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
+            ).to_dataset()
+        return restoration_xds

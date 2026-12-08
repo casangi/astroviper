@@ -9,6 +9,7 @@ import xarray as xr
 
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.continuum_cache import (
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
     MVC_OBSERVED_NORMALIZATION_CACHE,
     MVC_OBSERVED_VISIBILITY_CACHE,
 )
@@ -2235,3 +2236,200 @@ class ImagerContinuumMvcSingleField(Imager):
             .transpose(*restoration_residual_da.dims)
         )
         return products, array_timing, spectral_residual_da, common_primary_beam_taylor
+
+    @staticmethod
+    def combine(
+        img_xds,
+        input_params,
+        config,
+        image_params,
+        n_taylor_terms,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        residual_output_name,
+        gridder,
+        *,
+        initialize_static_products,
+    ):
+        """:meth:`Imager.combine`: the global normalization of the reduced Taylor contributions, and the effective primary beam."""
+        if (
+            initialize_static_products
+            and mvc_model_update_approximation == "local_beam_moments"
+        ):
+            # Counts must remain additive through every reduce level. Once the
+            # global reduction is complete, later cycles only need count >= N.
+            img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"] = (
+                img_xds["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"] >= n_taylor_terms
+            )
+            img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"].attrs = {
+                "n_taylor_terms": n_taylor_terms,
+                "description": "At least n_taylor_terms positive-weight channels above the PB cutoff.",
+            }
+            img_xds = img_xds.drop_vars("MVC_RESIDUAL_BEAM_CHANNEL_COUNT")
+        effective_primary_beam = None
+        if not initialize_static_products:
+            if "static_xds" not in input_params:
+                raise KeyError(
+                    "static_xds must be supplied when static products are "
+                    "not initialized in this node."
+                )
+            static_xds = input_params["static_xds"]
+            static_primary_beam = static_xds["PRIMARY_BEAM"]
+            effective_primary_beam = static_primary_beam.isel(
+                frequency=0,
+                drop=True,
+            ).transpose("time", "polarization", "l", "m")
+
+            if mvc_model_update_approximation == "local_beam_moments":
+                missing = [
+                    name
+                    for name in MVC_LOCAL_BEAM_STATIC_VARIABLES
+                    if name not in static_xds
+                ]
+                if missing:
+                    raise KeyError(
+                        f"The cached MVC local-beam state is missing {missing}."
+                    )
+                for name in MVC_LOCAL_BEAM_STATIC_VARIABLES:
+                    # Reattach shallow views of the first-cycle global moments;
+                    # finalization reads but does not modify their backing arrays.
+                    img_xds[name] = static_xds[name].copy(deep=False)
+
+        (
+            residual_taylor,
+            psf_taylor,
+            effective_primary_beam,
+        ) = finalize_mvc_taylor_normal_equations(
+            img_xds,
+            effective_primary_beam=effective_primary_beam,
+        )
+
+        img_xds["SKY_RESIDUAL"] = residual_taylor
+        img_xds.attrs["data_groups"][image_data_group_name]["sky"] = "SKY_RESIDUAL"
+
+        if initialize_static_products:
+            if psf_taylor is None:
+                raise RuntimeError(
+                    "The first MVC reduction did not contain Taylor PSF contributions."
+                )
+            img_xds["POINT_SPREAD_FUNCTION"] = psf_taylor
+            img_xds.attrs["data_groups"][image_data_group_name][
+                "point_spread_function"
+            ] = "POINT_SPREAD_FUNCTION"
+
+        # ----------------------------------------------------------
+        # Construct the effective PB used only by the model update.
+        # ----------------------------------------------------------
+
+        contribution_variables = [
+            name for name in img_xds.data_vars if name.startswith("MVC_")
+        ]
+        if initialize_static_products:
+            contribution_variables = [
+                name
+                for name in contribution_variables
+                if name not in MVC_LOCAL_BEAM_STATIC_VARIABLES
+            ]
+        img_xds = img_xds.drop_vars(contribution_variables, errors="ignore")
+
+        # ----------------------------------------------------------
+        # Recreate the weighted common PB as a singleton-frequency image.
+        # ----------------------------------------------------------
+
+        if "time" in effective_primary_beam.dims:
+            frequency_axis = effective_primary_beam.dims.index("time") + 1
+        else:
+            frequency_axis = 0
+
+        effective_primary_beam = effective_primary_beam.expand_dims(
+            frequency=np.asarray(
+                [reference_frequency],
+                dtype=np.float64,
+            ),
+            axis=frequency_axis,
+        )
+
+        effective_primary_beam.attrs.update(
+            {
+                "description": "Effective MVC primary beam",
+                "type": "primary_beam",
+                "continuum_mode": "mvc",
+                "primary_beam_usage": "common_taylor_convention",
+                "method": "airy_disk",
+            }
+        )
+
+        if "frequency" in img_xds.dims:
+            frequency_users = [
+                variable_name
+                for variable_name, variable in img_xds.data_vars.items()
+                if "frequency" in variable.dims
+            ]
+            if frequency_users:
+                raise ValueError(
+                    "Cannot install the effective MVC primary beam while "
+                    f"variables still use the chunk frequency: {frequency_users}."
+                )
+            img_xds = img_xds.drop_dims("frequency")
+
+        img_xds["PRIMARY_BEAM"] = effective_primary_beam
+
+        residual_group = img_xds.attrs.setdefault(
+            "data_groups",
+            {},
+        ).setdefault(
+            image_data_group_name,
+            {},
+        )
+
+        residual_group["primary_beam"] = "PRIMARY_BEAM"
+
+        return img_xds
+
+    @staticmethod
+    def static_products(
+        img_xds,
+        input_params,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        static_image_variable_names,
+    ):
+        """:meth:`Imager.static_products`: the checks of the effective primary beam, and the local-beam moments when kept."""
+        # MVC already constructed PRIMARY_BEAM immediately after the
+        # frequency-cube-to-Taylor conversion.
+        if "PRIMARY_BEAM" not in img_xds:
+            raise RuntimeError("MVC image preparation did not construct PRIMARY_BEAM.")
+
+        primary_beam = img_xds["PRIMARY_BEAM"]
+
+        expected_dims = (
+            "time",
+            "frequency",
+            "polarization",
+            "l",
+            "m",
+        )
+
+        if primary_beam.dims != expected_dims:
+            raise ValueError(
+                "MVC PRIMARY_BEAM has unexpected dimensions: "
+                f"{primary_beam.dims}; expected {expected_dims}."
+            )
+
+        if primary_beam.sizes["frequency"] != 1:
+            raise ValueError(
+                "MVC PRIMARY_BEAM must have exactly one effective frequency plane."
+            )
+
+        static_variable_names = static_image_variable_names
+        if mvc_model_update_approximation == "local_beam_moments":
+            static_variable_names += MVC_LOCAL_BEAM_STATIC_VARIABLES
+        return img_xds, static_image_variable_names, static_variable_names
+
+    @staticmethod
+    def fit_primary_beam_taylor(input_data, input_params):
+        """:meth:`Imager.fit_primary_beam_taylor`: the fit of the reduced MVC contributions."""
+        restoration_xds = fit_mvc_primary_beam_taylor(input_data["image"]).to_dataset()
+        return restoration_xds

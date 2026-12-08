@@ -15,8 +15,8 @@ class Imager(metaclass=Interface):
     constants declare an imager, and its static methods are called through
     the class. Here the methods raise ``NotImplementedError``. The arguments
     and the return value of each method follow :attr:`imaging_kind`: those
-    listed are for ``"cube"``, and a method whose ``"continuum"`` arguments
-    are others states them.
+    listed are for ``"cube"`` unless the method is for ``"continuum"`` only,
+    and a method whose ``"continuum"`` arguments are others states them.
 
     Attributes
     ----------
@@ -194,6 +194,15 @@ class Imager(metaclass=Interface):
     def combine(img_xds):
         """Make the image from the products of the residual update.
 
+        For ``"continuum"``: the arguments ``img_xds, input_params, config,
+        image_params, n_taylor_terms, reference_frequency,
+        image_data_group_name, mvc_model_update_approximation,
+        residual_output_name, gridder, *, initialize_static_products``, which
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
+        passes under these names; it makes the residual Taylor images of the
+        reduced products (with ``initialize_static_products`` also the Taylor
+        PSFs) and returns ``img_xds``.
+
         Parameters
         ----------
         img_xds : xarray.Dataset
@@ -203,6 +212,62 @@ class Imager(metaclass=Interface):
         -------
         xarray.Dataset
             The image dataset; a cube has nothing to combine.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def static_products(
+        img_xds,
+        input_params,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        static_image_variable_names,
+    ):
+        """Make or check the primary beam of the static products and name them.
+
+        For ``"continuum"`` only:
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
+        calls it in the first imaging cycle, after the PSF fit.
+
+        Parameters
+        ----------
+        img_xds, input_params, reference_frequency, image_data_group_name, mvc_model_update_approximation
+            As in
+            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
+        static_image_variable_names : tuple of str
+            The image variables of the static products common to the imagers.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the primary beam of the static products.
+        static_image_variable_names : tuple of str
+            The image variables of the static products.
+        static_variable_names : tuple of str
+            Those and the other variables the static products keep.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def fit_primary_beam_taylor(input_data, input_params):
+        """Fit the primary-beam Taylor terms of the restore to the reduced products.
+
+        For ``"continuum"`` only:
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
+        calls it in the first imaging cycle.
+
+        Parameters
+        ----------
+        input_data : dict
+            The reduced result; its ``"image"`` holds the reduced products.
+        input_params : dict
+            The parameters of the append node.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The fitted primary-beam Taylor terms; ``None`` without a fit.
         """
         raise NotImplementedError
 

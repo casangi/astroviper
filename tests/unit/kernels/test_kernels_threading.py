@@ -8,7 +8,8 @@ module, and through the packages' re-exports, so a call by name, by attribute
 (``pf.imaging.image_cube_single_field``, ``GridderAntiAlias.image_to_uv``) or
 by an import alias is the same function; a method read on a registry
 (``GRIDDERS[gridder].grid``, or ``imager.imaging_setup`` after
-``imager = IMAGERS[...]``) is that method of every class the registry holds.
+``imager = IMAGERS[...]``) is that method of every class the registry holds
+(of the classes ``REACHES`` lists for its call site).
 The tests check that:
 
 - every keyword ``CHAIN`` function takes ``kernels`` keyword-only with default
@@ -26,7 +27,8 @@ The tests check that:
   function is itself in ``CHAIN``, so a new caller cannot silently run the
   reference;
 - every class a registry holds implements the interface methods in ``CHAIN``,
-  and no function calls an interface method itself;
+  and no function calls an interface method itself; each call site of
+  ``REACHES`` reads its method on a registry that holds the classes it lists;
 - every kernel entry outside ``astroviper._kernels`` is called through a call
   site template (no direct ``hogbom.clean_cube(``, ``ifft_uv_to_lm(``, ...),
   a shared body's ``getattr`` of its entry included, whose calls name entries
@@ -239,6 +241,10 @@ CHAIN = {
         f"{IM}/imager_continuum_mvc_single_field.py",
         "ImagerContinuumMvcSingleField.prepare_combine",
     ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_single_field.py",
+        "ImagerContinuumSingleField.combine",
+    ): _dict("config"),
     # the gridders (grid, dft_image, dft): the interface, its implementations,
     # the call-site functions and their callers
     (f"{GR}/gridder_base.py", "Gridder.grid"): KEYWORD,
@@ -410,6 +416,16 @@ REGISTRIES = {
     (f"{IM}/imager_registry.py", "IMAGERS"),
 }
 MAKE_REGISTRY = ("astroviper.utils.interface", ("make_registry",))
+
+#: Registry calls that can reach only some of the classes the registry holds:
+#: (file, caller, method) -> the classes, (file, class). A registry call not
+#: listed is a call of the method of every class the registry holds.
+REACHES = {
+    # imaging_cycle accepts the cube imagers only (check_imager)
+    (f"{IM}/imaging_cycle.py", "imaging_cycle", "combine"): {
+        (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField"),
+    },
+}
 
 #: Keyword functions that have no docstring, so no entry to check.
 NO_DOCSTRING = {
@@ -804,16 +820,34 @@ class Tree:
                     return current[0], (*current[1], name)
         return None
 
+    def held(self, module, qual, node):
+        """The classes of the registry ``node``, a read ``<registry>[...].name``
+        or ``<name>.name`` of a ``<name>`` bound once to ``<registry>[...]``,
+        reads its method on; None if it reads none."""
+        subscript = node.value
+        if isinstance(subscript, ast.Name):
+            subscript = module.subscripts.get(qual, {}).get(subscript.id)
+        if not isinstance(subscript, ast.Subscript):
+            return None
+        return self.registries.get(self.resolve(module, qual, subscript.value))
+
     def dispatch(self, module, qual, node):
         """The methods ``node``, a read ``<registry>[...].name``, is; also
         ``<name>.name`` of a ``<name>`` bound once to ``<registry>[...]``."""
-        subscript = node.value
-        if isinstance(subscript, ast.Name):
-            subscript = module.subscripts.get(qual, {})[subscript.id]
-        held = self.registries.get(self.resolve(module, qual, subscript.value))
+        held = self.held(module, qual, node)
         if held is None:
             return []
-        methods = [self.method_of(cls, node.attr) for _, cls in held if cls]
+        reaches = REACHES.get((module.rel, qual, node.attr))
+        classes = [
+            cls
+            for _, cls in held
+            if cls
+            and (
+                reaches is None
+                or (self.by_name[cls[0]].rel, ".".join(cls[1])) in reaches
+            )
+        ]
+        methods = [self.method_of(cls, node.attr) for cls in classes]
         return [method for method in methods if method is not None]
 
     def references(self):
@@ -821,7 +855,8 @@ class Tree:
 
         A method read on a registry, or on a name bound once to a read of a
         registry (``imager = IMAGERS[...]``), is one reference to that method
-        of each class the registry holds.
+        of each class the registry holds. A call site listed in REACHES refers
+        only to the classes listed there.
         """
         for module in self.modules.values():
             names = {n for found in module.subscripts.values() for n in found}
@@ -1248,7 +1283,11 @@ def check_callers(tree):
 
 
 def check_registries(tree):
-    """Every class a registry holds implements its interface methods in CHAIN."""
+    """Every class a registry holds implements its interface methods in CHAIN.
+
+    Each call site of REACHES reads its method on a registry that holds the
+    classes it lists.
+    """
     findings = []
     chain = _chain_targets(tree)
     interfaces = _interfaces(tree)
@@ -1269,6 +1308,26 @@ def check_registries(tree):
                         f"{rel}: {name} holds {text}, which does not implement "
                         f"{method} in CHAIN"
                     )
+    for (rel, qual, method), classes in sorted(REACHES.items()):
+        module = tree.modules.get(rel)
+        function = None if module is None else module.functions.get(qual)
+        reads = [
+            tree.held(module, qual, node)
+            for node in ([] if function is None else _own_nodes(function))
+            if isinstance(node, ast.Attribute) and node.attr == method
+        ]
+        reads = [held for held in reads if held is not None]
+        if not reads:
+            findings.append(f"{rel}::{qual}: reads {method} on no registry")
+        for held in reads:
+            names = {
+                (tree.by_name[cls[0]].rel, ".".join(cls[1])) for _, cls in held if cls
+            }
+            for _, listed in sorted(classes - names):
+                findings.append(
+                    f"{rel}::{qual}: the registry its {method} is read on does "
+                    f"not hold {listed}"
+                )
     return findings
 
 
@@ -1606,6 +1665,10 @@ def test_the_walk_sees_every_edge(tree):
         (
             (f"{IM}/imager_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.prepare_combine"),
+        ),
+        (
+            (f"{NT}/imaging/image_continuum_single_field.py", "_prepare_continuum_image"),
+            (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.combine"),
         ),
     ]:  # fmt: skip
         assert edge in edges
