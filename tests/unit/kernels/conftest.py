@@ -14,10 +14,18 @@ Test modules read them from ``OPTIONS`` at their import.
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 _IMAGING = "astroviper.processing_functions.imaging"
+
+#: The checkout these tests belong to, where ``run_python`` starts its
+#: interpreter: ``-c`` and ``-m`` put the working directory first on the path,
+#: and the scripts import this checkout's ``tests`` package, whichever
+#: directory pytest was started in (another package's checkout, in the
+#: ecosystem's integration run, has a ``tests`` package of its own).
+_CHECKOUT = Path(__file__).resolve().parents[3]
 
 #: The suite's options as the session gives them (``pytest_configure``); these
 #: are their defaults.
@@ -280,6 +288,8 @@ def tiny_weights(kernels=None):
 def run_python():
     """Run a fresh interpreter: ``run_python(*args, check=True, timeout=300, **env)``.
 
+    It runs in the checkout (``_CHECKOUT``), so that its scripts import this
+    checkout's ``tests`` package wherever pytest was started.
     ``args`` are the interpreter's arguments (``"-c", code`` or ``"-m", ...``).
     ``env`` is added to the environment (third-party settings, such as a
     blank ``PYTEST_ADDOPTS``). Returns the standard output; a non-zero exit
@@ -291,6 +301,7 @@ def run_python():
         environ = {**os.environ, **env}
         done = subprocess.run(
             [sys.executable, *args],
+            cwd=_CHECKOUT,
             env=environ,
             capture_output=True,
             text=True,
