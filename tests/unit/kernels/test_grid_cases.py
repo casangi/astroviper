@@ -24,7 +24,7 @@
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as reference,
 )
 from tests.unit.kernels import grid_cases as gc

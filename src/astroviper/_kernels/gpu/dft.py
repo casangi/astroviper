@@ -1,7 +1,8 @@
 """
 GPU ``dft_predict`` with the exact w term, selected by ``kernels="dft=gpu"``.
 
-The entry takes the reference's arguments (``gridders/direct_fourier_transform_cpp``)
+The entry takes the reference's arguments
+(``gridders/direct_fourier_transform/direct_fourier_transform_cpp``)
 and its contract, and returns None. Its options are those of :func:`bind`,
 which ``kernels`` gives it: ``kernels["gpu_min_size"]["dft"]`` and
 ``kernels["gpu_memory_limit"]``.
@@ -390,7 +391,7 @@ _PARAMETERS = (
 )
 _INT_MAX = 2**31 - 1
 _REFERENCE = (
-    "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
+    "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
     "._direct_fourier_transform_ext"
 )
 _FAST_EXT = "astroviper._kernels.fast.dft._dft_fast_ext"
@@ -821,7 +822,7 @@ class _Plan(NamedTuple):
     total: int  # samples of the call: used rows x n_vis_chan
     terms: int  # total x n_l n_m
     planes: tuple  # the planes with samples, in order
-    threads: int  # the threads (<= 0: the cores), at most the used rows
+    threads: int  # the threads (below 1: one), at most the used rows
 
 
 class _Chains(NamedTuple):
@@ -845,7 +846,7 @@ def _plan(call):
     samples = tuple(r * c for r, c in zip(rows, channels, strict=True))
     used_rows = int(np.count_nonzero(used))
     total = used_rows * call.vis.shape[2]
-    threads = call.threads if call.threads > 0 else (os.cpu_count() or 1)
+    threads = max(call.threads, 1)
     return _Plan(
         used,
         used_rows,

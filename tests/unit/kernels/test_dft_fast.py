@@ -72,7 +72,7 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import impl
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     cos_sin_turns as reference_cos_sin_turns,
 )
 from tests.unit.kernels import oracles
@@ -359,11 +359,8 @@ def _definitions(text):
 
 
 def test_phasors_are_a_verbatim_copy_of_the_reference():
-    gridders = "src/astroviper/processing_functions/imaging/gridders"
     ref_text = (
-        REPO
-        / gridders
-        / "direct_fourier_transform_cpp/src/direct_fourier_transform.cpp"
+        REPO / "src/astroviper/processing_functions/include/cos_sin_of_turns.hpp"
     ).read_text()
     fast_text = (
         REPO / "src/astroviper/_kernels/fast/dft/src/dft_s_kernels.inc"

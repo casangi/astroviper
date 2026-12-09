@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
     cos_sin_turns,
 )
 
@@ -40,8 +40,8 @@ from tests.unit.kernels import ptx_audit
 
 CUDA = importlib.resources.files("astroviper._kernels.gpu").joinpath("cuda")
 REFERENCE = (
-    Path(__file__).parents[3] / "src/astroviper/processing_functions/imaging"
-    "/gridders/direct_fourier_transform_cpp/src/direct_fourier_transform.cpp"
+    Path(__file__).parents[3]
+    / "src/astroviper/processing_functions/include/cos_sin_of_turns.hpp"
 )
 NAMES = ("dft_phasor_probe",)
 TURNS = 1 << 18
@@ -76,7 +76,8 @@ def test_the_constants_are_the_references_literals():
     if not REFERENCE.is_file():
         pytest.skip(f"no reference source at {REFERENCE}")
     pattern = re.compile(
-        r"^constexpr double k(?:TwoPi|RoundMagic|Sin\d|Cos\d) = .*;$", re.M
+        r"^(?:inline )?(constexpr double k(?:TwoPi|RoundMagic|Sin\d|Cos\d) = .*;)$",
+        re.M,
     )
     lines = pattern.findall(REFERENCE.read_text(encoding="utf-8"))
     header = CUDA.joinpath("dft_phasor.cuh").read_text(encoding="utf-8")

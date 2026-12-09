@@ -2,7 +2,7 @@
 The reference gridder at one thread, selected by ``kernels="grid=ref1"``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
-call the reference binding (``gridders/anti_alias_grid_cpp``) with the
+call the reference binding (``gridders/anti_alias/anti_alias_grid_cpp``) with the
 arguments they are given, except ``processing_function_threads``, which is 1:
 given at its position (15, 14 and 13) or by keyword, or added when it is
 absent. One thread adds the samples to each grid word in their order, so the
@@ -30,7 +30,7 @@ The trace path of every call is ``"ref1"``, the implementation's name.
 
 import operator
 
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as _reference,
 )
 

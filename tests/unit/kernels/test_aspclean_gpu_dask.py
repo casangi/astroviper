@@ -17,7 +17,7 @@ threads, so both planes hold slots at once; then one task per worker thread is
 submitted at once, each at one thread: the process runs one GPU call at a time
 (``_runtime.claim``), so the calls that find the device held do not wait but
 run on asp=fast (``reason="device_busy"``). Every task's residual, model and
-``ImagingDict`` are the driver's asp=ref run on the same dataset at the same
+``imaging_dict`` are the driver's asp=ref run on the same dataset at the same
 thread count, bit for bit; every Asp record of the worker's trace has impl
 ``gpu``, the lone task's path ``"gpu"`` and each concurrent one's ``"gpu"`` or
 ``"routed"`` with ``device_busy``, at least one ``"gpu"``; the driver's records
@@ -77,7 +77,7 @@ import numpy as np
 import xarray as xr
 from distributed import Client, LocalCluster
 
-from astroviper.processing_functions.imaging.deconvolution import deconvolve
+from astroviper.processing_functions.imaging.model_update.deconvolve import deconvolve
 
 THREADS, WORK = int(sys.argv[1]), sys.argv[2]
 REFERENCE, GPU = json.loads(sys.argv[3]), json.loads(sys.argv[4])  # the driver's, the worker's kernels
@@ -125,7 +125,7 @@ def node_task(xds, params, threads, kernels):
     import threading
     import time
 
-    from astroviper.processing_functions.imaging.deconvolution import deconvolve
+    from astroviper.processing_functions.imaging.model_update.deconvolve import deconvolve
 
     aligned = {name: bool(xds[name].values.flags.aligned) for name in xds.data_vars}
     xds["RESIDUAL"] = xds["RESIDUAL"].copy(deep=True)  # written in place: a writeable copy of what Dask delivered
@@ -133,7 +133,7 @@ def node_task(xds, params, threads, kernels):
     imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params,
                               processing_function_threads=threads, kernels=kernels)
     return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values,
-            "imaging": imaging_dict.data, "aligned": aligned, "pid": os.getpid(),
+            "imaging": imaging_dict, "aligned": aligned, "pid": os.getpid(),
             "thread": threading.get_ident(), "t_start": t0, "t_end": time.time()}
 
 
@@ -155,7 +155,7 @@ def expected(seed, threads):
     xds, params = dataset(seed)
     imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params, processing_function_threads=threads,
                               kernels=REFERENCE)
-    return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values, "imaging": imaging_dict.data}
+    return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values, "imaging": imaging_dict}
 
 
 def check(got, want):

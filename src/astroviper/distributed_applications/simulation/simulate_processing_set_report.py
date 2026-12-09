@@ -48,6 +48,7 @@ def simulate_processing_set_report(
     compute_backend="dask",
     mpi_cluster_setup=None,
     thread_info=None,
+    fft_backend="pyfftw",
     *,
     kernels: str | dict | None = None,
     parameters=None,
@@ -120,6 +121,8 @@ def simulate_processing_set_report(
     mpi_cluster_setup : dict, optional
         Passed to ``point_spread_function_cube_single_field``.
     thread_info : dict, optional
+        Passed to ``point_spread_function_cube_single_field``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         Passed to ``point_spread_function_cube_single_field``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
@@ -224,6 +227,7 @@ def simulate_processing_set_report(
                 compute_backend,
                 mpi_cluster_setup,
                 thread_info,
+                fft_backend,
                 kernels=kernels,
             )
         _add_sky_components(
@@ -613,6 +617,7 @@ def _add_point_spread_function(
     compute_backend,
     mpi_cluster_setup,
     thread_info,
+    fft_backend,
     *,
     kernels: str | dict | None = None,
 ):
@@ -656,6 +661,7 @@ def _add_point_spread_function(
             overwrite=True,
             compute_backend=compute_backend,
             mpi_cluster_setup=mpi_cluster_setup,
+            fft_backend=fft_backend,
             kernels=kernels,
         )
 
@@ -742,7 +748,7 @@ def _add_point_spread_function(
 def _add_psf_uv_grid_coverage(document, observation, image_size, cell_size):
     """The samples (of those read) beyond the uv grid of the point spread
     function at the centre frequency, which the gridder leaves out."""
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         resolve_gridding_kernel_params,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (

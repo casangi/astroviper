@@ -3,7 +3,7 @@
 One module for the tests of every implementation of the ``weights`` kernel
 (``weights=fast``, ``weights=gpu``), so that they use the same calls and the
 same corpus, labelled from main's #460 binding of the reference
-(``imaging_weighting/grid_imaging_weights_cpp/python/bindings.cpp``):
+(``imaging_setup/imaging_weighting/grid_imaging_weights_cpp/python/bindings.cpp``):
 
 * :func:`random_case` builds a call of either entry (:class:`Case`) from a
   seed and its shape: random uv positions over the grid (``spread`` times

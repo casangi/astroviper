@@ -16,7 +16,7 @@ _MOMENT_MAXIMUM_VARIABLES = (
 )
 
 # The step labels of the node task timing that the direct Fourier transform
-# (gridding_kernel_params={"type": "dft"}) times under the gridder's keys:
+# (gridder="direct_fourier_transform") times under the gridder's keys:
 # {timing key: label}.
 _DFT_STEP_LABELS = {
     "T_prep_gcf": "gcf kernel (not used by the DFT)",
@@ -27,7 +27,7 @@ _DFT_STEP_LABELS = {
     "T_fft_degrid": "fft (degrid; not used by the DFT)",
     "T_uv_sampling_grid": "uv-sampling grid (not used by the DFT)",
     "T_vis_grid": "DFT image (vis->image)",
-    "T_fft_grid": "fft (grid; not used by the DFT)",
+    "T_fft_grid": "normalize (image)",
 }
 
 # The sources section: at most MAX_SOURCES local maxima of the restored image
@@ -82,7 +82,7 @@ def image_cube_single_field_report(
     (:func:`~astroviper.utils.report.add_processing_section`), its node task
     timing and phase times grouped by the phases of the imaging node task
     (``IMAGING_TIMING_PHASES``, its gridding steps named as the direct
-    Fourier transform's for ``gridding_kernel_params={"type": "dft"}``). The
+    Fourier transform's for ``gridder="direct_fourier_transform"``). The
     results section holds the cross sections of the point spread function
     (Stokes I, centre channel) along the major axis, the minor axis and the
     diagonal between them with the fitted Gaussian, the pixels across its
@@ -514,8 +514,10 @@ def _grid(parameters):
     """What the report needs of the run's imaging transform, from its
     parameters: ``{"dft": bool, "cell_size", "n_uv", "support"}`` (the last
     three for a gridded run with an image grid), or None without them."""
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
-        DIRECT_FOURIER_TRANSFORM,
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         resolve_gridding_kernel_params,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
@@ -524,8 +526,15 @@ def _grid(parameters):
 
     if parameters is None:
         return None
-    kernel = resolve_gridding_kernel_params(parameters.get("gridding_kernel_params"))
-    grid = {"dft": kernel["type"] == DIRECT_FOURIER_TRANSFORM, "kernel": kernel}
+    dft = (
+        "anti_alias" not in GRIDDERS[parameters.get("gridder", "anti_alias")].gcf_terms
+    )
+    kernel = (
+        None
+        if dft
+        else resolve_gridding_kernel_params(parameters.get("gridding_kernel_params"))
+    )
+    grid = {"dft": dft, "kernel": kernel}
     image_params = parameters.get("image_params") or {}
     if not grid["dft"] and {"image_size", "cell_size"} <= set(image_params):
         grid["cell_size"] = tuple(
@@ -563,7 +572,7 @@ def _derived_parameters(parameters, grid):
         )
     if grid["dft"]:
         derived["imaging transform"] = (
-            "the direct Fourier transform (gridding_kernel_params type 'dft'): "
+            "the direct Fourier transform (gridder 'direct_fourier_transform'): "
             "every sample, no uv grid"
         )
         derived["w term"] = "applied (the exact transform)"
@@ -1510,7 +1519,7 @@ def _record(return_dict):
     from astroviper.processing_functions.imaging.utils import imaging_dict_to_dataframe
 
     deconvolution = return_dict.get("deconvolution")
-    if deconvolution is None or not deconvolution.data:
+    if not deconvolution:
         return None
     record = imaging_dict_to_dataframe(deconvolution)
     record = record[record["time_index"] == 0]
@@ -1733,7 +1742,7 @@ def _add_record(document, return_dict, record):
         float_format="{:.6g}",
     )
     keys = set(zip(selected["pol"], selected["channel"], strict=True))
-    data = return_dict["deconvolution"].data
+    data = return_dict["deconvolution"]
     planes = {
         key: fields
         for key, fields in data.items()
@@ -1892,7 +1901,7 @@ def _add_deconvolution(document, return_dict, parameters=None):
     )
     if not any(
         "model_update_stop_code" in fields
-        for fields in return_dict["deconvolution"].data.values()
+        for fields in return_dict["deconvolution"].values()
     ):
         document.note("The deconvolver recorded no model update stop codes.")
     if not np.any(np.isfinite(per_channel["entropy"])):

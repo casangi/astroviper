@@ -1,24 +1,27 @@
 """With ``kernels=None`` the kernel call sites run the reference and nothing more.
 
 The call sites (``hogbom_clean``, ``hogbom_clean_many_threads``,
-``asp_clean``, ``predict_dft_visibilities_single_field``,
+``asp_clean``, the DFT's prediction ``get_visibility_grid_single_field``,
 ``ifft_norm_img_xds``, ``fft_norm_img_xds``, ``feather_core``, the gridder's
 ``add_visibility_grid_single_field``, ``add_uv_sampling_grid_single_field``
 and ``get_visibility_grid_single_field``, the imaging-weight wrappers
 ``grid_imaging_weights`` and ``degrid_imaging_weights``, and the DFT imager's
-``add_dft_image_single_field`` and ``add_dft_image_continuum_single_field``)
+``add_visibility_grid_single_field`` and
+``add_uv_sampling_grid_continuum_single_field``; the ``[dft]`` sites with
+``gridder="direct_fourier_transform"``)
 are called in one fresh interpreter on tiny inputs, first with their
 defaults, and ``check_config`` validates a configuration whose ``kernels`` is ``None`` in
 both modes. Then ``astroviper._kernels`` has not been imported, the shims'
-entries are the extension objects, the FFT functions are the module's own and
-feather's names are the same objects. Each default result (the outputs and
+entries are the extension objects, the FFT functions are ``fourier_transform``'s
+own and feather's names are the same objects. Each default result (the outputs and
 the inputs the call changes in place, apart from the write dates of data
 groups) is byte-equal to the same call with ``kernels`` selecting the
 reference of every kernel with a trace: ``resolve`` then returns the
 reference entry wrapped by its trace, whose lines show that each site called
 the entries it should. A malformed value is refused at each site, before the
-site changes its inputs except at the gridder's sites, which resolve their
-entry where the reference imports it, after they have added their output
+site changes its inputs except at the gridder's sites and the DFT imager's
+gridding site, which resolve their entry where the reference imports it (the
+DFT imager's in its gridder method), after they have added their output
 variables (the drivers check ``kernels`` before any call).
 """
 
@@ -36,38 +39,34 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 
-from astroviper.processing_functions.imaging import deconvolution, feather
-from astroviper.processing_functions.imaging import (
-    fft_normalize_anti_alias_gridder as fft,
-)
+from astroviper.processing_functions.imaging import feather
+from astroviper.processing_functions.imaging.model_update import deconvolve
+from astroviper.processing_functions.imaging.normalization import normalize_image as fft
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     check_config,
 )
-from astroviper.processing_functions.imaging.add_visibility_grid import (
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_single_field,
 )
-from astroviper.processing_functions.imaging.direct_fourier_transform import (
-    add_dft_image_continuum_single_field,
-    add_dft_image_single_field,
-    predict_dft_visibilities_single_field,
-)
-from astroviper.processing_functions.imaging.get_visibility_grid import (
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     get_visibility_grid_single_field,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_prolate_spheroidal import (
     create_prolate_spheroidal_kernel_1D,
 )
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     CASA_GRIDDING_KERNEL_PARAMS,
+    as_gridding_kernel,
     make_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights import (
     degrid_imaging_weights,
     grid_imaging_weights,
 )
-from astroviper.processing_functions.imaging.make_point_spread_function import (
+from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+    add_uv_sampling_grid_continuum_single_field,
     add_uv_sampling_grid_single_field,
 )
 from astroviper.utils.data_group_tools import modify_data_groups_xds
@@ -78,6 +77,7 @@ from tests.unit.processing_functions.imaging.degrid_test_datasets import (
 )
 
 ARGS = json.loads(sys.argv[1])
+DFT = "direct_fourier_transform"
 
 
 def undated(attrs):
@@ -205,7 +205,7 @@ def dft_inputs():
         data_group_out={"correlated_data": "VISIBILITY", "uvw": "UVW"},
         description="Prediction samples.",
     )
-    return {"ms_xds": ms_xds, "img_xds": img_xds}
+    return {"ms_xds": ms_xds, "gcf_xds": None, "img_xds": img_xds, "gridder": DFT}
 
 
 def dft_image_inputs(continuum):
@@ -257,11 +257,11 @@ def dft_image_inputs(continuum):
             },
             attrs={"type": "image_dataset", "data_groups": {"residual": {}}},
         )
-        inputs = {"ms_xds": ms_xds, "img_xds": img_xds}
+        inputs = {"gcf_xds": None, "img_xds": img_xds, "gridder": DFT}
         if continuum:
-            planes = {"n_taylor_terms": 2, "reference_frequency": 1e9}
-            return inputs | planes | {"uv_sampling": True}
-        return inputs | {"chan_mode": "continuum"}
+            planes = {"n_psf_taylor_terms": 2, "reference_frequency": 1e9}
+            return inputs | planes | {"ms_xdt": ms_xds}
+        return inputs | {"ms_xds": ms_xds, "chan_mode": "continuum"}
 
     return make
 
@@ -309,7 +309,7 @@ def ifft_inputs():
             "point_spread_function": "POINT_SPREAD_FUNCTION",
         },
         "fft_backend": "scipy",
-        "gridding_kernel": make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
+        "gcf_xds": make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
     }
 
 
@@ -335,7 +335,7 @@ def fft_inputs():
         "img_xds": img_xds,
         "image_params": {"image_size": [8, 8], "fft_padding": 1.2},
         "fft_backend": "scipy",
-        "gridding_kernel": make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
+        "gcf_xds": make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
     }
 
 
@@ -385,7 +385,7 @@ def gridder_inputs(ms_name):
         # add_visibility_grid / add_uv_sampling_grid read the "residual" group
         img_xds.attrs["data_groups"]["residual"] = {}
         kernel = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
-        return {ms_name: ms_xds, "cgk_1D": kernel, "img_xds": img_xds}
+        return {ms_name: ms_xds, "gcf_xds": as_gridding_kernel(kernel), "img_xds": img_xds}
 
     return make
 
@@ -433,15 +433,15 @@ def peak(name, of_inputs=None):
 
 
 SITES = {
-    "hogbom_clean": (deconvolution.hogbom_clean, hogbom_inputs, clean_effect),
+    "hogbom_clean": (deconvolve.hogbom_clean, hogbom_inputs, clean_effect),
     "hogbom_clean_many_threads": (
-        deconvolution.hogbom_clean_many_threads,
+        deconvolve.hogbom_clean_many_threads,
         hogbom_inputs,
         clean_effect,
     ),
-    "asp_clean": (deconvolution.asp_clean, asp_inputs, clean_effect),
-    "predict_dft_visibilities_single_field": (
-        predict_dft_visibilities_single_field,
+    "asp_clean": (deconvolve.asp_clean, asp_inputs, clean_effect),
+    "get_visibility_grid_single_field[dft]": (
+        get_visibility_grid_single_field,
         dft_inputs,
         peak("VISIBILITY_MODEL", "ms_xds"),
     ),
@@ -473,13 +473,13 @@ SITES = {
         weights_inputs(True),
         array_peak("data_weight"),
     ),
-    "add_dft_image_single_field": (
-        add_dft_image_single_field,
+    "add_visibility_grid_single_field[dft]": (
+        add_visibility_grid_single_field,
         dft_image_inputs(False),
         peak("SKY_RESIDUAL", "img_xds"),
     ),
-    "add_dft_image_continuum_single_field": (
-        add_dft_image_continuum_single_field,
+    "add_uv_sampling_grid_continuum_single_field[dft]": (
+        add_uv_sampling_grid_continuum_single_field,
         dft_image_inputs(True),
         peak("POINT_SPREAD_FUNCTION", "img_xds"),
     ),
@@ -562,7 +562,7 @@ SITES = (
     "hogbom_clean",
     "hogbom_clean_many_threads",
     "asp_clean",
-    "predict_dft_visibilities_single_field",
+    "get_visibility_grid_single_field[dft]",
     "ifft_norm_img_xds",
     "fft_norm_img_xds",
     "feather_core",
@@ -571,8 +571,8 @@ SITES = (
     "get_visibility_grid_single_field",
     "grid_imaging_weights",
     "degrid_imaging_weights",
-    "add_dft_image_single_field",
-    "add_dft_image_continuum_single_field",
+    "add_visibility_grid_single_field[dft]",
+    "add_uv_sampling_grid_continuum_single_field[dft]",
 )
 
 
@@ -588,7 +588,7 @@ TRACES = {
     "hogbom_clean": _trace("hogbom", "clean_cube"),
     "hogbom_clean_many_threads": _trace("hogbom", "clean_cube_many_threads"),
     "asp_clean": _trace("asp", "clean_cube"),
-    "predict_dft_visibilities_single_field": _trace("dft", "dft_predict"),
+    "get_visibility_grid_single_field[dft]": _trace("dft", "dft_predict"),
     "ifft_norm_img_xds": _trace("fft", "ifft_uv_to_lm", 4),
     "fft_norm_img_xds": _trace("fft", "fft_lm_to_uv", 2),
     "feather_core": sorted(
@@ -599,20 +599,22 @@ TRACES = {
     "get_visibility_grid_single_field": _trace("grid", "anti_alias_degrid"),
     "grid_imaging_weights": _trace("weights", "grid_imaging_weights"),
     "degrid_imaging_weights": _trace("weights", "degrid_imaging_weights"),
-    "add_dft_image_single_field": _trace("dft_image", "dft_image"),
-    "add_dft_image_continuum_single_field": _trace(
+    "add_visibility_grid_single_field[dft]": _trace("dft_image", "dft_image"),
+    "add_uv_sampling_grid_continuum_single_field[dft]": _trace(
         "dft_image", "dft_image_uv_sampling", 2
     ),
 }
 
 SYNTAX = "expected '<impl>' or '<kernel>=<impl>', lowercase, without spaces"
 
-#: The gridder sites, which refuse a malformed value after they have added
-#: their output variables (see the module docstring).
+#: The gridder sites and the DFT imager's gridding site, which refuse a
+#: malformed value after they have added their output variables (see the
+#: module docstring).
 LATE_CHECK = (
     "add_visibility_grid_single_field",
     "add_uv_sampling_grid_single_field",
     "get_visibility_grid_single_field",
+    "add_visibility_grid_single_field[dft]",
 )
 
 #: What each site raises for a malformed value, with the inputs unchanged

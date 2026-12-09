@@ -50,7 +50,7 @@ pytest.importorskip(
     exc_type=ModuleNotFoundError,
 )
 
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
     _grid_imaging_weights_ext as reference,
 )
 
@@ -269,7 +269,7 @@ sys.path.insert(0, sys.argv[1])
 import numpy as np
 from tests.unit.kernels import weights_cases as wc
 from astroviper._kernels.gpu import weights as w
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
     _grid_imaging_weights_ext as reference,
 )
 

@@ -4,7 +4,7 @@ One fresh interpreter per cluster, whose values (its work, Dask and trace
 directories, the cluster kind and the GPU imager's bind options) arrive
 through its command line, simulates the unit fixtures of the imager's
 drivers: the wide-field point source of
-``tests/unit/processing_functions/imaging/test_direct_fourier_transform.py``
+``tests/unit/processing_functions/imaging/gridders/direct_fourier_transform/test_direct_fourier_transform.py``
 (``wide_100MHz``: 64 x 64 pixels, four linear correlations, 8 ALMA antennas,
 6 times, the w term on) and the two-channel point source of
 ``tests/unit/processing_functions/imaging/test_continuum_dft.py`` (w on).
@@ -25,11 +25,11 @@ tasks, one at a time (the device serves one call at a time; a concurrent
 call would route ``device_busy``, test 12 of the unit file):
 
 * :func:`cube_products`: ``imaging_setup_single_field`` (the PSF by
-  ``dft_image_uv_sampling``) and ``make_dft_undeconvolved_image_single_field``
-  (``dft_image``), double precision;
+  ``dft_image_uv_sampling``) and ``make_undeconvolved_image_single_field`` with
+  the DFT gridder (``dft_image``), normalised, double precision;
 * :func:`continuum_products`: the first MT-MFS residual update of two Taylor
-  terms (``residual_update_continuum_single_field``, which runs
-  ``make_dft_undeconvolved_image_continuum_single_field`` and the continuum
+  terms (``residual_update_continuum_single_field`` with the DFT gridder, which
+  runs ``make_undeconvolved_image_continuum_single_field`` and the continuum
   PSF), double precision;
 * :func:`shipped_call`: two calls of the shared corpus, one with keyword
   arguments, whose arrays reach the task pickled (Dask's frames) and are
@@ -54,7 +54,7 @@ import pytest
 
 from tests.unit.kernels.conftest import OPTIONS
 
-SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
+SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
 MODULES = {
     "fast": "astroviper._kernels.fast.dft_image",
@@ -156,7 +156,9 @@ def simulate(work_dir):
     "continuum": store}``."""
     import importlib
 
-    cube = importlib.import_module(f"{_UNIT}.test_direct_fourier_transform")
+    cube = importlib.import_module(
+        f"{_UNIT}.gridders.direct_fourier_transform.test_direct_fourier_transform"
+    )
     continuum = importlib.import_module(f"{_UNIT}.test_continuum_dft")
     return {
         "cube": cube._simulate(work_dir, FIELD, True)[0],
@@ -188,21 +190,26 @@ def _products(img_xds, ps_xdt):
 
 
 def cube_products(store, kernels=None):
-    """``make_dft_undeconvolved_image_single_field`` after the imaging setup
-    (its PSF by the DFT) on the cube fixture ``store``, loaded here, with the
-    processing functions' ``kernels``."""
+    """``make_undeconvolved_image_single_field`` with the DFT gridder,
+    normalised, after the imaging setup (its PSF by the DFT) on the cube fixture
+    ``store``, loaded here, with the processing functions' ``kernels``."""
     import importlib
 
     from xradio.measurement_set import load_processing_set
 
-    from astroviper.processing_functions.imaging.direct_fourier_transform import (
-        make_dft_undeconvolved_image_single_field,
+    from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
+        normalize_dft_image,
     )
-    from astroviper.processing_functions.imaging.residual_update import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
     )
+    from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
+        make_undeconvolved_image_single_field,
+    )
 
-    unit = importlib.import_module(f"{_UNIT}.test_direct_fourier_transform")
+    unit = importlib.import_module(
+        f"{_UNIT}.gridders.direct_fourier_transform.test_direct_fourier_transform"
+    )
     ps_xdt = load_processing_set(store)
     img_xds, _ = imaging_setup_single_field(
         ps_xdt,
@@ -212,23 +219,28 @@ def cube_products(store, kernels=None):
         processing_set_data_group_name="base",
         single_precision_image=False,
         fft_backend="scipy",
-        gridding_kernel_params=unit.DFT,
         processing_function_threads=THREADS,
         kernels=kernels,
+        gridder=unit.DFT,
     )
-    img_xds, _ = make_dft_undeconvolved_image_single_field(
+    img_xds, _ = make_undeconvolved_image_single_field(
         ps_xdt,
         img_xds,
+        unit._image_params(FIELD),
+        None,
+        False,
         ms_data_group_in_name="base",
         processing_function_threads=THREADS,
+        gridder=unit.DFT,
         kernels=kernels,
     )
+    normalize_dft_image(img_xds, "residual", uv_sampling=False)
     return _products(img_xds, ps_xdt)
 
 
 def continuum_products(store, kernels=None):
     """The first MT-MFS residual update (two Taylor terms, its residual by
-    ``make_dft_undeconvolved_image_continuum_single_field``) on the
+    ``make_undeconvolved_image_continuum_single_field`` with the DFT gridder) on the
     continuum fixture ``store``, loaded here, with the processing functions'
     ``kernels``, normalised as the append node does (the unit file's
     ``_residual_update``, with ``kernels``)."""
@@ -236,7 +248,7 @@ def continuum_products(store, kernels=None):
 
     from xradio.measurement_set import load_processing_set
 
-    from astroviper.processing_functions.imaging.direct_fourier_transform import (
+    from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
         normalize_dft_image,
     )
     from astroviper.processing_functions.imaging.image_continuum_single_field import (
@@ -259,8 +271,8 @@ def continuum_products(store, kernels=None):
         fft_backend="scipy",
         is_first_cycle=True,
         model_uv_xds=None,
-        gridding_kernel_params=unit.DFT,
         kernels=kernels,
+        gridder=unit.DFT,
     )
     normalize_dft_image(img_xds, "residual", uv_sampling=False)
     normalize_dft_image(img_xds, "residual", uv_sampling=True)

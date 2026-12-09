@@ -57,9 +57,8 @@ pytest.importorskip(
     exc_type=ModuleNotFoundError,
 )
 
-SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
+SHIM = "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
 ENTRIES = ("dft_image", "dft_image_uv_sampling")
-DFT = {"type": "dft"}
 PHASE_CENTER = (4.267, -0.4014257279586958)  # rad: 23 degrees south
 CELL = 0.7 * 3.141592653589793 / (180 * 3600)
 SIZE = 64
@@ -317,8 +316,10 @@ def image_products(product, store, w_zeroed, kernels):
     from astroviper.processing_functions.imaging.image_continuum_single_field import (
         residual_update_continuum_single_field,
     )
-    from astroviper.processing_functions.imaging.residual_update import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
+    )
+    from astroviper.processing_functions.imaging.residual_update.residual_update import (
         residual_update_cube_single_field,
     )
 
@@ -342,7 +343,7 @@ def image_products(product, store, w_zeroed, kernels):
         processing_set_data_group_name="base",
         processing_function_threads=1,
         fft_backend="scipy",
-        gridding_kernel_params=DFT,
+        gridder="direct_fourier_transform",
         kernels=kernels,
     )
     if product == "continuum":

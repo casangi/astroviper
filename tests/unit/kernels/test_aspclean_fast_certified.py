@@ -154,7 +154,7 @@ def _cube(n=128, planes=3, np_psf=1, dtype=np.float64, max_iter=120):
     return inputs, 2.0 * max(_peak(d, mask) for _, d in skies)
 
 
-#: Production's options (deconvolution.asp_clean) and the kernel's own.
+#: Production's options (deconvolve.asp_clean) and the kernel's own.
 PRODUCTION = fast_suite.CORAL | {"record_components": True}
 KERNEL = fast_suite.KERNEL | {"record_components": True}
 

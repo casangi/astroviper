@@ -69,9 +69,12 @@ def test_the_manifest_lists_existing_files_and_hooked_entries():
         assert all(kernel in MANIFEST[path] for path in files)
 
 
-DFT_FILE = "tests/unit/processing_functions/imaging/test_direct_fourier_transform.py"
+DFT_FILE = (
+    "tests/unit/processing_functions/imaging/gridders/direct_fourier_transform/"
+    "test_direct_fourier_transform.py"
+)
 BY_DESIGN = (
-    "tests/unit/processing_functions/imaging/gridders/"
+    "tests/unit/processing_functions/imaging/gridders/direct_fourier_transform/"
     "test_direct_fourier_transform_cpp.py"
 )
 
@@ -113,7 +116,9 @@ def test_fft_gpu_executes_on_path_gpu_only(path, executed):
     assert kernels_plugin._executed(record, {"fft": "gpu"}) is executed
 
 
-ASP_FILE = "tests/unit/processing_functions/imaging/test_aspclean.py"
+ASP_FILE = (
+    "tests/unit/processing_functions/imaging/model_update/deconvolvers/test_aspclean.py"
+)
 #: A gridder file of the MANIFEST and the entry it lists.
 GRID_FILE = (
     "tests/unit/processing_functions/imaging/gridders/test_anti_alias_degrid_cpp.py"
@@ -202,7 +207,9 @@ def test_dft_image_gpu_executes_on_path_gpu_only(path, executed):
     assert foreign == {}
 
 
-HISTORY_FILE = "tests/unit/processing_functions/imaging/test_iteration_history.py"
+HISTORY_FILE = (
+    "tests/unit/processing_functions/imaging/model_update/test_iteration_history.py"
+)
 
 
 @pytest.mark.parametrize("error, satisfied", [(None, True), ("ValueError", False)])
@@ -282,9 +289,11 @@ def test_files_declined_by_design_need_a_call_that_reached_fast(
     collected = {BY_DESIGN, DFT_FILE}
     fast, ref = {"dft": "fast"}, {"dft": "ref"}
     verdict = summarize(records, fast, fast, intervals, collected)[1]
-    assert verdict == [f"{p}: dft.dft_predict=fast" for p in missing]
+    assert verdict == [f"{p}: dft.dft_predict=fast" for p in sorted(missing)]
     verdict = summarize([], ref, ref, intervals, collected)[1]
-    assert verdict == [f"{p}: dft.dft_predict=ref" for p in (BY_DESIGN, DFT_FILE)]
+    assert verdict == [
+        f"{p}: dft.dft_predict=ref" for p in sorted((BY_DESIGN, DFT_FILE))
+    ]
 
 
 @pytest.mark.parametrize(
@@ -548,7 +557,10 @@ def test_the_shims_are_the_switch_s():
         )
         expected[module] = expected.get(module, ()) + ((kernel, _ENTRIES[kernel]),)
     assert SHIMS == expected
-    shared = f"{kernels_plugin._IMAGING}.gridders.direct_fourier_transform_cpp"
+    shared = (
+        f"{kernels_plugin._IMAGING}.gridders.direct_fourier_transform"
+        ".direct_fourier_transform_cpp"
+    )
     assert [kernel for kernel, _ in SHIMS[shared]] == ["dft", "dft_image"]
 
 
@@ -722,10 +734,12 @@ def state():
 
     imaging = "astroviper.processing_functions.imaging"
     feather = import_module(f"{imaging}.feather")
-    fft = import_module(f"{imaging}.fft_normalize_anti_alias_gridder")
-    aspclean = import_module(f"{imaging}.deconvolvers.aspclean")
-    hogbom = import_module(f"{imaging}.deconvolvers.hogbom")
-    dft = import_module(f"{imaging}.gridders.direct_fourier_transform_cpp")
+    fft = import_module(f"{imaging}.normalization.fourier_transform")
+    aspclean = import_module(f"{imaging}.model_update.deconvolvers.aspclean")
+    hogbom = import_module(f"{imaging}.model_update.deconvolvers.hogbom")
+    dft = import_module(
+        f"{imaging}.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
+    )
 
     def wraps(shim, entry, original):
         function = getattr(shim, entry)
@@ -771,7 +785,7 @@ def test_dask_workers():
     import dask.config
     from toolviper.dask.client import local_client
 
-    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import hogbom
 
     client = local_client(
         cores=2, memory_limit="1GiB", dask_local_dir=ARGS["dask_dir"],
@@ -816,7 +830,7 @@ REBOUND = [
 def test_the_shims_path_runs_the_selection_in_process_and_in_dask_workers(
     run_python, tmp_path
 ):
-    """The test process imports the FFT module, feather, the shims and the fast
+    """The test process imports ``fourier_transform``, feather, the shims and the fast
     DFT module before the session (so ``pytest_configure`` rebinds them and
     sweeps feather's copies, but not ``fast.dft``'s reference); the workers
     import them after the preload's hook. Every call is traced with the
@@ -892,7 +906,7 @@ def test_a_driver_runs_the_selection_through_its_default(tmp_path):
     from astropy.coordinates import SkyCoord
     from xradio.image import make_empty_sky_image, write_image
 
-    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import hogbom
     from astroviper.utils.beam_models import airy_disk_model
     from astroviper.utils.telescope_layout import read_telescope_layout
     from tests.kernels_plugin import DRIVERS

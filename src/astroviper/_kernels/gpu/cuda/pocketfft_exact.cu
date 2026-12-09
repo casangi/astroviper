@@ -1,4 +1,4 @@
-// Derived from pocketfft (pocketfft_hdronly.h of deconvolvers/aspclean, the header that the reference
+// Derived from pocketfft (pocketfft_hdronly.h of processing_functions/include, the header that the reference
 // transforms with), whose copyright and licence notice follows:
 /*
 This file is part of pocketfft.
@@ -46,9 +46,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 // The exact port of pocketfft on the GPU (asp=gpu stage 2): pocketfft's own FFTPACK passes on pocketfft's own plans,
 // so that a transform gives the bits of the header the reference transforms with (pocketfft_hdronly.h of
-// deconvolvers/aspclean, read through its asp_fft.hpp). The plans, the twiddle tables and the launch schedules are
-// made on the host from that header (fast/aspclean/include/pocketfft_plans.hpp). Compiled after the prelude
-// cuda/exact_fp.cuh (Device.module(..., prelude="exact_fp.cuh")): CuPy package data, compiled by NVRTC at first use.
+// processing_functions/include, read through fast/aspclean/include/asp_fft.hpp). The plans, the twiddle tables and
+// the launch schedules are made on the host from that header (fast/aspclean/include/pocketfft_plans.hpp). Compiled
+// after the prelude cuda/exact_fp.cuh (Device.module(..., prelude="exact_fp.cuh")): CuPy package data, compiled by
+// NVRTC at first use.
 //
 // Exactness. Every butterfly is the header's sequence of double operations: each +, - and * of the header is one
 // __dadd_rn, __dsub_rn or __dmul_rn (rounded to nearest, never fused; NVRTC also gets --fmad=false), with the header's

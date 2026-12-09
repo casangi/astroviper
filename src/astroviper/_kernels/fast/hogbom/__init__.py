@@ -2,7 +2,7 @@
 Fast Hogbom model update, selected by ``kernels="hogbom=fast"``.
 
 ``clean_cube`` and ``clean_cube_many_threads`` take the arguments of the
-reference entries (``deconvolvers/hogbom``) and give their results bit for
+reference entries (``model_update/deconvolvers/hogbom``) and give their results bit for
 bit: the residual and model cubes, the iterations, stop codes, flags,
 ``final_peak``, ``total_flux_cleaned`` and the iteration history. Bit for bit
 holds for every value that is not a NaN; a NaN result is a NaN in both, with
@@ -96,7 +96,7 @@ import astroviper._kernels.fast.hogbom._hogbom_fast_ext as _fast
 from astroviper._kernels._switch import report_path
 from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.hogbom._hogbom_fast_ext import ISA
-from astroviper.processing_functions.imaging.deconvolvers.hogbom import (
+from astroviper.processing_functions.imaging.model_update.deconvolvers.hogbom import (
     _hogbom_ext as _reference,
 )
 

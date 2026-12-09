@@ -101,6 +101,7 @@ def imaging_preparation_continuum_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    gridder="anti_alias",
 ):
     """Prepare static products once per continuum map task.
 
@@ -179,11 +180,24 @@ def imaging_preparation_continuum_single_field(
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
 
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
 
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
@@ -235,20 +249,8 @@ def imaging_preparation_continuum_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
 
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
@@ -280,6 +282,26 @@ def imaging_preparation_continuum_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        the measurement equation of ``simulate_processing_set``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
@@ -307,7 +329,7 @@ def imaging_preparation_continuum_single_field(
 
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_continuum_single_field,
     )
 
@@ -330,6 +352,7 @@ def imaging_preparation_continuum_single_field(
         make_primary_beam_taylor=make_primary_beam_taylor,
         gridding_kernel_params=gridding_kernel_params,
         input_checked=True,
+        gridder=gridder,
         kernels=kernels,
     )
 
@@ -607,6 +630,7 @@ def prepare_model_uv_continuum_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    gridder="anti_alias",
 ):
     """Prepare the Fourier-domain continuum model for the next imaging cycle.
 
@@ -672,11 +696,24 @@ def prepare_model_uv_continuum_single_field(
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
 
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
 
     image_data_group_in_name : str, optional
         Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
@@ -720,20 +757,8 @@ def prepare_model_uv_continuum_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -765,13 +790,33 @@ def prepare_model_uv_continuum_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        the measurement equation of ``simulate_processing_set``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
     model_uv_xds : xarray.Dataset
         Continuum model dataset in the instrumental correlation basis containing
         the Fourier-domain Taylor coefficients (``VISIBILITY_MODEL``), indexed by
-        ``taylor_term``. With ``gridding_kernel_params={"type": "dft"}`` it
+        ``taylor_term``. With ``gridder="direct_fourier_transform"`` it
         holds the Taylor model images themselves (the ``sky`` variable, no
         FFT), which the direct Fourier transform predicts from.
 
@@ -799,11 +844,10 @@ def prepare_model_uv_continuum_single_field(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder import (
-        fft_norm_continuum_img_xds,
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
-        is_direct_fourier_transform,
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         make_gridding_kernel,
     )
 
@@ -864,47 +908,31 @@ def prepare_model_uv_continuum_single_field(
         overwrite=True,
     )
 
-    if is_direct_fourier_transform(gridding_kernel_params):
-        # The direct Fourier transform predicts from the Taylor model images
-        # themselves: no FFT, padding or kernel correction.
-        model_uv_xds[model_sky_name].attrs.update(
-            {
-                "description": (
-                    "Global continuum Taylor model in the correlation basis, "
-                    "predicted by the direct Fourier transform."
-                ),
-                "n_taylor_terms": n_taylor_terms,
-                "instrument_polarization_basis": (instrument_polarization_basis),
-            }
-        )
-        if image_data_group_out_name != image_data_group_in_name:
-            from astroviper.utils.data_group_tools import modify_data_groups_xds
-
-            modify_data_groups_xds(
-                model_uv_xds,
-                image_data_group_out_name,
-                {"sky": model_sky_name},
-                description="Continuum Taylor model for the direct Fourier transform.",
-            )
-        return model_uv_xds
-
-    model_uv_xds = fft_norm_continuum_img_xds(
+    # The direct Fourier transform predicts from the Taylor model images
+    # themselves: no FFT, padding or kernel correction.
+    model_uv_xds = GRIDDERS[gridder].image_to_uv(
         model_uv_xds,
         image_params=image_params,
+        plane_dim="taylor_term",
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified={
             "visibility": "VISIBILITY_MODEL",
         },
+        overwrite=True,
         # The accumulated image-domain model is returned separately. Keeping
         # it here would double the large state copied to each map task.
         image_data_variables_keep=[],
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
+        data_variables_to_process=None,
         complex_dtype=complex_dtype,
-        gridding_kernel=make_gridding_kernel(
-            gridding_kernel_params, image_params["fft_padding"]
+        gcf_xds=(
+            make_gridding_kernel(gridding_kernel_params, image_params["fft_padding"])
+            if "anti_alias" in GRIDDERS[gridder].gcf_terms
+            else None
         ),
+        new_polarization_basis=None,
         kernels=kernels,
     )
 
@@ -917,7 +945,7 @@ def prepare_model_uv_continuum_single_field(
         )
 
     output_model_group = output_data_groups[image_data_group_out_name]
-    model_visibility_name = output_model_group.get("visibility")
+    model_visibility_name = output_model_group.get(GRIDDERS[gridder].degrid_role)
 
     if model_visibility_name is None:
         raise RuntimeError(
@@ -949,6 +977,9 @@ def prepare_model_uv_continuum_single_field(
             "description": (
                 "Global Fourier-domain continuum Taylor model used for "
                 "distributed degridding."
+                if GRIDDERS[gridder].degrid_role == "visibility"
+                else "Global continuum Taylor model in the correlation basis, "
+                "predicted by the direct Fourier transform."
             ),
             "n_taylor_terms": n_taylor_terms,
             "instrument_polarization_basis": (instrument_polarization_basis),
@@ -1133,10 +1164,23 @@ def prepare_model_uv_mvc_single_field(
         precision. If ``False`` the image-domain arrays are double precision.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     image_data_group_in_name : str, optional
         Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
         ``"mask"``) roles name the input data variables.  Datasets without
@@ -1178,20 +1222,8 @@ def prepare_model_uv_mvc_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -1246,10 +1278,10 @@ def prepare_model_uv_mvc_single_field(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder import (
-        fft_norm_img_xds,
+    from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
+        GridderAntiAlias,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         make_gridding_kernel,
     )
     from astroviper.utils.data_group_tools import modify_data_groups_xds
@@ -1396,21 +1428,25 @@ def prepare_model_uv_mvc_single_field(
 
     complex_dtype = np.complex64 if single_precision_image else np.complex128
 
-    mvc_xds = fft_norm_img_xds(
+    mvc_xds = GridderAntiAlias.image_to_uv(
         mvc_xds,
         image_params=image_params,
+        plane_dim="frequency",
         image_data_group_in_name=image_data_group_out_name,
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified={
             "visibility": "VISIBILITY_MODEL",
         },
+        overwrite=True,
         image_data_variables_keep=["sky"],
         processing_function_threads=(processing_function_threads),
         fft_backend=fft_backend,
+        data_variables_to_process=None,
         complex_dtype=complex_dtype,
-        gridding_kernel=make_gridding_kernel(
+        gcf_xds=make_gridding_kernel(
             gridding_kernel_params, image_params["fft_padding"]
         ),
+        new_polarization_basis=None,
         kernels=kernels,
     )
 
@@ -2307,175 +2343,6 @@ def fit_mvc_primary_beam_taylor(contributions):
 ###############################################################################
 
 
-def form_residual_grid_from_cache(
-    observed_grid_xds,
-    model_grid_xds,
-    image_data_group_in_observed="residual",
-    image_data_group_in_model="residual",
-    grid_kind="continuum",
-):
-    """Form a residual UV grid from cached observed and model grids.
-
-    The inputs may be globally reduced MFS Taylor grids or task-local,
-    frequency-resolved MVC grids. Their visibility grids are subtracted, while
-    the observed-data normalization is retained
-    unchanged because it represents the sum of imaging weights rather than a
-    visibility contribution. The model-grid normalization is intentionally
-    ignored: the gridder skips exactly zero model samples, so that auxiliary
-    sum need not equal the observed-data sum even though the model numerator is
-    correct.
-
-    Parameters
-    ----------
-    observed_grid_xds : xarray.Dataset
-        Cached observed-data UV grid.
-    model_grid_xds : xarray.Dataset
-        Predicted-model UV grid for the current cycle.
-    image_data_group_in_observed : str, optional
-        Observed-grid data group registering ``visibility`` and
-        ``visibility_normalization``.
-    image_data_group_in_model : str, optional
-        Model-grid data group registering ``visibility`` and
-        ``visibility_normalization``.
-    grid_kind : str, optional
-        Human-readable grid type used in diagnostics and metadata.
-
-    Returns
-    -------
-    xarray.Dataset
-        A copy of ``model_grid_xds`` whose visibility grid is
-        ``observed - model`` and whose normalization is the cached observed
-        normalization.
-    """
-    import copy
-
-    import numpy as np
-    import xarray as xr
-
-    def _registered_arrays(dataset, label, data_group_name):
-        if not isinstance(dataset, xr.Dataset):
-            raise TypeError(
-                f"{label} must be an xarray.Dataset; received {type(dataset).__name__}."
-            )
-        data_groups = dataset.attrs.get("data_groups", {})
-        if data_group_name not in data_groups:
-            raise KeyError(
-                f"{label} does not contain image data group {data_group_name!r}."
-            )
-        data_group = data_groups[data_group_name]
-        variable_names = {
-            role: data_group.get(role)
-            for role in ("visibility", "visibility_normalization")
-        }
-        missing_roles = [role for role, name in variable_names.items() if name is None]
-        if missing_roles:
-            raise KeyError(
-                f"{label} data group {data_group_name!r} does not register "
-                f"roles {missing_roles}."
-            )
-        missing_variables = [
-            name for name in variable_names.values() if name not in dataset
-        ]
-        if missing_variables:
-            raise KeyError(f"{label} is missing variables {missing_variables}.")
-        return variable_names
-
-    observed_names = _registered_arrays(
-        observed_grid_xds,
-        "observed_grid_xds",
-        image_data_group_in_observed,
-    )
-    model_names = _registered_arrays(
-        model_grid_xds,
-        "model_grid_xds",
-        image_data_group_in_model,
-    )
-
-    observed_grid = observed_grid_xds[observed_names["visibility"]]
-    model_grid = model_grid_xds[model_names["visibility"]]
-    observed_normalization = observed_grid_xds[
-        observed_names["visibility_normalization"]
-    ]
-
-    try:
-        observed_grid, model_grid = xr.align(
-            observed_grid,
-            model_grid,
-            join="exact",
-            copy=False,
-        )
-    except ValueError as exc:
-        raise ValueError(
-            f"Cached observed and predicted-model {grid_kind} grids have "
-            "incompatible "
-            "coordinates."
-        ) from exc
-
-    if observed_grid.dims != model_grid.dims or observed_grid.shape != model_grid.shape:
-        raise ValueError(
-            f"Cached observed and predicted-model {grid_kind} visibility grids "
-            "must have "
-            "identical dimensions and shapes."
-        )
-
-    residual_xds = model_grid_xds.copy(deep=False)
-    residual_xds.attrs = copy.deepcopy(model_grid_xds.attrs)
-    residual_values = np.subtract(
-        observed_grid.values,
-        model_grid.values,
-    )
-    residual_xds[model_names["visibility"]] = xr.DataArray(
-        residual_values,
-        dims=model_grid.dims,
-        coords=model_grid.coords,
-        attrs={
-            **model_grid.attrs,
-            "description": (
-                f"{grid_kind.upper()} residual UV grid formed from cached observed-data "
-                "and reduced predicted-model grids."
-            ),
-        },
-    )
-    residual_xds[model_names["visibility_normalization"]] = observed_normalization.copy(
-        deep=True
-    )
-    residual_xds.attrs["visibility_grid_source"] = "cached_observed_minus_model"
-    return residual_xds
-
-
-def form_mfs_residual_grid_from_cache(
-    observed_grid_xds,
-    model_grid_xds,
-    image_data_group_in_observed="residual",
-    image_data_group_in_model="residual",
-):
-    """Form an MFS Taylor residual grid using the generic cache operation.
-
-    Parameters
-    ----------
-    observed_grid_xds : xarray.Dataset
-        Cached observed-data Taylor UV grid.
-    model_grid_xds : xarray.Dataset
-        Predicted-model Taylor UV grid for the current cycle.
-    image_data_group_in_observed : str, optional
-        Observed-grid data group registering the visibility arrays.
-    image_data_group_in_model : str, optional
-        Model-grid data group registering the visibility arrays.
-
-    Returns
-    -------
-    xarray.Dataset
-        Residual Taylor UV grid formed as observed minus model.
-    """
-    return form_residual_grid_from_cache(
-        observed_grid_xds,
-        model_grid_xds,
-        image_data_group_in_observed=image_data_group_in_observed,
-        image_data_group_in_model=image_data_group_in_model,
-        grid_kind="MFS",
-    )
-
-
 @shares_param_docs
 def residual_update_continuum_single_field(
     ps_xdt,
@@ -2504,6 +2371,7 @@ def residual_update_continuum_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    gridder="anti_alias",
 ):
     """Perform one continuum imaging-cycle update for a single frequency chunk.
 
@@ -2634,11 +2502,24 @@ def residual_update_continuum_single_field(
 
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
 
     fft_backend : str, optional
-        FFT backend used by the gridder normalization (``"pyfftw"`` or
-        ``"scipy"``).
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
 
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
@@ -2722,20 +2603,8 @@ def residual_update_continuum_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -2767,6 +2636,26 @@ def residual_update_continuum_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        the measurement equation of ``simulate_processing_set``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
@@ -2791,8 +2680,8 @@ def residual_update_continuum_single_field(
     import numpy as np
     import pandas as pd
 
-    from astroviper.processing_functions.imaging.residual_cycle_continuum_single_field import (
-        residual_cycle_continuum_single_field,
+    from astroviper.processing_functions.imaging.residual_update.residual_update import (
+        residual_update_grid_continuum_single_field,
     )
     from astroviper.processing_functions.imaging.utils import accumulate_timing
 
@@ -2801,7 +2690,7 @@ def residual_update_continuum_single_field(
 
     timing = {
         "T_prep": 0.0,
-        "T_residual_cycle": 0.0,
+        "T_residual_update": 0.0,
         "task_id": task_id,
     }
 
@@ -2829,6 +2718,7 @@ def residual_update_continuum_single_field(
             make_primary_beam_taylor=make_primary_beam_taylor,
             gridding_kernel_params=gridding_kernel_params,
             input_checked=True,
+            gridder=gridder,
             kernels=kernels,
         )
 
@@ -2871,7 +2761,7 @@ def residual_update_continuum_single_field(
     # -------------------------------------------------------------
     start = time.time()
 
-    img_xds, residual_return_df = residual_cycle_continuum_single_field(
+    img_xds, residual_return_df = residual_update_grid_continuum_single_field(
         ps_xdt,
         img_xds,
         model_uv_xds,
@@ -2891,9 +2781,10 @@ def residual_update_continuum_single_field(
         gridding_kernel_params=gridding_kernel_params,
         kernels=kernels,
         input_checked=True,
+        gridder=gridder,
     )
 
-    timing["T_residual_cycle"] = time.time() - start
+    timing["T_residual_update"] = time.time() - start
     accumulate_timing(timing, residual_return_df)
 
     # MVC channels are exclusively owned by this map task. Normalize and
@@ -2919,10 +2810,10 @@ def residual_update_continuum_single_field(
         mvc_observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
 
     if continuum_mode == "mvc":
-        from astroviper.processing_functions.imaging.fft_normalize_anti_alias_gridder import (
-            ifft_norm_img_xds,
+        from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
+            GridderAntiAlias,
         )
-        from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
             make_gridding_kernel,
         )
 
@@ -2931,7 +2822,7 @@ def residual_update_continuum_single_field(
             gridding_kernel_params, image_params["fft_padding"]
         )
 
-        img_xds = ifft_norm_img_xds(
+        img_xds = GridderAntiAlias.uv_to_image(
             img_xds,
             image_params=image_params,
             image_data_group_in_name="residual",
@@ -2939,11 +2830,12 @@ def residual_update_continuum_single_field(
             image_data_group_out_modified={
                 "sky": "SKY_RESIDUAL_MVC_CUBE",
             },
+            overwrite=True,
             image_data_variables_keep=[],
             processing_function_threads=processing_function_threads,
             fft_backend=fft_backend,
             complex_dtype=(np.complex64 if single_precision_image else np.complex128),
-            gridding_kernel=gridding_kernel,
+            gcf_xds=gridding_kernel,
             kernels=kernels,
         )
 
@@ -2953,7 +2845,7 @@ def residual_update_continuum_single_field(
             )
 
         if is_first_cycle:
-            img_xds = ifft_norm_img_xds(
+            img_xds = GridderAntiAlias.uv_to_image(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name="residual",
@@ -2961,13 +2853,14 @@ def residual_update_continuum_single_field(
                 image_data_group_out_modified={
                     "point_spread_function": "POINT_SPREAD_FUNCTION_MVC_CUBE",
                 },
+                overwrite=True,
                 image_data_variables_keep=[],
                 processing_function_threads=processing_function_threads,
                 fft_backend=fft_backend,
                 complex_dtype=(
                     np.complex64 if single_precision_image else np.complex128
                 ),
-                gridding_kernel=gridding_kernel,
+                gcf_xds=gridding_kernel,
                 kernels=kernels,
             )
 
@@ -3120,6 +3013,7 @@ def make_auto_mask_continuum(
     processing_function_threads=1,
     image_data_group_in_name="residual",
     image_data_group_out_name="residual",
+    fft_backend="scipy",
     *,
     input_checked: bool = False,
 ):
@@ -3147,11 +3041,27 @@ def make_auto_mask_continuum(
         ``threshold_per_cycle`` was the absolute ``threshold``.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     image_data_group_in_name : str, optional
         Data group of the residual. Default ``"residual"``.
     image_data_group_out_name : str, optional
         Data group that gets the mask. Default ``"residual"``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -3165,6 +3075,9 @@ def make_auto_mask_continuum(
         ``"planes_stopped"``, ``(time, 1, polarization)`` bool.
     """
     if not input_checked:
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_fft_backend,
+        )
         from astroviper.processing_functions.imaging.config_check._predicates import (
             check_auto_mask_params,
             check_primary_beam_limit,
@@ -3172,6 +3085,7 @@ def make_auto_mask_continuum(
 
         check_auto_mask_params(auto_mask_params)
         check_primary_beam_limit(primary_beam_limit)
+        check_fft_backend(fft_backend)
 
     import numpy as np
     import xarray as xr
@@ -3234,6 +3148,7 @@ def make_auto_mask_continuum(
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_in_name,
+        fft_backend=fft_backend,
         input_checked=True,
     )
     mask = cube_xds["MASK"].values
@@ -3255,10 +3170,10 @@ def make_auto_mask_continuum(
 def build_continuum_residual_imaging_dict(
     img_xds, image_data_group_in_name, cycle_control_params
 ):
-    """Present Taylor-zero residual statistics as one plane to the controller.
+    """Present Taylor-zero residual statistics as one plane to cycle control.
 
     Continuum Högbom updates only Taylor term zero. Its fitted sidelobe has
-    dimensions (time, polarization), whereas the shared controller expects
+    dimensions (time, polarization), whereas shared cycle control expects
     (time, frequency, polarization). Build a temporary view with one frequency
     plane, broadcasting masks and sidelobes by dimension name. Peaks are
     measured on finite pixels of the support every model update cleans
@@ -3279,9 +3194,9 @@ def build_continuum_residual_imaging_dict(
 
     Returns
     -------
-    astroviper.processing_functions.imaging.utils.ImagingDict
-        One synthetic frequency plane of residual statistics for the shared
-        iteration controller.
+    dict
+        One synthetic frequency plane of residual statistics for shared
+        cycle control.
     """
     import numpy as np
     import xarray as xr
@@ -3291,7 +3206,7 @@ def build_continuum_residual_imaging_dict(
     )
     from astroviper.processing_functions.imaging.utils import (
         ITERATION_HISTORY_FIELDS,
-        ImagingDict,
+        add_to_imaging_dict,
         validate_entropy_params,
     )
 
@@ -3346,7 +3261,7 @@ def build_continuum_residual_imaging_dict(
         max_snr=entropy_max_snr,
     )
     residual_statistics = imgstats.cube_residual_statistics(residual.values, support)
-    statistics = ImagingDict()
+    statistics = {}
     for tt in range(residual.sizes["time"]):
         for pp in range(residual.sizes["polarization"]):
             finite = np.isfinite(absolute[tt, pp])
@@ -3368,7 +3283,8 @@ def build_continuum_residual_imaging_dict(
             if cycle_control_params.get("record_iteration_history", False):
                 for field in ITERATION_HISTORY_FIELDS:
                     fields[field] = np.empty(0)
-            statistics.add(
+            add_to_imaging_dict(
+                statistics,
                 fields,
                 time=tt,
                 chan=0,
@@ -3526,7 +3442,7 @@ def check_continuum_model_controls(controls, residual):
 
 
 # -----------------------------------------------------------------------------
-# Model-update backends and dispatch
+# Model-update backends
 # -----------------------------------------------------------------------------
 
 
@@ -3538,6 +3454,7 @@ def _model_update_native_mtmfs(
     max_sidelobe_name,
     image_data_group_in_name,
     image_data_group_out_name,
+    processing_function_threads=1,
     *,
     input_checked=False,
 ):
@@ -3565,14 +3482,14 @@ def _model_update_native_mtmfs(
     from astroviper.processing_functions.image_analysis import (
         image_statistics as imgstats,
     )
-    from astroviper.processing_functions.imaging.deconvolution import (
+    from astroviper.processing_functions.imaging.model_update.deconvolve import (
         _divergence_factors,
     )
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
     from astroviper.processing_functions.imaging.utils import (
         ITERATION_HISTORY_FIELDS,
-        ImagingDict,
         StopCode,
+        add_to_imaging_dict,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_CONTINUE,
@@ -3670,7 +3587,7 @@ def _model_update_native_mtmfs(
         if "SKY_MODEL" in img_xds
         else np.zeros_like(residual)
     )
-    imaging_dict = ImagingDict()
+    imaging_dict = {}
     start = time.time()
     for tt in range(ntime):
         for pp in range(npol):
@@ -3734,6 +3651,7 @@ def _model_update_native_mtmfs(
                 mask_threshold=deconvolve_params.get("mask_threshold", 0.9),
                 **divergence,
                 record_iteration_history=record_iteration_history,
+                processing_function_threads=processing_function_threads,
             )
             if not native_layout:
                 residual_view[...] = residual_work
@@ -3781,7 +3699,7 @@ def _model_update_native_mtmfs(
                 fields["iteration_model_flux"] = start_model_flux + np.cumsum(
                     fields["iteration_component_flux"]
                 )
-            imaging_dict.add(fields, time=tt, pol=pp, chan=0)
+            add_to_imaging_dict(imaging_dict, fields, time=tt, pol=pp, chan=0)
 
     img_xds["SKY_MODEL"] = residual_da.copy(data=model)
     img_xds.attrs.setdefault("data_groups", {})[image_data_group_out_name] = {
@@ -3791,522 +3709,6 @@ def _model_update_native_mtmfs(
     return imaging_dict, pd.DataFrame(
         {"T_mtmfs": [elapsed], "T_model_update_cycle": [elapsed]}
     )
-
-
-@shares_param_docs
-def model_update_mtmfs_single_field(
-    img_xds,
-    deconvolver,
-    deconvolve_params,
-    is_first_cycle=True,
-    processing_function_threads=1,
-    image_data_group_in_name="residual",
-    image_data_group_out_name="model",
-    write_back_deconvolver_residual=False,
-    *,
-    kernels: str | dict | None = None,
-    input_checked: bool = False,
-    product_config=None,
-    hessian_cache=None,
-):
-    """Perform one continuum model update.
-
-    Dispatch the continuum model update to native MT-MFS or to the cube
-    deconvolvers (Högbom or Asp). Native MT-MFS receives each complete Taylor
-    stack directly as ``(n_taylor_terms, l, m)``. Högbom and Asp temporarily
-    project Taylor term zero onto a single-frequency cube representation.
-
-    The procedure is
-
-    continuum image dataset
-        │
-        ├── select residual Taylor term 0
-        ├── select PSF Taylor order 0
-        ├── select model Taylor term 0
-        │
-        ▼
-    construct temporary one-channel cube dataset
-    (time, frequency=1, polarization, l, m)
-        │
-        ▼
-    call existing cube model-update implementation
-        │
-        ├── construct the deconvolution mask (if required)
-        ├── determine CLEAN components
-        ├── update the temporary cube model
-        └── return deconvolution statistics
-        │
-        ▼
-    copy the updated model back into
-    SKY_MODEL[taylor_term=0]
-
-    Only the zeroth Taylor coefficient is modified during the model update.
-    Higher-order model terms remain unchanged; subsequent residual updates
-    recalculate the residual Taylor terms.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        Globally reduced continuum image dataset. The residual and model images
-        are expected to use the ``taylor_term`` dimension, while the point-spread
-        function uses ``psf_taylor_order``. The components are added to its
-        ``SKY_MODEL`` in place, as in the cube, or to zeros when it has none.
-
-    deconvolver : str
-        Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
-        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
-        for two to four terms. ``"asp"``
-        (C++, adaptive scale pixel) cleans Taylor term zero only and needs
-        ``image_params["n_taylor_terms"] = 1``. In MVC its significance test
-        (``asp_scale_significance``) needs a ``clean_mask`` or an automatic mask
-        that leaves more pixels of the primary-beam support outside it than the
-        image has outside that support: Asp takes the noise from the median
-        absolute deviation of the pixels outside its mask, and MVC sets the
-        residual to 0 outside the support. Without either that noise is 0, or
-        after the residual-shaped components that of their sidelobes there (a
-        warning is logged). ``"mtmfs"`` (C++, multi-term multi-frequency
-        synthesis) cleans the Taylor terms together and needs
-        ``image_params["n_taylor_terms"]`` from 2 to 4. Other values are
-        refused before anything is written, without substituting another algorithm
-        or Taylor order.
-
-    deconvolve_params : dict
-        Model-update control parameters. These typically include entries such as
-        ``max_iter``, ``max_iter_per_cycle_updated``, ``threshold_per_cycle``,
-        ``gain``, ``scales``, ``small_scale_bias``, and ``mask_threshold``.
-        The per-cycle limits and thresholds accept scalars or per-plane arrays,
-        using the same keys as the cube deconvolver. Without them the limit is
-        ``min(max_iter_per_cycle, max_iter)`` (a negative
-        ``max_iter_per_cycle`` means no cap) and ``threshold_per_cycle`` is
-        ``threshold``, as in the cube deconvolver. ``max_iter_divergence``
-        (default 1, ``-1`` turns the test off) sets the divergence test of
-        the model update, made on the Taylor-zero residual. With
-        ``"mtmfs"`` a plane stops when its RMS has been above ``(1 + gain)``
-        times the lowest RMS of the model update for that many iterations
-        in a row (the limit of Asp), or at once when its peak exceeds
-        ``(1 + gain)`` times the peak at the start of the model update;
-        ``"hogbom"`` and ``"asp"`` take the limits of their cube kernels
-        (Hogbom: RMS ``1 + gain / 10``, peak ``1 + gain``; Asp: RMS
-        ``1 + gain``, no peak limit). ``gain`` (``0 < gain <= 1``) and
-        ``max_iter_divergence`` are checked as in the cube deconvolver.
-        Every deconvolver places its component centres on pixels where the
-        primary beam is at least ``primary_beam_limit`` (default 0) times its
-        peak and not 0 (Asp components reach past them, Gaussians with
-        ``asp_min_mask_coverage`` of their flux on them). When a clean mask is
-        present, its intersection with that PB support is used; the stop
-        test measures the same pixels. With ``"asp"`` the keys of
-        :func:`~astroviper.processing_functions.imaging.deconvolution.asp_clean`
-        (``asp_largest_scale``, ``asp_residual_components``,
-        ``asp_scale_significance`` and the others) reach the Asp kernel
-        unchanged.
-
-    is_first_cycle : bool, optional
-        Indicates whether this is the first model update.
-
-    processing_function_threads : int, optional
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
-
-    image_data_group_in_name : str, optional
-        Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
-        ``"mask"``) roles name the input data variables.  Datasets without
-        data groups fall back to the conventional ``"SKY"`` variable.
-
-    image_data_group_out_name : str, optional
-        Name of the output model data group.
-
-    write_back_deconvolver_residual : bool, optional
-        If ``True``, Högbom and Asp copy their updated residual back into
-        Taylor term zero of the residual, the only term they update. Where
-        they work on a view of that term, they have updated it in place
-        already, and the copy changes nothing. Native MT-MFS always updates
-        the residual in place.
-    kernels : str, dict or None, optional
-        Implementations of the compute kernels: the DFT prediction (``dft``),
-        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
-        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
-        (``grid``) and the imaging-weight gridder (``weights``). It does not
-        choose the gridding convolution kernel (the table that ``grid``
-        convolves with). ``None`` (default) calls the reference kernels, as
-        without this parameter. A string selects implementations: an optional
-        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
-        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
-        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
-        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
-        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
-        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
-        calls they take; a call they decline (a float32 ``weight`` or a strided
-        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
-        the reference as given, on ``processing_function_threads`` threads.
-        ``grid=ref1`` is the reference gridder at one thread, whose grids do
-        not change from run to run. A dict holds the string under ``"selection"``
-        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
-        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
-        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
-        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
-        in the free device memory runs on the CPU) and ``"trace"`` (a directory
-        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
-
-    input_checked : bool, optional
-        Skip configuration checks already performed by the calling layer.
-        Runtime checks on newly created data always remain active. For graph nodes
-        using an input_params dictionary, its input_checked entry also carries this
-        flag. Set it only for an unchanged configuration in the same imaging mode.
-
-    product_config : mapping or None, optional
-        Full validated workflow configuration for runtime product/basis checks.
-        The supplied deconvolver and current deconvolution controls take precedence.
-    hessian_cache : mutable mapping or None, optional
-        Workflow-owned mutable cache for content-verified PSF/Hessian diagnostics.
-        Reuse requires matching PSF contents, coordinates, precision, Taylor basis,
-        geometry, scales, scale bias, and cell sampling. Changing-product checks
-        always run. None disables reuse; input_checked does not control this cache.
-
-    Returns
-    -------
-    deconvolve_dict : ImagingDict
-        Per-plane deconvolution statistics returned by the selected backend.
-
-    return_df : pandas.DataFrame
-        Timing information for the continuum model update.
-
-    Notes
-    -----
-    Native MT-MFS updates the selected residual Taylor stacks in ``img_xds``
-    in place. Their spatial planes are contiguous while the binding explicitly
-    honors the Taylor-term stride introduced by the polarization axis, so no
-    residual copy or reshape is made.
-    """
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_model_update,
-        )
-
-        check_model_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
-
-    import copy
-    import time
-
-    import numpy as np
-    import pandas as pd
-    import xarray as xr
-
-    from astroviper.processing_functions.imaging.config_check._common import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-        check_model_products,
-    )
-    from astroviper.utils.data_group_tools import (
-        create_data_groups_in_and_out,
-        modify_data_groups_xds,
-    )
-
-    max_sidelobe_name = "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
-
-    if max_sidelobe_name not in img_xds:
-        raise KeyError(
-            f"{max_sidelobe_name} is required before running the "
-            "continuum model update. It must be created by "
-            "point_spread_function_gaussian_fit_continuum() during "
-            "the first append node and restored from static_xds during "
-            "later append nodes."
-        )
-
-    product_diagnostics = check_model_products(
-        img_xds,
-        {
-            **({} if product_config is None else product_config),
-            "deconvolver": deconvolver,
-            "cycle_control_params": deconvolve_params,
-        },
-        mode=CONTINUUM_SINGLE_FIELD,
-        image_data_group_in_name=image_data_group_in_name,
-        image_data_group_out_name=image_data_group_out_name,
-        hessian_cache=hessian_cache,
-    )
-    img_xds.attrs.setdefault("input_validation", {})["model_products"] = (
-        product_diagnostics
-    )
-
-    residual_data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
-    residual_name = residual_data_group.get("sky", "SKY_RESIDUAL")
-    psf_name = residual_data_group.get("point_spread_function", "POINT_SPREAD_FUNCTION")
-    residual = img_xds[residual_name]
-
-    # make a cube-compatible copy of the per-plane controls
-    cube_deconvolve_params = copy.deepcopy(deconvolve_params)
-
-    for parameter_name in (
-        "max_iter_per_cycle_updated",
-        "threshold_per_cycle",
-    ):
-        parameter_value = cube_deconvolve_params.get(parameter_name)
-
-        if parameter_value is None or np.ndim(parameter_value) == 0:
-            continue
-
-        parameter_array = np.asarray(parameter_value)
-
-        # Limits already have validated (time, 1, polarization) shape. Only
-        # prepare contiguous storage for the cube/native backend adapters.
-        cube_deconvolve_params[parameter_name] = np.ascontiguousarray(
-            parameter_array[:, 0:1, :]
-        )
-
-    start = time.time()
-
-    data_groups = img_xds.attrs.setdefault(
-        "data_groups",
-        {},
-    )
-
-    residual_data_group = data_groups.setdefault(
-        image_data_group_in_name,
-        {},
-    )
-
-    residual_data_group["max_sidelobe_point_spread_function"] = max_sidelobe_name
-
-    if deconvolver == "mtmfs":
-        return _model_update_native_mtmfs(
-            img_xds,
-            cube_deconvolve_params,
-            residual_name,
-            psf_name,
-            max_sidelobe_name,
-            image_data_group_in_name,
-            image_data_group_out_name,
-            input_checked=True,
-        )
-
-    # Högbom and Asp share this path; only the labels below name the backend.
-    backend_label = "Asp" if deconvolver == "asp" else "Högbom"
-
-    # ------------------------------------------------------------------
-    # Build a temporary cube-like image dataset.
-    #
-    # The existing Högbom and Asp backends expect
-    #
-    #     time x frequency x polarization x l x m
-    #
-    # whereas the continuum products use Taylor dimensions.
-    # ------------------------------------------------------------------
-
-    frequency_coord = _continuum_frequency_coord(img_xds)
-
-    hogbom_xds = xr.Dataset(attrs=copy.deepcopy(img_xds.attrs))
-
-    # Preserve coordinates that do not depend on a Taylor-order dimension.
-    for coord_name, coord in img_xds.coords.items():
-        if (
-            "taylor_term" not in coord.dims
-            and "psf_taylor_order" not in coord.dims
-            and coord_name != "frequency"
-        ):
-            hogbom_xds = hogbom_xds.assign_coords({coord_name: coord.copy(deep=False)})
-
-    hogbom_xds = hogbom_xds.assign_coords(frequency=("frequency", frequency_coord))
-
-    # Copy Taylor-dependent variables into the temporary cube layout.
-    max_sidelobe_name = "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
-
-    for variable_name, data_array in img_xds.data_vars.items():
-        if variable_name == max_sidelobe_name:
-            if data_array.dims == ("time", "polarization"):
-                hogbom_xds[variable_name] = xr.DataArray(
-                    data_array.values[:, np.newaxis, :],
-                    dims=(
-                        "time",
-                        "frequency",
-                        "polarization",
-                    ),
-                    coords={
-                        "time": data_array.coords["time"],
-                        "frequency": frequency_coord,
-                        "polarization": data_array.coords["polarization"],
-                    },
-                    attrs=data_array.attrs.copy(),
-                )
-
-            elif "psf_taylor_order" in data_array.dims:
-                hogbom_xds[variable_name] = _continuum_plane_to_frequency(
-                    img_xds, data_array, "psf_taylor_order"
-                )
-
-            elif "frequency" in data_array.dims:
-                hogbom_xds[variable_name] = data_array.isel(
-                    frequency=slice(0, 1)
-                ).assign_coords(frequency=frequency_coord)
-
-            else:
-                raise ValueError(
-                    f"{variable_name} has unsupported dimensions {data_array.dims}."
-                )
-
-        elif "taylor_term" in data_array.dims:
-            hogbom_xds[variable_name] = _continuum_plane_to_frequency(
-                img_xds, data_array, "taylor_term"
-            )
-
-        elif "psf_taylor_order" in data_array.dims:
-            hogbom_xds[variable_name] = _continuum_plane_to_frequency(
-                img_xds, data_array, "psf_taylor_order"
-            )
-
-        elif "frequency" in data_array.dims:
-            # Primary beam and similar products may retain a frequency
-            # dimension. Högbom only needs one plane here.
-            if data_array.sizes["frequency"] == 1:
-                hogbom_xds[variable_name] = data_array.assign_coords(
-                    frequency=frequency_coord
-                )
-            else:
-                hogbom_xds[variable_name] = data_array.isel(
-                    frequency=0, drop=False
-                ).assign_coords(frequency=frequency_coord)
-
-        else:
-            hogbom_xds[variable_name] = data_array.copy(deep=False)
-
-    # The components are added to Taylor term zero of the model in place, as
-    # in the cube, or to zeros when there is no model; it is copied back below.
-    if "SKY_MODEL" not in hogbom_xds:
-        hogbom_xds["SKY_MODEL"] = xr.zeros_like(hogbom_xds["SKY_RESIDUAL"])
-
-    # Clean the support of the stop test, as the C-contiguous bool mask
-    # Högbom's C++ binding requires.
-    support = _continuum_clean_support(
-        img_xds,
-        image_data_group_in_name,
-        residual.isel(taylor_term=0, drop=True),
-        cube_deconvolve_params,
-    )
-    if support is not None:
-        hogbom_data_group = hogbom_xds.attrs["data_groups"][image_data_group_in_name]
-        hogbom_mask_name = hogbom_data_group.setdefault("mask", "MASK")
-        hogbom_xds[hogbom_mask_name] = (
-            ("time", "frequency", "polarization", "l", "m"),
-            support[:, np.newaxis],
-        )
-
-    # Register the temporary model through the data-group interface expected by
-    # deconvolve() and starting_statistics().
-    _, hogbom_model_group = create_data_groups_in_and_out(
-        hogbom_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified={"sky": "SKY_MODEL"},
-        overwrite=True,
-    )
-    modify_data_groups_xds(
-        hogbom_xds,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out=hogbom_model_group,
-        description=f"Temporary single-plane {backend_label} continuum model.",
-    )
-    model_name = hogbom_model_group["sky"]
-
-    T_make_hogbom_view = time.time() - start
-
-    # Högbom and Asp operate on real arrays and support both image precisions.
-    # Match the residual precision throughout and avoid copying arrays already
-    # in the required real dtype.
-    float_dtype = hogbom_xds[residual_name].real.dtype
-    hogbom_xds[residual_name] = hogbom_xds[residual_name].real.astype(
-        float_dtype, copy=False
-    )
-    psf = hogbom_xds[psf_name].real
-    hogbom_xds[psf_name] = psf.copy(
-        data=np.ascontiguousarray(psf.values, dtype=float_dtype)
-    )
-    hogbom_xds[model_name] = hogbom_xds[model_name].real.astype(float_dtype, copy=False)
-
-    # ------------------------------------------------------------------
-    # Run the existing single-frequency cube model-update backend
-    # (Högbom or Asp).
-    # ------------------------------------------------------------------
-    start = time.time()
-
-    from astroviper.processing_functions.imaging.model_update import (
-        model_update_cube_single_field,
-    )
-
-    deconvolve_dict, hogbom_return_df = model_update_cube_single_field(
-        hogbom_xds,
-        deconvolver,
-        cube_deconvolve_params,
-        model_exists=not is_first_cycle,
-        processing_function_threads=processing_function_threads,
-        image_data_group_in_name=image_data_group_in_name,
-        image_data_group_out_name=image_data_group_out_name,
-        kernels=kernels,
-        input_checked=True,
-    )
-
-    T_hogbom = time.time() - start
-
-    # ------------------------------------------------------------------
-    # Copy the cube model back into Taylor term zero.
-    # ------------------------------------------------------------------
-    start = time.time()
-
-    if "SKY_MODEL" not in hogbom_xds:
-        raise RuntimeError(
-            f"The {backend_label} model-update backend did not produce SKY_MODEL."
-        )
-
-    model_zero = hogbom_xds["SKY_MODEL"].isel(
-        frequency=0,
-        drop=True,
-    )
-
-    if "SKY_MODEL" not in img_xds:
-        # Create all model Taylor terms, initialized to zero.
-        img_xds["SKY_MODEL"] = xr.zeros_like(residual)
-
-    # Use positional assignment because the Taylor coordinate need not
-    # literally contain the value zero.
-    img_xds["SKY_MODEL"].data[:, 0, ...] = model_zero.data
-    if write_back_deconvolver_residual:
-        img_xds[residual_name].data[:, 0, ...] = (
-            hogbom_xds[residual_name].isel(frequency=0, drop=True).data
-        )
-
-    _, continuum_model_group = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified={"sky": "SKY_MODEL"},
-        overwrite=True,
-    )
-    modify_data_groups_xds(
-        img_xds,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out=continuum_model_group,
-        description=f"Continuum model updated by {backend_label} CLEAN.",
-    )
-
-    T_copy_model = time.time() - start
-
-    return_df = pd.DataFrame(
-        {
-            "T_make_hogbom_view": [T_make_hogbom_view],
-            "T_hogbom": [T_hogbom],
-            "T_copy_model": [T_copy_model],
-            "T_model_update_cycle": [T_make_hogbom_view + T_hogbom + T_copy_model],
-        }
-    )
-
-    if hogbom_return_df is not None:
-        hogbom_return_df = hogbom_return_df.reset_index(drop=True)
-        return_df = pd.concat(
-            [return_df, hogbom_return_df],
-            axis=1,
-        )
-
-    return deconvolve_dict, return_df
 
 
 def accumulate_continuum_model(
@@ -4425,7 +3827,7 @@ def accumulate_continuum_model(
 
 
 ###############################################################################
-# Restoration and primary-beam correction
+# Restoration
 ###############################################################################
 
 
@@ -4448,7 +3850,7 @@ def _mtmfs_principal_residual_for_restoration(residual_da, psf_da):
     """
     import numpy as np
 
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
 
     residual_dims = ("time", "taylor_term", "polarization", "l", "m")
     psf_dims = ("time", "psf_taylor_order", "polarization", "l", "m")
@@ -4499,162 +3901,6 @@ def _mtmfs_principal_residual_for_restoration(residual_da, psf_da):
     return principal.transpose(*residual_da.dims)
 
 
-def _restored_spectral_products(
-    restored_da,
-    restoration_residual_da,
-    *,
-    flat_noise_restored_zero_da=None,
-    flat_noise_residual_zero_da=None,
-):
-    """Derive CASA-style alpha, alpha error, and beta image products.
-
-    Product values use flat-sky restored Taylor coefficients and their
-    corresponding corrected residuals when those are supplied. Their validity
-    mask instead uses the flat-noise Taylor-zero restored image and the
-    flat-noise principal Taylor-zero residual, avoiding amplification of edge
-    noise by primary-beam division. Each time/polarization plane is selected
-    independently using the absolute signal and residual, so negative Q, U,
-    or V emission is treated symmetrically with positive emission. For MT-MFS
-    the residuals are principal-solution residuals, not the stored Taylor
-    right-hand sides. Invalid pixels are represented by NaN because xarray
-    does not attach CASA lattice masks.
-
-    The optional flat-noise inputs are zeroth-order four-dimensional arrays.
-    Omitting them preserves the helper's standalone behavior by using the
-    zeroth-order planes of ``restored_da`` and ``restoration_residual_da``.
-
-    ``ALPHA_ERROR`` uses CASA's residual-based diagnostic,
-
-    ``sqrt(R1**2 + alpha**2 * R0**2) / abs(I0)``.
-
-    It is a pixel-residual measure, not a statistically calibrated one-sigma
-    uncertainty. This algebraic form remains finite when ``I1`` and therefore
-    ``alpha`` are zero.
-    """
-    import numpy as np
-    import xarray as xr
-
-    if restored_da.sizes.get("taylor_term", 0) < 2:
-        return {}
-
-    spatial_dims = tuple(dim for dim in ("l", "m") if dim in restored_da.dims)
-    restored_zero = restored_da.isel(taylor_term=0, drop=True)
-    restored_one = restored_da.isel(taylor_term=1, drop=True)
-    residual_zero = restoration_residual_da.isel(taylor_term=0, drop=True)
-    residual_one = restoration_residual_da.isel(taylor_term=1, drop=True)
-    if flat_noise_restored_zero_da is None:
-        flat_noise_restored_zero_da = restored_zero
-    if flat_noise_residual_zero_da is None:
-        flat_noise_residual_zero_da = residual_zero
-    spectral_threshold = (
-        abs(flat_noise_residual_zero_da).max(dim=spatial_dims, skipna=True) / 10.0
-    )
-    valid = (
-        np.isfinite(restored_zero)
-        & np.isfinite(restored_one)
-        & np.isfinite(flat_noise_restored_zero_da)
-        & (abs(flat_noise_restored_zero_da) > spectral_threshold)
-        & (restored_zero != 0.0)
-    )
-
-    with np.errstate(divide="ignore", invalid="ignore"):
-        alpha = xr.where(valid, restored_one / restored_zero, np.nan)
-        alpha_error = np.sqrt(residual_one**2 + (alpha * residual_zero) ** 2) / abs(
-            restored_zero
-        )
-    alpha_error = xr.where(valid & np.isfinite(alpha_error), alpha_error, np.nan)
-
-    alpha = alpha.astype(restored_da.dtype, copy=False)
-    alpha_error = alpha_error.astype(restored_da.dtype, copy=False)
-    alpha.attrs = {
-        "type": "spectral_index",
-        "units": "dimensionless",
-        "description": "Spectral index alpha derived from restored tt1 / tt0.",
-        "spectral_product_threshold": (
-            "abs(flat-noise tt0) > peak abs flat-noise principal tt0 residual / 10"
-        ),
-    }
-    alpha_error.attrs = {
-        "type": "spectral_index_error",
-        "units": "dimensionless",
-        "description": (
-            "CASA-style residual-based spectral-index diagnostic; not a "
-            "calibrated one-sigma uncertainty."
-        ),
-        "spectral_product_threshold": (
-            "abs(flat-noise tt0) > peak abs flat-noise principal tt0 residual / 10"
-        ),
-    }
-    products = {"ALPHA": alpha, "ALPHA_ERROR": alpha_error}
-
-    if restored_da.sizes["taylor_term"] >= 3:
-        restored_two = restored_da.isel(taylor_term=2, drop=True)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            beta = restored_two / restored_zero - 0.5 * alpha * (alpha - 1.0)
-        beta = xr.where(valid & np.isfinite(restored_two), beta, np.nan).astype(
-            restored_da.dtype, copy=False
-        )
-        beta.attrs = {
-            "type": "spectral_curvature",
-            "units": "dimensionless",
-            "description": "Spectral curvature beta derived from restored Taylor terms.",
-            "spectral_product_threshold": (
-                "abs(flat-noise tt0) > peak abs flat-noise principal tt0 residual / 10"
-            ),
-        }
-        products["BETA"] = beta
-
-    return products
-
-
-def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
-    """Resolve and cross-check the continuum convention used for restoration."""
-    metadata_modes = {
-        "residual variable": residual_da.attrs.get("continuum_mode"),
-        "image dataset": img_xds.attrs.get("continuum_mode"),
-        "continuum_imaging metadata": img_xds.attrs.get("continuum_imaging", {}).get(
-            "continuum_mode"
-        ),
-    }
-    metadata_modes = {
-        source: mode for source, mode in metadata_modes.items() if mode is not None
-    }
-
-    allowed_modes = {"mfs", "mvc"}
-    for source, mode in metadata_modes.items():
-        if mode not in allowed_modes:
-            raise ValueError(
-                f"Invalid continuum_mode {mode!r} in {source}; expected 'mfs' or 'mvc'."
-            )
-
-    distinct_metadata_modes = set(metadata_modes.values())
-    if len(distinct_metadata_modes) > 1:
-        details = ", ".join(
-            f"{source}={mode!r}" for source, mode in metadata_modes.items()
-        )
-        raise ValueError(f"Conflicting continuum_mode metadata: {details}.")
-
-    metadata_mode = next(iter(distinct_metadata_modes), None)
-    if continuum_mode is None:
-        if metadata_mode is None:
-            raise ValueError(
-                "continuum_mode is required because the residual and image "
-                "dataset contain no continuum-mode metadata."
-            )
-        return metadata_mode
-
-    if continuum_mode not in allowed_modes:
-        raise ValueError(
-            f"continuum_mode must be 'mfs' or 'mvc'; received {continuum_mode!r}."
-        )
-    if metadata_mode is not None and continuum_mode != metadata_mode:
-        raise ValueError(
-            f"Explicit continuum_mode {continuum_mode!r} conflicts with image "
-            f"metadata {metadata_mode!r}."
-        )
-    return continuum_mode
-
-
 def install_continuum_model(img_xds, model_xds):
     """Install an independent accumulated model in a continuum image.
 
@@ -4676,547 +3922,3 @@ def install_continuum_model(img_xds, model_xds):
         description="Accumulated continuum model installed in the final image.",
     )
     return img_xds
-
-
-@shares_param_docs
-def restore_continuum_image(
-    img_xds,
-    image_data_group_in_residual_name="residual",
-    image_data_group_in_model_name="model",
-    image_data_group_out_restore_name="restored",
-    processing_function_threads=1,
-    primary_beam_limit=0.2,
-    primary_beam_key="primary_beam",
-    deconvolver="hogbom",
-    restoration_output="apparent",
-    restoring_beam=None,
-    continuum_mode=None,
-    input_checked=False,
-):
-    """Restore the continuum image.
-
-    Taylor planes are passed directly to the same array-level restoration core
-    used by cube imaging. No temporary frequency cube is constructed. The
-    caller may request the apparent restored stack, the intrinsic
-    primary-beam-corrected stack, or both. These are stored as
-    ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``, respectively.
-
-    Every Taylor coefficient is restored independently with the same fitted
-    clean beam. MFS first divides the apparent model and residual Taylor
-    polynomials by ``PRIMARY_BEAM_TAYLOR``; MVC retains its common-primary-beam
-    correction. Spectral-product values use the primary-beam-corrected Taylor
-    stack whenever it is calculated, because that stack represents the
-    inferred on-sky emission; their validity mask remains in the flat-noise
-    convention so primary-beam-amplified edge noise cannot set its threshold.
-    Invalid pixels are represented by NaN rather than a CASA lattice mask.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        Continuum image dataset containing the residual image, sky model,
-        point-spread function, and fitted restoring-beam parameters.
-
-    image_data_group_in_residual_name : str, optional
-        Name of the residual image data group.
-
-    image_data_group_in_model_name : str, optional
-        Name of the sky-model data group.
-
-    image_data_group_out_restore_name : str, optional
-        Name under which the restored image is registered.
-
-    processing_function_threads : int, optional
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
-
-    primary_beam_limit : float, optional
-        Primary-beam cutoff below which the corrected image is blanked.
-
-    primary_beam_key : str, optional
-        Role key of the primary beam in the residual data group.
-
-    deconvolver : {"hogbom", "asp", "mtmfs"}, optional
-        Deconvolver that produced the model. MT-MFS restoration applies the
-        Taylor Hessian's principal solution to a private copy of every residual
-        Taylor term before restoration. The stored residual remains unchanged.
-
-    restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "apparent"
-        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
-        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
-        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
-        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
-        Cube corrects the model and residual by the channel power primary beam
-        before convolution. MFS divides their Taylor polynomials; MVC divides
-        by its common power primary beam. Corrected pixels below
-        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
-        selector only when ``restore=True``.
-
-    restoring_beam : list of float, optional
-        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
-        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
-        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
-        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
-        target beam, and the residual with the Gaussian that takes the plane's
-        PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
-        refused (``primary_beam_limit``; in cube imaging that of
-        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
-        the target, the float32 rounding of the residual divided by the primary
-        beam, large near its nulls, would spread over the corrected image. The
-        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
-        ``tclean``'s ``restoringbeam='common'``, see
-        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
-
-    continuum_mode : {"mfs", "mvc"} or None, optional
-        Continuum construction convention. When omitted, infer it from the
-        residual or image metadata. An explicit value must agree with any
-        stored metadata. MFS corrects the Taylor polynomial as a whole; MVC
-        divides each coefficient by its already-constructed common primary
-        beam.
-
-    input_checked : bool, optional
-        Skip configuration checks already performed by the calling layer.
-        Runtime checks on newly created data always remain active. For graph nodes
-        using an input_params dictionary, its input_checked entry also carries this
-        flag. Set it only for an unchanged configuration in the same imaging mode.
-
-    Returns
-    -------
-    img_xds : xarray.Dataset
-        Continuum dataset with the requested restored Taylor product or
-        products. For at least two Taylor terms it also contains ``ALPHA`` and
-        ``ALPHA_ERROR``; for at least three terms it additionally contains
-        ``BETA``. It also holds ``BEAM_FIT_PARAMS_SKY_RESTORED`` (role
-        ``beam_fit_params_sky``), the beam the restore applied: the target, or
-        without one the Taylor-zero PSF beam of the first polarization
-        (Stokes I), in every polarization. Without a target a plane without a
-        fit holds the beam ``tclean`` gives it, the first beam of largest area
-        of the planes with a fit, or a circle of 1e-6 arcsec when no plane has
-        one.
-
-    timing_df : pandas.DataFrame
-        Timing information returned by the shared restoration core.
-
-    Notes
-    -----
-    Primary-beam correction is not a post-restoration division: the apparent
-    model and residual coefficients are corrected before clean-beam
-    convolution. When corrected Taylor images are available, ``ALPHA`` and
-    ``BETA`` are therefore formed from those images, and ``ALPHA_ERROR`` uses
-    the corresponding corrected residual coefficients. ``ALPHA_ERROR`` is a
-    CASA-style pixel-residual diagnostic, not a statistically calibrated
-    one-sigma uncertainty. Validity is determined per time/polarization plane
-    from the absolute flat-noise Taylor-zero image and one tenth of the peak
-    absolute flat-noise principal Taylor-zero residual.
-
-    With ``restoring_beam`` every Taylor term takes the Taylor-zero correction
-    of its residual, as CASA restores every term with the Taylor-zero beam. For
-    MFS with primary-beam correction it acts on the Taylor-divided residual
-    terms, zero outside the cutoff, after the division,
-    ``TaylorDivide(M) * B_T + TaylorDivide(R) * K``: the residual is divided
-    before it is convolved, as the model is. ``ALPHA_ERROR`` and the validity
-    threshold keep the unconvolved residuals, as CASA's ``calculateAlphaBeta``
-    does."""
-
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_driver_workflow,
-        )
-        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-            check_deconvolver,
-        )
-
-        check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
-        check_driver_workflow(
-            {**locals(), "restore": True}, mode=CONTINUUM_SINGLE_FIELD
-        )
-        if restoring_beam is not None:
-            from astroviper.processing_functions.imaging.config_check._predicates import (
-                check_restoring_beam_within_image,
-            )
-
-            check_restoring_beam_within_image(
-                restoring_beam,
-                [img_xds.sizes["l"], img_xds.sizes["m"]],
-                [
-                    img_xds.l.values[1] - img_xds.l.values[0],
-                    img_xds.m.values[1] - img_xds.m.values[0],
-                ],
-            )
-
-    import numpy as np
-    import pandas as pd
-
-    from astroviper.processing_functions.imaging.restore import (
-        NO_FIT_BEAM,
-        _divide_taylor_polynomials,
-        _restore_image_arrays,
-        _restored_beam_variable,
-        fill_planes_without_fit,
-        resolve_restoration_product,
-    )
-    from astroviper.utils.data_group_tools import (
-        create_data_groups_in_and_out,
-        modify_data_groups_xds,
-    )
-
-    # ------------------------------------------------------------------
-    # Resolve the residual and model variables using the shared role contract.
-    # Taylor-axis checks and cube-view construction remain local to continuum.
-    # ------------------------------------------------------------------
-    residual_name = resolve_restoration_product(
-        img_xds, image_data_group_in_residual_name, "sky"
-    )
-    model_name = resolve_restoration_product(
-        img_xds, image_data_group_in_model_name, "sky"
-    )
-
-    residual_da = img_xds[residual_name]
-    model_da = img_xds[model_name]
-
-    for variable_name, data_array in (
-        (residual_name, residual_da),
-        (model_name, model_da),
-    ):
-        if "taylor_term" not in data_array.dims:
-            raise ValueError(
-                f"{variable_name!r} must contain a 'taylor_term' "
-                f"dimension. Found {data_array.dims}."
-            )
-
-        if data_array.sizes["taylor_term"] < 1:
-            raise ValueError(f"{variable_name!r} contains no Taylor terms.")
-
-    continuum_mode = _resolve_restoration_continuum_mode(
-        img_xds,
-        residual_da,
-        continuum_mode,
-    )
-
-    # ------------------------------------------------------------------
-    # Resolve the PSF.
-    # ------------------------------------------------------------------
-    psf_name = resolve_restoration_product(
-        img_xds,
-        image_data_group_in_residual_name,
-        "point_spread_function",
-        fallback="POINT_SPREAD_FUNCTION",
-    )
-
-    psf_da = img_xds[psf_name]
-    for plane_dimension in ("psf_taylor_order", "taylor_term", "frequency"):
-        if plane_dimension in psf_da.dims and psf_da.sizes[plane_dimension] < 1:
-            raise ValueError(
-                f"PSF variable {psf_name!r} contains no Taylor-order planes."
-            )
-
-    restoration_residual_da = residual_da
-    if deconvolver == "mtmfs":
-        restoration_residual_da = _mtmfs_principal_residual_for_restoration(
-            residual_da, psf_da
-        )
-
-    # ------------------------------------------------------------------
-    # Resolve the fitted restoring beam.
-    # ------------------------------------------------------------------
-    beam_fit_key = "beam_fit_params_point_spread_function"
-    beam_name = resolve_restoration_product(
-        img_xds,
-        image_data_group_in_residual_name,
-        beam_fit_key,
-        fallback="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-    )
-
-    beam_da = img_xds[beam_name]
-
-    needs_primary_beam = restoration_output in {"primary_beam_corrected", "both"}
-
-    image_dims = ("time", "taylor_term", "polarization", "l", "m")
-    for variable_name, data_array in (
-        (residual_name, restoration_residual_da),
-        (model_name, model_da),
-    ):
-        missing_dims = [dim for dim in image_dims if dim not in data_array.dims]
-        if missing_dims:
-            raise ValueError(
-                f"{variable_name!r} is missing restoration dimensions {missing_dims}."
-            )
-    residual_ordered = restoration_residual_da.transpose(*image_dims)
-    model_ordered = model_da.transpose(*image_dims)
-    taylor_coord = residual_ordered.taylor_term
-
-    def _repeat_for_taylor(data_array):
-        """Repeat one continuum plane across the Taylor coordinate."""
-        axis = data_array.dims.index("time") + 1 if "time" in data_array.dims else 0
-        return data_array.expand_dims(
-            taylor_term=taylor_coord.values,
-            axis=axis,
-        )
-
-    beam_plane = beam_da
-    for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
-        if plane_dimension in beam_plane.dims:
-            beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
-    beam_taylor = _repeat_for_taylor(beam_plane)
-    expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
-    missing_beam_dims = [
-        dim for dim in expected_beam_dims if dim not in beam_taylor.dims
-    ]
-    if missing_beam_dims:
-        raise ValueError(
-            f"Beam variable {beam_name!r} cannot be converted to dimensions "
-            f"{expected_beam_dims}. Missing dimensions: {missing_beam_dims}."
-        )
-    beam_taylor = beam_taylor.transpose(*expected_beam_dims)
-
-    common_primary_beam_taylor = None
-    mfs_primary_beam_taylor = None
-    intrinsic_model_da = None
-    intrinsic_residual_da = None
-    if needs_primary_beam:
-        if continuum_mode == "mfs":
-            primary_beam_taylor_name = resolve_restoration_product(
-                img_xds,
-                image_data_group_in_residual_name,
-                "primary_beam_taylor",
-                fallback="PRIMARY_BEAM_TAYLOR",
-            )
-            mfs_primary_beam_taylor = img_xds[primary_beam_taylor_name].transpose(
-                *image_dims
-            )
-            intrinsic_model_da = _divide_taylor_polynomials(
-                model_ordered,
-                mfs_primary_beam_taylor,
-                primary_beam_limit,
-                outside_value=0.0,
-            )
-            intrinsic_residual_da = _divide_taylor_polynomials(
-                residual_ordered,
-                mfs_primary_beam_taylor,
-                primary_beam_limit,
-            )
-        else:
-            primary_beam_name = resolve_restoration_product(
-                img_xds, image_data_group_in_residual_name, primary_beam_key
-            )
-            primary_beam_plane = img_xds[primary_beam_name]
-            for plane_dimension in ("frequency", "taylor_term"):
-                if plane_dimension in primary_beam_plane.dims:
-                    if primary_beam_plane.sizes[plane_dimension] != 1:
-                        raise ValueError(
-                            "MVC restoration requires one common primary-beam "
-                            f"plane along {plane_dimension!r}."
-                        )
-                    primary_beam_plane = primary_beam_plane.isel(
-                        {plane_dimension: 0}, drop=True
-                    )
-            common_primary_beam_taylor = _repeat_for_taylor(
-                primary_beam_plane
-            ).transpose(*image_dims)
-
-    pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
-
-    def _require_backend_product(backend_products, product_name):
-        if product_name not in backend_products:
-            raise RuntimeError(
-                f"The shared restoration backend did not create {product_name!r}."
-            )
-        return backend_products[product_name]
-
-    if continuum_mode == "mfs" and needs_primary_beam:
-        products = {}
-        array_timing = {"apparent": 0.0, "primary_beam_corrected": 0.0}
-        if restoration_output in {"apparent", "both"}:
-            apparent_products, apparent_timing = _restore_image_arrays(
-                residual_ordered.values,
-                model_ordered.values,
-                beam_taylor.values,
-                pixel_size,
-                processing_function_threads=processing_function_threads,
-                output="apparent",
-                restoring_beam=restoring_beam,
-            )
-            products["apparent"] = _require_backend_product(
-                apparent_products,
-                "apparent",
-            )
-            array_timing["apparent"] = apparent_timing["apparent"]
-
-        # With a target the divided residual terms, NaN outside the cutoff, are
-        # convolved after the division, as the divided model terms are.
-        corrected_products, corrected_timing = _restore_image_arrays(
-            intrinsic_residual_da.values,
-            intrinsic_model_da.values,
-            beam_taylor.values,
-            pixel_size,
-            processing_function_threads=processing_function_threads,
-            output="apparent",
-            restoring_beam=restoring_beam,
-        )
-        products["primary_beam_corrected"] = _require_backend_product(
-            corrected_products,
-            "apparent",
-        )
-        array_timing["primary_beam_corrected"] = corrected_timing["apparent"]
-    else:
-        products, array_timing = _restore_image_arrays(
-            residual_ordered.values,
-            model_ordered.values,
-            beam_taylor.values,
-            pixel_size,
-            processing_function_threads=processing_function_threads,
-            primary_beam=(
-                common_primary_beam_taylor.values
-                if common_primary_beam_taylor is not None
-                else None
-            ),
-            primary_beam_limit=primary_beam_limit,
-            output=restoration_output,
-            restoring_beam=restoring_beam,
-        )
-        for required_product in (
-            {"apparent"} if restoration_output in {"apparent", "both"} else set()
-        ) | (
-            {"primary_beam_corrected"}
-            if restoration_output in {"primary_beam_corrected", "both"}
-            else set()
-        ):
-            _require_backend_product(products, required_product)
-
-    apparent_name = "SKY_RESTORED_FLAT_NOISE"
-    corrected_name = "SKY_RESTORED_FLAT_SKY"
-    sky_name = (
-        corrected_name
-        if restoration_output == "primary_beam_corrected"
-        else apparent_name
-    )
-    _, continuum_restored_group = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_residual_name,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out_modified={"sky": sky_name},
-        overwrite=True,
-    )
-    if restoring_beam is None:
-        # The restore applies the plane zero beam of the first polarization to
-        # every Taylor term and polarization.
-        restored_beams = fill_planes_without_fit(
-            beam_da.isel(
-                {
-                    dim: [0]
-                    for dim in (
-                        "frequency",
-                        "taylor_term",
-                        "psf_taylor_order",
-                        "polarization",
-                    )
-                    if dim in beam_da.dims
-                }
-            ).values,
-            NO_FIT_BEAM,
-        )
-    else:
-        restored_beams = restoring_beam
-    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = _restored_beam_variable(
-        beam_da, restored_beams
-    )
-    continuum_restored_group["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
-
-    apparent_da = None
-    if "apparent" in products:
-        apparent_da = residual_ordered.copy(data=products["apparent"]).transpose(
-            *residual_da.dims
-        )
-        img_xds[apparent_name] = apparent_da
-
-    corrected_da = None
-    if "primary_beam_corrected" in products:
-        corrected_da = residual_ordered.copy(
-            data=products["primary_beam_corrected"]
-        ).transpose(*residual_da.dims)
-        img_xds[corrected_name] = corrected_da
-        if restoration_output == "both":
-            continuum_restored_group["sky_flat_sky"] = corrected_name
-
-    spectral_restored_da = apparent_da
-    spectral_residual_da = restoration_residual_da
-    if corrected_da is not None:
-        # The corrected Taylor stack is the best estimate of the intrinsic sky.
-        spectral_restored_da = corrected_da
-        if continuum_mode == "mfs":
-            spectral_residual_da = intrinsic_residual_da.transpose(
-                *restoration_residual_da.dims
-            )
-        else:
-            primary_beam_inside = (
-                np.isfinite(common_primary_beam_taylor)
-                & (common_primary_beam_taylor > 0.0)
-                & (common_primary_beam_taylor >= primary_beam_limit)
-            )
-            spectral_residual_da = (
-                (residual_ordered / common_primary_beam_taylor)
-                .where(primary_beam_inside)
-                .transpose(*restoration_residual_da.dims)
-            )
-
-    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
-    flat_noise_restored_zero_da = None
-    if spectral_restored_da is not None:
-        if apparent_da is not None:
-            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
-        elif corrected_da is not None:
-            correction_beam_zero = (
-                mfs_primary_beam_taylor
-                if continuum_mode == "mfs"
-                else common_primary_beam_taylor
-            ).isel(taylor_term=0, drop=True)
-            # Corrected-only output deliberately avoids constructing another
-            # full restored Taylor stack; only its tt0 flat-noise proxy is
-            # needed for the spectral-product validity mask.
-            flat_noise_restored_zero_da = (
-                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
-            )
-    spectral_products = (
-        _restored_spectral_products(
-            spectral_restored_da,
-            spectral_residual_da,
-            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
-            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
-        )
-        if spectral_restored_da is not None
-        else {}
-    )
-    for product_name, product in spectral_products.items():
-        img_xds[product_name] = product
-    if "ALPHA" in spectral_products:
-        continuum_restored_group["alpha"] = "ALPHA"
-        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
-    if "BETA" in spectral_products:
-        continuum_restored_group["beta"] = "BETA"
-
-    description = (
-        "Continuum Taylor images restored with the shared clean-beam and "
-        "primary-beam implementation."
-    )
-    if restoring_beam is not None:
-        description += f" Restored to the beam {list(map(float, restoring_beam))} rad."
-    modify_data_groups_xds(
-        img_xds,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out=continuum_restored_group,
-        description=description,
-    )
-    timing = {"T_restore": [float(array_timing["apparent"])]}
-    if needs_primary_beam:
-        timing["T_correct_sky_by_primary_beam"] = [
-            float(array_timing["primary_beam_corrected"])
-        ]
-    return img_xds, pd.DataFrame(timing)

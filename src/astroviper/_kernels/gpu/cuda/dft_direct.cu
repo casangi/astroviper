@@ -1,8 +1,8 @@
 // The direct prediction of dft=gpu (astroviper._kernels.gpu.dft): for each sample (u, v, w), the sums over the kept
 // pixels of model/n exp(2 pi i turns), turns = (u l + v m) + w (n - 1), with the reference's operations in its order
-// (gridders/direct_fourier_transform_cpp/src/direct_fourier_transform.cpp: block_cos_sin, cos_sin_of_turns,
-// sum_pixels and dft_predict's loop over the pixels). It is the direct sum: no NUFFT, gridding, w-stacking,
-// w-projection or truncated expansion.
+// (gridders/direct_fourier_transform/direct_fourier_transform_cpp/src/direct_fourier_transform.cpp: block_cos_sin,
+// sum_pixels and dft_predict's loop over the pixels; cos_sin_of_turns of processing_functions/include). It is the
+// direct sum: no NUFFT, gridding, w-stacking, w-projection or truncated expansion.
 //
 // It is compiled after the preludes ("exact_fp.cuh", "dft_phasor.cuh"):
 // _runtime.Device.module("dft_direct", names, prelude=("exact_fp.cuh", "dft_phasor.cuh")).

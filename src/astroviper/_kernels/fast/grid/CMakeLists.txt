@@ -7,5 +7,5 @@ astroviper_add_fast_kernel_module(
             src/grid_fast_generic.cpp
             python/bindings.cpp
     AVX2_SOURCES src/grid_fast_avx2.cpp
-    INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/imaging/gridders/anti_alias_grid_cpp/include
+    INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/src/astroviper/processing_functions/imaging/gridders/anti_alias/anti_alias_grid_cpp/include
 )

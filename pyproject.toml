@@ -16,6 +16,8 @@ requires-python = ">=3.12,<3.15"  # numpy >= 2.5.5 is not installable on 3.11
 dependencies = [
   "numpy>=2.5.5", #Latest version of BLAS with threading fixes
   "graphviper>=0.0.57",
+  "toolviper>=0.1.14",
+  "numpy>=2.0",
   "opt_einsum",
   "pyfftw",
   "gdown"
@@ -169,7 +171,8 @@ ignore = ["E741"]
 
 [tool.coverage.run]
 # Vendored from the ALMA pipeline; tested through find_continuum against CASA.
-omit = ["*/find_continuum/findContinuum.py"]
+# parked/: old code kept for reference, not tested or maintained.
+omit = ["*/find_continuum/findContinuum.py", "*/astroviper/parked/*"]
 
 [tool.pytest.ini_options]
 # Silence noisy, non-actionable zarr V3 warnings across the whole test suite.

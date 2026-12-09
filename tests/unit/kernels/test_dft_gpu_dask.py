@@ -52,7 +52,7 @@ import distributed
 import numpy as np
 
 from astroviper._kernels.fast import dft as fastdft
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference,
 )
 

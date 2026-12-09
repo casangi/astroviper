@@ -233,7 +233,7 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
     monkeypatch.setattr(module, "image_cube_single_field_report", failing)
     result = _image(processing_set, str(tmp_path / "again.img.zarr"), report="html")
     assert result["report"] is None  # logged; the run's results are intact
-    assert not result["deconvolution"].data == {}
+    assert not result["deconvolution"] == {}
     assert not os.path.exists(tmp_path / "again_report.html")
 
 
@@ -564,7 +564,6 @@ def test_results_notes_without_statistics_or_record():
         _add_deconvolution,
         _add_image_statistics,
     )
-    from astroviper.processing_functions.imaging.utils import ImagingDict
 
     document = _Document()
     _add_image_statistics(document, {"image_statistics": {}})
@@ -584,7 +583,7 @@ def test_results_notes_without_statistics_or_record():
     )
     return_dict = {
         "image_statistics": {"sky_residual": statistics, "sky_model": statistics},
-        "deconvolution": ImagingDict(),
+        "deconvolution": {},
     }
     document = _Document()
     _add_image_statistics(document, return_dict)
@@ -698,14 +697,14 @@ def test_report_of_a_dft_run_names_the_dft(processing_set, tmp_path):
             "sky_model",
             "point_spread_function",
         ],
-        gridding_kernel_params={"type": "dft"},
+        gridder="direct_fourier_transform",
         report="html",
     )
     text = html.unescape(_text(result["report"]))
     assert "DFT image (vis->image)" in text and "DFT of the uv sampling (PSF)" in text
     assert "vis grid (vis->image)" not in text
     assert "The direct Fourier transform images every sample" in text
-    assert "the direct Fourier transform (gridding_kernel_params type 'dft')" in text
+    assert "the direct Fourier transform (gridder 'direct_fourier_transform')" in text
     assert "uv_grid_samples" not in result["timing_node_tasks"]
 
 

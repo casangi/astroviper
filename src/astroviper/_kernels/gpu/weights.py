@@ -2,7 +2,7 @@
 GPU imaging-weight gridder and degridder, selected by ``kernels="weights=gpu"``.
 
 ``grid_imaging_weights`` and ``degrid_imaging_weights`` take the arguments of
-the reference binding (``imaging_weighting/grid_imaging_weights_cpp``) and
+the reference binding (``imaging_setup/imaging_weighting/grid_imaging_weights_cpp``) and
 change its arrays as it does. For every call that the GPU runs, every word of
 ``grid`` and ``sum_weight`` (``imaging_weight``) after the call is bit for bit
 the reference's, NaNs included, whatever ``processing_function_threads`` is;

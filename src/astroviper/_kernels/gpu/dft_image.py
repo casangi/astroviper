@@ -2,7 +2,7 @@
 GPU DFT imager, ``dft_image=gpu``: ``dft_image`` and ``dft_image_uv_sampling``
 with the exact w term.
 
-The entries take the reference's arguments (``gridders/direct_fourier_transform_cpp``)
+The entries take the reference's arguments (``gridders/direct_fourier_transform/direct_fourier_transform_cpp``)
 and leave ``image`` and ``normalization`` byte for byte as the fast CPU imager's
 engine IR leaves them (``astroviper._kernels.fast.dft_image``, its private
 ``engine="I"``), and they raise what the reference raises: a call that the
@@ -155,7 +155,7 @@ FLOOR, FILL, FIT, RESOURCES = "floor", "fill", "fit", "resources"
 TARGET_MS = 25.0
 
 _REFERENCE = (
-    "astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp"
+    "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp"
     "._direct_fourier_transform_ext"
 )
 _FAST = "astroviper._kernels.fast.dft_image"
@@ -515,11 +515,11 @@ class _Call:
 
     @property
     def threads(self):
-        """The call's thread count; T <= 0 (the reference's
-        ``hardware_concurrency()``) counts as :func:`_cpus`."""
+        """The call's thread count; T below 1 counts as one, as in the
+        reference."""
         value = self.values["processing_function_threads"]
         threads = int(value) if isinstance(value, bool) else int(_index(value))
-        return threads if threads > 0 else _cpus()
+        return max(threads, 1)
 
     @functools.cached_property
     def geometry(self):

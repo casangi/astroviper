@@ -58,7 +58,7 @@ ext = pytest.importorskip(
 )
 
 from astroviper._kernels import resolve  # noqa: E402
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (  # noqa: E402
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (  # noqa: E402
     _anti_alias_grid_ext as reference,
 )
 
@@ -793,7 +793,7 @@ sys.path.insert(0, sys.argv[1])
 from tests.unit.kernels import grid_cases as gc
 from astroviper._kernels.fast import grid as fast
 from astroviper._kernels.fast.grid import _grid_fast_ext as ext
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as reference,
 )
 

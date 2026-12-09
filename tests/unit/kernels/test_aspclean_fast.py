@@ -40,12 +40,12 @@ and a 480 x 8192 plane, whose scale convolutions do not fit the fused pass.
   float32 too), NaN, infinite and negative mask values, masks at the image
   edges and single pixels, odd sizes and float32 inputs; with the binding's
   defaults (gain 0.1), the kernel's as #410's tests run it (gain 0.3) and the
-  options ``deconvolution.asp_clean`` passes.
+  options ``deconvolve.asp_clean`` passes.
 * Cubes of such planes with their own thresholds, iteration limits and PSFs
   (or one broadcast PSF), float64 and float32, at 1 to 12 threads; models that
   are not zero on input (signed zeros, subnormals, values); exact ties of the
   peak search.
-* Through the switch: ``deconvolution.asp_clean`` with ``asp=fast`` passes
+* Through the switch: ``deconvolve.asp_clean`` with ``asp=fast`` passes
   ``asp_min_mask_coverage`` (its default and other values) to the fast
   kernel and gives the reference's bytes, and the reference's error for a
   refused value.
@@ -82,7 +82,7 @@ REFERENCE_THREADS = 4
 #: The kernel's own defaults, as #410's tests run it (no residual-shaped
 #: components, no significance search).
 KERNEL = {"gain": 0.3}
-#: The options ``deconvolution.asp_clean`` passes by default (gain 0.3).
+#: The options ``deconvolve.asp_clean`` passes by default (gain 0.3).
 CORAL = {
     "gain": 0.3,
     "asp_fused_threshold": 0.0,
@@ -1052,7 +1052,7 @@ def _edited_cube(**edits):
 
 def _nan_plane_cube():
     """``_cube()`` with a NaN in the search region of plane (0, 1, 1) and no
-    iterations there, as ``deconvolution.asp_clean`` makes such a plane."""
+    iterations there, as ``deconvolve.asp_clean`` makes such a plane."""
     return _edited_cube(
         residual=[((0, 1, 1, 64, 70), np.nan)],
         mask=[((0, 1, 1, 64, 70), 1.0)],
@@ -1090,7 +1090,7 @@ def test_only_the_declined_planes_run_the_reference(monkeypatch):
     1 x 1 x 1 cube with the plane's own iteration limit and the threads the
     reference's driver gives a plane (12 // 6 for 6 planes)."""
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.deconvolvers.aspclean._aspclean_ext"
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean._aspclean_ext"
     )
     original, calls = module.clean_cube, []
 
@@ -1238,7 +1238,7 @@ def _function(path, signature):
 def test_psf_gaussian_width_is_a_verbatim_copy_of_the_reference():
     signature = "double psf_gaussian_width(const double* psf, int nx, int ny) {"
     reference = _function(
-        "src/astroviper/processing_functions/imaging/deconvolvers/aspclean/src/asp_clean.cpp",
+        "src/astroviper/processing_functions/imaging/model_update/deconvolvers/aspclean/src/asp_clean.cpp",
         signature,
     )
     fast = _function(
@@ -1840,7 +1840,7 @@ def test_traced_paths_of_cubes_and_refused_controls(tmp_path):
 PASS_THROUGH = """
 import json, sys
 import numpy as np
-from astroviper.processing_functions.imaging.deconvolution import asp_clean
+from astroviper.processing_functions.imaging.model_update.deconvolve import asp_clean
 
 TRACE = sys.argv[1]
 n = 96
@@ -1876,7 +1876,7 @@ print("RESULT", json.dumps(out))
 
 
 def test_asp_clean_passes_the_coverage_to_the_fast_kernel(run_python, tmp_path):
-    """``deconvolution.asp_clean`` with ``kernels`` selecting ``asp=fast``
+    """``deconvolve.asp_clean`` with ``kernels`` selecting ``asp=fast``
     (and ``asp=ref``), with a trace: each coverage (the default, 0, 0.9,
     0.999) reaches the fast kernel, which gives the reference's bytes; 1.0,
     -0.1 and NaN raise the reference's error."""

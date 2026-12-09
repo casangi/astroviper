@@ -28,6 +28,10 @@ with a base revision, byte for byte:
   files of a base past asp=gpu's stage 1 (``DEVICE_ONLY``: compiled into the dev
   module only, or this tool), which are not compared: their changes are device
   changes, which this check does not judge.
+* the base's lines of ``RETARGETED`` are compared as the merge of main into the
+  imaging refactor (casangi/astroviper#464) rewrote them: the reference Asp
+  moved to ``model_update/deconvolvers/aspclean`` and its FFT wrapper
+  ``asp_fft.hpp`` is kept beside the fast module.
 
 A block that is not well formed fails the check: ``#if ASP_DEVICE`` inside a
 block or inside another conditional, a conditional, ``#elif`` or a second
@@ -72,6 +76,44 @@ DEVICE_ONLY = (
     "include/pocketfft_plans.hpp",
     "python/pocketfft_entries.hpp",
 )
+
+#: The lines of the base that the merge of main into the imaging refactor
+#: rewrote, relative to DIRECTORY: ``{path: ((base text, text), ...)}``.
+RETARGETED = {
+    "CMakeLists.txt": (
+        (
+            "# has no AVX2 unit. The reference's headers (asp_clean.hpp, asp_fft.hpp,\n"
+            "# asp_lbfgs.hpp and pocketfft_hdronly.h) are read from its include directory.\n",
+            "# has no AVX2 unit. The reference's headers (asp_clean.hpp and asp_lbfgs.hpp)\n"
+            "# are read from its include directory and pocketfft_hdronly.h from\n"
+            "# processing_functions/include. include/asp_fft.hpp is the reference's FFT\n"
+            "# wrapper as main had it at a60b0657, which the fast kernel reads; the\n"
+            "# reference now uses processing_functions/include/fft.hpp.\n",
+        ),
+        (
+            "processing_functions/imaging/deconvolvers/aspclean/include",
+            "processing_functions/imaging/model_update/deconvolvers/aspclean/include",
+        ),
+    ),
+    "__init__.py": (
+        (
+            "(``deconvolvers.aspclean``, PR #410 semantics with ``asp_min_mask_coverage``):\n",
+            "(``model_update.deconvolvers.aspclean``, PR #410 semantics with\n"
+            "``asp_min_mask_coverage``):\n",
+        ),
+    ),
+    "python/bindings.cpp": (
+        (
+            '"astroviper.processing_functions.imaging.deconvolvers.aspclean._aspclean_ext"',
+            '"astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean'
+            '._aspclean_ext"',
+        ),
+        (
+            '"(deconvolvers.aspclean), with',
+            '"(model_update.deconvolvers.aspclean), with',
+        ),
+    ),
+}
 
 DIRECTIVE = re.compile(r"^\s*#\s*(\w+)")
 OPEN = re.compile(r"^#if ASP_DEVICE[ \t]*\r?\n?$")
@@ -152,6 +194,8 @@ def compare(root, base, show_diff=False, out=sys.stdout):
             print(f"device {path}", file=out)
             continue
         old = _git(root, "show", f"{base}:{path}").decode()
+        for text, retargeted in RETARGETED.get(path.removeprefix(f"{DIRECTORY}/"), ()):
+            old = old.replace(text, retargeted)
         current = root / path
         if not current.is_file():
             print(f"MISSING {path}", file=out)

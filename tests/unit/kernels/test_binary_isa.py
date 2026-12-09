@@ -61,13 +61,13 @@ from tests.unit.kernels.conftest import OPTIONS
 #: The reference extension modules, relative to the ``astroviper`` package.
 REFERENCE_MODULES = [
     "processing_functions/image_analysis/psf_gaussian_fit_cpp/_psf_gaussian_fit_ext",
-    "processing_functions/imaging/deconvolvers/aspclean/_aspclean_ext",
-    "processing_functions/imaging/deconvolvers/hogbom/_hogbom_ext",
-    "processing_functions/imaging/deconvolvers/mtmfs/_mtmfs_ext",
-    "processing_functions/imaging/gridders/anti_alias_grid_cpp/_anti_alias_grid_ext",
-    "processing_functions/imaging/gridders/direct_fourier_transform_cpp/"
+    "processing_functions/imaging/model_update/deconvolvers/aspclean/_aspclean_ext",
+    "processing_functions/imaging/model_update/deconvolvers/hogbom/_hogbom_ext",
+    "processing_functions/imaging/model_update/deconvolvers/mtmfs/_mtmfs_ext",
+    "processing_functions/imaging/gridders/anti_alias/anti_alias_grid_cpp/_anti_alias_grid_ext",
+    "processing_functions/imaging/gridders/direct_fourier_transform/direct_fourier_transform_cpp/"
     "_direct_fourier_transform_ext",
-    "processing_functions/imaging/imaging_weighting/grid_imaging_weights_cpp/"
+    "processing_functions/imaging/imaging_setup/imaging_weighting/grid_imaging_weights_cpp/"
     "_grid_imaging_weights_ext",
     "processing_functions/simulation/visibility_kernel_cpp/_visibility_kernel_ext",
 ]

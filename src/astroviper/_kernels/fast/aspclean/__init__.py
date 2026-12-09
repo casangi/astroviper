@@ -2,7 +2,8 @@
 Fast Asp (Coral) model update, selected by ``kernels="asp=fast"``.
 
 ``clean`` and ``clean_cube`` are those of the reference
-(``deconvolvers.aspclean``, PR #410 semantics with ``asp_min_mask_coverage``):
+(``model_update.deconvolvers.aspclean``, PR #410 semantics with
+``asp_min_mask_coverage``):
 the same parameters, defaults, checks, exceptions and results. The residual,
 the model and every value of the returned dict (the components, the
 residual-shaped fits, the iteration history and every count) have the

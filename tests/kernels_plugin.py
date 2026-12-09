@@ -107,7 +107,7 @@ _DFT_IMAGE_UV = {"dft_image": ("dft_image_uv_sampling",)}
 #: Dask workers) execute these hooked entries, measured on the sharded
 #: ``tests/unit`` run with every kernel switched to ``ref`` (and the component
 #: file that the DFT's verification switches; for ``fft``, the files that test
-#: the FFT module and feather, measured under ``fft=gpu``; for ``grid`` and
+#: the uv <-> lm transforms and feather, measured under ``fft=gpu``; for ``grid`` and
 #: ``weights``, the sharded run with ``grid=ref,weights=ref`` of the tree with main
 #: 3c2b3ec0; for ``dft_image``, the sharded run with ``dft_image=fast`` and a run
 #: of the two component files that image by the DFT). A switched session
@@ -150,30 +150,35 @@ MANIFEST = {
         "grid": ("anti_alias_grid", "anti_alias_degrid")
     },
     f"{_PF}/imaging/gridders/test_anti_alias_grid_uv_sampling_cpp.py": _GRID_UV,
-    f"{_PF}/imaging/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
-    f"{_PF}/imaging/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
-    f"{_PF}/imaging/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
-    f"{_PF}/imaging/gridders/test_direct_fourier_transform_cpp.py": _DFT | _DFT_IMAGE,
-    f"{_PF}/imaging/test_aspclean.py": {"asp": ("clean", "clean_cube")},
+    f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_setup/imaging_weighting/test_grid_imaging_weights_cpp.py": _WEIGHTS,
+    f"{_PF}/imaging/imaging_setup/imaging_weighting/test_weight_grid_mapping.py": _WEIGHTS,
+    f"{_PF}/imaging/gridders/direct_fourier_transform/test_direct_fourier_transform_cpp.py": _DFT
+    | _DFT_IMAGE,
+    f"{_PF}/imaging/model_update/deconvolvers/test_aspclean.py": {
+        "asp": ("clean", "clean_cube")
+    },
     f"{_PF}/imaging/test_continuum.py": {"grid": ("anti_alias_grid",)},
     f"{_PF}/imaging/test_continuum_dft.py": _DFT | _DFT_IMAGE,
     f"{_PF}/imaging/test_continuum_variants.py": _ASP_CUBE | _HOGBOM_CUBE,
-    f"{_PF}/imaging/test_deconvolution.py": _ASP_CUBE | _HOGBOM_BOTH,
-    f"{_PF}/imaging/test_degrid_visibility_grid.py": _GRID_DEGRID,
-    f"{_PF}/imaging/test_direct_fourier_transform.py": _DFT | _DFT_IMAGE | _GRID,
+    f"{_PF}/imaging/model_update/test_deconvolution.py": _ASP_CUBE | _HOGBOM_BOTH,
+    f"{_PF}/imaging/gridders/anti_alias/test_degrid_visibility_grid.py": _GRID_DEGRID,
+    f"{_PF}/imaging/gridders/direct_fourier_transform/test_direct_fourier_transform.py": _DFT
+    | _DFT_IMAGE
+    | _GRID,
     f"{_PF}/imaging/test_exact_psf_subtraction.py": _GRID | _HOGBOM_BOTH | _WEIGHTS,
     f"{_PF}/imaging/test_feather.py": _FFT,
-    f"{_PF}/imaging/test_fft_ifft.py": _FFT,
-    f"{_PF}/imaging/test_fft_plane_dimensions.py": _FFT,
-    f"{_PF}/imaging/test_get_visibility_grid.py": _GRID_DEGRID,
-    f"{_PF}/imaging/test_hogbom_clean.py": _HOGBOM_BOTH,
-    f"{_PF}/imaging/test_hogbom_many_threads.py": _HOGBOM_BOTH,
-    f"{_PF}/imaging/test_hogbom_stop_tests.py": _HOGBOM_BOTH,
-    f"{_PF}/imaging/test_imaging_weights.py": _WEIGHTS,
-    f"{_PF}/imaging/test_iteration_history.py": _ASP_CUBE | _HOGBOM_BOTH,
+    f"{_PF}/imaging/normalization/test_fft_ifft.py": _FFT,
+    f"{_PF}/imaging/normalization/test_fft_plane_dimensions.py": _FFT,
+    f"{_PF}/imaging/residual_update/test_get_visibility_grid.py": _GRID_DEGRID,
+    f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_clean.py": _HOGBOM_BOTH,
+    f"{_PF}/imaging/model_update/test_hogbom_many_threads.py": _HOGBOM_BOTH,
+    f"{_PF}/imaging/model_update/deconvolvers/test_hogbom_stop_tests.py": _HOGBOM_BOTH,
+    f"{_PF}/imaging/imaging_setup/imaging_weighting/test_imaging_weights.py": _WEIGHTS,
+    f"{_PF}/imaging/model_update/test_iteration_history.py": _ASP_CUBE | _HOGBOM_BOTH,
     f"{_PF}/imaging/test_max_cycles_auto.py": _ASP_CUBE | _GRID | _HOGBOM_CUBE,
-    f"{_PF}/imaging/test_residual_update.py": _GRID,
-    f"{_PF}/imaging/test_weighting_frequency_policy.py": _WEIGHTS,
+    f"{_PF}/imaging/residual_update/test_residual_update.py": _GRID,
+    f"{_PF}/imaging/imaging_setup/test_weighting_frequency_policy.py": _WEIGHTS,
     f"{_PF}/imaging/utils/test_frequency_mapping.py": _GRID,
     f"{_PF}/simulation/test_sky_image_visibilities.py": _DFT | _GRID_DEGRID,
     f"{_PF}/test_serialized_buffers.py": _GRID | _WEIGHTS,
@@ -199,7 +204,7 @@ _HISTORY = (
 #: declined it execute them on path B.
 DECLINED_BY_DESIGN = {
     ("asp", "gpu"): {
-        f"{_PF}/imaging/test_iteration_history.py": _HISTORY,
+        f"{_PF}/imaging/model_update/test_iteration_history.py": _HISTORY,
         f"{_PF}/imaging/test_max_cycles_auto.py": _HISTORY,
     },
 }
@@ -214,30 +219,32 @@ _IMAGING = "astroviper.processing_functions.imaging"
 
 #: ``{module: ((kernel, entries), ...)}``: the modules whose reference entries
 #: ``--kernels-path=shims`` rebinds, which are the shims of the kernels'
-#: reference extensions and the FFT module, whose entries are its own
+#: reference extensions and ``normalization.fourier_transform``, whose entries are its own
 #: functions (``astroviper._kernels._switch``'s ``_REGISTRY``,
 #: ``_PYTHON_REFERENCE`` and ``_ENTRIES``), with the kernels whose entries each
 #: one holds: the dft shim holds those of ``dft`` and ``dft_image``, whose
 #: references share its extension.
 SHIMS = {
-    f"{_IMAGING}.gridders.direct_fourier_transform_cpp": (
+    f"{_IMAGING}.gridders.direct_fourier_transform.direct_fourier_transform_cpp": (
         ("dft", ("dft_predict",)),
         ("dft_image", ("dft_image", "dft_image_uv_sampling")),
     ),
-    f"{_IMAGING}.deconvolvers.hogbom": (
+    f"{_IMAGING}.model_update.deconvolvers.hogbom": (
         ("hogbom", ("clean_cube", "clean_cube_many_threads")),
     ),
-    f"{_IMAGING}.deconvolvers.aspclean": (("asp", ("clean", "clean_cube")),),
-    f"{_IMAGING}.fft_normalize_anti_alias_gridder": (
+    f"{_IMAGING}.model_update.deconvolvers.aspclean": (
+        ("asp", ("clean", "clean_cube")),
+    ),
+    f"{_IMAGING}.normalization.fourier_transform": (
         ("fft", ("ifft_uv_to_lm", "fft_lm_to_uv")),
     ),
-    f"{_IMAGING}.gridders.anti_alias_grid_cpp": (
+    f"{_IMAGING}.gridders.anti_alias.anti_alias_grid_cpp": (
         (
             "grid",
             ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
         ),
     ),
-    f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp": (
+    f"{_IMAGING}.imaging_setup.imaging_weighting.grid_imaging_weights_cpp": (
         ("weights", ("grid_imaging_weights", "degrid_imaging_weights")),
     ),
 }

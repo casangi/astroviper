@@ -3,7 +3,7 @@
 The port (``gpu/cuda/pocketfft_exact.cu``) runs pocketfft's own plans, made on the
 host from the header the reference transforms with
 (``fast/aspclean/include/pocketfft_plans.hpp``: ``pocketfft_hdronly.h`` of
-``deconvolvers/aspclean``, read through the reference's ``asp_fft.hpp``), and is
+``processing_functions/include``, read through ``fast/aspclean/include/asp_fft.hpp``), and is
 tested bit for bit against that header's public transforms. The plans and the
 oracles are private entries of asp=gpu's second module (inside its ``#if
 ASP_DEVICE`` blocks): ``_aspclean_dev_ext._pocketfft_plan``,

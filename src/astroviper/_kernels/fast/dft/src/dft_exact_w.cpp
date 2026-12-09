@@ -2,7 +2,7 @@
 // own arithmetic, vectorised across samples (engine O's planes, those that the call's decision
 // gives engine O, are packed and summed by dft_orbits.cpp).
 //
-// The reference (processing_functions/imaging/gridders/direct_fourier_transform_cpp/src/
+// The reference (gridders/direct_fourier_transform/direct_fourier_transform_cpp/src/
 // direct_fourier_transform.cpp) predicts a sample by one sequential sum per visibility
 // polarization, from +0, over the pixels where some model polarization is non-zero, in
 // row-major order, of W (cos + i sin) of turns = (u l + v m) + w (n - 1), with n and n - 1
@@ -97,7 +97,7 @@ void predict_exact_w(const Call& call, const Samples& samples, const std::vector
     // the reference resolves it, against the most work of a plane (its items, or for its
     // packing its kept rows (R) or tile rows (O)), as path S does. A call of fewer rows than
     // threads can so have more workers than the reference starts (one per row at most), but
-    // never more than processing_function_threads (for <= 0, the hardware concurrency). Engine
+    // never more than processing_function_threads (one for a count below 1). Engine
     // O's items are sized per plane for the threads requested (orbit_item_samples), which selects
     // no bit.
     bool any_o = false;

@@ -241,13 +241,9 @@ void pack_plane(const ModelT* plane, i64 n_l, i64 n_m, const PlaneLayout& layout
                 double* p, double* q);
 
 // Workers of a call: processing_function_threads as the reference resolves it
-// (<= 0: the hardware concurrency), at most one per item of work.
+// (below 1: one), at most one per item of work.
 inline int resolve_threads(int processing_function_threads, i64 n_work) {
-    int threads = processing_function_threads;
-    if (threads <= 0) {
-        threads = static_cast<int>(std::thread::hardware_concurrency());
-        if (threads <= 0) threads = 1;
-    }
+    int threads = std::max(processing_function_threads, 1);
     if (static_cast<i64>(threads) > n_work) threads = static_cast<int>(std::max<i64>(n_work, 1));
     return threads;
 }

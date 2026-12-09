@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from astroviper._kernels.fast import grid_ref1
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as reference,
 )
 
@@ -267,7 +267,7 @@ import sys
 import numpy as np
 
 from astroviper._kernels import resolve
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as ext,
 )
 

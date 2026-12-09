@@ -372,8 +372,10 @@ def test_deconvolve_refuses_a_bad_value_before_it_changes_the_dataset():
     adds a model to ``img_xds``: the dataset keeps its variables and groups."""
     import numpy as np
 
-    from astroviper.processing_functions.imaging.deconvolution import deconvolve
-    from tests.unit.processing_functions.imaging.test_deconvolution import (
+    from astroviper.processing_functions.imaging.model_update.deconvolve import (
+        deconvolve,
+    )
+    from tests.unit.processing_functions.imaging.model_update.test_deconvolution import (
         _make_img_xds,
     )
 
@@ -404,14 +406,14 @@ def test_deconvolve_refuses_a_bad_value_before_it_changes_the_dataset():
     "name", ["deconvolve", "hogbom_clean", "hogbom_clean_many_threads", "asp_clean"]
 )
 def test_the_deconvolution_entry_points_run_the_whole_check(tmp_path, name):
-    """The four entry points of ``deconvolution.py`` that validate run
+    """The four entry points of ``model_update/deconvolve.py`` that validate run
     ``check_kernels`` (not only the parse at the call site): a ``trace`` that
     cannot be a directory raises ``OSError`` before the call changes its
     inputs, as ``check_model_update`` raises it."""
     import numpy as np
 
-    from astroviper.processing_functions.imaging import deconvolution
-    from tests.unit.processing_functions.imaging.test_deconvolution import (
+    from astroviper.processing_functions.imaging.model_update import deconvolve
+    from tests.unit.processing_functions.imaging.model_update.test_deconvolution import (
         _make_img_xds,
     )
 
@@ -423,7 +425,7 @@ def test_the_deconvolution_entry_points_run_the_whole_check(tmp_path, name):
         xds = _make_img_xds()
         variables = sorted(xds.data_vars)
         with pytest.raises(OSError, match="cannot write a trace file there"):
-            deconvolution.deconvolve(
+            deconvolve.deconvolve(
                 img_xds=xds, deconvolve_params=params, kernels=kernels
             )
         assert sorted(xds.data_vars) == variables
@@ -434,7 +436,7 @@ def test_the_deconvolution_entry_points_run_the_whole_check(tmp_path, name):
     psf[..., 8, 8] = 1.0
     model = np.zeros_like(residual)
     with pytest.raises(OSError, match="cannot write a trace file there"):
-        getattr(deconvolution, name)(
+        getattr(deconvolve, name)(
             residual.copy(), psf, model, deconvolve_params=params, kernels=kernels
         )
     assert not model.any()
