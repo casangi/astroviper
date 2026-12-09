@@ -60,6 +60,7 @@
         "msv2_open_options": { "type": ["dict"], "nullable": true },
         "parameters_file": { "type": ["str"], "nullable": true },
         "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
+        "report_known_sky_image": { "type": ["str"], "nullable": true },
         "find_continuum_first_round": { "type": "boolean" }
     }
 }

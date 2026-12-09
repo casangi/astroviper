@@ -756,3 +756,132 @@ def test_report_of_an_asp_run_with_a_clean_mask(processing_set, tmp_path):
     assert "negative (Jy)" in text and "|peak| final, whole image" in text
     for title in ("clean mask", "sources", "Asp", "deconvolution record"):
         assert f"The {title} section could not be made" not in text, title
+
+
+def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
+    """A known sky store: ``flux`` Jy in the centre pixel of an ``n x n`` grid."""
+    from xradio.image import make_empty_sky_image
+
+    from astroviper.utils.io import write_zarr_image_store
+
+    known = make_empty_sky_image(
+        phase_center=PC,
+        image_size=[n, n],
+        cell_size=np.array([-cell, cell]) * ARCSEC,
+        frequency_coords=list(frequencies),
+        pol_coords=list(labels),
+        time_coords=[60000.0],
+        do_sky_coords=False,
+    )
+    sky = np.zeros((1, len(frequencies), len(labels), n, n))
+    sky[:, :, 0, n // 2, n // 2] = flux
+    known["SKY"] = (("time", "frequency", "polarization", "l", "m"), sky)
+    return write_zarr_image_store(known, str(path), overwrite=True)
+
+
+def _known_sky_section(tmp_path, model_scale, primary_beam=True, n=16):
+    """The known sky section of a 2-channel I, Q cube whose model is
+    ``model_scale`` times the known sky (2 Jy in the centre pixel) through a
+    primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere."""
+    from xradio.image import make_empty_sky_image
+
+    from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
+        _add_known_sky,
+    )
+    from astroviper.utils.io import write_zarr_image_store
+
+    img_xds = make_empty_sky_image(
+        phase_center=PC,
+        image_size=[16, 16],
+        cell_size=np.array([-1.0, 1.0]) * ARCSEC,
+        frequency_coords=1e11 + 1e7 * np.arange(2),
+        pol_coords=["I", "Q"],
+        time_coords=[60000.0],
+        do_sky_coords=False,
+    )
+    dims = ("time", "frequency", "polarization", "l", "m")
+    model = np.zeros((1, 2, 2, 16, 16))
+    model[:, :, 0, 8, 8] = model_scale * 2.0 * 0.5
+    beam = np.array([3.0 * ARCSEC, 2.0 * ARCSEC, 0.3])
+    img_xds = img_xds.assign(
+        SKY_MODEL=(dims, model),
+        SKY_RESIDUAL=(dims, np.full(model.shape, 0.01)),
+        PRIMARY_BEAM=(dims, np.full(model.shape, 0.5)),
+        BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION=(
+            ("time", "frequency", "polarization", "beam_params_label"),
+            np.broadcast_to(beam, (1, 2, 2, 3)).copy(),
+        ),
+    )
+    store = write_zarr_image_store(img_xds, str(tmp_path / "cube.img.zarr"))
+    available = {"sky_model", "sky_residual", "beam_fit_params_point_spread_function"}
+    if primary_beam:
+        available.add("primary_beam")
+    document = _Document()
+    _add_known_sky(
+        document,
+        store,
+        "zarr",
+        available,
+        _known_sky(tmp_path / "known.img.zarr", n, 1.0),
+    )
+    return document.calls
+
+
+def test_known_sky_of_a_perfect_model(tmp_path):
+    """The model is the known sky through the primary beam: F is 0, the restored
+    error is the residual, and only Stokes I (the known sky's) is compared."""
+    calls = _known_sky_section(tmp_path, 1.0)
+    assert [call[0] for call in calls] == ["figure", "figure", "figure", "table"]
+    assert "through the primary beam" in calls[0][1]
+    frame = calls[3][2]
+    assert frame.index.tolist() == ["I"]
+    row = frame.iloc[0]
+    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
+    assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
+    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
+    assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_known_sky_of_an_empty_model_without_a_primary_beam(tmp_path):
+    """No model: |F| reaches 1 at the peak. Without a primary beam the known
+    sky is taken as given (2 Jy/beam at the peak)."""
+    calls = _known_sky_section(tmp_path, 0.0, primary_beam=False)
+    assert "as given (no primary beam was written)" in calls[0][1]
+    row = calls[3][2].iloc[0]
+    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(2.0)
+    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(1.99)
+    assert row["largest |F|"] == pytest.approx(1.0)
+
+
+def test_known_sky_on_another_grid_is_noted(tmp_path):
+    calls = _known_sky_section(tmp_path, 1.0, n=8)
+    assert calls == [
+        (
+            "note",
+            "No comparison with the known sky: "
+            f"{tmp_path / 'known.img.zarr'} has 8 x 8 pixels, the image 16 x 16.",
+        )
+    ]
+
+
+def test_report_compares_the_run_with_the_known_sky(processing_set, tmp_path):
+    """report_known_sky_image reaches the report: the 1 Jy point source the
+    processing set was simulated from, on the image grid."""
+    known = _known_sky(tmp_path / "known.img.zarr", 64, 8.0, flux=1.0)
+    result = _image(
+        processing_set,
+        str(tmp_path / "cube.img.zarr"),
+        report="html",
+        report_known_sky_image=known,
+    )
+    import html
+
+    text = html.unescape(_text(result["report"]))
+    for caption in (
+        "convolved with the restoring beam of each channel: the restored image of "
+        "a perfect deconvolution",
+        "The largest absolute difference over the channels of the restored image",
+        "The largest |F| over the channels",
+        "The run's images against the known sky",
+    ):
+        assert caption in text, caption
