@@ -55,6 +55,14 @@ template <class T> inline std::remove_const_t<T> scalar_load(const T* data, std:
     std::memcpy(&value, reinterpret_cast<const unsigned char*>(data) + index * sizeof(T), sizeof(T));
     return value;
 }
+// A NumPy bool is one byte, and a byte other than 0 and 1 (other bytes viewed as
+// bool) is no valid bool value: reading it as bool is undefined behaviour, which
+// x86-64 builds resolved by testing the whole byte (and adding its value where
+// the bool is counted) and AArch64 builds by testing bit 0. Read the byte: any
+// byte other than 0 is true.
+inline bool scalar_load(const bool* data, std::ptrdiff_t index) {
+    return reinterpret_cast<const unsigned char*>(data)[index] != 0;
+}
 template <class C> requires (!std::is_pointer_v<std::remove_reference_t<C>>)
 inline auto scalar_load(const C& data, std::ptrdiff_t index) { return data[index]; }
 template <class T, class V> inline T scalar_store(T* data, std::ptrdiff_t index, V value) {

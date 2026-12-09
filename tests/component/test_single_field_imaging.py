@@ -146,17 +146,27 @@ TRUTH_RTOL = 1e-6
 # unconvolved component model or each residual pixel to reproduce its history.
 # These are TW Hydra regression bounds, not general science/QA2 tolerances.
 # The existing 15% peak-image ceiling is retained, with additional masked
-# restored-image L2/flux checks at 15% and residual RMS agreement at 5%.
+# restored-image L2/flux checks at 15% and residual RMS agreement at 8%.
 # Float64 references and shallow imaging retain the tight checks above.
 # Float32 runs use one thread. With several threads the gridder adds into a
 # float32 grid in an order that changes from run to run, and so does the deep
 # CLEAN: with the default gridding kernel and 12 threads, the residual RMS
 # change of the worst case comparison ranged from 2.9 to 5.3 percent in five
 # repeats. The thread count is varied in double precision only.
+# One thread makes a float32 run reproducible on one platform, not across
+# platforms. AstroVIPER's C++ is compiled without contraction and computes the
+# same on every platform (the float64 runs reproduce their x86-64 truths on
+# Linux arm64), but the float32 rounding the deep CLEAN starts from also comes
+# from libraries outside it, which round differently per architecture. With
+# one thread the worst case residual RMS change is at most 3.7 percent on
+# x86-64 and 5.5 percent on Linux arm64 (channel 3, CI 2026-12-08), where the
+# restored L2 difference reaches 10 percent. The residual RMS bound of 8
+# percent is above every measured change, with the margin of about 1.5 that
+# the 15 percent image bounds have over that 10 percent.
 MULTI_CYCLE_SINGLE_RTOL = 0.15
 MULTI_CYCLE_DOUBLE_VS_SINGLE_RTOL = 0.15
 MULTI_CYCLE_WORST_CASE_RTOL = 0.15
-DEEP_CLEAN_RESIDUAL_RMS_RTOL = 0.05
+DEEP_CLEAN_RESIDUAL_RMS_RTOL = 0.08
 # Integrated restored flux is compared inside a source aperture taken from the
 # reference image (pixels above this fraction of the channel peak). The CLEAN
 # mask itself is the whole primary-beam-limited field, whose net flux is a

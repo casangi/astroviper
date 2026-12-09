@@ -286,14 +286,15 @@ bool fp_exceptions_masked() {
 
 // Whether the calling thread rounds to nearest without flushing subnormals
 // (results or operands) to zero: x86 MXCSR RC = 0, FTZ = 0, DAZ = 0; AArch64
-// FPCR RMode = 0, FZ = 0.
+// FPCR RMode = 0, FZ = 0, and DN, AH and FIZ clear (default NaNs and
+// alternate handling would change the NaN bits; FIZ is DAZ's counterpart).
 bool fp_default() {
 #if defined(__x86_64__) || defined(_M_X64) || (defined(__i386__) && defined(__SSE2__))
     return (__builtin_ia32_stmxcsr() & 0xE040u) == 0;
 #elif defined(__aarch64__)
     std::uint64_t fpcr;
     __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return (fpcr & 0x01C00000u) == 0;
+    return (fpcr & 0x03C00003u) == 0;
 #else
     return false;
 #endif

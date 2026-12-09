@@ -1238,3 +1238,29 @@ def test_the_host_mirrors_the_kernel_source():
         hogbom._S_REASON,
     ]
     assert "abort_flag = bar + 2;" in source and hogbom._ABORT == hogbom._BARRIER + 2
+
+
+def test_off_x86_a_call_with_non_finite_inputs_runs_on_the_cpu(monkeypatch):
+    """On a host other than x86-64 a call whose inputs are not all finite runs on
+    ``hogbom=fast`` (path ``routed``, reason ``"fp_environment"``), whose bits are
+    the reference's there: the device's exact arithmetic makes x86's default NaN
+    for an invalid operation, which an AArch64 reference does not. The decision
+    needs no device. With finite inputs the call is not routed for that reason."""
+    pytest.importorskip(
+        "astroviper._kernels.fast.hogbom._hogbom_fast_ext",
+        reason="fast kernels not built",
+    )
+    monkeypatch.setattr(hogbom, "_X86_64", False)
+    reported = _reported(monkeypatch)
+    from tests.unit.kernels.test_hogbom_fast import _dirty, _psf
+
+    data = _dirty(32, 32, _psf(32, 32, seed=66), 67)
+    data[5, 7] = np.nan
+    case = _case(32, 32, np.float64, planes=(1, 1, 1), niter=20, seed=66, data=data)
+    expected = _run(REFERENCE["clean_cube"], case)
+    actual = _run(GPU["clean_cube"], case)
+    _assert_same(expected, actual)
+    path, fields = reported[-1]
+    assert path == "routed" and fields.get("reason") == "fp_environment"
+    call = hogbom._bind("clean_cube", (), _arguments())
+    assert call is not None and hogbom._all_finite(call)
