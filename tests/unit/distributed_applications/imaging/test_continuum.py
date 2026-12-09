@@ -1172,8 +1172,8 @@ def test_tw_hydra_in_place_weights_match_memory_and_are_cleaned(
 
     reopened = open_processing_set(str(in_place_store))
     for _, ms_xdt in reopened.items():
-        assert "WEIGHT_IMAGING_CONTINUUM_CACHE" not in ms_xdt.ds
-        assert "weight_imaging" not in ms_xdt.ds.attrs["data_groups"]["base"]
+        assert "WEIGHT_IMAGING_CONTINUUM_CACHE" not in ms_xdt.dataset
+        assert "weight_imaging" not in ms_xdt.dataset.attrs["data_groups"]["base"]
 
 
 def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
@@ -1194,9 +1194,9 @@ def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
 
     reopened = open_processing_set(str(in_place_store))
     for _, ms_xdt in reopened.items():
-        cache_name = ms_xdt.ds.attrs["data_groups"]["base"]["weight_imaging"]
+        cache_name = ms_xdt.dataset.attrs["data_groups"]["base"]["weight_imaging"]
         assert cache_name == "WEIGHT_IMAGING_CONTINUUM_CACHE"
-        cached_weights = ms_xdt.ds[cache_name].values
+        cached_weights = ms_xdt.dataset[cache_name].values
         # Flagged or absent samples may remain NaN, as they do in memory.  The
         # cache is valid when it contains finite, positive imaging weights.
         assert np.isfinite(cached_weights).any()
@@ -1214,9 +1214,9 @@ def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
     )
     cleaned = open_processing_set(str(in_place_store))
     for _, ms_xdt in cleaned.items():
-        assert "WEIGHT_IMAGING_CONTINUUM_CACHE" in ms_xdt.ds
+        assert "WEIGHT_IMAGING_CONTINUUM_CACHE" in ms_xdt.dataset
         assert (
-            ms_xdt.ds.attrs["data_groups"]["base"]["weight_imaging"]
+            ms_xdt.dataset.attrs["data_groups"]["base"]["weight_imaging"]
             == "WEIGHT_IMAGING_CONTINUUM_CACHE"
         )
 
@@ -1624,7 +1624,7 @@ def test_tw_hydra_rerun_calculates_its_own_weights(
             zarr.consolidate_metadata(str(store), path=ms_name)
         zarr.consolidate_metadata(str(store))
     for _, ms_xdt in open_processing_set(str(store)).items():
-        data_group = ms_xdt.ds.attrs["data_groups"]["base"]
+        data_group = ms_xdt.dataset.attrs["data_groups"]["base"]
         assert data_group["weight_imaging"] == registered_name
     files = _store_snapshot(store, parse_metadata=weight_memory_mode == "in_place")
 

@@ -482,7 +482,7 @@ def _create_continuum_weight_cache_store(
     image_root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
 
     for ms_name, ms_xdt in ps_xdt.items():
-        data_groups = ms_xdt.ds.attrs.get("data_groups", {})
+        data_groups = ms_xdt.dataset.attrs.get("data_groups", {})
         if processing_set_data_group_name not in data_groups:
             raise KeyError(
                 f"Processing-set child {ms_name!r} does not contain data group "
@@ -553,12 +553,12 @@ def _create_continuum_weight_cache_store(
             target.attrs["_ARRAY_DIMENSIONS"] = list(dimensions)
 
         for dimension, size in zip(dimensions, source.shape, strict=True):
-            if dimension not in ms_xdt.ds.coords:
+            if dimension not in ms_xdt.dataset.coords:
                 raise KeyError(
                     f"Coordinate {dimension!r} required by the imaging weights "
                     f"is missing from processing-set child {ms_name!r}."
                 )
-            values = np.asarray(ms_xdt.ds.coords[dimension].values)
+            values = np.asarray(ms_xdt.dataset.coords[dimension].values)
             if values.shape != (size,):
                 raise ValueError(
                     f"Coordinate {dimension!r} in processing-set child "
@@ -655,7 +655,7 @@ def _persist_continuum_weight_cache_to_processing_set(
             destination[selection] = cached[selection]
 
         _, data_group_out = create_data_groups_in_and_out(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_in_name=processing_set_data_group_name,
             data_group_out_name=processing_set_data_group_name,
             data_group_out_modified={
@@ -664,12 +664,14 @@ def _persist_continuum_weight_cache_to_processing_set(
             overwrite=True,
         )
         modify_data_groups_xds(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_out_name=processing_set_data_group_name,
             data_group_out=data_group_out,
             description="AstroVIPER continuum imaging weights retained by request.",
         )
-        ms_group.attrs["data_groups"] = copy.deepcopy(ms_xdt.ds.attrs["data_groups"])
+        ms_group.attrs["data_groups"] = copy.deepcopy(
+            ms_xdt.dataset.attrs["data_groups"]
+        )
         zarr.consolidate_metadata(ps_store, path=ms_name)
     zarr.consolidate_metadata(ps_store)
 
@@ -3810,7 +3812,7 @@ def image_continuum_single_field(
     # supporting the direct-Zarr path, this lets cached-grid MFS cycles omit the
     # observed correlated-data variable from ordinary eager loads.
     first_ms = next(iter(ps_xdt.values()))
-    input_params["data_group"] = first_ms.ds.attrs["data_groups"][
+    input_params["data_group"] = first_ms.dataset.attrs["data_groups"][
         processing_set_data_group_name
     ]
 
@@ -3873,7 +3875,7 @@ def image_continuum_single_field(
     # behind by an earlier run, or written by another tool) are not used.
     registered_weight_names = set()
     for ms_xdt in ps_xdt.values():
-        data_group = ms_xdt.ds.attrs["data_groups"].get(
+        data_group = ms_xdt.dataset.attrs["data_groups"].get(
             processing_set_data_group_name, {}
         )
         if "weight_imaging" in data_group:
@@ -4520,7 +4522,7 @@ def image_continuum_single_field(
                 image_data_variables_keep,
                 not single_precision_image,
                 next(iter(ps_xdt.values()))
-                .ds.attrs.get("observation_info", {})
+                .dataset.attrs.get("observation_info", {})
                 .get("telescope_name")
                 or "UNKNOWN",
                 img_xds.frequency.attrs,

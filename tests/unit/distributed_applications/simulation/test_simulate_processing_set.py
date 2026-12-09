@@ -86,7 +86,7 @@ def test_full_stack_matches_processing_function(tmp_path):
     ps_xdt = open_processing_set(result["ps_store"])
     issues = check_datatree(ps_xdt)  # XRADIO MSv4 schema checker
     assert str(issues) == "No schema issues found", str(issues)
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     assert ms.sizes == {
         "time": 4,
         "baseline_id": 28,
@@ -112,10 +112,10 @@ def test_full_stack_matches_processing_function(tmp_path):
     np.testing.assert_allclose(ms.VISIBILITY.values, ref.VISIBILITY.values, atol=1e-12)
     np.testing.assert_allclose(ms.UVW.values, ref.UVW.values, atol=1e-9)
     # antenna and field sub-datasets
-    field = ps_xdt["VLA_SBand"]["field_and_source_base_xds"].ds
+    field = ps_xdt["VLA_SBand"]["field_and_source_base_xds"].dataset
     np.testing.assert_allclose(field.FIELD_PHASE_CENTER_DIRECTION.values, PC)
     assert field.FIELD_PHASE_CENTER_DIRECTION.attrs["frame"] == "icrs"
-    assert ps_xdt["VLA_SBand"]["antenna_xds"].ds.sizes["antenna_name"] == 8
+    assert ps_xdt["VLA_SBand"]["antenna_xds"].dataset.sizes["antenna_name"] == 8
 
 
 def test_mosaic_fields_noise_and_zernike(tmp_path):
@@ -138,9 +138,9 @@ def test_mosaic_fields_noise_and_zernike(tmp_path):
     ps_xdt = open_processing_set(result["ps_store"])
     issues = check_datatree(ps_xdt)  # XRADIO MSv4 schema checker
     assert str(issues) == "No schema issues found", str(issues)
-    ms = load_processing_set(result["ps_store"])["mosaic"].ds
+    ms = load_processing_set(result["ps_store"])["mosaic"].dataset
     assert list(ms.field_name.values) == ["A", "A", "B", "B"]
-    field = ps_xdt["mosaic"]["field_and_source_base_xds"].ds
+    field = ps_xdt["mosaic"]["field_and_source_base_xds"].dataset
     assert list(field.field_name.values) == ["A", "B"]
     np.testing.assert_allclose(
         field.FIELD_PHASE_CENTER_DIRECTION.values, np.concatenate([PC, pc2])
@@ -163,7 +163,7 @@ def test_mosaic_fields_noise_and_zernike(tmp_path):
         n_frequency_chunks=1,
         ms_name="mosaic",
     )
-    ms2 = load_processing_set(result2["ps_store"])["mosaic"].ds
+    ms2 = load_processing_set(result2["ps_store"])["mosaic"].dataset
     np.testing.assert_array_equal(ms.VISIBILITY.values, ms2.VISIBILITY.values)
 
 
@@ -185,7 +185,7 @@ def test_noise_collecting_area_is_the_antenna_dish_diameter(tmp_path):
         n_time_chunks=2,
         n_frequency_chunks=1,
     )
-    ms = load_processing_set(result["ps_store"])[result["ms_name"]].ds
+    ms = load_processing_set(result["ps_store"])[result["ms_name"]].dataset
     diameter = ant.ANTENNA_DISH_DIAMETER
     d1 = diameter.sel(antenna_name=ms.baseline_antenna1_name.values).values
     d2 = diameter.sel(antenna_name=ms.baseline_antenna2_name.values).values
@@ -225,7 +225,7 @@ def simulated_noise(tmp_path, name, **overrides):
         point_source_flux=np.zeros((1, 1, 1, 4)),
         **overrides,
     )
-    ms = load_processing_set(result["ps_store"])[result["ms_name"]].ds
+    ms = load_processing_set(result["ps_store"])[result["ms_name"]].dataset
     return ms.VISIBILITY.values
 
 
@@ -294,8 +294,8 @@ def test_spectral_windows_share_a_processing_set(tmp_path):
     run(tmp_path)  # replaces VLA_SBand and keeps VLA_CBand
     ps = open_processing_set(str(tmp_path / "vla_sim.ps.zarr"))
     assert set(ps.children) == {"VLA_SBand", "VLA_CBand"}
-    assert ps["VLA_SBand"].ds.frequency.values[0] == FREQ_PARAMS["freq_start"]
-    assert ps["VLA_CBand"].ds.frequency.values[0] == c_band["freq_start"]
+    assert ps["VLA_SBand"].dataset.frequency.values[0] == FREQ_PARAMS["freq_start"]
+    assert ps["VLA_CBand"].dataset.frequency.values[0] == c_band["freq_start"]
     assert str(check_datatree(ps)) == "No schema issues found"
 
 
@@ -320,7 +320,7 @@ def test_disk_sources_through_the_driver_match_the_processing_function(tmp_path)
         disk_source_shape=disk_shape,
         disk_source_limb_darkening=limb_darkening,
     )
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     assert (
         "2 limb-darkened disk source(s)"
         in ms.attrs["data_groups"]["base"]["description"]
@@ -376,7 +376,7 @@ def test_sky_components_through_the_driver(tmp_path):
         point_source_ra_dec=SRC + 2e-4,
         sky_components=components,
     )
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     description = ms.attrs["data_groups"]["base"]["description"]
     assert "2 point source(s), 1 annulus source(s), 1 m-ring source(s)" in description
     ant = kwargs["antenna_xds"]
@@ -465,7 +465,7 @@ def test_sky_image_output(tmp_path):
         rest.sum(axis=(2, 3)), [[2.0, 0.0, 0.0, 0.0]] * 3, atol=1e-3
     )
     # the store is a readable XRADIO image with the simulated frequency axis
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     np.testing.assert_allclose(img.frequency.values, ms.frequency.values)
     with pytest.raises(ValueError, match="polarization_coords"):
         run(
@@ -539,8 +539,8 @@ def test_sky_model_image_through_the_driver(tmp_path):
         sky_model_image=store,
         noise_params=None,
     )
-    point_ms = load_processing_set(point["ps_store"])["VLA_SBand"].ds
-    pixel_ms = load_processing_set(pixel["ps_store"])["VLA_SBand"].ds
+    point_ms = load_processing_set(point["ps_store"])["VLA_SBand"].dataset
+    pixel_ms = load_processing_set(pixel["ps_store"])["VLA_SBand"].dataset
     np.testing.assert_allclose(
         pixel_ms.VISIBILITY.values, point_ms.VISIBILITY.values, rtol=0, atol=1e-9
     )
@@ -729,7 +729,7 @@ def test_io_engines_write_the_same_visibilities(tmp_path):
             noise_params={"random_seed": 3},
             io_engine=io_engine,
         )
-        loaded[io_engine] = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+        loaded[io_engine] = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     for name in ("VISIBILITY", "UVW", "WEIGHT", "FLAG"):
         np.testing.assert_array_equal(
             loaded["chunk"][name].values, loaded["xradio"][name].values, err_msg=name

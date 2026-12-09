@@ -204,12 +204,12 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
         raise KeyError("The in-place continuum weight cache is not initialized.")
     cache_root = root[_CONTINUUM_WEIGHT_CACHE_GROUP]
     for ms_name, ms_xdt in ps_xdt.items():
-        data_groups = ms_xdt.ds.attrs.get("data_groups", {})
+        data_groups = ms_xdt.dataset.attrs.get("data_groups", {})
         weight_name = next(
             (
                 group.get("weight_imaging")
                 for group in data_groups.values()
-                if group.get("weight_imaging") in ms_xdt.ds
+                if group.get("weight_imaging") in ms_xdt.dataset
             ),
             None,
         )
@@ -218,7 +218,7 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
                 f"No calculated imaging weights are available for {ms_name!r}."
             )
 
-        weight = ms_xdt.ds[weight_name]
+        weight = ms_xdt.dataset[weight_name]
         if ms_name not in cache_root:
             raise KeyError(f"No in-place weight cache exists for {ms_name!r}.")
         ms_cache = cache_root[ms_name]
@@ -297,12 +297,12 @@ def _load_continuum_weights_in_place(
         indexers = []
         coordinates = {}
         for dimension in dimensions:
-            if dimension not in ms_xdt.ds.coords or dimension not in ms_cache:
+            if dimension not in ms_xdt.dataset.coords or dimension not in ms_cache:
                 raise KeyError(
                     f"Coordinate {dimension!r} required to load cached weights "
                     f"for {ms_name!r} is missing."
                 )
-            selected = np.asarray(ms_xdt.ds.coords[dimension].values)
+            selected = np.asarray(ms_xdt.dataset.coords[dimension].values)
             indexers.append(
                 _stored_coordinate_indexer(
                     ms_cache[dimension][:],
@@ -310,7 +310,7 @@ def _load_continuum_weights_in_place(
                     dimension,
                 )
             )
-            coordinates[dimension] = ms_xdt.ds.coords[dimension]
+            coordinates[dimension] = ms_xdt.dataset.coords[dimension]
 
         values = target.oindex[tuple(indexers)]
         weight_datasets[ms_name] = xr.Dataset(
@@ -996,7 +996,7 @@ def _unregister_imaging_weights_continuum(
                 f"registered in {ms_name!r}; they are calculated."
             )
             modify_data_groups_xds(
-                ms_xdt.ds,
+                ms_xdt.dataset,
                 data_group_out_name=processing_set_data_group_name,
                 data_group_out={
                     role: name
