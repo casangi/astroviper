@@ -4019,11 +4019,22 @@ def model_update_continuum_single_field(
             "t_residual_update",
             residual_timing["T_image_cube_task"].max(),
         )
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[
+        imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
+    ]
     # MVC's minor-cycle Hessian is approximate. Compare successive exact,
     # visibility-refreshed Taylor-zero residuals and stop a runaway before
     # another model update. Asp is excluded because a healthy scale change can
     # transiently raise its peak; its own scale-aware safeguards remain active.
-    if input_params.get("continuum_mode", "mfs") == "mvc" and deconvolver != "asp":
+    if imager.approximate_hessian and deconvolver != "asp":
         diverged = check_refreshed_residual_divergence(
             cycle_control_state, residual_imaging_dict
         )
@@ -4070,9 +4081,6 @@ def model_update_continuum_single_field(
     if stopcode.imaging != 0:
         # No processing-function update follows convergence. Validate the
         # actual final products here, with the same content-verified cache.
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-        )
         from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
             check_model_products,
         )
@@ -4148,18 +4156,6 @@ def model_update_continuum_single_field(
         model = residual.copy(data=previous_model.values.copy())
         model.attrs = previous_model.attrs.copy()
         img_xds["SKY_MODEL"] = model
-
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[
-        imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
-    ]
 
     (
         deconvolve_dict,

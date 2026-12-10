@@ -28,12 +28,22 @@ class Imager(metaclass=Interface):
         ``"single_field"``.
     continuum_mode : str or None
         The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
+    model_state_variables : tuple of str
+        The variables of a continuum imager's model state, which
+        ``accumulate_continuum_model`` copies from a model-update image;
+        ``()`` for a cube.
+    approximate_hessian : bool or None
+        Whether the model update of a continuum imager uses an approximate
+        Hessian, so that the model-update node checks the refreshed residual
+        for divergence (except with Asp); ``None`` for a cube.
     """
 
     name = None
     imaging_kind = None
     field_layout = None
     continuum_mode = None
+    model_state_variables = ()
+    approximate_hessian = None
 
     @staticmethod
     def imaging_setup(

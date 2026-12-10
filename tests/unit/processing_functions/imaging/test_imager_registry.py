@@ -37,11 +37,24 @@ METHODS = (
     "imaging_conclude",
 )
 
-# (imaging_kind, field_layout, continuum_mode) of each imager.
+# (imaging_kind, field_layout, continuum_mode, model_state_variables,
+# approximate_hessian) of each imager.
 CONSTANTS = {
-    "cube_single_field": ("cube", "single_field", None),
-    "continuum_single_field": ("continuum", "single_field", "mfs"),
-    "continuum_mvc_single_field": ("continuum", "single_field", "mvc"),
+    "cube_single_field": ("cube", "single_field", None, (), None),
+    "continuum_single_field": (
+        "continuum",
+        "single_field",
+        "mfs",
+        ("SKY_MODEL",),
+        False,
+    ),
+    "continuum_mvc_single_field": (
+        "continuum",
+        "single_field",
+        "mvc",
+        ("SKY_MODEL", "PRIMARY_BEAM"),
+        True,
+    ),
 }
 
 # The methods of Imager that each imager defines.
@@ -96,6 +109,8 @@ def test_every_registered_imager_is_an_interface_class_of_its_name(name):
         imager.imaging_kind,
         imager.field_layout,
         imager.continuum_mode,
+        imager.model_state_variables,
+        imager.approximate_hessian,
     ) == CONSTANTS[name]
     assert tuple(m for m in METHODS if m in imager.__dict__) == DEFINED[name]
     for method in DEFINED[name]:

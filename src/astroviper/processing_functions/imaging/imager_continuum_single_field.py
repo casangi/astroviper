@@ -2592,9 +2592,16 @@ def accumulate_continuum_model(
         raise KeyError("model_increment_xds does not contain 'SKY_MODEL'.")
 
     if previous_model_xds is None:
-        model_variable_names = ["SKY_MODEL"]
-        if continuum_mode == "mvc":
-            model_variable_names.append("PRIMARY_BEAM")
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+        )
+        from astroviper.processing_functions.imaging.imager_registry import (
+            IMAGERS,
+            imager_name,
+        )
+
+        imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+        model_variable_names = list(imager.model_state_variables)
 
         missing = [
             name for name in model_variable_names if name not in model_increment_xds
@@ -2749,6 +2756,8 @@ class ImagerContinuumSingleField(Imager):
     imaging_kind = "continuum"
     field_layout = "single_field"
     continuum_mode = "mfs"
+    model_state_variables = ("SKY_MODEL",)
+    approximate_hessian = False
 
     @staticmethod
     def imaging_setup(

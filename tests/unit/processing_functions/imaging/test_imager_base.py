@@ -12,6 +12,8 @@ def test_imager_declares_no_imager():
     assert Imager.imaging_kind is None
     assert Imager.field_layout is None
     assert Imager.continuum_mode is None
+    assert Imager.model_state_variables == ()
+    assert Imager.approximate_hessian is None
 
 
 @pytest.mark.parametrize(

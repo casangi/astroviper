@@ -1808,6 +1808,8 @@ class ImagerContinuumMvcSingleField(Imager):
     imaging_kind = "continuum"
     field_layout = "single_field"
     continuum_mode = "mvc"
+    model_state_variables = ("SKY_MODEL", "PRIMARY_BEAM")
+    approximate_hessian = True
 
     @staticmethod
     def imaging_setup(
