@@ -255,7 +255,7 @@ def _fringefit_global(
 
 # This doesn't use the dask stuff!
 # Deprecate it!
-def apply_cal_ps(
+def _apply_cal_serially(
     ps: ProcessingSetXdt,
     cal_tree: xr.DataTree,
     *,
@@ -277,7 +277,7 @@ def apply_cal_ps(
     return ps2
 
 
-def apply_cal_dask(
+def apply_cal_ps(
     ps: ProcessingSetXdt,
     cal_tree: xr.DataTree,
     *,
@@ -289,7 +289,10 @@ def apply_cal_dask(
 
     parallel_coords = {}
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps, ps_partition=["spectral_window_name", "scan_name"]
+        parallel_coords,
+        ps2,
+        ps_partition=["spectral_window_name", "scan_name"],
+        skip_empty=True,
     )
     input_params = {"cal_tree": cal_tree, "spw_map": spw_map}
     _distribute_ps_params(input_params, ps2, selection, ps_store)
@@ -298,7 +301,6 @@ def apply_cal_dask(
         node_task_data_mapping=node_task_data_mapping,
         node_task=_apply_cal_task,
         input_params=input_params,
-        # in_memory_compute=False,
     )
     print("Made a graph in apply_cal_dask")
     dask_graph = generate_dask_workflow(graph)

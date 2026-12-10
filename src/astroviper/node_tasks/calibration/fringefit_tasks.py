@@ -1,15 +1,26 @@
+import os
+
 import numpy as np
 import xarray as xr
-from scipy.optimize import minimize, root_scalar
+from scipy.optimize import minimize
 from scipy.special import ive
 
 from astroviper.distributed_applications.calibration.fringe_cal_xds import (
     make_empty_cal_xds,
 )
 from astroviper.distributed_applications.calibration.utils import combine_xdses
+from astroviper.node_tasks.calibration.kring_snr_jit import _HAVE_NUMBA
 from astroviper.processing_functions.calibration.fringe_functions import (
     SingleFringeJones,
 )
+
+# The scipy Newton path below costs ~6 us per call against ~0.4 us for the
+# numba one; both are noise next to the task they run in, so the plain
+# Python path is the default. Set ASTROVIPER_KRING_JIT=1 to opt into numba.
+_USE_JIT = _HAVE_NUMBA and os.environ.get("ASTROVIPER_KRING_JIT") == "1"
+
+if _HAVE_NUMBA:
+    from astroviper.node_tasks.calibration.kring_snr_jit import _kring_snr_jit
 
 
 # Kring magic: scipy.special.ive is the "exponentially-scaled modified
@@ -50,29 +61,73 @@ def aips_snr(peak: float, xcount: int, sumw_: float, sumww_: float) -> float:
     return snr
 
 
+def _kring_root(lhs: float) -> float:
+    """The k with kring_G(k**2/4)**2 == lhs, for 0 < lhs < 1.
+
+    The scipy twin of ``kring_snr_jit._kring_root``: a safeguarded Newton
+    iteration with the analytic derivative. With ``S = i0e + i1e`` the
+    Bessel identities ``I0' = I1`` and ``I1' = I0 - I1/gamma`` collapse to
+    ``dS/dgamma = -i1e/gamma``, giving
+
+        f(k)  = G**2 - lhs
+        f'(k) = G * (i0e - i1e) * sqrt(pi/2)
+
+    so the derivative reuses the same two Bessel evaluations as ``f``.
+    The starting guess comes from the asymptotics of ``G**2``
+    (``pi*gamma/2`` for small gamma, ``1 - 1/(4*gamma)`` for large), and
+    every iterate updates a bracket around the root; a Newton step that
+    leaves the bracket is replaced by a bisection step, so convergence
+    is guaranteed."""
+    # At rounding distance from lhs = 1 just return the root of the
+    # asymptote (relative error O(1 - lhs)).
+    if lhs > 1.0 - 1e-12:
+        return 1.0 / np.sqrt(1.0 - lhs)
+    k = 1.0 / np.sqrt(1.0 - lhs) if lhs > 0.5 else 2.0 * np.sqrt(2.0 * lhs / np.pi)
+    lo = 0.0  # f(0) = -lhs < 0
+    hi = np.inf
+    for _ in range(100):
+        gamma = (k * k) / 4.0
+        i0 = ive(0, gamma)
+        i1 = ive(1, gamma)
+        g = (i0 + i1) * np.sqrt(np.pi * gamma / 2.0)
+        f = g * g - lhs
+        df = g * (i0 - i1) * np.sqrt(np.pi / 2.0)
+        if f > 0.0:
+            hi = k
+        else:
+            lo = k
+        if hi - lo < 2e-12:
+            break
+        k_new = k - f / df if df > 0.0 else -1.0
+        if not (lo < k_new < hi):
+            # Newton left the bracket: expand or bisect instead.
+            k_new = 2.0 * k if np.isinf(hi) else 0.5 * (lo + hi)
+        if abs(k_new - k) < 2e-12 + 1e-14 * k:
+            k = k_new
+            break
+        k = k_new
+    return k
+
+
 def kring_snr(peak: float, xcount: int, sumw_: float, sumww_: float) -> float:
-    n = xcount
-    if n == 0:
-        snr = 0
-    else:
-        ave_w = sumw_ / n
-        ave_w_sq = sumww_ / n
-        X = peak / n
-        lhs = float((X**2 * n - ave_w_sq) / (ave_w**2 * (n - 1)))
-        upper_k = 2
-        # print(f"{X=} {n=} {lhs=}")
-        while True:
-            if kring_f(upper_k, lhs) > 0:
-                break
-            upper_k *= 2
-        try:
-            res = root_scalar(
-                kring_f, args=(lhs,), bracket=(0, upper_k), method="bisect"
-            )
-            snr = np.sqrt(n) * res.root
-        except Exception:
-            snr = 0
-    return snr
+    if _USE_JIT:
+        return _kring_snr_jit(float(peak), float(xcount), float(sumw_), float(sumww_))
+    n = float(xcount)
+    if n < 2:  # no SNR from one sample (and n - 1 below)
+        return 0.0
+    ave_w = float(sumw_) / n
+    ave_w_sq = float(sumww_) / n
+    X = float(peak) / n
+    lhs = (X * X * n - ave_w_sq) / (ave_w * ave_w * (n - 1))
+    # lhs <= 0: no root (f(0) = -lhs >= 0, pure noise); lhs >= 1: no
+    # finite root (exactly coherent data with constant weights).
+    if not np.isfinite(lhs) or lhs <= 0.0 or lhs >= 1.0:
+        return 0.0
+    return np.sqrt(n) * _kring_root(lhs)
+
+
+def kring_snr_stub(peak: float, xcount: int, sumw_: float, sumww_: float) -> float:
+    return 1
 
 
 def get_ref_baselines(xds: xr.Dataset, ref_ant: str) -> list[int]:
@@ -112,7 +167,11 @@ def _resolve_ps(input_params: dict):
         return _resolved_ps_cache[key]
     from xradio.measurement_set.open_processing_set import open_processing_set
 
-    ps = open_processing_set(ps_store)
+    # array_backend="xarray" is lazy but dask-free: the task loads what it
+    # needs explicitly, and dask-backed variables would route every load
+    # through the distributed scheduler (same open_dataset key from every
+    # task, a different graph each time: dask #9888 run_spec warnings).
+    ps = open_processing_set(ps_store, array_backend="xarray")
     if selection:
         ps = ps.sel(**selection)
     while len(_resolved_ps_cache) >= 4:
@@ -143,12 +202,15 @@ def _fringe_fft_node_task(input_params: dict):
     xds2 = xds.sel(polarization=par_hands).isel(**data_selection[name])
     ddelay, drate = getFourierSpacings(xds2, npad)
     ref_baselines = get_ref_baselines(xds2, ref_ant)
-    vis = xds2[vis_key].sel(baseline_id=ref_baselines)
+    # Load each lazy variable into memory exactly once: the sums, counts
+    # and phasors below would otherwise each rerun the dask graph and
+    # reread the zarr chunks.
+    vis = xds2[vis_key].sel(baseline_id=ref_baselines).load()
     if "uvw_label" in xds2.FLAG.dims:
-        flags = xds2.FLAG.sel(baseline_id=ref_baselines).any(dim="uvw_label")
+        flags = xds2.FLAG.sel(baseline_id=ref_baselines).any(dim="uvw_label").load()
     else:
-        flags = xds2.FLAG
-    weights = xds2.WEIGHT.sel(baseline_id=ref_baselines)
+        flags = xds2.FLAG.load()
+    weights = xds2.WEIGHT.sel(baseline_id=ref_baselines).load()
     summed_w = weights.sum(dim=["time", "frequency"], skipna=True)
     summed_ww = (weights * weights).sum(dim=["time", "frequency"], skipna=True)
     xcounts = (np.logical_not(vis.isnull())).sum(dim=["time", "frequency"])

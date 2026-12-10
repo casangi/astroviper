@@ -66,8 +66,7 @@ def fringe_fit(tmp_path_factory):
         ps_xdt,
         calibration_tree,
         selection=selection,
-        vis_key_in="VISIBILITY",
-        vis_key_out="VISIBILITY_CORRECTED",
+        ps_store=ps_store,
     )
     # the selection keeps every partition; only those of the interval hold data
     partitions = {
