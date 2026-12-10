@@ -32,16 +32,14 @@ from astroviper.utils.continuum_cache import (
     CONTINUUM_WEIGHT_CACHE_VARIABLE as _CONTINUUM_WEIGHT_CACHE_VARIABLE,
 )
 from astroviper.utils.continuum_cache import (
-    MFS_VISIBILITY_GRID_CACHE_GROUP as _MFS_VISIBILITY_GRID_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    MVC_VISIBILITY_GRID_CACHE_GROUP as _MVC_VISIBILITY_GRID_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    WIDEBAND_PRIMARY_BEAM_CACHE_GROUP as _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
     WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE as _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+)
+from astroviper.utils.continuum_cache import (
+    cache_array_dims,
+    create_cache_arrays,
+    open_cache_group,
+    remove_cache_group,
+    replace_cache_group,
 )
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -128,10 +126,7 @@ def _create_wideband_primary_beam_cache_store(
     """Create the temporary MVC channel-primary-beam cache in the image store."""
     import numpy as np
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP in root:
-        del root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
-    cache = root.create_group(_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP)
+    cache = replace_cache_group(image_store, "wideband_primary_beam")
 
     frequencies = np.asarray(frequency_values, dtype=np.float64)
     polarizations = tuple(correlations)
@@ -150,7 +145,6 @@ def _create_wideband_primary_beam_cache_store(
         min(512, shape[-2]),
         min(512, shape[-1]),
     )
-    zarr_format = root.metadata.zarr_format
     array_options = {
         "shape": shape,
         "dtype": np.dtype("<f4" if single_precision_image else "<f8"),
@@ -167,29 +161,17 @@ def _create_wideband_primary_beam_cache_store(
         "data": frequencies,
         "chunks": (min(1024, max(1, frequencies.size)),),
     }
-    if zarr_format == 3:
-        array_options["dimension_names"] = dimensions
-        frequency_options["dimension_names"] = ("frequency",)
-    else:
-        array_options["compressor"] = compressor
-
-    primary_beam = cache.create_array(
-        _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
-        **array_options,
+    create_cache_arrays(
+        cache,
+        {
+            _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: (dimensions, array_options),
+            "frequency": (("frequency",), frequency_options),
+        },
+        cache.metadata.zarr_format,
+        compressor,
     )
-    frequency = cache.create_array("frequency", **frequency_options)
-    if zarr_format == 2:
-        primary_beam.attrs["_ARRAY_DIMENSIONS"] = list(dimensions)
-        frequency.attrs["_ARRAY_DIMENSIONS"] = ["frequency"]
 
     zarr.consolidate_metadata(image_store)
-
-
-def _remove_wideband_primary_beam_cache(image_store):
-    """Remove the temporary MVC primary-beam cache if it exists."""
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP in root:
-        del root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
 
 
 def _create_mfs_visibility_grid_cache_store(
@@ -207,10 +189,7 @@ def _create_mfs_visibility_grid_cache_store(
         padded_grid_size,
     )
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MFS_VISIBILITY_GRID_CACHE_GROUP in root:
-        del root[_MFS_VISIBILITY_GRID_CACHE_GROUP]
-    cache = root.create_group(_MFS_VISIBILITY_GRID_CACHE_GROUP)
+    cache = replace_cache_group(image_store, "mfs_visibility_grid")
 
     n_taylor_terms = int(image_params["n_taylor_terms"])
     polarizations = np.asarray(tuple(correlations))
@@ -228,7 +207,7 @@ def _create_mfs_visibility_grid_cache_store(
         int(n_v),
     )
     normalization_shape = visibility_shape[:3]
-    zarr_format = root.metadata.zarr_format
+    zarr_format = cache.metadata.zarr_format
 
     visibility_options = {
         "shape": visibility_shape,
@@ -250,16 +229,14 @@ def _create_mfs_visibility_grid_cache_store(
         "fill_value": np.nan,
         "attributes": {"description": "Temporary MFS visibility normalization."},
     }
-    if zarr_format == 3:
-        visibility_options["dimension_names"] = visibility_dims
-        normalization_options["dimension_names"] = normalization_dims
-    else:
-        visibility_options["compressor"] = compressor
-        normalization_options["compressor"] = compressor
-
-    visibility = cache.create_array("VISIBILITY", **visibility_options)
-    normalization = cache.create_array(
-        "VISIBILITY_NORMALIZATION", **normalization_options
+    create_cache_arrays(
+        cache,
+        {
+            "VISIBILITY": (visibility_dims, visibility_options),
+            "VISIBILITY_NORMALIZATION": (normalization_dims, normalization_options),
+        },
+        zarr_format,
+        compressor,
     )
 
     coordinate_values = {
@@ -275,15 +252,7 @@ def _create_mfs_visibility_grid_cache_store(
             # data, not missing-value sentinels for xarray's Zarr decoder.
             "fill_value": None,
         }
-        if zarr_format == 3:
-            options["dimension_names"] = (name,)
-        coordinate = cache.create_array(name, **options)
-        if zarr_format == 2:
-            coordinate.attrs["_ARRAY_DIMENSIONS"] = [name]
-
-    if zarr_format == 2:
-        visibility.attrs["_ARRAY_DIMENSIONS"] = list(visibility_dims)
-        normalization.attrs["_ARRAY_DIMENSIONS"] = list(normalization_dims)
+        create_cache_arrays(cache, {name: ((name,), options)}, zarr_format, compressor)
 
     cache.attrs["data_groups"] = {
         "residual": {
@@ -293,13 +262,6 @@ def _create_mfs_visibility_grid_cache_store(
     }
     cache.attrs["visibility_grid_source"] = "observed_data"
     zarr.consolidate_metadata(image_store)
-
-
-def _remove_mfs_visibility_grid_cache(image_store):
-    """Remove the temporary disk-backed MFS observed-grid cache if present."""
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MFS_VISIBILITY_GRID_CACHE_GROUP in root:
-        del root[_MFS_VISIBILITY_GRID_CACHE_GROUP]
 
 
 def _create_mvc_visibility_grid_cache_store(
@@ -318,10 +280,7 @@ def _create_mvc_visibility_grid_cache_store(
         padded_grid_size,
     )
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MVC_VISIBILITY_GRID_CACHE_GROUP in root:
-        del root[_MVC_VISIBILITY_GRID_CACHE_GROUP]
-    cache = root.create_group(_MVC_VISIBILITY_GRID_CACHE_GROUP)
+    cache = replace_cache_group(image_store, "mvc_visibility_grid")
 
     frequencies = np.asarray(frequency_values, dtype=np.float64)
     polarizations = tuple(correlations)
@@ -339,7 +298,6 @@ def _create_mvc_visibility_grid_cache_store(
         int(n_v),
     )
     normalization_shape = visibility_shape[:3]
-    zarr_format = root.metadata.zarr_format
 
     visibility_options = {
         "shape": visibility_shape,
@@ -365,32 +323,18 @@ def _create_mvc_visibility_grid_cache_store(
         "data": frequencies,
         "chunks": (min(1024, max(1, frequencies.size)),),
     }
-    if zarr_format == 3:
-        visibility_options["dimension_names"] = visibility_dims
-        normalization_options["dimension_names"] = normalization_dims
-        frequency_options["dimension_names"] = ("frequency",)
-    else:
-        visibility_options["compressor"] = compressor
-        normalization_options["compressor"] = compressor
-
-    visibility = cache.create_array("VISIBILITY", **visibility_options)
-    normalization = cache.create_array(
-        "VISIBILITY_NORMALIZATION", **normalization_options
+    create_cache_arrays(
+        cache,
+        {
+            "VISIBILITY": (visibility_dims, visibility_options),
+            "VISIBILITY_NORMALIZATION": (normalization_dims, normalization_options),
+            "frequency": (("frequency",), frequency_options),
+        },
+        cache.metadata.zarr_format,
+        compressor,
     )
-    frequency = cache.create_array("frequency", **frequency_options)
-    if zarr_format == 2:
-        visibility.attrs["_ARRAY_DIMENSIONS"] = list(visibility_dims)
-        normalization.attrs["_ARRAY_DIMENSIONS"] = list(normalization_dims)
-        frequency.attrs["_ARRAY_DIMENSIONS"] = ["frequency"]
 
     zarr.consolidate_metadata(image_store)
-
-
-def _remove_mvc_visibility_grid_cache(image_store):
-    """Remove the temporary disk-backed MVC observed-grid cache if present."""
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MVC_VISIBILITY_GRID_CACHE_GROUP in root:
-        del root[_MVC_VISIBILITY_GRID_CACHE_GROUP]
 
 
 def _check_continuum_cache_tasks(node_task_data_mapping, cache_mapping, *, cache_name):
@@ -501,9 +445,7 @@ def _create_continuum_weight_cache_store(
 
     # The output image belongs to this run, so separate image stores provide
     # independent caches without locking or per-run names in the input PS.
-    if _CONTINUUM_WEIGHT_CACHE_GROUP in image_root:
-        del image_root[_CONTINUUM_WEIGHT_CACHE_GROUP]
-    cache_root = image_root.create_group(_CONTINUUM_WEIGHT_CACHE_GROUP)
+    cache_root = replace_cache_group(image_store, "imaging_weights")
     output_zarr_format = image_root.metadata.zarr_format
 
     for ms_name, ms_xdt, source in weight_sources:
@@ -530,17 +472,12 @@ def _create_continuum_weight_cache_store(
             "fill_value": np.nan,
             "attributes": dict(source.attrs),
         }
-        if output_zarr_format == 3:
-            create_options["dimension_names"] = dimensions
-        else:
-            create_options["compressor"] = compressor
-
-        target = ms_cache.create_array(
-            _CONTINUUM_WEIGHT_CACHE_VARIABLE,
-            **create_options,
+        create_cache_arrays(
+            ms_cache,
+            {_CONTINUUM_WEIGHT_CACHE_VARIABLE: (dimensions, create_options)},
+            output_zarr_format,
+            compressor,
         )
-        if output_zarr_format == 2:
-            target.attrs["_ARRAY_DIMENSIONS"] = list(dimensions)
 
         for dimension, size in zip(dimensions, source.shape, strict=True):
             if dimension not in ms_xdt.ds.coords:
@@ -558,22 +495,14 @@ def _create_continuum_weight_cache_store(
                 "data": values,
                 "chunks": (min(1024, max(1, size)),),
             }
-            if output_zarr_format == 3:
-                coordinate_options["dimension_names"] = (dimension,)
-            coordinate = ms_cache.create_array(dimension, **coordinate_options)
-            if output_zarr_format == 2:
-                coordinate.attrs["_ARRAY_DIMENSIONS"] = [dimension]
+            create_cache_arrays(
+                ms_cache,
+                {dimension: ((dimension,), coordinate_options)},
+                output_zarr_format,
+                compressor,
+            )
 
     zarr.consolidate_metadata(image_store)
-
-
-def _remove_continuum_weight_cache(
-    image_store,
-):
-    """Remove the temporary disk-backed imaging-weight cache if present."""
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _CONTINUUM_WEIGHT_CACHE_GROUP in root:
-        del root[_CONTINUUM_WEIGHT_CACHE_GROUP]
 
 
 def _persist_continuum_weight_cache_to_processing_set(
@@ -590,10 +519,12 @@ def _persist_continuum_weight_cache_to_processing_set(
         modify_data_groups_xds,
     )
 
-    image_root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _CONTINUUM_WEIGHT_CACHE_GROUP not in image_root:
-        raise KeyError("The continuum imaging-weight cache is missing.")
-    cache_root = image_root[_CONTINUUM_WEIGHT_CACHE_GROUP]
+    cache_root = open_cache_group(
+        image_store,
+        "imaging_weights",
+        "r",
+        "The continuum imaging-weight cache is missing.",
+    )
     ps_root = zarr.open_group(ps_store, mode="r+", use_consolidated=False)
 
     # Validate all children before modifying the input Processing Set.
@@ -609,11 +540,7 @@ def _persist_continuum_weight_cache_to_processing_set(
         if _CONTINUUM_WEIGHT_CACHE_VARIABLE in ms_group:
             del ms_group[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
 
-        dimensions = (
-            tuple(cached.metadata.dimension_names)
-            if cached.metadata.zarr_format == 3
-            else tuple(cached.attrs["_ARRAY_DIMENSIONS"])
-        )
+        dimensions = cache_array_dims(cached)
         options = {
             "shape": cached.shape,
             "dtype": cached.dtype,
@@ -4436,11 +4363,11 @@ def image_continuum_single_field(
                 time.time() - persist_start
             )
         if continuum_mode == "mvc" and wideband_primary_beam_memory_mode == "in_place":
-            _remove_wideband_primary_beam_cache(image_store)
+            remove_cache_group(image_store, "wideband_primary_beam")
         if continuum_mode == "mvc" and visibility_memory_mode == "in_place":
-            _remove_mvc_visibility_grid_cache(image_store)
+            remove_cache_group(image_store, "mvc_visibility_grid")
         if continuum_mode == "mfs" and visibility_memory_mode == "in_place":
-            _remove_mfs_visibility_grid_cache(image_store)
+            remove_cache_group(image_store, "mfs_visibility_grid")
         if output_image_format == "fits":
             import shutil
 
@@ -4484,7 +4411,7 @@ def image_continuum_single_field(
             os.path.join(image_store, _CONTINUUM_WEIGHT_CACHE_GROUP)
         ):
             start = time.time()
-            _remove_continuum_weight_cache(image_store)
+            remove_cache_group(image_store, "imaging_weights")
             timing_distributed_application["T_remove_in_place_weight_cache"] = (
                 time.time() - start
             )

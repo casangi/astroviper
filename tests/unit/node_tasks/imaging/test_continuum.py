@@ -1078,26 +1078,6 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
     assert result["timing_node_tasks"].iloc[0].n_processing_set_children == 1
 
 
-def test_stored_coordinate_indexer_supports_irregular_subsets():
-    """An irregular selected coordinate maps to exact on-disk positions."""
-    actual = continuum_node._stored_coordinate_indexer(
-        np.array([100.0, 101.0, 102.0, 103.0]),
-        np.array([103.0, 100.0, 102.0]),
-        "frequency",
-    )
-    np.testing.assert_array_equal(actual, [3, 0, 2])
-
-
-def test_stored_coordinate_indexer_rejects_missing_values():
-    """An in-place write fails rather than placing an unmatched coordinate."""
-    with pytest.raises(ValueError, match="absent from the in-place store"):
-        continuum_node._stored_coordinate_indexer(
-            np.array([100.0, 101.0]),
-            np.array([102.0]),
-            "frequency",
-        )
-
-
 @pytest.mark.parametrize("initial", [True, False])
 def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initial):
     """Node and Taylor adapter preserve the controller's per-plane controls."""

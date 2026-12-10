@@ -11,7 +11,11 @@ from astroviper.utils.continuum_cache import (
 from astroviper.utils.continuum_cache import (
     MFS_VISIBILITY_GRID_CACHE_GROUP as _MFS_VISIBILITY_GRID_CACHE_GROUP,
 )
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.utils.continuum_cache import (
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    cache_array_dims,
+    open_cache_group,
+)
 from astroviper.utils.continuum_cache import (
     MVC_OBSERVED_NORMALIZATION_CACHE as _MVC_OBSERVED_NORMALIZATION_CACHE,
 )
@@ -107,102 +111,23 @@ def _add_task_execution_metadata(timing_df, task_start):
         timing_df["worker_name"] = None
 
 
-def _stored_coordinate_indexer(stored_values, selected_values, dimension):
-    """Map a loaded coordinate onto its exact positions in the Zarr store."""
-    import numpy as np
-
-    stored_values = np.asarray(stored_values)
-    selected_values = np.asarray(selected_values)
-    if np.array_equal(stored_values, selected_values):
-        return slice(None)
-
-    if np.unique(stored_values).size != stored_values.size:
-        raise ValueError(f"Stored coordinate {dimension!r} contains duplicate values.")
-
-    positions = {
-        value.item() if hasattr(value, "item") else value: index
-        for index, value in enumerate(stored_values)
-    }
-    try:
-        indices = np.asarray(
-            [
-                positions[value.item() if hasattr(value, "item") else value]
-                for value in selected_values
-            ],
-            dtype=np.int64,
-        )
-    except KeyError as exc:
-        raise ValueError(
-            f"Selected coordinate {dimension!r} contains value {exc.args[0]!r} "
-            "that is absent from the in-place store."
-        ) from exc
-
-    return indices
-
-
-def _write_cache_region(io_engine, target, array_path, indexers, values):
-    """Write ``values`` at ``indexers`` of the cache array ``target``.
-
-    ``"xradio"`` writes the orthogonal selection with zarr-python. ``"chunk"``
-    writes whole chunks with :func:`astroviper.utils.chunk_io.write_zarr`: the
-    task owns the contiguous positions it writes along ``frequency`` (one chunk
-    per channel), every other dimension is written in full and positions the
-    task does not hold keep the cache's fill value.
-    """
-    import os
-
-    import numpy as np
-
-    if io_engine != "chunk":
-        target.oindex[tuple(indexers)] = values
-        return
-
-    import xarray as xr
-
-    from astroviper.utils import chunk_io
-
-    dims = (
-        tuple(target.metadata.dimension_names)
-        if target.metadata.zarr_format == 3
-        else tuple(target.attrs["_ARRAY_DIMENSIONS"])
-    )
-    axis = dims.index("frequency")
-    index = [
-        np.arange(n)[ix] if isinstance(ix, slice) else np.asarray(ix)
-        for ix, n in zip(indexers, target.shape, strict=True)
-    ]
-    owned = index[axis]
-    start, stop = int(owned.min()), int(owned.min()) + owned.size
-    if not np.array_equal(np.sort(owned), np.arange(start, stop)):
-        raise ValueError(
-            f"{array_path}: the task's frequency positions are not contiguous."
-        )
-    values = np.asarray(values)
-    shape = list(target.shape)
-    shape[axis] = stop - start
-    block = np.full(shape, target.fill_value, dtype=values.dtype)
-    index[axis] = owned - start
-    block[np.ix_(*index)] = values
-    store, name = os.path.split(array_path)
-    chunk_io.write_zarr(
-        store,
-        [name.lower()],
-        {"frequency": {"slice": slice(start, stop)}},
-        xr.Dataset({name: (dims, block)}),
-    )
-
-
 def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
     """Write task-local imaging weights into the output-store cache."""
     import os
 
     import numpy as np
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _CONTINUUM_WEIGHT_CACHE_GROUP not in root:
-        raise KeyError("The in-place continuum weight cache is not initialized.")
-    cache_root = root[_CONTINUUM_WEIGHT_CACHE_GROUP]
+    from astroviper.utils.continuum_cache import (
+        stored_coordinate_indexer,
+        write_cache_region,
+    )
+
+    cache_root = open_cache_group(
+        image_store,
+        "imaging_weights",
+        "r+",
+        "The in-place continuum weight cache is not initialized.",
+    )
     for ms_name, ms_xdt in ps_xdt.items():
         data_groups = ms_xdt.ds.attrs.get("data_groups", {})
         weight_name = next(
@@ -229,10 +154,7 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
             )
 
         target = ms_cache[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        if target.metadata.zarr_format == 3:
-            dimensions = tuple(target.metadata.dimension_names)
-        else:
-            dimensions = tuple(target.attrs["_ARRAY_DIMENSIONS"])
+        dimensions = cache_array_dims(target)
         if weight.dims != dimensions:
             raise ValueError(
                 f"Calculated imaging-weight dimensions for {ms_name!r} are "
@@ -247,14 +169,14 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
                     f"weights for {ms_name!r} is missing."
                 )
             indexers.append(
-                _stored_coordinate_indexer(
+                stored_coordinate_indexer(
                     ms_cache[dimension][:],
                     weight.coords[dimension].values,
                     dimension,
                 )
             )
 
-        _write_cache_region(
+        write_cache_region(
             io_engine,
             target,
             os.path.join(
@@ -276,12 +198,15 @@ def _load_continuum_weights_in_place(
     """Load only this task's imaging-weight partition from the output cache."""
     import numpy as np
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _CONTINUUM_WEIGHT_CACHE_GROUP not in root:
-        raise KeyError("The in-place continuum weight cache is missing.")
-    cache_root = root[_CONTINUUM_WEIGHT_CACHE_GROUP]
+    from astroviper.utils.continuum_cache import stored_coordinate_indexer
+
+    cache_root = open_cache_group(
+        image_store,
+        "imaging_weights",
+        "r",
+        "The in-place continuum weight cache is missing.",
+    )
     weight_datasets = {}
 
     for ms_name, ms_xdt in ps_xdt.items():
@@ -289,11 +214,7 @@ def _load_continuum_weights_in_place(
             raise KeyError(f"No cached imaging weights exist for {ms_name!r}.")
         ms_cache = cache_root[ms_name]
         target = ms_cache[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
-        dimensions = (
-            tuple(target.metadata.dimension_names)
-            if target.metadata.zarr_format == 3
-            else tuple(target.attrs["_ARRAY_DIMENSIONS"])
-        )
+        dimensions = cache_array_dims(target)
         indexers = []
         coordinates = {}
         for dimension in dimensions:
@@ -304,7 +225,7 @@ def _load_continuum_weights_in_place(
                 )
             selected = np.asarray(ms_xdt.ds.coords[dimension].values)
             indexers.append(
-                _stored_coordinate_indexer(
+                stored_coordinate_indexer(
                     ms_cache[dimension][:],
                     selected,
                     dimension,
@@ -387,34 +308,36 @@ def _write_wideband_primary_beam_in_place(primary_beam_xds, image_store, io_engi
     import os
 
     import numpy as np
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC primary-beam cache has not been initialized.")
-    cache = root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
+    from astroviper.utils.continuum_cache import (
+        stored_coordinate_indexer,
+        write_cache_region,
+    )
+
+    cache = open_cache_group(
+        image_store,
+        "wideband_primary_beam",
+        "r+",
+        "The in-place MVC primary-beam cache has not been initialized.",
+    )
     target = cache[_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
     primary_beam_name = primary_beam_xds.attrs.get(
         "primary_beam_name",
         _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     )
     primary_beam = primary_beam_xds[primary_beam_name]
-    dimensions = (
-        tuple(target.metadata.dimension_names)
-        if target.metadata.zarr_format == 3
-        else tuple(target.attrs["_ARRAY_DIMENSIONS"])
-    )
+    dimensions = cache_array_dims(target)
     if primary_beam.dims != dimensions:
         raise ValueError(
             f"MVC primary-beam dimensions are {primary_beam.dims}; "
             f"expected {dimensions}."
         )
-    frequency_indexer = _stored_coordinate_indexer(
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
         primary_beam.coords["frequency"].values,
         "frequency",
     )
-    _write_cache_region(
+    write_cache_region(
         io_engine,
         target,
         os.path.join(
@@ -431,15 +354,18 @@ def _load_wideband_primary_beam_in_place(img_xds, image_store):
     """Load only this task's MVC primary-beam channels from the image cache."""
     import numpy as np
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC primary-beam cache is missing.")
-    cache = root[_WIDEBAND_PRIMARY_BEAM_CACHE_GROUP]
+    from astroviper.utils.continuum_cache import stored_coordinate_indexer
+
+    cache = open_cache_group(
+        image_store,
+        "wideband_primary_beam",
+        "r",
+        "The in-place MVC primary-beam cache is missing.",
+    )
     target = cache[_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
     frequency_values = np.asarray(img_xds.coords["frequency"].values, dtype=np.float64)
-    frequency_indexer = _stored_coordinate_indexer(
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
         frequency_values,
         "frequency",
@@ -475,7 +401,6 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
     import os
 
     import xarray as xr
-    import zarr
 
     if not isinstance(observed_grid_xds, xr.Dataset):
         raise TypeError(
@@ -483,9 +408,12 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
             f"{type(observed_grid_xds).__name__}."
         )
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MFS_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MFS visibility-grid cache is not initialized.")
+    open_cache_group(
+        image_store,
+        "mfs_visibility_grid",
+        "r+",
+        "The in-place MFS visibility-grid cache is not initialized.",
+    )
 
     if io_engine == "chunk":
         from astroviper.utils import chunk_io
@@ -508,11 +436,13 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
 def _load_mfs_visibility_grid_in_place(image_store):
     """Load the globally reduced observed MFS Taylor grid from the image store."""
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _MFS_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MFS visibility-grid cache is missing.")
+    open_cache_group(
+        image_store,
+        "mfs_visibility_grid",
+        "r",
+        "The in-place MFS visibility-grid cache is missing.",
+    )
 
     observed_grid_xds = xr.open_zarr(
         image_store,
@@ -565,26 +495,32 @@ def _write_mvc_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
     import os
 
     import numpy as np
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
-    if _MVC_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC visibility-grid cache is not initialized.")
-    cache = root[_MVC_VISIBILITY_GRID_CACHE_GROUP]
-    frequency_indexer = _stored_coordinate_indexer(
+    from astroviper.utils.continuum_cache import (
+        stored_coordinate_indexer,
+        write_cache_region,
+    )
+
+    cache = open_cache_group(
+        image_store,
+        "mvc_visibility_grid",
+        "r+",
+        "The in-place MVC visibility-grid cache is not initialized.",
+    )
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
         observed_grid_xds.coords["frequency"].values,
         "frequency",
     )
     group_path = os.path.join(image_store, _MVC_VISIBILITY_GRID_CACHE_GROUP)
-    _write_cache_region(
+    write_cache_region(
         io_engine,
         cache["VISIBILITY"],
         os.path.join(group_path, "VISIBILITY"),
         (slice(None), frequency_indexer, slice(None), slice(None), slice(None)),
         np.asarray(observed_grid_xds["VISIBILITY"].values),
     )
-    _write_cache_region(
+    write_cache_region(
         io_engine,
         cache["VISIBILITY_NORMALIZATION"],
         os.path.join(group_path, "VISIBILITY_NORMALIZATION"),
@@ -599,14 +535,17 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
 
     import numpy as np
     import xarray as xr
-    import zarr
 
-    root = zarr.open_group(image_store, mode="r", use_consolidated=False)
-    if _MVC_VISIBILITY_GRID_CACHE_GROUP not in root:
-        raise KeyError("The in-place MVC visibility-grid cache is missing.")
-    cache = root[_MVC_VISIBILITY_GRID_CACHE_GROUP]
+    from astroviper.utils.continuum_cache import stored_coordinate_indexer
+
+    cache = open_cache_group(
+        image_store,
+        "mvc_visibility_grid",
+        "r",
+        "The in-place MVC visibility-grid cache is missing.",
+    )
     frequency_values = np.asarray(img_xds.coords["frequency"].values, dtype=np.float64)
-    frequency_indexer = _stored_coordinate_indexer(
+    frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:], frequency_values, "frequency"
     )
     visibility = cache["VISIBILITY"].oindex[

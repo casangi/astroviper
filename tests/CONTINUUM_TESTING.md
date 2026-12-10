@@ -180,6 +180,7 @@ python -m pytest tests/unit/processing_functions/imaging/test_continuum*.py \
   tests/unit/processing_functions/imaging/imaging_setup/imaging_weighting/test_continuum_weight_density_products.py \
   tests/unit/node_tasks/imaging/test_continuum*.py \
   tests/unit/distributed_applications/imaging/test_continuum*.py \
+  tests/unit/utils/test_continuum_cache.py \
   tests/component/test_continuum_configurations.py -q
 
 python -m pytest tests/unit tests/component/test_continuum_configurations.py \
