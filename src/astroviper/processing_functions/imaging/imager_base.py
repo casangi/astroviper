@@ -201,6 +201,33 @@ class Imager(metaclass=Interface):
         raise NotImplementedError
 
     @staticmethod
+    def additive_variables(
+        gridder, is_first_cycle, restore, mvc_model_update_approximation
+    ):
+        """Name the variables of the continuum map tasks that their reduction sums.
+
+        For ``"continuum"`` only:
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`
+        calls it in each imaging cycle; its reducer
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
+        sums these variables of the map tasks over the frequency partitions.
+
+        Parameters
+        ----------
+        gridder, restore, mvc_model_update_approximation
+            As for
+            :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
+        is_first_cycle : bool
+            Whether the map tasks are those of the first imaging cycle.
+
+        Returns
+        -------
+        tuple of str
+            The names of the variables to sum.
+        """
+        raise NotImplementedError
+
+    @staticmethod
     def combine(img_xds):
         """Make the image from the products of the residual update.
 

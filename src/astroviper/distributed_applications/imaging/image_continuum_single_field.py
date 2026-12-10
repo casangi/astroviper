@@ -34,7 +34,6 @@ from astroviper.utils.continuum_cache import (
 from astroviper.utils.continuum_cache import (
     MFS_VISIBILITY_GRID_CACHE_GROUP as _MFS_VISIBILITY_GRID_CACHE_GROUP,
 )
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_ADDITIVE_VARIABLES
 from astroviper.utils.continuum_cache import (
     MVC_VISIBILITY_GRID_CACHE_GROUP as _MVC_VISIBILITY_GRID_CACHE_GROUP,
 )
@@ -3485,9 +3484,6 @@ def image_continuum_single_field(
     from xradio.image import make_empty_sky_image, write_image
     from xradio.measurement_set import open_processing_set
 
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
     from astroviper.processing_functions.imaging.utils import (
         CONTINUUM_IMAGING_TIMING_PHASES,
         CONTINUUM_MODEL_UPDATE_TIMING_PHASES,
@@ -3721,6 +3717,13 @@ def image_continuum_single_field(
     )
     timing_distributed_application["T_input_preflight"] = time.time() - preflight_start
     img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}
+
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
 
     start = time.time()
     image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
@@ -4039,54 +4042,12 @@ def image_continuum_single_field(
             # are reduced. Later cycles only produce new residual products; the
             # static PSF/PB products are supplied by
             # continuum_cycle_append_node.
-            if continuum_mode == "mfs":
-                # The map tasks return what the gridder accumulates (the uv
-                # grids, or the sums of the Taylor images and PSFs of the
-                # direct Fourier transform) with its normalizations.
-                reduce_input_params = {
-                    "continuum_mode": "mfs",
-                    "additive_variables": tuple(GRIDDERS[gridder].grid_roles.values())
-                    + (
-                        tuple(GRIDDERS[gridder].grid_uv_sampling_roles.values())
-                        if is_first_cycle
-                        else ()
-                    )
-                    + (
-                        (
-                            "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
-                            "MFS_PRIMARY_BEAM_FIT_MOMENTS",
-                        )
-                        if is_first_cycle and restore
-                        else ()
-                    ),
-                }
-            else:
-                mvc_residual_additive_variables = (
-                    "MVC_RESIDUAL_TAYLOR_NUMERATOR",
-                    "MVC_RESIDUAL_WEIGHT_SUM",
-                )
-                if (
-                    is_first_cycle
-                    and mvc_model_update_approximation == "local_beam_moments"
-                ):
-                    mvc_residual_additive_variables += MVC_LOCAL_BEAM_ADDITIVE_VARIABLES
-                if is_first_cycle:
-                    reduce_input_params = {
-                        "continuum_mode": "mvc",
-                        "additive_variables": mvc_residual_additive_variables
-                        + (
-                            "MVC_PSF_TAYLOR_NUMERATOR",
-                            "MVC_PSF_WEIGHT_SUM",
-                            "MVC_PRIMARY_BEAM_WEIGHTED_SUM",
-                            "MVC_PRIMARY_BEAM_TAYLOR_NUMERATOR",
-                            "MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS",
-                        ),
-                    }
-                else:
-                    reduce_input_params = {
-                        "continuum_mode": "mvc",
-                        "additive_variables": mvc_residual_additive_variables,
-                    }
+            reduce_input_params = {
+                "continuum_mode": imager.continuum_mode,
+                "additive_variables": imager.additive_variables(
+                    gridder, is_first_cycle, restore, mvc_model_update_approximation
+                ),
+            }
 
             # ---------------------------------------------------------
             # Configure the global continuum model-update append node.

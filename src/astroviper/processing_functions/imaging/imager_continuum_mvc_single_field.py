@@ -9,6 +9,7 @@ import xarray as xr
 
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.continuum_cache import (
+    MVC_LOCAL_BEAM_ADDITIVE_VARIABLES,
     MVC_LOCAL_BEAM_STATIC_VARIABLES,
     MVC_OBSERVED_NORMALIZATION_CACHE,
     MVC_OBSERVED_VISIBILITY_CACHE,
@@ -2477,3 +2478,25 @@ class ImagerContinuumMvcSingleField(Imager):
         """:meth:`Imager.prepare_model_uv`: none; the residual update predicts from the image-domain model."""
         model_uv_xds = None
         return model_uv_xds
+
+    @staticmethod
+    def additive_variables(
+        gridder, is_first_cycle, restore, mvc_model_update_approximation
+    ):
+        """:meth:`Imager.additive_variables`: the residual Taylor sums, in the first cycle with the local-beam moments of ``"local_beam_moments"`` and the PSF and primary-beam sums."""
+        mvc_residual_additive_variables = (
+            "MVC_RESIDUAL_TAYLOR_NUMERATOR",
+            "MVC_RESIDUAL_WEIGHT_SUM",
+        )
+        if is_first_cycle and mvc_model_update_approximation == "local_beam_moments":
+            mvc_residual_additive_variables += MVC_LOCAL_BEAM_ADDITIVE_VARIABLES
+        if is_first_cycle:
+            return mvc_residual_additive_variables + (
+                "MVC_PSF_TAYLOR_NUMERATOR",
+                "MVC_PSF_WEIGHT_SUM",
+                "MVC_PRIMARY_BEAM_WEIGHTED_SUM",
+                "MVC_PRIMARY_BEAM_TAYLOR_NUMERATOR",
+                "MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS",
+            )
+        else:
+            return mvc_residual_additive_variables

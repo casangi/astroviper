@@ -3264,3 +3264,32 @@ class ImagerContinuumSingleField(Imager):
             gridder=input_params.get("gridder", "anti_alias"),
         )
         return model_uv_xds
+
+    @staticmethod
+    def additive_variables(
+        gridder, is_first_cycle, restore, mvc_model_update_approximation
+    ):
+        """:meth:`Imager.additive_variables`: what the gridder accumulates, in the first cycle with its sampling and with ``restore`` the primary-beam fit sums."""
+        from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+            GRIDDERS,
+        )
+
+        # The map tasks return what the gridder accumulates (the uv
+        # grids, or the sums of the Taylor images and PSFs of the
+        # direct Fourier transform) with its normalizations.
+        return (
+            tuple(GRIDDERS[gridder].grid_roles.values())
+            + (
+                tuple(GRIDDERS[gridder].grid_uv_sampling_roles.values())
+                if is_first_cycle
+                else ()
+            )
+            + (
+                (
+                    "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
+                    "MFS_PRIMARY_BEAM_FIT_MOMENTS",
+                )
+                if is_first_cycle and restore
+                else ()
+            )
+        )
