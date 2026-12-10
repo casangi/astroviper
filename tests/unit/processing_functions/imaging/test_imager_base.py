@@ -24,6 +24,7 @@ def test_imager_declares_no_imager():
         "static_products",
         "fit_primary_beam_taylor",
         "model_update",
+        "prepare_model_uv",
         "imaging_conclude",
     ],
 )

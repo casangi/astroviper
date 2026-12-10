@@ -245,6 +245,18 @@ CHAIN = {
         f"{IM}/imager_continuum_single_field.py",
         "ImagerContinuumSingleField.combine",
     ): _dict("config"),
+    (
+        f"{IM}/imager_continuum_single_field.py",
+        "ImagerContinuumSingleField.model_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_mvc_single_field.py",
+        "ImagerContinuumMvcSingleField.model_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_single_field.py",
+        "ImagerContinuumSingleField.prepare_model_uv",
+    ): _dict("input_params"),
     # the gridders (grid, dft_image, dft): the interface, its implementations,
     # the call-site functions and their callers
     (f"{GR}/gridder_base.py", "Gridder.grid"): KEYWORD,
@@ -406,6 +418,7 @@ INTERFACE_METHODS = {
     # Imager's methods that every imager implements
     (f"{IM}/imager_base.py", "Imager.imaging_setup"),
     (f"{IM}/imager_base.py", "Imager.residual_update"),
+    (f"{IM}/imager_base.py", "Imager.model_update"),
 }
 
 #: The registries of the interface classes: (file, name) of a module-level
@@ -440,10 +453,6 @@ DOCUMENTED_BY = {
     (f"{GR}/gridder_base.py", "Gridder.grid_uv_sampling"): (
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
-    ),
-    (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField.model_update"): (
-        ":meth:`Imager.model_update`",
-        (f"{IM}/imager_base.py", "Imager.model_update"),
     ),
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
@@ -1669,6 +1678,18 @@ def test_the_walk_sees_every_edge(tree):
         (
             (f"{NT}/imaging/image_continuum_single_field.py", "_prepare_continuum_image"),
             (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.combine"),
+        ),
+        (
+            (f"{NT}/imaging/image_continuum_single_field.py", "model_update_continuum_single_field"),
+            (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.model_update"),
+        ),
+        (
+            (f"{NT}/imaging/image_continuum_single_field.py", "model_update_continuum_single_field"),
+            (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.model_update"),
+        ),
+        (
+            (f"{NT}/imaging/image_continuum_single_field.py", "_prepare_post_update_continuum_model_state"),
+            (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.prepare_model_uv"),
         ),
     ]:  # fmt: skip
         assert edge in edges

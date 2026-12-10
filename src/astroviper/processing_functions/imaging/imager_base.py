@@ -286,6 +286,16 @@ class Imager(metaclass=Interface):
     ):
         """Update the model from the residual.
 
+        For ``"continuum"``: the arguments ``img_xds, deconvolver,
+        deconvolve_params, is_first_cycle, processing_function_threads,
+        image_data_group_in_name, image_data_group_out_name,
+        write_back_deconvolver_residual, *, kernels, input_checked,
+        product_config, hessian_cache`` of
+        :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`,
+        which
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.model_update_continuum_single_field`
+        passes; it returns what that function returns.
+
         Parameters
         ----------
         img_xds, deconvolver, deconvolve_params, model_exists, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
@@ -301,6 +311,33 @@ class Imager(metaclass=Interface):
             The statistics of the model update.
         timing_df : pandas.DataFrame
             One-row timing frame of the model update.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def prepare_model_uv(model_xds, input_params, *, input_checked=False):
+        """Prepare the model for the visibility prediction of the next residual update.
+
+        For ``"continuum"`` only:
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
+        calls it after accumulating the model.
+
+        Parameters
+        ----------
+        model_xds : xarray.Dataset
+            The accumulated image-domain Taylor model.
+        input_params : dict
+            The parameters of the append node.
+        input_checked : bool, optional
+            As in
+            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The model that the visibility prediction of the next residual
+            update reads; ``None`` when that prediction starts from the
+            image-domain model.
         """
         raise NotImplementedError
 

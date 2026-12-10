@@ -33,6 +33,7 @@ METHODS = (
     "static_products",
     "fit_primary_beam_taylor",
     "model_update",
+    "prepare_model_uv",
     "imaging_conclude",
 )
 
@@ -59,6 +60,8 @@ DEFINED = {
         "combine",
         "static_products",
         "fit_primary_beam_taylor",
+        "model_update",
+        "prepare_model_uv",
         "imaging_conclude",
     ),
     "continuum_mvc_single_field": (
@@ -68,6 +71,8 @@ DEFINED = {
         "combine",
         "static_products",
         "fit_primary_beam_taylor",
+        "model_update",
+        "prepare_model_uv",
         "imaging_conclude",
     ),
 }

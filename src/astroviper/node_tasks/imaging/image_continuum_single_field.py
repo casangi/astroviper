@@ -2995,9 +2995,15 @@ def _prepare_post_update_continuum_model_state(
     model_uv_xds : xarray.Dataset or None
         Fourier-domain MFS Taylor model, or ``None`` for MVC.
     """
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
         accumulate_continuum_model,
-        prepare_model_uv_continuum_single_field,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
 
     is_first_cycle = bool(input_params.get("is_first_cycle", True))
@@ -3015,30 +3021,10 @@ def _prepare_post_update_continuum_model_state(
         input_checked=input_checked or input_params.get("input_checked", False),
     )
 
-    if continuum_mode == "mfs":
-        model_uv_xds = prepare_model_uv_continuum_single_field(
-            model_xds,
-            image_params=input_params["image_params"],
-            instrument_polarization_basis=input_params.get(
-                "instrument_polarization_basis",
-                "linear",
-            ),
-            single_precision_image=input_params.get(
-                "single_precision_image",
-                True,
-            ),
-            processing_function_threads=input_params.get(
-                "processing_function_threads",
-                1,
-            ),
-            fft_backend=input_params.get("fft_backend", "pyfftw"),
-            gridding_kernel_params=input_params.get("gridding_kernel_params"),
-            kernels=input_params.get("kernels"),
-            input_checked=input_checked or input_params.get("input_checked", False),
-            gridder=input_params.get("gridder", "anti_alias"),
-        )
-    elif continuum_mode == "mvc":
-        model_uv_xds = None
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    model_uv_xds = imager.prepare_model_uv(
+        model_xds, input_params=input_params, input_checked=input_checked
+    )
 
     return model_xds, model_uv_xds
 
@@ -3911,9 +3897,6 @@ def model_update_continuum_single_field(
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
         build_continuum_residual_imaging_dict,
     )
-    from astroviper.processing_functions.imaging.model_update.model_update import (
-        model_update_mtmfs_single_field,
-    )
     from astroviper.processing_functions.imaging.utils import (
         check_convergence,
         check_refreshed_residual_divergence,
@@ -4166,10 +4149,22 @@ def model_update_continuum_single_field(
         model.attrs = previous_model.attrs.copy()
         img_xds["SKY_MODEL"] = model
 
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[
+        imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
+    ]
+
     (
         deconvolve_dict,
         model_update_return_df,
-    ) = model_update_mtmfs_single_field(
+    ) = imager.model_update(
         img_xds,
         deconvolver,
         deconvolve_params,

@@ -3193,3 +3193,65 @@ class ImagerContinuumSingleField(Imager):
                 primary_beam_limit=input_params.get("primary_beam_limit", 0.2),
             ).to_dataset()
         return restoration_xds
+
+    @staticmethod
+    def model_update(
+        img_xds,
+        deconvolver,
+        deconvolve_params,
+        is_first_cycle=True,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="model",
+        write_back_deconvolver_residual=False,
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        product_config=None,
+        hessian_cache=None,
+    ):
+        """:meth:`Imager.model_update` by :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`."""
+        from astroviper.processing_functions.imaging.model_update.model_update import (
+            model_update_mtmfs_single_field,
+        )
+
+        return model_update_mtmfs_single_field(
+            img_xds,
+            deconvolver,
+            deconvolve_params,
+            is_first_cycle=is_first_cycle,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            write_back_deconvolver_residual=write_back_deconvolver_residual,
+            kernels=kernels,
+            input_checked=input_checked,
+            product_config=product_config,
+            hessian_cache=hessian_cache,
+        )
+
+    @staticmethod
+    def prepare_model_uv(model_xds, input_params, *, input_checked=False):
+        """:meth:`Imager.prepare_model_uv` by :func:`~astroviper.processing_functions.imaging.imager_continuum_single_field.prepare_model_uv_continuum_single_field`."""
+        model_uv_xds = prepare_model_uv_continuum_single_field(
+            model_xds,
+            image_params=input_params["image_params"],
+            instrument_polarization_basis=input_params.get(
+                "instrument_polarization_basis",
+                "linear",
+            ),
+            single_precision_image=input_params.get(
+                "single_precision_image",
+                True,
+            ),
+            processing_function_threads=input_params.get(
+                "processing_function_threads",
+                1,
+            ),
+            fft_backend=input_params.get("fft_backend", "pyfftw"),
+            gridding_kernel_params=input_params.get("gridding_kernel_params"),
+            kernels=input_params.get("kernels"),
+            input_checked=input_checked or input_params.get("input_checked", False),
+            gridder=input_params.get("gridder", "anti_alias"),
+        )
+        return model_uv_xds
