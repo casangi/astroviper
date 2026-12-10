@@ -56,8 +56,10 @@ Each call takes one path, reported to the kernel switch for its trace line:
     ``reason``, and the first such call is logged), and every call the GPU
     entries do not take as given: an argument of another type than the
     production callers pass (an array subclass, a scalar that is not a Python
-    or NumPy number, a clean box that is not a tuple), and the calls
-    ``hogbom=fast`` declines.
+    or NumPy number, a clean box that is not a tuple), the calls
+    ``hogbom=fast`` declines, and on a host other than x86-64 the calls whose
+    inputs are not all finite (reason ``"fp_environment"``: the device makes
+    x86's default NaN, see ``_X86_64``).
 ``"declined"``
     The reference ran it, because ``hogbom=fast`` declined it (every call that
     the reference binding would not run exactly as given, so that its
@@ -91,6 +93,7 @@ import ctypes.util
 import functools
 import logging
 import operator
+import platform
 import time
 from typing import NamedTuple
 
@@ -257,6 +260,21 @@ class _DoesNotFit(RuntimeError):
     the call writes anything)."""
 
 
+#: Whether the host is x86-64, whose NaN results (SSE2's default NaN) the device's exact arithmetic makes
+#: (cuda/exact_fp.cuh). On another host a call whose inputs are not all finite runs on the CPU (reason
+#: ``"fp_environment"``): an invalid operation there gives the host's NaN, which the device would not.
+_X86_64 = platform.machine().lower() in ("x86_64", "amd64")
+
+
+def _all_finite(call):
+    """Whether every value a call reads is finite (only then can it not reach an invalid operation)."""
+    arrays = (call.residual, call.psf, call.model, call.threshold)
+    scalars = np.array([call.gain, call.speedup, call.peak_factor], dtype=np.float64)
+    return bool(np.isfinite(scalars).all()) and all(
+        bool(np.isfinite(a).all()) for a in arrays if a is not None
+    )
+
+
 def _call(entry, floor, limit, args, kwargs):
     """A call of ``entry`` with the floor (None: ``DEFAULT_MIN_SIZE``) and the
     device memory limit of :func:`bind`."""
@@ -264,6 +282,8 @@ def _call(entry, floor, limit, args, kwargs):
     call = _bind(entry, args, kwargs)
     if call is None or not _on_gpu(call, floor):
         return _on_cpu(entry, args, kwargs)
+    if not _X86_64 and not _all_finite(call):
+        return _on_cpu(entry, args, kwargs, reason="fp_environment")
     stats = {}
     try:
         result = _run(call, stats, limit)

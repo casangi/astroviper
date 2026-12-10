@@ -433,8 +433,26 @@ class Device:
 
 _NO_CUPY = (
     "CuPy is not available (install the gpu extra, "
-    "pip install 'astroviper[gpu]', on Linux x86-64): "
+    "pip install 'astroviper[gpu]', on Linux x86-64 or aarch64): "
 )
+
+
+def nvidia_driver():
+    """The NVIDIA driver this host has, found without loading it or touching a
+    device: the first line of ``/proc/driver/nvidia/version`` on Linux, else
+    the driver library's name where the loader finds one; None without one
+    (macOS, a node without a GPU, a container without the driver)."""
+    try:
+        with open("/proc/driver/nvidia/version") as f:
+            return f.readline().strip() or "NVIDIA driver"
+    except OSError:
+        pass
+    import ctypes.util
+
+    return ctypes.util.find_library("cuda")
+
+
+_said_no_driver = False
 
 
 def check_environment():
@@ -442,10 +460,18 @@ def check_environment():
     touching the device: an installed CuPy, and NVRTC and the CUDA headers
     where CuPy's ``cuda.pathfinder`` looks for them at the first compile
     (``RuntimeError``; a CuPy without ``cuda.pathfinder`` finds them its own
-    way)."""
+    way). On a host without an NVIDIA driver it says so once, at INFO (the
+    first GPU call fails there; ``python -m astroviper._kernels --report``)."""
+    global _said_no_driver
     spec = importlib.util.find_spec("cupy")
     if spec is None:
         raise RuntimeError(_NO_CUPY + "no module named 'cupy'")
+    if not _said_no_driver and nvidia_driver() is None:
+        _said_no_driver = True
+        _logger.info(
+            "no NVIDIA driver found on this host: a GPU kernel's first call will fail here "
+            "(python -m astroviper._kernels --report)"
+        )
     try:
         from cuda import pathfinder
     except ImportError:

@@ -3,8 +3,8 @@
 // probe (probe.cpp), whose sources it compiles again, and what its device
 // sites add: the dynamic loader's API (<dlfcn.h>: dlopen with RTLD_NOLOAD
 // reaches the CUDA driver only if CuPy has loaded it, and dlsym resolves its
-// entry points), thread-local state and the calling thread's MXCSR, read once
-// per call (the device runs only in the default floating-point state). The
+// entry points), thread-local state and the calling thread's floating-point state (x86-64
+// MXCSR, AArch64 FPCR), read once per call (the device runs only in the default floating-point state). The
 // check links the probe without the module's ${CMAKE_DL_LIBS}, which C
 // libraries before glibc 2.34 need for dlopen, so the loader's functions are
 // named here only where they are not called (decltype), never called: a C
@@ -13,7 +13,9 @@
 // value main returns only states what the calls are for.
 #include <dlfcn.h>
 #include <sys/mman.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -62,8 +64,16 @@ int main() {
     void* mapped = mmap(nullptr, 1 << 22, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     const bool unmapped = mapped != MAP_FAILED && munmap(mapped, 1 << 22) == 0;
     std::deque<std::list<int>> cache(1);
+#if defined(__x86_64__) || defined(_M_X64)
     const unsigned int csr = _mm_getcsr();  // FTZ (bit 15), DAZ (bit 6), RC (bits 13-14)
     const bool fp_default = (csr & 0xE040u) == 0;
+#elif defined(__aarch64__)
+    std::uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));  // FZ (24), RMode (22-23), DN (25), AH (1), FIZ (0)
+    const bool fp_default = (fpcr & 0x03C00003u) == 0;
+#else
+#error "asp=gpu's host module reads the floating-point state of x86-64 or AArch64"
+#endif
     return buffer != nullptr && unmapped && calls.load() == 3 && line[0] == 8.0 && cache.size() == 1 &&
                    steps == 0 && kNoLoad != 0 && fp_default
                ? 0

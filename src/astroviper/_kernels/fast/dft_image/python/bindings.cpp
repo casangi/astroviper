@@ -375,7 +375,9 @@ py::object pack_entry(const std::string& entry, const py::tuple& args, const py:
     if (d.path == Path::declined) return py::none();
     const py::ssize_t components = which == Entry::image ? 2 : 1;
     py::array_t<double> u(d.n_samples), v(d.n_samples), w(d.n_samples);
-    py::array_t<double> values(py::array::ShapeContainer{d.n_samples, call.n_pol, components});
+    // one integer type for the shape's braced list: int64_t is long on Linux but long long on macOS
+    py::array_t<double> values(py::array::ShapeContainer{static_cast<py::ssize_t>(d.n_samples),
+                                                         static_cast<py::ssize_t>(call.n_pol), components});
     {
         py::gil_scoped_release release;
         dft_image_fast::pack(call, plane_start.data(), u.mutable_data(), v.mutable_data(),

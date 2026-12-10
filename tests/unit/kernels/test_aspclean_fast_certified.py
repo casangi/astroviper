@@ -47,6 +47,7 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import impl
+from tests.unit.kernels import fp_env
 from tests.unit.kernels import test_aspclean_fast as fast_suite
 from tests.unit.kernels.conftest import OPTIONS
 
@@ -58,8 +59,9 @@ REPO = Path(__file__).parents[3]
 DIRECTORY = REPO / "src/astroviper/_kernels/fast/aspclean"
 #: The device code this lane must leave as it is: that of asp=gpu's last head it
 #: merged (L6b's handed-off head, c8d5d30a; L5's gated 48dc46c9 before that
-#: merge). It moves with each merge of a lane that changes device code.
-DEVICE_BASE = "c8d5d30a"
+#: merge), then #499's AArch64 floating-point state (b5084819). It moves with
+#: each merge of a lane that changes device code.
+DEVICE_BASE = "b5084819"
 #: The device-only files (check_device_blocks.py's DEVICE_ONLY, but
 #: asp_device.hpp, compared below, and the tool itself), byte for byte.
 DEVICE_FILES = (
@@ -850,22 +852,16 @@ def test_a_failed_snapshot_runs_the_plane_off_the_box_pass():
     assert counts["snapshots"] == counts["box_passes"] == 0, counts
 
 
-FP_STATE = """
+FP_STATE = (
+    """
 import ctypes, hashlib, json
 import numpy as np
 from astroviper._kernels import impl
 from astroviper._kernels.fast.aspclean import _aspclean_fast_ext as ext
 
-libm = ctypes.CDLL("libm.so.6")
-mode = ctypes.create_string_buffer(8)  # glibc x86-64 femode_t: x87 control word, MXCSR at 4
-
-
-def mxcsr(value=None):
-    libm.fegetmode(mode)
-    if value is not None:
-        mode[4:8] = value.to_bytes(4, "little")
-        libm.fesetmode(mode)
-    return int.from_bytes(mode.raw[4:8], "little")
+"""
+    + fp_env.SOURCE
+    + """
 
 
 n = 128
@@ -897,18 +893,16 @@ def run(threads, state, kernel):
 
 default = mxcsr()
 run(4, default, "fast"), run(4, default, "ref")  # both pools start in the default state
-states = {"default": default, "ftz_daz": default | 0x8040, "toward_zero": default | 0x6000,
-          "overflow_trap": default & ~0x400}
+states = {"default": default, "ftz_daz": default | FLUSH, "toward_zero": default | TOWARD_ZERO}
+if settable(with_overflow_trap(default)):  # AArch64 cores without trapping keep the enables clear
+    states["overflow_trap"] = with_overflow_trap(default)
 print("RESULT", json.dumps({f"{s} {k} {t}": run(t, v, k) for s, v in states.items()
                            for k in ("fast", "ref") for t in (1, 4)}))
 """
-
-
-@pytest.mark.skipif(
-    fast_suite.platform.machine() not in ("x86_64", "AMD64")
-    or not fast_suite.sys.platform.startswith("linux"),
-    reason="sets MXCSR through glibc's femode_t",
 )
+
+
+@pytest.mark.skipif(not fp_env.SUPPORTED, reason=fp_env.SKIP_REASON)
 def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
     """T8u: with flush-to-zero and denormals-are-zero, or rounding toward
     zero, on the calling thread the box pass's radius is not proved: the
@@ -920,19 +914,27 @@ def test_another_floating_point_state_keeps_the_serial_bookkeeping(run_python):
     assert r["default fast 1"] == [r["default ref 4"][0], 1]
     assert r["default fast 4"] == [r["default ref 4"][0], 1]
     for state in ("ftz_daz", "toward_zero", "overflow_trap"):
+        if f"{state} fast 1" not in r:
+            continue
         assert r[f"{state} fast 1"][1] == r[f"{state} fast 4"][1] == 0, state
         assert r[f"{state} fast 1"][0] == r[f"{state} fast 4"][0], state
     assert r["ftz_daz fast 1"][0] == r["ftz_daz ref 1"][0]
-    # no exception is raised, so the bits are the default state's
-    assert r["overflow_trap fast 1"][0] == r["default ref 4"][0]
-    assert r["overflow_trap ref 1"][0] == r["default ref 4"][0]
+    # The overflow-trap state runs only where the core keeps FPCR.OFE set
+    # (FP_STATE's settable()): AArch64 makes FP exception trapping optional,
+    # and a core without it reads its trap-enable bits as 0, as the arm64 CI
+    # runner's did (the state was left out).
+    if "overflow_trap fast 1" in r:
+        # no exception is raised, so the bits are the default state's
+        assert r["overflow_trap fast 1"][0] == r["default ref 4"][0]
+        assert r["overflow_trap ref 1"][0] == r["default ref 4"][0]
 
 
 def test_the_floating_point_control_bits_are_the_device_routes():
     """The control bits that must be clear for the box pass (asp_clean_fast.cpp's
-    kFpControlBits: flush-to-zero, rounding, denormals-are-zero) are asp=gpu's
-    aspdev::kFpStateBits (asp_device.hpp, which the fast module cannot
-    include): one definition of the default state for the two modules."""
+    kFpControlBits: flush-to-zero, rounding, denormals-are-zero; on AArch64
+    kFpcrControlBits) are asp=gpu's aspdev::kFpStateBits and kFpcrStateBits
+    (asp_device.hpp, which the fast module cannot include): one definition of
+    the default state for the two modules."""
     fast = (DIRECTORY / "src/asp_clean_fast.cpp").read_text()
     device = (DIRECTORY / "include/asp_device.hpp").read_text()
     ours = re.findall(r"constexpr unsigned int kFpControlBits = (0x[0-9A-F]+)u;", fast)
@@ -941,6 +943,15 @@ def test_the_floating_point_control_bits_are_the_device_routes():
     )
     assert len(ours) == len(theirs) == 1, (ours, theirs)
     assert int(ours[0], 16) == int(theirs[0], 16) == 0xE040
+    # AArch64 FPCR: FZ, RMode, DN, AH and FIZ (kFpcrControlBits / aspdev::kFpcrStateBits)
+    ours = re.findall(
+        r"constexpr std::uint64_t kFpcrControlBits = (0x[0-9A-F]+)u;", fast
+    )
+    theirs = re.findall(
+        r"constexpr std::uint64_t kFpcrStateBits = (0x[0-9A-F]+)u;", device
+    )
+    assert len(ours) == len(theirs) == 1, (ours, theirs)
+    assert int(ours[0], 16) == int(theirs[0], 16) == 0x03C00003
 
 
 # ---------------------------------------------------------------- T12u
@@ -1108,8 +1119,10 @@ def _without_pocketfft_notice(text):
 def test_the_lane_changed_no_device_code():
     """T1u: the device branches of the two sources with device sites, in
     order, and the device-only files are ``DEVICE_BASE``'s byte for byte (but
-    for pocketfft's notice); asp_device.hpp is its with part 1 moved verbatim
-    into asp_certified.hpp."""
+    for pocketfft's notice), and so are asp_device.hpp and asp_certified.hpp.
+    (Up to c8d5d30a the base had part 1 of asp_device.hpp, which 29b41c33 moved
+    verbatim into asp_certified.hpp; since #499's b5084819 the base has the
+    moved form, so both headers are compared as they are.)"""
     _device_base()
     where = DIRECTORY.relative_to(REPO)
     for path in ("src/asp_clean_fast.cpp", "python/bindings.cpp"):
@@ -1121,22 +1134,9 @@ def test_the_lane_changed_no_device_code():
         base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
         now = (DIRECTORY / path).read_text()
         assert _without_pocketfft_notice(now) == _without_pocketfft_notice(base), path
-    base = _git("show", f"{DEVICE_BASE}:{where}/include/asp_device.hpp")
-    device = (DIRECTORY / "include/asp_device.hpp").read_text()
-    certified = (DIRECTORY / "include/asp_certified.hpp").read_text()
-    moved = certified.split("namespace aspdev {\n\n", 1)[1].rsplit(
-        "\n}  // namespace aspdev\n", 1
-    )[0]
-    include = '#include "asp_certified.hpp"'
-    lines = [
-        line
-        for line in device.splitlines(keepends=True)
-        if not line.startswith(include)
-    ]
-    rebuilt = "".join(lines).replace(
-        "namespace aspdev {\n\n", "namespace aspdev {\n\n" + moved + "\n", 1
-    )
-    assert rebuilt == base
+    for path in ("include/asp_device.hpp", "include/asp_certified.hpp"):
+        base = _git("show", f"{DEVICE_BASE}:{where}/{path}")
+        assert (DIRECTORY / path).read_text() == base, path
 
 
 def test_only_the_fast_module_has_the_test_entries():

@@ -23,3 +23,5 @@ set(_av_simulation src/astroviper/processing_functions/simulation)
 add_subdirectory(${_av_simulation}/visibility_kernel_cpp)
 # Fast kernels beside the reference ones, selected by the kernels parameter at run time.
 add_subdirectory(src/astroviper/_kernels/fast)
+# The build manifest, astroviper/_kernels/_build_info.py (`python -m astroviper._kernels --report`).
+include(AstroviperBuildInfo)

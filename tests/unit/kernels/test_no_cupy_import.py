@@ -26,6 +26,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import json
+import platform
 from pathlib import Path
 
 import pytest
@@ -247,6 +248,8 @@ GPU_DFT_IMAGE = _gpu_selection("dft_image=gpu", ["dft_image"])
 GPU_ALL = _gpu_selection("gpu", ["asp", "dft_image"])
 #: Whether CuPy is installed (the control is then a cached import).
 CUPY = importlib.util.find_spec("cupy") is not None
+#: Whether the host is x86-64, the only one where weights=gpu runs calls on the GPU.
+X86_64 = platform.machine().lower() in ("x86_64", "amd64")
 
 
 def _gpu_check(kernels):
@@ -314,12 +317,19 @@ def test_a_gpu_call_imports_cupy_in_the_gpu_runtime_only(run_python, kernel):
     out = run_python("-c", BLOCKED, json.dumps(kernels))
     result = json.loads(out.rpartition("RESULT ")[2])
     runtime = "/astroviper/_kernels/gpu/_runtime.py:"
-    if kernel == "asp" and not CUPY:
-        assert result["blocked"] == []
+    if kernel == "weights" and not X86_64:
+        # Off x86-64 weights=gpu routes every call to the CPU path ("fp_environment",
+        # gpu/weights.py:331, the device making x86's NaNs) before it would import
+        # CuPy: the call imports nothing and raises nothing. A follow-up PR (the
+        # device making the host's NaN convention) is to lift that routing on AArch64.
+        assert result["blocked"] == [] and result["errors"] == {}
     else:
-        assert result["blocked"] and all(runtime in b for b in result["blocked"])
-    assert list(result["errors"]) == [kernel]
-    assert result["errors"][kernel].startswith("CuPy is not available")
+        if kernel == "asp" and not CUPY:
+            assert result["blocked"] == []
+        else:
+            assert result["blocked"] and all(runtime in b for b in result["blocked"])
+        assert list(result["errors"]) == [kernel]
+        assert result["errors"][kernel].startswith("CuPy is not available")
     assert result["checked"] == _gpu_check(kernels) and result["caught"] is True
 
 

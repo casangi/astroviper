@@ -54,7 +54,9 @@
 //  * SetupProbe, probe_setup: the setup passes' outputs of one cleaner, for
 //    the dev module's _pass_check (tests).
 
-#include <xmmintrin.h>  // _mm_getcsr: the dev module is built for x86-64 only
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>  // _mm_getcsr (x86-64); AArch64 reads FPCR (fp_state_default)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -658,13 +660,27 @@ private:
 // Part 3: a plane's device mode, its snapshot and its replay.
 // ===========================================================================
 
-// Whether the calling thread's MXCSR leaves the device to a call: no flush to
-// zero (bit 15), no denormals-are-zero (bit 6), rounding to nearest (bits 13
-// and 14 clear). The device never flushes, and under FTZ or DAZ the fast's bits
-// are the reference's only at 1 thread (DESIGN §5, floating-point state), so
-// such a call keeps every plane on the host.
+// Whether the calling thread's floating-point state leaves the device to a
+// call. x86-64 MXCSR: no flush to zero (bit 15), no denormals-are-zero (bit
+// 6), rounding to nearest (bits 13 and 14 clear). AArch64 FPCR: FZ (bit 24),
+// RMode (bits 22-23), DN (bit 25) and FEAT_AFP's AH (bit 1) and FIZ (bit 0)
+// clear: rounding to nearest, no flush of results or inputs, IEEE NaN
+// propagation. The device never flushes, and under a flush the fast's bits are
+// the reference's only at 1 thread (DESIGN §5, floating-point state), so such
+// a call keeps every plane on the host.
 inline constexpr unsigned int kFpStateBits = 0xE040u;
+inline constexpr std::uint64_t kFpcrStateBits = 0x03C00003u;
+#if defined(__x86_64__) || defined(_M_X64)
 inline bool fp_state_default() { return (_mm_getcsr() & kFpStateBits) == 0; }
+#elif defined(__aarch64__)
+inline bool fp_state_default() {
+    std::uint64_t fpcr;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return (fpcr & kFpcrStateBits) == 0;
+}
+#else
+inline bool fp_state_default() { return false; }
+#endif
 
 // The calling thread's table for a call (clean_cube's driver), or null when
 // its floating-point state keeps the call on the host (counted as fp_state).

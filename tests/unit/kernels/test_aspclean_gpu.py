@@ -115,6 +115,7 @@ import io
 import json
 import logging
 import math
+import platform
 import re
 import shutil
 import subprocess
@@ -143,9 +144,10 @@ TOOL = REPO / "src/astroviper/_kernels/fast/aspclean/tools/check_device_blocks.p
 #: box pass, at its conversion to the kernels parameter after the merge of
 #: L6b, which brought the params rework's and main's changes to them; then the
 #: package's import of its extension by module path, so that a build without
-#: it skips its tests). Its device-only files (the tool's DEVICE_ONLY) are
-#: listed, not compared.
-BASE = "922cdaf1"
+#: it skips its tests; then #499's AArch64 floating-point state, b5084819;
+#: then #499's macOS and packaging changes to the build files, 1500efaf).
+#: Its device-only files (the tool's DEVICE_ONLY) are listed, not compared.
+BASE = "1500efaf"
 ENTRIES = fast_suite.ENTRIES
 DEV = {entry: getattr(dev, entry) for entry in ENTRIES}
 
@@ -3198,7 +3200,8 @@ print("RESULT", json.dumps({f"{s} {k} {t}": run(k, t, v) for s, v in states.item
 
 
 @pytest.mark.skipif(
-    sys.platform != "linux", reason="sets MXCSR through glibc's femode_t"
+    sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64"),
+    reason="sets x86-64 MXCSR through glibc's femode_t",
 )
 def test_a_thread_with_flush_to_zero_or_directed_rounding_is_routed(device, run_python):
     """T8 (DESIGN §5): the calling thread's MXCSR with flush-to-zero and
