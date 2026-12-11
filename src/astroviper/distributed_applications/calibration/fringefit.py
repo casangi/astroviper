@@ -205,9 +205,7 @@ def _fringefit_fft(
         node_task_data_mapping=node_task_data_mapping,
         node_task=node_task,
         input_params=input_params,
-        # in_memory_compute=False,
     )
-    # print(f"{graph=}")
     dask_graph = generate_dask_workflow(graph)
     # dask.visualize(dask_graph, filename="dask.svg")
     # Strip the singleton list wrapper at source

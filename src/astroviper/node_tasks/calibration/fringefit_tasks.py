@@ -110,12 +110,15 @@ def _kring_root(lhs: float) -> float:
 
 
 def kring_snr(peak: float, xcount: int, sumw_: float, sumww_: float) -> float:
+    eps = 1e-10
     if _USE_JIT:
         return _kring_snr_jit(float(peak), float(xcount), float(sumw_), float(sumww_))
     n = float(xcount)
     if n < 2:  # no SNR from one sample (and n - 1 below)
         return 0.0
     ave_w = float(sumw_) / n
+    if ave_w < eps:
+        return 0.0
     ave_w_sq = float(sumww_) / n
     X = float(peak) / n
     lhs = (X * X * n - ave_w_sq) / (ave_w * ave_w * (n - 1))
@@ -140,7 +143,7 @@ def get_ref_baselines(xds: xr.Dataset, ref_ant: str) -> list[int]:
 
 def weight_phasors(vis, weights, flags):
     ang = np.angle(vis)
-    normed = np.exp(1j * ang) * weights  # May want a new name...
+    normed = np.exp(1j * ang) * weights
     normed = np.where(np.isnan(normed), 0, normed)
     return normed
 
@@ -209,8 +212,10 @@ def _fringe_fft_node_task(input_params: dict):
     if "uvw_label" in xds2.FLAG.dims:
         flags = xds2.FLAG.sel(baseline_id=ref_baselines).any(dim="uvw_label").load()
     else:
-        flags = xds2.FLAG.load()
+        flags = xds2.FLAG.sel(baseline_id=ref_baselines).load()
     weights = xds2.WEIGHT.sel(baseline_id=ref_baselines).load()
+    vis = xr.where(flags, 0, vis)
+    weights = xr.where(flags, 0, weights)
     summed_w = weights.sum(dim=["time", "frequency"], skipna=True)
     summed_ww = (weights * weights).sum(dim=["time", "frequency"], skipna=True)
     xcounts = (np.logical_not(vis.isnull())).sum(dim=["time", "frequency"])
@@ -286,6 +291,7 @@ def _fringe_fft_node_task(input_params: dict):
                 q.CALPARAM_DELAY.loc[loc_dict] = delay
                 q.CALPARAM_RATE.loc[loc_dict] = rate
                 q.SNR.loc[loc_dict] = snr
+    # breakpoint()
     return q
 
 
@@ -385,9 +391,15 @@ def _fringe_global_node_task(input_params: dict):
     nvis = np.prod(xds.VISIBILITY.shape)
     if nvis == 0:
         raise ValueError("No data to process")
-    # SNR shape: time, antenna_name, frequency, recptor_label
-    good_ants0 = cal.antenna_name[np.any(cal.SNR[0, :, 0, :] > 0, axis=1)]
+    # SNR shape: time, antenna_name, frequency, receptor_label
+    good_ants0 = cal.antenna_name[
+        np.any(
+            np.logical_and(cal.SNR[0, :, 0, :] > 0, ~cal.SNR[0, :, 0, :].isnull()),
+            axis=1,
+        )
+    ]
     good_ants = [str(n) for n in good_ants0.values]
+    # breakpoint()
     ns = XDSNewtonSolver(
         xds, cal, ref_ant=ref_ant, ants=good_ants, vis_key=vis_key, options=options
     )
@@ -421,7 +433,7 @@ class XDSNewtonSolver:
         xds: xr.Dataset,
         cal_q: xr.Dataset,
         ref_ant: str = "",
-        ants: str | None = None,
+        ants: list[str] | None = None,
         receptor_labels: str = "",
         vis_key: str = "VISIBILITY",
         options: dict | None = None,
@@ -484,6 +496,7 @@ class XDSNewtonSolver:
         self.rtimes_shaped = self.xscale[2] * np.expand_dims(
             rtimes, (1, 2)
         )  # => (n_times, 1, 1)
+        # breakpoint()
 
     def setup_for_pol_hand(self, pol_hand):
         par_pol = pol_hand + pol_hand
@@ -614,6 +627,7 @@ class XDSNewtonSolver:
         (_, n_baseline, _) = phase_model.shape
         delta_ang = self.delta_ang(phase_model - self.phase_obs)
         coses = np.nan_to_num(np.cos(delta_ang), 0)
+        # We make a 3x3 block of values
         res_subs = np.zeros((3, 3, n_baseline), float)
         res_subs[0, 0] = np.sum(coses * 1 * 1, axis=(0, 2))
         res_subs[0, 1] = np.sum(coses * 1 * self.rfreqs_shaped, axis=(0, 2))
@@ -701,14 +715,13 @@ class XDSNewtonSolver:
                     "gtol": 1e-3,  # gradient size (for BFGS)
                 },
             )
-            print(f"{self.xds.name=} {res.success=} {res.nit=}")
             if not res.success:
                 print(f"Failed from starting point {cal}")
             if res.success:
+                print(f"{self.xds.name=} {pol_hand} {res.nit=}")
                 snr = self.calc_snr(res)
                 cal_out = np.reshape(res.x, (-1, 3))
                 cal_out = self.add_ref_station(cal_out)
-                # FIXME! Where are the scales?
                 cal_out *= np.expand_dims(self.xscale, (0,))
                 cal_out[:, 2] /= q.frequency.values[0]  # There is only 1 entry so far
                 # I remove reference antenna from the cal_set
@@ -745,12 +758,19 @@ class XDSNewtonSolver:
         # sumw_ = np.sum(self.weight_obs)
         # sumww_ = np.sum(self.weight_obs * self.weight_obs)
         sum_sigma_squared = 2 * self.calc_residual(cal)
-        H = self.calc_newt_hess(cal)
-        H_inv = np.linalg.inv(H)
-        H_inv_diag = np.diag(H_inv)
-        print(f"{H_inv_diag[::3]=}")
-        p1 = sum_sigma_squared / (n - p) / n_groups  # Scalar
-        p2 = H_inv_diag[0::3]  # Vector of just the secular phase terms
-        # We have a different scaling factor here from in the single baseline case, which is kinda odd.
-        snr = 1 / 2 * np.sqrt(2) / np.sqrt(p1 * p2)
+        H = self.calc_newt_hess(res.x)
+        # breakpoint()
+        try:
+            H_inv = np.linalg.inv(H)
+            H_inv_diag = np.diag(H_inv)
+            print(f"{H_inv_diag[::3]=}")
+            p1 = sum_sigma_squared / (n - p) / n_groups  # Scalar
+            p2 = H_inv_diag[0::3]  # Vector of secular phase
+            # We have a different scaling factor here from in the
+            # single baseline case, which is kinda odd.
+            snr = 1 / 2 * np.sqrt(2) / np.sqrt(p1 * p2)
+        except np.linalg.LinAlgError:
+            print(f"Singular matrix: {n=}")
+            print(f"Calibration solution: {cal=}")
+            snr = np.zeros(n_groups)
         return snr
