@@ -22,6 +22,7 @@
         "processing_set_data_group_name": { "type": ["str"] },
         "single_precision_image": { "type": "boolean" },
         "thread_info": { "type": ["dict"], "nullable": true },
+        "kernels": { "type": ["str", "dict"], "nullable": true },
         "processing_function_threads": { "type": ["int"] },
         "n_mapping_parallelism": { "type": ["dict"], "nullable": true },
         "image_chunking": { "type": ["dict"], "nullable": true },
@@ -59,6 +60,7 @@
         "msv2_open_options": { "type": ["dict"], "nullable": true },
         "parameters_file": { "type": ["str"], "nullable": true },
         "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
+        "report_known_sky_image": { "type": ["str"], "nullable": true },
         "find_continuum_first_round": { "type": "boolean" }
     }
 }

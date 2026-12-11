@@ -59,7 +59,7 @@ def preflight_imaging_inputs(processing_set, config, *, mode):
     # Channel mapping follows imaging's coordinate selection. Array values are
     # irrelevant to this equal-weight approximation and must remain lazy.
     for ms_name, child in processing_set.items():
-        source = child.ds if hasattr(child, "ds") else child
+        source = child.dataset if hasattr(child, "dataset") else child
         check_input_metadata(source, config, mode=mode, measurement_set=ms_name)
         frequencies = np.asarray(source.frequency.values)
         image_channels = map_to_nearest_coordinate(frequencies, requested_frequencies)

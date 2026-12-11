@@ -915,7 +915,7 @@ def continuum_frequency_span(processing_set, task_mapping):
 
     edges = []
     for name, child in processing_set.items():
-        frequency = child.ds.frequency
+        frequency = child.dataset.frequency
         axis = np.asarray(frequency.values, dtype=float)
         indices = []
         for task in task_mapping.values():

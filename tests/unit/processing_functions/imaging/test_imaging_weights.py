@@ -248,7 +248,7 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             ps_xdt, None, imaging_weights_params={"weighting": "natural"}
         )
         ms = ps_xdt["ms_0"]
-        self.assertIn("WEIGHT_IMAGING", ms.ds.data_vars)
+        self.assertIn("WEIGHT_IMAGING", ms.dataset.data_vars)
         self.assertEqual(ms["WEIGHT_IMAGING"].dims, ms["WEIGHT"].dims)
         self.assertEqual(ms["WEIGHT_IMAGING"].shape, ms["WEIGHT"].shape)
 
@@ -318,7 +318,7 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             ps_xdt, None, imaging_weights_params={"weighting": "natural"}
         )
         for _, ms in ps_xdt.items():
-            groups = ms.ds.attrs["data_groups"]
+            groups = ms.dataset.attrs["data_groups"]
             self.assertIn("imaging", groups)
             self.assertEqual(groups["imaging"]["weight_imaging"], "WEIGHT_IMAGING")
             # Audit-trail fields from modify_data_groups_xds.
@@ -343,7 +343,7 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
             ps_xdt, None, imaging_weights_params={"weighting": "natural"}
         )
         for _, ms in ps_xdt.items():
-            self.assertIn("WEIGHT_IMAGING", ms.ds.data_vars)
+            self.assertIn("WEIGHT_IMAGING", ms.dataset.data_vars)
             out = ms["WEIGHT_IMAGING"].values
             np.testing.assert_allclose(out, np.full_like(out, 3.0))
 
@@ -420,7 +420,7 @@ class TestCalculateImagingWeightsDispatch(unittest.TestCase):
         # Degrid: return the equalized data_weight unchanged so the caller's
         # tile(..., n_pol) produces an output of the correct shape.
         self.degrid_mock.side_effect = (
-            lambda grid, uvw, dw, briggs, freq, n_uv, dlm, processing_function_threads=1, frequency_map=None, *, truncate_uv_cells=False: (
+            lambda grid, uvw, dw, briggs, freq, n_uv, dlm, processing_function_threads=1, frequency_map=None, *, truncate_uv_cells=False, kernels=None: (
                 dw
             )
         )
@@ -451,7 +451,7 @@ class TestCalculateImagingWeightsDispatch(unittest.TestCase):
         )
         # The Briggs path writes WEIGHT_IMAGING on every MS.
         for _, ms in ps_xdt.items():
-            self.assertIn("WEIGHT_IMAGING", ms.ds.data_vars)
+            self.assertIn("WEIGHT_IMAGING", ms.dataset.data_vars)
 
     def test_briggs_path_grids_then_degrids(self):
         """The Briggs branch always grids once per MS, computes factors once,

@@ -473,6 +473,122 @@ def _add_residual_entropy(statistics, chunk_xds, cycle_control_params):
     )
 
 
+# The columns of the timing row that count the samples beyond the uv grid
+# (report_statistics): {key of uv_grid_coverage: column}.
+UV_GRID_COLUMNS = {
+    "n_samples": "uv_grid_samples",
+    "n_outside": "uv_grid_samples_outside",
+    "weight": "uv_grid_weight",
+    "weight_outside": "uv_grid_weight_outside",
+    "uv_max": "uv_grid_uv_max",
+}
+
+
+def _uv_grid(image_params, gridding_kernel_params, totals):
+    """The uv grid of the task's gridding and its counts of the samples beyond
+    it (see :func:`_add_uv_grid_coverage`); None for the direct Fourier
+    transform, which has no grid."""
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+        DIRECT_FOURIER_TRANSFORM,
+        resolve_gridding_kernel_params,
+    )
+    from astroviper.processing_functions.imaging.utils.fft_sizing import (
+        padded_grid_size,
+    )
+
+    params = resolve_gridding_kernel_params(gridding_kernel_params)
+    if params["type"] == DIRECT_FOURIER_TRANSFORM:
+        return None
+    n_uv = padded_grid_size(image_params["image_size"], image_params["fft_padding"])
+    return {
+        "cell_size": tuple(float(cell) for cell in image_params["cell_size"]),
+        "n_uv": tuple(int(n) for n in n_uv),
+        "support": int(params["support"]),
+        "totals": totals,
+        "extremes": {},
+        "n_samples": 0,
+        "weight": 0.0,
+        "n_outside": 0,
+        "weight_outside": 0.0,
+        "uv_max": 0.0,
+    }
+
+
+def _add_uv_grid_coverage(uv_grid, ps_chan, data_group_name):
+    """Add the samples of one image channel beyond the uv grid
+    (:func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.uv_grid_coverage`
+    of the imaging weights the science function left in ``ps_chan``) to the
+    counts of ``uv_grid``. With ``uv_grid["totals"]`` every sample is counted
+    (a report shows the share); otherwise a channel whose samples all lie on
+    the grid is passed on the extremes of its uvw alone."""
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        SPEED_OF_LIGHT,
+        uv_extremes,
+        uv_grid_coverage,
+    )
+
+    for ms_name, ms_chan in ps_chan.items():
+        group = ms_chan.attrs["data_groups"][data_group_name]
+        uvw = ms_chan[group["uvw"]].values
+        weight = ms_chan[group.get("weight_imaging") or group["weight"]].values
+        # The channels of a task share the loaded uvw: its extremes once.
+        key = (ms_name, uvw.__array_interface__["data"][0], uvw.shape)
+        if key not in uv_grid["extremes"]:
+            uv_grid["extremes"][key] = uv_extremes(uvw)
+        frequency = ms_chan["frequency"].values
+        counts = uv_grid_coverage(
+            uvw,
+            frequency,
+            weight,
+            uv_grid["cell_size"],
+            uv_grid["n_uv"],
+            uv_grid["support"],
+            extremes=uv_grid["extremes"][key],
+            totals=uv_grid["totals"],
+        )
+        for name, value in counts.items():
+            if value is not None:
+                uv_grid[name] += value
+        # The farthest sample, wavelengths.
+        farthest = np.nanmax(np.abs(uv_grid["extremes"][key]))
+        if np.isfinite(farthest):
+            uv_grid["uv_max"] = max(
+                uv_grid["uv_max"],
+                float(farthest * np.max(frequency) / SPEED_OF_LIGHT),
+            )
+
+
+def _log_uv_grid_coverage(uv_grid, task_id):
+    """Warn when samples of the task lie beyond the uv grid."""
+    import toolviper.utils.logger as logger
+
+    from astroviper.processing_functions.imaging.utils.uv_grid_coverage import (
+        uv_grid_limit,
+    )
+
+    if not uv_grid["n_outside"]:
+        return
+    u_limit, v_limit = uv_grid_limit(
+        uv_grid["cell_size"], uv_grid["n_uv"], uv_grid["support"]
+    )
+    share = (
+        f" ({uv_grid['n_outside'] / uv_grid['n_samples']:.3%} of the samples, "
+        f"{uv_grid['weight_outside'] / uv_grid['weight']:.3%} of the imaging weight)"
+        if uv_grid["totals"] and uv_grid["n_samples"]
+        else ""
+    )
+    logger.warning(
+        f"node task {task_id}: {uv_grid['n_outside']} samples{share} lie beyond "
+        f"the uv grid (|u| < {u_limit:.6g}, |v| < {v_limit:.6g} wavelengths with "
+        f"the cell {abs(uv_grid['cell_size'][0]):.6g} rad, the padded grid "
+        f"{uv_grid['n_uv']} and the kernel support {uv_grid['support']}) and "
+        "are left out of the image and the point spread function; a smaller "
+        "cell keeps them."
+    )
+
+
 def _combine_channel_timing_frames(timing_frames):
     """Fold the per-channel one-row timing frames into the chunk's one row.
 
@@ -545,6 +661,7 @@ def image_cube_single_field(
     find_continuum_first_round_params=None,
     *,
     image_frequency_attrs,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Image one frequency chunk of a single-field cube and write it to disk.
@@ -1146,7 +1263,14 @@ def image_cube_single_field(
         (:func:`~astroviper.processing_functions.image_analysis.image_statistics.image_residual_entropy`
         with the ``entropy_*`` settings of ``cycle_control_params``; not a
         number for a plane whose peak is above ``entropy_max_snr`` times its
-        RMS). Default ``False``.
+        RMS), and a gridded task's timing row holds ``uv_grid_samples``,
+        ``uv_grid_samples_outside``, ``uv_grid_weight``,
+        ``uv_grid_weight_outside`` and ``uv_grid_uv_max``: its samples and
+        those beyond the uv grid, which the gridders leave out, their imaging
+        weights and the farthest sample (wavelengths)
+        (:func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.uv_grid_coverage`;
+        without a report the task only logs a warning about them). Default
+        ``False``.
     find_continuum_first_round_params : dict, optional
         Make findContinuum's first round of every chunk once it is written:
         the keyword arguments of
@@ -1164,6 +1288,31 @@ def image_cube_single_field(
         distributed application's empty image): the task's image takes them, and
         its velocities are computed from their ``rest_frequency``, so every task's
         velocities match the image store's.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -1400,6 +1549,13 @@ def image_cube_single_field(
         if not (no_model_update and key == "sky_model")
     )
     frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    # The samples beyond the uv grid are counted (and, for a report, shared
+    # out over all the samples) as each channel is imaged; nothing changes.
+    try:
+        uv_grid = _uv_grid(image_params, gridding_kernel_params, report_statistics)
+    except Exception as exc:  # a count never costs the run its images
+        logger.debug(f"The samples beyond the uv grid are not counted: {exc!r}")
+        uv_grid = None
     timing_frames = []
     imaging_dicts = []
     statistics_chunks = []
@@ -1488,11 +1644,20 @@ def image_cube_single_field(
             clean_mask=clean_mask,
             auto_mask_params=auto_mask_params,
             task_id=task_id,
+            kernels=kernels,
             input_checked=True,
             defer_beam_fallback=True,
         )
 
         start = time.time()
+        if uv_grid is not None and not use_whole_chunk:
+            try:
+                _add_uv_grid_coverage(uv_grid, ps_chan, processing_set_data_group_name)
+            except Exception as exc:  # a count never costs the run its images
+                logger.debug(
+                    f"The samples beyond the uv grid were not counted: {exc!r}"
+                )
+                uv_grid = None
         timing_frames.append(timing_chan)
         imaging_dicts.append(
             _shift_imaging_dict_channels(imaging_dict_chan, chan_index)
@@ -1619,6 +1784,11 @@ def image_cube_single_field(
     timing_df["T_find_continuum_first_round"] = T_find_continuum_first_round
     timing_df["T_write"] = T_write
     timing_df["T_image_cube_task"] = task_total_time
+    if uv_grid is not None:
+        _log_uv_grid_coverage(uv_grid, task_id)
+        if report_statistics:
+            for key, column in UV_GRID_COLUMNS.items():
+                timing_df[column] = uv_grid[key]
     # Wall-clock anchor so the task-stream analysis can place this task on the
     # run's common timeline without needing the resource monitor (whose own
     # anchor, recorded a hair earlier around the whole task, overwrites this

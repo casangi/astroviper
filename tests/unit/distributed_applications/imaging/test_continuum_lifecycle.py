@@ -18,6 +18,9 @@ node = importlib.import_module(
 processing = importlib.import_module(
     "astroviper.processing_functions.imaging.image_continuum_single_field"
 )
+finalization = importlib.import_module(
+    "astroviper.processing_functions.imaging.finalize_image"
+)
 
 
 @pytest.mark.parametrize("prepared", [False, True])
@@ -41,14 +44,14 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
         assert kwargs["initialize_static_products"] is False
         return data, xr.Dataset(), None
 
-    original_restore = processing.restore_continuum_image
+    original_restore = finalization.restore_finalized_image
 
     def restore_once(data, **kwargs):
         calls.append("restore")
         return original_restore(data, **kwargs)
 
     monkeypatch.setattr(node, "_prepare_continuum_image", prepare)
-    monkeypatch.setattr(processing, "restore_continuum_image", restore_once)
+    monkeypatch.setattr(finalization, "restore_finalized_image", restore_once)
     result = node.continuum_finalize_node(
         {"image": image},
         {
@@ -65,7 +68,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     assert result["image"].SKY_MODEL.attrs["sky_convention"] == "flat_sky"
     assert not np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
     if restore:
-        expected, _ = original_restore(
+        expected, _ = processing.restore_continuum_image(
             make_continuum_image(),
             restoration_output=restoration_output,
         )

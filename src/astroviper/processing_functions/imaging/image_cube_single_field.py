@@ -18,6 +18,7 @@ def imaging_preparation_single_field(
     primary_beam_params=None,
     task_id=0,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
     restoring_beam=None,
 ):
@@ -404,6 +405,31 @@ def imaging_preparation_single_field(
         not azimuthally symmetric and depend on the parallactic angle.
     task_id : int, optional
         Identifier of the parallel chunk being processed.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -512,6 +538,7 @@ def imaging_preparation_single_field(
         gridding_kernel_params=gridding_kernel_params,
         primary_beam_params=primary_beam_params,
         restoring_beam=restoring_beam,
+        kernels=kernels,
         input_checked=True,
     )
     T_setup = time.time() - start
@@ -543,6 +570,7 @@ def image_cube_single_field(
     auto_mask_params=None,
     task_id=0,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
     defer_beam_fallback=False,
 ):
@@ -1058,6 +1086,31 @@ def image_cube_single_field(
           mask or, without a mask, on the pixels Chauvenet's criterion leaves.
     task_id : int, optional
         Identifier of the parallel chunk being processed.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -1172,6 +1225,7 @@ def image_cube_single_field(
         primary_beam_params=primary_beam_params,
         restoring_beam=restoring_beam if restore else None,
         task_id=task_id,
+        kernels=kernels,
         input_checked=True,
     )
 
@@ -1199,6 +1253,7 @@ def image_cube_single_field(
             processing_function_threads=processing_function_threads,
             fft_backend=fft_backend,
             complex_dtype=np.complex64 if single_precision_image else np.complex128,
+            kernels=kernels,
         )
         timing["T_prep_subtraction_psf"] = time.time() - start
         timing["T_prep"] += timing["T_prep_subtraction_psf"]
@@ -1232,6 +1287,7 @@ def image_cube_single_field(
             fft_backend=fft_backend,
             image_data_variables_keep=image_data_variables_keep,
             gridding_kernel_params=gridding_kernel_params,
+            kernels=kernels,
             input_checked=True,
         )
         t_residual_update = time.time() - start
@@ -1351,6 +1407,7 @@ def image_cube_single_field(
                 processing_function_threads=processing_function_threads,
                 image_data_group_in_name="residual",
                 image_data_group_out_name="model",
+                kernels=kernels,
                 input_checked=True,
             )
             record_cycle_time(imaging_dict, "t_model_update", time.time() - start)

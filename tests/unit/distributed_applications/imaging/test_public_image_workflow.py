@@ -319,9 +319,10 @@ def test_persisted_weights_are_written_directly_to_the_processing_set(
     reopened = open_processing_set(store)
     for name, child in reopened.items():
         assert (
-            child.ds.attrs["data_groups"]["base"]["weight_imaging"] == "WEIGHT_IMAGING"
+            child.dataset.attrs["data_groups"]["base"]["weight_imaging"]
+            == "WEIGHT_IMAGING"
         )
-        assert np.isfinite(child.ds.WEIGHT_IMAGING.values).any()
+        assert np.isfinite(child.dataset.WEIGHT_IMAGING.values).any()
         disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
         assert not disk["WEIGHT_IMAGING"].attrs["xradio_incomplete"]
         assert (
@@ -390,7 +391,7 @@ def test_failed_imaging_graph_does_not_publish_weights(
             **arguments,
         )
     for name, child in open_processing_set(store).items():
-        assert "weight_imaging" not in child.ds.attrs["data_groups"]["base"]
+        assert "weight_imaging" not in child.dataset.attrs["data_groups"]["base"]
         disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
         assert "WEIGHT_IMAGING" not in disk
         assert not any(key.startswith("_WEIGHT_IMAGING_") for key in disk.array_keys())
@@ -526,10 +527,10 @@ def test_global_persistent_weight_failures_clean_staging_and_preserve_input(
     original = open_processing_set(store)
     snapshots = {
         name: {
-            "groups": copy.deepcopy(child.ds.attrs["data_groups"]),
-            "variables": set(child.ds.data_vars),
-            "weight": child.ds.WEIGHT.values.copy(),
-            "flag": child.ds.FLAG.values.copy(),
+            "groups": copy.deepcopy(child.dataset.attrs["data_groups"]),
+            "variables": set(child.dataset.data_vars),
+            "weight": child.dataset.WEIGHT.values.copy(),
+            "flag": child.dataset.FLAG.values.copy(),
         }
         for name, child in original.items()
     }
@@ -578,10 +579,10 @@ def test_global_persistent_weight_failures_clean_staging_and_preserve_input(
     assert writes
     for name, child in open_processing_set(store).items():
         before = snapshots[name]
-        assert child.ds.attrs["data_groups"] == before["groups"]
-        assert set(child.ds.data_vars) == before["variables"]
-        np.testing.assert_array_equal(child.ds.WEIGHT, before["weight"])
-        np.testing.assert_array_equal(child.ds.FLAG, before["flag"])
+        assert child.dataset.attrs["data_groups"] == before["groups"]
+        assert set(child.dataset.data_vars) == before["variables"]
+        np.testing.assert_array_equal(child.dataset.WEIGHT, before["weight"])
+        np.testing.assert_array_equal(child.dataset.FLAG, before["flag"])
         disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
         assert "WEIGHT_IMAGING" not in disk
         assert not any(key.startswith("_WEIGHT_IMAGING_") for key in disk.array_keys())

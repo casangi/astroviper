@@ -60,7 +60,9 @@ def test_disjoint_task_regions_are_read_before_registration_and_published_withou
     assert "weight_imaging" not in disk.attrs["data_groups"]["base"]
     for channels in ([2, 0], [3, 1]):
         selected = (
-            tree["ms"].ds.isel(frequency=channels, polarization=[1, 0]).copy(deep=True)
+            tree["ms"]
+            .dataset.isel(frequency=channels, polarization=[1, 0])
+            .copy(deep=True)
         )
         selected["WEIGHT_IMAGING"] = selected.WEIGHT * (selected.frequency / 1e9)
         selected.attrs = {
@@ -72,7 +74,7 @@ def test_disjoint_task_regions_are_read_before_registration_and_published_withou
         _write_continuum_weights_in_place(task, "unused", "chunk", handles)
         actual = _load_continuum_weights_in_place(task, "unused", "base", handles)
         np.testing.assert_array_equal(
-            actual["ms"].ds.WEIGHT_IMAGING, selected.WEIGHT_IMAGING
+            actual["ms"].dataset.WEIGHT_IMAGING, selected.WEIGHT_IMAGING
         )
     # Publishing must never read a full source weight array or copy the cache.
     import xradio
@@ -107,7 +109,7 @@ def test_failed_run_cleans_own_staging_and_preserves_input(weight_store):
     discard_imaging_weights(handles)
     discard_imaging_weights(handles)
     disk = zarr.open_group(store, path="ms", mode="r", use_consolidated=False)
-    assert set(disk.array_keys()) == set(tree["ms"].ds.variables)
+    assert set(disk.array_keys()) == set(tree["ms"].dataset.variables)
     assert "weight_imaging" not in disk.attrs["data_groups"]["base"]
     np.testing.assert_array_equal(disk["WEIGHT"][:], 1)
 
@@ -115,11 +117,11 @@ def test_failed_run_cleans_own_staging_and_preserves_input(weight_store):
 @pytest.mark.usefixtures("requires_xradio_staged_weight_io")
 def test_persistence_leaves_unselected_children_untouched(weight_store):
     store, tree = weight_store
-    unrelated = tree["ms"].ds.copy(deep=True)
+    unrelated = tree["ms"].dataset.copy(deep=True)
     unrelated.attrs = {
         "data_groups": {"base": {"weight": "WEIGHT", "weight_imaging": "EXISTING"}}
     }
-    tree = xr.DataTree.from_dict({"ms": tree["ms"].ds, "unselected": unrelated})
+    tree = xr.DataTree.from_dict({"ms": tree["ms"].dataset, "unselected": unrelated})
     mapping = {
         0: {"data_selection": {"ms": {"frequency": slice(None)}, "unselected": None}}
     }

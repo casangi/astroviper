@@ -604,3 +604,20 @@ configuration dictionaries containing it are rejected. Processing Set persistenc
 is not available for read-only Measurement Set v2 input. Node tasks require
 matching staging descriptors for `in_processing_set`, even when configuration
 validation was skipped with `input_checked=True`.
+## Kernel implementations
+
+`kernels` selects the implementations of the compute kernels (see
+`astroviper._kernels`). `check_kernels` in `_common.py` imports what it
+validates, as `check_fft_backend` does. `None`, the default, returns at once and
+imports nothing. A string or dict is parsed strictly, every implementation it
+selects must be built, a `gpu` implementation must find CuPy, NVRTC and the
+CUDA headers (`fft=gpu` also cuFFT, `asp=gpu` its host module
+`_aspclean_dev_ext`, and `dft_image=gpu` the fast imager `_dft_image_fast_ext`
+built in this build's small-angle mode) without touching the device, and a
+`trace` directory must be writable (it is made when it is missing). The
+residual-update and model-update validators each call it when `kernels` is
+supplied and not `None`; feather, simulate, delphi and the four deconvolution
+entry points (`deconvolve`, `hogbom_clean`, `hogbom_clean_many_threads`,
+`asp_clean`) call it themselves, before they change their inputs. The value is
+never rewritten. Each kernel call site validates it again, so a bad value is
+refused with `input_checked=True` and on direct calls.

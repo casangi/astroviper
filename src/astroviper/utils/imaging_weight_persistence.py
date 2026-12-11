@@ -109,7 +109,7 @@ def prepare_imaging_weights(ps_xdt, store, data_group_name, task_mapping=None):
     for name, child in ps_xdt.items():
         if affected is not None and name not in affected:
             continue
-        ds = child.ds
+        ds = child.dataset
         group = ds.attrs["data_groups"][data_group_name]
         disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
         if "WEIGHT_IMAGING" in disk or "weight_imaging" in group:
@@ -287,7 +287,8 @@ def imaging_weight_provenance(weighting, image_geometry, task_mapping, processin
                 if key in image_geometry
             },
             "source_dimensions": {
-                name: dict(child.ds.sizes) for name, child in processing_set.items()
+                name: dict(child.dataset.sizes)
+                for name, child in processing_set.items()
             },
             "data_selection": {
                 str(task_id): task.get("data_selection", {})

@@ -330,7 +330,7 @@ def simulate_input(directory, noise_params):
         "apparent": sky * beam,
         "l": l,
         "m": m,
-        "sigma": 1 / np.sqrt(ms_xdt.ds.WEIGHT.values.sum()),
+        "sigma": 1 / np.sqrt(ms_xdt.dataset.WEIGHT.values.sum()),
     }
 
 
@@ -744,7 +744,7 @@ def save_summary(request, run, simulated, mask, title):
 
 def test_simulated_visibilities(noise_free, simulated, request):
     (ms_xdt,) = load_processing_set(noise_free["ps_store"]).values()
-    clean = ms_xdt.ds
+    clean = ms_xdt.dataset
     visibility = clean.VISIBILITY.values  # time, baseline, frequency, RR and LL
     uvw = clean.UVW.values
     assert visibility.shape == (12, 351, 1, 2)
@@ -760,7 +760,7 @@ def test_simulated_visibilities(noise_free, simulated, request):
     error = np.abs(visibility[time, baseline, 0, 0] - expected).max()
 
     (ms_xdt,) = load_processing_set(simulated["ps_store"]).values()
-    noisy = ms_xdt.ds
+    noisy = ms_xdt.dataset
     stokes_v = (noisy.VISIBILITY.values[..., 0] - noisy.VISIBILITY.values[..., 1]) / 2
     normalized = stokes_v * np.sqrt(2 * noisy.WEIGHT.values[..., 0])
     normalized = np.concatenate([normalized.real.ravel(), normalized.imag.ravel()])
