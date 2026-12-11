@@ -1174,7 +1174,7 @@ IMAGING_PARAM_DOCS = {
         "restored images and their clean-beam metadata.\n"
         "A target restoring beam also retains metadata for the transformed residual.\n"
         "ALPHA, ALPHA_ERROR, and BETA are requested separately through spectral_products.\n"
-        "MFS can retain Taylor UV grids; MVC cannot publish channel UV grids.\n"
+        "The visibility and uv_sampling grids are internal, not output options.\n"
         "Unavailable requests are rejected before reading input or building graphs."
     ),
     "image_continuum_single_field.restore": (

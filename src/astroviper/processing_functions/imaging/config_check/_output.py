@@ -62,17 +62,14 @@ def check_kept_variables(
         requested = set(kept)
         restored_products = {"sky_restored", "sky_primary_beam_corrected_restored"}
         # --- Published UV grids ---
-        # MFS retains Taylor grids. MVC discards channel grids after forming
-        # its Taylor images; the cube writer has no UV-grid output schema.
-        grids = requested & {"visibility", "uv_sampling", "aperture"}
+        # Visibility and sampling grids are working arrays, not public
+        # imaging products. Keep the shared registry for standalone callers.
+        grids = requested & {"visibility", "uv_sampling"}
         if (
-            distributed
-            and grids
-            and (
-                mode.imaging_kind == "cube"
-                or config.get("continuum_mode", "mfs") == "mvc"
-            )
-        ):
+            mode.imaging_kind == "cube" or config.get("continuum_mode", "mfs") == "mvc"
+        ) and "aperture" in requested:
+            grids.add("aperture")
+        if distributed and grids:
             raise ValueError(
                 f"UV-grid outputs {sorted(grids)} are not supported by this imaging workflow."
             )

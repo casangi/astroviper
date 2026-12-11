@@ -67,7 +67,6 @@ def _run(
     weighting="briggs",
     mpi_cluster_setup=None,
     cycle_overrides=None,
-    extra_outputs=(),
 ):
     with dask.config.set(scheduler="synchronous"):
         result = image_continuum_single_field(
@@ -106,8 +105,7 @@ def _run(
                 "point_spread_function",
                 "primary_beam",
                 "beam_fit_params_point_spread_function",
-            ]
-            + list(extra_outputs),
+            ],
             single_precision_image=False,
             processing_function_threads=1,
             n_mapping_parallelism={"frequency": 3},
@@ -299,7 +297,9 @@ def test_continuum_configuration_cache_and_reduction_regression(
     assert np.max(np.abs(actual.SKY_MODEL.values)) > 0
     outside_mask = ~xr.DataArray(mask, dims=("l", "m"))
     assert (actual.SKY_MODEL.where(outside_mask, 0) == 0).all()
-    # Channel caches must not leak into the final public image store.
+    # UV grids and working caches must not leak into the final public image.
+    for image in (actual, reference):
+        assert {"VISIBILITY", "UV_SAMPLING"}.isdisjoint(image.data_vars)
     assert not any(
         "CACHE" in name or "MVC_" in name or "MFS_" in name for name in actual.data_vars
     )
@@ -693,44 +693,3 @@ def test_automatic_cycles_match_the_resolved_explicit_limit(
     )
     assert automatic["n_cycles"] == explicit["n_cycles"]
     xr.testing.assert_equal(auto_image, explicit_image)
-
-
-@pytest.mark.parametrize("key", ["visibility", "uv_sampling"])
-def test_mfs_retains_requested_uv_products_after_cleaning(
-    tmp_path, continuum_input, key
-):
-    store, params, mask_path, _ = continuum_input
-    result, image = _run(
-        store,
-        params,
-        mask_path,
-        tmp_path / "uv.img.zarr",
-        "mfs",
-        "global",
-        False,
-        "in_memory",
-        "tree",
-        extra_outputs=[key],
-    )
-    assert result["n_cycles"] >= 2
-    assert {"u", "v"} <= set(image[key.upper()].dims)
-    assert np.isfinite(image[key.upper()]).all()
-    assert np.any(image[key.upper()].values != 0)
-    _, reference = _run(
-        store,
-        params,
-        mask_path,
-        tmp_path / "reference.img.zarr",
-        "mfs",
-        "global",
-        False,
-        "in_memory",
-        "tree",
-    )
-    for name in (
-        "SKY_RESIDUAL",
-        "SKY_MODEL",
-        "POINT_SPREAD_FUNCTION",
-        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
-    ):
-        xr.testing.assert_equal(image[name], reference[name])

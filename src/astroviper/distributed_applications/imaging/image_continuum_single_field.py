@@ -2555,10 +2555,8 @@ def image_continuum_single_field(
     divided by the sum of the imaging weights, and the model is predicted
     from its Taylor images without an FFT. Every residual Taylor term, PSF
     order and model Taylor term costs one transform of the map task's
-    samples. ``continuum_mode="mvc"``,
-    ``visibility_memory_mode="in_memory"`` or ``"in_place"`` and a kept
-    ``visibility`` or ``uv_sampling`` grid are refused with it, before
-    anything is written, as they are made of uv grids.
+    samples. Because DFT does not produce UV grids, it requires
+    ``continuum_mode="mfs"`` and ``visibility_memory_mode="recompute"``.
 
     Continuum imaging has no ``exact_psf_subtraction`` (it makes no PSF of
     twice the image size): ``exact_psf_subtraction=True`` raises
@@ -2718,7 +2716,7 @@ def image_continuum_single_field(
         restored images and their clean-beam metadata.
         A target restoring beam also retains metadata for the transformed residual.
         ALPHA, ALPHA_ERROR, and BETA are requested separately through spectral_products.
-        MFS can retain Taylor UV grids; MVC cannot publish channel UV grids.
+        The visibility and uv_sampling grids are internal, not output options.
         Unavailable requests are rejected before reading input or building graphs.
     compressor : object, optional
         Output Zarr compressor.

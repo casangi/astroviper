@@ -541,10 +541,10 @@ Distributed single-field drivers require explicit FFT padding and exactly one
 image time coordinate. The default designed kernel needs padding >= 1.05;
 CASA's fixed kernel also permits 1.0. These checks precede input I/O. Standalone
 processing functions retain their supported multi-time array contracts.
-MFS can publish its Taylor UV grids; an explicitly requested sampling grid
-remains in the static cache for final publication after cleaning. Ordinary runs
-retain no extra grid buffers. Cube and MVC reject UV-grid disk requests before
-creating output. MVC does not silently omit requested channel grids.
+The distributed drivers reject requests to publish `VISIBILITY` or
+`UV_SAMPLING` before creating output. MFS still uses both Taylor grids
+internally, and `visibility_memory_mode="in_place"` still uses a temporary
+observed-grid cache.
 
 Continuum automatic cycle limits are resolved from the first dirty Taylor-zero
 image before convergence is checked. Positive thresholds require no extra
@@ -573,9 +573,6 @@ including `PRIMARY_BEAM`, use `frequency_polynomial`; PSFs and normal-equation
 moments use `frequency_polynomial_moment` (2N−1 planes). These variables keep
 their names and data-group roles and use XRADIO's corresponding `*_polynomial`
 types.
-Optional MFS `VISIBILITY` and `UV_SAMPLING` grids are diagnostics. XRADIO
-schema 0.0.4 does not describe their Taylor axes; omit them from
-`image_data_variables_keep` when the entire output must pass `check_image`.
 MVC retains `COMMON_PRIMARY_BEAM` and reconstructs optional apparent coefficients
 using the actual frequency-dependent beam polynomial. Channel-beam caches are
 disabled; `wideband_primary_beam_memory_mode` must be `recompute`.
