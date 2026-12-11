@@ -36,6 +36,9 @@ def test_spectral_products_are_explicit_and_use_reported_flat_sky_residual():
     )
     assert result.ALPHA.dims == ("time", "frequency", "polarization", "l", "m")
     assert result.frequency.values.tolist() == [1e9]
+    assert result.ALPHA.attrs["type"] == "alpha"
+    assert result.ALPHA_ERROR.attrs["type"] == "alpha_error"
+    assert result.attrs["data_groups"] == image.attrs["data_groups"]
     assert "BETA" not in result
     assert "ALPHA" not in image
 

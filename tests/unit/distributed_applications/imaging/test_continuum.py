@@ -1231,7 +1231,7 @@ def test_tw_hydra_refused_deconvolvers_write_nothing(
 
 
 @pytest.mark.parametrize(
-    ("weighting", "options", "message"),
+    ("weighting", "options", "error", "message"),
     [
         pytest.param(
             {
@@ -1241,26 +1241,28 @@ def test_tw_hydra_refused_deconvolvers_write_nothing(
                 "weighting_scope": "global",
             },
             {"weight_memory_mode": "in_place"},
+            ValueError,
             "briggs_abs requires weighting_scope='local'",
             id="briggs_abs-global",
         ),
         pytest.param(
             {"weighting": "natural", "weighting_scope": "local"},
             {"weight_memory_mode": "cache"},
-            "weight_memory_mode",
+            AssertionError,  # ToolVIPER rejects values outside the public enum.
+            None,
             id="unsupported-weight-mode",
         ),
     ],
 )
 def test_tw_hydra_refused_weight_requests_write_nothing(
-    tmp_path, tw_hydra_store, weighting, options, message
+    tmp_path, tw_hydra_store, weighting, options, error, message
 ):
     """A refused request leaves the input Processing Set byte for byte unchanged."""
     store = tmp_path / "input.ps.zarr"
     shutil.copytree(tw_hydra_store, store)
     files = _store_snapshot(store)
     output_store = tmp_path / "refused.img.zarr"
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         _run_tw_hydra_continuum(
             store,
             output_store,
@@ -2771,6 +2773,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     expected_updates,
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
+    import astroviper.processing_functions.imaging.finalize_image as finalization
     import astroviper.processing_functions.imaging.image_continuum_single_field as processing
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,
@@ -2778,7 +2781,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     )
 
     original_update = processing.model_update_mtmfs_single_field
-    original_restore = processing.restore_continuum_image
+    original_restore = finalization.restore_finalized_image
     events = []
 
     def optimistic_update(*args, **kwargs):
@@ -2800,7 +2803,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     monkeypatch.setattr(
         processing, "model_update_mtmfs_single_field", optimistic_update
     )
-    monkeypatch.setattr(processing, "restore_continuum_image", counted_restore)
+    monkeypatch.setattr(finalization, "restore_finalized_image", counted_restore)
     processing_set = open_processing_set(str(tw_hydra_store))
     result, image = _run_tw_hydra_continuum(
         tw_hydra_store,
@@ -2825,6 +2828,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         },
     )
     assert events == ["update"] * expected_updates + ["restore"]
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image
     assert result["stopcode"].imaging == (
         IMAGING_MAX_CYCLES if max_iter == 100 else IMAGING_MAX_ITER
     )

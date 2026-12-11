@@ -573,6 +573,9 @@ including `PRIMARY_BEAM`, use `frequency_polynomial`; PSFs and normal-equation
 moments use `frequency_polynomial_moment` (2N−1 planes). These variables keep
 their names and data-group roles and use XRADIO's corresponding `*_polynomial`
 types.
+Optional MFS `VISIBILITY` and `UV_SAMPLING` grids are diagnostics. XRADIO
+schema 0.0.4 does not describe their Taylor axes; omit them from
+`image_data_variables_keep` when the entire output must pass `check_image`.
 MVC retains `COMMON_PRIMARY_BEAM` and reconstructs optional apparent coefficients
 using the actual frequency-dependent beam polynomial. Channel-beam caches are
 disabled; `wideband_primary_beam_memory_mode` must be `recompute`.
