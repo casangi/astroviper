@@ -99,6 +99,15 @@ class TestImageDataGroupsForKeptVariables:
         groups = image_data_groups_for_kept_variables(["sky_dirty", "sky_residual"])
         assert groups == {"residual": {"sky": "SKY_RESIDUAL"}}
 
+    def test_standalone_spectral_diagnostics_are_not_registered_for_imaging(self):
+        keys = {"alpha", "alpha_error", "beta"}
+        for registry in (
+            imaging_data_variables_and_dims_single_precision,
+            imaging_data_variables_and_dims_double_precision,
+            imaging_data_variable_data_group_roles,
+        ):
+            assert keys.isdisjoint(registry)
+
     def test_empty_keep_list(self):
         assert image_data_groups_for_kept_variables([]) == {}
 

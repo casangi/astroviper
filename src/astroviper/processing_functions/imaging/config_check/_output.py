@@ -29,8 +29,7 @@ def check_kept_variables(
     """
     from astroviper.utils.io import imaging_data_variables_and_dims_double_precision
 
-    # --- Registry keys ---
-    # Reject a typo before the output code indexes its variable definitions.
+    # --- Output variable names ---
     kept = config.get("image_data_variables_keep")
     if kept is None:
         return
@@ -41,6 +40,15 @@ def check_kept_variables(
     ):
         raise TypeError(
             "image_data_variables_keep must be a sequence of variable names."
+        )
+    # Direct callers to the analysis tool before checking registry membership:
+    # its standalone diagnostics are intentionally not imaging outputs.
+    if any(
+        isinstance(name, str) and name in {"alpha", "alpha_error", "beta"}
+        for name in kept
+    ):
+        raise ValueError(
+            "Spectral diagnostics require the separate spectral_products analysis tool."
         )
     definitions = imaging_data_variables_and_dims_double_precision
     if any(not isinstance(name, str) or name not in definitions for name in kept):
@@ -53,12 +61,6 @@ def check_kept_variables(
     if mode is not None:
         requested = set(kept)
         restored_products = {"sky_restored", "sky_primary_beam_corrected_restored"}
-        diagnostics = requested & {"alpha", "alpha_error", "beta"}
-        if diagnostics:
-            raise ValueError(
-                "Spectral diagnostics require the separate spectral_products analysis tool."
-            )
-
         # --- Published UV grids ---
         # MFS retains Taylor grids. MVC discards channel grids after forming
         # its Taylor images; the cube writer has no UV-grid output schema.

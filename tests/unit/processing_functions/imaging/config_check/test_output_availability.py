@@ -14,19 +14,13 @@ from tests.unit.processing_functions.imaging.config_check.test_full_validation i
 )
 
 
-@pytest.mark.parametrize(
-    "key",
-    [
-        "alpha",
-        "alpha_error",
-        "beta",
-    ],
-)
-def test_cube_rejects_automatic_spectral_products(key):
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+@pytest.mark.parametrize("key", ["alpha", "alpha_error", "beta"])
+def test_imagers_redirect_spectral_products_to_the_analysis_tool(mode, key):
     with pytest.raises(ValueError, match="separate spectral_products"):
         check_driver_workflow(
             {"image_data_variables_keep": [key], "restore": True},
-            mode=CUBE_SINGLE_FIELD,
+            mode=mode,
         )
 
 
@@ -67,19 +61,14 @@ def test_continuum_legacy_keys_report_replacements(key):
         )
 
 
-@pytest.mark.parametrize(
-    "key,nterms", [("alpha", 1), ("alpha_error", 1), ("beta", 1), ("beta", 2)]
-)
-def test_spectral_products_require_their_taylor_coefficients(key, nterms):
+@pytest.mark.parametrize("key", ["alpha", "alpha_error", "beta"])
+def test_direct_output_validation_redirects_spectral_products(key):
+    from astroviper.processing_functions.imaging.config_check._output import (
+        check_kept_variables,
+    )
+
     with pytest.raises(ValueError, match="separate spectral_products"):
-        check_driver_workflow(
-            {
-                "image_data_variables_keep": [key],
-                "restore": True,
-                "image_params": {"n_taylor_terms": nterms},
-            },
-            mode=CONTINUUM_SINGLE_FIELD,
-        )
+        check_kept_variables({"image_data_variables_keep": [key]})
 
 
 def test_cube_corrected_output_requires_correction():
@@ -155,7 +144,12 @@ def test_public_drivers_reject_unavailable_outputs_before_opening_input(
     config["deconvolver"] = "hogbom" if kind == "cube" else "mtmfs"
     driver = image_cube_single_field if kind == "cube" else image_continuum_single_field
     output = tmp_path / "unavailable.img.zarr"
-    with pytest.raises(ValueError):
+    message = (
+        "separate spectral_products"
+        if key in {"alpha", "alpha_error", "beta"}
+        else None
+    )
+    with pytest.raises(ValueError, match=message):
         driver(
             ps_store="unopened.ps.zarr",
             image_store=str(output),
