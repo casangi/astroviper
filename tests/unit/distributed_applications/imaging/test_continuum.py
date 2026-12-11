@@ -285,32 +285,22 @@ def test_continuum_image_for_disk_keeps_registry_mask_and_role():
     assert output.attrs["data_groups"]["residual"]["mask"] == "MASK"
 
 
-def test_continuum_image_for_disk_keeps_restored_spectral_products():
-    """Alpha, its error, and beta survive finalized-image filtering."""
+def test_continuum_image_for_disk_does_not_publish_spectral_products():
+    """Keep the restored Taylor stack, not separately derived diagnostics."""
     image = _final_continuum_image()
     dims = ("time", "polarization", "l", "m")
     shape = (1, 1, 2, 3)
     image["ALPHA"] = (dims, np.full(shape, -0.7))
     image["ALPHA_ERROR"] = (dims, np.full(shape, 0.1))
     image["BETA"] = (dims, np.full(shape, 0.05))
-    image.attrs["data_groups"]["restored"].update(
-        alpha="ALPHA", alpha_error="ALPHA_ERROR", beta="BETA"
-    )
-
-    output = _continuum_image_for_disk(image, ["alpha", "alpha_error", "beta"])
+    output = _continuum_image_for_disk(image, ["sky_primary_beam_corrected_restored"])
 
     assert set(output.data_vars) == {
-        "ALPHA",
-        "ALPHA_ERROR",
-        "BETA",
         "SKY_MODEL",
         "SKY_RESIDUAL",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
     }
-    assert output.attrs["data_groups"]["restored"] == {
-        "alpha": "ALPHA",
-        "alpha_error": "ALPHA_ERROR",
-        "beta": "BETA",
-    }
+    assert {"ALPHA", "ALPHA_ERROR", "BETA"} <= set(image.data_vars)
 
 
 def _mfs_map_result(task_id, value=1.0):
