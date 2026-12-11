@@ -8,7 +8,6 @@ from typing import Any
 import toolviper.utils.parameter
 import zarr
 from numcodecs import Blosc
-from xradio.image import make_empty_sky_image
 
 import astroviper.node_tasks as node_tasks
 from astroviper.utils.param_docs import shares_param_docs
@@ -1064,19 +1063,25 @@ def image_cube_single_field(
         processes_with_mpi,
         reduce,
     )
-    from graphviper.graph_tools.coordinate_utils import make_parallel_coord
     from xradio.measurement_set import open_processing_set
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        check_task_inputs,
+        log_driver_timing,
+        make_empty_image_xds,
+        make_frequency_parallel_coords,
+        map_tasks_to_input,
+        select_correlations,
+        with_resource_usage,
+    )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         correlation_selection,
         correlations_for_stokes,
     )
     from astroviper.utils.clean_mask import load_clean_mask
-    from astroviper.utils.data_group_tools import modify_data_groups_xds
     from astroviper.utils.data_partitioning import get_compute_resources
     from astroviper.utils.io import (
         create_empty_data_variables_on_disk,
-        image_data_groups_for_kept_variables,
         write_zarr_image_store,
     )
     from astroviper.utils.measurement_set_v2 import is_measurement_set_v2
@@ -1175,33 +1180,12 @@ def image_cube_single_field(
         check_data_group_msv2(ps_xdt, processing_set_data_group_name)
 
     # Create an empty image on disk with the correct coordinates and dimensions.
-    start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=image_params["frequency_coords"],
-        pol_coords=image_params["polarization_coords"],
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
+    img_xds = make_empty_image_xds(
+        image_params,
+        image_data_variables_keep,
+        "image_cube_single_field",
+        timing_distributed_application,
     )
-    timing_distributed_application["T_make_empty_image_xds"] = time.time() - start
-
-    # Register the image data groups for the kept variables so the on-disk
-    # store carries the same group layout the node tasks build in memory
-    # (make_empty_sky_image only stamps an empty "base" placeholder, which is
-    # dropped here in favor of the real groups).
-    img_xds.attrs.get("data_groups", {}).pop("base", None)
-    for data_group_name, data_group in image_data_groups_for_kept_variables(
-        image_data_variables_keep
-    ).items():
-        modify_data_groups_xds(
-            img_xds,
-            data_group_out_name=data_group_name,
-            data_group_out=data_group,
-            description="Created by the image_cube_single_field driver; "
-            "populated by its node tasks.",
-        )
 
     timing_distributed_application["T_write_empty_image"] = 0.0
 
@@ -1226,19 +1210,8 @@ def image_cube_single_field(
     )
 
     # Make Parallel Coords
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        calculate_frequency_boundaries,
-    )
-
-    frequency_boundaries = calculate_frequency_boundaries(img_xds.frequency.values)
-
-    parallel_coords = {}
-    parallel_coords["frequency"] = make_parallel_coord(
-        coord=img_xds.frequency, n_chunks=n_frequency_chunks
-    )
-    logger.info(
-        "Number of frequency chunks ... : "
-        + str(len(parallel_coords["frequency"]["data_chunks"]))
+    parallel_coords, frequency_boundaries = make_frequency_parallel_coords(
+        img_xds, n_frequency_chunks
     )
 
     # Check write alignment against the constructed image and automatic tasks.
@@ -1309,10 +1282,6 @@ def image_cube_single_field(
     input_params["task_time_kill_switch_seconds"] = task_time_kill_switch_seconds
     input_params["report_statistics"] = report is not None
 
-    from graphviper.graph_tools.coordinate_utils import (
-        interpolate_data_coords_onto_parallel_coords,
-    )
-
     if not input_is_msv2:  # (a Measurement Set v2 was opened above)
         start = time.time()
         ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
@@ -1332,48 +1301,27 @@ def image_cube_single_field(
             processing_set_data_group_name
         ]
 
-    start = time.time()
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        calculate_observation_frequency_boundaries,
+    node_task_data_mapping = map_tasks_to_input(
+        parallel_coords,
+        ps_xdt,
+        img_xds,
+        frequency_boundaries,
+        timing_distributed_application,
     )
-
-    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
-        img_xds.frequency.values, ps_xdt
-    )
-    node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps_xdt
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        select_frequency_boundaries,
-    )
-
-    for task in node_task_data_mapping.values():
-        coordinate = task["task_coords"]["frequency"]
-        coordinate["frequency_boundaries"] = select_frequency_boundaries(
-            frequency_boundaries, coordinate["data"]
-        )
-        if observation_frequency_boundaries:
-            coordinate["observation_frequency_boundaries"] = {
-                name: observation_frequency_boundaries[name]
-                for name, selection in task["data_selection"].items()
-                if selection is not None
-            }
-
-    timing_distributed_application["T_interpolate_data_coords"] = time.time() - start
 
     # Load only the correlations that are needed: their index positions are
     # added to the selection of every measurement set that holds more (or
     # differently ordered) correlations. A set that holds exactly the needed
     # ones keeps its selection unchanged.
-    for ms_name, ms_xdt in ps_xdt.items():
-        selection = correlation_selection(
-            ms_xdt.polarization.values, correlation_coords, ms_name
-        )
-        if selection is None:
-            continue
-        for task in node_task_data_mapping.values():
-            if task["data_selection"].get(ms_name) is not None:
-                task["data_selection"][ms_name]["polarization"] = selection
+    select_correlations(
+        node_task_data_mapping,
+        {
+            ms_name: correlation_selection(
+                ms_xdt.polarization.values, correlation_coords, ms_name
+            )
+            for ms_name, ms_xdt in ps_xdt.items()
+        },
+    )
 
     # Measurement Set v2: every task gets the lazily indexed data-group
     # variables of its final data selection (mapping key "lazy_input_data",
@@ -1389,23 +1337,16 @@ def image_cube_single_field(
         )
         timing_distributed_application["T_add_lazy_input_data"] = time.time() - start
 
-    from astroviper.node_tasks.imaging.config_check import preflight_imaging_inputs
     from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
-    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
-        check_channel_partitions,
-    )
 
-    check_channel_partitions(
+    spectral_diagnostics = check_task_inputs(
         node_task_data_mapping,
         ps_xdt,
+        locals(),
         image_params=image_params,
         mode=CUBE_SINGLE_FIELD,
+        timing=timing_distributed_application,
     )
-    preflight_start = time.time()
-    spectral_diagnostics = preflight_imaging_inputs(
-        ps_xdt, locals(), mode=CUBE_SINGLE_FIELD
-    )
-    timing_distributed_application["T_input_preflight"] = time.time() - preflight_start
     img_xds.attrs["input_validation"] = spectral_diagnostics
 
     start = time.time()
@@ -1661,7 +1602,7 @@ def image_cube_single_field(
     imaging_dict["compute_resources"] = compute_resources
     usage = imaging_dict.pop("resource_usage", None)
     if usage is not None:
-        imaging_dict["timing_node_tasks"] = _with_resource_usage(
+        imaging_dict["timing_node_tasks"] = with_resource_usage(
             imaging_dict["timing_node_tasks"], usage
         )
     _log_uv_grid_coverage(imaging_dict["timing_node_tasks"])
@@ -1793,17 +1734,13 @@ def image_cube_single_field(
         IMAGING_TIMING_PHASES,
         IMAGING_TIMING_TOTAL_KEY,
     )
-    from astroviper.utils.timing import format_timing_summary, node_task_timing_table
+    from astroviper.utils.timing import node_task_timing_table
 
     # Driver-level ("distributed application") timing breakdown.
-    logger.info(
-        format_timing_summary(
-            timing_distributed_application,
-            DISTRIBUTED_APPLICATION_TIMING_PHASES,
-            total_key=DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
-            title="AstroVIPER distributed-application timing (driver, seconds)",
-            total_label="TOTAL (driver wall time)",
-        )
+    log_driver_timing(
+        timing_distributed_application,
+        DISTRIBUTED_APPLICATION_TIMING_PHASES,
+        DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
     )
 
     # Node-task timing over all frequency chunks, as in the report.
@@ -1851,16 +1788,6 @@ def image_cube_single_field(
             kernels=kernels,
         )
     return imaging_dict
-
-
-def _with_resource_usage(timing, usage):
-    """A copy of a node task's one-row ``timing`` frame with the monitor's
-    ``usage`` series as columns: a list series becomes ONE cell of the single
-    row; scalars (``sample_interval_seconds``) broadcast."""
-    timing = timing.copy()
-    for key, value in usage.items():
-        timing[key] = [value] if isinstance(value, list) else value
-    return timing
 
 
 def _log_uv_grid_coverage(timing_node_tasks):
@@ -2048,6 +1975,9 @@ def combine_return_data_frames(input_data, input_params):
 
     import pandas as pd
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        with_resource_usage,
+    )
     from astroviper.processing_functions.image_analysis.plane_statistics import (
         concatenate_plane_statistics,
     )
@@ -2076,7 +2006,7 @@ def combine_return_data_frames(input_data, input_params):
         # their series are already columns of a multi-row frame).
         usage = result.get("resource_usage")
         if usage is not None:
-            timing = _with_resource_usage(timing, usage)
+            timing = with_resource_usage(timing, usage)
         timing_frames.append(timing)
         imaging_dicts.append(result["deconvolution"])
         statistics_list.append(result.get("image_statistics", {}))

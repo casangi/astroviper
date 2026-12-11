@@ -1330,6 +1330,9 @@ def combine_continuum_chunks(input_data, input_params):
     import pandas as pd
     import xarray as xr
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        with_resource_usage,
+    )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         merge_imaging_dicts,
     )
@@ -1512,10 +1515,7 @@ def combine_continuum_chunks(input_data, input_params):
         resource_usage = result.get("resource_usage")
 
         if resource_usage is not None:
-            timing = timing.copy()
-
-            for key, value in resource_usage.items():
-                timing[key] = [value] if isinstance(value, list) else value
+            timing = with_resource_usage(timing, resource_usage)
 
         combined_timing = pd.concat(
             [combined_timing, timing],
@@ -1798,6 +1798,10 @@ def combine_continuum_weight_density_chunks(
     import pandas as pd
     import xarray as xr
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        with_resource_usage,
+    )
+
     if input_params is None:
         input_params = {}
 
@@ -1946,10 +1950,7 @@ def combine_continuum_weight_density_chunks(
         resource_usage = result.get("resource_usage")
 
         if resource_usage is not None:
-            timing_df = timing_df.copy()
-
-            for key, value in resource_usage.items():
-                timing_df[key] = [value] if isinstance(value, list) else value
+            timing_df = with_resource_usage(timing_df, resource_usage)
 
         combined_timing = pd.concat(
             [combined_timing, timing_df],
@@ -2030,6 +2031,10 @@ def combine_continuum_imaging_weight_chunks(
     """
     import pandas as pd
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        with_resource_usage,
+    )
+
     del input_params
 
     if not input_data:
@@ -2082,9 +2087,7 @@ def combine_continuum_imaging_weight_chunks(
 
         resource_usage = result.get("resource_usage")
         if resource_usage is not None and timing_df is not None:
-            timing_df = timing_df.copy()
-            for key, value in resource_usage.items():
-                timing_df[key] = [value] if isinstance(value, list) else value
+            timing_df = with_resource_usage(timing_df, resource_usage)
 
         if timing_df is not None:
             combined_timing = pd.concat(
@@ -3284,14 +3287,18 @@ def image_continuum_single_field(
 
     import numpy as np
     import toolviper.utils.logger as logger
-    from graphviper.graph_tools.coordinate_utils import (
-        get_disk_chunk_sizes,
-        interpolate_data_coords_onto_parallel_coords,
-        make_parallel_coord,
-    )
-    from xradio.image import make_empty_sky_image, write_image
+    from graphviper.graph_tools.coordinate_utils import get_disk_chunk_sizes
+    from xradio.image import write_image
     from xradio.measurement_set import open_processing_set
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        check_task_inputs,
+        log_driver_timing,
+        make_empty_image_xds,
+        make_frequency_parallel_coords,
+        map_tasks_to_input,
+        select_correlations,
+    )
     from astroviper.processing_functions.imaging.utils import (
         CONTINUUM_IMAGING_TIMING_PHASES,
         CONTINUUM_MODEL_UPDATE_TIMING_PHASES,
@@ -3303,12 +3310,8 @@ def image_continuum_single_field(
         correlations_for_stokes,
     )
     from astroviper.utils.clean_mask import load_clean_mask
-    from astroviper.utils.data_group_tools import modify_data_groups_xds
     from astroviper.utils.data_partitioning import get_compute_resources
-    from astroviper.utils.io import (
-        image_data_groups_for_kept_variables,
-        write_zarr_image_store,
-    )
+    from astroviper.utils.io import write_zarr_image_store
     from astroviper.utils.measurement_set_v2 import is_measurement_set_v2
     from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
@@ -3412,34 +3415,13 @@ def image_continuum_single_field(
     )
 
     # Create an empty image on disk with the correct coordinates and dimensions.
-    start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=image_params["frequency_coords"],
-        pol_coords=image_params["polarization_coords"],
-        time_coords=image_params["time_coords"],
+    img_xds = make_empty_image_xds(
+        image_params,
+        image_data_variables_keep,
+        "image_continuum_single_field",
+        timing_distributed_application,
         spectral_reference=image_params.get("spectral_reference", "lsrk"),
-        do_sky_coords=False,
     )
-    timing_distributed_application["T_make_empty_image_xds"] = time.time() - start
-
-    # Register the image data groups for the kept variables so the on-disk
-    # store carries the same group layout the node tasks build in memory
-    # (make_empty_sky_image only stamps an empty "base" placeholder, which is
-    # dropped here in favor of the real groups).
-    img_xds.attrs.get("data_groups", {}).pop("base", None)
-    for data_group_name, data_group in image_data_groups_for_kept_variables(
-        image_data_variables_keep
-    ).items():
-        modify_data_groups_xds(
-            img_xds,
-            data_group_out_name=data_group_name,
-            data_group_out=data_group,
-            description="Created by the image_continuum_single_field driver; "
-            "populated by its node tasks.",
-        )
 
     # Determine the mapping parallelism. Continuum imaging maps only over
     # frequency, matching the cube driver's public dictionary interface.
@@ -3459,19 +3441,8 @@ def image_continuum_single_field(
     )
 
     # Make Parallel Coords
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        calculate_frequency_boundaries,
-    )
-
-    frequency_boundaries = calculate_frequency_boundaries(img_xds.frequency.values)
-
-    parallel_coords = {}
-    parallel_coords["frequency"] = make_parallel_coord(
-        coord=img_xds.frequency, n_chunks=n_frequency_chunks
-    )
-    logger.info(
-        "Number of frequency chunks ... : "
-        + str(len(parallel_coords["frequency"]["data_chunks"]))
+    parallel_coords, frequency_boundaries = make_frequency_parallel_coords(
+        img_xds, n_frequency_chunks
     )
     timing_distributed_application["T_determine_chunks_and_parallel_coords"] = (
         time.time() - start
@@ -3479,51 +3450,22 @@ def image_continuum_single_field(
 
     # Build the graph selection with the same nearest-channel coordinate mapping
     # used by cube imaging, then validate it before writing the image store.
-    start = time.time()
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        calculate_observation_frequency_boundaries,
+    node_task_data_mapping = map_tasks_to_input(
+        parallel_coords,
+        ps_xdt,
+        img_xds,
+        frequency_boundaries,
+        timing_distributed_application,
     )
 
-    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
-        img_xds.frequency.values, ps_xdt
-    )
-    node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps_xdt
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        select_frequency_boundaries,
-    )
-
-    for task in node_task_data_mapping.values():
-        coordinate = task["task_coords"]["frequency"]
-        coordinate["frequency_boundaries"] = select_frequency_boundaries(
-            frequency_boundaries, coordinate["data"]
-        )
-        if observation_frequency_boundaries:
-            coordinate["observation_frequency_boundaries"] = {
-                name: observation_frequency_boundaries[name]
-                for name, selection in task["data_selection"].items()
-                if selection is not None
-            }
-
-    timing_distributed_application["T_interpolate_data_coords"] = time.time() - start
-
-    from astroviper.node_tasks.imaging.config_check import preflight_imaging_inputs
-    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
-        check_channel_partitions,
-    )
-
-    check_channel_partitions(
+    spectral_diagnostics = check_task_inputs(
         node_task_data_mapping,
         ps_xdt,
+        locals(),
         image_params=image_params,
         mode=CONTINUUM_SINGLE_FIELD,
+        timing=timing_distributed_application,
     )
-    preflight_start = time.time()
-    spectral_diagnostics = preflight_imaging_inputs(
-        ps_xdt, locals(), mode=CONTINUUM_SINGLE_FIELD
-    )
-    timing_distributed_application["T_input_preflight"] = time.time() - preflight_start
     img_xds.attrs["input_validation"] = {"spectral_design": spectral_diagnostics}
 
     from astroviper.processing_functions.imaging.imager_registry import (
@@ -3632,12 +3574,7 @@ def image_continuum_single_field(
     # differently ordered) correlations, for the weight and the imaging
     # graphs alike. A set that holds exactly the needed ones keeps its
     # selection unchanged.
-    for ms_name, selection in correlation_selections.items():
-        if selection is None:
-            continue
-        for task in node_task_data_mapping.values():
-            if task["data_selection"].get(ms_name) is not None:
-                task["data_selection"][ms_name]["polarization"] = selection
+    select_correlations(node_task_data_mapping, correlation_selections)
 
     if continuum_mode == "mvc" and wideband_primary_beam_memory_mode == "in_place":
         start = time.time()
@@ -4309,14 +4246,10 @@ def image_continuum_single_field(
     return_dict["timing_graphs"] = timing_graphs
 
     # Driver-level ("distributed application") timing breakdown.
-    logger.info(
-        format_timing_summary(
-            timing_distributed_application,
-            DISTRIBUTED_APPLICATION_TIMING_PHASES,
-            total_key=DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
-            title="AstroVIPER distributed-application timing (driver, seconds)",
-            total_label="TOTAL (driver wall time)",
-        )
+    log_driver_timing(
+        timing_distributed_application,
+        DISTRIBUTED_APPLICATION_TIMING_PHASES,
+        DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
     )
 
     # Summarize every map task from every graph, not just the final residual
