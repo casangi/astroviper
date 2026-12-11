@@ -37,7 +37,8 @@ CONTROLS = {
     "min_psf_fraction": 0.05,
     "max_psf_fraction": 0.8,
 }
-KEEP = ["sky_residual", "sky_model", "point_spread_function"]
+# The numerical oracle converts finalized images back to the apparent basis.
+KEEP = ["sky_residual", "sky_model", "point_spread_function", "primary_beam"]
 
 
 @pytest.fixture(scope="module")

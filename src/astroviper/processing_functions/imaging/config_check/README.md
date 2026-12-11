@@ -568,16 +568,21 @@ including when the configuration was already validated.
 Every imager finalizes flat-sky `SKY_MODEL` and coefficient-space `SKY_RESIDUAL`,
 even with restoration disabled. With a target clean beam, the public residual
 is transformed to that beam, preserving `corrected_restored = clean_beam * model + residual`.
-Continuum coefficients, including `PRIMARY_BEAM`, use `frequency_polynomial`;
-PSFs and normal-equation moments use `frequency_polynomial_moment` (2N−1 planes).
+Continuum outputs require XRADIO image schema 0.0.4 or newer. Coefficients,
+including `PRIMARY_BEAM`, use `frequency_polynomial`; PSFs and normal-equation
+moments use `frequency_polynomial_moment` (2N−1 planes). These variables keep
+their names and data-group roles and use XRADIO's corresponding `*_polynomial`
+types.
 MVC retains `COMMON_PRIMARY_BEAM` and reconstructs optional apparent coefficients
 using the actual frequency-dependent beam polynomial. Channel-beam caches are
 disabled; `wideband_primary_beam_memory_mode` must be `recompute`.
 
 `ALPHA`, `ALPHA_ERROR`, and `BETA` are produced by the separate
 `processing_functions.image_analysis.spectral_products` tool, from flat-sky
-restored coefficients and the reported residual. Imaging keep lists reject
-these diagnostics. `ALPHA_ERROR` is a residual diagnostic, not a calibrated uncertainty.
+restored coefficients and the reported residual. The diagnostics have their own
+XRADIO types and a singleton reference-frequency axis; they do not belong to a
+data group. Imaging keep lists reject these diagnostics. `ALPHA_ERROR` is a
+residual diagnostic, not a calibrated uncertainty.
 
 Persisted continuum weights use the assumed XRADIO #661 staged region-I/O API.
 Tasks write directly into preallocated Processing Set targets, and read only

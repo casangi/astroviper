@@ -5,8 +5,6 @@ import copy
 import numpy as np
 import xarray as xr
 
-from astroviper.utils.data_group_tools import modify_data_groups_xds
-
 
 def spectral_products(
     img_xds,
@@ -33,8 +31,9 @@ def spectral_products(
     -------
     xarray.Dataset
         Input with requested diagnostics on a singleton reference-frequency axis.
-        Invalid pixels are NaN. ALPHA_ERROR is a residual-based diagnostic,
-        not a statistically calibrated one-sigma uncertainty.
+        The diagnostics are standalone XRADIO image variables, not data-group
+        members. Invalid pixels are NaN. ALPHA_ERROR is a residual-based
+        diagnostic, not a statistically calibrated one-sigma uncertainty.
     """
     from astroviper.processing_functions.imaging.restore import (
         resolve_restoration_product,
@@ -108,18 +107,13 @@ def spectral_products(
         )
         value.attrs = {
             **value.attrs,
-            "type": "sky",
+            "type": name.lower(),
             "sub_type": "SpectralIndex" if name == "ALPHA" else "Intensity",
             "units": "",
+            "description": f"{name} derived from flat-sky restored coefficients and residual.",
         }
         value.attrs["reference_frequency"] = reference
         out[name] = value
-        modify_data_groups_xds(
-            out,
-            name.lower(),
-            {"sky": name},
-            description=f"{name} derived from flat-sky restored coefficients and residual.",
-        )
     for name in img_xds.coords:
         if name in out.coords:
             out[name].attrs = copy.deepcopy(img_xds[name].attrs)

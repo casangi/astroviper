@@ -12,10 +12,10 @@ from astroviper.processing_functions.imaging.finalize_image import (
 )
 
 
-def image_case(mode):
+def image_case(mode, *, n_taylor_terms=2):
     n = 16
     axis = "frequency" if mode is None else "taylor_term"
-    nt = 1 if mode is None else 2
+    nt = 1 if mode is None else n_taylor_terms
     dims = ("time", axis, "polarization", "l", "m")
     coords = {
         "time": [60000.0],
@@ -29,10 +29,13 @@ def image_case(mode):
     intrinsic.values[:, 0, :, 8, 8] = 2
     rho = xr.full_like(intrinsic, 0.01)
     beam = xr.ones_like(intrinsic) * 0.7
-    if nt == 2:
+    if nt >= 2:
         intrinsic.values[:, 1] = intrinsic.values[:, 0] * 0.5
         rho.values[:, 1] *= 0.2
         beam.values[:, 1] = -0.14
+    if nt == 3:
+        intrinsic.values[:, 2] = intrinsic.values[:, 0] * 0.1
+        beam.values[:, 2] = 0.04
     if mode == "mfs":
         model = multiply_taylor_polynomials(intrinsic, beam)
         apparent_rho = multiply_taylor_polynomials(rho, beam)
@@ -44,14 +47,17 @@ def image_case(mode):
     image = xr.Dataset({"SKY_MODEL": model, "SKY_RESIDUAL": residual})
     if mode is not None:
         image = image.assign_coords(frequency=[1.0e9])
-        psf = np.zeros((1, 3, 2, n, n))
+        psf = np.zeros((1, 2 * nt - 1, 2, n, n))
         psf[:, 0, :, 8, 8] = 1
-        psf[:, 2, :, 8, 8] = 0.25
+        if nt >= 2:
+            psf[:, 2, :, 8, 8] = 0.25
+            image["SKY_RESIDUAL"].values[:, 1] *= 0.25
+        if nt == 3:
+            psf[:, 4, :, 8, 8] = 0.125
         image["POINT_SPREAD_FUNCTION"] = (
             ("time", "psf_taylor_order", "polarization", "l", "m"),
             psf,
         )
-        image["SKY_RESIDUAL"].values[:, 1] *= 0.25
         image["PRIMARY_BEAM_TAYLOR"] = beam
     else:
         image["POINT_SPREAD_FUNCTION"] = xr.zeros_like(intrinsic)
@@ -153,10 +159,14 @@ def test_mvc_flat_noise_restoration_is_apparent_not_common_beam():
 
 
 @pytest.mark.parametrize("mode", ["mfs", "mvc"])
-def test_public_polynomial_schema_zarr_roundtrip(tmp_path, mode):
+@pytest.mark.parametrize("n_taylor_terms", [2, 3])
+def test_public_polynomial_schema_zarr_roundtrip(tmp_path, mode, n_taylor_terms):
+    """Validate polynomial image products and spectral diagnostics before and after Zarr."""
     from xradio.image import check_image, load_image, make_empty_sky_image, write_image
 
-    image, _, _ = image_case(mode)
+    from astroviper.utils.data_group_tools import modify_data_groups_xds
+
+    image, _, _ = image_case(mode, n_taylor_terms=n_taylor_terms)
     template = make_empty_sky_image(
         [0.0, 0.0],
         [16, 16],
@@ -185,6 +195,22 @@ def test_public_polynomial_schema_zarr_roundtrip(tmp_path, mode):
         "type": "point_spread_function",
         "units": "",
     }
+    template["FLAG_SKY_MODEL"] = xr.zeros_like(template.SKY_MODEL, dtype=bool)
+    template.FLAG_SKY_MODEL.attrs = {"type": "flag"}
+    template.SKY_MODEL.attrs["flag"] = "FLAG_SKY_MODEL"
+    template["VISIBILITY_NORMALIZATION"] = template.POINT_SPREAD_FUNCTION.isel(
+        l=8, m=8, drop=True
+    )
+    template.VISIBILITY_NORMALIZATION.attrs = {"type": "visibility_normalization"}
+    modify_data_groups_xds(
+        template,
+        "residual",
+        {
+            **template.attrs["data_groups"]["residual"],
+            "visibility_normalization": "VISIBILITY_NORMALIZATION",
+        },
+        description="Include the per-order visibility normalization.",
+    )
     template.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.attrs = {
         "type": "beam_fit_params_point_spread_function",
         "units": "rad",
@@ -199,21 +225,43 @@ def test_public_polynomial_schema_zarr_roundtrip(tmp_path, mode):
             restoration_output="both",
         )[0]
     )
-    assert not check_image(result)
+    assert not check_image(result), str(check_image(result))
+    assert template.SKY_MODEL.attrs["type"] == "sky"
     from astroviper.processing_functions.image_analysis import spectral_products
 
+    products = ("ALPHA", "ALPHA_ERROR")
+    if n_taylor_terms == 3:
+        products += ("BETA",)
     analyzed = spectral_products(
-        result, image_data_group_in_name="primary_beam_corrected_restored"
+        result,
+        image_data_group_in_name="primary_beam_corrected_restored",
+        products=products,
     )
+    assert analyzed.attrs["data_groups"] == result.attrs["data_groups"]
     assert not check_image(analyzed), str(check_image(analyzed))
     path = str(tmp_path / "continuum.img.zarr")
-    write_image(result, path, out_format="zarr")
+    write_image(analyzed, path, out_format="zarr")
     loaded = load_image(path)
-    assert not check_image(loaded)
-    assert loaded.frequency_polynomial.size == 2
-    assert loaded.frequency_polynomial_moment.size == 3
+    assert not check_image(loaded), str(check_image(loaded))
+    assert loaded.frequency_polynomial.size == n_taylor_terms
+    assert loaded.frequency_polynomial_moment.size == 2 * n_taylor_terms - 1
     assert loaded.frequency_polynomial.attrs["channel_width"]["data"] == 4e8
     assert loaded.PRIMARY_BEAM.dims == loaded.SKY_MODEL.dims
+    expected_types = {
+        "SKY_MODEL": "sky_polynomial",
+        "SKY_RESIDUAL": "sky_polynomial",
+        "SKY_RESTORED": "sky_polynomial",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED": "sky_polynomial",
+        "FLAG_SKY_MODEL": "flag_polynomial",
+        "PRIMARY_BEAM": "primary_beam_polynomial",
+        "POINT_SPREAD_FUNCTION": "point_spread_function_polynomial",
+        "VISIBILITY_NORMALIZATION": "visibility_normalization_polynomial",
+        **{name: name.lower() for name in products},
+    }
+    for name, expected_type in expected_types.items():
+        assert loaded[name].attrs["type"] == expected_type
+        xr.testing.assert_identical(loaded[name], analyzed[name])
+    assert loaded.attrs["data_groups"] == analyzed.attrs["data_groups"]
     assert "PRIMARY_BEAM_TAYLOR" not in loaded
     if mode == "mvc":
         assert loaded.COMMON_PRIMARY_BEAM.sizes["frequency"] == 1

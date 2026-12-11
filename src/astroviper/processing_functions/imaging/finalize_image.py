@@ -10,6 +10,13 @@ from astroviper.utils.data_group_tools import modify_data_groups_xds
 
 POLYNOMIAL = "frequency_polynomial"
 MOMENT = "frequency_polynomial_moment"
+_POLYNOMIAL_PRODUCTS = (
+    "SKY",
+    "FLAG",
+    "PRIMARY_BEAM",
+    "POINT_SPREAD_FUNCTION",
+    "VISIBILITY_NORMALIZATION",
+)
 
 
 def _role(image, group, role):
@@ -501,7 +508,7 @@ def restore_finalized_image(
 
 
 def public_continuum_layout(img_xds):
-    """Expose continuum coefficients and moments on the proposed XRADIO axes.
+    """Expose continuum coefficients and moments in the XRADIO image schema.
 
     Parameters
     ----------
@@ -584,6 +591,17 @@ def public_continuum_layout(img_xds):
                 )
             out = out.assign_coords({axis: np.arange(out.sizes[axis], dtype=np.int64)})
             out[axis].attrs = copy.deepcopy(attrs)
+
+    # XRADIO selects the array schema by type, not just by dimension names.
+    # Keep the product names and data-group roles, including versioned names.
+    for name, value in out.data_vars.items():
+        if POLYNOMIAL not in value.dims and MOMENT not in value.dims:
+            continue
+        for product in _POLYNOMIAL_PRODUCTS:
+            if name == product or name.startswith(f"{product}_"):
+                value.attrs = {**value.attrs, "type": f"{product.lower()}_polynomial"}
+                break
+
     from xradio.image.schema import IMAGE_SCHEMA_VERSION
 
     out.attrs["schema_version"] = IMAGE_SCHEMA_VERSION
