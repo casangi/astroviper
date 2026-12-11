@@ -157,7 +157,17 @@ does: it holds Python FFTs in the library that `fft_backend` names (`"numpy"`,
 2. **`node_tasks/`** — The functions that get delayed in `distributed_applications/`.
    They may load chunks of input data, write chunks of output data, and call
    `processing_functions`. The structures they write into are created by
-   `distributed_applications/`.
+   `distributed_applications/`. The continuum imager keeps its imaging
+   weights, observed visibility grids and MVC wideband primary beam where
+   `weight_memory_mode`, `visibility_memory_mode` and
+   `wideband_primary_beam_memory_mode` say: `"in_place"` in a group of
+   the output image store that the driver creates and removes (and copies
+   into the input processing set when `write_imaging_weights_to_ps` is set)
+   and node tasks write and read, `"in_memory"` at the driver, which receives
+   them in the graph results and passes them to the node tasks of the next
+   graphs, and `"recompute"` (not for the weights) nowhere;
+   `utils/continuum_cache.py` holds the caches' names, the store functions of
+   their groups and the routing functions of those held per task in memory.
 3. **`processing_functions/`** — Stateless science functions operating on
    in-memory `xarray`/NumPy objects. **No I/O on the input or output data.**
    This is where gridders, weighting, FFT normalization, primary beams, and
