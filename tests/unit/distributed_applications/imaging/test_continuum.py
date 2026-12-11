@@ -27,8 +27,6 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     _continuum_image_for_disk,
     _create_continuum_weight_cache_store,
     _graph_timing_record,
-    _mapping_with_task_primary_beams,
-    _mapping_with_task_weights,
     calculate_number_of_chunks_for_continuum_imaging,
     combine_continuum_chunks,
     combine_continuum_imaging_weight_chunks,
@@ -40,7 +38,10 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
 from astroviper.distributed_applications.simulation import simulate_processing_set
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.clean_mask import load_clean_mask
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.utils.continuum_cache import (
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    mapping_with_task_caches,
+)
 from astroviper.utils.data_group_tools import (
     create_ps_xdt_data_groups_in_and_out,
     modify_data_groups_ps_xdt,
@@ -62,7 +63,7 @@ def test_mapping_with_task_weights_attaches_only_each_task_partition():
         1: {"ms": xr.Dataset({"WEIGHT_IMAGING": ("frequency", [2.0])})},
     }
 
-    actual = _mapping_with_task_weights(mappings, weights)
+    actual = mapping_with_task_caches(mappings, weights, "imaging_weights")
 
     assert actual[0]["weight_datasets"] is weights[0]
     assert actual[1]["weight_datasets"] is weights[1]
@@ -74,7 +75,7 @@ def test_mapping_with_task_weights_requires_every_task_once():
     """A partial or foreign task cache is rejected before graph construction."""
     mappings = {0: {}, 1: {}}
     with pytest.raises(ValueError, match="does not match"):
-        _mapping_with_task_weights(mappings, {0: {}})
+        mapping_with_task_caches(mappings, {0: {}}, "imaging_weights")
 
 
 def test_load_clean_mask_returns_contiguous_boolean_plane(tmp_path):
@@ -981,7 +982,7 @@ def test_task_primary_beam_mapping_contains_only_each_local_dataset():
         1: xr.Dataset({"PRIMARY_BEAM": ("frequency", [20.0])}),
     }
 
-    actual = _mapping_with_task_primary_beams(mapping, beams)
+    actual = mapping_with_task_caches(mapping, beams, "wideband_primary_beam")
 
     assert actual[0]["primary_beam_xds"] is beams[0]
     assert actual[1]["primary_beam_xds"] is beams[1]
@@ -992,7 +993,9 @@ def test_task_primary_beam_mapping_contains_only_each_local_dataset():
 def test_task_primary_beam_mapping_rejects_incomplete_cache():
     """A missing task PB fails before constructing an invalid distributed graph."""
     with pytest.raises(ValueError, match="does not match the continuum tasks"):
-        _mapping_with_task_primary_beams({0: {}, 1: {}}, {0: xr.Dataset()})
+        mapping_with_task_caches(
+            {0: {}, 1: {}}, {0: xr.Dataset()}, "wideband_primary_beam"
+        )
 
 
 @pytest.mark.parametrize("wideband_primary_beam_memory_mode", ["in_place", "in_memory"])

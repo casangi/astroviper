@@ -1,4 +1,4 @@
-"""Unit tests for the store functions of :mod:`astroviper.utils.continuum_cache`."""
+"""Unit tests for the store and routing functions of :mod:`astroviper.utils.continuum_cache`."""
 
 import numpy as np
 import pytest
@@ -8,9 +8,12 @@ from astroviper.utils.continuum_cache import (
     CONTINUUM_CACHES,
     cache_array_dims,
     create_cache_arrays,
+    mapping_with_task_caches,
+    merge_task_caches,
     open_cache_group,
     remove_cache_group,
     replace_cache_group,
+    single_leaf_cache_mapping,
     stored_coordinate_indexer,
 )
 
@@ -87,3 +90,134 @@ def test_cache_group_replacement_and_repeated_removal_keep_the_store(tmp_path):
     root = zarr.open_group(store, mode="r", use_consolidated=False)
     assert CONTINUUM_CACHES["imaging_weights"]["group"] not in root
     np.testing.assert_array_equal(root["PUBLIC"][:], [42.0])
+
+
+def test_single_leaf_cache_mapping_keeps_a_mapping_and_normalizes_a_leaf():
+    leaf, mapping = object(), {0: object()}
+    cache = "wideband_primary_beam"
+    reduced = {"pb_cache_mapping": mapping, "pb_xds": leaf, "task_id": 1}
+    assert single_leaf_cache_mapping(reduced, cache) is mapping
+    leaf_only = {"pb_xds": leaf, "task_id": "1"}
+    assert single_leaf_cache_mapping(leaf_only, cache, fallback=mapping) is mapping
+    assert single_leaf_cache_mapping(leaf_only, cache) == {1: leaf}
+    assert single_leaf_cache_mapping({}, cache) is None
+    with pytest.raises(KeyError, match="single-leaf 'pb_xds' result"):
+        single_leaf_cache_mapping({"pb_xds": leaf}, cache)
+
+
+def test_merge_task_caches_merges_the_leaf_then_the_mapping_by_integer_task():
+    leaf, first, second = object(), object(), object()
+    checked = []
+    destination = {}
+    merge_task_caches(
+        destination,
+        {"task_id": "5", "pb_xds": leaf, "pb_cache_mapping": {"3": first, 4: second}},
+        "wideband_primary_beam",
+        0,
+        duplicate_message="unused",
+        mapping_message="unused",
+        check=lambda task_id, entry: checked.append((task_id, entry)),
+    )
+    assert list(destination.items()) == [(5, leaf), (3, first), (4, second)]
+    assert checked == [(5, leaf), (3, first), (4, second)]
+    with pytest.raises(KeyError) as caught:
+        merge_task_caches(
+            {},
+            {"pb_xds": leaf},
+            "wideband_primary_beam",
+            0,
+            duplicate_message="unused",
+            mapping_message="unused",
+        )
+    assert caught.value.args == ("task_id",)
+
+
+def _refuse_strings(task_id, entry):
+    if isinstance(entry, str):
+        raise TypeError(f"entry {task_id}")
+
+
+@pytest.mark.parametrize(
+    "result,error,text",
+    [
+        ({"weight_datasets": {}}, KeyError, "input[4] has no task_id"),
+        ({"weight_cache_mapping": []}, TypeError, "input[4]: list"),
+        ({"weight_cache_mapping": {"1": "x"}}, ValueError, "task 1 twice"),
+        ({"weight_cache_mapping": {2: "x", 1: {}}}, TypeError, "entry 2"),
+        (
+            {"task_id": 1, "weight_datasets": "x", "weight_cache_mapping": []},
+            ValueError,
+            "task 1 twice",
+        ),
+    ],
+    ids=[
+        "leaf_without_task_id",
+        "mapping_not_a_dictionary",
+        "duplicate_before_its_check",
+        "check_before_the_next_entry",
+        "leaf_before_the_mapping",
+    ],
+)
+def test_merge_task_caches_refuses_with_the_given_texts_in_order(result, error, text):
+    destination = {1: {}}
+    with pytest.raises(error) as caught:
+        merge_task_caches(
+            destination,
+            result,
+            "imaging_weights",
+            4,
+            duplicate_message="task {task_id} twice",
+            mapping_message="input[{input_index}]: {type_name}",
+            task_id_message="input[{input_index}] has no task_id",
+            check=_refuse_strings,
+        )
+    assert caught.value.args == (text,)
+    assert list(destination) == [1]
+
+
+@pytest.fixture(params=["primary_beam", "weights", "observed_grid"])
+def cache_attachment(request):
+    return {
+        "primary_beam": (
+            "wideband_primary_beam",
+            "primary_beam_xds",
+            "MVC primary-beam",
+        ),
+        "weights": ("imaging_weights", "weight_datasets", "imaging-weight"),
+        "observed_grid": (
+            "mvc_visibility_grid",
+            "observed_visibility_grid_xds",
+            "MVC visibility-grid",
+        ),
+    }[request.param]
+
+
+@pytest.mark.parametrize("task_ids", [[], [0], [0, 2]])
+def test_task_caches_attach_by_identity_without_changing_inputs(
+    cache_attachment, task_ids
+):
+    cache_name, product_key, _ = cache_attachment
+    tasks = {task_id: {"task_id": task_id} for task_id in task_ids}
+    # Reversed insertion order must not associate a product with another task.
+    cache = {task_id: object() for task_id in reversed(task_ids)}
+    original_tasks = {task_id: dict(task) for task_id, task in tasks.items()}
+    result = mapping_with_task_caches(tasks, cache, cache_name)
+    for task_id in task_ids:
+        assert result[task_id][product_key] is cache[task_id]
+        assert result[task_id]["task_id"] == task_id
+        assert result[task_id] is not tasks[task_id]
+    assert tasks == original_tasks
+    assert set(result) == set(tasks) == set(cache)
+
+
+@pytest.mark.parametrize("cache_ids", [[], [0], [0, 2, 3], [0, 3]])
+def test_task_caches_reject_missing_and_foreign_ids(cache_attachment, cache_ids):
+    cache_name, _, label = cache_attachment
+    tasks = {0: {"task_id": 0}, 2: {"task_id": 2}}
+    cache = {task_id: object() for task_id in cache_ids}
+    with pytest.raises(ValueError, match=f"{label} cache does not match") as caught:
+        mapping_with_task_caches(tasks, cache, cache_name)
+    assert "expected=[0, 2]" in str(caught.value)
+    assert f"received={sorted(cache_ids)}" in str(caught.value)
+    assert tasks == {0: {"task_id": 0}, 2: {"task_id": 2}}
+    assert set(cache) == set(cache_ids)

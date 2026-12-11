@@ -1,4 +1,4 @@
-"""Names and store functions shared by the continuum cache creators and consumers."""
+"""Names, store and routing functions shared by the continuum cache creators and consumers."""
 
 CONTINUUM_WEIGHT_CACHE_VARIABLE = "WEIGHT_IMAGING_CONTINUUM_CACHE"
 CONTINUUM_WEIGHT_CACHE_GROUP = "_CONTINUUM_WEIGHT_CACHE"
@@ -19,12 +19,33 @@ MVC_LOCAL_BEAM_STATIC_VARIABLES = (
 WIDEBAND_PRIMARY_BEAM_CACHE_GROUP = "_WIDEBAND_PRIMARY_BEAM_CACHE"
 WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE = "PRIMARY_BEAM"
 
-# Each continuum cache by name: the group that holds it in the image store.
+# Each continuum cache by name: the group that holds it in the image store; for
+# a cache held per task in memory, the label of its task-mismatch error and its
+# keys in a map task's result (leaf), in a reduced result (mapping) and in a
+# task's mapping.
 CONTINUUM_CACHES = {
-    "imaging_weights": {"group": CONTINUUM_WEIGHT_CACHE_GROUP},
+    "imaging_weights": {
+        "group": CONTINUUM_WEIGHT_CACHE_GROUP,
+        "label": "imaging-weight",
+        "leaf_key": "weight_datasets",
+        "mapping_key": "weight_cache_mapping",
+        "task_key": "weight_datasets",
+    },
     "mfs_visibility_grid": {"group": MFS_VISIBILITY_GRID_CACHE_GROUP},
-    "mvc_visibility_grid": {"group": MVC_VISIBILITY_GRID_CACHE_GROUP},
-    "wideband_primary_beam": {"group": WIDEBAND_PRIMARY_BEAM_CACHE_GROUP},
+    "mvc_visibility_grid": {
+        "group": MVC_VISIBILITY_GRID_CACHE_GROUP,
+        "label": "MVC visibility-grid",
+        "leaf_key": "observed_visibility_grid_xds",
+        "mapping_key": "observed_visibility_grid_mapping",
+        "task_key": "observed_visibility_grid_xds",
+    },
+    "wideband_primary_beam": {
+        "group": WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
+        "label": "MVC primary-beam",
+        "leaf_key": "pb_xds",
+        "mapping_key": "pb_cache_mapping",
+        "task_key": "primary_beam_xds",
+    },
 }
 
 
@@ -234,3 +255,188 @@ def write_cache_region(io_engine, target, array_path, indexers, values):
         {"frequency": {"slice": slice(start, stop)}},
         xr.Dataset({name: (dims, block)}),
     )
+
+
+def single_leaf_cache_mapping(input_data, cache_name, fallback=None):
+    """Normalize an unreduced one-task cache to the reducer's mapping schema.
+
+    Parameters
+    ----------
+    input_data : dict
+        A reduced result, or the result of one map task that no reduction
+        combined.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES`` of a cache held per task.
+    fallback : dict, optional
+        The mapping when ``input_data`` has no entry under the cache's mapping
+        key.
+
+    Returns
+    -------
+    dict or None
+        The cache's mapping in ``input_data``, else ``fallback``; if that is
+        None and ``input_data`` holds the cache's leaf, ``{task_id: leaf}``.
+
+    Raises
+    ------
+    KeyError
+        If the leaf is to be normalized and ``input_data`` has no ``task_id``.
+    """
+    mapping_key = CONTINUUM_CACHES[cache_name]["mapping_key"]
+    leaf_key = CONTINUUM_CACHES[cache_name]["leaf_key"]
+    mapping = input_data.get(mapping_key, fallback)
+    if mapping is not None or leaf_key not in input_data:
+        return mapping
+    if "task_id" not in input_data:
+        raise KeyError(
+            f"A single-leaf {leaf_key!r} result must also contain 'task_id'."
+        )
+    return {int(input_data["task_id"]): input_data[leaf_key]}
+
+
+def merge_task_caches(
+    destination,
+    result,
+    cache_name,
+    input_index,
+    *,
+    duplicate_message,
+    mapping_message,
+    task_id_message=None,
+    check=None,
+):
+    """Merge one reducer input's entries of a cache held per task.
+
+    A map task's result holds the cache under its leaf key, with its
+    ``task_id``; a reduced result holds the cache's mapping by task ID. The
+    leaf is merged first, then the mapping's entries in their order.
+
+    Parameters
+    ----------
+    destination : dict
+        The reduced mapping of the cache by task ID, updated in place.
+    result : dict
+        One input of the reducer.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES`` of a cache held per task.
+    input_index : int
+        The position of ``result`` among the reducer's inputs.
+    duplicate_message : str
+        The text of the ``ValueError`` for a task that ``destination``
+        already holds; ``{task_id}`` stands for the task ID.
+    mapping_message : str
+        The text of the ``TypeError`` for a mapping that is not a dictionary;
+        ``{input_index}`` and ``{type_name}`` stand for the position and the
+        name of the mapping's type.
+    task_id_message : str, optional
+        The text of the ``KeyError`` for a leaf without ``task_id``;
+        ``{input_index}`` stands for the position. Without it, such a leaf
+        raises ``KeyError('task_id')``.
+    check : callable, optional
+        ``check(task_id, entry)``, called for each entry after the duplicate
+        check and before the entry is stored.
+
+    Raises
+    ------
+    KeyError
+        If the leaf comes without ``task_id``.
+    TypeError
+        If the mapping is not a dictionary.
+    ValueError
+        If ``destination`` already holds a task.
+    """
+    leaf_key = CONTINUUM_CACHES[cache_name]["leaf_key"]
+    mapping_key = CONTINUUM_CACHES[cache_name]["mapping_key"]
+    if leaf_key in result:
+        if task_id_message is not None and "task_id" not in result:
+            raise KeyError(task_id_message.format(input_index=input_index))
+        _merge_task_entries(
+            destination,
+            {int(result["task_id"]): result[leaf_key]},
+            duplicate_message,
+            check,
+        )
+    if mapping_key in result:
+        incoming = result[mapping_key]
+        if not isinstance(incoming, dict):
+            raise TypeError(
+                mapping_message.format(
+                    input_index=input_index, type_name=type(incoming).__name__
+                )
+            )
+        _merge_task_entries(destination, incoming, duplicate_message, check)
+
+
+def _merge_task_entries(destination, incoming, duplicate_message, check):
+    """Store each entry of ``incoming`` in ``destination`` by integer task ID."""
+    for task_id, entry in incoming.items():
+        task_id = int(task_id)
+        if task_id in destination:
+            raise ValueError(duplicate_message.format(task_id=task_id))
+        if check is not None:
+            check(task_id, entry)
+        destination[task_id] = entry
+
+
+def check_task_caches(node_task_data_mapping, cache_mapping, cache_name):
+    """Require a cache entry for every continuum task and no foreign task IDs.
+
+    Compare task ownership only. Product layout checks stay with their consumers,
+    and duplicate-result checks stay with reduction. Neither mapping is modified.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The continuum tasks by task ID.
+    cache_mapping : dict
+        The cache's entries by task ID.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES`` of a cache held per task.
+
+    Raises
+    ------
+    ValueError
+        If the two mappings do not hold the same task IDs.
+    """
+    expected = {int(task_id) for task_id in node_task_data_mapping}
+    actual = {int(task_id) for task_id in cache_mapping}
+    if actual != expected:
+        label = CONTINUUM_CACHES[cache_name]["label"]
+        raise ValueError(
+            f"The {label} cache does not match the continuum tasks: "
+            f"expected={sorted(expected)}, received={sorted(actual)}."
+        )
+
+
+def mapping_with_task_caches(node_task_data_mapping, cache_mapping, cache_name):
+    """Attach only each task's own entry of an in-memory cache to its mapping.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The continuum tasks by task ID; not modified.
+    cache_mapping : dict
+        The cache's entries by task ID; not modified.
+    cache_name : str
+        A key of ``CONTINUUM_CACHES`` of a cache held per task.
+
+    Returns
+    -------
+    dict
+        By integer task ID, a copy of each task's mapping with the task's own
+        entry under the cache's task key.
+
+    Raises
+    ------
+    ValueError
+        If the cache's task IDs are not the tasks' (``check_task_caches``).
+    """
+    check_task_caches(node_task_data_mapping, cache_mapping, cache_name)
+
+    task_key = CONTINUUM_CACHES[cache_name]["task_key"]
+    task_mapping = {}
+    for task_id, mapping in node_task_data_mapping.items():
+        task_id = int(task_id)
+        task_mapping[task_id] = dict(mapping)
+        task_mapping[task_id][task_key] = cache_mapping[task_id]
+    return task_mapping

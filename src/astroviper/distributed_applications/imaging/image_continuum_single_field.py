@@ -37,6 +37,8 @@ from astroviper.utils.continuum_cache import (
 from astroviper.utils.continuum_cache import (
     cache_array_dims,
     create_cache_arrays,
+    mapping_with_task_caches,
+    merge_task_caches,
     open_cache_group,
     remove_cache_group,
     replace_cache_group,
@@ -335,70 +337,6 @@ def _create_mvc_visibility_grid_cache_store(
     )
 
     zarr.consolidate_metadata(image_store)
-
-
-def _check_continuum_cache_tasks(node_task_data_mapping, cache_mapping, *, cache_name):
-    """Require a cache entry for every continuum task and no foreign task IDs.
-
-    Compare task ownership only. Product layout checks stay with their consumers,
-    and duplicate-result checks stay with reduction. Neither mapping is modified.
-    """
-    expected = {int(task_id) for task_id in node_task_data_mapping}
-    actual = {int(task_id) for task_id in cache_mapping}
-    if actual != expected:
-        raise ValueError(
-            f"The {cache_name} cache does not match the continuum tasks: "
-            f"expected={sorted(expected)}, received={sorted(actual)}."
-        )
-
-
-def _mapping_with_task_primary_beams(node_task_data_mapping, pb_cache_mapping):
-    """Attach only each task's own in-memory MVC primary beam to its mapping."""
-    _check_continuum_cache_tasks(
-        node_task_data_mapping, pb_cache_mapping, cache_name="MVC primary-beam"
-    )
-
-    task_mapping = {}
-    for task_id, mapping in node_task_data_mapping.items():
-        task_id = int(task_id)
-        task_mapping[task_id] = dict(mapping)
-        task_mapping[task_id]["primary_beam_xds"] = pb_cache_mapping[task_id]
-    return task_mapping
-
-
-def _mapping_with_task_weights(node_task_data_mapping, weight_cache_mapping):
-    """Attach only each task's own in-memory imaging weights to its mapping."""
-    _check_continuum_cache_tasks(
-        node_task_data_mapping, weight_cache_mapping, cache_name="imaging-weight"
-    )
-
-    task_mapping = {}
-    for task_id, mapping in node_task_data_mapping.items():
-        task_id = int(task_id)
-        task_mapping[task_id] = dict(mapping)
-        task_mapping[task_id]["weight_datasets"] = weight_cache_mapping[task_id]
-    return task_mapping
-
-
-def _mapping_with_task_observed_grids(
-    node_task_data_mapping,
-    observed_visibility_grid_mapping,
-):
-    """Attach only each task's own in-memory MVC observed UV-grid cache."""
-    _check_continuum_cache_tasks(
-        node_task_data_mapping,
-        observed_visibility_grid_mapping,
-        cache_name="MVC visibility-grid",
-    )
-
-    task_mapping = {}
-    for task_id, mapping in node_task_data_mapping.items():
-        task_id = int(task_id)
-        task_mapping[task_id] = dict(mapping)
-        task_mapping[task_id]["observed_visibility_grid_xds"] = (
-            observed_visibility_grid_mapping[task_id]
-        )
-    return task_mapping
 
 
 def _create_continuum_weight_cache_store(
@@ -1527,38 +1465,17 @@ def combine_continuum_chunks(input_data, input_params):
                 f"Coordinate mismatch for {variable_name!r} in input[{input_index}]."
             ) from exc
 
-    def _merge_weight_mapping(
-        destination,
-        incoming,
-        *,
-        input_index,
-    ):
-        if not isinstance(incoming, dict):
+    def _check_task_weights(task_id, weight_datasets):
+        if not isinstance(weight_datasets, dict):
             raise TypeError(
-                "Imaging-weight mapping from "
-                f"input[{input_index}] must be a "
-                f"dictionary; received "
-                f"{type(incoming).__name__}."
+                "Imaging weights for task "
+                f"{task_id} must be a dictionary; "
+                f"received "
+                f"{type(weight_datasets).__name__}."
             )
 
-        for task_id, weight_datasets in incoming.items():
-            task_id = int(task_id)
-
-            if task_id in destination:
-                raise ValueError(f"Duplicate imaging-weight result for task {task_id}.")
-
-            if not isinstance(weight_datasets, dict):
-                raise TypeError(
-                    "Imaging weights for task "
-                    f"{task_id} must be a dictionary; "
-                    f"received "
-                    f"{type(weight_datasets).__name__}."
-                )
-
-            if not weight_datasets:
-                raise ValueError(f"Imaging-weight mapping for task {task_id} is empty.")
-
-            destination[task_id] = weight_datasets
+        if not weight_datasets:
+            raise ValueError(f"Imaging-weight mapping for task {task_id} is empty.")
 
     # ------------------------------------------------------------------
     # Timing and deconvolution metadata
@@ -1608,78 +1525,42 @@ def combine_continuum_chunks(input_data, input_params):
         if "deconvolution" in result:
             deconvolution_dicts.append(result["deconvolution"])
 
-        # Leaf result from a first-imaging-cycle map task.
-        #
-        # Check for weight_datasets rather than task_id because
-        # ordinary map tasks may also carry a task_id.
-        if "weight_datasets" in result:
-            if "task_id" not in result:
-                raise KeyError(
-                    f"input[{input_index}] contains "
-                    "'weight_datasets' but does not contain "
-                    "'task_id'."
-                )
-
-            _merge_weight_mapping(
-                weight_cache_mapping,
-                {int(result["task_id"]): (result["weight_datasets"])},
-                input_index=input_index,
-            )
-
-        # Partially reduced result from an earlier tree level.
-        if "weight_cache_mapping" in result:
-            _merge_weight_mapping(
-                weight_cache_mapping,
-                result["weight_cache_mapping"],
-                input_index=input_index,
-            )
-
-        # Gather primary beam mapping
-        if "pb_xds" in result:
-            task_id = int(result["task_id"])
-
-            if task_id in pb_cache_mapping:
-                raise ValueError(f"Duplicate MVC PB cache for task {task_id}.")
-
-            pb_cache_mapping[task_id] = result["pb_xds"]
-
-        if "pb_cache_mapping" in result:
-            incoming = result["pb_cache_mapping"]
-
-            if not isinstance(incoming, dict):
-                raise TypeError("pb_cache_mapping must be a dictionary.")
-
-            for task_id, pb_xds in incoming.items():
-                task_id = int(task_id)
-
-                if task_id in pb_cache_mapping:
-                    raise ValueError(f"Duplicate MVC PB cache for task {task_id}.")
-
-                pb_cache_mapping[task_id] = pb_xds
-
-        if "observed_visibility_grid_xds" in result:
-            task_id = int(result["task_id"])
-            if task_id in observed_visibility_grid_mapping:
-                raise ValueError(
-                    f"Duplicate MVC visibility-grid cache for task {task_id}."
-                )
-            observed_visibility_grid_mapping[task_id] = result[
-                "observed_visibility_grid_xds"
-            ]
-
-        if "observed_visibility_grid_mapping" in result:
-            incoming = result["observed_visibility_grid_mapping"]
-            if not isinstance(incoming, dict):
-                raise TypeError(
-                    "observed_visibility_grid_mapping must be a dictionary."
-                )
-            for task_id, observed_grid_xds in incoming.items():
-                task_id = int(task_id)
-                if task_id in observed_visibility_grid_mapping:
-                    raise ValueError(
-                        f"Duplicate MVC visibility-grid cache for task {task_id}."
-                    )
-                observed_visibility_grid_mapping[task_id] = observed_grid_xds
+        # The caches held per task: a first-imaging-cycle map task's leaf, or
+        # the mapping of a partially reduced result from an earlier tree level.
+        merge_task_caches(
+            weight_cache_mapping,
+            result,
+            "imaging_weights",
+            input_index,
+            duplicate_message="Duplicate imaging-weight result for task {task_id}.",
+            mapping_message=(
+                "Imaging-weight mapping from input[{input_index}] must be a "
+                "dictionary; received {type_name}."
+            ),
+            task_id_message=(
+                "input[{input_index}] contains 'weight_datasets' but does not "
+                "contain 'task_id'."
+            ),
+            check=_check_task_weights,
+        )
+        merge_task_caches(
+            pb_cache_mapping,
+            result,
+            "wideband_primary_beam",
+            input_index,
+            duplicate_message="Duplicate MVC PB cache for task {task_id}.",
+            mapping_message="pb_cache_mapping must be a dictionary.",
+        )
+        merge_task_caches(
+            observed_visibility_grid_mapping,
+            result,
+            "mvc_visibility_grid",
+            input_index,
+            duplicate_message=(
+                "Duplicate MVC visibility-grid cache for task {task_id}."
+            ),
+            mapping_message="observed_visibility_grid_mapping must be a dictionary.",
+        )
 
     # ------------------------------------------------------------------
     # Taylor-image reduction
@@ -4060,27 +3941,30 @@ def image_continuum_single_field(
             # The append node completes this imaging cycle after the reduction.
             cycle_node_task_data_mapping = node_task_data_mapping
             if weight_cache_mapping is not None:
-                cycle_node_task_data_mapping = _mapping_with_task_weights(
+                cycle_node_task_data_mapping = mapping_with_task_caches(
                     cycle_node_task_data_mapping,
                     weight_cache_mapping,
+                    "imaging_weights",
                 )
             if (
                 continuum_mode == "mvc"
                 and not is_first_cycle
                 and wideband_primary_beam_memory_mode == "in_memory"
             ):
-                cycle_node_task_data_mapping = _mapping_with_task_primary_beams(
+                cycle_node_task_data_mapping = mapping_with_task_caches(
                     cycle_node_task_data_mapping,
                     pb_cache_mapping,
+                    "wideband_primary_beam",
                 )
             if (
                 continuum_mode == "mvc"
                 and not is_first_cycle
                 and visibility_memory_mode == "in_memory"
             ):
-                cycle_node_task_data_mapping = _mapping_with_task_observed_grids(
+                cycle_node_task_data_mapping = mapping_with_task_caches(
                     cycle_node_task_data_mapping,
                     observed_visibility_grid_mapping,
+                    "mvc_visibility_grid",
                 )
 
             cycle_return_dict, graph_timings = compute_continuum_graph(
