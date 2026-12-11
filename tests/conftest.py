@@ -10,6 +10,17 @@ TW_HYDRA_STORE_NAME = "twhya_selfcal_lsrk_5chans.ps.zarr"
 
 
 @pytest.fixture(scope="session")
+def requires_xradio_staged_weight_io():
+    """Run persistence integration cases when XRADIO supplies all operations."""
+    from astroviper.utils.imaging_weight_persistence import require_staged_weight_io
+
+    try:
+        require_staged_weight_io()
+    except NotImplementedError as exc:
+        pytest.skip(str(exc))
+
+
+@pytest.fixture(scope="session")
 def tw_hydra_source_store(tmp_path_factory):
     """Download the five-channel processing set through ToolVIPER's manifest."""
     with TemporaryDirectory(

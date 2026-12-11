@@ -49,6 +49,7 @@ def weight_store(tmp_path, request):
     return store, xr.DataTree.from_dict({"ms": ds})
 
 
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
 def test_disjoint_task_regions_are_read_before_registration_and_published_without_copy(
     weight_store, monkeypatch
 ):
@@ -95,6 +96,7 @@ def test_disjoint_task_regions_are_read_before_registration_and_published_withou
         prepare_imaging_weights(tree, store, "base")
 
 
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
 def test_failed_run_cleans_own_staging_and_preserves_input(weight_store):
     store, tree = weight_store
     handles = prepare_imaging_weights(tree, store, "base")
@@ -110,6 +112,7 @@ def test_failed_run_cleans_own_staging_and_preserves_input(weight_store):
     np.testing.assert_array_equal(disk["WEIGHT"][:], 1)
 
 
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
 def test_persistence_leaves_unselected_children_untouched(weight_store):
     store, tree = weight_store
     unrelated = tree["ms"].ds.copy(deep=True)
@@ -124,6 +127,29 @@ def test_persistence_leaves_unselected_children_untouched(weight_store):
     handles = prepare_imaging_weights(tree, store, "base", mapping)
     assert set(handles) == {"ms"}
     discard_imaging_weights(handles)
+
+
+def test_prepare_refuses_partial_staged_weight_api_before_creating_targets(monkeypatch):
+    """Creation alone is unsafe if the installed XRADIO cannot clean up staging."""
+    import xradio
+
+    def unexpected_creation(*args, **kwargs):
+        pytest.fail("A partial XRADIO API must not create a staged target")
+
+    monkeypatch.setattr(
+        xradio, "create_data_variable", unexpected_creation, raising=False
+    )
+    for operation in (
+        "write_data_variable_region",
+        "read_data_variable_region",
+        "update_data_group",
+    ):
+        monkeypatch.setattr(xradio, operation, lambda: None, raising=False)
+    monkeypatch.delattr(xradio, "delete_data_variable", raising=False)
+
+    store = object()  # The capability check must not read from a store.
+    with pytest.raises(NotImplementedError, match=r"Missing: delete_data_variable\."):
+        prepare_imaging_weights({}, store, "base")
 
 
 @pytest.mark.parametrize(

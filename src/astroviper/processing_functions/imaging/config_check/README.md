@@ -584,11 +584,6 @@ XRADIO types and a singleton reference-frequency axis; they do not belong to a
 data group. Imaging keep lists reject these diagnostics. `ALPHA_ERROR` is a
 residual diagnostic, not a calibrated uncertainty.
 
-Persisted continuum weights use the assumed XRADIO #661 staged region-I/O API.
-Tasks write directly into preallocated Processing Set targets, and read only
-their selected regions. XRADIO owns registration, history, provenance, consolidation,
-and cleanup. Without persistence, the disposable output-store cache remains in use.
-
 ### Continuum imaging-weight storage
 
 `weight_memory_mode` is the single imaging-weight storage control:
@@ -596,10 +591,13 @@ and cleanup. Without persistence, the disposable output-store cache remains in u
 - `in_memory`: retain task-local weights in RAM between imaging cycles.
 - `in_place` (default): write a disposable cache in the image store and remove
   it when the run ends.
-- `in_processing_set`: write task-local regions into staged Processing Set
-  arrays, then register and retain `WEIGHT_IMAGING` with provenance only after
-  imaging succeeds. Failed runs remove unpublished arrays and locks. Existing
-  persisted weights are protected; subsequent runs still calculate new weights.
+- `in_processing_set`: the only continuum mode that retains `WEIGHT_IMAGING`
+  after a run. It requires the XRADIO #661 staged region-I/O API to write and
+  read task-local regions, register completed weights with provenance, and
+  remove unpublished arrays on failure. If the installed XRADIO lacks any
+  required operation, imaging raises `NotImplementedError` before opening the
+  input or creating output. It does not fall back to temporary storage.
+  Existing persisted weights are protected; later runs calculate new weights.
 
 The former continuum `write_imaging_weights_to_ps` switch has been removed;
 configuration dictionaries containing it are rejected. Processing Set persistence

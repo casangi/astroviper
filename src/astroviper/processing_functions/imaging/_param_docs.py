@@ -1036,7 +1036,9 @@ IMAGING_PARAM_DOCS = {
         "and retained in the input Processing Set; failed runs remove their staging\n"
         "targets. Existing persisted weights are protected against replacement.\n"
         "Every run calculates its own weights; retained weights are not reused\n"
-        "automatically. No completed full-array cache is copied."
+        "automatically. No completed full-array cache is copied. If XRADIO lacks\n"
+        "the staged Processing Set weight API (#661), the run raises\n"
+        "``NotImplementedError`` before it opens input or creates output."
     ),
     "visibility_memory_mode": (
         "Continuum residual-update storage policy for observed visibility grids.\n"

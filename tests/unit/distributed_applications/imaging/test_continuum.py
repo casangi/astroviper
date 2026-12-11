@@ -1154,8 +1154,9 @@ def test_tw_hydra_in_place_weights_match_memory_and_are_cleaned(
         assert "weight_imaging" not in ms_xdt.ds.attrs["data_groups"]["base"]
 
 
-def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
-    """The persistence flag explicitly copies usable weights into the input PS."""
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
+def test_tw_hydra_processing_set_weights_can_be_retained(tmp_path, tw_hydra_store):
+    """Processing Set storage explicitly retains usable weights in the input."""
     in_place_store = tmp_path / "retained.ps.zarr"
     shutil.copytree(tw_hydra_store, in_place_store)
     processing_set = open_processing_set(str(in_place_store))
@@ -1516,7 +1517,7 @@ def _flag_one_hand(store):
 @pytest.mark.parametrize("weight_memory_mode", ["in_memory", "in_place"])
 @pytest.mark.parametrize("earlier_run", ["retained", "foreign"])
 def test_tw_hydra_rerun_calculates_its_own_weights(
-    tmp_path, tw_hydra_store, monkeypatch, earlier_run, weight_memory_mode
+    tmp_path, tw_hydra_store, monkeypatch, earlier_run, weight_memory_mode, request
 ):
     """Imaging weights registered by an earlier run or another tool are not used.
 
@@ -1525,6 +1526,9 @@ def test_tw_hydra_rerun_calculates_its_own_weights(
     two imaging cycles equals the same run on a clean copy with the same flags.
     """
     import toolviper.utils.logger
+
+    if earlier_run == "retained":
+        request.getfixturevalue("requires_xradio_staged_weight_io")
 
     cycle_control_params = {
         "max_iter": 20,

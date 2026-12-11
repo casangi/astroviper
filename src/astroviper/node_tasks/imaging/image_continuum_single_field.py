@@ -195,17 +195,19 @@ def _write_cache_region(io_engine, target, array_path, indexers, values):
 def _write_continuum_weights_in_place(
     ps_xdt, image_store, io_engine, persisted_imaging_weights=None
 ):
-    """Write task-local imaging weights into the output-store cache."""
+    """Write task-local weights into the output cache or staged Processing Set."""
     import os
 
     import numpy as np
     import zarr
 
     if persisted_imaging_weights:
-        from xradio import write_data_variable_region
+        from astroviper.utils.imaging_weight_persistence import (
+            require_staged_weight_io,
+            weight_region_selection,
+        )
 
-        from astroviper.utils.imaging_weight_persistence import weight_region_selection
-
+        xradio = require_staged_weight_io()
         for name, child in ps_xdt.items():
             transaction = persisted_imaging_weights[name]
             weight_name = next(
@@ -214,7 +216,7 @@ def _write_continuum_weights_in_place(
                 if group.get("weight_imaging") in child.ds
             )
             weight = child.ds[weight_name].transpose(*transaction["dimensions"])
-            write_data_variable_region(
+            xradio.write_data_variable_region(
                 transaction["store"],
                 group_path=name,
                 variable_name="WEIGHT_IMAGING",
@@ -299,21 +301,23 @@ def _load_continuum_weights_in_place(
     processing_set_data_group_name,
     persisted_imaging_weights=None,
 ):
-    """Load only this task's imaging-weight partition from the output cache."""
+    """Load this task's weight partition from the cache or staged Processing Set."""
     import numpy as np
     import xarray as xr
     import zarr
 
     if persisted_imaging_weights:
-        from xradio import read_data_variable_region
+        from astroviper.utils.imaging_weight_persistence import (
+            require_staged_weight_io,
+            weight_region_selection,
+        )
 
-        from astroviper.utils.imaging_weight_persistence import weight_region_selection
-
+        xradio = require_staged_weight_io()
         weights = {}
         for name, child in ps_xdt.items():
             transaction = persisted_imaging_weights[name]
             dims = transaction["dimensions"]
-            values = read_data_variable_region(
+            values = xradio.read_data_variable_region(
                 transaction["store"],
                 group_path=name,
                 variable_name="WEIGHT_IMAGING",
@@ -1361,7 +1365,9 @@ def residual_update_continuum_single_field(
         and retained in the input Processing Set; failed runs remove their staging
         targets. Existing persisted weights are protected against replacement.
         Every run calculates its own weights; retained weights are not reused
-        automatically. No completed full-array cache is copied.
+        automatically. No completed full-array cache is copied. If XRADIO lacks
+        the staged Processing Set weight API (#661), the run raises
+        ``NotImplementedError`` before it opens input or creates output.
 
     visibility_memory_mode : {"in_memory", "in_place", "recompute"}, optional
         Continuum residual-update storage policy for observed visibility grids.
@@ -2379,7 +2385,9 @@ def degrid_imaging_weights_continuum_node(
         and retained in the input Processing Set; failed runs remove their staging
         targets. Existing persisted weights are protected against replacement.
         Every run calculates its own weights; retained weights are not reused
-        automatically. No completed full-array cache is copied.
+        automatically. No completed full-array cache is copied. If XRADIO lacks
+        the staged Processing Set weight API (#661), the run raises
+        ``NotImplementedError`` before it opens input or creates output.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset

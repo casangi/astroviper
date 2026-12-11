@@ -3,6 +3,43 @@
 import numpy as np
 import zarr
 
+_STAGED_WEIGHT_IO_OPERATIONS = (
+    "create_data_variable",
+    "write_data_variable_region",
+    "read_data_variable_region",
+    "update_data_group",
+    "delete_data_variable",
+)
+
+
+def require_staged_weight_io():
+    """Require creation, region I/O, publication, and cleanup before staging weights.
+
+    Returns
+    -------
+    module
+        XRADIO with the staged Processing Set weight API.
+
+    Raises
+    ------
+    NotImplementedError
+        If the installed XRADIO cannot complete the full staging lifecycle.
+    """
+    import xradio
+
+    missing = [
+        name
+        for name in _STAGED_WEIGHT_IO_OPERATIONS
+        if not callable(getattr(xradio, name, None))
+    ]
+    if missing:
+        raise NotImplementedError(
+            "weight_memory_mode='in_processing_set' requires XRADIO's staged "
+            f"Processing Set weight API (xradio #661). Missing: {', '.join(missing)}. "
+            "Use 'in_memory' or 'in_place' for temporary imaging weights."
+        )
+    return xradio
+
 
 def check_weight_storage_targets(weight_memory_mode, transactions):
     """Check runtime write targets independently of configuration validation.
@@ -56,7 +93,7 @@ def prepare_imaging_weights(ps_xdt, store, data_group_name, task_mapping=None):
     dict
         Small XRADIO transaction descriptors, keyed by Processing Set child.
     """
-    from xradio import create_data_variable
+    xradio = require_staged_weight_io()
 
     affected = (
         None
@@ -101,7 +138,7 @@ def prepare_imaging_weights(ps_xdt, store, data_group_name, task_mapping=None):
     transactions = {}
     try:
         for name, spec in specifications.items():
-            transactions[name] = create_data_variable(store, **spec)
+            transactions[name] = xradio.create_data_variable(store, **spec)
     except BaseException:
         discard_imaging_weights(transactions)
         raise
@@ -119,10 +156,10 @@ def discard_imaging_weights(transactions):
     """
     if not transactions:
         return
-    from xradio import delete_data_variable
+    xradio = require_staged_weight_io()
 
     for transaction in transactions.values():
-        delete_data_variable(
+        xradio.delete_data_variable(
             transaction["store"],
             group_path=transaction["group_path"],
             variable_name=transaction["variable_name"],
@@ -145,10 +182,10 @@ def publish_imaging_weights(transactions, data_group_name, provenance):
     """
     if not transactions:
         return
-    from xradio import update_data_group
+    xradio = require_staged_weight_io()
 
     for transaction in transactions.values():
-        update_data_group(
+        xradio.update_data_group(
             transaction["store"],
             group_path=transaction["group_path"],
             data_group_name=data_group_name,

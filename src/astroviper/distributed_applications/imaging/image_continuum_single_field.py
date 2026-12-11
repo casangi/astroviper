@@ -3176,7 +3176,9 @@ def image_continuum_single_field(
         and retained in the input Processing Set; failed runs remove their staging
         targets. Existing persisted weights are protected against replacement.
         Every run calculates its own weights; retained weights are not reused
-        automatically. No completed full-array cache is copied.
+        automatically. No completed full-array cache is copied. If XRADIO lacks
+        the staged Processing Set weight API (#661), the run raises
+        ``NotImplementedError`` before it opens input or creates output.
 
     visibility_memory_mode : {"in_memory", "in_place", "recompute"}, optional
         Continuum residual-update storage policy for observed visibility grids.
@@ -3349,6 +3351,13 @@ def image_continuum_single_field(
         )
 
         check_config(locals(), mode=CONTINUUM_SINGLE_FIELD, require_complete=True)
+
+    # The installed XRADIO's capabilities are independent of checked inputs.
+    # Refuse unsupported persistence before opening input or creating output.
+    if weight_memory_mode == "in_processing_set":
+        from astroviper.utils.imaging_weight_persistence import require_staged_weight_io
+
+        require_staged_weight_io()
 
     from astroviper.utils.io import check_image_output_destination
 

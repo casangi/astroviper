@@ -248,6 +248,49 @@ def test_off_axis_workflow_public_outputs(
 
 
 @pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("input_checked", [False, True])
+def test_unavailable_weight_persistence_fails_before_input_or_output_io(
+    tmp_path, observation, mode, input_checked, monkeypatch
+):
+    """Neither a checked caller nor overwrite may bypass the XRADIO capability guard."""
+    from pathlib import Path
+
+    import xradio
+    import xradio.measurement_set
+
+    arguments = workflow_arguments(tmp_path, observation, mode, False)
+    output = Path(arguments["image_store"])
+    if input_checked:
+        output.mkdir()
+        (output / "existing-output").touch()
+
+    def unexpected_input_read(*args, **kwargs):
+        pytest.fail("An unsupported persistence request must not open input")
+
+    monkeypatch.delattr(xradio, "create_data_variable", raising=False)
+    monkeypatch.setattr(
+        xradio.measurement_set, "open_processing_set", unexpected_input_read
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match=r"in_processing_set.*xradio #661.*create_data_variable",
+    ):
+        applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs",
+            continuum_mode=mode,
+            weight_memory_mode="in_processing_set",
+            input_checked=input_checked,
+            **arguments,
+        )
+
+    if input_checked:
+        assert list(output.iterdir()) == [output / "existing-output"]
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("weighting", ["natural", "uniform", "briggs"])
 @pytest.mark.parametrize("reference_mode", ["in_memory", "in_place"])
 def test_persisted_weights_are_written_directly_to_the_processing_set(
@@ -316,6 +359,7 @@ def test_persisted_weights_are_written_directly_to_the_processing_set(
         )
 
 
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
 def test_failed_imaging_graph_does_not_publish_weights(
     tmp_path, observation, monkeypatch
 ):
@@ -458,6 +502,7 @@ def test_impossible_target_stops_at_first_psf_fit(
     assert fits == [True]
 
 
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
 @pytest.mark.parametrize("mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("weighting", ["uniform", "briggs"])
 @pytest.mark.parametrize("failure_stage", ["weight_write", "imaging"])
