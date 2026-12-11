@@ -147,7 +147,7 @@ finally:
     cluster = client.cluster
     client.close()
     cluster.close()
-xds = open_processing_set(os.path.join(work, "sim.ps.zarr"))[simulated["ms_name"]].ds
+xds = open_processing_set(os.path.join(work, "sim.ps.zarr"))[simulated["ms_name"]].dataset
 np.savez(
     os.path.join(work, "simulated.npz"), visibility=xds.VISIBILITY.values,
     uvw=xds.UVW.values, frequency=xds.frequency.values, sky=sky[0, 0, 0],

@@ -946,7 +946,7 @@ def calculate_residual_visibilities(
         residual_name = ms_data_group_residual["correlated_data"]
         observed = ms_xdt[ms_data_group_observed["correlated_data"]]
         model = ms_xdt[ms_data_group_model["correlated_data"]]
-        existing = ms_xdt.ds.get(residual_name)
+        existing = ms_xdt.dataset.get(residual_name)
         if (
             existing is not None
             and existing.dtype == np.result_type(observed.dtype, model.dtype)

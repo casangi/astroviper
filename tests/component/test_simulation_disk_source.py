@@ -96,7 +96,7 @@ def test_protoplanetary_disk_is_simulated_and_recovered(
     # the phase centre, so the source frame is the phase-centre frame) and
     # resolved beyond the first null.
     ps_xdt = open_processing_set(ps_store)
-    ms_xds = ps_xdt[result["ms_name"]].ds
+    ms_xds = ps_xdt[result["ms_name"]].dataset
     uvw = ms_xds.UVW.values
     u = uvw[:, :, 0, None] * ms_xds.frequency.values / 299792458.0
     v = uvw[:, :, 1, None] * ms_xds.frequency.values / 299792458.0

@@ -514,7 +514,7 @@ def _processing_set_metadata(ps_xdt, field_name):
 
     first_ms = next(iter(ps_xdt.values()))
     antenna_xds = ps_xdt.xr_ps.get_combined_antenna_xds()
-    telescope_name = first_ms.ds.attrs.get("observation_info", {}).get(
+    telescope_name = first_ms.dataset.attrs.get("observation_info", {}).get(
         "telescope_name"
     ) or antenna_xds.attrs.get("overall_telescope_name")
     if not telescope_name and "telescope_name" in antenna_xds.coords:
@@ -527,7 +527,7 @@ def _processing_set_metadata(ps_xdt, field_name):
     # The Stokes planes are made from the correlations every MSv4 holds.
     correlations = None
     for ms_xdt in ps_xdt.values():
-        labels = {str(label) for label in ms_xdt.ds.polarization.values}
+        labels = {str(label) for label in ms_xdt.dataset.polarization.values}
         correlations = labels if correlations is None else correlations & labels
     combined = ps_xdt.xr_ps.get_combined_field_and_source_xds()
     if combined.sizes.get("field_name", 1) > 1:

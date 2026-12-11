@@ -173,7 +173,7 @@ def uv_continuum_subtraction(
     start = time.time()
     output = [data_group_out["correlated_data"], data_group_out["flag"]]
     write_visibility_chunk_to_disk(
-        os.path.join(ps_store, ms_name), task_coords, ms_xdt.ds[output]
+        os.path.join(ps_store, ms_name), task_coords, ms_xdt.dataset[output]
     )
     timing["T_write"] = time.time() - start
     timing["T_uv_continuum_subtraction_task"] = time.time() - task_start

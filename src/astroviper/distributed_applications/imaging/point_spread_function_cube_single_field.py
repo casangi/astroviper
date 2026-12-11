@@ -462,7 +462,7 @@ def point_spread_function_cube_single_field(
             POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
             double_precision=not single_precision_image,
             telescope_name=next(iter(ps_xdt.values()))
-            .ds.attrs.get("observation_info", {})
+            .dataset.attrs.get("observation_info", {})
             .get("telescope_name")
             or "UNKNOWN",
             overwrite=overwrite,
@@ -531,9 +531,9 @@ def point_spread_function_cube_single_field(
     input_params["io_engine"] = io_engine
     input_params["kernels"] = kernels
     input_params["output_image_format"] = output_image_format
-    input_params["data_group"] = next(iter(ps_xdt.values())).ds.attrs["data_groups"][
-        processing_set_data_group_name
-    ]
+    input_params["data_group"] = next(iter(ps_xdt.values())).dataset.attrs[
+        "data_groups"
+    ][processing_set_data_group_name]
     input_params["input_checked"] = True
 
     viper_graph = map(

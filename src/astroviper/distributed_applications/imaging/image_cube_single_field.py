@@ -1317,7 +1317,7 @@ def image_cube_single_field(
     # Measurement Set v2 carry each MSv4's own data group instead.)
     if io_engine == "chunk" and not input_is_msv2:
         first_ms = next(iter(ps_xdt.values()))
-        input_params["data_group"] = first_ms.ds.attrs["data_groups"][
+        input_params["data_group"] = first_ms.dataset.attrs["data_groups"][
             processing_set_data_group_name
         ]
 
@@ -1450,7 +1450,7 @@ def image_cube_single_field(
         start = time.time()
         first_ms = next(iter(ps_xdt.values()))
         telescope_name = (
-            first_ms.ds.attrs.get("observation_info", {}).get("telescope_name")
+            first_ms.dataset.attrs.get("observation_info", {}).get("telescope_name")
             or "UNKNOWN"
         )
         create_empty_fits_images(

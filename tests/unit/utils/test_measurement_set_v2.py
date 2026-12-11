@@ -135,7 +135,7 @@ def test_main_table_round_trip(simulated_ms):
     from xradio.measurement_set import load_processing_set
 
     ps_store, ms_path = simulated_ms
-    ms_xds = next(iter(load_processing_set(ps_store).children.values())).ds
+    ms_xds = next(iter(load_processing_set(ps_store).children.values())).dataset
     n_time = ms_xds.sizes["time"]
     n_baseline = ms_xds.sizes["baseline_id"]
 

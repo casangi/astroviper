@@ -296,8 +296,8 @@ def _observation(ps_xdt, ms_name):
     from astroviper.utils.telescope_layout import observatory_position
 
     ms_xdt = ps_xdt[ms_name]
-    ms_xds = ms_xdt.ds
-    antenna_xds = ms_xdt["antenna_xds"].ds
+    ms_xds = ms_xdt.dataset
+    antenna_xds = ms_xdt["antenna_xds"].dataset
     combined = ps_xdt.xr_ps.query(
         name=ms_name
     ).xr_ps.get_combined_field_and_source_xds()
@@ -1000,7 +1000,7 @@ def _add_output(document, return_dict, ps_store):
             f"{len(summary)} MSv4s (this run wrote {ms_name}).",
         )
         ms_xdt = ps_xdt[ms_name]
-        ms_xds = ms_xdt.ds
+        ms_xds = ms_xdt.dataset
         document.subsection(f"MSv4 {ms_name}")
         add_tree(
             document,
@@ -1047,7 +1047,7 @@ def _add_output(document, return_dict, ps_store):
             "the data groups (role -> data variable) and the schema version.",
         )
         add_dataset_tables(document, ms_xds, f"the MSv4 {ms_name}")
-        antenna_xds = ms_xdt["antenna_xds"].ds
+        antenna_xds = ms_xdt["antenna_xds"].dataset
         document.text(f"{antenna_xds.sizes['antenna_name']} antennas (antenna_xds):")
         add_dataset_tables(document, antenna_xds, "the antenna_xds")
         add_schema_check(document, check_datatree(ms_xdt), f"The MSv4 {ms_name}")
