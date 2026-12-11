@@ -132,19 +132,19 @@ def test_the_dft_cube_cleans_the_point_sources(tmp_path, point_sources_ps):
     _image_cube(point_sources_ps, tmp_path / "grid.img.zarr", None)
     dft = load_image(str(tmp_path / "dft.img.zarr"))
     grid = load_image(str(tmp_path / "grid.img.zarr"))
-    primary_beam = dft["PRIMARY_BEAM"].values[0, :, 0]
     np.testing.assert_array_equal(
         dft["POINT_SPREAD_FUNCTION"].values[0, :, :, 32, 32], 1.0
     )
+    # The published model is flat sky, so compare with intrinsic source fluxes.
     for stokes, offset in SOURCES:
         i, j = _pixel(offset)
         for chan in range(2):
             model = dft["SKY_MODEL"].values[0, chan, :, i - 1 : i + 2, j - 1 : j + 2]
             np.testing.assert_allclose(
                 model.sum(axis=(1, 2)),
-                stokes * primary_beam[chan, i, j],
+                stokes,
                 rtol=0,
-                atol=0.01 * SOURCES[0][0][0] * primary_beam[chan, i, j],
+                atol=0.01 * SOURCES[0][0][0],
             )
     # the outputs of the gridder path: the same variables, dimensions and types
     assert sorted(dft.data_vars) == sorted(grid.data_vars)
