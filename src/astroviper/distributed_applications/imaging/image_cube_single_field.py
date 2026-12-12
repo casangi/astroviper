@@ -1055,12 +1055,9 @@ def image_cube_single_field(
 
     import time
 
-    import dask
     import toolviper.utils.logger as logger
     from graphviper.graph_tools import (
-        generate_dask_workflow,
         map,
-        processes_with_mpi,
         reduce,
     )
     from xradio.measurement_set import open_processing_set
@@ -1079,7 +1076,6 @@ def image_cube_single_field(
         correlations_for_stokes,
     )
     from astroviper.utils.clean_mask import load_clean_mask
-    from astroviper.utils.data_partitioning import get_compute_resources
     from astroviper.utils.io import (
         create_empty_data_variables_on_disk,
         write_zarr_image_store,
@@ -1104,50 +1100,14 @@ def image_cube_single_field(
 
     clean_mask_array = load_clean_mask(clean_mask, image_params["image_size"])
 
-    # When restoring, the restored sky must be created on disk and written, so
-    # ensure it is in the keep list (without mutating the caller's list).
-    if (
-        restore
-        and restoration_output in ("apparent", "both")
-        and "sky_restored" not in image_data_variables_keep
-    ):
-        image_data_variables_keep = list(image_data_variables_keep) + ["sky_restored"]
-    if restore and restoration_output in ("primary_beam_corrected", "both"):
-        if "sky_restored_primary_beam_corrected" not in image_data_variables_keep:
-            image_data_variables_keep = list(image_data_variables_keep) + [
-                "sky_restored_primary_beam_corrected"
-            ]
-    # A restore records the beams it applied.
-    if restore and "beam_fit_params_sky_restored" not in image_data_variables_keep:
-        image_data_variables_keep = list(image_data_variables_keep) + [
-            "beam_fit_params_sky_restored"
-        ]
-    # The report draws the point spread function with its fitted Gaussian, and
-    # the PSF beam of every channel against a restoring beam. Kept only for it:
-    # the zero beam of a flagged channel stops xradio's export to CASA.
-    if (
-        report is not None
-        and (
-            "point_spread_function" in image_data_variables_keep
-            or (restore and restoring_beam is not None)
-        )
-        and "beam_fit_params_point_spread_function" not in image_data_variables_keep
-    ):
-        image_data_variables_keep = list(image_data_variables_keep) + [
-            "beam_fit_params_point_spread_function"
-        ]
-    # find_continuum reads these variables of the cube (of the point spread
-    # function only its beams).
-    if find_continuum_first_round:
-        image_data_variables_keep = list(image_data_variables_keep) + [
-            variable
-            for variable in (
-                "sky_residual",
-                "primary_beam",
-                "beam_fit_params_point_spread_function",
-            )
-            if variable not in image_data_variables_keep
-        ]
+    image_data_variables_keep = _kept_image_variables(
+        image_data_variables_keep,
+        restore,
+        restoration_output,
+        restoring_beam,
+        report,
+        find_continuum_first_round,
+    )
 
     # Every driver step is timed into ``timing_distributed_application``; the
     # individual per-step timing log messages are replaced by the formatted
@@ -1393,31 +1353,15 @@ def image_cube_single_field(
     # here -- after the processing set is open -- so TELESCOP can be read from
     # it; timed into the same slot the Zarr path uses for its empty variables.
     if output_image_format == "fits":
-        from astroviper.utils.chunk_io import create_empty_fits_images
-        from astroviper.utils.io import (
-            imaging_data_variables_and_dims_double_precision,
-            imaging_data_variables_and_dims_single_precision,
-        )
-
         start = time.time()
-        first_ms = next(iter(ps_xdt.values()))
-        telescope_name = (
-            first_ms.ds.attrs.get("observation_info", {}).get("telescope_name")
-            or "UNKNOWN"
-        )
-        create_empty_fits_images(
+        _create_empty_fits_images(
             image_store,
             img_xds,
             image_data_variables_keep,
-            double_precision=not single_precision_image,
-            telescope_name=telescope_name,
-            overwrite=overwrite,
-            data_variable_definitions=(
-                imaging_data_variables_and_dims_single_precision
-                if single_precision_image
-                else imaging_data_variables_and_dims_double_precision
-            ),
-            restoring_beam=restoring_beam,
+            single_precision_image,
+            ps_xdt,
+            overwrite,
+            restoring_beam,
         )
         timing_distributed_application["T_create_empty_data_variables"] += (
             time.time() - start
@@ -1444,23 +1388,12 @@ def image_cube_single_field(
     # time, so that a worker saves each window's moments about once.
     task_priorities = None
     if io_engine == "chunk" and image_sharding:
-        from astroviper.utils.chunk_io import compute_shard_task_priorities
-
-        task_priorities = compute_shard_task_priorities(
-            image_store, image_data_variables_keep[0], node_task_data_mapping
+        task_priorities = _shard_task_priorities(
+            image_store,
+            image_data_variables_keep,
+            node_task_data_mapping,
+            first_round_params,
         )
-        if (
-            task_priorities is not None
-            and first_round_params is not None
-            and first_round_params["run_id"] is not None
-        ):
-            from astroviper.distributed_applications.imaging.find_continuum_first_round import (
-                find_continuum_first_round_task_priorities,
-            )
-
-            task_priorities = find_continuum_first_round_task_priorities(
-                task_priorities, node_task_data_mapping, first_round_params["windows"]
-            )
 
     # The node task has an explicit, NumPy-documented standalone signature;
     # graphviper adapts the input_params dictionary to its declared arguments.
@@ -1490,47 +1423,9 @@ def image_cube_single_field(
     # how the output image is laid out on disk (mapping parallelism, sharding,
     # chunking), so every run's log records the layout it actually used.
     n_map_tasks = len(parallel_coords["frequency"]["data_chunks"])
-    channels_per_task = len(parallel_coords["frequency"]["data_chunks"][0])
-    layout_lines = [
-        "Parallelism and output-image layout:",
-        f"  mapping parallelism (n_mapping_parallelism): {n_map_tasks} node "
-        f"tasks, one per frequency chunk of ~{channels_per_task} channel(s). "
-        "For cube imaging the mapping parallelism is always on frequency.",
-    ]
-    if output_image_format == "fits":
-        layout_lines.append(
-            "  output format: FITS (one file per kept image variable); each "
-            "node task pwrites its channel block directly. Zarr sharding and "
-            "chunking parameters (image_sharding, image_chunking) do not apply "
-            "to FITS."
-        )
-    else:
-        if image_sharding:
-            layout_lines.append(
-                f"  sharding (image_sharding): Zarr v3 sharded arrays with shard "
-                f"shape {image_sharding} (unlisted dimensions: one shard per "
-                "node task chunk on frequency, the full axis elsewhere); node "
-                "tasks write their chunk(s) into shared, pre-created shard "
-                "files at disjoint offsets."
-            )
-        else:
-            layout_lines.append(
-                "  sharding (image_sharding): none; one file per written Zarr chunk."
-            )
-        if image_chunking:
-            layout_lines.append(
-                f"  chunking (image_chunking): {image_chunking}; each node task "
-                "writes every finished on-disk frequency chunk as soon as its "
-                "channels are imaged, split along the listed dimensions "
-                "(unlisted dimensions stay unchunked)."
-            )
-        else:
-            layout_lines.append(
-                "  chunking (image_chunking): none; each node task writes its "
-                "whole image chunk as one on-disk chunk per variable (full l/m "
-                "extent)."
-            )
-    logger.info("\n".join(layout_lines))
+    _log_parallelism_and_layout(
+        parallel_coords, output_image_format, image_sharding, image_chunking
+    )
 
     # Compute cube. Two interchangeable backends execute the same backend-agnostic
     # viper_graph: the default Dask backend (generate_dask_workflow + dask.compute)
@@ -1538,46 +1433,15 @@ def image_cube_single_field(
     # pool, selected with compute_backend="mpi" and launched via
     # `python -m mpi4py.futures`). The MPI backend builds no dask.delayed graph, so
     # there is no separate "generate" step (T_generate_dask_graph = 0).
-    start = time.time()
-    compute_resources = get_compute_resources(
-        compute_backend, processing_function_threads
+    imaging_dict, compute_resources = _compute_cube_graph(
+        viper_graph,
+        compute_backend,
+        mpi_cluster_setup,
+        vizualize_graph,
+        processing_function_threads,
+        first_round_params,
+        timing_distributed_application,
     )
-    timing_distributed_application["T_get_compute_resources"] = time.time() - start
-    if compute_backend == "mpi":
-        if vizualize_graph:
-            logger.warning(
-                "vizualize_graph is ignored for compute_backend='mpi' (no "
-                "dask.delayed graph is built)."
-            )
-        timing_distributed_application["T_generate_dask_graph"] = 0.0
-        start = time.time()
-        with _first_round_cleared_on_failure(first_round_params):
-            imaging_dict = processes_with_mpi(viper_graph, mpi_cluster_setup)
-        end = time.time()
-        timing_distributed_application["T_compute_dask_graph"] = end - start
-        # ABSOLUTE anchors of the compute call, saved with the overall row so
-        # the task-stream analysis can place the compute window on the same
-        # wall clock as the per-task start_unixtime values (exposing the
-        # pre-first-task cold-start gap directly instead of reconstructing it
-        # from creation_date).
-        timing_distributed_application["compute_start_unixtime"] = start
-        timing_distributed_application["compute_end_unixtime"] = end
-    elif compute_backend == "dask":
-        start = time.time()
-        dask_graph = generate_dask_workflow(viper_graph)
-        timing_distributed_application["T_generate_dask_graph"] = time.time() - start
-
-        if vizualize_graph:
-            dask.visualize(dask_graph, filename="cube_imaging.png")
-
-        start = time.time()
-        with _first_round_cleared_on_failure(first_round_params):
-            imaging_dict = dask.compute(dask_graph)[0]
-        end = time.time()
-        timing_distributed_application["T_compute_dask_graph"] = end - start
-        # Same absolute compute-call anchors as the MPI branch (see above).
-        timing_distributed_application["compute_start_unixtime"] = start
-        timing_distributed_application["compute_end_unixtime"] = end
 
     # Planes without a fit (a flagged channel, a failed fit, a skipped task)
     # take the beam tclean gives them, now that every task has written its
@@ -1788,6 +1652,333 @@ def image_cube_single_field(
             kernels=kernels,
         )
     return imaging_dict
+
+
+def _kept_image_variables(
+    image_data_variables_keep,
+    restore,
+    restoration_output,
+    restoring_beam,
+    report,
+    find_continuum_first_round,
+):
+    """The image variables the cube driver keeps: those asked for, and those
+    that its restore, its report and find_continuum's first round need.
+
+    Parameters
+    ----------
+    image_data_variables_keep : list of str
+        The variables asked for; not modified.
+    restore : bool
+        Whether the run restores.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images of a restore.
+    restoring_beam : list of float or None
+        The restoring beam of a restore.
+    report : str or None
+        The report of the run.
+    find_continuum_first_round : bool
+        Whether the run makes find_continuum's first round.
+
+    Returns
+    -------
+    list of str
+        ``image_data_variables_keep`` itself when no variable is added and
+        ``find_continuum_first_round`` is false; otherwise a new list of its
+        variables followed by the added ones.
+    """
+    # When restoring, the restored sky must be created on disk and written, so
+    # ensure it is in the keep list (without mutating the caller's list).
+    if (
+        restore
+        and restoration_output in ("apparent", "both")
+        and "sky_restored" not in image_data_variables_keep
+    ):
+        image_data_variables_keep = list(image_data_variables_keep) + ["sky_restored"]
+    if restore and restoration_output in ("primary_beam_corrected", "both"):
+        if "sky_restored_primary_beam_corrected" not in image_data_variables_keep:
+            image_data_variables_keep = list(image_data_variables_keep) + [
+                "sky_restored_primary_beam_corrected"
+            ]
+    # A restore records the beams it applied.
+    if restore and "beam_fit_params_sky_restored" not in image_data_variables_keep:
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            "beam_fit_params_sky_restored"
+        ]
+    # The report draws the point spread function with its fitted Gaussian, and
+    # the PSF beam of every channel against a restoring beam. Kept only for it:
+    # the zero beam of a flagged channel stops xradio's export to CASA.
+    if (
+        report is not None
+        and (
+            "point_spread_function" in image_data_variables_keep
+            or (restore and restoring_beam is not None)
+        )
+        and "beam_fit_params_point_spread_function" not in image_data_variables_keep
+    ):
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            "beam_fit_params_point_spread_function"
+        ]
+    # find_continuum reads these variables of the cube (of the point spread
+    # function only its beams).
+    if find_continuum_first_round:
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            variable
+            for variable in (
+                "sky_residual",
+                "primary_beam",
+                "beam_fit_params_point_spread_function",
+            )
+            if variable not in image_data_variables_keep
+        ]
+    return image_data_variables_keep
+
+
+def _create_empty_fits_images(
+    image_store,
+    img_xds,
+    image_data_variables_keep,
+    single_precision_image,
+    ps_xdt,
+    overwrite,
+    restoring_beam,
+):
+    """Create the empty FITS files of the kept image variables, with the
+    telescope of the first measurement set of the processing set.
+
+    Parameters
+    ----------
+    image_store : str
+        The directory of the FITS files.
+    img_xds : xarray.Dataset
+        The empty image dataset of the cube.
+    image_data_variables_keep : list of str
+        The kept image variables.
+    single_precision_image : bool
+        Whether the image is written in single precision.
+    ps_xdt : xarray.DataTree
+        The processing set.
+    overwrite : bool
+        Whether an existing ``image_store`` is replaced.
+    restoring_beam : list of float or None
+        The restoring beam of a restore.
+    """
+    from astroviper.utils.chunk_io import create_empty_fits_images
+    from astroviper.utils.io import (
+        imaging_data_variables_and_dims_double_precision,
+        imaging_data_variables_and_dims_single_precision,
+    )
+
+    first_ms = next(iter(ps_xdt.values()))
+    telescope_name = (
+        first_ms.ds.attrs.get("observation_info", {}).get("telescope_name") or "UNKNOWN"
+    )
+    create_empty_fits_images(
+        image_store,
+        img_xds,
+        image_data_variables_keep,
+        double_precision=not single_precision_image,
+        telescope_name=telescope_name,
+        overwrite=overwrite,
+        data_variable_definitions=(
+            imaging_data_variables_and_dims_single_precision
+            if single_precision_image
+            else imaging_data_variables_and_dims_double_precision
+        ),
+        restoring_beam=restoring_beam,
+    )
+
+
+def _shard_task_priorities(
+    image_store, image_data_variables_keep, node_task_data_mapping, first_round_params
+):
+    """The priorities that dispatch the node tasks in waves over the shards of
+    the image, one spectral window at a time with find_continuum's moments.
+
+    Parameters
+    ----------
+    image_store : str
+        The image store, its variables created.
+    image_data_variables_keep : list of str
+        The kept image variables; the shards of the first are read.
+    node_task_data_mapping : dict
+        The node tasks by task ID.
+    first_round_params : dict or None
+        The node tasks' ``find_continuum_first_round_params``.
+
+    Returns
+    -------
+    dict or None
+        The priority of each task ID, or ``None`` for unsharded variables.
+    """
+    from astroviper.utils.chunk_io import compute_shard_task_priorities
+
+    task_priorities = compute_shard_task_priorities(
+        image_store, image_data_variables_keep[0], node_task_data_mapping
+    )
+    if (
+        task_priorities is not None
+        and first_round_params is not None
+        and first_round_params["run_id"] is not None
+    ):
+        from astroviper.distributed_applications.imaging.find_continuum_first_round import (
+            find_continuum_first_round_task_priorities,
+        )
+
+        task_priorities = find_continuum_first_round_task_priorities(
+            task_priorities, node_task_data_mapping, first_round_params["windows"]
+        )
+    return task_priorities
+
+
+def _log_parallelism_and_layout(
+    parallel_coords, output_image_format, image_sharding, image_chunking
+):
+    """Log the node tasks of the cube and the layout of its output image.
+
+    Parameters
+    ----------
+    parallel_coords : dict
+        The parallel coordinates of the node tasks.
+    output_image_format : str
+        ``"zarr"`` or ``"fits"``.
+    image_sharding : dict or None
+        The shard shape of the Zarr arrays.
+    image_chunking : dict or None
+        The chunk shape of the Zarr arrays.
+    """
+    import toolviper.utils.logger as logger
+
+    n_map_tasks = len(parallel_coords["frequency"]["data_chunks"])
+    channels_per_task = len(parallel_coords["frequency"]["data_chunks"][0])
+    layout_lines = [
+        "Parallelism and output-image layout:",
+        f"  mapping parallelism (n_mapping_parallelism): {n_map_tasks} node "
+        f"tasks, one per frequency chunk of ~{channels_per_task} channel(s). "
+        "For cube imaging the mapping parallelism is always on frequency.",
+    ]
+    if output_image_format == "fits":
+        layout_lines.append(
+            "  output format: FITS (one file per kept image variable); each "
+            "node task pwrites its channel block directly. Zarr sharding and "
+            "chunking parameters (image_sharding, image_chunking) do not apply "
+            "to FITS."
+        )
+    else:
+        if image_sharding:
+            layout_lines.append(
+                f"  sharding (image_sharding): Zarr v3 sharded arrays with shard "
+                f"shape {image_sharding} (unlisted dimensions: one shard per "
+                "node task chunk on frequency, the full axis elsewhere); node "
+                "tasks write their chunk(s) into shared, pre-created shard "
+                "files at disjoint offsets."
+            )
+        else:
+            layout_lines.append(
+                "  sharding (image_sharding): none; one file per written Zarr chunk."
+            )
+        if image_chunking:
+            layout_lines.append(
+                f"  chunking (image_chunking): {image_chunking}; each node task "
+                "writes every finished on-disk frequency chunk as soon as its "
+                "channels are imaged, split along the listed dimensions "
+                "(unlisted dimensions stay unchunked)."
+            )
+        else:
+            layout_lines.append(
+                "  chunking (image_chunking): none; each node task writes its "
+                "whole image chunk as one on-disk chunk per variable (full l/m "
+                "extent)."
+            )
+    logger.info("\n".join(layout_lines))
+
+
+def _compute_cube_graph(
+    viper_graph,
+    compute_backend,
+    mpi_cluster_setup,
+    vizualize_graph,
+    processing_function_threads,
+    first_round_params,
+    timing,
+):
+    """Record what the graph runs on, then compute it with Dask or MPI.
+
+    Parameters
+    ----------
+    viper_graph : dict
+        The map/reduce graph of the cube.
+    compute_backend : {"dask", "mpi"}
+        The engine that computes the graph.
+    mpi_cluster_setup : dict or None
+        The options of the MPI pool.
+    vizualize_graph : bool
+        Whether to draw the Dask graph.
+    processing_function_threads : int
+        The threads of each node task's processing functions.
+    first_round_params : dict or None
+        The node tasks' ``find_continuum_first_round_params``, whose moments
+        a failed compute clears.
+    timing : dict
+        The driver's timing; the compute's entries are added in place.
+
+    Returns
+    -------
+    imaging_dict : dict
+        The result of the graph.
+    compute_resources : dict
+        What the graph runs on, from
+        :func:`~astroviper.utils.data_partitioning.get_compute_resources`.
+    """
+    import time
+
+    import dask
+    import toolviper.utils.logger as logger
+    from graphviper.graph_tools import generate_dask_workflow, processes_with_mpi
+
+    from astroviper.utils.data_partitioning import get_compute_resources
+
+    start = time.time()
+    compute_resources = get_compute_resources(
+        compute_backend, processing_function_threads
+    )
+    timing["T_get_compute_resources"] = time.time() - start
+    if compute_backend == "mpi":
+        if vizualize_graph:
+            logger.warning(
+                "vizualize_graph is ignored for compute_backend='mpi' (no "
+                "dask.delayed graph is built)."
+            )
+        timing["T_generate_dask_graph"] = 0.0
+        start = time.time()
+        with _first_round_cleared_on_failure(first_round_params):
+            imaging_dict = processes_with_mpi(viper_graph, mpi_cluster_setup)
+        end = time.time()
+        timing["T_compute_dask_graph"] = end - start
+        # ABSOLUTE anchors of the compute call, saved with the overall row so
+        # the task-stream analysis can place the compute window on the same
+        # wall clock as the per-task start_unixtime values (exposing the
+        # pre-first-task cold-start gap directly instead of reconstructing it
+        # from creation_date).
+        timing["compute_start_unixtime"] = start
+        timing["compute_end_unixtime"] = end
+    elif compute_backend == "dask":
+        start = time.time()
+        dask_graph = generate_dask_workflow(viper_graph)
+        timing["T_generate_dask_graph"] = time.time() - start
+
+        if vizualize_graph:
+            dask.visualize(dask_graph, filename="cube_imaging.png")
+
+        start = time.time()
+        with _first_round_cleared_on_failure(first_round_params):
+            imaging_dict = dask.compute(dask_graph)[0]
+        end = time.time()
+        timing["T_compute_dask_graph"] = end - start
+        # Same absolute compute-call anchors as the MPI branch (see above).
+        timing["compute_start_unixtime"] = start
+        timing["compute_end_unixtime"] = end
+    return imaging_dict, compute_resources
 
 
 def _log_uv_grid_coverage(timing_node_tasks):
