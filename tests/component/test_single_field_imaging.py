@@ -1776,6 +1776,14 @@ def test_restoring_beam_restores_point_sources_to_the_common_beam(common_beam_cu
     # beam of another channel
     assert np.isnan(area_ratio[COMMON_BEAM_FLAGGED_CHANNEL])
     assert np.nanmax(area_ratio) > 1
+    # The target beam is metadata on the flagged channel, not a new measurement.
+    empty = image.isel(frequency=COMMON_BEAM_FLAGGED_CHANNEL)
+    empty_without_target = common_beam_cube["none_image"].isel(
+        frequency=COMMON_BEAM_FLAGGED_CHANNEL
+    )
+    np.testing.assert_array_equal(empty.SKY_MODEL.values, 0.0)
+    for name in ("SKY_RESIDUAL", "SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
+        np.testing.assert_array_equal(empty[name], empty_without_target[name])
     cell = abs(COMMON_BEAM_CELL_SIZE[0])
     beam = [target[0] / cell, target[1] / cell, target[2]]
     for channel in range(image.sizes["frequency"]):
@@ -1808,8 +1816,9 @@ def test_restoring_beam_casa_image_has_one_restoring_beam(common_beam_cube, tmp_
     CASA image with one restoring beam, the target."""
     arcae = pytest.importorskip("arcae")
     restored = common_beam_cube["image"].xr_img.sel(data_group_name="restored")
-    restored.xr_img.delete_data_variables(["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"])
-    (path,) = write_image(restored, str(tmp_path / "restored.im"), out_format="casa")
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in restored
+    paths = write_image(restored, str(tmp_path / "restored.im"), out_format="casa")
+    (path,) = (path for path in paths if path.endswith(".restored.sky"))
     with arcae.table(path) as table:
         imageinfo = table.getkeywords()["imageinfo"]
     assert "perplanebeams" not in imageinfo
@@ -1897,7 +1906,7 @@ def test_without_a_restoring_beam_the_casa_image_has_a_beam_per_plane(
     from xradio.image import open_image
 
     restored = common_beam_cube["none_image"].xr_img.sel(data_group_name="restored")
-    restored.xr_img.delete_data_variables(["SKY_PRIMARY_BEAM_CORRECTED_RESTORED"])
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in restored
     (path,) = write_image(restored, str(tmp_path / "restored.im"), out_format="casa")
     with arcae.table(path) as table:
         imageinfo = table.getkeywords()["imageinfo"]
@@ -1920,35 +1929,26 @@ def test_without_a_restoring_beam_the_casa_image_has_a_beam_per_plane(
 def test_without_a_restoring_beam_the_restored_fits_file_has_a_beam_per_plane(
     common_beam_cube,
 ):
-    """The restored FITS file of the cube restored without a restoring beam
-    carries the restored beams in its BEAMS table, the flagged channel's
-    filled, and no header beam; XRADIO reads them. The primary beam corrected
-    file has no beam."""
+    """Both restored FITS files carry the per-plane beams, including the
+    fallback beam of the flagged channel. XRADIO reads both tables."""
     from astropy.io import fits
     from xradio.image import open_image
 
     expected = _beams_restored_without_a_target(common_beam_cube["psf_beams"])
-    path = os.path.join(common_beam_cube["none_fits_store"], "SKY_RESTORED.fits")
-    with fits.open(path) as hdulist:
-        assert hdulist[0].header["CASAMBM"]
-        assert "BMAJ" not in hdulist[0].header
-        rows = hdulist["BEAMS"].data
-        assert [rows.columns[name].format for name in ("BMAJ", "BMIN", "BPA")] == [
-            "E"
-        ] * 3
-        table = np.stack([rows[name] for name in ("BMAJ", "BMIN", "BPA")], -1)
-    np.testing.assert_array_equal(
-        table.reshape(expected[0].shape), expected[0].astype(np.float32)
-    )
-    beams = open_image({"sky_restored": path}).BEAM_FIT_PARAMS_SKY_RESTORED.values
-    np.testing.assert_allclose(beams, expected, rtol=np.finfo(np.float32).eps)
-    path = os.path.join(
-        common_beam_cube["none_fits_store"], "SKY_PRIMARY_BEAM_CORRECTED_RESTORED.fits"
-    )
-    with fits.open(path) as hdulist:
-        assert len(hdulist) == 1
-        assert "CASAMBM" not in hdulist[0].header
-        assert "BMAJ" not in hdulist[0].header
+    columns = ("BMAJ", "BMIN", "BPA")
+    for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
+        path = os.path.join(common_beam_cube["none_fits_store"], f"{name}.fits")
+        with fits.open(path) as hdul:
+            assert hdul[0].header["CASAMBM"]
+            assert "BMAJ" not in hdul[0].header
+            rows = hdul["BEAMS"].data
+            assert [rows.columns[column].format for column in columns] == ["E"] * 3
+            table = np.stack([rows[column] for column in columns], -1)
+        np.testing.assert_array_equal(
+            table.reshape(expected[0].shape), expected[0].astype(np.float32)
+        )
+        beams = open_image({name.lower(): path})[f"BEAM_FIT_PARAMS_{name}"].values
+        np.testing.assert_allclose(beams, expected, rtol=np.finfo(np.float32).eps)
 
 
 def _regenerate_truth_images():

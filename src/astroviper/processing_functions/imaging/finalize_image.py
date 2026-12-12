@@ -343,6 +343,7 @@ def restore_finalized_image(
     from astroviper.processing_functions.imaging.restore import (
         NO_FIT_BEAM,
         _correcting_transforms,
+        _cube_planes_without_data,
         _residual_to_beam,
         _restore_image_arrays,
         _restored_beam_variable,
@@ -381,8 +382,19 @@ def restore_finalized_image(
     model, residual = out[mn].transpose(*dims), reference.transpose(*dims)
     pixel = abs(float(out.l.values[1] - out.l.values[0]))
     workers = processing_function_threads if processing_function_threads > 0 else -1
+    empty_planes = None
+    plane_coordinate = None
     if restoring_beam is not None:
-        transforms = _correcting_transforms(beam.values[:, :, 0], restoring_beam, pixel)
+        if axis == "frequency":
+            empty_planes = _cube_planes_without_data(out, rg)
+            plane_coordinate = ("frequency in Hz", out.frequency.values.tolist())
+        transforms = _correcting_transforms(
+            beam.values[:, :, 0],
+            restoring_beam,
+            pixel,
+            plane_coordinate,
+            empty_planes=empty_planes,
+        )
     requested = []
     if restoration_output in ("primary_beam_corrected", "both"):
         requested.append(("SKY_PRIMARY_BEAM_CORRECTED_RESTORED", model, residual))
@@ -410,6 +422,8 @@ def restore_finalized_image(
             processing_function_threads=processing_function_threads,
             output="apparent",
             restoring_beam=restoring_beam,
+            plane_coordinate=plane_coordinate,
+            empty_planes=empty_planes,
         )
         if "apparent" not in products:
             raise RuntimeError(

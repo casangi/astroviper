@@ -485,7 +485,41 @@ def _divide_taylor_polynomials(
     return result
 
 
-def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=None):
+def _cube_planes_without_data(image, data_group_name):
+    """Identify empty cube planes from their zero PSF gridding weight.
+
+    Parameters
+    ----------
+    image : xarray.Dataset
+        Cube with its UV sampling normalization in the Stokes basis.
+    data_group_name : str
+        Data group registering the UV sampling normalization.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Boolean mask with shape ``(time, frequency)``. Without the weight sum
+        or Stokes I, there is no evidence that a missing fit means no data.
+    """
+    name = (
+        image.attrs.get("data_groups", {})
+        .get(data_group_name, {})
+        .get("uv_sampling_normalization")
+    )
+    if name is None or name not in image:
+        return None
+    weights = image[name]
+    dims = ("time", "frequency", "polarization")
+    if set(weights.dims) != set(dims) or "I" not in weights.polarization.values:
+        return None
+    # Stokes I is the sum of the parallel-hand contributions (up to scale);
+    # a difference such as Stokes Q alone could be zero even with data.
+    return np.all(weights.transpose(*dims).values == 0.0, axis=-1)
+
+
+def _correcting_transforms(
+    beam, restoring_beam, pixel_size, plane_coordinate=None, *, empty_planes=None
+):
     """The correcting transform of every plane whose residual goes to the target.
 
     Parameters
@@ -499,14 +533,16 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
     plane_coordinate : tuple, optional
         ``(name, values)`` of the plane axis, by which the error names the
         planes; their indices by default.
+    empty_planes : numpy.ndarray, optional
+        Boolean ``(time, plane)`` mask of planes known to have no usable data.
 
     Returns
     -------
     dict
         ``(time, plane)`` to ``(covariance_pixels, area_ratio)`` of
         :func:`_multiply_by_correcting_transform`. A plane whose PSF beam is
-        the target needs no transform. An undefined native beam or a target
-        that cannot contain a native beam raises ValueError before restoration.
+        the target needs no transform, nor does a known empty plane. For a
+        nonempty plane, a missing fit or an impossible target raises ValueError.
     """
     from astroviper.processing_functions.image_analysis.common_beam import (
         _correcting_covariance,
@@ -515,6 +551,8 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
     covariance, area_ratio, state = _correcting_covariance(beam, restoring_beam)
     transforms, not_contained, no_fit = {}, [], []
     for index in np.ndindex(beam.shape[:2]):
+        if empty_planes is not None and empty_planes[index]:
+            continue
         if state[index] == "no fit":
             no_fit.append(index)
         elif state[index] == "not contained":
@@ -689,6 +727,8 @@ def _restore_image_arrays(
     consume_model=False,
     restoring_beam=None,
     plane_coordinate=None,
+    *,
+    empty_planes=None,
 ):
     """Restore generic image planes without assuming an axis coordinate name.
 
@@ -697,11 +737,11 @@ def _restore_image_arrays(
     Taylor term). This core owns their common clean-beam convolution, safe
     primary-beam division, cutoff masking, and output allocation.
 
-    With ``restoring_beam`` every plane is restored to that beam: the model is
+    With ``restoring_beam`` planes with data are restored to that beam: the model is
     convolved with its clean beam, built once per call, and the residual is
     taken from the plane's beam to it (:func:`_restore_plane_to_beam`).
-    Invalid native beams or an impossible target cause an error before any
-    output is written.
+    Known empty planes require no convolution. Invalid native beams in any
+    other plane or an impossible target cause an error before any output is written.
 
     Parameters
     ----------
@@ -728,9 +768,12 @@ def _restore_image_arrays(
         Target beam ``[major, minor, pa]`` in radians; ``None`` restores each
         plane with its own beam.
     plane_coordinate : tuple, optional
-        ``(name, values)`` of the plane axis, by which the warning of
+        ``(name, values)`` of the plane axis, by which the error of
         :func:`_correcting_transforms` names the planes; their indices by
         default.
+    empty_planes : numpy.ndarray, optional
+        Boolean ``(time, plane)`` mask of planes known to have no usable data.
+        Used only with a target beam.
 
     Returns
     -------
@@ -780,7 +823,11 @@ def _restore_image_arrays(
 
     if restoring_beam is not None:
         transforms = _correcting_transforms(
-            beam[:, :, 0], restoring_beam, pixel_size, plane_coordinate
+            beam[:, :, 0],
+            restoring_beam,
+            pixel_size,
+            plane_coordinate,
+            empty_planes=empty_planes,
         )
 
     workers = (
@@ -822,7 +869,12 @@ def _restore_image_arrays(
                 )
                 transform = None
             else:
-                kernel_ft = target_kernel_ft
+                kernel_ft = (
+                    None
+                    if empty_planes is not None
+                    and empty_planes[time_index, plane_index]
+                    else target_kernel_ft
+                )
                 transform = transforms.get((time_index, plane_index))
             for polarization_index in range(npol):
                 model_plane = model[time_index, plane_index, polarization_index]
@@ -1107,16 +1159,18 @@ def restore_image(
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
         in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
         since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
         target beam, and the residual with the Gaussian that takes the plane's
         PSF beam to the target, times the ratio of the beam areas, so it is in
         Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
-        preserving the public restoration identity. A target that cannot contain
-        every native beam, or an undefined native beam, raises ValueError. Imaging
-        checks this immediately after fitting the PSF beam, before any model
-        update; standalone restoration checks its supplied beam metadata before
-        convolution. With primary-beam correction a restore cutoff below 1e-3 is
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. With
+        primary-beam correction a restore cutoff below 1e-3 is
         refused (``primary_beam_limit``; in cube imaging that of
         ``cycle_control_params``, where 0 restores at 0.2): in the transform to
         the target, the float32 rounding of the residual divided by the primary
@@ -1164,7 +1218,8 @@ def restore_image(
     Gaussian fit.  Frequencies whose beam-fit parameters are non-finite or
     non-positive have no defined clean beam; without ``restoring_beam`` their
     restored plane falls back to the residual (the model cannot be restored
-    without a beam). With a target, an undefined native beam or an impossible
+    without a beam). With a target, a plane known to have no data does not
+    need a transform; otherwise an undefined native beam or an impossible
     target raises ValueError before restoration.
 
     With ``restoring_beam`` the residual is multiplied in the uv plane by
@@ -1269,12 +1324,17 @@ def restore_image(
     beam_name = resolve_restoration_product(
         img_xds, image_data_group_in_residual_name, beam_fit_params_key
     )
+    empty_planes = None
     if restoring_beam is not None:
+        empty_planes = _cube_planes_without_data(
+            img_xds, image_data_group_in_residual_name
+        )
         _correcting_transforms(
             img_xds[beam_name].values[:, :, beam_polarization_index],
             restoring_beam,
             abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
             ("frequency in Hz", img_xds.frequency.values.tolist()),
+            empty_planes=empty_planes,
         )
     if correct:
         primary_beam_name = resolve_restoration_product(
@@ -1339,6 +1399,7 @@ def restore_image(
         consume_model=(consume_model and model_sky_name != residual_sky_name),
         restoring_beam=restoring_beam,
         plane_coordinate=("frequency in Hz", residual_da["frequency"].values.tolist()),
+        empty_planes=empty_planes,
     )
     consume = bool(array_timing["consumed_model"])
     if correct:

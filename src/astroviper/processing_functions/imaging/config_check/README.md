@@ -109,10 +109,11 @@ imaging restores at `cycle_control_params['primary_beam_limit']`, or at 0.2
 for 0.
 `beam_fit_params_sky_restored` can be kept only with `restore=True`. Whether
 the target contains a plane's PSF beam, and whether that plane has a PSF fit,
-is known only after the PSF fit. Cube setup and the continuum append node
-reject an impossible target or a missing fit immediately after fitting the
-PSF, before any model update. Standalone restoration checks the supplied
-beam metadata before convolution.
+is known only after the PSF fit. Cube planes with zero UV sampling weight
+have no data to restore and do not require a fit. For all other cube planes
+and for continuum, imaging rejects an impossible target or a missing fit
+before any model update. Standalone restoration applies the same check
+before convolution, without assuming missing fits mean no data.
 
 Output requests must match the selected workflow and restoration products.
 Restored images and spectral products require `restore=True`; alpha products

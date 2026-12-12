@@ -303,21 +303,38 @@ def test_zarr_restored_beams_are_filled_before_the_report(
     assert "No restoring beam: every plane was restored with the PSF fit" in text
 
 
-def test_target_with_missing_fit_raises_before_report(
-    flagged_processing_set, tmp_path, monkeypatch
+def test_target_with_missing_fit_on_usable_data_raises_before_model_update(
+    processing_set, tmp_path, monkeypatch
 ):
-    def unexpected_report(*args, **kwargs):
-        pytest.fail("An invalid target must not reach reporting")
+    """A failed fit with positive sampling weight is not an empty channel."""
+    module = importlib.import_module(
+        "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit"
+    )
+    fit = module.point_spread_function_gaussian_fit
 
-    monkeypatch.setattr("astroviper.utils.report.make_report", unexpected_report)
+    def failed_fit(*args, **kwargs):
+        image = fit(*args, **kwargs)
+        assert (image.UV_SAMPLING_NORMALIZATION.sel(polarization="I") > 0).all()
+        image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = np.nan
+        return image
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A failed fit with usable data must stop at PSF setup")
+
+    monkeypatch.setattr(module, "point_spread_function_gaussian_fit", failed_fit)
+    monkeypatch.setattr(
+        "astroviper.processing_functions.imaging.residual_update.residual_update_cube_single_field",
+        unexpected,
+    )
+    monkeypatch.setattr("astroviper.utils.report.make_report", unexpected)
     with (
         dask.config.set(scheduler="synchronous"),
         pytest.raises(ValueError, match="Without a PSF fit"),
     ):
         image_cube_single_field(
-            ps_store=flagged_processing_set,
+            ps_store=processing_set,
             image_store=str(tmp_path / "target_fits"),
-            image_params=_image_params(flagged_processing_set),
+            image_params=_image_params(processing_set),
             imaging_weights_params={"weighting": "natural"},
             cycle_control_params=CYCLE_CONTROL_PARAMS,
             image_data_variables_keep=["sky_residual", "point_spread_function"],
