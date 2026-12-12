@@ -2756,6 +2756,8 @@ class ImagerContinuumSingleField(Imager):
     imaging_kind = "continuum"
     field_layout = "single_field"
     continuum_mode = "mfs"
+    image_formation = "reduced"
+    static_variables = ("PRIMARY_BEAM_REFERENCE",)
     model_state_variables = ("SKY_MODEL",)
     approximate_hessian = False
 

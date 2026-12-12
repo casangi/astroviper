@@ -1360,12 +1360,20 @@ def combine_continuum_chunks(input_data, input_params):
     # metadata records how a product was formed; it does not select the path.
     continuum_mode = input_params.get("continuum_mode", "mfs")
 
-    static_variables = tuple(
-        input_params.get(
-            "static_variables",
-            ("PRIMARY_BEAM_REFERENCE",) if continuum_mode == "mfs" else (),
+    if "static_variables" in input_params:
+        static_variables = tuple(input_params["static_variables"])
+    else:
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
         )
-    )
+        from astroviper.processing_functions.imaging.imager_registry import (
+            IMAGERS,
+            imager_name,
+        )
+
+        static_variables = IMAGERS[
+            imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)
+        ].static_variables
 
     # ------------------------------------------------------------------
     # Helper functions
@@ -3475,7 +3483,10 @@ def image_continuum_single_field(
     # selection unchanged.
     select_correlations(node_task_data_mapping, correlation_selections)
 
-    if continuum_mode == "mvc" and wideband_primary_beam_memory_mode == "in_place":
+    if (
+        imager.image_formation == "partition"
+        and wideband_primary_beam_memory_mode == "in_place"
+    ):
         start = time.time()
         _create_wideband_primary_beam_cache_store(
             image_store,
@@ -3489,7 +3500,7 @@ def image_continuum_single_field(
             time.time() - start
         )
 
-    if continuum_mode == "mfs" and visibility_memory_mode == "in_place":
+    if imager.image_formation == "reduced" and visibility_memory_mode == "in_place":
         start = time.time()
         _create_mfs_visibility_grid_cache_store(
             image_store,
@@ -3503,7 +3514,7 @@ def image_continuum_single_field(
             time.time() - start
         )
 
-    if continuum_mode == "mvc" and visibility_memory_mode == "in_place":
+    if imager.image_formation == "partition" and visibility_memory_mode == "in_place":
         start = time.time()
         _create_mvc_visibility_grid_cache_store(
             image_store,
@@ -3654,7 +3665,7 @@ def image_continuum_single_field(
 
                 cycle_input_params["model_uv_xds"] = model_uv_xds
 
-                if continuum_mode == "mvc":
+                if imager.image_formation == "partition":
                     cycle_input_params["model_xds"] = model_xds
 
             # During the first imaging cycle the PSF and residual Taylor products
@@ -3735,7 +3746,10 @@ def image_continuum_single_field(
                 append_input_params["auto_mask_state"] = last_cycle_return_dict[
                     "auto_mask_state"
                 ]
-                if continuum_mode == "mfs" and visibility_memory_mode == "in_memory":
+                if (
+                    imager.image_formation == "reduced"
+                    and visibility_memory_mode == "in_memory"
+                ):
                     if observed_visibility_grid_xds is None:
                         raise RuntimeError(
                             "No cached observed-data MFS grid is available for "
@@ -3758,7 +3772,7 @@ def image_continuum_single_field(
                     "imaging_weights",
                 )
             if (
-                continuum_mode == "mvc"
+                imager.image_formation == "partition"
                 and not is_first_cycle
                 and wideband_primary_beam_memory_mode == "in_memory"
             ):
@@ -3768,7 +3782,7 @@ def image_continuum_single_field(
                     "wideband_primary_beam",
                 )
             if (
-                continuum_mode == "mvc"
+                imager.image_formation == "partition"
                 and not is_first_cycle
                 and visibility_memory_mode == "in_memory"
             ):
@@ -3818,7 +3832,10 @@ def image_continuum_single_field(
                 static_xds = cycle_return_dict.pop("static_xds")
                 restoration_xds = cycle_return_dict.pop("restoration_xds", None)
 
-                if continuum_mode == "mfs" and visibility_memory_mode == "in_memory":
+                if (
+                    imager.image_formation == "reduced"
+                    and visibility_memory_mode == "in_memory"
+                ):
                     observed_visibility_grid_xds = cycle_return_dict.get(
                         "observed_visibility_grid_xds"
                     )
@@ -3828,7 +3845,10 @@ def image_continuum_single_field(
                             "observed-data visibility-grid cache."
                         )
 
-                if continuum_mode == "mvc" and visibility_memory_mode == "in_memory":
+                if (
+                    imager.image_formation == "partition"
+                    and visibility_memory_mode == "in_memory"
+                ):
                     observed_visibility_grid_mapping = cycle_return_dict.get(
                         "observed_visibility_grid_mapping"
                     )
@@ -3895,7 +3915,7 @@ def image_continuum_single_field(
 
             # Store frequency-dependent primary beam in the cache if running as mvc
             if (
-                continuum_mode == "mvc"
+                imager.image_formation == "partition"
                 and is_first_cycle
                 and wideband_primary_beam_memory_mode == "in_memory"
             ):
@@ -3987,11 +4007,17 @@ def image_continuum_single_field(
             timing_distributed_application["T_persist_imaging_weights"] = (
                 time.time() - persist_start
             )
-        if continuum_mode == "mvc" and wideband_primary_beam_memory_mode == "in_place":
+        if (
+            imager.image_formation == "partition"
+            and wideband_primary_beam_memory_mode == "in_place"
+        ):
             remove_cache_group(image_store, "wideband_primary_beam")
-        if continuum_mode == "mvc" and visibility_memory_mode == "in_place":
+        if (
+            imager.image_formation == "partition"
+            and visibility_memory_mode == "in_place"
+        ):
             remove_cache_group(image_store, "mvc_visibility_grid")
-        if continuum_mode == "mfs" and visibility_memory_mode == "in_place":
+        if imager.image_formation == "reduced" and visibility_memory_mode == "in_place":
             remove_cache_group(image_store, "mfs_visibility_grid")
         _write_continuum_image(
             output_image,
@@ -4149,7 +4175,16 @@ def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, continuum_mode, n_c
             f"No accumulated continuum model is available for imaging cycle {n_cycles}."
         )
 
-    if continuum_mode == "mfs" and model_uv_xds is None:
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    if imager.image_formation == "reduced" and model_uv_xds is None:
         raise RuntimeError("No Fourier-domain MFS model is available.")
 
     if static_xds is None:
@@ -4251,11 +4286,20 @@ def _check_appended_model_state(
         )
     cycle_acceleration_state_xds = cycle_return_dict.get("cycle_acceleration_state_xds")
 
-    if continuum_mode == "mfs" and model_uv_xds is None:
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    if imager.image_formation == "reduced" and model_uv_xds is None:
         raise RuntimeError(
             "The MFS append node did not prepare the Fourier-domain model."
         )
-    if continuum_mode == "mvc" and model_uv_xds is not None:
+    if imager.image_formation == "partition" and model_uv_xds is not None:
         raise RuntimeError("The MVC append node returned unexpected MFS UV state.")
     return model_xds, model_uv_xds, cycle_acceleration_state_xds
 

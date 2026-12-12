@@ -1495,11 +1495,21 @@ def residual_update_continuum_single_field(
             processing_set_data_group_name=(processing_set_data_group_name),
         )
 
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+
     # =============================================================
     # Resolve the task-local MVC primary beam
     # =============================================================
 
-    if continuum_mode == "mvc" and not is_first_cycle:
+    if imager.image_formation == "partition" and not is_first_cycle:
         task_id = int(task_id)
 
         if wideband_primary_beam_memory_mode == "in_place":
@@ -1630,7 +1640,7 @@ def residual_update_continuum_single_field(
     mvc_observed_visibility_grid_xds = None
 
     if (
-        continuum_mode == "mvc"
+        imager.image_formation == "partition"
         and is_first_cycle
         and wideband_primary_beam_memory_mode in ("in_memory", "in_place")
     ):
@@ -1639,7 +1649,7 @@ def residual_update_continuum_single_field(
             _write_wideband_primary_beam_in_place(pb_xds, image_store, io_engine)
             pb_xds = None
 
-    if continuum_mode == "mvc":
+    if imager.image_formation == "partition":
         if is_first_cycle and visibility_memory_mode != "recompute":
             img_xds, mvc_observed_visibility_grid_xds = (
                 _extract_mvc_observed_visibility_grid(img_xds)
@@ -3131,14 +3141,24 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
         )
 
     continuum_mode = input_params.get("continuum_mode", "mfs")
-    if continuum_mode == "mvc":
-        # MVC caches are task-local and have already been applied before each
-        # map task's inverse FFT and Taylor construction.
-        return None
-    if continuum_mode != "mfs":
+    if continuum_mode not in ("mfs", "mvc"):
         raise ValueError(
             f"continuum_mode must be either 'mfs' or 'mvc'; received {continuum_mode!r}."
         )
+
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
+
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    if imager.image_formation == "partition":
+        # MVC caches are task-local and have already been applied before each
+        # map task's inverse FFT and Taylor construction.
+        return None
 
     image_data_group_name = input_params.get(
         "image_data_group_in_name",

@@ -1809,6 +1809,8 @@ class ImagerContinuumMvcSingleField(Imager):
     imaging_kind = "continuum"
     field_layout = "single_field"
     continuum_mode = "mvc"
+    image_formation = "partition"
+    static_variables = ()
     model_state_variables = ("SKY_MODEL", "PRIMARY_BEAM")
     approximate_hessian = True
 

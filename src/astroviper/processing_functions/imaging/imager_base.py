@@ -28,6 +28,15 @@ class Imager(metaclass=Interface):
         ``"single_field"``.
     continuum_mode : str or None
         The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
+    image_formation : str or None
+        Where a continuum imager forms its images: ``"partition"``, each map
+        task those of its own channels; ``"reduced"``, once, from the reduced
+        products. ``None`` for a cube.
+    static_variables : tuple of str
+        The variables of a continuum imager's map tasks that the reducer
+        ``combine_continuum_chunks`` takes from the first input holding each
+        and requires to agree in the others, unless its parameters give
+        ``static_variables``; ``()`` for a cube.
     model_state_variables : tuple of str
         The variables of a continuum imager's model state, which
         ``accumulate_continuum_model`` copies from a model-update image;
@@ -42,6 +51,8 @@ class Imager(metaclass=Interface):
     imaging_kind = None
     field_layout = None
     continuum_mode = None
+    image_formation = None
+    static_variables = ()
     model_state_variables = ()
     approximate_hessian = None
 

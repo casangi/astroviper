@@ -38,14 +38,16 @@ METHODS = (
     "imaging_conclude",
 )
 
-# (imaging_kind, field_layout, continuum_mode, model_state_variables,
-# approximate_hessian) of each imager.
+# (imaging_kind, field_layout, continuum_mode, image_formation,
+# static_variables, model_state_variables, approximate_hessian) of each imager.
 CONSTANTS = {
-    "cube_single_field": ("cube", "single_field", None, (), None),
+    "cube_single_field": ("cube", "single_field", None, None, (), (), None),
     "continuum_single_field": (
         "continuum",
         "single_field",
         "mfs",
+        "reduced",
+        ("PRIMARY_BEAM_REFERENCE",),
         ("SKY_MODEL",),
         False,
     ),
@@ -53,6 +55,8 @@ CONSTANTS = {
         "continuum",
         "single_field",
         "mvc",
+        "partition",
+        (),
         ("SKY_MODEL", "PRIMARY_BEAM"),
         True,
     ),
@@ -112,6 +116,8 @@ def test_every_registered_imager_is_an_interface_class_of_its_name(name):
         imager.imaging_kind,
         imager.field_layout,
         imager.continuum_mode,
+        imager.image_formation,
+        imager.static_variables,
         imager.model_state_variables,
         imager.approximate_hessian,
     ) == CONSTANTS[name]
