@@ -26,7 +26,7 @@ from astroviper.node_tasks.calibration.fringefit_tasks import (
 from astroviper.processing_functions.calibration.fringe_functions import (
     SingleFringeJones,
 )
-from astroviper.utils.coordinate_tools import split_by_solint
+from astroviper.utils.coordinate_tools import split_by_scan, split_by_solint
 
 
 def _scatter_ps(ps):
@@ -282,18 +282,52 @@ def apply_cal_ps(
     selection: None | dict = None,
     spw_map: None | dict = None,
     ps_store: None | str = None,
+    options: None | dict = None,
 ):
-    ps2 = ps.sel(**selection) if selection else ps
+    if selection is None:
+        selection = {}
+    if options is None:
+        options = {}
+
+    vis_key_in = options.get("vis_key_in", "VISIBILITY")
+    vis_key_out = options.get("vis_key_out", "VISIBILITY_CORRECTED_FF")
+
+    ps2 = ps.sel(**selection)
+    # This returns *all* the xdses with that selection applied. If a
+    # time range is selction many of them will be empty, so we filter
+    # to remove those
+    # fun = TreeFilterer(vis_key_in)
+    # ps2 = ps2.filter(fun)
 
     parallel_coords = {}
+    if "solint" in options:
+        time_split = split_by_solint(ps2, options["solint"])
+        parallel_coords["time"] = time_split
+        print(f"{len(time_split['data_chunk_slices'])=}")
+    else:
+        time_split = split_by_scan(ps2)
+        parallel_coords["time"] = time_split
+        print(f"By scan! {len(time_split['data_chunk_slices'])=}")
+    multiband = options.get("combine_spw", False)
+    if multiband:
+        ps_partition = []
+    else:
+        ps_partition = ["spectral_window_name"]
+
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords,
-        ps2,
-        ps_partition=["spectral_window_name", "scan_name"],
-        skip_empty=True,
+        parallel_coords, ps2, ps_partition=ps_partition, skip_empty=True
     )
-    input_params = {"cal_tree": cal_tree, "spw_map": spw_map}
-    _distribute_ps_params(input_params, ps2, selection, ps_store)
+    input_params = {
+        "cal_tree": _scatter_ps(cal_tree.copy().load()),
+        "spw_map": spw_map,
+        "vis_key_in": vis_key_in,
+    }
+    _distribute_ps_params(
+        input_params,
+        ps2,
+        selection,
+        ps_store if ps_store is not None else options.get("ps_store"),
+    )
     graph = map(
         input_data=ps2,
         node_task_data_mapping=node_task_data_mapping,
@@ -304,8 +338,20 @@ def apply_cal_ps(
     dask_graph = generate_dask_workflow(graph)
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)
-    # Now we collect these into a single DataTree
-    for xds in res:
-        name = xds.name
-        ps2[name] = xds
+    # This is now a list of pairs (xds_name, DataArray)
+    res_d = {}
+    for name, da in res:
+        res_d.setdefault(name, []).append(da)
+    for k, v in res_d.items():
+        xds_contents = xr.concat(v, dim="time", join="outer")
+        old_xds = ps[k]
+        new_xds = old_xds.assign({vis_key_out: xds_contents})
+        # Now we add the new data group:
+        new_xds.attrs["data_groups"][vis_key_out] = {
+            "correlated_data": vis_key_out,
+            "flag": "FLAG",
+            "weight": "WEIGHT",
+            "uvw": "UVW",
+        }
+        ps2[k] = new_xds
     return ps2

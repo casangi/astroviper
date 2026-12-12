@@ -353,18 +353,24 @@ def _apply_cal_task(input_params: dict):
     cal_tree = input_params["cal_tree"]
     data_selection = input_params["data_selection"]
     spw_map = input_params.get("spw_map", {})
+    vis_key_in = input_params["vis_key_in"]
 
     xdses = [ps[k] for k in data_selection.keys() if ps[k].time.size > 0]
     if len(xdses) > 1:
         raise RuntimeError("We only do single xdses so far")
     if len(xdses) < 1:
         raise RuntimeError("No data in ProcessingSet")
-
     xds = xdses[0]
-    cal = get_cal_for_xds(xds, cal_tree, spw_map)
+    name = xds.name
+    # print(f"{name=} {data_selection=}")
+    xds2 = xds.isel(**data_selection[name])
+    cal = get_cal_for_xds(xds2, cal_tree, spw_map)
     sfj = SingleFringeJones(cal)
-    new_xds = sfj.apply_cal(xds)
-    return new_xds
+    # We return the name of the xds and the DataArray;
+    # we need to collate these by xds before we actually
+    # attach them
+    res = sfj.apply_cal(xds2, vis_key_in=vis_key_in)
+    return res
 
 
 def _fringe_global_node_task(input_params: dict):
@@ -759,18 +765,41 @@ class XDSNewtonSolver:
         # sumww_ = np.sum(self.weight_obs * self.weight_obs)
         sum_sigma_squared = 2 * self.calc_residual(cal)
         H = self.calc_newt_hess(res.x)
-        # breakpoint()
+        # If an antenna doesn't have a solution we remove its entries
+        # from the Hessian before calculating the inverse, because
+        # things don't work if you don't
+        bad_ind_a = np.argwhere(np.isnan(cal[:, 0]))
+        if bad_ind_a.size > 0:
+            print(f"{bad_ind_a=}")
+            bad_ind = list([a[0] for a in bad_ind_a])
+            print(f"{bad_ind=}")
+        else:
+            bad_ind = []
+        for i in reversed(bad_ind):
+            H = np.delete(np.delete(H, 3 * i + 2, 0), 3 * i + 2, 1)
+            H = np.delete(np.delete(H, 3 * i + 1, 0), 3 * i + 1, 1)
+            H = np.delete(np.delete(H, 3 * i + 0, 0), 3 * i + 0, 1)
+            print("Removing a thing")
+        print(f"{H.shape=}")
         try:
             H_inv = np.linalg.inv(H)
             H_inv_diag = np.diag(H_inv)
-            print(f"{H_inv_diag[::3]=}")
+            # print(f"{H_inv_diag[::3]=}")
             p1 = sum_sigma_squared / (n - p) / n_groups  # Scalar
             p2 = H_inv_diag[0::3]  # Vector of secular phase
-            # We have a different scaling factor here from in the
-            # single baseline case, which is kinda odd.
-            snr = 1 / 2 * np.sqrt(2) / np.sqrt(p1 * p2)
+            snr = np.zeros(n_groups)
+            j = 0
+            for i in range(n_groups):
+                if i in bad_ind:
+                    snr[i] = 0
+                else:
+                    # We have a different scaling factor here from in the
+                    # single baseline case, which is kinda odd.
+                    snr[i] = 1 / 2 * np.sqrt(2) / np.sqrt(p1 * p2[j])
+                    j += 1
         except np.linalg.LinAlgError:
-            print(f"Singular matrix: {n=}")
+            # Now we've weaved some magic this doesn't seem to happen any more.
+            print("Singular matrix!")
             print(f"Calibration solution: {cal=}")
             snr = np.zeros(n_groups)
         return snr

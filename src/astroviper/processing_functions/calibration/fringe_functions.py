@@ -102,7 +102,6 @@ class SingleFringeJones:
         xds,
         *,
         vis_key_in: str = "VISIBILITY",
-        vis_key_out: str = "VISIBILITY_CORRECTED",
     ):
         if len(xds.time.values) == 0:
             return xds
@@ -114,7 +113,7 @@ class SingleFringeJones:
         left_jones = self.get_left_jones(antenna_jones, left_indices)
         right_jones = self.get_right_jones(antenna_jones, right_indices)
         # We have a fairly pleasant form for calibration:
-        print(f"{xds.name=} {left_jones.shape=} {v.shape=} {right_jones.shape=}")
+        # print(f"{xds.name=} {left_jones.shape=} {v.shape=} {right_jones.shape=}")
         v2 = left_jones @ v[:, bl_found, :, :] @ right_jones
         # Reshape the visibilities back to (n_time, n_baseline, n_freq, 4)
         s3 = v2.shape[:-2] + (4,)
@@ -126,12 +125,12 @@ class SingleFringeJones:
             "polarization": xds.polarization,
         }
         da = xr.DataArray(coords=coords, data=v2)
-        new_xds = xds.assign({vis_key_out: da})
-        # Now we add the new data group:
-        new_xds.attrs["data_groups"][vis_key_out] = {
-            "correlated_data": vis_key_out,
-            "flag": "FLAG",
-            "weight": "WEIGHT",
-            "uvw": "UVW",
-        }
-        return new_xds
+        # new_xds = xds.assign({vis_key_out: da})
+        # # Now we add the new data group:
+        # new_xds.attrs["data_groups"][vis_key_out] = {
+        #     "correlated_data": vis_key_out,
+        #     "flag": "FLAG",
+        #     "weight": "WEIGHT",
+        #     "uvw": "UVW",
+        # }
+        return (xds.name, da)

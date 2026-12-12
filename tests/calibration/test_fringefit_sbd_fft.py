@@ -67,6 +67,7 @@ def fringe_fit(tmp_path_factory):
         calibration_tree,
         selection=selection,
         ps_store=ps_store,
+        options=dict(vis_key_out="VISIBILITY_CORRECTED"),
     )
     # the selection keeps every partition; only those of the interval hold data
     partitions = {
@@ -80,6 +81,31 @@ def fringe_fit(tmp_path_factory):
         "embedded_calibration_tree": embedded_calibration_tree,
         "partitions": partitions,
     }
+
+
+def test_apply_cal_with_scattered_calibration(fringe_fit):
+    import xarray as xr
+    from distributed import Client, LocalCluster
+
+    selection = dict(
+        time=slice(FRINGE_FIT_START, FRINGE_FIT_START + FRINGE_FIT_INTERVAL)
+    )
+    lazy_calibration = fringe_fit["calibration_tree"].chunk()
+    with (
+        LocalCluster(
+            n_workers=2, threads_per_worker=1, processes=False, dashboard_address=None
+        ) as cluster,
+        Client(cluster),
+    ):
+        result = apply_cal_ps(
+            fringe_fit["ps_xdt"], lazy_calibration, selection=selection
+        )
+    for name, expected in fringe_fit["partitions"].items():
+        xr.testing.assert_allclose(
+            result[name]["VISIBILITY_CORRECTED_FF"],
+            expected["VISIBILITY_CORRECTED"],
+        )
+    assert any(ds.chunks for ds in lazy_calibration.to_dict().values())
 
 
 def baselines_to_reference(ms_xdt):

@@ -73,3 +73,39 @@ def split_by_solint(ps, solint):
         "dims": ("time",),
     }
     return solint_windows
+
+
+def split_by_scan(ps):
+    composite_fields = get_composite_field_name_array(ps)
+    global_times = composite_fields.time
+    scans = sorted(set(global_times.scan_name.values))
+    idx = global_times.indexes["time"]
+    l_ind_groups = []  # Collect indices for some reason
+    for s in scans:
+        t_s = global_times[composite_fields.scan_name.compute() == s]
+        # Now we try to solint it
+        t0 = float(t_s[0].values)
+        t1 = float(t_s[-1].values)
+        i0, i1 = idx.slice_locs(t0, t1)
+        i1 = int(i1)  # Because we get an np.int64, because everything is stupid
+        l_ind_groups.append((i0, i1))
+    # Now we transform this into the format used by
+    # graphviper.graph_tools.coordinate_utils.make_parallel_coord
+    # breakpoint()
+    slices = {}
+    edges = []
+    chunks = {}
+    for j, (i0, i1) in enumerate(l_ind_groups):
+        s = slice(i0, i1)
+        slices[j] = s
+        edges += [global_times[i0].values, global_times[i1 - 1].values]
+        chunks[j] = global_times[i0:i1].values
+    solint_windows = {
+        "data": global_times.values,
+        "data_chunks": chunks,
+        "data_chunks_edges": edges,
+        "data_chunk_slices": slices,
+        "attrs": global_times.attrs,
+        "dims": ("time",),
+    }
+    return solint_windows
