@@ -104,9 +104,6 @@ def _image_params(ps_store, polarization_coords, n_taylor_terms=1):
         "fft_padding": 1.2,
         "n_taylor_terms": n_taylor_terms,
         "reference_frequency": float(np.mean(frequency)),
-        "primary_beam_model": "airy",
-        "list_dish_diameters": [airy_disk_model("alma")["dish_diameter"]],
-        "list_blockage_diameters": [airy_disk_model("alma")["blockage_diameter"]],
     }
 
 

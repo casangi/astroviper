@@ -576,10 +576,8 @@ def image(
                 **image_params,
                 "n_taylor_terms": 1,
                 "reference_frequency": FREQUENCY,
-                "primary_beam_model": "airy",
-                "list_dish_diameters": [DISH_DIAMETER],
-                "list_blockage_diameters": [BLOCKAGE_DIAMETER],
             },
+            primary_beam_params={"telescope": TELESCOPE},
             imaging_weights_params={
                 **IMAGING_WEIGHTS_PARAMS,
                 "weighting_scope": "local",

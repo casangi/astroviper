@@ -1,7 +1,8 @@
 """Component test: continuum imaging with the Asp deconvolver on simulated data.
 
 No downloads: the simulator writes the input processing set. A 6 x 30 min
-VLA D configuration observation with circular feeds (``RR``, ``LL`` in that
+VLA D configuration observation with the EVLA polynomial primary beam and
+circular feeds (``RR``, ``LL`` in that
 order), two channels at 3.0 and 3.4 GHz and thermal noise sees a 2 Jy point
 source 4.2 arcmin from the phase centre and a 1 Jy Gaussian of
 60 x 40 arcsec. The simulator also writes the true sky on the imaging grid.
@@ -43,7 +44,7 @@ from astroviper.distributed_applications.imaging import image_continuum_single_f
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_STOP_DESCRIPTIONS,
 )
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.utils.beam_models import read_beam_polynomial_coefficients
 from astroviper.utils.coordinate_transforms import celestial_coord_to_sin_pixel
 from astroviper.utils.telescope_layout import read_telescope_layout
 
@@ -95,7 +96,7 @@ def simulate_input(directory):
         gaussian_source_ra_dec=gaussian[None, None, :],
         gaussian_source_shape=np.array([[60.0 * ARCSEC, 40.0 * ARCSEC, 0.5]]),
         phase_center_ra_dec=PC[None, :],
-        beam_models=[airy_disk_model("vla_nvss")],
+        beam_models=[read_beam_polynomial_coefficients("EVLA_")],
         beam_model_map=np.zeros(27, int),
         noise_params={"t_receiver": 50.0, "random_seed": 5},
         sky_image_params={
@@ -133,6 +134,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
         result = image_continuum_single_field(
             ps_store=ps_store,
             image_store=image_store,
+            primary_beam_params={"telescope": "vla"},
             image_params={
                 "image_size": IMAGE_SIZE,
                 "cell_size": CELL_SIZE,
@@ -143,7 +145,6 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 "polarization_coords": ["I", "V"],
                 "time_coords": [0],
                 "fft_padding": 1.2,
-                "cpp_gridder": True,
                 "n_taylor_terms": 1,
                 "reference_frequency": reference_frequency,
             },

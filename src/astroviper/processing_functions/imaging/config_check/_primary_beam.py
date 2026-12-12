@@ -27,52 +27,13 @@ def _check_aperture(dish, blockage, *, name):
         raise ValueError(f"{name} needs matching diameters with 0 <= blockage < dish.")
 
 
-def check_continuum_primary_beam(image_params):
-    """Check explicit continuum beam settings; inferred apertures are separate.
-
-    Parameters
-    ----------
-    image_params : mapping
-        Image configuration with optional continuum beam parameters.
-    """
-    # --- Beam prescription ---
-    # An unsupported explicit model must not survive until beam evaluation.
-    model = image_params.get("primary_beam_model", "auto")
-    if model not in ("auto", "airy", "casa_airy"):
-        raise ValueError("primary_beam_model must be 'auto', 'airy', or 'casa_airy'.")
-
-    # --- Explicit aperture lists ---
-    # Empty/mismatched lists can otherwise truncate a zip or leave a zero beam.
-    for name in ("list_dish_diameters", "list_blockage_diameters"):
-        if image_params.get(name) is not None:
-            values = require_finite_real(name, image_params[name])
-            if values.ndim != 1 or np.any(values < 0):
-                raise ValueError(f"{name} must be a nonempty non-negative vector.")
-    dish = image_params.get("list_dish_diameters")
-    blockage = image_params.get("list_blockage_diameters")
-    if dish is not None:
-        require_finite_real("list_dish_diameters", dish, positive=True)
-        if blockage is not None:
-            _check_aperture(dish, blockage, name="continuum primary beam")
-
-    # --- Explicit support ---
-    # A nonphysical cut radius cannot define the CASA beam support.
-    if "primary_beam_max_radius_1ghz" in image_params:
-        require_finite_real(
-            "primary_beam_max_radius_1ghz",
-            image_params["primary_beam_max_radius_1ghz"],
-            positive=True,
-            scalar=True,
-        )
-
-
 def check_cube_primary_beam(params):
-    """Check cube beam schema and physical values before constructing a beam.
+    """Check the shared single-field beam schema and physical values.
 
     Parameters
     ----------
     params : mapping or None
-        ``primary_beam_params`` supplied to the cube workflow.
+        ``primary_beam_params`` supplied to cube or continuum imaging.
     """
     from astroviper.utils.beam_models import AIRY_DISK_MODELS, airy_disk_model
 

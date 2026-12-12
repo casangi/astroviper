@@ -123,11 +123,11 @@ def run_continuum(
     params = image_params(ps_store)
     with dask.config.set(scheduler="synchronous"):
         result = image_continuum_single_field(
+            primary_beam_params={"beam_model": airy_disk_model("vla_nvss")},
             ps_store=ps_store,
             image_store=image_store,
             image_params={
                 **params,
-                "cpp_gridder": True,
                 "n_taylor_terms": n_taylor_terms,
                 "reference_frequency": float(np.mean(params["frequency_coords"])),
             },

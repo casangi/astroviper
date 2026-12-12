@@ -444,10 +444,8 @@ def run_image(
                     **image_params,
                     "n_taylor_terms": 1,
                     "reference_frequency": FREQUENCY,
-                    "primary_beam_model": "airy",
-                    "list_dish_diameters": [BEAM_MODEL["dish_diameter"]],
-                    "list_blockage_diameters": [BEAM_MODEL["blockage_diameter"]],
                 },
+                primary_beam_params={"beam_model": BEAM_MODEL},
                 imaging_weights_params={
                     "weighting": "natural",
                     "weighting_scope": "local",

@@ -2501,6 +2501,7 @@ def image_continuum_single_field(
     cycle_acceleration: str = "none",
     momentum_coefficient: float = 0.5,
     *,
+    primary_beam_params: dict[str, Any] | None = None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ) -> dict:
@@ -2631,14 +2632,7 @@ def image_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -2693,6 +2687,35 @@ def image_continuum_single_field(
         ``image_params["n_taylor_terms"]`` from 2 to 4. Other values are
         refused before anything is written, without substituting another algorithm
         or Taylor order.
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction: ``telescope`` (``"alma"``,
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
+        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted
+        to), ``effective_dish_diameter`` and
+        ``blockage_diameter`` (metres; refused for ``"vla"``) and
+        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
+        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
+        given with a telescope override that telescope's values;
+        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
+        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Zernike aperture models and Jones images are not supported: they are
+        not azimuthally symmetric and depend on the parallactic angle.
     primary_beam_limit : float
         Primary-beam cutoff in ``[0, 1]``. This single setting controls CLEAN
         support, MVC channel correction and spectral fitting, and final
@@ -3325,18 +3348,9 @@ def image_continuum_single_field(
     XRADIO may normalize the output suffix to ``.img.zarr``. All subsequent
     allocation, cache access, and output use the path returned by its writer.
 
-    Continuum primary beams are selected once from antenna metadata before
-    frequency partitioning. ``image_params["primary_beam_model"]`` accepts
-    ``"auto"`` (default), ``"airy"`` (physical aperture), or ``"casa_airy"``.
-    Auto selects the CASA ALMA/ACA effective aperture and legacy VLA/NVSS
-    prescriptions. EVLA polynomial beams are not implemented; EVLA and other
-    telescopes retain the physical Airy fallback. Explicit dish/blockage lists
-    and ``primary_beam_max_radius_1ghz`` override the inferred values. MFS and
-    MVC select the VLA band at the Taylor reference frequency and retain that
-    selection across all partitions, making the beam independent of channel
-    order. CASA ``makePBImage`` instead selects the MVC beam from the first
-    image channel. These choices affect only continuum imaging; cube imaging
-    keeps its existing beam path.
+    The primary beam is configured exactly as in cube imaging. Telescope
+    metadata does not override the default ALMA beam. Select the EVLA beam
+    explicitly with ``primary_beam_params={"telescope": "vla"}``.
 
     Returns
     -------
@@ -3508,18 +3522,6 @@ def image_continuum_single_field(
         for ms_name, ms_xdt in ps_xdt.items()
     }
 
-    # Infer and validate the beam once from the full metadata before output
-    # creation. Reuse the resolved copy for every frequency task and cycle.
-    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
-        check_continuum_beam_metadata,
-    )
-
-    resolved_image_params = check_continuum_beam_metadata(
-        image_params,
-        ps_xdt.xr_ps.get_combined_antenna_xds(),
-        continuum_mode=continuum_mode,
-    )
-
     # Create an empty image on disk with the correct coordinates and dimensions.
     start = time.time()
     img_xds = make_empty_sky_image(
@@ -3672,6 +3674,7 @@ def image_continuum_single_field(
     input_params["cycle_control_params"] = cycle_control_params
     input_params["gridder"] = gridder
     input_params["gridding_kernel_params"] = gridding_kernel_params
+    input_params["primary_beam_params"] = primary_beam_params
     input_params["is_first_cycle"] = True
     input_params["deconvolver"] = deconvolver
     input_params["restoration_output"] = restoration_output
@@ -3701,9 +3704,6 @@ def image_continuum_single_field(
     ) == "auto" and np.any(np.asarray(cycle_control_params.get("threshold", 0.0)) <= 0)
 
     controller = _make_continuum_cycle_controller(cycle_control_params)
-
-    image_params = resolved_image_params
-    input_params["image_params"] = image_params
 
     from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
         check_configuration_consistency,

@@ -38,7 +38,10 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     prepare_continuum_imaging_weights_global,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.utils.beam_models import (
+    airy_disk_model,
+    read_beam_polynomial_coefficients,
+)
 from astroviper.utils.clean_mask import load_clean_mask
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
 from astroviper.utils.data_group_tools import (
@@ -704,7 +707,6 @@ def _tw_hydra_image_params(processing_set, overrides=None):
         "polarization_coords": ["I", "Q"],
         "time_coords": [0],
         "fft_padding": 1.2,
-        "cpp_gridder": True,
         "n_taylor_terms": 2,
         "reference_frequency": reference_frequency,
     }
@@ -729,6 +731,7 @@ def _run_tw_hydra_continuum(
     restoration_output="primary_beam_corrected",
     restoring_beam=None,
     primary_beam_limit=0.2,
+    primary_beam_params=None,
     single_precision_image=False,
     io_engine="xradio",
     output_image_format="zarr",
@@ -783,6 +786,7 @@ def _run_tw_hydra_continuum(
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
             primary_beam_limit=primary_beam_limit,
+            primary_beam_params=primary_beam_params,
             continuum_mode=continuum_mode,
             mvc_model_update_approximation=mvc_model_update_approximation,
             scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
@@ -827,20 +831,11 @@ def _run_tw_hydra_continuum(
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("existing_output", [False, True])
-def test_beam_metadata_rejection_precedes_weight_scan_and_output(
-    tmp_path, tw_hydra_store, monkeypatch, continuum_mode, existing_output
+def test_beam_configuration_rejection_precedes_weight_scan_and_output(
+    tmp_path, wideband_store, monkeypatch, continuum_mode, existing_output
 ):
-    """An unsupported inferred aperture must fail before expensive preflight."""
-    processing_set = open_processing_set(str(tw_hydra_store))
-    unsupported_antenna = xr.Dataset(
-        {"ANTENNA_DISH_DIAMETER": ("antenna_name", [15.0])},
-        attrs={"overall_telescope_name": "ALMA"},
-    )
-    monkeypatch.setattr(
-        type(processing_set.xr_ps),
-        "get_combined_antenna_xds",
-        lambda self: unsupported_antenna,
-    )
+    """Reject a cube-incompatible beam configuration before imaging preflight."""
+    processing_set = open_processing_set(str(wideband_store))
 
     def unexpected_weight_scan(*args, **kwargs):
         raise AssertionError("Weight preflight ran before the beam metadata check")
@@ -853,14 +848,15 @@ def test_beam_metadata_rejection_precedes_weight_scan_and_output(
     if existing_output:
         output.mkdir()
         (output / "marker").write_text("keep existing output")
-    with pytest.raises(ValueError, match="12-m or 7-m"):
+    with pytest.raises(ValueError, match="do not accept dish/blockage overrides"):
         _run_tw_hydra_continuum(
-            tw_hydra_store,
+            wideband_store,
             output,
             processing_set,
             1,
             continuum_mode,
             {"weighting": "natural"},
+            primary_beam_params={"telescope": "vla", "effective_dish_diameter": 25.0},
         )
     if existing_output:
         assert list(output.iterdir()) == [output / "marker"]
@@ -907,6 +903,49 @@ def test_tw_hydra_mvc_local_beam_moments_are_frequency_partition_invariant(
         "PRIMARY_BEAM",
     ):
         xr.testing.assert_allclose(images[0][variable], images[1][variable])
+
+
+@pytest.mark.parametrize("explicit_model", [False, True])
+def test_mvc_approximations_share_primary_beam(
+    tmp_path, wideband_store, explicit_model
+):
+    """Either cube-style spelling reaches both MVC paths, including recomputation."""
+    processing_set = open_processing_set(str(wideband_store))
+    beam_params = (
+        {"beam_model": read_beam_polynomial_coefficients("EVLA_")}
+        if explicit_model
+        else {"telescope": "vla"}
+    )
+    images = []
+    for approximation in ("channel_psf", "local_beam_moments"):
+        _, image = _run_tw_hydra_continuum(
+            wideband_store,
+            tmp_path / f"{approximation}.img.zarr",
+            processing_set,
+            2,
+            "mvc",
+            {"weighting": "natural"},
+            mvc_model_update_approximation=approximation,
+            primary_beam_params=beam_params,
+            image_param_overrides={
+                "cell_size": np.deg2rad(np.array([-8.0, 8.0]) / 3600),
+            },
+            cycle_control_params={
+                "max_iter": 2,
+                "max_cycles": 2,
+                "threshold": 0.0,
+                "gain": 0.1,
+                "psf_sidelobe_factor": 1.5,
+                "max_iter_per_cycle": 1,
+                "min_psf_fraction": 0.05,
+                "max_psf_fraction": 0.8,
+            },
+            restore=True,
+        )
+        images.append(image)
+
+    np.testing.assert_array_equal(images[0].PRIMARY_BEAM, images[1].PRIMARY_BEAM)
+    assert np.nanmax(images[0].PRIMARY_BEAM) > 0
 
 
 def test_tw_hydra_default_output_keeps_nonzero_model(tmp_path, tw_hydra_store):

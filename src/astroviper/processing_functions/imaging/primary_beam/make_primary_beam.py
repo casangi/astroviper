@@ -104,9 +104,7 @@ def make_primary_beam_single_field(
     import pandas as pd
     import xarray as xr
 
-    from astroviper.processing_functions.simulation.antenna_beams import (
-        symmetric_beam_response,
-    )
+    from astroviper.utils.beam_models import airy_disk_model
     from astroviper.utils.data_group_tools import (
         create_data_groups_in_and_out,
         modify_data_groups_xds,
@@ -114,11 +112,6 @@ def make_primary_beam_single_field(
 
     if float_dtype is None:
         float_dtype = np.float64
-    if list_dish_diameters is None:
-        list_dish_diameters = np.array([10.7])
-    if list_blockage_diameters is None:
-        list_blockage_diameters = np.array([0.75])
-
     start = time.time()
 
     data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
@@ -134,12 +127,14 @@ def make_primary_beam_single_field(
     )
 
     if beam_model is None:
-        beam_model = {
-            "func": "airy",
-            "dish_diameter": float(np.asarray(list_dish_diameters)[0]),
-            "blockage_diameter": float(np.asarray(list_blockage_diameters)[0]),
-            "max_rad_1GHz": max_rad_1GHz,
-        }
+        beam_model = airy_disk_model("alma")
+        if list_dish_diameters is not None:
+            beam_model["dish_diameter"] = float(np.asarray(list_dish_diameters)[0])
+        if list_blockage_diameters is not None:
+            beam_model["blockage_diameter"] = float(
+                np.asarray(list_blockage_diameters)[0]
+            )
+        beam_model["max_rad_1GHz"] = max_rad_1GHz
     frequency = img_xds.frequency.values
     packed_model = pack_primary_beam_model(beam_model, frequency)
     if packed_model["kind"] == "polynomial":
@@ -151,21 +146,17 @@ def make_primary_beam_single_field(
 
     # Evaluate the beam on the image's (l, m) grid one channel at a time, then
     # broadcast over polarization and add a leading time axis.
-    l_grid = img_xds.l.values[:, None]
-    m_grid = img_xds.m.values[None, :]
-    radial_airy = packed_model["kind"] == "analytic" and packed_model["func"] == "airy"
-    if radial_airy:
-        radius = np.sqrt(l_grid**2 + m_grid**2)
     pb = None
-    for i_chan, f in enumerate(frequency):
-        if radial_airy:
-            response = _radial_airy_response(packed_model, radius, f, ipower)
-        else:
-            response = symmetric_beam_response(packed_model, l_grid, m_grid, f, ipower)
+    beam_planes = iter_primary_beam_planes(
+        packed_model, img_xds.l.values, img_xds.m.values, frequency, ipower
+    )
+    for i_chan in range(frequency.size):
+        response = next(beam_planes)
         if pb is None:
             pb = np.empty((frequency.size, *response.shape), dtype=float_dtype)
         pb[i_chan] = response
         del response
+    del beam_planes
     img_xds["PRIMARY_BEAM"] = xr.DataArray(
         np.tile(pb[None, :, None, :, :], (1, 1, img_xds.sizes["polarization"], 1, 1)),
         dims=("time", "frequency", "polarization", "l", "m"),
@@ -181,6 +172,47 @@ def make_primary_beam_single_field(
     )
 
     return img_xds, pd.DataFrame({"T_primary_beam": [time.time() - start]})
+
+
+def iter_primary_beam_planes(packed_model, l_axis, m_axis, frequencies, ipower):
+    """Yield one channel's beam on the image direction cosines at a time.
+
+    Cube and continuum imaging use the same radial interpolation, frequency
+    selection and support for each plane, independent of channel partitioning.
+
+    Parameters
+    ----------
+    packed_model : dict
+        Beam from :func:`pack_primary_beam_model`, packed for these frequencies.
+    l_axis, m_axis : numpy.ndarray
+        Image direction cosines in radians.
+    frequencies : array-like
+        Channel centres in Hz.
+    ipower : int
+        Voltage-pattern exponent; 2 gives the power beam.
+
+    Yields
+    ------
+    numpy.ndarray
+        A beam plane in (l, m) order.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.simulation.antenna_beams import (
+        symmetric_beam_response,
+    )
+
+    l_grid = l_axis[:, None]
+    m_grid = m_axis[None, :]
+    if packed_model["kind"] == "analytic" and packed_model["func"] == "airy":
+        radius = np.sqrt(l_grid**2 + m_grid**2)
+        for frequency in frequencies:
+            yield _radial_airy_response(packed_model, radius, frequency, ipower)
+    else:
+        for frequency in frequencies:
+            yield symmetric_beam_response(
+                packed_model, l_grid, m_grid, frequency, ipower
+            )
 
 
 # Spacing of the radial Airy table in the argument ``r = rho k D / 2``: linear
@@ -200,6 +232,8 @@ def _radial_airy_response(packed_model, radius, frequency, ipower):
 
     r_per_radian = np.pi * frequency * packed_model["dish_diameter"] / SPEED_OF_LIGHT
     radius_max = float(radius.max())
+    if radius_max == 0.0:
+        return np.ones_like(radius)
     n_table = int(np.ceil(radius_max * r_per_radian / AIRY_TABLE_STEP)) + 2
     table = airy_disk_response(
         np.linspace(0.0, radius_max, n_table),

@@ -38,45 +38,13 @@ _IMAGE_PARAMS_DOC = (
 _CONTINUUM_IMAGE_PARAMS_DOC = (
     _IMAGE_PARAMS_DOC + "\nContinuum imaging also requires ``frequency_coords``,\n"
     "``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.\n"
-    "``spectral_reference``\n"
-    'sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``\n'
-    "selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and\n"
-    "``list_blockage_diameters`` are arrays in metres,\n"
-    "``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and\n"
-    "``primary_beam_ipower`` is the exponent applied to the voltage pattern\n"
-    "(default 2, the power beam). These primary-beam keys override the inferred\n"
-    "beam prescription."
+    '``spectral_reference`` sets the spectral frame (default ``"lsrk"``).'
 )
 
 _PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
     'Image geometry. Must contain ``"image_size"`` (``(nx, ny)``) and\n'
     '``"cell_size"`` (l, m cell sizes in radians). The image centre is derived\n'
     "internally as ``image_size // 2``; the supplied dictionary is not mutated."
-)
-
-_CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
-    _PRIMARY_BEAM_IMAGE_PARAMS_DOC
-    + '\n``primary_beam_model`` selects ``"airy"`` (the default for direct\n'
-    'calls) or ``"casa_airy"``; the continuum driver resolves ``"auto"`` from\n'
-    "telescope metadata first. ``primary_beam_max_radius_1ghz`` is the support\n"
-    "radius in radians at 1 GHz and scales inversely with frequency."
-)
-
-_CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC = (
-    'Primary-beam configuration. ``primary_beam_model`` accepts ``"auto"``\n'
-    '(default), ``"airy"`` (physical annular aperture), or ``"casa_airy"``.\n'
-    "``list_dish_diameters`` and ``list_blockage_diameters`` contain metres;\n"
-    "``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz; and\n"
-    "``primary_beam_ipower`` is the voltage-pattern exponent (default 2, the\n"
-    "power beam). Explicit values take precedence over telescope inference."
-)
-
-_CONTINUUM_PRIMARY_BEAM_MODE_DOC = (
-    "Continuum mode used for beam selection. Both modes select a VLA band at\n"
-    "the Taylor reference frequency so channel order cannot change the\n"
-    "prescription; CASA ``makePBImage`` instead selects the MVC beam from the\n"
-    "first image channel. Resolve once before partitioning so every task uses\n"
-    "the same prescription."
 )
 
 _PRIMARY_BEAM_IMAGE_DATASET_DOC = (
@@ -581,12 +549,6 @@ IMAGING_PARAM_DOCS = {
     ),
     "image_params": _IMAGE_PARAMS_DOC,
     "make_primary_beam_single_field.image_params": _PRIMARY_BEAM_IMAGE_PARAMS_DOC,
-    "make_continuum_primary_beam_single_field.image_params": (
-        _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC
-    ),
-    "resolve_continuum_primary_beam.image_params": (
-        _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC
-    ),
     "make_auto_mask.auto_mask_params": (
         "Keys of :data:`AUTO_MASK_DEFAULTS`; those left out take these defaults."
     ),
@@ -614,17 +576,10 @@ IMAGING_PARAM_DOCS = {
     "make_primary_beam_single_field.list_dish_diameters": (
         _PRIMARY_BEAM_DISH_DIAMETERS_DOC
     ),
-    "make_continuum_primary_beam_single_field.list_dish_diameters": (
-        _PRIMARY_BEAM_DISH_DIAMETERS_DOC
-    ),
     "make_primary_beam_single_field.list_blockage_diameters": (
         _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
     ),
-    "make_continuum_primary_beam_single_field.list_blockage_diameters": (
-        _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
-    ),
     "make_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
-    "make_continuum_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
     "make_primary_beam_single_field.float_dtype": _PRIMARY_BEAM_FLOAT_DTYPE_DOC,
     "make_continuum_primary_beam_single_field.float_dtype": (
         _PRIMARY_BEAM_FLOAT_DTYPE_DOC
@@ -668,7 +623,6 @@ IMAGING_PARAM_DOCS = {
         "independent of this scope."
     ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
-    "resolve_continuum_primary_beam.continuum_mode": (_CONTINUUM_PRIMARY_BEAM_MODE_DOC),
     "gridding_kernel_params": (
         "The gridding convolution kernel the gridder and degridder use:\n"
         '``type`` (``"prolate_spheroidal_casa"``, Schwab\'s rational\n'
@@ -727,7 +681,7 @@ IMAGING_PARAM_DOCS = {
     "primary_beam_params": (
         "The primary beam of the imager, the power pattern that gives the clean\n"
         'mask and the primary beam correction: ``telescope`` (``"alma"``,\n'
-        '``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the\n'
+        '``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the\n'
         "diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no\n"
         'cut; ``"vla"``, the EVLA beam polynomial of CASA\'s ``PBMath1DEVLA``,\n'
         "with the coefficients CASA picks for each channel (of its two 10052 MHz\n"

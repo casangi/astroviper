@@ -40,7 +40,6 @@ def continuum_input(tmp_path, tw_hydra_source_store):
             polarization_coords=["I", "Q"],
             time_coords=[0],
             fft_padding=1.2,
-            cpp_gridder=True,
             n_taylor_terms=2,
             reference_frequency=float(np.mean(frequency)),
         )

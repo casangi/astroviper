@@ -136,6 +136,9 @@ def run(simulated_store, tmp_path_factory):
                 continuum_node, "_accelerate_continuum_model_increment", recording
             )
             result = image_continuum_single_field(
+                primary_beam_params={
+                    "beam_model": airy_disk_model("vla_nvss", func="casa_airy")
+                },
                 ps_store=simulated_store,
                 image_store=output,
                 image_params={
@@ -148,7 +151,6 @@ def run(simulated_store, tmp_path_factory):
                     "polarization_coords": ["I", "Q"],
                     "time_coords": [0],
                     "fft_padding": 1.2,
-                    "cpp_gridder": True,
                     "n_taylor_terms": n_taylor_terms,
                     "reference_frequency": REFERENCE_FREQUENCY,
                 },

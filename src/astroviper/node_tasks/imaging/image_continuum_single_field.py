@@ -715,11 +715,11 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
 
 def _recompute_wideband_primary_beam(
     img_xds,
-    image_params,
+    primary_beam_params,
     single_precision_image,
     task_id,
 ):
-    """Re-evaluate the analytic MVC primary beam for one task's channels."""
+    """Re-evaluate the shared primary beam for one MVC task's channels."""
     import copy
 
     import numpy as np
@@ -739,12 +739,9 @@ def _recompute_wideband_primary_beam(
     )
     pb_img_xds, _ = make_continuum_primary_beam_single_field(
         pb_img_xds,
-        image_params,
+        primary_beam_params=primary_beam_params,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
-        list_dish_diameters=image_params.get("list_dish_diameters"),
-        list_blockage_diameters=image_params.get("list_blockage_diameters"),
-        ipower=image_params.get("primary_beam_ipower", 2),
         float_dtype=(np.float32 if single_precision_image else np.float64),
     )
     return _extract_mvc_primary_beam_xds(
@@ -1192,6 +1189,7 @@ def residual_update_continuum_single_field(
     observed_visibility_grid_xds=None,
     gridding_kernel_params=None,
     *,
+    primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
     calculate_auto_sensitivity: bool = False,
@@ -1234,6 +1232,35 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction: ``telescope`` (``"alma"``,
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
+        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted
+        to), ``effective_dish_diameter`` and
+        ``blockage_diameter`` (metres; refused for ``"vla"``) and
+        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
+        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
+        given with a telescope override that telescope's values;
+        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
+        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Zernike aperture models and Jones images are not supported: they are
+        not azimuthally symmetric and depend on the parallactic angle.
     continuum_mode : {"mfs", "mvc"}
         Top-level workflow selection; do not place it inside ``image_params``.
         ``"mfs"`` grids Taylor-weighted
@@ -1291,14 +1318,7 @@ def residual_update_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
 
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
@@ -1710,7 +1730,7 @@ def residual_update_continuum_single_field(
         elif wideband_primary_beam_memory_mode == "recompute":
             primary_beam_xds = _recompute_wideband_primary_beam(
                 img_xds,
-                image_params,
+                primary_beam_params,
                 single_precision_image,
                 task_id,
             )
@@ -1810,6 +1830,7 @@ def residual_update_continuum_single_field(
         primary_beam_limit=primary_beam_limit,
         mvc_model_update_approximation=mvc_model_update_approximation,
         gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params=primary_beam_params,
         kernels=kernels,
         input_checked=True,
     )
@@ -2045,14 +2066,7 @@ def grid_imaging_weight_density_continuum_node(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -2391,14 +2405,7 @@ def degrid_imaging_weights_continuum_node(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an

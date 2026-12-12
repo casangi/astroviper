@@ -2111,14 +2111,6 @@ def test_mfs_primary_beam_is_evaluated_at_reference_frequency(
     make_primary_beam_taylor,
 ):
     """MFS always emits its reference PB and makes fit inputs only on request."""
-    image_params = {
-        "image_size": [8, 8],
-        "cell_size": np.asarray([-2.0e-4, 2.0e-4]),
-        "list_dish_diameters": np.asarray([10.7]),
-        "list_blockage_diameters": np.asarray([0.75]),
-        "primary_beam_ipower": 2,
-        "n_taylor_terms": 2,
-    }
     image = xr.Dataset(
         coords={
             "time": [0],
@@ -2131,7 +2123,6 @@ def test_mfs_primary_beam_is_evaluated_at_reference_frequency(
     )
     result = _convert_primary_beam_to_reference_frequency(
         image,
-        image_params=image_params,
         reference_frequency=1.5e9,
         n_taylor_terms=2,
         float_dtype=np.float64,
@@ -2205,20 +2196,16 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
 
     frequency = np.asarray([0.8e9, 1.0e9, 1.2e9])
     polarization = ["XX", "YY"]
-    channel_beam = np.asarray(
-        [
-            [[0.75], [0.8]],
-            [[1.0], [1.0]],
-            [[1.1], [1.3]],
-        ]
-    ).reshape(3, 2, 1, 1)
+    channel_beam = np.asarray([0.75, 1.0, 0.85])
 
-    def evaluate_primary_beam(frequencies, polarizations, *args, **kwargs):
-        frequencies = np.asarray(frequencies)
-        indices = [np.flatnonzero(frequency == value)[0] for value in frequencies]
-        return channel_beam[None, indices, ...]
+    def iter_beam_planes(frequencies, *args):
+        for value in frequencies:
+            index = np.flatnonzero(frequency == value)[0]
+            yield channel_beam[index].reshape(1, 1)
 
-    monkeypatch.setattr(continuum_beam, "evaluate_primary_beam", evaluate_primary_beam)
+    monkeypatch.setattr(
+        continuum_beam, "iter_continuum_primary_beam_planes", iter_beam_planes
+    )
     image = xr.Dataset(
         coords={
             "time": [0],
@@ -2237,7 +2224,6 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
 
     result = _convert_primary_beam_to_reference_frequency(
         image,
-        image_params={"image_size": [1, 1]},
         reference_frequency=1.0e9,
         n_taylor_terms=2,
         float_dtype=np.float64,
@@ -2248,7 +2234,7 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
     expected_numerator = np.stack(
         [
             np.sum(
-                spectral_weights.values * channel_beam[..., 0, 0] * x[:, None] ** order,
+                spectral_weights.values * channel_beam[:, None] * x[:, None] ** order,
                 axis=0,
             )
             for order in range(2)
