@@ -315,7 +315,7 @@ def apply_cal_ps(
         ps_partition = ["spectral_window_name"]
 
     node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps2, ps_partition=ps_partition, skip_empty=True
+        parallel_coords, ps2, ps_partition=ps_partition
     )
     input_params = {
         "cal_tree": _scatter_ps(cal_tree.copy().load()),
