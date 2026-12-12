@@ -1502,14 +1502,12 @@ def image_cube_single_field(
 
     # Restore: convolve the model with the clean beam and add the residual
     # (a zero model restores to the residual); the model/residual/beam-fit all
-    # live on img_xds at this point. restore_image self-times and returns a
+    # live on img_xds at this point. Restoration self-times and returns a
     # one-row timing frame (``T_restore``) folded in like the other steps.
     timing["T_restore"] = 0.0
-    # The primary beam corrected restored image is made in the same pass as
-    # the restored image: the model is divided by the primary beam before its
-    # convolution with the clean beam, which needs the model plane before the
-    # restore may overwrite it. The deconvolver's primary_beam_limit is the
-    # blanking cutoff when set, else the CASA pblimit default of 0.2.
+    # The public model was divided by the primary beam before convolution.
+    # Its unblanked apparent counterpart is only retained for flat-noise
+    # restoration, which can use that buffer for its output.
     timing["T_correct_sky_by_primary_beam"] = 0.0
     if restore:
         from astroviper.processing_functions.imaging.finalize_image import (
@@ -1522,11 +1520,11 @@ def image_cube_single_field(
             image_data_group_in_model_name="model",
             image_data_group_out_restore_name="restored",
             processing_function_threads=processing_function_threads,
-            # The public model remains available alongside the restored image.
             apparent_inputs=apparent_inputs,
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
             defer_beam_fallback=defer_beam_fallback,
+            consume_cube_inputs=True,
         )
         accumulate_timing(timing, restore_return_df)
 

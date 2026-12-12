@@ -301,6 +301,7 @@ def restore_finalized_image(
     image_data_group_out_restore_name="restored",
     apparent_inputs=None,
     defer_beam_fallback=False,
+    consume_cube_inputs=False,
 ):
     """Restore requested public flat-sky and flat-noise products.
 
@@ -332,6 +333,11 @@ def restore_finalized_image(
     defer_beam_fallback : bool, optional
         Preserve missing native beam markers for distributed cube assembly.
         The driver must fill them after every channel has been written.
+    consume_cube_inputs : bool, optional
+        For the cube imaging workflow, reuse the temporary apparent model as
+        the apparent restored image and convert the finalized residual to a
+        target beam in place. The caller must own those two buffers; standalone
+        restoration leaves its inputs unchanged by default.
 
     Returns
     -------
@@ -378,6 +384,8 @@ def restore_finalized_image(
     beam, param, axis = _restoring_beams(
         out, rg, reference, beam_fit_params_key, beam_polarization_index
     )
+    if consume_cube_inputs and axis != "frequency":
+        raise ValueError("consume_cube_inputs is only supported for frequency cubes")
     dims = ("time", axis, "polarization", "l", "m")
     model, residual = out[mn].transpose(*dims), reference.transpose(*dims)
     pixel = abs(float(out.l.values[1] - out.l.values[0]))
@@ -395,25 +403,34 @@ def restore_finalized_image(
             plane_coordinate,
             empty_planes=empty_planes,
         )
-    requested = []
+    restored_names = []
     if restoration_output in ("primary_beam_corrected", "both"):
-        requested.append(("SKY_PRIMARY_BEAM_CORRECTED_RESTORED", model, residual))
+        restored_names.append("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")
     if restoration_output in ("apparent", "both"):
-        if apparent_inputs:
-            apparent_model = apparent_inputs.pop("model").transpose(*dims)
-            apparent_residual = apparent_inputs.pop("residual").transpose(*dims)
-        elif axis == "frequency":
-            primary_beam = out[_role(out, rg, "primary_beam")]
-            apparent_model, apparent_residual = (
-                model * primary_beam,
-                residual * primary_beam,
-            )
+        restored_names.append("SKY_RESTORED")
+    # Finish flat-noise restoration first in the cube imager: its temporary
+    # model can become the output, and its residual is released before the
+    # flat-sky output and convolution scratch are allocated.
+    order = reversed(restored_names) if consume_cube_inputs else restored_names
+    for name in order:
+        is_apparent = name == "SKY_RESTORED"
+        consume_model = False
+        if not is_apparent:
+            model_input, residual_input = model, residual
+        elif apparent_inputs:
+            model_input = apparent_inputs.pop("model").transpose(*dims)
+            residual_input = apparent_inputs.pop("residual").transpose(*dims)
+            consume_model = consume_cube_inputs
         else:
             primary_beam = out[_role(out, rg, "primary_beam")]
-            apparent_model = multiply_taylor_polynomials(model, primary_beam)
-            apparent_residual = multiply_taylor_polynomials(residual, primary_beam)
-        requested.append(("SKY_RESTORED", apparent_model, apparent_residual))
-    for name, model_input, residual_input in requested:
+            if axis == "frequency":
+                model_input, residual_input = (
+                    model * primary_beam,
+                    residual * primary_beam,
+                )
+            else:
+                model_input = multiply_taylor_polynomials(model, primary_beam)
+                residual_input = multiply_taylor_polynomials(residual, primary_beam)
         products, _ = _restore_image_arrays(
             residual_input.values,
             model_input.values,
@@ -421,6 +438,7 @@ def restore_finalized_image(
             pixel,
             processing_function_threads=processing_function_threads,
             output="apparent",
+            consume_model=consume_model,
             restoring_beam=restoring_beam,
             plane_coordinate=plane_coordinate,
             empty_planes=empty_planes,
@@ -443,13 +461,7 @@ def restore_finalized_image(
             if name == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
             else "Restored flat-noise apparent-sky image."
         )
-
-    restored_names = [name for name, _, _ in requested]
-    # Release the temporary apparent arrays before any target-beam residual
-    # allocation. Only the public products and flat-sky inputs remain live.
-    del requested, model_input, residual_input
-    if restoration_output in ("apparent", "both"):
-        del apparent_model, apparent_residual
+        del model_input, residual_input, products
 
     restored_beams = beam.values[:, :, :1]
     if restoring_beam is not None:
@@ -474,7 +486,9 @@ def restore_finalized_image(
         beam_for_metadata, restored_beams
     )
     if restoring_beam is not None:
-        converted = residual.copy(deep=True)
+        # The cube imager owns the freshly finalized residual; replace one
+        # plane at a time instead of allocating another full residual cube.
+        converted = residual if consume_cube_inputs else residual.copy(deep=True)
         for (ti, pi), (covariance, ratio) in transforms.items():
             for pol in range(residual.sizes["polarization"]):
                 converted.values[ti, pi, pol] = _residual_to_beam(

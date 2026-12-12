@@ -140,6 +140,50 @@ def test_restored_flat_sky_identity_uses_the_reported_residual(mode, target):
         assert "frequency_polynomial_moment" in public.POINT_SPREAD_FUNCTION.dims
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("target", [None, [6.0e-5, 5.0e-5, 0.0]])
+@pytest.mark.parametrize("output", ["apparent", "primary_beam_corrected", "both"])
+def test_owned_cube_buffers_preserve_restored_products(dtype, target, output):
+    """The in-imager buffer reuse is exactly equivalent to standalone restoration."""
+    image, _, _ = image_case(None)
+    for name in ("SKY_MODEL", "SKY_RESIDUAL", "PRIMARY_BEAM"):
+        image[name] = image[name].astype(dtype)
+    # Also check an apparent component below the public flat-sky cutoff.
+    image.PRIMARY_BEAM.values[..., :4, :] = 0.1
+    image.SKY_MODEL.values[..., 2, 8] = 0.2
+
+    def restore(consume):
+        apparent = {} if output != "primary_beam_corrected" else None
+        finalized = finalize_image_products(
+            image.copy(deep=True), apparent_inputs=apparent
+        )
+        apparent_model = apparent["model"].values if apparent else None
+        flat_residual = finalized.SKY_RESIDUAL.values
+        restored, _ = restore_finalized_image(
+            finalized,
+            restoration_output=output,
+            restoring_beam=target,
+            apparent_inputs=apparent,
+            consume_cube_inputs=consume,
+        )
+        assert not apparent
+        if apparent_model is not None:
+            assert (
+                np.shares_memory(restored.SKY_RESTORED.values, apparent_model)
+                == consume
+            )
+        if target is not None:
+            assert (
+                np.shares_memory(restored.SKY_RESIDUAL.values, flat_residual) == consume
+            )
+        return restored
+
+    expected, actual = restore(False), restore(True)
+    assert set(actual.data_vars) == set(expected.data_vars)
+    for name in expected.data_vars:
+        xr.testing.assert_identical(actual[name], expected[name])
+
+
 def test_mvc_flat_noise_restoration_is_apparent_not_common_beam():
     image, _, _ = image_case("mvc")
     finalized = finalize_image_products(
