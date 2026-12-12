@@ -612,6 +612,247 @@ def validate_find_continuum_first_round(
     )
 
 
+def create_find_continuum_first_round(
+    image_store, img_xds, primary_beam_limit, compute_backend
+):
+    """Create the empty first-round store of the cube and the directory of
+    the moments' slots; return the node tasks' ``find_continuum_first_round_params``.
+
+    The spectral windows are the linear runs of the cube's channels. Without
+    the Dask backend the run has no ``run_id`` (the drain cannot address MPI
+    ranks), so no moments.
+    """
+    import shutil
+    import uuid
+
+    from graphviper.graph_tools.coordinate_utils import make_parallel_coord
+
+    from astroviper.processing_functions.imaging.find_continuum_ultra.settings import (
+        linear_spectral_axis,
+    )
+    from astroviper.processing_functions.imaging.utils.spectral_windows import (
+        linear_channel_ranges,
+        window_rest_frequency,
+    )
+
+    residual = img_xds.attrs["data_groups"]["residual"]
+    variables = {role: residual[role] for role in ("sky", "primary_beam")}
+    arrays = {
+        role: zarr.open_array(os.path.join(image_store, variable), mode="r")
+        for role, variable in variables.items()
+    }
+    tile_shape = arrays["sky"].chunks[-2:]
+    frequency = img_xds.frequency.values
+    rest_frequency = float(img_xds.frequency.attrs["rest_frequency"]["data"])
+    windows = []
+    for start, stop in linear_channel_ranges(frequency):
+        n_channels, first_frequency, _, channel_increment = linear_spectral_axis(
+            frequency[start:stop]
+        )
+        windows.append(
+            {
+                "channel_range": [start, stop],
+                "first_frequency": first_frequency,
+                "channel_increment": channel_increment,
+                "n_channels": n_channels,
+                "rest_frequency": window_rest_frequency(
+                    frequency, [start, stop], rest_frequency
+                ),
+            }
+        )
+    store = find_continuum_first_round_store_path(image_store)
+    params = {
+        "first_round_store": store,
+        "variables": variables,
+        "polarization_index": list(img_xds.polarization.values).index("I"),
+        "primary_beam_limit": primary_beam_limit,
+        "tile_shape": tile_shape,
+        "value_dtypes": {role: array.dtype.name for role, array in arrays.items()},
+        "run_id": uuid.uuid4().hex if compute_backend == "dask" else None,
+        "windows": windows,
+        "partials_directory": find_continuum_first_round_partials_path(store),
+        "rest_frequency": rest_frequency,
+    }
+    # The merge tiles of find_continuum_ultra's moments.
+    merge_tile_shape = [
+        len(
+            make_parallel_coord(coord=img_xds[dim], n_chunks=n_chunks)["data_chunks"][0]
+        )
+        for dim, n_chunks in zip(
+            ("l", "m"),
+            find_continuum_merge_tile_counts(arrays["sky"].shape[-2:], tile_shape),
+            strict=True,
+        )
+    ]
+    create_find_continuum_first_round_store(
+        first_round_store=store,
+        n_channels=frequency.size,
+        image_shape=arrays["sky"].shape,
+        tile_shape=tile_shape,
+        merge_tile_shape=merge_tile_shape,
+        primary_beam_limit=primary_beam_limit,
+        variables=variables,
+        polarization_index=params["polarization_index"],
+        value_dtypes=params["value_dtypes"],
+        run_id=params["run_id"],
+        written_by="image_cube_single_field",
+        windows=params["windows"],
+        rest_frequency=params["rest_frequency"],
+    )
+    shutil.rmtree(params["partials_directory"], ignore_errors=True)
+    if params["run_id"] is not None:
+        os.makedirs(params["partials_directory"])
+    return params
+
+
+def write_imager_first_round(imaging_dict, first_round_params, img_xds, timing):
+    """Write the per-channel rows of the imager's first round and drain the
+    moments of its worker processes, after the imaging compute.
+
+    A failure is logged, not raised, and leaves the first round incomplete,
+    or its moments (which are then cleared). The moments are drained also
+    when the rows are incomplete, so that the worker processes free them.
+
+    Parameters
+    ----------
+    imaging_dict : dict
+        The result of the imaging graph. Its ``find_continuum_first_round``
+        (the rows of the node tasks) is removed, and the records of the
+        drain are added to its ``timing_reduce_nodes``.
+    first_round_params : dict
+        The node tasks' ``find_continuum_first_round_params``
+        (:func:`create_find_continuum_first_round`).
+    img_xds : xarray.Dataset
+        The image of the cube.
+    timing : dict
+        The driver's timing: ``T_find_continuum_first_round_write`` and
+        ``T_find_continuum_first_round_drain`` are set.
+
+    Returns
+    -------
+    complete : bool
+        Whether the rows were written and the first round is complete
+        (:func:`~astroviper.node_tasks.imaging.find_continuum_first_round.write_first_round_rows`).
+    moments_complete : list of bool
+        Per spectral window, whether its moments are complete; all ``False``
+        without the run's ``run_id`` or when the drain fails.
+    """
+    import time
+
+    from astroviper.node_tasks.imaging.find_continuum_first_round import (
+        write_first_round_rows,
+    )
+
+    first_round_store = first_round_params["first_round_store"]
+    run_id = first_round_params["run_id"]
+    start = time.time()
+    rows = imaging_dict.pop("find_continuum_first_round", None)
+    try:
+        first_round_complete = (
+            rows is not None
+            and write_first_round_rows(
+                first_round_store, rows, img_xds.sizes["frequency"]
+            )["complete"]
+        )
+    except Exception as exc:
+        logger.error(f"The find_continuum first round could not be written: {exc!r}")
+        first_round_complete = False
+    timing["T_find_continuum_first_round_write"] = time.time() - start
+    # Also when incomplete, so that the worker processes free their moments.
+    start = time.time()
+    moments_complete = [False] * len(first_round_params["windows"])
+    if run_id is not None:
+        try:
+            drained, records = drain_first_round_moments(
+                run_id, first_round_store, first_round_params["windows"]
+            )
+            moments_complete = drained["moments_complete"]
+            imaging_dict.setdefault("timing_reduce_nodes", []).extend(records)
+        except Exception as exc:
+            logger.error(
+                f"The imager's find_continuum moments could not be drained: {exc!r}"
+            )
+            clear_first_round_moments(run_id, first_round_store)
+    timing["T_find_continuum_first_round_drain"] = time.time() - start
+    return first_round_complete, moments_complete
+
+
+def bind_imager_first_round(
+    imaging_dict, first_round_params, first_round, image_store, n_map_tasks, timing
+):
+    """Record the imager's tasks and times in the first-round store, bind the
+    store to the cube and set the first round of the imaging result.
+
+    Call it after the cube's metadata is consolidated. A failure is logged,
+    not raised. A first round that is incomplete or could not be bound is
+    reported with a warning, and its result is ``None``.
+
+    Parameters
+    ----------
+    imaging_dict : dict
+        The result of the imaging graph. Its ``timing_node_tasks`` gives the
+        tasks' ``T_find_continuum_first_round``; its
+        ``find_continuum_first_round`` is set: the store, the primary-beam
+        limit, ``complete`` and ``moments_complete``, or ``None``.
+    first_round_params : dict
+        The node tasks' ``find_continuum_first_round_params``
+        (:func:`create_find_continuum_first_round`).
+    first_round : tuple
+        ``(complete, moments_complete)``, from
+        :func:`write_imager_first_round`.
+    image_store : str
+        Path of the image store of the cube.
+    n_map_tasks : int
+        Number of map tasks of the imaging graph.
+    timing : dict
+        The driver's timing: its ``T_find_continuum_first_round_drain`` is
+        recorded, and the time of this step is added to
+        ``T_find_continuum_first_round_write``.
+    """
+    import time
+
+    first_round_store = first_round_params["first_round_store"]
+    first_round_complete, moments_complete = first_round
+    start = time.time()
+    # Absent when no task loaded its data.
+    task_seconds = imaging_dict["timing_node_tasks"].get("T_find_continuum_first_round")
+    try:
+        group = zarr.open_group(first_round_store, mode="r+")
+        group.attrs["find_continuum_first_round"] = dict(
+            group.attrs["find_continuum_first_round"],
+            imager={
+                "n_tasks": n_map_tasks,
+                "T_find_continuum_first_round_sum": 0.0
+                if task_seconds is None
+                else float(task_seconds.sum()),
+                "T_drain": timing["T_find_continuum_first_round_drain"],
+            },
+        )
+        bind_find_continuum_first_round_store(first_round_store, image_store)
+    except Exception as exc:
+        logger.error(
+            "The find_continuum first-round store could not be bound to the "
+            f"cube: {exc!r}"
+        )
+        first_round_complete = False
+    timing["T_find_continuum_first_round_write"] += time.time() - start
+    if not first_round_complete:
+        logger.warning(
+            "The find_continuum first round was not made: a chunk of the "
+            "cube or its first round could not be written."
+        )
+    imaging_dict["find_continuum_first_round"] = (
+        {
+            "store": first_round_store,
+            "primary_beam_limit": first_round_params["primary_beam_limit"],
+            "complete": True,
+            "moments_complete": moments_complete,
+        }
+        if first_round_complete
+        else None
+    )
+
+
 def _call(function, *args):
     """A call made in this process, as a finished future."""
     import concurrent.futures
