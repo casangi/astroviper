@@ -27,7 +27,6 @@ from astroviper.distributed_applications.imaging import (
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ZERO_MASK,
 )
-from astroviper.utils.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,
@@ -90,7 +89,7 @@ def run_cube(simulated, directory, deconvolver, **kwargs):
             imaging_weights_params={"weighting": "natural"},
             deconvolver=deconvolver,
             instrument_polarization_basis="circular",
-            primary_beam_params={"beam_model": airy_disk_model("vla_nvss")},
+            primary_beam_params={"telescope": "vla"},
             processing_set_data_group_name="base",
             image_data_variables_keep=[
                 "sky_model",
@@ -123,7 +122,7 @@ def run_continuum(
     params = image_params(ps_store)
     with dask.config.set(scheduler="synchronous"):
         result = image_continuum_single_field(
-            primary_beam_params={"beam_model": airy_disk_model("vla_nvss")},
+            primary_beam_params={"telescope": "vla"},
             ps_store=ps_store,
             image_store=image_store,
             image_params={
