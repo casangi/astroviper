@@ -25,7 +25,7 @@ the image, sigma, is 1.27e-4 Jy by the weights).
   residual of the true model (the model update leaves the truth, so one
   residual update measures the kernel alone), over the peak of the exact
   dirty image, and the PSF against the exact one (its peak is 1), in both
-  imagers, which make the same images bit for bit. ``KERNEL_GATES`` lie
+  imagers, whose images agree to floating-point roundoff. ``KERNEL_GATES`` lie
   between the default kernel and the least misfit kernel of support 7, which
   is run as well and must exceed every gate: the test shows its own
   sensitivity. The deconvolution cannot show it: with the support-7 kernel
@@ -56,9 +56,9 @@ the image, sigma, is 1.27e-4 Jy by the weights).
   iteration at a residual peak above ``threshold_per_cycle``, which make up
   the model pixel for pixel.
 * ``test_cube_and_continuum_agree``: both imagers make the same model
-  updates (iterations and, where recorded, components) and the same model,
-  residual and restored image, bit for bit, in Stokes I and V. Stokes V is
-  not cleaned: its model is 0.
+  updates (iterations and, where recorded, components). Their model, residual
+  and restored images agree to roundoff in Stokes I and V. Stokes V is not
+  cleaned: its model is 0.
 
 Coral records its iteration history (``record_iteration_history``), Hogbom
 only without the mask, so that its summary figures are drawn both with and

@@ -4,13 +4,13 @@ and a 1 Jy Gaussian, flat spectra, two channels).
 
 The mask is a ``.npy`` file of 17 x 17 pixels around the point source. In every
 channel the deconvolver must clean the point source and leave the Gaussian in
-the residual: the model of the point source holds its apparent flux within
-8 percent (measured: within 3.6 percent), the model of the Gaussian less than
-3 percent of its own (measured: 0 for Hogbom, at most 1.6 percent for Asp,
-whose components reach past the mask), the largest model pixel lies in the
-mask and the Gaussian's residual peak is more than 10 times the largest
-residual in the mask (measured: at least 105 times). The mask written is the
-one given, on every plane.
+the residual. In the apparent-sky comparison, the model of the point source
+holds its flux within 8 percent (largest measured error: 3.77 percent), the
+model of the Gaussian contains less than 3 percent of its flux (measured:
+zero for both deconvolvers), and the largest model pixel lies in the mask.
+The Gaussian's residual peak is more than 10 times the largest residual in
+the mask (smallest measured ratio: 121.49). The mask written is the one
+given, on every plane.
 """
 
 import shutil

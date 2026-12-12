@@ -1,16 +1,13 @@
-# CASA primary-beam reference values
+# Primary-beam regression tests
 
-The ALMA and VLA tables in this directory contain samples from CASA 6.7.7.6
-`tclean` primary-beam products; they were not generated from AstroVIPER's beam
-formula. To regenerate them, run `tclean` with `gridder="standard"`,
-`specmode="mfs"`, `nterms=1`, and the reference frequency used by the matching
-test geometry, then sample the resulting `.pb` image at the listed pixel or
-world-coordinate positions before applying a primary-beam cutoff.
+Continuum imaging uses the same primary-beam evaluator as cube imaging. The
+ALMA/ACA and VLA/EVLA tests compare the per-channel MVC beam and the MFS
+reference-frequency beam with the cube at matching coordinates, in single and
+double precision. The VLA test also checks separated frequency bands, the
+radial cutoff and reordered channel chunks.
 
-The ALMA samples came from the six continuum-demonstrator datasets
-2017.1.00661.S, 2017.1.00999.S, 2018.1.01079.S, 2018.1.01284.S,
-2019.1.00678.S, and 2023.1.01342.S, using matched reference frequencies. The
-VLA MFS values came from the single-field, 1.5 GHz off-axis fixture imaged with
-200 by 200 pixels of 10 arcsec; the MVC values sample its 20-channel `.pb`
-cube. Preserve values below CASA's 0.1 PB cutoff in this table so the test
-validates the numerical response rather than merely its clipping behavior.
+These comparisons test that all three paths use the shared prescription, not
+that AstroVIPER reproduces CASA's beam samples. The component test
+[`test_single_channel_imaging_consistency.py`](../../../../component/test_single_channel_imaging_consistency.py)
+also checks the obscured Airy response at the simulated source positions and
+compares the beams published by cube and MFS.

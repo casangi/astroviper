@@ -2,10 +2,10 @@
 
 No downloads: the simulator writes the input processing set. A 6 x 30 min
 VLA D configuration observation with the EVLA polynomial primary beam and
-circular feeds (``RR``, ``LL`` in that
-order), two channels at 3.0 and 3.4 GHz and thermal noise sees a 2 Jy point
-source 4.2 arcmin from the phase centre and a 1 Jy Gaussian of
-60 x 40 arcsec. The simulator also writes the true sky on the imaging grid.
+circular feeds (``RR``, ``LL`` in that order), two channels at 3.0 and 3.4 GHz
+and thermal noise sees a 2 Jy point source 4.2 arcmin from the phase centre
+and a 1 Jy Gaussian of 60 x 40 arcsec. The simulator also writes the true
+sky on the imaging grid.
 
 The public continuum application images it with ``deconvolver="asp"`` and one
 Taylor term (128 x 128 pixels of 8 arcsec), in MFS and in MVC, with the Asp
@@ -20,10 +20,10 @@ residual to 0. The application warns about it in MVC with the options on, and
 only there.
 
 The public flat-sky CLEAN model of each source (a box around it) must hold
-the true flux within
-5 percent (measured: within 2.2 percent), the Stokes I residual must stay
-below 3 percent of the point source's apparent flux (measured: at most
-1.4 percent), and the cycle controller must have booked every model update.
+the true flux within 5 percent (largest measured error: 3.34 percent).
+The apparent Stokes I residual must stay below 3 percent of the point
+source's apparent flux (largest measured ratio: 1.45 percent), and the
+cycle controller must have booked every model update.
 A second test gives the application an explicit ``clean_mask`` around the
 point source only.
 """
@@ -299,14 +299,15 @@ def test_continuum_asp_with_an_explicit_clean_mask(
 ):
     """An explicit ``clean_mask`` (a ``.npy`` file) of 17 x 17 pixels around
     the point source only: Asp cleans the point source and leaves the Gaussian
-    in the residual. The model of the point source holds its apparent flux
-    within 8 percent (measured: within 5.1 percent), the model of the Gaussian
-    less than 3 percent of its own (measured: at most 1.3 percent; the wings
-    of Asp components reach past the mask), the residual in the mask stays
-    below 3 percent of the point source's apparent flux (measured: at most
-    1.9 percent) and the Gaussian's residual peak is more than 10 times the
-    largest residual in the mask (measured: at least 14 times). With the Asp
-    options on, the noise of the significance test per scale is measured on
+    in the residual. The flat-sky model holds the point source's intrinsic
+    flux within 8 percent (largest measured error: 4.39 percent), and
+    contains less than 3 percent of the Gaussian's intrinsic flux (measured:
+    zero; Asp components can extend past the mask). The apparent residual
+    in the mask stays below 3 percent of the point source's apparent flux
+    (largest measured ratio: 0.79 percent). The Gaussian's residual peak is
+    more than 10 times the largest residual in the mask (smallest measured
+    ratio: 17.45). With the Asp options on, the noise of the significance
+    test per scale is measured on
     the pixels outside the mask (in MVC these include the pixels outside the
     primary-beam support, where the residual is 0), and the application logs
     no warning about it."""

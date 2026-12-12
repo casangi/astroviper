@@ -5,10 +5,11 @@
 With ``auto_mask_params={}`` the cube and the continuum applications must find
 both sources in Stokes I by themselves, and nothing in Stokes V, where the mask
 stays empty and the plane stops with a zero mask. The mask must hold the peak
-of each source and stay below 8 percent of the image (measured: at most 5.8),
-and the public flat-sky model of each source must hold its intrinsic flux within 5 percent
-(measured: within 2.9 percent). Hogbom may not put a component outside the mask,
-and the mask holds no pixel outside ``primary_beam_limit``.
+of each source and stay below 8 percent of the image (largest measured area:
+5.69 percent). The public flat-sky model of each source must hold its
+intrinsic flux within 5 percent (largest measured error: 2.20 percent).
+Hogbom may not put a component outside the mask, and the mask holds no pixel
+outside ``primary_beam_limit``.
 The arguments that exclude each other are refused before anything is written.
 """
 
