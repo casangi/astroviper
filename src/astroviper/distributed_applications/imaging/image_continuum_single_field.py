@@ -3222,7 +3222,6 @@ def image_continuum_single_field(
     import numpy as np
     import toolviper.utils.logger as logger
     from graphviper.graph_tools.coordinate_utils import get_disk_chunk_sizes
-    from xradio.image import write_image
     from xradio.measurement_set import open_processing_set
 
     from astroviper.distributed_applications.imaging.driver_steps import (
@@ -3234,9 +3233,6 @@ def image_continuum_single_field(
         select_correlations,
     )
     from astroviper.processing_functions.imaging.utils import (
-        CONTINUUM_IMAGING_TIMING_PHASES,
-        CONTINUUM_MODEL_UPDATE_TIMING_PHASES,
-        IMAGING_TIMING_TOTAL_KEY,
         make_cycle_control_state_from_params,
     )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
@@ -3247,7 +3243,6 @@ def image_continuum_single_field(
     from astroviper.utils.data_partitioning import get_compute_resources
     from astroviper.utils.io import write_zarr_image_store
     from astroviper.utils.measurement_set_v2 import is_measurement_set_v2
-    from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
     if compressor is None:
         compressor = BloscCodec(cname="lz4", clevel=5)
@@ -3269,32 +3264,13 @@ def image_continuum_single_field(
         imaging_weights_params, mode=CONTINUUM_SINGLE_FIELD
     )
 
-    # When restoring, ensure the derived spectral products are written without
-    # retaining the intermediate apparent restored Taylor image.
-    if restore:
-        n_taylor_terms = image_params["n_taylor_terms"]
-        spectral_products = ("alpha", "alpha_error") if n_taylor_terms >= 2 else ()
-        if n_taylor_terms >= 3:
-            spectral_products += ("beta",)
-        image_data_variables_keep = list(image_data_variables_keep) + [
-            product
-            for product in spectral_products
-            if product not in image_data_variables_keep
-        ]
-    if restore:
-        restored_products = {
-            "apparent": ("sky_restored_flat_noise",),
-            "primary_beam_corrected": ("sky_restored_flat_sky",),
-            "both": ("sky_restored_flat_noise", "sky_restored_flat_sky"),
-        }[restoration_output]
-        # A restore records the beam it applied, a restore to a target beside
-        # the PSF beam.
-        restored_products += ("beam_fit_params_sky_restored",)
-        if restoring_beam is not None:
-            restored_products += ("beam_fit_params_point_spread_function",)
-        image_data_variables_keep = list(image_data_variables_keep) + [
-            key for key in restored_products if key not in image_data_variables_keep
-        ]
+    image_data_variables_keep = _kept_continuum_image_variables(
+        image_data_variables_keep,
+        image_params,
+        restore,
+        restoration_output,
+        restoring_beam,
+    )
 
     # Every driver step is timed into ``timing_distributed_application``; the
     # individual per-step timing log messages are replaced by the formatted
@@ -3542,21 +3518,7 @@ def image_continuum_single_field(
             time.time() - start
         )
 
-    # Imaging weights already registered in the data group (kept or left
-    # behind by an earlier run, or written by another tool) are not used.
-    registered_weight_names = set()
-    for ms_xdt in ps_xdt.values():
-        data_group = ms_xdt.ds.attrs["data_groups"].get(
-            processing_set_data_group_name, {}
-        )
-        if "weight_imaging" in data_group:
-            registered_weight_names.add(data_group["weight_imaging"])
-    if registered_weight_names:
-        logger.warning(
-            f"Data group {processing_set_data_group_name!r} registers the imaging "
-            f"weights {sorted(registered_weight_names)}. They are not used: this "
-            "run calculates its own imaging weights from imaging_weights_params."
-        )
+    _warn_on_registered_imaging_weights(ps_xdt, processing_set_data_group_name)
 
     weight_cache_is_active = False
     if weight_memory_mode == "in_place":
@@ -4008,61 +3970,24 @@ def image_continuum_single_field(
                 )
                 break
 
-        if not restore and restoration_xds is None:
-            # MFS without restoration has no remaining image-domain science.
-            # Install the accumulated model locally and avoid transferring the
-            # complete image and model through an otherwise one-node graph.
-            from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-                install_continuum_model,
-            )
-
-            start = time.time()
-            final_return_dict["image"] = install_continuum_model(
-                final_return_dict["image"], model_xds
-            )
-            final_return_dict["model_xds"] = model_xds
-            final_return_dict["timing_restore"] = None
-            timing_distributed_application["T_install_final_model"] = (
-                time.time() - start
-            )
-        else:
-            # Restoration and final-only PB products run in one distributed node.
-            # Send only the image/model/static state this node actually uses.
-            final_payload = {"image": final_return_dict["image"]}
-            final_params = {
-                "prepared_continuum_image": True,
-                # A prepared final image already contains PSF/beam-fit products.
-                # Only the correlation-basis common PB is needed to label the MVC
-                # diagnostic; do not send its large G/C preconditioner cache again.
-                "static_xds": static_xds[["PRIMARY_BEAM"]],
-                "restoration_xds": restoration_xds,
-                "model_xds": model_xds,
-                "image_params": image_params,
-                "continuum_mode": continuum_mode,
-                "deconvolver": deconvolver,
-                "restore": restore,
-                "restoration_output": restoration_output,
-                "restoring_beam": input_params["restoring_beam"],
-                "primary_beam_limit": primary_beam_limit,
-                "processing_function_threads": processing_function_threads,
-                "fft_backend": fft_backend,
-                "kernels": kernels,
-            }
-            finalized, final_timings = compute_continuum_finalization_graph(
-                final_payload, final_params
-            )
-            final_return_dict.update(finalized)
-            _accumulate_graph_timings(timing_distributed_application, final_timings)
-            record = _graph_timing_record(
-                "restoration" if restore else "finalization",
-                {"timing_finalization": finalized["timing_finalization"]},
-                final_timings,
-                stage_kind="final",
-                includes_restoration=restore,
-                timing_key="timing_finalization",
-            )
-            if record is not None:
-                timing_graphs.append(record)
+        _finalize_continuum_image(
+            final_return_dict,
+            model_xds,
+            static_xds,
+            restoration_xds,
+            image_params,
+            continuum_mode,
+            deconvolver,
+            restore,
+            restoration_output,
+            input_params["restoring_beam"],
+            primary_beam_limit,
+            processing_function_threads,
+            fft_backend,
+            timing_distributed_application,
+            timing_graphs,
+            kernels=kernels,
+        )
 
         # =============================================================
         # Assemble the final application result
@@ -4112,44 +4037,20 @@ def image_continuum_single_field(
             remove_cache_group(image_store, "mvc_visibility_grid")
         if continuum_mode == "mfs" and visibility_memory_mode == "in_place":
             remove_cache_group(image_store, "mfs_visibility_grid")
-        if output_image_format == "fits":
-            import shutil
-
-            # The working Zarr store (and its caches) is replaced by the FITS
-            # files of the finished image.
-            output_image = output_image.load()
-            shutil.rmtree(image_store)
-            if os.path.lexists(fits_store):
-                shutil.rmtree(fits_store)
-            _write_continuum_fits(
-                fits_store,
-                output_image,
-                image_data_variables_keep,
-                not single_precision_image,
-                next(iter(ps_xdt.values()))
-                .ds.attrs.get("observation_info", {})
-                .get("telescope_name")
-                or "UNKNOWN",
-                img_xds.frequency.attrs,
-                restoring_beam=input_params["restoring_beam"],
-            )
-            timing_distributed_application["T_write_final_image"] = time.time() - start
-        else:
-            write_image(
-                output_image,
-                imagename=image_store,
-                out_format="zarr",
-                overwrite=True,
-                compressor=compressor,
-            )
-            timing_distributed_application["T_write_final_image"] = time.time() - start
-
-            # Consolidate metadata
-            start = time.time()
-            zarr.consolidate_metadata(image_store)
-            timing_distributed_application["T_consolidate_metadata"] = (
-                time.time() - start
-            )
+        _write_continuum_image(
+            output_image,
+            image_store,
+            fits_store,
+            output_image_format,
+            image_data_variables_keep,
+            single_precision_image,
+            ps_xdt,
+            img_xds,
+            input_params["restoring_beam"],
+            compressor,
+            start,
+            timing_distributed_application,
+        )
     finally:
         if weight_memory_mode == "in_place" and os.path.isdir(
             os.path.join(image_store, _CONTINUUM_WEIGHT_CACHE_GROUP)
@@ -4174,6 +4075,325 @@ def image_continuum_single_field(
         DISTRIBUTED_APPLICATION_TIMING_PHASES,
         DISTRIBUTED_APPLICATION_TIMING_TOTAL_KEY,
     )
+
+    _log_continuum_task_timing(timing_graphs, return_dict)
+
+    return return_dict
+
+
+def _kept_continuum_image_variables(
+    image_data_variables_keep, image_params, restore, restoration_output, restoring_beam
+):
+    """The image variables the continuum driver keeps: those asked for, and
+    the spectral and restored products of a restore.
+
+    Parameters
+    ----------
+    image_data_variables_keep : list of str
+        The variables asked for; not modified.
+    image_params : dict
+        The image parameters; ``n_taylor_terms`` is read only with a restore.
+    restore : bool
+        Whether the run restores.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images of a restore.
+    restoring_beam : list of float or None
+        The restoring beam of a restore.
+
+    Returns
+    -------
+    list of str
+        ``image_data_variables_keep`` itself without a restore; with a restore,
+        a new list of its variables followed by the added ones.
+    """
+    # When restoring, ensure the derived spectral products are written without
+    # retaining the intermediate apparent restored Taylor image.
+    if restore:
+        n_taylor_terms = image_params["n_taylor_terms"]
+        spectral_products = ("alpha", "alpha_error") if n_taylor_terms >= 2 else ()
+        if n_taylor_terms >= 3:
+            spectral_products += ("beta",)
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            product
+            for product in spectral_products
+            if product not in image_data_variables_keep
+        ]
+    if restore:
+        restored_products = {
+            "apparent": ("sky_restored_flat_noise",),
+            "primary_beam_corrected": ("sky_restored_flat_sky",),
+            "both": ("sky_restored_flat_noise", "sky_restored_flat_sky"),
+        }[restoration_output]
+        # A restore records the beam it applied, a restore to a target beside
+        # the PSF beam.
+        restored_products += ("beam_fit_params_sky_restored",)
+        if restoring_beam is not None:
+            restored_products += ("beam_fit_params_point_spread_function",)
+        image_data_variables_keep = list(image_data_variables_keep) + [
+            key for key in restored_products if key not in image_data_variables_keep
+        ]
+    return image_data_variables_keep
+
+
+def _warn_on_registered_imaging_weights(ps_xdt, processing_set_data_group_name):
+    """Warn when the data group of a measurement set registers imaging
+    weights, which the run does not use.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        The processing set.
+    processing_set_data_group_name : str
+        The data group of the measurement sets that the run images.
+    """
+    import toolviper.utils.logger as logger
+
+    # Imaging weights already registered in the data group (kept or left
+    # behind by an earlier run, or written by another tool) are not used.
+    registered_weight_names = set()
+    for ms_xdt in ps_xdt.values():
+        data_group = ms_xdt.ds.attrs["data_groups"].get(
+            processing_set_data_group_name, {}
+        )
+        if "weight_imaging" in data_group:
+            registered_weight_names.add(data_group["weight_imaging"])
+    if registered_weight_names:
+        logger.warning(
+            f"Data group {processing_set_data_group_name!r} registers the imaging "
+            f"weights {sorted(registered_weight_names)}. They are not used: this "
+            "run calculates its own imaging weights from imaging_weights_params."
+        )
+
+
+def _finalize_continuum_image(
+    final_return_dict,
+    model_xds,
+    static_xds,
+    restoration_xds,
+    image_params,
+    continuum_mode,
+    deconvolver,
+    restore,
+    restoration_output,
+    restoring_beam,
+    primary_beam_limit,
+    processing_function_threads,
+    fft_backend,
+    timing,
+    timing_graphs,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Finalize the image of the final residual graph: without a restore and
+    without restoration state, install the accumulated model into it;
+    otherwise run the finalization graph, which also restores it with a
+    restore.
+
+    ``final_return_dict``, ``timing`` and ``timing_graphs`` are updated in
+    place.
+
+    Parameters
+    ----------
+    final_return_dict : dict
+        The result of the final residual graph; its ``image`` is finalized.
+    model_xds : xarray.Dataset
+        The accumulated model.
+    static_xds : xarray.Dataset
+        The static products of the first imaging cycle.
+    restoration_xds : xarray.Dataset or None
+        The restoration state of the first imaging cycle.
+    image_params : dict
+        The resolved image parameters.
+    continuum_mode : {"mfs", "mvc"}
+        The continuum imaging mode.
+    deconvolver : str
+        The deconvolver.
+    restore : bool
+        Whether the run restores.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images of a restore.
+    restoring_beam : list of float or None
+        The restoring beam, as the node tasks take it.
+    primary_beam_limit : float
+        The primary-beam cutoff.
+    processing_function_threads : int
+        The threads of the processing functions.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        The FFT library.
+    timing : dict
+        The driver's timing: ``T_install_final_model``, or the finalization
+        graph's timing added.
+    timing_graphs : list of dict
+        The timing records of the graphs; the finalization graph's is appended.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+    """
+    import time
+
+    if not restore and restoration_xds is None:
+        # MFS without restoration has no remaining image-domain science.
+        # Install the accumulated model locally and avoid transferring the
+        # complete image and model through an otherwise one-node graph.
+        from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+            install_continuum_model,
+        )
+
+        start = time.time()
+        final_return_dict["image"] = install_continuum_model(
+            final_return_dict["image"], model_xds
+        )
+        final_return_dict["model_xds"] = model_xds
+        final_return_dict["timing_restore"] = None
+        timing["T_install_final_model"] = time.time() - start
+    else:
+        # Restoration and final-only PB products run in one distributed node.
+        # Send only the image/model/static state this node actually uses.
+        final_payload = {"image": final_return_dict["image"]}
+        final_params = {
+            "prepared_continuum_image": True,
+            # A prepared final image already contains PSF/beam-fit products.
+            # Only the correlation-basis common PB is needed to label the MVC
+            # diagnostic; do not send its large G/C preconditioner cache again.
+            "static_xds": static_xds[["PRIMARY_BEAM"]],
+            "restoration_xds": restoration_xds,
+            "model_xds": model_xds,
+            "image_params": image_params,
+            "continuum_mode": continuum_mode,
+            "deconvolver": deconvolver,
+            "restore": restore,
+            "restoration_output": restoration_output,
+            "restoring_beam": restoring_beam,
+            "primary_beam_limit": primary_beam_limit,
+            "processing_function_threads": processing_function_threads,
+            "fft_backend": fft_backend,
+            "kernels": kernels,
+        }
+        finalized, final_timings = compute_continuum_finalization_graph(
+            final_payload, final_params
+        )
+        final_return_dict.update(finalized)
+        _accumulate_graph_timings(timing, final_timings)
+        record = _graph_timing_record(
+            "restoration" if restore else "finalization",
+            {"timing_finalization": finalized["timing_finalization"]},
+            final_timings,
+            stage_kind="final",
+            includes_restoration=restore,
+            timing_key="timing_finalization",
+        )
+        if record is not None:
+            timing_graphs.append(record)
+
+
+def _write_continuum_image(
+    output_image,
+    image_store,
+    fits_store,
+    output_image_format,
+    image_data_variables_keep,
+    single_precision_image,
+    ps_xdt,
+    img_xds,
+    restoring_beam,
+    compressor,
+    start,
+    timing,
+):
+    """Write the final continuum image: its FITS files in place of the working
+    Zarr store, or the Zarr store with its metadata consolidated.
+
+    Parameters
+    ----------
+    output_image : xarray.Dataset
+        The image to write.
+    image_store : str
+        The working Zarr store.
+    fits_store : str
+        The directory of the FITS files.
+    output_image_format : {"zarr", "fits"}
+        The format of the output image.
+    image_data_variables_keep : list of str
+        The kept image variables.
+    single_precision_image : bool
+        Whether the image is written in single precision.
+    ps_xdt : xarray.DataTree
+        The processing set; the FITS files name the telescope of its first
+        measurement set.
+    img_xds : xarray.Dataset
+        The empty image dataset; the FITS files take its frequency attributes.
+    restoring_beam : list of float or None
+        The restoring beam, as the node tasks take it.
+    compressor : object
+        The compressor of the Zarr store.
+    start : float
+        The ``time.time()`` at which ``T_write_final_image`` starts.
+    timing : dict
+        The driver's timing: ``T_write_final_image`` set, and for a Zarr store
+        ``T_consolidate_metadata``.
+    """
+    import time
+
+    from xradio.image import write_image
+
+    if output_image_format == "fits":
+        import shutil
+
+        # The working Zarr store (and its caches) is replaced by the FITS
+        # files of the finished image.
+        output_image = output_image.load()
+        shutil.rmtree(image_store)
+        if os.path.lexists(fits_store):
+            shutil.rmtree(fits_store)
+        _write_continuum_fits(
+            fits_store,
+            output_image,
+            image_data_variables_keep,
+            not single_precision_image,
+            next(iter(ps_xdt.values()))
+            .ds.attrs.get("observation_info", {})
+            .get("telescope_name")
+            or "UNKNOWN",
+            img_xds.frequency.attrs,
+            restoring_beam=restoring_beam,
+        )
+        timing["T_write_final_image"] = time.time() - start
+    else:
+        write_image(
+            output_image,
+            imagename=image_store,
+            out_format="zarr",
+            overwrite=True,
+            compressor=compressor,
+        )
+        timing["T_write_final_image"] = time.time() - start
+
+        # Consolidate metadata
+        start = time.time()
+        zarr.consolidate_metadata(image_store)
+        timing["T_consolidate_metadata"] = time.time() - start
+
+
+def _log_continuum_task_timing(timing_graphs, return_dict):
+    """Log the timing of the node tasks of every graph and the summed timing of
+    the model updates.
+
+    Parameters
+    ----------
+    timing_graphs : list of dict
+        The timing records of the graphs.
+    return_dict : dict
+        The driver's result; its ``timing_node_tasks`` are logged when no
+        record holds node-task timing.
+    """
+    import toolviper.utils.logger as logger
+
+    from astroviper.processing_functions.imaging.utils import (
+        CONTINUUM_IMAGING_TIMING_PHASES,
+        CONTINUUM_MODEL_UPDATE_TIMING_PHASES,
+        IMAGING_TIMING_TOTAL_KEY,
+    )
+    from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
     # Summarize every map task from every graph, not just the final residual
     # graph retained under the historical ``timing_node_tasks`` return key.
@@ -4206,5 +4426,3 @@ def image_continuum_single_field(
                 title="AstroVIPER continuum model-update timing (all cycles, seconds)",
             )
         )
-
-    return return_dict

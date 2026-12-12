@@ -79,6 +79,10 @@ CHAIN = {
     ): _dict("cycle_input_params", "append_input_params"),
     (
         f"{DA}/imaging/image_continuum_single_field.py",
+        "_finalize_continuum_image",
+    ): KEYWORD,
+    (
+        f"{DA}/imaging/image_continuum_single_field.py",
         "compute_continuum_finalization_graph",
     ): _dict("input_params"),
     (
