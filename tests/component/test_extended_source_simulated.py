@@ -406,9 +406,11 @@ def run_image(
         "image_data_variables_keep": [
             "sky_model",
             "sky_residual",
+            "primary_beam",
             "point_spread_function",
             "beam_fit_params_point_spread_function",
-        ],
+        ]
+        + (["sky_restored"] if restore else []),
         "single_precision_image": False,
         "n_mapping_parallelism": {"frequency": 1},
         # one thread: more threads grid in a varying order, and the imagers
@@ -416,13 +418,11 @@ def run_image(
         "processing_function_threads": 1,
         "gridding_kernel_params": kernel,
         "restore": restore,
+        "restoration_output": "apparent",
         "overwrite": True,
     }
     with dask.config.set(scheduler="synchronous"):
         if imager == "cube":
-            arguments["image_data_variables_keep"] += (
-                ["sky_restored"] if restore else []
-            )
             result = image_cube_single_field(
                 image_params=image_params,
                 imaging_weights_params={"weighting": "natural"},
@@ -435,11 +435,7 @@ def run_image(
             )
             stops = result["deconvolution"]
         else:
-            arguments["image_data_variables_keep"] += (
-                ["sky_restored"] if restore else []
-            )
             result = image_continuum_single_field(
-                restoration_output="apparent",
                 image_params={
                     **image_params,
                     "n_taylor_terms": 1,

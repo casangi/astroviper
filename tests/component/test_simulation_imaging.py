@@ -22,6 +22,7 @@ from astroviper.utils.coordinate_transforms import (
     sin_project,
 )
 from astroviper.utils.telescope_layout import read_telescope_layout
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 PHASE_CENTER = SkyCoord(ra="19h59m28.5s", dec="+40d44m01.5s", frame="fk5")
 SOURCE = SkyCoord(ra="19h59m50.51793355s", dec="+40d48m11.3694551s", frame="fk5")
@@ -105,14 +106,19 @@ def image(tmp_path, ps_store, name):
         gridder="anti_alias",
         deconvolver="hogbom_many_threads",
         scan_intents="OBSERVE_TARGET#ON_SOURCE",
-        image_data_variables_keep=["sky_residual", "point_spread_function"],
+        image_data_variables_keep=[
+            "sky_residual",
+            "point_spread_function",
+            "primary_beam",
+        ],
         processing_set_data_group_name="base",
         single_precision_image=False,
         processing_function_threads=1,
         n_mapping_parallelism={"frequency": 2},
         overwrite=True,
     )
-    return load_image(image_store)
+    # Both the simulated dirty peak and the thermal-noise oracle are apparent-sky quantities.
+    return apparent_model_and_residual_for_numerics(load_image(image_store))
 
 
 def test_point_source_lands_on_expected_pixel(tmp_path):

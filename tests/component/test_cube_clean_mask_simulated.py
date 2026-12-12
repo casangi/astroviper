@@ -22,13 +22,13 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.utils.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,
     simulate_input,
     source_boxes,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +85,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
             deconvolver=deconvolver,
             clean_mask=clean_mask,
             instrument_polarization_basis="circular",
-            primary_beam_params={"beam_model": airy_disk_model("vla_nvss")},
+            primary_beam_params={"telescope": "vla"},
             processing_set_data_group_name="base",
             image_data_variables_keep=[
                 "sky_model",
@@ -111,6 +111,7 @@ def test_cube_cleans_only_inside_an_explicit_clean_mask(
     boxes = source_boxes()
 
     assert (image.MASK.values == mask).all()
+    image = apparent_model_and_residual_for_numerics(image)
     for frequency in range(image.sizes["frequency"]):
         model = image.SKY_MODEL.values[0, frequency, 0]  # Stokes I
         residual = image.SKY_RESIDUAL.values[0, frequency, 0]
