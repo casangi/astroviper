@@ -3648,20 +3648,9 @@ def image_continuum_single_field(
             cycle_input_params["weight_cache_is_active"] = weight_cache_is_active
 
             if not is_first_cycle:
-                if model_xds is None:
-                    raise RuntimeError(
-                        "No accumulated continuum model is available for "
-                        f"imaging cycle {n_cycles}."
-                    )
-
-                if continuum_mode == "mfs" and model_uv_xds is None:
-                    raise RuntimeError("No Fourier-domain MFS model is available.")
-
-                if static_xds is None:
-                    raise RuntimeError(
-                        "No static continuum products are available for "
-                        f"imaging cycle {n_cycles}."
-                    )
+                _check_cycle_inputs(
+                    model_xds, model_uv_xds, static_xds, continuum_mode, n_cycles
+                )
 
                 cycle_input_params["model_uv_xds"] = model_uv_xds
 
@@ -3804,25 +3793,13 @@ def image_continuum_single_field(
                 append_input_params=append_input_params,
             )
 
-            # Gather timing information while retaining this graph's task stream.
-            _accumulate_graph_timings(
-                timing_distributed_application,
-                graph_timings,
-            )
-            is_final_graph = bool(cycle_return_dict["residual_converged"])
-            if is_final_graph:
-                graph_stage = "final residual"
-            else:
-                graph_stage = f"imaging cycle {n_cycles} (residual + model update)"
-            record = _graph_timing_record(
-                graph_stage,
+            _record_cycle_graph_timing(
                 cycle_return_dict,
                 graph_timings,
-                stage_kind="final" if is_final_graph else "imaging_cycle",
-                includes_restoration=False,
+                n_cycles,
+                timing_distributed_application,
+                timing_graphs,
             )
-            if record is not None:
-                timing_graphs.append(record)
 
             # Get current status for bookkeeping
             last_cycle_return_dict = cycle_return_dict
@@ -3874,35 +3851,14 @@ def image_continuum_single_field(
                             f"received={sorted(actual_task_ids)}."
                         )
 
-            if "model_xds" not in cycle_return_dict:
-                raise KeyError(
-                    "The continuum append node did not return accumulated "
-                    "'model_xds' state."
-                )
-            if "model_uv_xds" not in cycle_return_dict:
-                raise KeyError(
-                    "The continuum append node did not return 'model_uv_xds' state."
-                )
-
-            model_xds = cycle_return_dict["model_xds"]
-            model_uv_xds = cycle_return_dict["model_uv_xds"]
-            if cycle_acceleration == "nesterov_momentum":
-                _warn_on_disabled_momentum(
+            model_xds, model_uv_xds, cycle_acceleration_state_xds = (
+                _check_appended_model_state(
+                    cycle_return_dict,
+                    cycle_acceleration,
                     cycle_acceleration_state_xds,
-                    cycle_return_dict.get("cycle_acceleration_state_xds"),
+                    continuum_mode,
                 )
-            cycle_acceleration_state_xds = cycle_return_dict.get(
-                "cycle_acceleration_state_xds"
             )
-
-            if continuum_mode == "mfs" and model_uv_xds is None:
-                raise RuntimeError(
-                    "The MFS append node did not prepare the Fourier-domain model."
-                )
-            if continuum_mode == "mvc" and model_uv_xds is not None:
-                raise RuntimeError(
-                    "The MVC append node returned unexpected MFS UV state."
-                )
 
             # Locally calculated weights either return to the driver or become
             # visible through the Processing Set after the first graph completes.
@@ -4163,6 +4119,145 @@ def _warn_on_registered_imaging_weights(ps_xdt, processing_set_data_group_name):
             f"weights {sorted(registered_weight_names)}. They are not used: this "
             "run calculates its own imaging weights from imaging_weights_params."
         )
+
+
+def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, continuum_mode, n_cycles):
+    """Refuse an imaging cycle after the first when the state that the earlier
+    cycles returned is missing.
+
+    Parameters
+    ----------
+    model_xds : xarray.Dataset or None
+        The accumulated model.
+    model_uv_xds : xarray.Dataset or None
+        The Fourier-domain model, which MFS needs.
+    static_xds : xarray.Dataset or None
+        The static products of the first imaging cycle.
+    continuum_mode : {"mfs", "mvc"}
+        The continuum imaging mode.
+    n_cycles : int
+        The number of the imaging cycle.
+
+    Raises
+    ------
+    RuntimeError
+        When the accumulated model, the Fourier-domain model of MFS or the
+        static products are missing.
+    """
+    if model_xds is None:
+        raise RuntimeError(
+            f"No accumulated continuum model is available for imaging cycle {n_cycles}."
+        )
+
+    if continuum_mode == "mfs" and model_uv_xds is None:
+        raise RuntimeError("No Fourier-domain MFS model is available.")
+
+    if static_xds is None:
+        raise RuntimeError(
+            f"No static continuum products are available for imaging cycle {n_cycles}."
+        )
+
+
+def _record_cycle_graph_timing(
+    cycle_return_dict, graph_timings, n_cycles, timing, timing_graphs
+):
+    """Add the timing of an imaging cycle's graph to the driver's timing and
+    append the graph's timing record.
+
+    ``timing`` and ``timing_graphs`` are updated in place.
+
+    Parameters
+    ----------
+    cycle_return_dict : dict
+        The result of the graph; ``residual_converged`` marks the final
+        residual graph.
+    graph_timings : dict
+        The timing of the graph.
+    n_cycles : int
+        The number of the imaging cycle.
+    timing : dict
+        The driver's timing; the graph's timing is added.
+    timing_graphs : list of dict
+        The timing records of the graphs; the graph's record is appended.
+    """
+    # Gather timing information while retaining this graph's task stream.
+    _accumulate_graph_timings(
+        timing,
+        graph_timings,
+    )
+    is_final_graph = bool(cycle_return_dict["residual_converged"])
+    if is_final_graph:
+        graph_stage = "final residual"
+    else:
+        graph_stage = f"imaging cycle {n_cycles} (residual + model update)"
+    record = _graph_timing_record(
+        graph_stage,
+        cycle_return_dict,
+        graph_timings,
+        stage_kind="final" if is_final_graph else "imaging_cycle",
+        includes_restoration=False,
+    )
+    if record is not None:
+        timing_graphs.append(record)
+
+
+def _check_appended_model_state(
+    cycle_return_dict, cycle_acceleration, cycle_acceleration_state_xds, continuum_mode
+):
+    """Check the model state that the append node of an imaging cycle
+    returned; with Nesterov momentum, warn when momentum switched off on
+    further planes.
+
+    Parameters
+    ----------
+    cycle_return_dict : dict
+        The result of the imaging cycle's graph.
+    cycle_acceleration : {"none", "conjugate_gradient", "nesterov_momentum"}
+        The cycle acceleration.
+    cycle_acceleration_state_xds : xarray.Dataset or None
+        The cycle-acceleration state of the previous imaging cycle.
+    continuum_mode : {"mfs", "mvc"}
+        The continuum imaging mode.
+
+    Returns
+    -------
+    model_xds : xarray.Dataset or None
+        The accumulated model.
+    model_uv_xds : xarray.Dataset or None
+        The Fourier-domain model of MFS.
+    cycle_acceleration_state_xds : xarray.Dataset or None
+        The cycle-acceleration state of this imaging cycle.
+
+    Raises
+    ------
+    KeyError
+        When the result holds no ``model_xds`` or no ``model_uv_xds``.
+    RuntimeError
+        When MFS returns no Fourier-domain model, or MVC returns one.
+    """
+    if "model_xds" not in cycle_return_dict:
+        raise KeyError(
+            "The continuum append node did not return accumulated 'model_xds' state."
+        )
+    if "model_uv_xds" not in cycle_return_dict:
+        raise KeyError("The continuum append node did not return 'model_uv_xds' state.")
+
+    model_xds = cycle_return_dict["model_xds"]
+    model_uv_xds = cycle_return_dict["model_uv_xds"]
+    if cycle_acceleration == "nesterov_momentum":
+        _warn_on_disabled_momentum(
+            cycle_acceleration_state_xds,
+            cycle_return_dict.get("cycle_acceleration_state_xds"),
+        )
+    cycle_acceleration_state_xds = cycle_return_dict.get("cycle_acceleration_state_xds")
+
+    if continuum_mode == "mfs" and model_uv_xds is None:
+        raise RuntimeError(
+            "The MFS append node did not prepare the Fourier-domain model."
+        )
+    if continuum_mode == "mvc" and model_uv_xds is not None:
+        raise RuntimeError("The MVC append node returned unexpected MFS UV state.")
+    return model_xds, model_uv_xds, cycle_acceleration_state_xds
 
 
 def _finalize_continuum_image(
