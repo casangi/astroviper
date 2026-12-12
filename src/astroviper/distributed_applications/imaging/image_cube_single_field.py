@@ -1188,8 +1188,6 @@ def image_cube_single_field(
 
     timing_distributed_application["T_create_empty_data_variables"] = 0.0
 
-    zarr_meta = {}
-
     input_params = {}
     # Cube nodes obtain their frequency slice and precomputed
     # channel boundaries in task_coords, not the full axis in each payload.
@@ -1202,21 +1200,12 @@ def image_cube_single_field(
     # reference keeps its velocities equal to the image store's.
     input_params["image_frequency_attrs"] = dict(img_xds.frequency.attrs)
     input_params["imaging_weights_params"] = imaging_weights_params
-    input_params["zarr_meta"] = zarr_meta
-    input_params["to_disk"] = True
-    input_params["polarization"] = img_xds.polarization.data
-    input_params["time"] = [0]
-    input_params["compressor"] = compressor
     input_params["image_store"] = image_store
     input_params["input_data_store"] = ps_store
     input_params["input_checked"] = True
     input_params["processing_set_data_group_name"] = processing_set_data_group_name
     input_params["image_data_variables_keep"] = image_data_variables_keep
     input_params["memory_mode"] = memory_mode
-    input_params["cache_directory"] = cache_directory
-    input_params["write_visibility_model_to_ps"] = write_visibility_model_to_ps
-    input_params["write_imaging_weights_to_ps"] = write_imaging_weights_to_ps
-    input_params["clear_cache"] = clear_cache
     input_params["processing_function_threads"] = processing_function_threads
     input_params["cycle_control_params"] = cycle_control_params
     input_params["gridder"] = gridder

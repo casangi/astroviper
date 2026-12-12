@@ -3484,16 +3484,9 @@ def image_continuum_single_field(
     compute_resources = get_compute_resources("dask", processing_function_threads)
     timing_distributed_application["T_get_compute_resources"] = time.time() - start
 
-    zarr_meta = {}
-
     input_params = {}
     input_params["image_params"] = image_params
     input_params["imaging_weights_params"] = imaging_weights_params
-    input_params["zarr_meta"] = zarr_meta
-    input_params["to_disk"] = True
-    input_params["polarization"] = img_xds.polarization.data
-    input_params["time"] = [0]
-    input_params["compressor"] = compressor
     input_params["image_store"] = image_store
     input_params["input_data_store"] = ps_store
     input_params["input_checked"] = True
@@ -3505,10 +3498,6 @@ def image_continuum_single_field(
     input_params["wideband_primary_beam_memory_mode"] = (
         wideband_primary_beam_memory_mode
     )
-    input_params["cache_directory"] = cache_directory
-    input_params["write_visibility_model_to_ps"] = write_visibility_model_to_ps
-    input_params["write_imaging_weights_to_ps"] = write_imaging_weights_to_ps
-    input_params["clear_cache"] = clear_cache
     input_params["processing_function_threads"] = processing_function_threads
     input_params["cycle_control_params"] = cycle_control_params
     input_params["gridder"] = gridder
