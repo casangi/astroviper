@@ -153,9 +153,9 @@ def write_measurement_set_v2(ps_store, ms_path, ms_name=None, overwrite=False):
     if ms_name is None:
         ms_name = next(iter(ps_xdt.children))
     ms_tree = ps_xdt[ms_name]
-    ms_xds = ms_tree.ds
-    antenna_xds = ms_tree["antenna_xds"].ds
-    field_xds = ms_tree["field_and_source_base_xds"].ds
+    ms_xds = ms_tree.dataset
+    antenna_xds = ms_tree["antenna_xds"].dataset
+    field_xds = ms_tree["field_and_source_base_xds"].dataset
 
     n_time = ms_xds.sizes["time"]
     n_baseline = ms_xds.sizes["baseline_id"]

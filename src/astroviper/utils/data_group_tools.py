@@ -71,7 +71,7 @@ def create_ps_xdt_data_groups_in_and_out(
     for ms_xdt in ps_xdt.values():
         # Validate and resolve data groups for each individual measurement set.
         data_group_in, data_group_out = create_data_groups_in_and_out(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_in_name=data_group_in_name,
             data_group_out_name=data_group_out_name,
             data_group_out_modified=data_group_out_modified,
@@ -248,7 +248,7 @@ def modify_data_groups_ps_xdt(
     """
     for _, ms_xdt in ps_xdt.items():
         modify_data_groups_xds(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_out_name=data_group_out_name,
             data_group_out=data_group_out,
             description=description,

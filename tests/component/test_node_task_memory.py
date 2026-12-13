@@ -1005,9 +1005,9 @@ def visibility_bytes(ps_store):
 
     ps_xdt = open_processing_set(ps_store)
     n_bytes = sum(
-        int(np.prod(ms.ds["VISIBILITY"].shape))
-        * ms.ds["VISIBILITY"].dtype.itemsize
-        // ms.ds.sizes["frequency"]
+        int(np.prod(ms.dataset["VISIBILITY"].shape))
+        * ms.dataset["VISIBILITY"].dtype.itemsize
+        // ms.dataset.sizes["frequency"]
         for ms in ps_xdt.values()
     )
     release_data_tree(ps_xdt)

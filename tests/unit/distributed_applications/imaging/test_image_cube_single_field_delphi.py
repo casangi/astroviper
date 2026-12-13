@@ -730,7 +730,7 @@ def _metadata_processing_set(
     """The parts of a processing set that _processing_set_metadata reads."""
     measurement_sets = {
         f"ms_{i}": types.SimpleNamespace(
-            ds=xr.Dataset(
+            dataset=xr.Dataset(
                 coords={"polarization": list(labels)},
                 attrs={"observation_info": observation_info or {}},
             )

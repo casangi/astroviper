@@ -693,7 +693,7 @@ def test_one_and_three_threads_give_the_same_results(
         assert sorted(sets[0]) == sorted(sets[1])
         for name in sets[0]:
             for variable in ("VISIBILITY", "UVW", "WEIGHT", "FLAG"):
-                values = [ps[name].ds[variable].values for ps in sets]
+                values = [ps[name].dataset[variable].values for ps in sets]
                 assert _same(*values), f"{name} {variable}"
         return
     with xr.open_zarr(one_output) as a, xr.open_zarr(three["output"]) as b:

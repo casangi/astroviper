@@ -169,6 +169,7 @@ def image_cube_single_field(
     monitor_resources_seconds: float | None = None,
     msv2_open_options: dict[str, Any] | None = None,
     report: str | None = None,
+    report_known_sky_image: str | None = None,
     find_continuum_first_round: bool = False,
     parameters_file: str | None = None,
     *,
@@ -866,6 +867,14 @@ def image_cube_single_field(
         the kernels that ran: for them a ``kernels`` selection without a
         ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
         results do not change). ``None`` (default): no report.
+    report_known_sky_image : str, optional
+        With ``report``: a Zarr image store whose ``SKY`` variable is the
+        known sky in Jy/pixel on the image grid, such as the sky a simulation
+        predicted the visibilities from. The report's maximum over frequency
+        then also compares the images with it (see the ``known_sky_image``
+        parameter of
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_report.image_cube_single_field_report`).
+        ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Also make findContinuum's first round of the Stokes I cube as each
         chunk is written, into a store next to the image store
@@ -1246,7 +1255,7 @@ def image_cube_single_field(
     # Measurement Set v2 carry each MSv4's own data group instead.)
     if io_engine == "chunk" and not input_is_msv2:
         first_ms = next(iter(ps_xdt.values()))
-        input_params["data_group"] = first_ms.ds.attrs["data_groups"][
+        input_params["data_group"] = first_ms.dataset.attrs["data_groups"][
             processing_set_data_group_name
         ]
 
@@ -1569,6 +1578,7 @@ def image_cube_single_field(
             parameter_defaults=parameter_defaults,
             kernel_selection=kernel_selection,
             kernels=kernels,
+            known_sky_image=report_known_sky_image,
         )
     return imaging_dict
 
@@ -1690,7 +1700,8 @@ def _create_empty_fits_images(
 
     first_ms = next(iter(ps_xdt.values()))
     telescope_name = (
-        first_ms.ds.attrs.get("observation_info", {}).get("telescope_name") or "UNKNOWN"
+        first_ms.dataset.attrs.get("observation_info", {}).get("telescope_name")
+        or "UNKNOWN"
     )
     create_empty_fits_images(
         image_store,

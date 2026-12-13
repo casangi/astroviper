@@ -94,7 +94,7 @@ def test_gaussian_disk_is_simulated_and_recovered(tmp_path):
 
     # Visibilities: the analytic ring responses (with the w term) plus the star.
     ps_xdt = open_processing_set(ps_store)
-    ms_xds = ps_xdt[result["ms_name"]].ds
+    ms_xds = ps_xdt[result["ms_name"]].dataset
     uvw = ms_xds.UVW.values
     u, v, w = (
         uvw[:, :, i, None] * ms_xds.frequency.values / 299792458.0 for i in range(3)

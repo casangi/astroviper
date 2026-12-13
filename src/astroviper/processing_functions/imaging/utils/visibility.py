@@ -23,7 +23,7 @@ def drop_auto_correlations(ms_xdt):
     Parameters
     ----------
     ms_xdt : xarray.DataTree
-        Measurement-set node whose ``.ds`` is filtered in place.
+        Measurement-set node whose ``.dataset`` is filtered in place.
     """
     import numpy as np
 
@@ -31,9 +31,9 @@ def drop_auto_correlations(ms_xdt):
     mask = ms_xdt["baseline_antenna1_name"] != ms_xdt["baseline_antenna2_name"]
     if bool(mask.values.all()):
         return  # nothing to drop (already masked, or no auto-correlations)
-    masked_ds = ms_xdt.ds.where(mask, drop=True)
+    masked_ds = ms_xdt.dataset.where(mask, drop=True)
     for var_name, var in masked_ds.data_vars.items():
         data = var.data
         if isinstance(data, np.ndarray) and not data.flags["C_CONTIGUOUS"]:
             masked_ds[var_name].data = np.ascontiguousarray(data)
-    ms_xdt.ds = masked_ds
+    ms_xdt.dataset = masked_ds
