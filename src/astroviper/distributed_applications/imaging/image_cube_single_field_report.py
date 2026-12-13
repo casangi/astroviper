@@ -810,14 +810,14 @@ def _open_beam_fit_params(
     from astropy.io import fits
 
     from astroviper.utils.chunk_io.fits_blocks import (
-        _RESTORED_VARIABLES,
-        _beams_table_variable,
+        RESTORED_VARIABLES,
+        beams_table_variable,
     )
 
     if key == "beam_fit_params_sky_restored":
         image_keys = [
             image_key
-            for image_key in sorted(_RESTORED_VARIABLES & available)
+            for image_key in sorted(RESTORED_VARIABLES & available)
             if "BMAJ"
             in fits.getheader(os.path.join(image_store, image_key.upper() + ".fits"))
         ]
@@ -828,7 +828,7 @@ def _open_beam_fit_params(
         image_keys = [
             image_key
             for image_key in sorted(available)
-            if _beams_table_variable(image_key, beam_variables) == key
+            if beams_table_variable(image_key, beam_variables) == key
         ]
     else:
         image_keys = []
@@ -851,8 +851,8 @@ def _add_restoring_beam(
     import pandas as pd
 
     from astroviper.processing_functions.image_analysis.common_beam import (
-        _correcting_covariance,
-        _growth_factor,
+        correcting_covariance,
+        growth_factor,
     )
     from astroviper.utils.report_plots import plot_restoring_beam_axes
 
@@ -921,7 +921,7 @@ def _add_restoring_beam(
     )
     beams = np.asarray(psf_beam.values, dtype=np.float64)
     frequency = psf_beam["frequency"].values
-    _, _, state = _correcting_covariance(beams, target)
+    _, _, state = correcting_covariance(beams, target)
     no_fit = state == "no fit"
     not_contained = state == "not contained"
     document.figure(
@@ -945,7 +945,7 @@ def _add_restoring_beam(
         document.text("The restoring beam contains the PSF beam of every channel.")
         return
     growth = np.full(len(beams), np.nan)
-    growth[not_contained] = _growth_factor(beams[not_contained], target)
+    growth[not_contained] = growth_factor(beams[not_contained], target)
     document.table(
         pd.DataFrame(
             {
@@ -1048,8 +1048,8 @@ def _add_known_sky(
     import xarray as xr
 
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _clean_beam_kernel_ft,
-        _convolve_with_clean_beam,
+        clean_beam_kernel_ft,
+        convolve_with_clean_beam,
     )
     from astroviper.utils.report_plots import plot_stokes_images
 
@@ -1108,7 +1108,7 @@ def _add_known_sky(
         if beam is None:
             without_beam.append(channel)
             continue
-        kernel_ft = _clean_beam_kernel_ft(beam, n_l, n_m, delta, dtype, -1)
+        kernel_ft = clean_beam_kernel_ft(beam, n_l, n_m, delta, dtype, -1)
         if known.sizes["frequency"] == len(frequencies):
             known_channel = channel
         else:
@@ -1131,8 +1131,8 @@ def _add_known_sky(
                 "frequency": channel,
                 "polarization": image_labels.index(label),
             }
-            known_conv = _convolve_with_clean_beam(sky, kernel_ft, -1)
-            model_conv = _convolve_with_clean_beam(
+            known_conv = convolve_with_clean_beam(sky, kernel_ft, -1)
+            model_conv = convolve_with_clean_beam(
                 model.isel(plane).values.astype(dtype), kernel_ft, -1
             )
             restored_plane = (
@@ -2015,11 +2015,11 @@ def _add_asp(document, parameters, record):
     controls = (parameters or {}).get("cycle_control_params") or {}
     options = {key: value for key, value in controls.items() if key.startswith("asp_")}
     if options:
-        from astroviper.utils.report import _parameter_text
+        from astroviper.utils.report import parameter_text
 
         document.table(
             pd.DataFrame(
-                {"value": [_parameter_text(value) for value in options.values()]},
+                {"value": [parameter_text(value) for value in options.values()]},
                 index=pd.Index(list(options), name="Asp option"),
             ),
             caption="The Asp options the call set (cycle_control_params); the others "

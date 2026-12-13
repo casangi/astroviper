@@ -266,13 +266,13 @@ def check_output_codec(config):
     if int(zarr.__version__.split(".")[0]) >= 3:
         from zarr.abc.codec import BytesBytesCodec
 
-        from astroviper.utils.io import _to_zarr_v3_codec
+        from astroviper.utils.io import to_zarr_v3_codec
 
         if not isinstance(compressor, BytesBytesCodec) and not callable(
             getattr(compressor, "get_config", None)
         ):
             raise TypeError("compressor must be a supported Zarr/numcodecs codec.")
-        codec = _to_zarr_v3_codec(compressor)
+        codec = to_zarr_v3_codec(compressor)
         description = codec.to_dict()
         codec_name = description["name"]
     else:

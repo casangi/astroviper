@@ -95,8 +95,8 @@ from astroviper.distributed_applications.imaging import (
     image_cube_single_field,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-    _clean_beam_kernel_ft,
-    _convolve_with_clean_beam,
+    clean_beam_kernel_ft,
+    convolve_with_clean_beam,
 )
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -630,10 +630,10 @@ def deconvolution(simulated, clean_mask, tmp_path_factory):
 def truth_at_the_clean_beam(run, apparent):
     """The truth at the clean beam (Jy/beam), the model error there over its
     peak, and where that truth is above 1e-3 of its peak."""
-    kernel_ft = _clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    smoothed = _convolve_with_clean_beam(apparent, kernel_ft, 1)
+    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
+    smoothed = convolve_with_clean_beam(apparent, kernel_ft, 1)
     peak = smoothed.max()
-    error = _convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
+    error = convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
     return smoothed, error, smoothed > 1e-3 * peak
 
 
@@ -699,8 +699,8 @@ def check_stops(run):
 
 def check_restored(run):
     """The restored image is the model at the clean beam plus the residual."""
-    kernel_ft = _clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    restored = _convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
+    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
+    restored = convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
     assert np.abs(run["restored"] - restored).max() <= 1e-12 * run["restored"].max()
 
 

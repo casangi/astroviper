@@ -14,7 +14,7 @@ from astroviper.processing_functions.imaging.imager_continuum_single_field impor
     fit_mfs_primary_beam_taylor,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-    _convert_primary_beam_to_reference_frequency,
+    convert_primary_beam_to_reference_frequency,
 )
 from tests.unit.processing_functions.imaging.test_continuum_contracts import _mvc_inputs
 
@@ -57,7 +57,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
             name="MFS_CHANNEL_IMAGING_WEIGHT_SUM",
         )
         images.append(
-            _convert_primary_beam_to_reference_frequency(
+            convert_primary_beam_to_reference_frequency(
                 image,
                 image_params=params,
                 reference_frequency=1e9,
@@ -81,7 +81,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         dims=("frequency", "polarization"),
         coords={"frequency": frequency, "polarization": ["XX", "YY"]},
     )
-    previous_deferred_projection = _convert_primary_beam_to_reference_frequency(
+    previous_deferred_projection = convert_primary_beam_to_reference_frequency(
         global_image,
         image_params=params,
         reference_frequency=1e9,

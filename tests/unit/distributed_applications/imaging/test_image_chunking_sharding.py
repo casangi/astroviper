@@ -130,10 +130,10 @@ class TestValidateNMappingParallelism:
     @staticmethod
     def _validate(value):
         from astroviper.distributed_applications.imaging.image_cube_single_field import (
-            _validate_n_mapping_parallelism,
+            validate_n_mapping_parallelism,
         )
 
-        _validate_n_mapping_parallelism(value)
+        validate_n_mapping_parallelism(value)
 
     def test_frequency_count_passes(self):
         self._validate({"frequency": 500})

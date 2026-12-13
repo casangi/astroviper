@@ -230,8 +230,8 @@ def image_statistics(
     from graphviper.graph_tools.reduce import reduce
 
     from astroviper.node_tasks.image_analysis.image_statistics import (
-        _open_metadata,
         build_image_selection,
+        open_metadata,
     )
     from astroviper.node_tasks.image_analysis.image_statistics import (
         image_statistics as image_statistics_node,
@@ -240,7 +240,7 @@ def image_statistics(
         finalize_statistics_state,
     )
 
-    metadata, variable = _open_metadata(str(image), data_variable, io_engine)
+    metadata, variable = open_metadata(str(image), data_variable, io_engine)
     source = metadata[variable]
     selection = build_image_selection(
         source,

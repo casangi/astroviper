@@ -81,18 +81,58 @@ def image_direction_cosines(img_xds):
     )
 
 
-def _maps(ms_xds, img_xds):
-    """Time and polarization maps of a measurement set onto the image."""
+def maps(ms_xds, img_xds):
+    """Time and polarization maps of a measurement set onto the image.
+
+    Parameters
+    ----------
+    ms_xds : xarray.Dataset
+        Measurement set with ``time`` and ``polarization`` dimensions.
+    img_xds : xarray.Dataset
+        Image dataset with a ``polarization`` dimension.
+
+    Returns
+    -------
+    time_map : numpy.ndarray
+        int64 zeros, one per time of ``ms_xds``: time mapping is not
+        implemented, every visibility time maps onto image time plane 0.
+    pol_map : numpy.ndarray
+        int64 ``0, 1, ..., n_pol - 1`` for the ``n_pol`` polarizations of
+        ``ms_xds``: polarization ``p`` maps onto image polarization ``p``.
+
+    Raises
+    ------
+    ValueError
+        If the image and the measurement set have different numbers of
+        polarizations (:func:`check_polarizations`).
+    """
     n_pol = ms_xds.sizes["polarization"]
-    _check_polarizations(img_xds, n_pol)
+    check_polarizations(img_xds, n_pol)
     # Time mapping is not implemented: every visibility time maps onto plane 0.
     time_map = np.zeros(ms_xds.sizes["time"], dtype=np.int64)
     pol_map = np.arange(n_pol, dtype=np.int64)
     return time_map, pol_map
 
 
-def _check_polarizations(img_xds, n_pol):
-    """Refuse an image whose polarization axis differs from the measurement set's."""
+def check_polarizations(img_xds, n_pol):
+    """Refuse an image whose polarization axis differs from the measurement set's.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset with a ``polarization`` dimension.
+    n_pol : int
+        Number of polarizations of the measurement set.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If ``img_xds.sizes["polarization"]`` differs from ``n_pol``.
+    """
     if img_xds.sizes["polarization"] != n_pol:
         raise ValueError(
             "the image polarization axis must match the measurement set: "
@@ -101,10 +141,37 @@ def _check_polarizations(img_xds, n_pol):
         )
 
 
-def _model_visibilities(
+def model_visibilities(
     ms_xds, ms_data_group_in, ms_data_group_out, ms_data_group_out_name, description
 ):
-    """The output model visibilities of a prediction, made (zero) when absent."""
+    """The output model visibilities of a prediction, made (zero) when absent.
+
+    The output data group is registered at every call
+    (:func:`~astroviper.utils.data_group_tools.modify_data_groups_xds`).
+
+    Parameters
+    ----------
+    ms_xds : xarray.Dataset
+        Measurement set, modified in place: it gets the output variable when
+        absent and the output data group.
+    ms_data_group_in : dict
+        Input data group. An absent output variable takes the shape and the
+        dimensions of the variable of its ``correlated_data`` role, or of its
+        ``weight_imaging`` role when ``ms_xds`` has no variable of the former.
+    ms_data_group_out : dict
+        Output data group; its ``correlated_data`` role names the model
+        visibilities.
+    ms_data_group_out_name : str
+        Name under which ``ms_data_group_out`` is registered.
+    description : str
+        Description of the registered output data group.
+
+    Returns
+    -------
+    xarray.DataArray
+        The variable of the ``correlated_data`` role of ``ms_data_group_out``:
+        complex128 zeros when it was absent.
+    """
     # The model visibilities are double precision, as the degridder's.
     output_name = ms_data_group_out["correlated_data"]
     if output_name not in ms_xds:

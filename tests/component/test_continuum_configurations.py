@@ -17,8 +17,8 @@ from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_continuum_single_field
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-    _divide_taylor_polynomials,
-    _elliptical_gaussian_kernel,
+    divide_taylor_polynomials,
+    elliptical_gaussian_kernel,
 )
 
 
@@ -175,7 +175,7 @@ def test_natural_scopes_preserve_cleaned_and_restored_images(
 def _circular_clean_beam_convolution(plane, beam_parameters, cell_size):
     """Independently apply the fitted unit-peak beam on the periodic image grid."""
     major, minor, position_angle = np.asarray(beam_parameters, dtype=float)
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         *plane.shape,
         major / cell_size,
         minor / cell_size,
@@ -216,13 +216,13 @@ def _assert_restoration_values(image, primary_beam_limit=0.2):
     primary_beam_taylor = image.PRIMARY_BEAM_TAYLOR
     continuum_mode = primary_beam_taylor.attrs["continuum_mode"]
     if continuum_mode == "mfs":
-        corrected_model_stack = _divide_taylor_polynomials(
+        corrected_model_stack = divide_taylor_polynomials(
             model,
             primary_beam_taylor,
             primary_beam_limit,
             outside_value=0.0,
         )
-        corrected_residual_stack = _divide_taylor_polynomials(
+        corrected_residual_stack = divide_taylor_polynomials(
             residual,
             primary_beam_taylor,
             primary_beam_limit,

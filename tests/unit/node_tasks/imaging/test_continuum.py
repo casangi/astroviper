@@ -1881,7 +1881,7 @@ def test_continuum_transfer_preserves_arrays_metadata_and_nested_datasets(legacy
     payload = {"image": image, "cache": [{0: (nested, image)}]}
     payload["alias"] = payload
 
-    result = continuum_node._prepare_continuum_result_for_transfer(payload)
+    result = continuum_node.prepare_continuum_result_for_transfer(payload)
 
     assert result is payload
     assert image.SKY_MODEL.data is array

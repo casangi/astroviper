@@ -4,7 +4,7 @@ Unit tests for :mod:`astroviper.processing_functions.imaging.model_update.deconv
 These tests exercise the Python-level orchestration of the CLEAN
 pipeline:
 
-- :func:`_validate_deconvolve_params`: parameter validation and defaults.
+- :func:`validate_deconvolve_params`: parameter validation and defaults.
 - :func:`_plane_peak_abs_signed`: signed peak-residual helper.
 - :func:`progress_callback`: logging cadence.
 - :func:`hogbom_clean`: 5-D cube wrapper around ``hogbom.clean_cube``.
@@ -22,13 +22,13 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
-    _divergence_factors,
     _plane_peak_abs_signed,
-    _validate_deconvolve_params,
     asp_clean,
     deconvolve,
+    divergence_factors,
     hogbom_clean,
     hogbom_clean_many_threads,
+    validate_deconvolve_params,
     validate_exact_psf_subtraction,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -183,13 +183,13 @@ def _make_img_xds(
 
 
 # ---------------------------------------------------------------------------
-# _validate_deconvolve_params
+# validate_deconvolve_params
 # ---------------------------------------------------------------------------
 
 
 class TestValidateDeconvolveParams:
     def test_none_returns_defaults(self):
-        result = _validate_deconvolve_params(None)
+        result = validate_deconvolve_params(None)
         assert result == {
             "gain": 0.1,
             "max_iter": 1000,
@@ -207,7 +207,7 @@ class TestValidateDeconvolveParams:
         }
 
     def test_empty_dict_returns_defaults(self):
-        assert _validate_deconvolve_params({}) == {
+        assert validate_deconvolve_params({}) == {
             "gain": 0.1,
             "max_iter": 1000,
             "threshold": 0.0,
@@ -224,7 +224,7 @@ class TestValidateDeconvolveParams:
         }
 
     def test_partial_params_filled(self):
-        result = _validate_deconvolve_params({"gain": 0.05})
+        result = validate_deconvolve_params({"gain": 0.05})
         assert result["gain"] == 0.05
         assert result["max_iter"] == 1000
         assert result["threshold"] == 0.0
@@ -241,51 +241,51 @@ class TestValidateDeconvolveParams:
             "min_psf_fraction": 0.1,
             "max_psf_fraction": 0.7,
         }
-        result = _validate_deconvolve_params(params)
+        result = validate_deconvolve_params(params)
         assert all(result[key] == value for key, value in params.items())
         assert "primary_beam_limit" not in params
 
     @pytest.mark.parametrize("gain", [0.01, 0.1, 0.5, 1.0])
     def test_gain_accepts_valid(self, gain):
-        result = _validate_deconvolve_params({"gain": gain})
+        result = validate_deconvolve_params({"gain": gain})
         assert result["gain"] == gain
 
     @pytest.mark.parametrize("gain", [0.0, -0.1, 1.1, 2.0])
     def test_gain_rejects_invalid(self, gain):
         with pytest.raises(ValueError, match="CLEAN gain"):
-            _validate_deconvolve_params({"gain": gain})
+            validate_deconvolve_params({"gain": gain})
 
     @pytest.mark.parametrize("max_iter", [0, 1, 100, 1000])
     def test_niter_accepts_valid(self, max_iter):
-        result = _validate_deconvolve_params({"max_iter": max_iter})
+        result = validate_deconvolve_params({"max_iter": max_iter})
         assert result["max_iter"] == max_iter
 
     @pytest.mark.parametrize("max_iter", [-1, 1.5, "100", None])
     def test_niter_rejects_invalid(self, max_iter):
         with pytest.raises(ValueError, match="non-negative integer"):
-            _validate_deconvolve_params({"max_iter": max_iter})
+            validate_deconvolve_params({"max_iter": max_iter})
 
     @pytest.mark.parametrize("threshold", [0.0, 1e-6, 1.0])
     def test_threshold_accepts_valid(self, threshold):
-        result = _validate_deconvolve_params({"threshold": threshold})
+        result = validate_deconvolve_params({"threshold": threshold})
         assert result["threshold"] == threshold
 
     def test_threshold_rejects_negative(self):
         with pytest.raises(ValueError, match="non-negative"):
-            _validate_deconvolve_params({"threshold": -0.1})
+            validate_deconvolve_params({"threshold": -0.1})
 
     def test_threshold_accepts_one_value_per_stokes_plane(self):
-        result = _validate_deconvolve_params({"threshold": [1e-3, 0.0, 2e-4, 2e-4]})
+        result = validate_deconvolve_params({"threshold": [1e-3, 0.0, 2e-4, 2e-4]})
         assert result["threshold"] == [1e-3, 0.0, 2e-4, 2e-4]
         with pytest.raises(ValueError, match="non-negative"):
-            _validate_deconvolve_params({"threshold": [1e-3, -1e-4]})
+            validate_deconvolve_params({"threshold": [1e-3, -1e-4]})
 
     @pytest.mark.parametrize(
         "box",
         [None, (-1, -1, -1, -1), (0, 10, 0, 10), (5, 15, 10, 20)],
     )
     def test_clean_box_accepts_valid(self, box):
-        result = _validate_deconvolve_params({"clean_box": box})
+        result = validate_deconvolve_params({"clean_box": box})
         assert result["clean_box"] == box
 
     @pytest.mark.parametrize(
@@ -294,25 +294,25 @@ class TestValidateDeconvolveParams:
     )
     def test_clean_box_rejects_invalid(self, box):
         with pytest.raises(ValueError, match="4-tuple"):
-            _validate_deconvolve_params({"clean_box": box})
+            validate_deconvolve_params({"clean_box": box})
 
     def test_max_iter_divergence_defaults_to_1(self):
-        assert _validate_deconvolve_params(None)["max_iter_divergence"] == 1
+        assert validate_deconvolve_params(None)["max_iter_divergence"] == 1
 
     @pytest.mark.parametrize("value", [-1, 1, 30, 5000, np.int32(7)])
     def test_max_iter_divergence_accepts_valid(self, value):
-        out = _validate_deconvolve_params({"max_iter_divergence": value})
+        out = validate_deconvolve_params({"max_iter_divergence": value})
         assert out["max_iter_divergence"] == value
 
     @pytest.mark.parametrize("value", [0, -2, 2.5, True, "30", None])
     def test_max_iter_divergence_rejects_invalid(self, value):
         with pytest.raises((ValueError, TypeError), match="max_iter_divergence"):
-            _validate_deconvolve_params({"max_iter_divergence": value})
+            validate_deconvolve_params({"max_iter_divergence": value})
 
     def test_does_not_mutate_other_keys(self):
         params = {"gain": 0.2, "extra": "ignored"}
         with pytest.raises(ValueError, match="Unknown"):
-            _validate_deconvolve_params(params)
+            validate_deconvolve_params(params)
         assert params == {"gain": 0.2, "extra": "ignored"}
 
 
@@ -621,7 +621,7 @@ def _spreading_problem(n=32, dtype=np.float64):
 class TestDivergenceFactors:
     @pytest.mark.parametrize("gain", [0.05, 0.1, 0.5, 1.0])
     def test_limits_scale_with_the_gain(self, gain):
-        rms_factor, peak_factor = _divergence_factors(gain)
+        rms_factor, peak_factor = divergence_factors(gain)
         assert rms_factor == pytest.approx(1 + gain / 10)
         assert peak_factor == pytest.approx(1 + gain)
         assert 1 < rms_factor < peak_factor
@@ -1109,26 +1109,26 @@ class TestAspClean:
 
     def test_stop_after_hogbom_run_must_be_a_bool(self):
         from astroviper.processing_functions.imaging.model_update.deconvolve import (
-            _validate_deconvolve_params,
+            validate_deconvolve_params,
         )
 
         with pytest.raises(
             (ValueError, TypeError), match="asp_stop_after_hogbom_run must be a bool"
         ):
-            _validate_deconvolve_params({"asp_stop_after_hogbom_run": 1})
-        assert _validate_deconvolve_params({})["asp_stop_after_hogbom_run"] is False
+            validate_deconvolve_params({"asp_stop_after_hogbom_run": 1})
+        assert validate_deconvolve_params({})["asp_stop_after_hogbom_run"] is False
 
     @pytest.mark.parametrize(
         "key", ["asp_residual_components", "asp_scale_significance"]
     )
     def test_ring_cleaning_switches_are_bools_and_on(self, key):
         from astroviper.processing_functions.imaging.model_update.deconvolve import (
-            _validate_deconvolve_params,
+            validate_deconvolve_params,
         )
 
         with pytest.raises((ValueError, TypeError), match=f"{key} must be a bool"):
-            _validate_deconvolve_params({key: 1})
-        assert _validate_deconvolve_params({})[key] is True
+            validate_deconvolve_params({key: 1})
+        assert validate_deconvolve_params({})[key] is True
 
     def test_ring_cleaning_options_reach_the_kernel(self, monkeypatch):
         """The ``asp_*`` ring-cleaning keys of ``deconvolve_params`` are
@@ -1407,7 +1407,7 @@ class TestAspClean:
         residual, psf = _spreading_problem()
         asp_clean(residual, psf, np.zeros_like(residual), {"gain": 0.2})
         assert captured["max_iter_divergence"] == 1
-        assert captured["divergence_rms_factor"] == _divergence_factors(0.2)[1]
+        assert captured["divergence_rms_factor"] == divergence_factors(0.2)[1]
         assert captured["divergence_peak_factor"] == np.inf
 
 
@@ -1517,7 +1517,7 @@ class TestExactPsfSubtraction:
     def test_accepted(self, value, deconvolver):
         validate_exact_psf_subtraction(deconvolver, value)
         assert (
-            _validate_deconvolve_params({"exact_psf_subtraction": value})[
+            validate_deconvolve_params({"exact_psf_subtraction": value})[
                 "exact_psf_subtraction"
             ]
             is value
@@ -1532,7 +1532,7 @@ class TestExactPsfSubtraction:
         with pytest.raises(
             (ValueError, TypeError), match="exact_psf_subtraction must be a bool"
         ):
-            _validate_deconvolve_params({"exact_psf_subtraction": value})
+            validate_deconvolve_params({"exact_psf_subtraction": value})
 
     def test_asp_is_refused(self):
         validate_exact_psf_subtraction("asp", False)

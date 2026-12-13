@@ -83,7 +83,7 @@ def resolve_restoration_product(img_xds, data_group_name, role, *, fallback=None
 # -----------------------------------------------------------------------------
 
 
-def _elliptical_gaussian_kernel(ny, nx, major_fwhm_pix, minor_fwhm_pix, pa, dtype):
+def elliptical_gaussian_kernel(ny, nx, major_fwhm_pix, minor_fwhm_pix, pa, dtype):
     """Unit-peak elliptical Gaussian on an ``(ny, nx)`` pixel grid, centered.
 
     The kernel is centred on pixel ``(ny // 2, nx // 2)`` with a peak value of
@@ -188,7 +188,8 @@ def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
     return image
 
 
-def _clean_beam_kernel_ft(
+@shares_param_docs
+def clean_beam_kernel_ft(
     beam_params, ny, nx, delta, dtype, workers, fft_backend="scipy"
 ):
     """FFT of the centred clean beam of one frequency, ``None`` without a beam.
@@ -196,13 +197,40 @@ def _clean_beam_kernel_ft(
     ``beam_params`` are ``[major, minor, pa]`` (FWHM and position angle in
     radians) and ``delta`` the pixel size in radians. A fit that is not finite
     or not positive has no clean beam.
+
+    Parameters
+    ----------
+    beam_params : array_like
+        ``[major, minor, pa]`` of the clean beam: FWHM of the major and minor
+        axes and position angle, in radians.
+    ny : int
+        Number of pixels along ``l`` (axis 0).
+    nx : int
+        Number of pixels along ``m`` (axis 1).
+    delta : float
+        Pixel size in radians.
+    dtype : numpy dtype
+        Dtype of the beam plane, the image dtype (e.g. ``float32``).
+    workers : int
+        Threads handed to the library of ``fft_backend``; ``"numpy"`` runs one.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        ``(ny, nx // 2 + 1)`` half spectrum of the unit-peak beam of
+        :func:`elliptical_gaussian_kernel`, its centre ``(ny // 2, nx // 2)``
+        shifted to the origin, complex in the precision of ``dtype``; ``None``
+        when ``major``, ``minor`` or ``pa`` is not finite or an axis is not
+        positive.
     """
     major, minor, pa = (float(x) for x in beam_params)
     if not np.isfinite([major, minor, pa]).all() or major <= 0 or minor <= 0:
         return None
-    kernel = _elliptical_gaussian_kernel(
-        ny, nx, major / delta, minor / delta, pa, dtype
-    )
+    kernel = elliptical_gaussian_kernel(ny, nx, major / delta, minor / delta, pa, dtype)
     # centre shifted to the origin; only the transform is kept
     return fft.rfft2(
         fft.ifftshift(kernel),
@@ -211,12 +239,32 @@ def _clean_beam_kernel_ft(
     )
 
 
-def _convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
+@shares_param_docs
+def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
     """``plane`` convolved with the clean beam whose transform is ``kernel_ft``.
 
     A real FFT at the dtype of the plane; the spectrum is multiplied in place
     and inverse transformed with :func:`_inverse_rfft2`, so at most the
     spectrum and the output are live besides the plane.
+
+    Parameters
+    ----------
+    plane : numpy.ndarray
+        Real ``(ny, nx)`` plane; not modified.
+    kernel_ft : numpy.ndarray
+        ``(ny, nx // 2 + 1)`` half spectrum of the clean beam on the grid of
+        ``plane``, from :func:`clean_beam_kernel_ft`.
+    workers : int
+        Threads handed to the library of ``fft_backend``; ``"numpy"`` runs one.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+
+    Returns
+    -------
+    numpy.ndarray
+        The circular convolution, ``(ny, nx)``, in the precision of ``plane``.
     """
     ny, nx = plane.shape
     plane_ft = fft.rfft2(
@@ -337,7 +385,7 @@ def primary_beam_corrected_plane(
     model_plane, residual_plane : numpy.ndarray
         Model and residual of the plane.
     kernel_ft : numpy.ndarray, optional
-        Transform of the clean beam from :func:`_clean_beam_kernel_ft`;
+        Transform of the clean beam from :func:`clean_beam_kernel_ft`;
         ``None`` (no clean beam) leaves the divided model unconvolved, as the
         restore step leaves the model unrestored.
     workers : int, optional
@@ -389,7 +437,7 @@ def elliptical_gaussian_uv_taper(u, v, major, minor, pa):
     """Analytic visibility taper of an elliptical-Gaussian sky component.
 
     The Fourier transform of the same elliptical Gaussian that
-    :func:`_elliptical_gaussian_kernel` evaluates on the image plane (restore's
+    :func:`elliptical_gaussian_kernel` evaluates on the image plane (restore's
     clean beam), normalised to a **unit-total-flux** component, so the taper is
     1 at ``(u, v) = (0, 0)`` and multiplying a point source's visibilities by it
     turns the point source into a Gaussian of the same integrated flux::
@@ -399,7 +447,7 @@ def elliptical_gaussian_uv_taper(u, v, major, minor, pa):
 
     This is the single source of truth the simulation subdomain uses to
     simulate Gaussian sources (no duplicated Gaussian parametrisation); the
-    unit tests pin it to the FFT of :func:`_elliptical_gaussian_kernel`, so the
+    unit tests pin it to the FFT of :func:`elliptical_gaussian_kernel`, so the
     two cannot drift apart.  In sky coordinates the major axis lies along
     ``(sin pa, cos pa)`` in ``(l, m)`` -- position angle measured from the
     ``+m`` axis towards the ``+l`` axis -- which is the same beam that
@@ -423,7 +471,7 @@ def elliptical_gaussian_uv_taper(u, v, major, minor, pa):
 
     See Also
     --------
-    _elliptical_gaussian_kernel : the image-plane form (unit peak).
+    elliptical_gaussian_kernel : the image-plane form (unit peak).
     """
     u = np.asarray(u, dtype=np.float64)
     v = np.asarray(v, dtype=np.float64)
@@ -439,7 +487,7 @@ def elliptical_gaussian_uv_taper(u, v, major, minor, pa):
     )
 
 
-def _divide_taylor_polynomials(
+def divide_taylor_polynomials(
     apparent_da,
     primary_beam_taylor_da,
     limit=0.2,
@@ -455,6 +503,36 @@ def _divide_taylor_polynomials(
     ``limit`` receive ``outside_value`` in every output coefficient. Restored
     residuals use NaN; models use zero so masked model pixels do not
     contaminate the clean-beam FFT.
+
+    Parameters
+    ----------
+    apparent_da : xarray.DataArray
+        Apparent coefficients ``J_t`` with the dimensions ``time``,
+        ``taylor_term``, ``polarization``, ``l`` and ``m``, in any order.
+    primary_beam_taylor_da : xarray.DataArray
+        Primary-beam coefficients ``A_t`` with the same dimensions, the
+        ``time``, ``polarization``, ``l`` and ``m`` sizes of ``apparent_da``
+        and at least its number of ``taylor_term``, matched by position.
+    limit : float, optional
+        Cutoff of ``A_0``. Default ``0.2``.
+    outside_value : float, optional
+        Value of every coefficient outside the cutoff and of every coefficient
+        that is not finite; ``None`` (default) gives NaN.
+
+    Returns
+    -------
+    xarray.DataArray
+        Intrinsic coefficients ``I_t`` with the dimensions, coordinates and
+        dtype of ``apparent_da``, and its attributes plus
+        ``primary_beam_correction="taylor_polynomial_division"`` and
+        ``primary_beam_limit`` (``limit``).
+
+    Raises
+    ------
+    ValueError
+        If either input lacks one of the five dimensions, the beam has fewer
+        Taylor terms than ``apparent_da``, or a ``time``, ``polarization``,
+        ``l`` or ``m`` size differs.
     """
     if outside_value is None:
         outside_value = np.nan
@@ -546,10 +624,10 @@ def _correcting_transforms(beam, restoring_beam, pixel_size, plane_coordinate=No
         in one warning.
     """
     from astroviper.processing_functions.image_analysis.common_beam import (
-        _correcting_covariance,
+        correcting_covariance,
     )
 
-    covariance, area_ratio, state = _correcting_covariance(beam, restoring_beam)
+    covariance, area_ratio, state = correcting_covariance(beam, restoring_beam)
     transforms, not_contained, no_fit = {}, [], []
     for index in np.ndindex(beam.shape[:2]):
         if state[index] == "no fit":
@@ -585,12 +663,12 @@ def _growth_factors(beam, restoring_beam, planes):
     """``(time, plane)`` with the uniform growth of the target that would
     contain the plane's PSF beam, ``sqrt(max eig(S_T^-1 S_p))``."""
     from astroviper.processing_functions.image_analysis.common_beam import (
-        _growth_factor,
+        growth_factor,
     )
 
     if not planes:
         return []
-    growth = _growth_factor(np.array([beam[index] for index in planes]), restoring_beam)
+    growth = growth_factor(np.array([beam[index] for index in planes]), restoring_beam)
     return [
         (index, round(float(factor), 6))
         for index, factor in zip(planes, growth, strict=True)
@@ -681,7 +759,7 @@ def _restore_plane_to_beam(
             where=_primary_beam_inside(primary_beam_plane, primary_beam_limit),
         )
         if kernel_ft is not None and corrected_plane.any():
-            corrected_plane[...] = _convolve_with_clean_beam(
+            corrected_plane[...] = convolve_with_clean_beam(
                 corrected_plane, kernel_ft, workers, fft_backend
             )
         quotient = np.full_like(corrected_plane, np.nan)
@@ -716,7 +794,7 @@ def _restore_plane_to_beam(
         corrected_seconds = time.time() - start
     if apparent_plane is not None:
         if convolve_model:
-            apparent_plane[...] = _convolve_with_clean_beam(
+            apparent_plane[...] = convolve_with_clean_beam(
                 model_plane, kernel_ft, workers, fft_backend
             )
         else:
@@ -727,7 +805,8 @@ def _restore_plane_to_beam(
     return corrected_seconds
 
 
-def _restore_image_arrays(
+@shares_param_docs
+def restore_image_arrays(
     residual,
     model,
     beam,
@@ -758,17 +837,29 @@ def _restore_image_arrays(
     residual, model : numpy.ndarray
         Five-dimensional image arrays with identical shape.
     beam : numpy.ndarray
-        Restoring-beam parameters with shape
-        ``(time, plane, polarization, beam_params)``.
+        Restoring-beam parameters ``[major, minor, pa]`` in radians, shape
+        ``(time, plane, polarization, 3)``; those of polarization 0 restore
+        every polarization.
     pixel_size : float
         Absolute image-cell size in radians.
     processing_function_threads : int, optional
-        Threads of the transforms, handed to the library of ``fft_backend`` as
-        given: scipy.fft and pyFFTW refuse ``0`` and read a negative ``n``
-        (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``;
-        ``"numpy"`` runs one thread.
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     primary_beam : numpy.ndarray, optional
-        Primary-beam power with the same image-plane layout as ``residual``.
+        Primary-beam power with the same image-plane layout as ``residual``: its
+        time, plane, ``l`` and ``m`` sizes, and one polarization or as many.
         Required for a primary-beam-corrected output.
     primary_beam_limit : float, optional
         Beam cutoff below which corrected pixels are set to NaN.
@@ -784,15 +875,27 @@ def _restore_image_arrays(
         :func:`_correcting_transforms` names the planes; their indices by
         default.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
-        FFT library of the transforms.
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
 
     Returns
     -------
     products : dict[str, numpy.ndarray]
         Requested arrays keyed by ``"apparent"`` and/or
         ``"primary_beam_corrected"``.
-    timing : dict[str, float]
-        Wall-clock seconds spent on the apparent and corrected calculations.
+    timing : dict
+        ``"apparent"`` and ``"primary_beam_corrected"``: wall-clock seconds
+        spent on the apparent and corrected calculations; ``"consumed_model"``:
+        whether ``model`` holds the apparent output.
+
+    Raises
+    ------
+    ValueError
+        If ``output`` is not one of the three, ``residual`` is not
+        five-dimensional or ``model`` has another shape, ``beam`` is not
+        ``(time, plane, polarization, 3)``, or a corrected output has no
+        ``primary_beam`` or one whose shape does not match.
     """
     import time
 
@@ -847,7 +950,7 @@ def _restore_image_arrays(
     total_start = time.time()
     if restoring_beam is not None:
         target_kernel_ft = (
-            _clean_beam_kernel_ft(
+            clean_beam_kernel_ft(
                 restoring_beam,
                 ny,
                 nx,
@@ -866,7 +969,7 @@ def _restore_image_arrays(
     for time_index in range(nt):
         for plane_index in range(nplane):
             if restoring_beam is None:
-                kernel_ft = _clean_beam_kernel_ft(
+                kernel_ft = clean_beam_kernel_ft(
                     beam[time_index, plane_index, 0],
                     ny,
                     nx,
@@ -940,7 +1043,7 @@ def _restore_image_arrays(
                     if kernel_ft is None or not model_plane.any():
                         apparent_plane[...] = residual_plane
                     else:
-                        apparent_plane[...] = _convolve_with_clean_beam(
+                        apparent_plane[...] = convolve_with_clean_beam(
                             model_plane, kernel_ft, workers, fft_backend
                         )
                         apparent_plane += residual_plane
@@ -1361,7 +1464,7 @@ def restore_image(
     # Pixel size in radians (square pixels assumed, as in the PSF fit).
     l = img_xds["l"].values
     delta = abs(float(l[1] - l[0]))
-    products, array_timing = _restore_image_arrays(
+    products, array_timing = restore_image_arrays(
         residual,
         model,
         beam[:, :, beam_polarization_index : beam_polarization_index + 1].repeat(
@@ -1584,8 +1687,22 @@ def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     return continuum_mode
 
 
-def _repeat_for_taylor(data_array, taylor_coord):
-    """Repeat one continuum plane across the Taylor coordinate."""
+def repeat_for_taylor(data_array, taylor_coord):
+    """Repeat one continuum plane across the Taylor coordinate.
+
+    Parameters
+    ----------
+    data_array : xarray.DataArray
+        One continuum plane, without a ``taylor_term`` dimension.
+    taylor_coord : xarray.DataArray
+        Taylor coordinate whose values label the new ``taylor_term`` dimension.
+
+    Returns
+    -------
+    xarray.DataArray
+        ``data_array`` with a ``taylor_term`` dimension inserted right after
+        ``time`` (first without ``time``), the same plane for every term.
+    """
     axis = data_array.dims.index("time") + 1 if "time" in data_array.dims else 0
     return data_array.expand_dims(
         taylor_term=taylor_coord.values,
@@ -1593,7 +1710,27 @@ def _repeat_for_taylor(data_array, taylor_coord):
     )
 
 
-def _require_backend_product(backend_products, product_name):
+def require_backend_product(backend_products, product_name):
+    """A product of the shared restoration backend, which must have created it.
+
+    Parameters
+    ----------
+    backend_products : dict[str, numpy.ndarray]
+        Products of :func:`restore_image_arrays`.
+    product_name : str
+        Key of the required product, ``"apparent"`` or
+        ``"primary_beam_corrected"``.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``backend_products[product_name]``.
+
+    Raises
+    ------
+    RuntimeError
+        If ``backend_products`` has no ``product_name``.
+    """
     if product_name not in backend_products:
         raise RuntimeError(
             f"The shared restoration backend did not create {product_name!r}."
@@ -1601,7 +1738,8 @@ def _require_backend_product(backend_products, product_name):
     return backend_products[product_name]
 
 
-def _restore_taylor_terms(
+@shares_param_docs
+def restore_taylor_terms(
     residual_ordered,
     model_ordered,
     beam_taylor,
@@ -1619,8 +1757,64 @@ def _restore_taylor_terms(
     array) the corrected terms divide by it; the products that
     ``restoration_output`` asks for are required. Returns the products and
     their timing.
+
+    Parameters
+    ----------
+    residual_ordered, model_ordered : xarray.DataArray
+        Residual and model Taylor terms with the dimensions ``(time,
+        taylor_term, polarization, l, m)``, in that order.
+    beam_taylor : xarray.DataArray
+        Beam-fit parameters ``[major, minor, pa]`` in radians with the
+        dimensions ``(time, taylor_term, polarization, beam_params)``, in that
+        order; those of polarization 0 restore every polarization.
+    pixel_size : float
+        Absolute image-cell size in radians.
+    processing_function_threads : int
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+    primary_beam : xarray.DataArray or None
+        Primary-beam power the corrected terms divide by; may be ``None``
+        without a corrected output.
+    primary_beam_limit : float
+        Beam cutoff below which corrected pixels are set to NaN.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or
+        ``"both"``.
+    restoring_beam : array_like or None
+        Target beam ``[major, minor, pa]`` in radians; ``None`` restores each
+        plane with its own beam.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
+
+    Returns
+    -------
+    products : dict[str, numpy.ndarray]
+        Requested arrays of :func:`restore_image_arrays`, keyed by
+        ``"apparent"`` and/or ``"primary_beam_corrected"``.
+    timing : dict
+        Timing of :func:`restore_image_arrays`.
+
+    Raises
+    ------
+    RuntimeError
+        If :func:`restore_image_arrays` did not make a requested product
+        (:func:`require_backend_product`).
     """
-    products, array_timing = _restore_image_arrays(
+    products, array_timing = restore_image_arrays(
         residual_ordered.values,
         model_ordered.values,
         beam_taylor.values,
@@ -1639,7 +1833,7 @@ def _restore_taylor_terms(
         if restoration_output in {"primary_beam_corrected", "both"}
         else set()
     ):
-        _require_backend_product(products, required_product)
+        require_backend_product(products, required_product)
     return products, array_timing
 
 
@@ -1939,7 +2133,7 @@ def restore_continuum_image(
     for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
         if plane_dimension in beam_plane.dims:
             beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
-    beam_taylor = _repeat_for_taylor(beam_plane, taylor_coord)
+    beam_taylor = repeat_for_taylor(beam_plane, taylor_coord)
     expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
     missing_beam_dims = [
         dim for dim in expected_beam_dims if dim not in beam_taylor.dims
@@ -1977,7 +2171,7 @@ def restore_continuum_image(
             pixel_size=pixel_size,
         )
     else:
-        products, array_timing = _restore_taylor_terms(
+        products, array_timing = restore_taylor_terms(
             residual_ordered,
             model_ordered,
             beam_taylor,

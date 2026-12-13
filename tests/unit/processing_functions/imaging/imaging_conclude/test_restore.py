@@ -19,14 +19,14 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-    _clean_beam_kernel_ft,
-    _convolve_with_clean_beam,
-    _elliptical_gaussian_kernel,
     _inverse_rfft2,
     _multiply_by_correcting_transform,
-    _restore_image_arrays,
+    clean_beam_kernel_ft,
+    convolve_with_clean_beam,
+    elliptical_gaussian_kernel,
     primary_beam_corrected_plane,
     restore_image,
+    restore_image_arrays,
 )
 
 
@@ -94,13 +94,13 @@ def _make_restore_xds(
 
 
 # ---------------------------------------------------------------------------
-# _elliptical_gaussian_kernel
+# elliptical_gaussian_kernel
 # ---------------------------------------------------------------------------
 
 
 class TestEllipticalGaussianKernel:
     def test_unit_peak_at_centre(self):
-        k = _elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float64)
+        k = elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float64)
         assert k[32, 32] == pytest.approx(1.0)
         assert k.max() == pytest.approx(1.0)
         assert np.unravel_index(np.argmax(k), k.shape) == (32, 32)
@@ -109,7 +109,7 @@ class TestEllipticalGaussianKernel:
         # The fit measures pa from m (axis 1) towards l (axis 0), so pa=0 puts
         # the major axis along m (axis 1) and the minor along l (axis 0).
         major_pix, minor_pix = 8.0, 4.0
-        k = _elliptical_gaussian_kernel(80, 80, major_pix, minor_pix, 0.0, np.float64)
+        k = elliptical_gaussian_kernel(80, 80, major_pix, minor_pix, 0.0, np.float64)
         c = 40
         # Half-power point is at +FWHM/2 from the centre along each axis.
         assert k[c, c + 4] == pytest.approx(0.5, abs=1e-6)  # along m (major, 8 px)
@@ -117,13 +117,13 @@ class TestEllipticalGaussianKernel:
 
     def test_orientation_pa_rotates_major_axis(self):
         # pa = pi/2 -> major axis rotates onto l (axis 0).
-        k = _elliptical_gaussian_kernel(80, 80, 8.0, 4.0, np.pi / 2, np.float64)
+        k = elliptical_gaussian_kernel(80, 80, 8.0, 4.0, np.pi / 2, np.float64)
         c = 40
         assert k[c + 4, c] == pytest.approx(0.5, abs=1e-6)  # major now along l
         assert k[c, c + 2] == pytest.approx(0.5, abs=1e-6)  # minor now along m
 
     def test_dtype(self):
-        k = _elliptical_gaussian_kernel(16, 16, 4.0, 4.0, 0.0, np.float32)
+        k = elliptical_gaussian_kernel(16, 16, 4.0, 4.0, 0.0, np.float32)
         assert k.dtype == np.float32
 
 
@@ -140,7 +140,7 @@ class TestRestoreImage:
         xds = _make_restore_xds(beams={(0, 0): (8.0 * delta, 4.0 * delta, 0.0)})
         out, _ = restore_image(xds)
         restored = out["SKY_RESTORED"].values
-        expected = _elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float32)
+        expected = elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float32)
         for pp in range(restored.shape[2]):
             np.testing.assert_allclose(restored[0, 0, pp], expected, atol=1e-5)
 
@@ -157,7 +157,7 @@ class TestRestoreImage:
         )
         out, _ = restore_image(xds)
         restored = out["SKY_RESTORED"].values
-        beam = _elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float32)
+        beam = elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float32)
         for pp in range(2):
             expected = 3.0 * beam + residual[0, 0, pp]
             np.testing.assert_allclose(restored[0, 0, pp], expected, atol=1e-5)
@@ -350,7 +350,7 @@ class TestEllipticalGaussianUvTaper:
 
         ny = nx = 128
         major, minor, pa = 9.0, 4.0, 0.6  # FWHM in pixels, pa in radians
-        kernel = _elliptical_gaussian_kernel(ny, nx, major, minor, pa, np.float64)
+        kernel = elliptical_gaussian_kernel(ny, nx, major, minor, pa, np.float64)
         kernel_ft = np.fft.fftshift(np.abs(np.fft.fft2(np.fft.ifftshift(kernel))))
         kernel_ft /= kernel_ft.max()
         # Pixel-index frequencies; the sky l axis runs opposite to the l pixel
@@ -497,7 +497,7 @@ class TestPrimaryBeamCorrectionInRestore:
         )
         reference = restore_image(xds, restoration_output="both")[0]
 
-        products, _ = _restore_image_arrays(
+        products, _ = restore_image_arrays(
             residual,
             model,
             xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values,
@@ -753,9 +753,9 @@ def test_none_restores_each_plane_with_its_own_beam(output, dtype, consume_model
     pixel_size = _pixel_size(xds)
     restored = _restored(xds, output, consume_model, None)
     for f, q in np.ndindex(2, 2):
-        kernel_ft = _clean_beam_kernel_ft(beams[(0, f)], 64, 64, pixel_size, dtype, 1)
+        kernel_ft = clean_beam_kernel_ft(beams[(0, f)], 64, 64, pixel_size, dtype, 1)
         if output != "primary_beam_corrected":
-            expected = _convolve_with_clean_beam(model[0, f, q], kernel_ft, 1)
+            expected = convolve_with_clean_beam(model[0, f, q], kernel_ft, 1)
             expected += residual[0, f, q]
             np.testing.assert_array_equal(restored["SKY_RESTORED"][0, f, q], expected)
         if output != "apparent":
@@ -808,7 +808,7 @@ def test_target_restore_matches_the_float64_construction(
     model = xds.SKY_MODEL.values.astype(np.float64)
     primary_beam = xds.PRIMARY_BEAM.values.astype(np.float64)
     restored = _restored(xds, output, consume_model, TARGET)
-    kernel_ft = _clean_beam_kernel_ft(TARGET, *shape, _pixel_size(xds), np.float64, 1)
+    kernel_ft = clean_beam_kernel_ft(TARGET, *shape, _pixel_size(xds), np.float64, 1)
     transform = _correcting_transform(*shape, PSF_PIXELS, TARGET_PIXELS)
     tolerance = 1e-6 if dtype == np.float32 else 1e-12
 
@@ -864,13 +864,13 @@ def test_correcting_transform_takes_the_psf_beam_to_the_target():
     sky[100, 40], sky[200, 61], sky[31, 18] = 1.0, -0.5, 2.0
 
     def made_with(beam):
-        kernel = _elliptical_gaussian_kernel(ny, nx, *beam, np.float64)
+        kernel = elliptical_gaussian_kernel(ny, nx, *beam, np.float64)
         return np.fft.irfft2(
             np.fft.rfft2(sky) * np.fft.rfft2(np.fft.ifftshift(kernel)), s=(ny, nx)
         )
 
     residual, expected = made_with(psf), made_with(target)
-    got = _restore_image_arrays(
+    got = restore_image_arrays(
         residual[None, None, None],
         np.zeros((1, 1, 1, ny, nx)),
         np.array(psf)[None, None, None],
@@ -911,7 +911,7 @@ def test_point_source_in_the_residual_keeps_its_peak(output, dtype):
     in the residual keeps its peak (Jy per target beam), not 0.25. The
     primary beam is 1 across the source, which the corrected plane divides
     before the convolution."""
-    residual = _elliptical_gaussian_kernel(64, 64, *PSF_PIXELS, dtype)
+    residual = elliptical_gaussian_kernel(64, 64, *PSF_PIXELS, dtype)
     xds = _with_primary_beam(
         _make_restore_xds(
             npol=1,
@@ -1031,12 +1031,12 @@ def test_planes_not_contained_or_without_a_fit_keep_their_residual(
     model = xds.SKY_MODEL.values.copy()
     primary_beam = xds.PRIMARY_BEAM.values.copy()
     restored = _restored(xds, output, consume_model, TARGET)
-    kernel_ft = _clean_beam_kernel_ft(TARGET, 64, 64, _pixel_size(xds), dtype, 1)
+    kernel_ft = clean_beam_kernel_ft(TARGET, 64, 64, _pixel_size(xds), dtype, 1)
     for f, q in np.ndindex(3, 2):
         if f == 0:
             continue
         if output != "primary_beam_corrected":
-            expected = _convolve_with_clean_beam(model[0, f, q], kernel_ft, 1)
+            expected = convolve_with_clean_beam(model[0, f, q], kernel_ft, 1)
             expected += residual[0, f, q]
             np.testing.assert_array_equal(restored["SKY_RESTORED"][0, f, q], expected)
         if output != "apparent":
@@ -1078,12 +1078,12 @@ def test_target_equal_within_the_tolerance_scales_the_residual(
     model = xds.SKY_MODEL.values.copy()
     primary_beam = xds.PRIMARY_BEAM.values.copy()
     restored = _restored(xds, output, False, target)
-    kernel_ft = _clean_beam_kernel_ft(target, 64, 64, _pixel_size(xds), dtype, 1)
+    kernel_ft = clean_beam_kernel_ft(target, 64, 64, _pixel_size(xds), dtype, 1)
     ratio = dtype((target[0] * target[1]) / (major * minor))
     for q in range(2):
         if output != "apparent":
             primary_beam_plane = primary_beam[0, 0, q]
-            expected = _convolve_with_clean_beam(
+            expected = convolve_with_clean_beam(
                 _divided(model[0, 0, q], primary_beam_plane, 0, dtype), kernel_ft, 1
             )
             expected += (
@@ -1094,7 +1094,7 @@ def test_target_equal_within_the_tolerance_scales_the_residual(
             )
             assert np.isfinite(expected[primary_beam_plane >= 0.2]).all()
         if output != "primary_beam_corrected":
-            expected = _convolve_with_clean_beam(model[0, 0, q], kernel_ft, 1)
+            expected = convolve_with_clean_beam(model[0, 0, q], kernel_ft, 1)
             expected += residual[0, 0, q] * ratio
             np.testing.assert_array_equal(restored["SKY_RESTORED"][0, 0, q], expected)
 
@@ -1315,10 +1315,8 @@ def test_restore_transforms_with_three_workers_stay_within_rounding(
     primary_beam = np.linspace(0.05, 1.0, n * n).reshape(n, n).astype(dtype)
 
     def run(workers):
-        kernel_ft = _clean_beam_kernel_ft(
-            beam, n, n, delta, dtype, workers, fft_backend
-        )
-        convolved = _convolve_with_clean_beam(
+        kernel_ft = clean_beam_kernel_ft(beam, n, n, delta, dtype, workers, fft_backend)
+        convolved = convolve_with_clean_beam(
             plane.copy(), kernel_ft, workers, fft_backend
         )
         corrected = primary_beam_corrected_plane(
@@ -1385,7 +1383,7 @@ def test_the_primary_beam_corrected_plane_runs_in_its_fft_backend(
     rng = np.random.default_rng(3)
     plane = rng.standard_normal((n, n)).astype(np.float32)
     primary_beam = np.linspace(0.05, 1.0, n * n).reshape(n, n).astype(np.float32)
-    kernel_ft = _clean_beam_kernel_ft(
+    kernel_ft = clean_beam_kernel_ft(
         [4.0 * delta, 2.5 * delta, 0.4], n, n, delta, np.float32, 1, fft_backend
     )
     seen = _fft_backends_seen(monkeypatch)

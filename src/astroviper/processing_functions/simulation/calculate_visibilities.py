@@ -53,8 +53,26 @@ def _broadcast_index(n: int, size: int) -> int:
     return n if size == 1 else 1
 
 
-def _rotation_vectors(phase_center, source_ra_dec, n_time):
-    """``k_s(t)`` and ``n_s(t)`` of the module docstring, for every time and source."""
+def rotation_vectors(phase_center, source_ra_dec, n_time):
+    """``k_s(t)`` and ``n_s(t)`` of the module docstring, for every time and source.
+
+    Parameters
+    ----------
+    phase_center : np.ndarray, [n_time | 1, 2], radians
+        Phase centre (per time or fixed).
+    source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], radians
+        Right ascension and declination of the sources (per time or fixed).
+    n_time : int
+        Number of times.
+
+    Returns
+    -------
+    k : np.ndarray, [n_time, n_source, 3] float64
+        Rotated direction vector of every source, ``uvw_rotation_matrix @ lmn_rot``
+        of :func:`~astroviper.utils.coordinate_transforms.calculate_uvw_rotation`.
+    n : np.ndarray, [n_time, n_source] float64
+        ``n`` direction cosine of every source, ``1 - lmn_rot[2]``.
+    """
     n_source = source_ra_dec.shape[1]
     f_pc_time = _broadcast_index(n_time, phase_center.shape[0])
     f_src_time = _broadcast_index(n_time, source_ra_dec.shape[0])
@@ -421,7 +439,7 @@ def _calculate_visibilities_numpy(
     chan_index = np.arange(n_chan) // f_flux_chan
     visibility = np.zeros((n_time, n_baseline, n_chan, n_pol), dtype=np.complex128)
     jones_all = np.empty((n_antenna, n_chan, 4), dtype=np.complex128)
-    k, n = _rotation_vectors(phase_center, source_ra_dec, n_time)
+    k, n = rotation_vectors(phase_center, source_ra_dec, n_time)
 
     for i_time in range(n_time):
         pa = parallactic_angle[i_time]

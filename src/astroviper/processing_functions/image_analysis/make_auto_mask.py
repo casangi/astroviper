@@ -120,8 +120,22 @@ def _plane_thresholds(peak, sidelobe, location, noise, params):
     )
 
 
-def _prune(mask, min_pixels):
-    """``mask`` without its 4-connected regions of fewer than ``min_pixels``."""
+def prune(mask, min_pixels):
+    """``mask`` without its 4-connected regions of fewer than ``min_pixels``.
+
+    Parameters
+    ----------
+    mask : numpy.ndarray
+        2-D bool.
+    min_pixels : float
+        Regions of fewer pixels are removed.
+
+    Returns
+    -------
+    numpy.ndarray
+        Bool, shaped as ``mask``; ``mask`` itself, not a copy, when no pixel is
+        set.
+    """
     if not mask.any():
         return mask
     box = _bounding_box(mask)
@@ -221,7 +235,7 @@ def _update_plane_mask(
         Do not update the mask of this plane again.
     """
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _elliptical_gaussian_kernel,
+        elliptical_gaussian_kernel,
     )
 
     major, minor, position_angle = (float(value) for value in beam)
@@ -250,7 +264,7 @@ def _update_plane_mask(
 
     major_pixels = params["smooth_factor"] * major / delta
     kernel_size = 2 * math.ceil(KERNEL_HALF_WIDTH * major_pixels) + 1
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         kernel_size,
         kernel_size,
         major_pixels,
@@ -268,14 +282,14 @@ def _update_plane_mask(
 
     mask = plane > mask_threshold
     if params["min_beam_fraction"] > 0:
-        mask = _prune(mask & support, prune_pixels)
+        mask = prune(mask & support, prune_pixels)
     mask = _smooth_and_cut(mask, kernel, params["cut_threshold"], fft_backend)
     mask |= previous_mask
 
     if params["grow_iterations"] > 0 and previous_mask.any():
         grown = _grow(previous_mask, plane > grow_threshold, params["grow_iterations"])
         if params["min_beam_fraction"] > 0 and params["grow_prune"]:
-            grown = _prune(grown, prune_pixels)
+            grown = prune(grown, prune_pixels)
         mask |= _smooth_and_cut(grown, kernel, params["cut_threshold"], fft_backend)
 
     if params["negative_threshold"] > 0:

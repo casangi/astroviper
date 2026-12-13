@@ -48,7 +48,7 @@ def test_stored_data_group(tmp_path):
         json.dumps({"attributes": {"data_groups": {"base": group}}})
     )
     assert (
-        node_task_io._stored_data_group(str(tmp_path / "ps.zarr"), "ms0", "base")
+        node_task_io.stored_data_group(str(tmp_path / "ps.zarr"), "ms0", "base")
         == group
     )
 

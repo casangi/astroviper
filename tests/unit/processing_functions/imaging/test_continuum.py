@@ -33,13 +33,13 @@ from astroviper.processing_functions.imaging.imager_continuum_single_field impor
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     NO_FIT_BEAM,
-    _divide_taylor_polynomials,
     _restored_spectral_products,
+    divide_taylor_polynomials,
     restore_continuum_image,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-    _convert_primary_beam_to_reference_frequency,
-    _mfs_channel_imaging_weight_sums,
+    convert_primary_beam_to_reference_frequency,
+    mfs_channel_imaging_weight_sums,
 )
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_continuum_single_field,
@@ -355,7 +355,7 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
 def test_primary_beam_correction_restores_every_taylor_term():
     """PB correction uses the model-first convention for every Taylor term."""
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _clean_beam_kernel_ft,
+        clean_beam_kernel_ft,
         primary_beam_corrected_plane,
     )
 
@@ -375,7 +375,7 @@ def test_primary_beam_correction_restores_every_taylor_term():
     corrected = result["SKY_RESTORED_FLAT_SKY"]
     assert corrected.dims == ("time", "taylor_term", "polarization", "l", "m")
 
-    kernel_ft = _clean_beam_kernel_ft(beam[0, 0], 8, 8, 1.0e-5, model.dtype, 1)
+    kernel_ft = clean_beam_kernel_ft(beam[0, 0], 8, 8, 1.0e-5, model.dtype, 1)
     for term in range(image.sizes["taylor_term"]):
         expected = primary_beam_corrected_plane(
             primary_beam[0, 0],
@@ -525,7 +525,7 @@ def test_spectral_index_error_is_finite_when_taylor_one_is_zero():
 def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore():
     """MFS restores intrinsic coefficients obtained from J(x) = A(x) I(x)."""
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _restore_image_arrays,
+        restore_image_arrays,
     )
 
     image = make_continuum_image()
@@ -566,7 +566,7 @@ def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore()
         continuum_mode="mfs",
     )
 
-    expected_products, _ = _restore_image_arrays(
+    expected_products, _ = restore_image_arrays(
         intrinsic_residual,
         intrinsic_model,
         np.repeat(
@@ -581,7 +581,7 @@ def test_mfs_restoration_divides_primary_beam_taylor_polynomial_before_restore()
         result.SKY_RESTORED_FLAT_SKY,
         expected_products["apparent"],
     )
-    expected_residual = _divide_taylor_polynomials(
+    expected_residual = divide_taylor_polynomials(
         image.SKY_RESIDUAL,
         image.PRIMARY_BEAM_TAYLOR,
         0.2,
@@ -601,8 +601,8 @@ def test_mfs_taylor_division_excludes_zero_beam_at_zero_limit():
     beam.data[:, 0, :, 0, 0] = 0.0
     beam.data[:, 0, :, 0, 1] = np.nan
 
-    divided = _divide_taylor_polynomials(apparent, beam, limit=0.0)
-    model_divided = _divide_taylor_polynomials(
+    divided = divide_taylor_polynomials(apparent, beam, limit=0.0)
+    model_divided = divide_taylor_polynomials(
         apparent,
         beam,
         limit=0.0,
@@ -655,14 +655,14 @@ def _apply(planes, transform):
 
 def _target_kernel_and_transform():
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _clean_beam_kernel_ft,
+        clean_beam_kernel_ft,
     )
     from tests.unit.processing_functions.imaging.imaging_conclude.test_restore import (
         _correcting_transform,
     )
 
     return (
-        _clean_beam_kernel_ft(TARGET_BEAM, 32, 32, 1.0e-5, np.float64, 1),
+        clean_beam_kernel_ft(TARGET_BEAM, 32, 32, 1.0e-5, np.float64, 1),
         _correcting_transform(32, 32, PSF_BEAM_PIXELS, TARGET_BEAM_PIXELS),
     )
 
@@ -691,7 +691,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
         data=_apply(image.SKY_RESIDUAL, transform)
     )
     divided_model, divided_residual = (
-        _divide_taylor_polynomials(
+        divide_taylor_polynomials(
             image[name].astype(np.float64), primary_beam_taylor, 0.2, **options
         ).values
         for name, options in (
@@ -733,7 +733,7 @@ def test_mfs_restore_to_a_target_convolves_the_taylor_divided_residual(
     def spectral_products(residual):
         return _restored_spectral_products(
             corrected,
-            _divide_taylor_polynomials(residual, result.PRIMARY_BEAM_TAYLOR, 0.2),
+            divide_taylor_polynomials(residual, result.PRIMARY_BEAM_TAYLOR, 0.2),
             flat_noise_restored_zero_da=flat_noise_zero,
             flat_noise_residual_zero_da=result.SKY_RESIDUAL.isel(
                 taylor_term=0, drop=True
@@ -788,7 +788,7 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
 def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
     """Every Taylor term's principal residual takes the Taylor-zero H."""
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-        _mtmfs_principal_residual_for_restoration,
+        mtmfs_principal_residual_for_restoration,
     )
 
     image = _continuum_target_image(dtype).drop_dims("psf_taylor_order")
@@ -799,7 +799,7 @@ def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
         psf,
     )
     residual = image.SKY_RESIDUAL.copy(deep=True)
-    principal = _mtmfs_principal_residual_for_restoration(
+    principal = mtmfs_principal_residual_for_restoration(
         image.SKY_RESIDUAL, image.POINT_SPREAD_FUNCTION
     )
     kernel_ft, transform = _target_kernel_and_transform()
@@ -852,7 +852,7 @@ def test_mfs_target_that_does_not_contain_the_psf_beam_keeps_the_residual(
     import toolviper.utils.logger as logger
 
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _restore_image_arrays,
+        restore_image_arrays,
     )
 
     messages = []
@@ -860,7 +860,7 @@ def test_mfs_target_that_does_not_contain_the_psf_beam_keeps_the_residual(
     image = _continuum_target_image(np.float64)
     narrow = [5.0e-5, 1.5e-5, 0.3]
     divided = {
-        name: _divide_taylor_polynomials(
+        name: divide_taylor_polynomials(
             image[name], image.PRIMARY_BEAM_TAYLOR, 0.2, **options
         ).values
         for name, options in (
@@ -868,7 +868,7 @@ def test_mfs_target_that_does_not_contain_the_psf_beam_keeps_the_residual(
             ("SKY_RESIDUAL", {}),
         )
     }
-    expected = _restore_image_arrays(
+    expected = restore_image_arrays(
         divided["SKY_RESIDUAL"],
         divided["SKY_MODEL"],
         np.broadcast_to(narrow, (1, 2, 1, 3)),
@@ -2091,7 +2091,7 @@ def test_mfs_primary_beam_is_evaluated_at_reference_frequency(
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    result = _convert_primary_beam_to_reference_frequency(
+    result = convert_primary_beam_to_reference_frequency(
         image,
         image_params=image_params,
         reference_frequency=1.5e9,
@@ -2155,7 +2155,7 @@ def test_mfs_channel_imaging_weight_sums_accumulate_children_and_nan_flags():
         }
     )
 
-    actual = _mfs_channel_imaging_weight_sums(processing_set, image, "base")
+    actual = mfs_channel_imaging_weight_sums(processing_set, image, "base")
 
     np.testing.assert_array_equal(actual, [[13.0, 16.0], [19.0, 18.0]])
     assert actual.attrs["description"].startswith("Post-flagging")
@@ -2197,7 +2197,7 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
         coords={"frequency": frequency, "polarization": polarization},
     )
 
-    result = _convert_primary_beam_to_reference_frequency(
+    result = convert_primary_beam_to_reference_frequency(
         image,
         image_params={"image_size": [1, 1]},
         reference_frequency=1.0e9,
@@ -2824,8 +2824,8 @@ def test_continuum_statistics_record_taylor_zero_entropy():
 @pytest.mark.parametrize("explicit_mask", [False, True])
 def test_refreshed_statistics_respect_clean_support(explicit_mask):
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-        _continuum_clean_support,
         build_continuum_residual_imaging_dict,
+        continuum_clean_support,
     )
 
     image = xr.Dataset(
@@ -2850,7 +2850,7 @@ def test_refreshed_statistics_respect_clean_support(explicit_mask):
     if explicit_mask:
         image["MASK"] = (("l", "m"), [[True, False], [True, True]])
         image.attrs["data_groups"]["residual"]["mask"] = "MASK"
-    support = _continuum_clean_support(
+    support = continuum_clean_support(
         image,
         "residual",
         image.R.isel(taylor_term=0, drop=True),

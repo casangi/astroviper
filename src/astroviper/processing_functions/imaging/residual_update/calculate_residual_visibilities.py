@@ -2,6 +2,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from astroviper.utils.param_docs import shares_param_docs
 
 
 def calculate_residual_visibilities(
@@ -73,8 +74,13 @@ def calculate_residual_visibilities(
         )
 
 
-def _residual_visibilities_to_grid(ps_xdt, ps_data_group_name, visibility_memory_mode):
+@shares_param_docs
+def residual_visibilities_to_grid(ps_xdt, ps_data_group_name, visibility_memory_mode):
     """Form the residual visibilities of a later continuum cycle in recompute mode.
+
+    With ``visibility_memory_mode="recompute"`` the residual visibilities are
+    formed in the ``"residual"`` data group; the cached modes grid the model
+    visibilities.
 
     Parameters
     ----------
@@ -84,8 +90,14 @@ def _residual_visibilities_to_grid(ps_xdt, ps_data_group_name, visibility_memory
     ps_data_group_name : str
         Data group of the observed visibilities.
     visibility_memory_mode : str
-        ``"recompute"`` forms the residual visibilities in the ``"residual"``
-        data group; the cached modes grid the model visibilities.
+        Continuum residual-update storage policy for observed visibility grids.
+        ``"in_memory"`` retains the first-cycle grid in driver memory, while
+        ``"in_place"`` stores it temporarily in the image Zarr store. Later
+        cycles grid only the predicted-model contribution and subtract it from
+        the cached observed grid. ``"recompute"`` instead reloads the original
+        observed visibilities and grids their visibility-domain residual every
+        cycle. MFS caches the globally reduced Taylor UV grid; MVC caches each
+        map task's exclusively owned frequency-resolved UV planes.
 
     Returns
     -------

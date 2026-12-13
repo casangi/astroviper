@@ -1495,7 +1495,7 @@ def test_divergence_test_is_off_by_default():
 @pytest.mark.parametrize(("gain", "iterations"), [(0.1, 4), (0.5, 2)])
 def test_divergence_test_stops_a_fixed_gain_runaway(dtype, gain, iterations):
     """The divergence test shared with the other deconvolvers, with the factors
-    deconvolve() derives from the gain (_divergence_factors)."""
+    deconvolve() derives from the gain (divergence_factors)."""
     residual, psf = _negative_transfer_problem(dtype)
     result = mtmfs.clean(
         residual,

@@ -633,7 +633,7 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(
     report."""
     import html
 
-    from astroviper.utils.report import _captured
+    from astroviper.utils.report import captured
 
     keep = ["sky_residual", "sky_model", "point_spread_function", "primary_beam"]
     image_params = {
@@ -647,7 +647,7 @@ def test_report_of_a_run_that_leaves_samples_off_the_uv_grid(
         "time_coords": [0],
         "fft_padding": 1.2,
     }
-    result, logged = _captured(
+    result, logged = captured(
         _image,
         processing_set,
         str(tmp_path / "coarse.img.zarr"),

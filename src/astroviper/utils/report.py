@@ -37,9 +37,12 @@ __all__ = [
     "add_report_time",
     "add_schema_check",
     "add_tree",
+    "captured",
     "make_report",
+    "parameter_text",
     "report_files_directory",
     "report_kernels",
+    "report_name",
     "report_path",
 ]
 
@@ -73,8 +76,23 @@ _CSS = """
 """
 
 
-def _report_name(store):
-    """The path of ``store`` without its store suffix (``.img.zarr``, ...)."""
+def report_name(store):
+    """The path of ``store`` without its store suffix (``.img.zarr``, ...).
+
+    Parameters
+    ----------
+    store : str or os.PathLike
+        The output store of the distributed application (an image store or a
+        processing set).
+
+    Returns
+    -------
+    str
+        ``os.path.normpath(str(store))`` without the first suffix of
+        ``_STORE_SUFFIXES`` (``.img.zarr``, ``.ps.zarr``, ``.img.fits``,
+        ``.zarr``, ``.fits``) that it ends with; the normalized path itself
+        without one.
+    """
     path = os.path.normpath(str(store))
     for suffix in _STORE_SUFFIXES:
         if path.endswith(suffix):
@@ -104,14 +122,14 @@ def report_path(store, report):
         raise ValueError(f"report must be one of {REPORT_FORMATS}; got {report!r}.")
     if report == "notebook":
         return None
-    return f"{_report_name(store)}_report.{report}"
+    return f"{report_name(store)}_report.{report}"
 
 
 def report_files_directory(store):
     """The directory of the products the report of ``store`` makes,
     ``<name>_report_files`` next to ``store`` (see :func:`report_path`); on the
     file system of ``store``, so that remote workers can write into it."""
-    return f"{_report_name(store)}_report_files"
+    return f"{report_name(store)}_report_files"
 
 
 def make_report(report_function, *args, **kwargs):
@@ -549,13 +567,30 @@ class _PdfFlow:
         self._pages.close()
 
 
-def _captured(function, *args, **kwargs):
-    """``function(*args, **kwargs)`` and the messages it logged at INFO and
-    above, one per line: ``(result, text)``.
+def captured(function, *args, **kwargs):
+    """Call ``function`` and collect the messages it logs at INFO and above.
 
     The plot functions log their notes and summaries to the toolviper logger;
     the report shows the figure, or the logged reason as a note when there is
-    none.
+    none. When the logger's effective level is above INFO, the logger is set to
+    INFO for the call and each of its handlers to at least that effective level,
+    so that they still drop the records below it; the levels are restored
+    afterwards. An exception of ``function`` propagates.
+
+    Parameters
+    ----------
+    function : callable
+        The function to call.
+    *args, **kwargs
+        Passed to ``function``.
+
+    Returns
+    -------
+    result : object
+        What ``function(*args, **kwargs)`` returns.
+    text : str
+        The messages logged to the toolviper logger at INFO and above during
+        the call, one per line, stripped (``""`` without any).
     """
     import logging
 
@@ -766,8 +801,21 @@ def _value_text(value):
     return repr(value)
 
 
-def _parameter_text(value):
-    """:func:`_value_text`, cut to :data:`_PARAMETER_TEXT_LIMIT` characters."""
+def parameter_text(value):
+    """The text of a parameter value in the parameters tables of a report.
+
+    Parameters
+    ----------
+    value : object
+        The parameter value.
+
+    Returns
+    -------
+    str
+        :func:`_value_text` of ``value``; a text longer than
+        :data:`_PARAMETER_TEXT_LIMIT` (300) characters is cut to its first 297
+        characters and ``"..."``.
+    """
     text = _value_text(value)
     if len(text) > _PARAMETER_TEXT_LIMIT:
         text = text[: _PARAMETER_TEXT_LIMIT - 3] + "..."
@@ -839,7 +887,7 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
                             # a derived text is shown as it is
                             value
                             if isinstance(value, str) and rows is derived
-                            else _parameter_text(value)
+                            else parameter_text(value)
                             for value in rows.values()
                         ]
                     },
@@ -852,7 +900,7 @@ def add_parameters_section(document, parameters, defaults=None, derived=None):
         if isinstance(value, dict) and value:
             document.table(
                 pd.DataFrame(
-                    {"value": [_parameter_text(item) for item in value.values()]},
+                    {"value": [parameter_text(item) for item in value.values()]},
                     index=pd.Index([str(key) for key in value], name=name),
                 ),
                 caption=f"{name}, as passed.",
@@ -1147,7 +1195,7 @@ def add_dataset_tables(document, dataset, name):
             "size": int(coord.size),
             "values": _coordinate_range(coord.values),
             "units": _units_text(coord.attrs),
-            "attributes": _parameter_text(other) if other else "",
+            "attributes": parameter_text(other) if other else "",
         }
     if rows:
         document.table(
@@ -1368,7 +1416,7 @@ def add_processing_section(
         )
 
     document.subsection("Task stream")
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_stream,
         return_dict,
         timing_phases=timing_phases,
@@ -1393,7 +1441,7 @@ def add_processing_section(
             f"one task, of {float(frame[columns['task']].iloc[0]):.4g} s.",
         )
     else:
-        distribution = _captured(
+        distribution = captured(
             plot_task_time_distribution, return_dict, task_columns=task_columns
         )
     phase_columns = None
@@ -1422,7 +1470,7 @@ def add_processing_section(
         ),
         (
             "Task phase times",
-            _captured(
+            captured(
                 plot_task_phase_times,
                 return_dict,
                 columns=phase_columns,
@@ -1459,7 +1507,7 @@ def _add_resource_figures(document, return_dict):
         ("core", plot_core_resource_usage),
         ("task", plot_task_resource_usage),
     ):
-        axes, printed = _captured(function, return_dict)
+        axes, printed = captured(function, return_dict)
         if axes is None or all(ax is None for ax in axes.values()):
             reasons[view] = printed
         else:

@@ -11,10 +11,10 @@ import xarray as xr
 from astroviper.processing_functions.image_analysis.common_beam import (
     _beam_covariance,
     _beam_from_covariance,
-    _correcting_covariance,
     _eigenvalues,
     common_beam,
     correcting_beam,
+    correcting_covariance,
 )
 
 # The module itself (the package re-exports the function under its name).
@@ -537,9 +537,9 @@ def test_containment_tolerance_does_not_grow_with_the_axis_ratio(axis_ratio):
         for shortfall, state in ((4e-7, "contained"), (1e-6, "not contained")):
             target = beam[0].copy()
             target[axis] *= 1.0 - shortfall
-            assert _correcting_covariance(beam, target)[2].tolist() == [state]
+            assert correcting_covariance(beam, target)[2].tolist() == [state]
     hidden = beam[0] * [1.0 - 4.9e-7, 1.0 - 4e-6, 1.0]
-    assert _correcting_covariance(beam, hidden)[2].tolist() == ["not contained"]
+    assert correcting_covariance(beam, hidden)[2].tolist() == ["not contained"]
     with pytest.raises(ValueError, match="does not contain"):
         correcting_beam(beam, beam[0] * [1.0, 0.955, 1.0])
 
@@ -617,7 +617,7 @@ def test_correcting_covariance_states_without_raising():
             [0.0, 0.0, 0.0],
         ]
     )
-    covariance, area_ratio, state = _correcting_covariance(beams, target)
+    covariance, area_ratio, state = correcting_covariance(beams, target)
     assert state.tolist() == [
         "contained",
         "contained",
@@ -647,10 +647,10 @@ def test_correcting_covariance_is_zero_for_the_beam_itself():
     )
     for index in np.ndindex(beams.shape[:-1]):
         for target in (beams[index], common_beam(beams[index][None, None, None])):
-            covariance, area_ratio, state = _correcting_covariance(beams, target)
+            covariance, area_ratio, state = correcting_covariance(beams, target)
             np.testing.assert_array_equal(covariance[index], 0.0)
             assert area_ratio[index] == 1.0 and state[index] == "contained"
-            covariance, area_ratio, state = _correcting_covariance(beams[index], target)
+            covariance, area_ratio, state = correcting_covariance(beams[index], target)
             np.testing.assert_array_equal(covariance, 0.0)
             assert area_ratio == 1.0 and state == "contained"
 
@@ -659,7 +659,7 @@ def test_correcting_covariance_sets_rounding_to_zero():
     beam = radians([(10.0, 1.0, 80.0)])[0]
     target = beam.astype(np.float32).astype(np.float64)
     difference = _beam_covariance(target) - _beam_covariance(beam)
-    covariance, _, state = _correcting_covariance(beam, target)
+    covariance, _, state = correcting_covariance(beam, target)
     assert state == "contained"
     smallest, largest = _eigenvalues(covariance)
     np.testing.assert_allclose(largest, _eigenvalues(difference)[1], rtol=1e-12)
@@ -670,11 +670,11 @@ def test_beam_covariance_is_the_second_moment_of_the_restore_kernel():
     """The frame of the restore's clean beam: the major axis along (sin pa, -cos pa) in
     (l index, m index)."""
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-        _elliptical_gaussian_kernel,
+        elliptical_gaussian_kernel,
     )
 
     major, minor, pa = 14.0, 6.0, 0.4
-    kernel = _elliptical_gaussian_kernel(129, 129, major, minor, pa, np.float64)
+    kernel = elliptical_gaussian_kernel(129, 129, major, minor, pa, np.float64)
     offsets = np.arange(129) - 64
     l_index, m_index = np.meshgrid(offsets, offsets, indexing="ij")
     weights = kernel / kernel.sum()

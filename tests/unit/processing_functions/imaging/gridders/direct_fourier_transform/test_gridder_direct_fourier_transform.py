@@ -15,8 +15,8 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
-    _model_visibilities,
     image_direction_cosines,
+    model_visibilities,
     normalize_dft_image,
 )
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
@@ -171,7 +171,7 @@ def _main_predict(ms_xds, img_xds, model, frequency_map, arguments):
     )
     time_map = np.zeros(ms_xds.sizes["time"], dtype=np.int64)
     pol_map = np.arange(ms_xds.sizes["polarization"], dtype=np.int64)
-    model_visibilities = _model_visibilities(
+    output_visibilities = model_visibilities(
         ms_xds,
         ms_data_group_in,
         ms_data_group_out,
@@ -181,7 +181,7 @@ def _main_predict(ms_xds, img_xds, model, frequency_map, arguments):
     l, m = image_direction_cosines(img_xds)
     dft_predict(
         np.ascontiguousarray(model),
-        model_visibilities.values,
+        output_visibilities.values,
         np.ascontiguousarray(ms_xds.UVW.values, dtype=np.float64),
         np.ascontiguousarray(ms_xds.frequency.values, dtype=np.float64),
         np.ascontiguousarray(frequency_map, dtype=np.int64),

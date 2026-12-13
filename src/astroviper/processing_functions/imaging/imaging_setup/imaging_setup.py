@@ -89,7 +89,8 @@ def _attach_continuum_metadata(
     return img_xds
 
 
-def _mfs_channel_imaging_weight_sums(
+@shares_param_docs
+def mfs_channel_imaging_weight_sums(
     ps_xdt,
     img_xds,
     processing_set_data_group_name,
@@ -111,12 +112,23 @@ def _mfs_channel_imaging_weight_sums(
     img_xds : xarray.Dataset
         MFS image whose frequency and correlation coordinates define the output.
     processing_set_data_group_name : str
-        Data group that registers ``weight_imaging`` in every processing child.
+        Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
 
     Returns
     -------
     xarray.DataArray
         Imaging-weight sums with dimensions ``(frequency, polarization)``.
+
+    Raises
+    ------
+    KeyError
+        If a child lacks the data group ``processing_set_data_group_name`` or
+        the variable of its ``weight_imaging`` role.
+    ValueError
+        If a child's imaging weights do not have the dimensions ``time``,
+        ``frequency``, ``polarization`` and one baseline dimension, have a
+        polarization that does not match exactly one image polarization or
+        have an infinite value, or if a sum is not finite.
     """
     import xarray as xr
 
@@ -214,7 +226,8 @@ def _mfs_channel_imaging_weight_sums(
     )
 
 
-def _convert_primary_beam_to_reference_frequency(
+@shares_param_docs
+def convert_primary_beam_to_reference_frequency(
     img_xds,
     *,
     image_params,
@@ -250,6 +263,72 @@ def _convert_primary_beam_to_reference_frequency(
     ``n_taylor_terms`` and ``reference_frequency`` are the supplied Taylor basis
     already validated at the setup boundary. Do not infer a different order or
     repeat configuration validation while constructing these runtime products.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        MFS image with ``time``, ``polarization``, ``l`` and ``m``
+        coordinates, ``frequency`` with ``make_primary_beam_taylor``, and the
+        data group ``image_data_group_in_name``. Modified in place.
+    image_params : dict
+        Image geometry and primary-beam prescription: ``image_size`` and
+        ``cell_size`` (the beam is centred at ``image_size // 2``),
+        ``primary_beam_model`` (``"airy"``, the default, or ``"casa_airy"``),
+        ``list_dish_diameters`` and ``list_blockage_diameters`` in metres
+        (default ``[10.7]`` and ``[0.75]``), ``primary_beam_ipower`` (default
+        2) and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``. The
+        dictionary is not modified.
+    reference_frequency : float
+        Taylor reference frequency in Hz: the reference beam is evaluated
+        there, and the fit expands in
+        ``(frequency - reference_frequency) / reference_frequency``.
+    n_taylor_terms : int
+        Number of Taylor terms of the fit.
+    float_dtype : numpy.dtype
+        Precision of the evaluated beams (``PRIMARY_BEAM_REFERENCE``); the
+        Taylor-fit products are float64.
+    image_data_group_in_name : str, optional
+        Image data group that gets the ``primary_beam_reference`` role.
+        Default ``"residual"``.
+    make_primary_beam_taylor : bool, optional
+        Collect the first-cycle inputs needed for primary-beam Taylor products.
+        Distributed MFS and MVC form additive Taylor-fit inputs in map tasks,
+        fit the globally reduced beam in the first append node, and keep the
+        fitted diagnostic outside the iterative image and static cache.
+    channel_imaging_weight_sums : xarray.DataArray or None, optional
+        Imaging-weight sums with exactly the dimensions ``frequency`` and
+        ``polarization`` and the image's coordinates, as
+        :func:`mfs_channel_imaging_weight_sums` makes them; required with
+        ``make_primary_beam_taylor``. Default ``None``.
+    channel_lookup_frequency_max : array_like or None, optional
+        Upper frequency in Hz of the Airy lookup table of each image channel,
+        one finite value per channel, not below the channel's frequency.
+        Default ``None``: the largest channel frequency for every channel.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``img_xds`` with ``PRIMARY_BEAM_REFERENCE`` (``time, polarization, l,
+        m``), the beam at ``reference_frequency``, as the
+        ``primary_beam_reference`` role of ``image_data_group_in_name``, and,
+        with ``make_primary_beam_taylor``, the additive Taylor-fit products
+        ``MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR`` (``time, taylor_term,
+        polarization, l, m``) and ``MFS_PRIMARY_BEAM_FIT_MOMENTS`` (``time,
+        psf_taylor_order, polarization``, with ``2 * n_taylor_terms - 1``
+        orders).
+
+    Raises
+    ------
+    KeyError
+        If ``img_xds`` has no data group ``image_data_group_in_name``.
+    ValueError
+        With ``make_primary_beam_taylor``, if the image frequencies are not a
+        nonempty one-dimensional array of finite values, if
+        ``channel_imaging_weight_sums`` is ``None``, does not have exactly the
+        dimensions ``frequency`` and ``polarization``, differs from the image
+        in either coordinate or has a value that is not finite or is negative,
+        or if ``channel_lookup_frequency_max`` does not have one finite value
+        per channel, none below its channel's frequency.
     """
     import numpy as np
     import xarray as xr

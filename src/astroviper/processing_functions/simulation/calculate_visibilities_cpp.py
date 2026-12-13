@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 
 from astroviper.processing_functions.simulation.calculate_visibilities import (
-    _rotation_vectors,
+    rotation_vectors,
 )
 
 
@@ -87,7 +87,7 @@ def calculate_visibilities_cpp(
     mueller_selection = np.ascontiguousarray(mueller_selection, dtype=np.int64)
 
     n_time, n_baseline, _ = uvw.shape
-    k_vector, n = _rotation_vectors(phase_center, source_ra_dec, n_time)
+    k_vector, n = rotation_vectors(phase_center, source_ra_dec, n_time)
     inverse_n = 1.0 / n
 
     if pointing_ra_dec is None:

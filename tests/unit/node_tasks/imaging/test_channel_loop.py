@@ -17,15 +17,15 @@ import xarray as xr
 
 from astroviper.node_tasks.imaging.image_cube_single_field import (
     _channel_cycle_control_params,
-    _chunk_task_coords,
     _combine_channel_timing_frames,
     _image_channel_start,
     _ImageChunkAccumulator,
     _remap_imaging_dict_to_global_channels,
-    _select_processing_set_channel,
     _shift_imaging_dict_channels,
-    _visibility_to_image_frequency_maps,
     _with_image_spectral_reference,
+    chunk_task_coords,
+    select_processing_set_channel,
+    visibility_to_image_frequency_maps,
 )
 from astroviper.processing_functions.imaging.utils.imaging_dict import (
     Key,
@@ -593,13 +593,13 @@ def test_chunk_task_coords():
         "frequency": {"data": np.array([1.0, 2.0, 3.0, 4.0]), "slice": slice(10, 14)},
         "other": {"data": [0]},
     }
-    chunk = _chunk_task_coords(task_coords, None, 1, 3)
+    chunk = chunk_task_coords(task_coords, None, 1, 3)
     assert chunk["frequency"]["slice"] == slice(11, 13)
     np.testing.assert_array_equal(chunk["frequency"]["data"], [2.0, 3.0])
     assert chunk["other"] is task_coords["other"]
     assert task_coords["frequency"]["slice"] == slice(10, 14)  # input untouched
     # Without a task slice the data_selection offset places the chunk.
-    chunk = _chunk_task_coords(
+    chunk = chunk_task_coords(
         {"frequency": {"data": np.array([1.0, 2.0])}},
         {"ms": {"frequency": slice(7, 9)}},
         0,
@@ -622,11 +622,11 @@ def test_select_processing_set_channel_maps_visibility_channels():
         }
     )
     img_xds = xr.Dataset(coords={"frequency": image_frequencies})
-    frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     np.testing.assert_array_equal(frequency_maps["ms_a"], [0, 0, 1, 1, 2, 2])
     np.testing.assert_array_equal(frequency_maps["ms_b"], [0, 1])
 
-    chan1 = _select_processing_set_channel(ps_xdt, frequency_maps, 1)
+    chan1 = select_processing_set_channel(ps_xdt, frequency_maps, 1)
     assert sorted(chan1) == ["ms_a", "ms_b"]
     np.testing.assert_array_equal(chan1["ms_a"].frequency.values, [1.08e9, 1.12e9])
     np.testing.assert_array_equal(chan1["ms_b"].frequency.values, [1.1e9])
@@ -638,12 +638,12 @@ def test_select_processing_set_channel_maps_visibility_channels():
     chan1["ms_a"].attrs["data_groups"]["residual"] = {}
     assert "residual" not in ps_xdt["ms_a"].attrs["data_groups"]
 
-    chan2 = _select_processing_set_channel(ps_xdt, frequency_maps, 2)
+    chan2 = select_processing_set_channel(ps_xdt, frequency_maps, 2)
     assert sorted(chan2) == ["ms_a"]
     # An image channel no measurement set maps onto selects nothing.
     ps_b_only = _fake_processing_set({"ms_b": np.array([1.0e9, 1.1e9])})
-    maps_b_only = _visibility_to_image_frequency_maps(ps_b_only, img_xds)
-    assert _select_processing_set_channel(ps_b_only, maps_b_only, 2) is None
+    maps_b_only = visibility_to_image_frequency_maps(ps_b_only, img_xds)
+    assert select_processing_set_channel(ps_b_only, maps_b_only, 2) is None
 
 
 def _channel_result(chunk, chan, value=None):

@@ -115,6 +115,13 @@ _PRIMARY_BEAM_FLOAT_DTYPE_DOC = (
 _AUTO_MASK_DATA_GROUP_IN_DOC = 'Data group of the residual. Default ``"residual"``.'
 _AUTO_MASK_DATA_GROUP_OUT_DOC = 'Data group that gets the mask. Default ``"residual"``.'
 
+_RESTORE_ARRAYS_TARGET_BEAM_DOC = (
+    "Target beam ``[major, minor, pa]`` in radians; ``None`` restores each\n"
+    "plane with its own beam."
+)
+
+_COMMON_BEAM_TARGET_BEAM_DOC = "The target ``[major, minor, pa]`` in radians."
+
 _CONTINUUM_DECONVOLVER_DOC = (
     'Deconvolution algorithm for the model update. ``"hogbom"`` (C++,\n'
     'threaded across planes) requires one Taylor term. Use ``"mtmfs"``\n'
@@ -597,6 +604,15 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_auto_mask_continuum.image_data_group_in_name": _AUTO_MASK_DATA_GROUP_IN_DOC,
     "make_auto_mask.image_data_group_out_name": _AUTO_MASK_DATA_GROUP_OUT_DOC,
     "make_auto_mask_continuum.image_data_group_out_name": _AUTO_MASK_DATA_GROUP_OUT_DOC,
+    "continuum_clean_support.image_data_group_in_name": (
+        "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
+        "support."
+    ),
+    "model_update_native_mtmfs.image_data_group_in_name": (
+        "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
+        "clean support (:func:`continuum_clean_support`); without either, the\n"
+        "support is every non-NaN pixel of Taylor term zero."
+    ),
     "make_primary_beam_single_field.img_xds": _PRIMARY_BEAM_IMAGE_DATASET_DOC,
     "make_continuum_primary_beam_single_field.img_xds": (
         _PRIMARY_BEAM_IMAGE_DATASET_DOC
@@ -673,6 +689,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
     "resolve_continuum_primary_beam.continuum_mode": (_CONTINUUM_PRIMARY_BEAM_MODE_DOC),
+    "fit_primary_beam_taylor.continuum_mode": (
+        '``"mfs"`` or ``"mvc"``, the continuum mode of the contributions; it\n'
+        "names the fit in the error messages and in the ``description`` and\n"
+        "``continuum_mode`` attributes of the result."
+    ),
     "gridder": (
         "Registry name of the gridder (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
@@ -697,6 +718,13 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_undeconvolved_image_single_field.gridder": _UNDECONVOLVED_IMAGE_GRIDDER_DOC,
     "make_undeconvolved_image_continuum_single_field.gridder": (
         _UNDECONVOLVED_IMAGE_GRIDDER_DOC
+    ),
+    "add_grid_single_field.gridder": (
+        "Registry name of the gridder (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):\n"
+        '``"anti_alias"``, convolutional gridding with the kernel of ``gcf_xds``,\n'
+        'or ``"direct_fourier_transform"``, which uses neither ``gcf_xds`` nor\n'
+        "``fft_padding``."
     ),
     "gridding_kernel_params": (
         "The gridding convolution kernel the gridder and degridder use:\n"
@@ -1020,6 +1048,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "processing_set_data_group_name": (
         'Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).'
     ),
+    "stored_data_group.processing_set_data_group_name": (
+        "Name of the data group, a key of the MSv4's ``data_groups`` attribute."
+    ),
     "deconvolver": (
         "Deconvolution algorithm for the model update. One of ``"
         '"hogbom"`` (C++, threaded across planes), ``"hogbom_many_threads"``\n'
@@ -1103,6 +1134,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "and CASA or FITS images are read through XRADIO by both. Default\n"
         '``"chunk"``.'
     ),
+    "open_metadata.io_engine": (
+        "I/O engine of an on-disk image, passed to\n"
+        ":func:`~astroviper.utils.node_task_io.open_image`; not used for an\n"
+        "in-memory ``image``."
+    ),
     "processing_function_threads": (
         "Number of threads handed to the per-processing-function (C++ / FFT)\n"
         "kernels. A distributed application resolves ``0`` (auto) once, before\n"
@@ -1117,6 +1153,12 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "and pyfftw, whose scipy interfaces refuse ``0`` and read a negative\n"
         "``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.\n"
         'numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one\n'
+        "thread."
+    ),
+    "encode_and_write.processing_function_threads": (
+        "Number of variables in a batch, encoded concurrently by as many threads\n"
+        "(at most ``len(variables)``). With 1, a count below 1 or a single\n"
+        "variable, each variable is encoded and written in turn in the calling\n"
         "thread."
     ),
     "fft_backend": (
@@ -1182,6 +1224,18 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Deconvolver that produced the model. MT-MFS restoration applies the\n"
         "Taylor Hessian's principal solution to a private copy of every residual\n"
         "Taylor term before restoration. The stored residual remains unchanged."
+    ),
+    "clean_beam_kernel_ft.beam_params": (
+        "``[major, minor, pa]`` of the clean beam: FWHM of the major and minor\n"
+        "axes and position angle, in radians."
+    ),
+    "restore_image_arrays.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
+    "restore_taylor_terms.restoring_beam": _RESTORE_ARRAYS_TARGET_BEAM_DOC,
+    "correcting_covariance.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
+    "growth_factor.restoring_beam": _COMMON_BEAM_TARGET_BEAM_DOC,
+    "restore_taylor_terms.restoration_output": (
+        'Products to compute: ``"apparent"``, ``"primary_beam_corrected"`` or\n'
+        '``"both"``.'
     ),
     "restoration_output": (
         'Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,\n'
@@ -1367,6 +1421,24 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "updates, caps of 0.7 and 0.9 needed 18 imaging cycles, 0.5 needed 22\n"
         'and ``"none"`` 33; the paper found models oscillating with constant\n'
         "coefficients of 0.7 to 0.9."
+    ),
+    "convert_primary_beam_to_reference_frequency.image_params": (
+        "Image geometry and primary-beam prescription: ``image_size`` and\n"
+        "``cell_size`` (the beam is centred at ``image_size // 2``),\n"
+        '``primary_beam_model`` (``"airy"``, the default, or ``"casa_airy"``),\n'
+        "``list_dish_diameters`` and ``list_blockage_diameters`` in metres\n"
+        "(default ``[10.7]`` and ``[0.75]``), ``primary_beam_ipower`` (default\n"
+        '2) and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``. The\n'
+        "dictionary is not modified."
+    ),
+    "convert_primary_beam_to_reference_frequency.image_data_group_in_name": (
+        "Image data group that gets the ``primary_beam_reference`` role.\n"
+        'Default ``"residual"``.'
+    ),
+    "add_grid_single_field.image_data_group_in_name": (
+        'Key of the image input data group in ``img_xds.attrs["data_groups"]``;\n'
+        "the output data group takes its roles, with\n"
+        "``image_data_group_out_modified`` on top."
     ),
     **{
         f"find_continuum.{name}": description

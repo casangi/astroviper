@@ -356,9 +356,7 @@ def find_continuum(
         variables, image_paths = {}, {}
         for request in requests:
             variables[request["image"]] = cubes[request["image"]]["variable"]
-            small_images, mask_cubes = casa_image_tasks._mask_references(
-                request["mask"]
-            )
+            small_images, mask_cubes = casa_image_tasks.mask_references(request["mask"])
             for name in mask_cubes:
                 variables[name] = cubes[name]["variable"]
             image_paths.update({name: os.path.abspath(name) for name in small_images})

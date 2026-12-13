@@ -143,8 +143,8 @@ def model_update_cube_single_field(
         check_model_products,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolve import (
-        _validate_deconvolve_params,
         deconvolve,
+        validate_deconvolve_params,
     )
 
     product_diagnostics = check_model_products(
@@ -160,7 +160,7 @@ def model_update_cube_single_field(
 
     # Apply deconvolve-parameter defaults (e.g. ``primary_beam_limit``) up front
     # so both the mask step below and the deconvolver see a complete dict.
-    deconvolve_params = _validate_deconvolve_params(
+    deconvolve_params = validate_deconvolve_params(
         deconvolve_params, input_checked=True
     )
 
@@ -418,9 +418,9 @@ def model_update_mtmfs_single_field(
         check_model_products,
     )
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-        _continuum_clean_support,
-        _continuum_frequency_coord,
-        _continuum_plane_to_frequency,
+        continuum_clean_support,
+        continuum_frequency_coord,
+        continuum_plane_to_frequency,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
@@ -523,7 +523,7 @@ def model_update_mtmfs_single_field(
     # whereas the continuum products use Taylor dimensions.
     # ------------------------------------------------------------------
 
-    frequency_coord = _continuum_frequency_coord(img_xds)
+    frequency_coord = continuum_frequency_coord(img_xds)
 
     hogbom_xds = xr.Dataset(attrs=copy.deepcopy(img_xds.attrs))
 
@@ -560,7 +560,7 @@ def model_update_mtmfs_single_field(
                 )
 
             elif "psf_taylor_order" in data_array.dims:
-                hogbom_xds[variable_name] = _continuum_plane_to_frequency(
+                hogbom_xds[variable_name] = continuum_plane_to_frequency(
                     img_xds, data_array, "psf_taylor_order"
                 )
 
@@ -575,12 +575,12 @@ def model_update_mtmfs_single_field(
                 )
 
         elif "taylor_term" in data_array.dims:
-            hogbom_xds[variable_name] = _continuum_plane_to_frequency(
+            hogbom_xds[variable_name] = continuum_plane_to_frequency(
                 img_xds, data_array, "taylor_term"
             )
 
         elif "psf_taylor_order" in data_array.dims:
-            hogbom_xds[variable_name] = _continuum_plane_to_frequency(
+            hogbom_xds[variable_name] = continuum_plane_to_frequency(
                 img_xds, data_array, "psf_taylor_order"
             )
 
@@ -606,7 +606,7 @@ def model_update_mtmfs_single_field(
 
     # Clean the support of the stop test, as the C-contiguous bool mask
     # Högbom's C++ binding requires.
-    support = _continuum_clean_support(
+    support = continuum_clean_support(
         img_xds,
         image_data_group_in_name,
         residual.isel(taylor_term=0, drop=True),

@@ -655,12 +655,12 @@ def _restore_helpers(dtype, fft_backend):
     primary_beam = np.linspace(0.05, 1.0, n * n).reshape(n, n).astype(dtype)
     covariance = np.array([[3.0, 0.4], [0.4, 2.0]])
     beam = [6 * delta, 4 * delta, 0.3]
-    kernel_ft = restore._clean_beam_kernel_ft(beam, n, n, delta, dtype, 1, fft_backend)
+    kernel_ft = restore.clean_beam_kernel_ft(beam, n, n, delta, dtype, 1, fft_backend)
     return {
-        "_clean_beam_kernel_ft": lambda: restore._clean_beam_kernel_ft(
+        "clean_beam_kernel_ft": lambda: restore.clean_beam_kernel_ft(
             beam, n, n, delta, dtype, 1, fft_backend
         ),
-        "_convolve_with_clean_beam": lambda: restore._convolve_with_clean_beam(
+        "convolve_with_clean_beam": lambda: restore.convolve_with_clean_beam(
             plane, kernel_ft, 1, fft_backend
         ),
         "_residual_to_beam": lambda: restore._residual_to_beam(

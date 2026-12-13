@@ -28,7 +28,7 @@ from astroviper.node_tasks.imaging.find_continuum import (
     small_image_attributes,
     write_small_image,
 )
-from astroviper.processing_functions.image_analysis.make_auto_mask import _prune
+from astroviper.processing_functions.image_analysis.make_auto_mask import prune
 from astroviper.processing_functions.image_analysis.statistics.chauvenet import (
     chauvenet_sample,
 )
@@ -248,8 +248,23 @@ def _expression_arrays(expression, extra=None):
     return arrays
 
 
-def _mask_references(expression):
-    """Small images and cubes a reduction mask refers to."""
+def mask_references(expression):
+    """Small images and cubes a reduction mask refers to.
+
+    Parameters
+    ----------
+    expression : str
+        CASA lattice expression of the mask (``""``: no mask).
+
+    Returns
+    -------
+    small_images : list of str
+        The image names ``expression`` quotes that are not cubes registered
+        with :func:`cube_session`, in order of first appearance.
+    cubes : list of str
+        The image names ``expression`` quotes that are registered cubes, in
+        order of first appearance.
+    """
     if not expression:
         return [], []
     names = lattice_expression_names(expression)
@@ -812,7 +827,7 @@ class synthesismaskhandler:
 
         for index in np.ndindex(mask.shape[2:]):
             plane = mask[(slice(None), slice(None), *index)]
-            kept = _prune(plane, prunesize)
+            kept = prune(plane, prunesize)
             pruned[(slice(None), slice(None), *index)] = kept
             n_regions.append(scipy.ndimage.label(plane)[1])
             n_pruned.append(n_regions[-1] - scipy.ndimage.label(kept)[1])

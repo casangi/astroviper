@@ -869,7 +869,7 @@ def test_a_transient_error_of_a_slot_stat_is_retried(
         planes_per_batch=3,
     )
     written_slots = _reduce(outputs)["written_slots"]
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     stat, failures = os.stat, []
 
     def evicted_once(path, *args, **kwargs):
@@ -913,7 +913,7 @@ def test_transient_errors_of_metadata_reads_are_retried(
         cube["rest_frequency"],
     )
     partials_store, maps_store = _moment_stores(tmp_path / "pass")
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     targets = {
         os.path.join(cube["store"], name, "zarr.json") for name in VARIABLES.values()
     }
@@ -959,7 +959,7 @@ def test_a_transient_error_of_the_regions_store_is_retried(tmp_path, monkeypatch
     store is made again and holds the regions."""
     from astroviper.utils.chunk_io import zarr_chunks
 
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     store = str(tmp_path / "regions.zarr")
     open_group, failures = zarr.open_group, []
 
@@ -1157,7 +1157,7 @@ def test_a_transient_error_of_a_slot_write_is_retried(
     _, expected = _selection_pass(
         cube, first_round, selection, cube["store"], tmp_path / "expected", 5
     )
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     open_array, failures = zarr.open_array, []
 
     def evicted_once(path, *args, **kwargs):

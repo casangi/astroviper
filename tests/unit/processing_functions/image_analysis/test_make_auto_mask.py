@@ -15,12 +15,12 @@ from astroviper.processing_functions.image_analysis.make_auto_mask import (
     _grow,
     _location_and_noise,
     _plane_thresholds,
-    _prune,
     _smooth_and_cut,
     make_auto_mask,
+    prune,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-    _elliptical_gaussian_kernel,
+    elliptical_gaussian_kernel,
 )
 
 PIXEL = 1e-6
@@ -177,10 +177,10 @@ def test_prune_counts_four_connected_pixels():
     mask[5, 5] = mask[6, 6] = True  # 2 regions of 1 pixel, touching at a corner
     expected = np.zeros_like(mask)
     expected[1:3, 1:3] = True
-    np.testing.assert_array_equal(_prune(mask, 2), expected)
-    np.testing.assert_array_equal(_prune(mask, 4), expected)
-    np.testing.assert_array_equal(_prune(mask, 5), np.zeros_like(mask))
-    np.testing.assert_array_equal(_prune(mask, 1), mask)
+    np.testing.assert_array_equal(prune(mask, 2), expected)
+    np.testing.assert_array_equal(prune(mask, 4), expected)
+    np.testing.assert_array_equal(prune(mask, 5), np.zeros_like(mask))
+    np.testing.assert_array_equal(prune(mask, 1), mask)
 
 
 def test_bounding_box():
@@ -204,7 +204,7 @@ def test_smoothing_the_box_of_the_mask_is_smoothing_the_plane(rows, columns):
     mask = np.zeros((N, N), dtype=bool)
     mask[rows, columns] = True
     mask[(rows.start + rows.stop) // 2, columns.start] = False
-    kernel = _elliptical_gaussian_kernel(37, 37, 6.0, 3.0, 0.5, np.float64)
+    kernel = elliptical_gaussian_kernel(37, 37, 6.0, 3.0, 0.5, np.float64)
     plane = scipy.signal.fftconvolve(mask.astype(np.float64), kernel, mode="same")
     np.testing.assert_array_equal(
         _smooth_and_cut(mask, kernel, 0.2), plane > 0.2 * plane.max()
@@ -228,7 +228,7 @@ def test_prune_removes_only_the_pixels_of_a_region():
     mask[3:12, 1] = True  # 9 pixels, the tip (3, 1) inside that box
     expected = np.zeros_like(mask)
     expected[3:12, 1] = True
-    np.testing.assert_array_equal(_prune(mask, 6), expected)
+    np.testing.assert_array_equal(prune(mask, 6), expected)
 
 
 class TestMaskOfOnePlane:
@@ -270,7 +270,7 @@ class TestMaskOfOnePlane:
         plane[48, 48] = 100.0
         xds = image(plane, beam=beam, sidelobe=0.0)
         make_auto_mask(xds, {"min_beam_fraction": 0.0, "cut_threshold": 0.2})
-        kernel = _elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
+        kernel = elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
         np.testing.assert_array_equal(plane_mask(xds), kernel > 0.2)
 
     def test_smooth_factor_scales_the_kernel(self):
@@ -281,7 +281,7 @@ class TestMaskOfOnePlane:
         make_auto_mask(
             xds, {"min_beam_fraction": 0.0, "cut_threshold": 0.2, "smooth_factor": 0.5}
         )
-        kernel = _elliptical_gaussian_kernel(N, N, 6.0, 2.0, 0.6, np.float64)
+        kernel = elliptical_gaussian_kernel(N, N, 6.0, 2.0, 0.6, np.float64)
         np.testing.assert_array_equal(plane_mask(xds), kernel > 0.2)
 
     def test_nothing_above_the_threshold_gives_an_empty_mask(self):
@@ -358,7 +358,7 @@ class TestMaskOfOnePlane:
         plane[48, 48] = -100.0
         xds = image(plane, beam=(12 * PIXEL, 4 * PIXEL, 0.6), sidelobe=0.0)
         make_auto_mask(xds, {"negative_threshold": 4.0, "cut_threshold": 0.2})
-        kernel = _elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
+        kernel = elliptical_gaussian_kernel(N, N, 12.0, 4.0, 0.6, np.float64)
         np.testing.assert_array_equal(plane_mask(xds), kernel > 0.2)
 
     def test_negative_features(self):

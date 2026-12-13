@@ -177,7 +177,7 @@ via the cycle control functions on `cycle_control_state`:
   `full_dims_uv = [...,"u","v"]`, `norm_dims = ["time","frequency","polarization"]`.
 - `create_empty_data_variables_on_disk(...)` writes NaN-filled (or
   fill-as-appropriate) Zarr arrays chunked along the parallel dim; handles Zarr
-  v2 and v3 (`_to_zarr_v3_codec`).
+  v2 and v3 (`to_zarr_v3_codec`).
 - `write_result_chunk_to_disk_using_zarr(...)` writes each kept variable's slice
   using the `task_coords` slices.
 

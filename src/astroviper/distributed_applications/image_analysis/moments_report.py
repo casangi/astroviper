@@ -107,11 +107,11 @@ def _task_phase_columns(timing_node_tasks):
 
 
 def _add_task_maps(document, return_dict):
-    from astroviper.utils.report import _captured
+    from astroviper.utils.report import captured
     from astroviper.utils.resource_plots import plot_task_maps
 
     document.subsection("Task maps")
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_maps, return_dict, task_columns=MOMENTS_TASK_STREAM_COLUMNS
     )
     if figure is None:
@@ -128,12 +128,12 @@ def _add_task_maps(document, return_dict):
 
 
 def _add_task_phase_times(document, return_dict):
-    from astroviper.utils.report import _captured
+    from astroviper.utils.report import captured
     from astroviper.utils.resource_plots import plot_task_phase_times
 
     document.subsection("Task phase times")
     columns = _task_phase_columns(return_dict["timing_node_tasks"])
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_phase_times,
         return_dict,
         columns={column: column for column in columns},
@@ -158,7 +158,7 @@ def _add_task_phase_times(document, return_dict):
 
 
 def _add_read_rate(document, return_dict):
-    from astroviper.utils.report import _captured
+    from astroviper.utils.report import captured
     from astroviper.utils.resource_plots import plot_task_time_distribution
 
     document.subsection("Read rate")
@@ -172,7 +172,7 @@ def _add_read_rate(document, return_dict):
     # The read is in T_moments on the streamed path, in T_load on the slab path.
     streamed = _task_phase_columns(timing_node_tasks) is STREAMED_TASK_PHASE_COLUMNS
     read_time_column = "T_moments" if streamed else "T_load"
-    figure, printed = _captured(
+    figure, printed = captured(
         plot_task_time_distribution,
         return_dict,
         quantity="read_rate",

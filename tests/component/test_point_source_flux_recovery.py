@@ -102,7 +102,7 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-    _elliptical_gaussian_kernel,
+    elliptical_gaussian_kernel,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ENTROPY,
@@ -516,7 +516,7 @@ def restore_truth(truth_plane, beam_params, cell_size):
     """Convolve a truth plane (Jy/pixel) with the imager's unit-peak clean beam (Jy/beam)."""
     major, minor, pa = beam_params
     n_l, n_m = truth_plane.shape
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         n_l, n_m, major / abs(cell_size[0]), minor / abs(cell_size[1]), pa, np.float64
     )
     kernel = np.roll(np.roll(kernel, -(n_l // 2), axis=0), -(n_m // 2), axis=1)

@@ -25,9 +25,9 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
-    _validate_deconvolve_params,
     asp_clean,
     deconvolve,
+    validate_deconvolve_params,
     validate_record_iteration_history,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -495,12 +495,12 @@ class TestDeconvolve:
             validate_record_iteration_history("HOGBOM", True)
 
     def test_parameter_defaults_to_false(self):
-        assert _validate_deconvolve_params({})["record_iteration_history"] is False
+        assert validate_deconvolve_params({})["record_iteration_history"] is False
 
     @pytest.mark.parametrize("value", [1, "yes", None])
     def test_parameter_must_be_a_bool(self, value):
         with pytest.raises(TypeError, match="record_iteration_history must be a bool"):
-            _validate_deconvolve_params({"record_iteration_history": value})
+            validate_deconvolve_params({"record_iteration_history": value})
 
 
 # ---------------------------------------------------------------------------

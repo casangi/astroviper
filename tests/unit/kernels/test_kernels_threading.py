@@ -312,7 +312,7 @@ CHAIN = {
     ): KEYWORD,
     (
         f"{IM}/residual_update/make_visibility_grid.py",
-        "_add_grid_single_field",
+        "add_grid_single_field",
     ): KEYWORD,
     (
         f"{IM}/residual_update/make_visibility_grid.py",
@@ -1655,7 +1655,7 @@ def test_the_walk_sees_every_edge(tree):
         # a method read on a registry: called, and read into a name (grid_method)
         ((deconvolve, "deconvolve"), (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve")),
         (
-            (f"{IM}/residual_update/make_visibility_grid.py", "_add_grid_single_field"),
+            (f"{IM}/residual_update/make_visibility_grid.py", "add_grid_single_field"),
             (f"{GR}/direct_fourier_transform/gridder_direct_fourier_transform.py", "GridderDirectFourierTransform.grid_uv_sampling"),
         ),
         # a method read on a name bound to a read of a registry (imager)
@@ -1763,14 +1763,14 @@ MUTANTS = {
         "        kernels=kernels,\n    )\n\n\ndef add_visibility_grid_continuum",
         "        processing_function_threads=processing_function_threads,\n"
         "    )\n\n\ndef add_visibility_grid_continuum",
-        "_add_grid_single_field -> GridderAntiAlias.grid: kernels is not passed on",
+        "add_grid_single_field -> GridderAntiAlias.grid: kernels is not passed on",
     ),
     "a registry method read into a name, handed on": (
         "forwards",
         f"{IM}/residual_update/make_visibility_grid.py",
         "    grid_method(\n        ms_xds,",
         "    run(\n        grid_method,\n        ms_xds,",
-        "_add_grid_single_field -> GridderAntiAlias.grid: grid_method is not only "
+        "add_grid_single_field -> GridderAntiAlias.grid: grid_method is not only "
         "called",
     ),
     "a configuration without kernels": (

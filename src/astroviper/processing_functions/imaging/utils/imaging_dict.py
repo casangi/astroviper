@@ -143,8 +143,22 @@ def add_to_imaging_dict(imaging_dict, value, time, pol, chan):
             imaging_dict[key][field] = field_value
 
 
-def _matches(key, time, pol, chan):
-    """True if an imaging_dict key matches the (time, pol, chan) selection."""
+def matches(key, time, pol, chan):
+    """True if an imaging_dict key matches the (time, pol, chan) selection.
+
+    Parameters
+    ----------
+    key : Key
+        Key of an imaging_dict plane.
+    time, pol, chan : int or None
+        Indices to match; None matches every value.
+
+    Returns
+    -------
+    bool
+        ``True`` when each of ``time``, ``pol`` and ``chan`` is None or equals
+        the key's field of that name.
+    """
     return (
         (time is None or key.time == time)
         and (pol is None or key.pol == pol)
@@ -168,14 +182,14 @@ def select_from_imaging_dict(imaging_dict, time=None, pol=None, chan=None):
         The fields of the one matching plane, a list of the fields of
         several matching planes, or None when no plane matches.
     """
-    matches = []
+    selected = []
     for key, value in imaging_dict.items():
-        if _matches(key, time, pol, chan):
-            matches.append(value)
+        if matches(key, time, pol, chan):
+            selected.append(value)
 
-    if len(matches) == 1:
-        return matches[0]
-    return matches if matches else None
+    if len(selected) == 1:
+        return selected[0]
+    return selected if selected else None
 
 
 def ends_with_stop_test(iter_done, start_peakres):

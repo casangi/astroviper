@@ -2087,17 +2087,29 @@ def combine_return_data_frames(input_data, input_params):
     return combined
 
 
-def _validate_n_mapping_parallelism(n_mapping_parallelism):
+def validate_n_mapping_parallelism(n_mapping_parallelism):
     """Validate the cube-imaging ``n_mapping_parallelism`` dict.
 
     Cube imaging always maps over ``frequency``, so the dict must have exactly
     the key ``"frequency"``; its value is the number of frequency chunks (a
     positive int), or ``None`` to auto-determine the count.
 
+    Parameters
+    ----------
+    n_mapping_parallelism : dict or None
+        Mapping parallelism of a cube-imaging application,
+        ``{"frequency": n_chunks}``; ``None`` passes.
+
+    Returns
+    -------
+    None
+
     Raises
     ------
     ValueError
-        On any other key, or a non-positive/non-integer chunk count.
+        If ``n_mapping_parallelism`` is not a mapping, its keys are not exactly
+        ``"frequency"``, or its chunk count is neither ``None`` nor an integer
+        (not a bool) of at least 1.
     """
     from astroviper.processing_functions.imaging.config_check import (
         CUBE_SINGLE_FIELD,

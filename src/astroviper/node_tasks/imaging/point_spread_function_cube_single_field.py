@@ -293,11 +293,11 @@ def point_spread_function_cube_single_field(
     from xradio.image import make_empty_sky_image
 
     from astroviper.node_tasks.imaging.image_cube_single_field import (
-        _chunk_task_coords,
-        _select_image_channel,
-        _select_processing_set_channel,
-        _visibility_to_image_frequency_maps,
-        _whole_processing_set_channel,
+        chunk_task_coords,
+        select_image_channel,
+        select_processing_set_channel,
+        visibility_to_image_frequency_maps,
+        whole_processing_set_channel,
     )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
@@ -366,21 +366,21 @@ def point_spread_function_cube_single_field(
     T_load = time.time() - start
 
     n_chan = img_xds.sizes["frequency"]
-    frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     psf_channels = []
     statistics_channels = []
     timing_frames = []
     T_weight_statistics = 0.0
     for chan_index in range(n_chan):
-        ps_chan = _select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
+        ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
         use_whole_chunk = ps_chan is None
         if use_whole_chunk:
             logger.debug(
                 f"Image channel {chan_index} of task {task_id} has no visibility "
                 "channels; making its point spread function from the full chunk."
             )
-            ps_chan = _whole_processing_set_channel(ps_xdt)
-        img_chan = _select_image_channel(img_xds, chan_index)
+            ps_chan = whole_processing_set_channel(ps_xdt)
+        img_chan = select_image_channel(img_xds, chan_index)
         if use_whole_chunk:
             # Match cube imaging's existing empty-channel fallback: it grids
             # the whole chunk, including channels owned by other image planes.
@@ -464,7 +464,7 @@ def point_spread_function_cube_single_field(
             io_engine,
             image_store,
             POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
-            _chunk_task_coords(task_coords, data_selection, 0, n_chan),
+            chunk_task_coords(task_coords, data_selection, 0, n_chan),
             psf_xds,
             output_image_format=output_image_format,
         )

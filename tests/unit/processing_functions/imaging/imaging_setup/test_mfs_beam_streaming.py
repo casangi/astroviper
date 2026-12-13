@@ -7,7 +7,7 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-    _convert_primary_beam_to_reference_frequency,
+    convert_primary_beam_to_reference_frequency,
 )
 
 
@@ -107,7 +107,7 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         return result
 
     monkeypatch.setattr(beam, "evaluate_primary_beam", evaluate_one_channel)
-    result = _convert_primary_beam_to_reference_frequency(
+    result = convert_primary_beam_to_reference_frequency(
         image,
         image_params=params,
         reference_frequency=reference,

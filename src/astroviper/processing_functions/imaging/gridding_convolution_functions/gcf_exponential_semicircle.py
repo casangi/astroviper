@@ -134,7 +134,29 @@ def aliasing_error(transform, x, n_alias=10):
 ALIASING_ERROR_FLOOR = 1e-12
 
 
-def _max_aliasing_error(kernel_transform, params, support, x):
+def max_aliasing_error(kernel_transform, params, support, x):
+    """The largest aliasing error of a kernel over the image positions ``x``.
+
+    Parameters
+    ----------
+    kernel_transform : callable
+        Fourier transform of the kernel, called as
+        ``kernel_transform(positions, support, p1, p2)``, such as
+        :func:`exponential_semicircle_transform`.
+    params : sequence of float
+        The two shape parameters ``(p1, p2)`` of the kernel, such as
+        ``(beta, mu)``.
+    support : int
+        The support ``W``.
+    x : array_like
+        Image coordinates in units of the padded image width.
+
+    Returns
+    -------
+    float
+        The maximum over ``x`` of :func:`aliasing_error` (aliases
+        ``k = 1 .. 10`` on either side).
+    """
     p1, p2 = params
 
     def transform(pos):
@@ -186,7 +208,7 @@ def _optimize_exponential_semicircle(support, x0, n_x):
             return np.log(10.0)
         return np.log(
             max(
-                _max_aliasing_error(
+                max_aliasing_error(
                     exponential_semicircle_transform, params, support, x
                 ),
                 ALIASING_ERROR_FLOOR,
@@ -211,7 +233,7 @@ def _optimize_exponential_semicircle(support, x0, n_x):
     beta, mu = (float(v) for v in result.x)
     x = np.linspace(0.0, x0, int(n_x))
     error = max(
-        _max_aliasing_error(exponential_semicircle_transform, (beta, mu), support, x),
+        max_aliasing_error(exponential_semicircle_transform, (beta, mu), support, x),
         ALIASING_ERROR_FLOOR,
     )
     return beta, mu, float(error)
@@ -285,7 +307,7 @@ def exponential_semicircle_parameters(support, x0):
         beta, mu = round(beta, 4), round(mu, 4)
     x = np.linspace(0.0, x0, 129)
     error = max(
-        _max_aliasing_error(exponential_semicircle_transform, (beta, mu), support, x),
+        max_aliasing_error(exponential_semicircle_transform, (beta, mu), support, x),
         ALIASING_ERROR_FLOOR,
     )
     return beta, mu, float(error)

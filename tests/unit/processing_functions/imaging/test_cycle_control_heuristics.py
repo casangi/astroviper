@@ -3,7 +3,7 @@
 import pytest
 
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
-    _validate_deconvolve_params,
+    validate_deconvolve_params,
     validate_exact_psf_subtraction,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
@@ -82,7 +82,7 @@ def _check_valid(params):
     for key in ("max_iter", "max_cycles", "max_iter_per_cycle", "max_iter_divergence"):
         assert type(params[key]) is int, key
     validate_entropy_params(params)
-    _validate_deconvolve_params(dict(params))
+    validate_deconvolve_params(dict(params))
 
 
 def test_noise_free_params():
@@ -205,7 +205,7 @@ def test_noisy_controls_pass_the_imager_checks():
     assert validate_threshold_tolerance(params["threshold_tolerance"]) == 0.02
     validate_exact_psf_subtraction("hogbom", params["exact_psf_subtraction"])
     for row in params["threshold"]:
-        _validate_deconvolve_params({**params, "threshold": row})
+        validate_deconvolve_params({**params, "threshold": row})
         controller = make_cycle_control_state(
             max_iter=params["max_iter"],
             max_cycles=params["max_cycles"],

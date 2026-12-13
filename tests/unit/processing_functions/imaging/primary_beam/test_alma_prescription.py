@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-    _convert_primary_beam_to_reference_frequency,
+    convert_primary_beam_to_reference_frequency,
 )
 from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
     casa_airy_disk_response,
@@ -319,7 +319,7 @@ def test_channel_and_reference_paths_share_the_casa_prescription(diameter, dtype
         float_dtype=dtype,
     )
     expected = channel.PRIMARY_BEAM.isel(frequency=1).values.copy()
-    reference = _convert_primary_beam_to_reference_frequency(
+    reference = convert_primary_beam_to_reference_frequency(
         channel,
         image_params=params,
         reference_frequency=100e9,

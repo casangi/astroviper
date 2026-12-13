@@ -7,7 +7,7 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-    _continuum_frequency_coord,
+    continuum_frequency_coord,
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     _attach_continuum_metadata,
@@ -40,4 +40,4 @@ def test_continuum_metadata_round_trip_uses_the_configuration_name():
         "n_residual_taylor_terms": 2,
         "n_psf_taylor_terms": 3,
     }
-    np.testing.assert_array_equal(_continuum_frequency_coord(image), [1e9])
+    np.testing.assert_array_equal(continuum_frequency_coord(image), [1e9])

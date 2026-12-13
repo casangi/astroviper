@@ -53,7 +53,7 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_exponential_semicircle import (
     ALIASING_ERROR_FLOOR,
-    _max_aliasing_error,
+    max_aliasing_error,
 )
 
 
@@ -309,7 +309,7 @@ def _optimize_generalized_prolate_spheroidal(support, x0, n_x):
         ratio, alpha = params
         if not (0.5 <= ratio <= 1.5 and 0.0 <= alpha <= 3.0):
             return np.log(10.0)
-        error = _max_aliasing_error(
+        error = max_aliasing_error(
             generalized_prolate_spheroidal_transform, (ratio * c0, alpha), support, x
         )
         return np.log(max(error, ALIASING_ERROR_FLOOR))
@@ -335,7 +335,7 @@ def _optimize_generalized_prolate_spheroidal(support, x0, n_x):
     ]
     errors = [
         max(
-            _max_aliasing_error(
+            max_aliasing_error(
                 generalized_prolate_spheroidal_transform, params, support, x
             ),
             ALIASING_ERROR_FLOOR,
@@ -423,7 +423,7 @@ def generalized_prolate_spheroidal_parameters(support, x0):
         c, alpha = round(c, 4), round(alpha, 4)
     x = np.linspace(0.0, x0, 129)
     error = max(
-        _max_aliasing_error(
+        max_aliasing_error(
             generalized_prolate_spheroidal_transform, (c, alpha), support, x
         ),
         ALIASING_ERROR_FLOOR,

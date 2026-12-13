@@ -50,13 +50,13 @@ class GridderDirectFourierTransform(Gridder):
         polarization size other than the image's is refused.
         """
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
-            _check_polarizations,
+            check_polarizations,
         )
         from astroviper.processing_functions.imaging.utils.imaging_polarization import (
             is_four_correlation_basis,
         )
 
-        _check_polarizations(img_xds, leading_shape[2])
+        check_polarizations(img_xds, leading_shape[2])
         # The sky in a four-correlation basis is complex (a cross hand is not
         # conjugate symmetric on its own), as the anti-alias gridder makes it.
         float_dtype = (
@@ -170,12 +170,12 @@ class GridderDirectFourierTransform(Gridder):
     ):
         """Call ``kernel``, the C++ transform of the visibilities or of the weights."""
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
-            _maps,
             image_direction_cosines,
+            maps,
         )
 
         ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-        time_map, pol_map = _maps(ms_xds, img_xds)
+        time_map, pol_map = maps(ms_xds, img_xds)
         # The bindings take the visibilities, uvw and weights without conversion.
         uvw = np.ascontiguousarray(
             ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64
@@ -234,9 +234,9 @@ class GridderDirectFourierTransform(Gridder):
         polarization axis differs from the measurement set's.
         """
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
-            _maps,
-            _model_visibilities,
             image_direction_cosines,
+            maps,
+            model_visibilities,
         )
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
             dft_predict,
@@ -256,8 +256,8 @@ class GridderDirectFourierTransform(Gridder):
             data_group_out_modified=dict(ms_data_group_out_modified),
             overwrite=overwrite,
         )
-        time_map, pol_map = _maps(ms_xds, img_xds)
-        model_visibilities = _model_visibilities(
+        time_map, pol_map = maps(ms_xds, img_xds)
+        output_visibilities = model_visibilities(
             ms_xds,
             ms_data_group_in,
             ms_data_group_out,
@@ -267,7 +267,7 @@ class GridderDirectFourierTransform(Gridder):
         l, m = image_direction_cosines(img_xds)
         dft_predict(
             np.ascontiguousarray(grid),
-            model_visibilities.values,
+            output_visibilities.values,
             np.ascontiguousarray(
                 ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64
             ),

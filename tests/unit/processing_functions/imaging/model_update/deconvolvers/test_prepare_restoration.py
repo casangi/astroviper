@@ -4,7 +4,7 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-    _mtmfs_principal_residual_for_restoration,
+    mtmfs_principal_residual_for_restoration,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
@@ -30,7 +30,7 @@ def test_mtmfs_restores_the_principal_solution_of_a_copy():
     residual = DECONVOLVERS["mtmfs"].prepare_restoration(
         image.SKY_RESIDUAL, image.POINT_SPREAD_FUNCTION
     )
-    principal = _mtmfs_principal_residual_for_restoration(
+    principal = mtmfs_principal_residual_for_restoration(
         image.SKY_RESIDUAL, image.POINT_SPREAD_FUNCTION
     )
     assert not principal.equals(snapshot)

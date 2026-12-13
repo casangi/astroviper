@@ -14,7 +14,7 @@ def _log_task_io_failure(phase, exc, task_id, image_store, data_selection, task_
     (``task_failed_phase`` / ``task_error`` / ``failed_channel_start`` /
     ``failed_n_channels``), and the run continues with the failed channels left
     at the image store's fill value. ``task_coords`` is the whole task's for a
-    load failure and one on-disk chunk's (see :func:`_chunk_task_coords`) for a
+    load failure and one on-disk chunk's (see :func:`chunk_task_coords`) for a
     write failure. Failures stay queryable per run from the saved node-task
     frame.
     """
@@ -108,12 +108,30 @@ def _shift_imaging_dict_channels(imaging_dict, chan_offset):
     return shifted
 
 
-def _visibility_to_image_frequency_maps(ps_xdt, img_xds):
-    """Map every measurement set's visibility channels onto the chunk's image
-    channels (``{ms_name: int array of image channel indices}``), with the same
+def visibility_to_image_frequency_maps(ps_xdt, img_xds):
+    """Map every measurement set's visibility channels onto the chunk's image channels.
+
+    The map, ``{ms_name: int array of image channel indices}``, follows the same
     nearest-channel rule the gridders apply, so the per-channel loop hands the
     science function exactly the visibility channels it would grid onto that
     image channel.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        The loaded chunk: measurement-set name to its node.
+    img_xds : xarray.Dataset
+        The empty image of the chunk.
+
+    Returns
+    -------
+    dict
+        ``{ms_name: numpy.ndarray}``: the index in ``img_xds.frequency`` of the
+        image channel of every visibility channel, from
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`
+        with the ``full_image_frequencies`` attribute of ``img_xds.frequency``
+        and the boundaries of
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_boundaries`.
     """
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         get_frequency_boundaries,
@@ -133,18 +151,32 @@ def _visibility_to_image_frequency_maps(ps_xdt, img_xds):
     }
 
 
-def _select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
-    """Slice the loaded chunk down to the visibility channels that map onto
-    image channel ``chan_index``.
+def select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
+    """Slice the loaded chunk to the visibility channels that map onto ``chan_index``.
 
-    Returns ``{ms_name: measurement-set node}`` holding zero-copy views of the
-    loaded arrays (the mapped visibility channels of a measurement set are a
-    contiguous run, so the frequency selection is a basic slice), each with its
-    own deep-copied ``attrs`` so the data groups and variables the processing
-    functions register (``WEIGHT_IMAGING``, ``VISIBILITY_MODEL``,
-    ``VISIBILITY_RESIDUAL`` and their data groups) never leak between channels
-    or back into the loaded chunk. Measurement sets without a visibility
-    channel on this image channel are left out; ``None`` when none remain.
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        The loaded chunk: measurement-set name to its node.
+    frequency_maps : dict
+        ``{ms_name: numpy.ndarray}``, the image channel of every visibility
+        channel of each measurement set
+        (:func:`visibility_to_image_frequency_maps`).
+    chan_index : int
+        Image channel of the chunk.
+
+    Returns
+    -------
+    dict or None
+        ``{ms_name: measurement-set node}`` holding zero-copy views of the
+        loaded arrays (the mapped visibility channels of a measurement set are
+        a contiguous run, so the frequency selection is a basic slice), each
+        with its own deep-copied ``attrs`` so the data groups and variables the
+        processing functions register (``WEIGHT_IMAGING``,
+        ``VISIBILITY_MODEL``, ``VISIBILITY_RESIDUAL`` and their data groups)
+        never leak between channels or back into the loaded chunk. Measurement
+        sets without a visibility channel on this image channel are left out;
+        ``None`` when none remain.
     """
     import copy
 
@@ -166,12 +198,12 @@ def _select_processing_set_channel(ps_xdt, frequency_maps, chan_index):
     return selected or None
 
 
-def _whole_processing_set_channel(ps_xdt):
-    """The whole loaded chunk, for an image channel no visibility channel maps
-    onto with the chunk's image axis.
+def whole_processing_set_channel(ps_xdt):
+    """The whole loaded chunk, for an image channel no visibility channel maps onto.
 
-    The science function then maps the chunk's visibility channels onto that
-    one image channel with its own rule (see
+    No visibility channel maps onto it with the chunk's image axis; the science
+    function then maps the chunk's visibility channels onto that one image
+    channel with its own rule (see
     :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`):
     a visibility channel within half a visibility channel spacing of it, or
     the only visibility channel of the chunk at any distance, is gridded onto
@@ -179,7 +211,7 @@ def _whole_processing_set_channel(ps_xdt):
     the whole image cube, where such a channel stays empty, a chunk of one
     visibility channel is imaged onto it.
 
-    Like :func:`_select_processing_set_channel`, returns ``{ms_name:
+    Like :func:`select_processing_set_channel`, returns ``{ms_name:
     measurement-set node}`` of zero-copy views of the loaded arrays, each with
     its own deep-copied ``attrs``, so the variables and data groups the
     processing functions register (``WEIGHT_IMAGING``, ``VISIBILITY_MODEL``,
@@ -188,6 +220,17 @@ def _whole_processing_set_channel(ps_xdt):
     register them on it, and the next channel's views would carry them into
     the science function's no-overwrite checks (``AssertionError: Output data
     variable WEIGHT_IMAGING already exists``).
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree or dict
+        The loaded chunk: measurement-set name to its node.
+
+    Returns
+    -------
+    dict
+        ``{ms_name: measurement-set node}``: every node of ``ps_xdt``, over all
+        its channels.
     """
     import copy
 
@@ -199,9 +242,24 @@ def _whole_processing_set_channel(ps_xdt):
     return selected
 
 
-def _select_image_channel(img_xds, chan_index):
-    """One-channel slice of the empty chunk image with its own ``attrs`` copy
-    (the science function registers data groups on it in place)."""
+def select_image_channel(img_xds, chan_index):
+    """One-channel slice of the empty chunk image with its own ``attrs`` copy.
+
+    The science function registers data groups on it in place.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The empty image of the chunk.
+    chan_index : int
+        Channel of ``img_xds``.
+
+    Returns
+    -------
+    xarray.Dataset
+        ``img_xds`` at channel ``chan_index`` (a ``frequency`` slice of one
+        channel), with a deep copy of its ``attrs``.
+    """
     import copy
 
     img_chan = img_xds.isel(frequency=slice(chan_index, chan_index + 1))
@@ -320,12 +378,41 @@ class _ImageChunkAccumulator:
         )
 
 
-def _chunk_task_coords(task_coords, data_selection, local_start, local_stop):
-    """``task_coords`` narrowed to chunk-local channels ``[local_start,
-    local_stop)``: the ``frequency`` entry carries that range's coordinate
-    values and its global ``slice`` (from the task's own slice, or the
-    ``data_selection`` offset when the task carries none), which is what every
-    writer uses to place the chunk in the image store."""
+@shares_param_docs
+def chunk_task_coords(task_coords, data_selection, local_start, local_stop):
+    """``task_coords`` narrowed to chunk-local channels ``[local_start, local_stop)``.
+
+    The ``frequency`` entry carries that range's coordinate values and its global
+    ``slice`` (from the task's own slice, or the ``data_selection`` offset when the
+    task carries none), which is what every writer uses to place the chunk in the
+    image store.
+
+    Parameters
+    ----------
+    task_coords : dict
+        Per-chunk coordinate mapping; ``task_coords[<parallel dim>]`` supplies
+        this chunk's parallel coordinate values (``"data"``) and its
+        ``"slice"`` into the full output array (for cube imaging the
+        parallel dim is ``frequency``).
+    data_selection : dict or None
+        Per-chunk ``{ms_name: {dim: slice}}`` selection; when
+        ``task_coords["frequency"]`` has no ``"slice"`` with a start, the first
+        ``frequency`` slice start in it (0 without one) is taken as the image
+        channel of the task's first channel, exact for an image of one spectral
+        window.
+    local_start : int
+        First chunk-local channel.
+    local_stop : int
+        Chunk-local channel after the last one.
+
+    Returns
+    -------
+    dict
+        A shallow copy of ``task_coords`` with a new ``"frequency"`` entry: a
+        shallow copy of ``task_coords["frequency"]`` whose ``"data"`` are the
+        values of channels ``[local_start, local_stop)`` (a NumPy array) and
+        whose ``"slice"`` is the slice of their image channels.
+    """
     import numpy as np
 
     frequency = dict(task_coords["frequency"])
@@ -345,14 +432,14 @@ def _channel_cycle_control_params(
     """``cycle_control_params`` of chunk-local channel ``chan_index``: a per
     channel ``threshold`` (one row of Stokes plane values per image channel)
     is replaced by the row of the channel's global number (see
-    :func:`_chunk_task_coords`); any other ``threshold`` leaves the dict as
+    :func:`chunk_task_coords`); any other ``threshold`` leaves the dict as
     it is."""
     import numpy as np
 
     threshold = cycle_control_params.get("threshold")
     if np.ndim(threshold) != 2:
         return cycle_control_params
-    channel = _chunk_task_coords(
+    channel = chunk_task_coords(
         task_coords, data_selection, chan_index, chan_index + 1
     )["frequency"]["slice"].start
     return {
@@ -1562,7 +1649,7 @@ def image_cube_single_field(
         for key in DEFAULT_STATISTICS_VARIABLES
         if not (no_model_update and key == "sky_model")
     )
-    frequency_maps = _visibility_to_image_frequency_maps(ps_xdt, img_xds)
+    frequency_maps = visibility_to_image_frequency_maps(ps_xdt, img_xds)
     # The samples beyond the uv grid are counted (and, for a report, shared
     # out over all the samples) as each channel is imaged; nothing changes.
     try:
@@ -1612,18 +1699,18 @@ def image_cube_single_field(
     T_write = 0.0
     for chan_index in range(n_chan):
         start = time.time()
-        ps_chan = _select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
+        ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
         use_whole_chunk = ps_chan is None
         if use_whole_chunk:
             # No visibility channel maps onto this image channel: hand over
-            # views of the whole chunk (see _whole_processing_set_channel for
+            # views of the whole chunk (see whole_processing_set_channel for
             # what the science function grids onto it).
             logger.debug(
                 f"Image channel {chan_index} of task {task_id} has no visibility "
                 "channels; imaging it from the full chunk."
             )
-            ps_chan = _whole_processing_set_channel(ps_xdt)
-        img_chan = _select_image_channel(img_xds, chan_index)
+            ps_chan = whole_processing_set_channel(ps_xdt)
+        img_chan = select_image_channel(img_xds, chan_index)
         if use_whole_chunk:
             # Preserve the existing empty-channel fallback's single-plane rule.
             # Its input deliberately includes channels assigned to other planes.
@@ -1704,7 +1791,7 @@ def image_cube_single_field(
         # ---- A whole on-disk frequency chunk is done: statistics, write, free ----
         chunk_xds = accumulator.assemble()
         chunk_xds = without_frequency_mapping_metadata(chunk_xds)
-        chunk_task_coords = _chunk_task_coords(
+        chunk_coords = chunk_task_coords(
             task_coords, data_selection, accumulator.start, accumulator.stop
         )
         accumulator = None
@@ -1729,13 +1816,13 @@ def image_cube_single_field(
         chunk_written = True
         start = time.time()
         try:
-            write_chunk(chunk_xds, chunk_task_coords)
+            write_chunk(chunk_xds, chunk_coords)
         except Exception as exc:
             # A chunk whose result cannot be written is skipped -- logged +
             # marked in the timing row below -- instead of aborting the whole
             # run; its channels keep the image store's fill value, and the
             # task's other chunks are still written.
-            write_failures.append((exc, chunk_task_coords))
+            write_failures.append((exc, chunk_coords))
             chunk_written = False
         T_write += time.time() - start
         # The first round describes only what is on disk. A chunk whose first
@@ -1744,7 +1831,7 @@ def image_cube_single_field(
         if first_round_params is not None and chunk_written:
             start = time.time()
             try:
-                channels = chunk_task_coords["frequency"]["slice"]
+                channels = chunk_coords["frequency"]["slice"]
                 first_round_rows.append(
                     find_continuum_first_round_chunk(
                         chunk_xds,
@@ -1753,7 +1840,7 @@ def image_cube_single_field(
                     )
                 )
             except Exception as exc:
-                first_round_failures.append((exc, chunk_task_coords))
+                first_round_failures.append((exc, chunk_coords))
             T_find_continuum_first_round += time.time() - start
         clear_cached_accessors(chunk_xds)
         chunk_xds = None

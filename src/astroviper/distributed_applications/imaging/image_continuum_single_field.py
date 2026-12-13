@@ -23,7 +23,7 @@ from astroviper.distributed_applications.imaging.continuum_timing import (
     graph_timing_record as _graph_timing_record,
 )
 from astroviper.node_tasks.imaging.image_continuum_single_field import (
-    _prepare_continuum_result_for_transfer,
+    prepare_continuum_result_for_transfer,
 )
 from astroviper.utils.continuum_cache import (
     CONTINUUM_WEIGHT_CACHE_GROUP as _CONTINUUM_WEIGHT_CACHE_GROUP,
@@ -1733,7 +1733,7 @@ def combine_continuum_chunks(input_data, input_params):
             observed_visibility_grid_mapping
         )
 
-    return _prepare_continuum_result_for_transfer(return_dict)
+    return prepare_continuum_result_for_transfer(return_dict)
 
 
 def combine_continuum_weight_density_chunks(
@@ -2010,7 +2010,7 @@ def combine_continuum_weight_density_chunks(
         for dataset in density_inputs
     )
 
-    return _prepare_continuum_result_for_transfer(
+    return prepare_continuum_result_for_transfer(
         {
             "weight_density": combined_xds,
             "timing_node_tasks": combined_timing,
@@ -2105,7 +2105,7 @@ def combine_continuum_imaging_weight_chunks(
                 ignore_index=True,
             )
 
-    return _prepare_continuum_result_for_transfer(
+    return prepare_continuum_result_for_transfer(
         {
             "weight_cache_mapping": weight_cache_mapping,
             "timing_node_tasks": combined_timing,

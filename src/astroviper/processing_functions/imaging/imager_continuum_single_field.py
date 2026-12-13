@@ -46,8 +46,24 @@ def check_continuum_taylor_layout(product, *, name, term_dimension, expected_cou
         )
 
 
-def _continuum_frequency_coord(img_xds):
-    """Return the canonical singleton frequency coordinate for Taylor products."""
+def continuum_frequency_coord(img_xds):
+    """Return the canonical singleton frequency coordinate for Taylor products.
+
+    The frequency is the ``reference_frequency`` of the ``continuum_imaging``
+    attribute of ``img_xds``; without it, the ``reference_frequency`` attribute
+    of ``img_xds``; without that, the first value of its ``frequency``
+    coordinate when that dimension is not empty; otherwise 0.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image dataset.
+
+    Returns
+    -------
+    numpy.ndarray
+        The frequency as a float64 array of shape ``(1,)``.
+    """
     import numpy as np
 
     continuum_metadata = img_xds.attrs.get("continuum_imaging", {})
@@ -61,9 +77,31 @@ def _continuum_frequency_coord(img_xds):
     return np.asarray([float(reference_frequency)], dtype=np.float64)
 
 
-def _continuum_plane_to_frequency(img_xds, data_array, plane_dimension):
-    """Project plane zero of a Taylor axis onto one canonical frequency plane."""
-    frequency_coord = _continuum_frequency_coord(img_xds)
+def continuum_plane_to_frequency(img_xds, data_array, plane_dimension):
+    """Project plane zero of a Taylor axis onto one canonical frequency plane.
+
+    Plane 0 of ``plane_dimension`` is selected and that dimension dropped. A
+    remaining ``frequency`` dimension, of length 1, takes the frequency of
+    :func:`continuum_frequency_coord` as its coordinate; without one, a
+    ``frequency`` dimension with that coordinate is inserted after ``time``, or
+    first when there is no ``time`` dimension.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image dataset that gives the frequency.
+    data_array : xarray.DataArray
+        Product with the dimension ``plane_dimension``.
+    plane_dimension : str
+        Dimension of ``data_array`` whose plane 0 is kept, such as
+        ``"taylor_term"``, ``"psf_taylor_order"`` or ``"frequency"``.
+
+    Returns
+    -------
+    xarray.DataArray
+        Plane 0 of ``data_array`` on one ``frequency`` plane.
+    """
+    frequency_coord = continuum_frequency_coord(img_xds)
     plane = data_array.isel({plane_dimension: 0}, drop=True)
     if "frequency" in plane.dims:
         if plane.sizes["frequency"] != 1:
@@ -492,7 +530,7 @@ def point_spread_function_gaussian_fit_continuum(
             f"{sorted(missing_psf_dims)}. Found dimensions {psf_da.dims}."
         )
 
-    cube_psf_da = _continuum_plane_to_frequency(img_xds, psf_da, "psf_taylor_order")
+    cube_psf_da = continuum_plane_to_frequency(img_xds, psf_da, "psf_taylor_order")
 
     # ------------------------------------------------------------------
     # Build a minimal, one-frequency cube dataset.
@@ -989,7 +1027,8 @@ def prepare_model_uv_continuum_single_field(
 ###############################################################################
 
 
-def _fit_primary_beam_taylor(
+@shares_param_docs
+def fit_primary_beam_taylor(
     contributions,
     *,
     numerator_name,
@@ -1011,6 +1050,52 @@ def _fit_primary_beam_taylor(
     A zero span or a rank-deficient scaled system remains an error. The local
     numerical boundary also rejects non-finite scaled equations, solver
     failures, and non-finite coefficients after conversion back to ``x``.
+
+    Parameters
+    ----------
+    contributions : xarray.Dataset
+        Globally reduced contributions holding the variables ``numerator_name``
+        and ``moments_name``.
+    numerator_name : str
+        Variable of the weighted primary-beam projections, the right-hand
+        sides, with the dimensions ``time``, ``taylor_term``, ``polarization``,
+        ``l`` and ``m``.
+    moments_name : str
+        Variable of the spectral weight moments, the entries of the Hankel
+        normal matrix, with the dimensions ``time``, ``psf_taylor_order`` and
+        ``polarization`` and ``2 * nterms - 1`` orders for the ``nterms``
+        Taylor terms of the numerator.
+    continuum_mode : str
+        ``"mfs"`` or ``"mvc"``, the continuum mode of the contributions; it
+        names the fit in the error messages and in the ``description`` and
+        ``continuum_mode`` attributes of the result.
+    primary_beam_limit : float
+        Pixels whose fitted zeroth-order coefficient is below this value are
+        NaN in every Taylor term. Stored as the ``primary_beam_limit``
+        attribute of the result.
+    usage : str
+        Stored as the ``usage`` attribute of the result.
+
+    Returns
+    -------
+    xarray.DataArray
+        ``PRIMARY_BEAM_TAYLOR``, the fitted coefficients in the ``x`` basis,
+        with the dimensions ``(time, taylor_term, polarization, l, m)`` and the
+        coordinates and dtype of the numerator, and the attributes
+        ``description``, ``type``, ``method``, ``continuum_mode``,
+        ``reference_frequency``, ``n_taylor_terms``, ``primary_beam_limit`` and
+        ``usage``.
+
+    Raises
+    ------
+    KeyError
+        If ``contributions`` lacks ``numerator_name`` or ``moments_name``.
+    ValueError
+        If the moments do not have ``2 * nterms - 1`` orders, or, for a time and
+        polarization, the zeroth or second moment (``nterms > 1``) or the
+        frequency scale is not finite and positive, the scaled normal equations
+        are not finite, rank deficient or cannot be solved, or a fitted
+        coefficient is not finite.
     """
     import numpy as np
 
@@ -1159,7 +1244,7 @@ def fit_mfs_primary_beam_taylor(contributions, primary_beam_limit=0.2):
     restoration to recover intrinsic-sky model and residual coefficients via
     polynomial division before clean-beam convolution.
     """
-    return _fit_primary_beam_taylor(
+    return fit_primary_beam_taylor(
         contributions,
         numerator_name="MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
         moments_name="MFS_PRIMARY_BEAM_FIT_MOMENTS",
@@ -1741,7 +1826,8 @@ def residual_update_continuum_single_field(
 ###############################################################################
 
 
-def _continuum_clean_support(
+@shares_param_docs
+def continuum_clean_support(
     img_xds, image_data_group_in_name, residual_plane, control_params
 ):
     """The pixels of Taylor term zero that may be cleaned, or ``None``.
@@ -1918,7 +2004,7 @@ def make_auto_mask_continuum(
         data_group_out_modified={"mask": "MASK"},
         overwrite=True,
     )
-    frequency = _continuum_frequency_coord(img_xds)
+    frequency = continuum_frequency_coord(img_xds)
     beam_role = "beam_fit_params_point_spread_function"
     sidelobe_role = "max_sidelobe_point_spread_function"
     cube_group = {
@@ -1928,7 +2014,7 @@ def make_auto_mask_continuum(
     }
     cube_xds = xr.Dataset(
         {
-            "SKY_RESIDUAL": _continuum_plane_to_frequency(
+            "SKY_RESIDUAL": continuum_plane_to_frequency(
                 img_xds, img_xds[group["sky"]], "taylor_term"
             ),
             group[beam_role]: img_xds[group[beam_role]].expand_dims(
@@ -1941,7 +2027,7 @@ def make_auto_mask_continuum(
     )
     primary_beam_name = group.get("primary_beam")
     if primary_beam_name is not None:
-        cube_xds[primary_beam_name] = _continuum_plane_to_frequency(
+        cube_xds[primary_beam_name] = continuum_plane_to_frequency(
             img_xds, img_xds[primary_beam_name], "frequency"
         )
         cube_group["primary_beam"] = primary_beam_name
@@ -1990,7 +2076,7 @@ def build_continuum_residual_imaging_dict(
     (time, frequency, polarization). Build a temporary view with one frequency
     plane, broadcasting masks and sidelobes by dimension name. Peaks are
     measured on finite pixels of the support every model update cleans
-    (:func:`_continuum_clean_support`). No counters or history entries are
+    (:func:`continuum_clean_support`). No counters or history entries are
     advanced. The residual entropy and SNR and the residual statistics
     inside and outside the clean support are measured on Taylor term zero
     using that same clean support.
@@ -2040,7 +2126,7 @@ def build_continuum_residual_imaging_dict(
     residual = plane_zero(img_xds[group["sky"]]).transpose(
         "time", "polarization", "l", "m"
     )
-    support = _continuum_clean_support(
+    support = continuum_clean_support(
         img_xds, image_data_group_in_name, residual, cycle_control_params
     )
     if support is None:
@@ -2259,7 +2345,8 @@ def check_continuum_model_controls(controls, residual):
 # -----------------------------------------------------------------------------
 
 
-def _model_update_native_mtmfs(
+@shares_param_docs
+def model_update_native_mtmfs(
     img_xds,
     deconvolve_params,
     residual_name,
@@ -2273,8 +2360,71 @@ def _model_update_native_mtmfs(
 ):
     """Run MT-MFS on products validated by ``model_update_mtmfs_single_field``.
 
-    This private adapter has one caller. Product and control validation precede
-    dispatch; writable buffers and native memory layouts are handled here.
+    It implements
+    :meth:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs.DeconvolverMtmfs.deconvolve`.
+    Product and control validation precede dispatch; writable buffers and native
+    memory layouts are handled here. The C++ MT-MFS kernel cleans the residual
+    Taylor terms of each time and polarization in place and adds the components
+    to the model.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image dataset with the residual, PSF and largest-sidelobe
+        variables and the scales
+        ``attrs["input_validation"]["model_products"]["effective_scales"]``.
+        The residual is updated in place, in writable storage installed first
+        when its own is read-only. ``SKY_MODEL`` (zeros without one) receives
+        the components.
+    deconvolve_params : dict
+        Iteration controls (``gain``, ``max_iter``, ``max_iter_per_cycle``,
+        ``threshold``, ``max_iter_divergence``, ``small_scale_bias``,
+        ``mask_threshold``, ``record_iteration_history`` and
+        ``primary_beam_limit``) and the per-plane limits
+        ``threshold_per_cycle`` and ``max_iter_per_cycle_updated``, scalars or
+        ``(time, 1, polarization)`` arrays. Without a per-plane limit,
+        ``threshold`` (0 when None) and ``min(max_iter_per_cycle, max_iter)``
+        (``max_iter`` when ``max_iter_per_cycle`` is None or negative) apply.
+    residual_name : str
+        Variable of the residual Taylor stack.
+    psf_name : str
+        Variable of the PSF Taylor-order stack.
+    max_sidelobe_name : str
+        Variable of the largest PSF sidelobe.
+    image_data_group_in_name : str
+        Residual data group whose ``mask`` or ``primary_beam`` role gives the
+        clean support (:func:`continuum_clean_support`); without either, the
+        support is every non-NaN pixel of Taylor term zero.
+    image_data_group_out_name : str
+        Data group set to ``{"sky": "SKY_MODEL"}``.
+    processing_function_threads : int, optional
+        Number of threads handed to the per-processing-function (C++ / FFT)
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
+    input_checked : bool, optional
+        Skip configuration checks already performed by the calling layer.
+        Runtime checks on newly created data always remain active. For graph nodes
+        using an input_params dictionary, its input_checked entry also carries this
+        flag. Set it only for an unchanged configuration in the same imaging mode.
+
+    Returns
+    -------
+    imaging_dict : dict
+        The record of the model update, keyed by ``Key(time, pol, chan)``.
+    timing : pandas.DataFrame
+        One row: ``T_mtmfs`` and ``T_model_update_cycle``, both the elapsed
+        seconds.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -2296,7 +2446,7 @@ def _model_update_native_mtmfs(
         image_statistics as imgstats,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolve import (
-        _divergence_factors,
+        divergence_factors,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
     from astroviper.processing_functions.imaging.utils import (
@@ -2329,7 +2479,7 @@ def _model_update_native_mtmfs(
         img_xds[residual_name] = residual_da.transpose(*stored_residual_dims)
 
     reference_plane = residual_da.isel(taylor_term=0, drop=True)
-    support = _continuum_clean_support(
+    support = continuum_clean_support(
         img_xds, image_data_group_in_name, reference_plane, deconvolve_params
     )
     if support is None:
@@ -2384,7 +2534,7 @@ def _model_update_native_mtmfs(
     # is refused as on the Hogbom path.
     gain = deconvolve_params.get("gain", 0.1)
     max_iter_divergence = deconvolve_params.get("max_iter_divergence", 1)
-    _, limit = _divergence_factors(gain)
+    _, limit = divergence_factors(gain)
     divergence = {
         "max_iter_divergence": int(max_iter_divergence),
         "divergence_rms_factor": limit,
@@ -2486,7 +2636,7 @@ def _model_update_native_mtmfs(
                     model_update_stop_code
                 ],
                 "stokes": img_xds.coords["polarization"].values[pp],
-                "frequency": float(_continuum_frequency_coord(img_xds)[0]),
+                "frequency": float(continuum_frequency_coord(img_xds)[0]),
                 "time": img_xds.coords["time"].values[tt],
                 "start_model_flux": start_model_flux,
                 "model_flux": float(result["model_flux"]),
@@ -2651,7 +2801,7 @@ def accumulate_continuum_model(
 ###############################################################################
 
 
-def _mtmfs_principal_residual_for_restoration(residual_da, psf_da):
+def mtmfs_principal_residual_for_restoration(residual_da, psf_da):
     """Return an MT-MFS principal-solution residual copy for restoration.
 
     The stored MT-MFS Taylor residuals are normal-equation right-hand sides,
@@ -2667,6 +2817,29 @@ def _mtmfs_principal_residual_for_restoration(residual_da, psf_da):
     output remains unchanged. Pixels containing a non-finite value in any
     Taylor term are temporarily zeroed for the native solver and restored to
     NaN afterwards.
+
+    Parameters
+    ----------
+    residual_da : xarray.DataArray
+        MT-MFS residual Taylor stack with the dimensions ``time``,
+        ``taylor_term``, ``polarization``, ``l`` and ``m``, in any order. It is
+        not modified.
+    psf_da : xarray.DataArray
+        PSF Taylor-order stack with the dimensions ``time``,
+        ``psf_taylor_order``, ``polarization``, ``l`` and ``m``, in any order,
+        and ``2 * n_taylor_terms - 1`` orders.
+
+    Returns
+    -------
+    xarray.DataArray
+        The principal-solution residual, with the dimension order,
+        coordinates, attributes and dtype of ``residual_da``.
+
+    Raises
+    ------
+    ValueError
+        If ``residual_da`` or ``psf_da`` lacks one of its dimensions, or
+        ``psf_da`` does not have ``2 * n_taylor_terms - 1`` orders.
     """
     import numpy as np
 
@@ -2788,8 +2961,8 @@ class ImagerContinuumSingleField(Imager):
         import pandas as pd
 
         from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-            _convert_primary_beam_to_reference_frequency,
-            _mfs_channel_imaging_weight_sums,
+            convert_primary_beam_to_reference_frequency,
+            mfs_channel_imaging_weight_sums,
         )
         from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
             make_point_spread_function_continuum_single_field,
@@ -2822,10 +2995,10 @@ class ImagerContinuumSingleField(Imager):
         start = time.time()
         channel_imaging_weight_sums = None
         if make_primary_beam_taylor:
-            channel_imaging_weight_sums = _mfs_channel_imaging_weight_sums(
+            channel_imaging_weight_sums = mfs_channel_imaging_weight_sums(
                 ps_xdt, img_xds, processing_set_data_group_name
             )
-        img_xds = _convert_primary_beam_to_reference_frequency(
+        img_xds = convert_primary_beam_to_reference_frequency(
             img_xds,
             image_params=image_params,
             reference_frequency=reference_frequency,
@@ -2876,7 +3049,7 @@ class ImagerContinuumSingleField(Imager):
         import time
 
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
-            _residual_visibilities_to_grid,
+            residual_visibilities_to_grid,
         )
         from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
             make_visibility_model_continuum_single_field,
@@ -2928,7 +3101,7 @@ class ImagerContinuumSingleField(Imager):
             # retained by the append node. Grid only the predicted model
             # contribution here; the append node forms observed minus model
             # after reduction.
-            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
+            ps_data_group_name, T_residual_vis = residual_visibilities_to_grid(
                 ps_xdt, ps_data_group_name, visibility_memory_mode
             )
 
@@ -3009,10 +3182,10 @@ class ImagerContinuumSingleField(Imager):
     ):
         """:meth:`Imager.imaging_conclude`: the Taylor terms divided by the primary-beam Taylor polynomial, then restored."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-            _divide_taylor_polynomials,
-            _require_backend_product,
-            _restore_image_arrays,
+            divide_taylor_polynomials,
+            require_backend_product,
             resolve_restoration_product,
+            restore_image_arrays,
         )
 
         primary_beam_taylor_name = resolve_restoration_product(
@@ -3024,13 +3197,13 @@ class ImagerContinuumSingleField(Imager):
         mfs_primary_beam_taylor = img_xds[primary_beam_taylor_name].transpose(
             *image_dims
         )
-        intrinsic_model_da = _divide_taylor_polynomials(
+        intrinsic_model_da = divide_taylor_polynomials(
             model_ordered,
             mfs_primary_beam_taylor,
             primary_beam_limit,
             outside_value=0.0,
         )
-        intrinsic_residual_da = _divide_taylor_polynomials(
+        intrinsic_residual_da = divide_taylor_polynomials(
             residual_ordered,
             mfs_primary_beam_taylor,
             primary_beam_limit,
@@ -3039,7 +3212,7 @@ class ImagerContinuumSingleField(Imager):
         products = {}
         array_timing = {"apparent": 0.0, "primary_beam_corrected": 0.0}
         if restoration_output in {"apparent", "both"}:
-            apparent_products, apparent_timing = _restore_image_arrays(
+            apparent_products, apparent_timing = restore_image_arrays(
                 residual_ordered.values,
                 model_ordered.values,
                 beam_taylor.values,
@@ -3049,7 +3222,7 @@ class ImagerContinuumSingleField(Imager):
                 restoring_beam=restoring_beam,
                 fft_backend=fft_backend,
             )
-            products["apparent"] = _require_backend_product(
+            products["apparent"] = require_backend_product(
                 apparent_products,
                 "apparent",
             )
@@ -3057,7 +3230,7 @@ class ImagerContinuumSingleField(Imager):
 
         # With a target the divided residual terms, NaN outside the cutoff, are
         # convolved after the division, as the divided model terms are.
-        corrected_products, corrected_timing = _restore_image_arrays(
+        corrected_products, corrected_timing = restore_image_arrays(
             intrinsic_residual_da.values,
             intrinsic_model_da.values,
             beam_taylor.values,
@@ -3067,7 +3240,7 @@ class ImagerContinuumSingleField(Imager):
             restoring_beam=restoring_beam,
             fft_backend=fft_backend,
         )
-        products["primary_beam_corrected"] = _require_backend_product(
+        products["primary_beam_corrected"] = require_backend_product(
             corrected_products,
             "apparent",
         )

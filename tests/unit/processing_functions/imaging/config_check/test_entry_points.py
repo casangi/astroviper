@@ -246,7 +246,7 @@ def test_model_update_node_checks_once_then_calls_checked_processing(
     check = Mock(wraps=config_check.check_model_update)
     monkeypatch.setattr(config_check, "check_model_update", check)
     native = Mock(side_effect=RuntimeReached)
-    monkeypatch.setattr(processing, "_model_update_native_mtmfs", native)
+    monkeypatch.setattr(processing, "model_update_native_mtmfs", native)
     params = {
         "input_checked": checked,
         "deconvolver": "mtmfs",

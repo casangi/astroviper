@@ -570,7 +570,7 @@ class TestDivergence:
     iteration. Asp counts the iteration whose check stops it.
     """
 
-    # _divergence_factors(0.9)
+    # divergence_factors(0.9)
     RMS_FACTOR = 1.09
     PEAK_FACTOR = 1.9
 

@@ -47,9 +47,9 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
     FIELD_ACCUM,
     ITERATION_HISTORY_FIELDS,
     Key,
-    _matches,
     add_to_imaging_dict,
     ends_with_stop_test,
+    matches,
     select_from_imaging_dict,
 )
 
@@ -1155,7 +1155,7 @@ def check_refreshed_residual_divergence(
             )
     newly_stopped = []
     for key, fields in imaging_dict.items():
-        if not _matches(key, time, pol, chan):
+        if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
         current = abs(_latest(fields, "peakres", np.nan))
@@ -1313,7 +1313,7 @@ def per_plane_threshold_per_cycle(
         dtype=float,
     )
     for key, fields in imaging_dict.items():
-        if not _matches(key, time, pol, chan):
+        if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
         peak = abs(_latest(fields, "peakres", 0.0))
@@ -1586,7 +1586,7 @@ def check_convergence(
     # plane is still active.
     plane_imaging_codes = []
     for key, fields in imaging_dict.items():
-        if not _matches(key, time, pol, chan):
+        if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
         peak_residual = abs(_latest(fields, "peakres", 0.0))
@@ -1702,7 +1702,7 @@ def record_model_update(
     """
     _ensure_state(cycle_control_state, imaging_dict)
     for key, fields in imaging_dict.items():
-        if not _matches(key, time, pol, chan):
+        if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
         if int(_latest(fields, "iter_done", 0)) == 0:
@@ -1829,7 +1829,7 @@ def update_counts(
     # did this cycle. Planes that already stopped are left untouched.
     cycle_iters = 0
     for key, fields in imaging_dict.items():
-        if not _matches(key, time, pol, chan):
+        if not matches(key, time, pol, chan):
             continue
         idx = _key_index(key)
         iters = int(_latest(fields, "iter_done", 0))

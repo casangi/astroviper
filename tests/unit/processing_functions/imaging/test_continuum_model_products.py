@@ -55,7 +55,7 @@ def test_invalid_runtime_products_precede_backend_and_mutation(
         pytest.fail("backend entered before rejecting invalid runtime products")
 
     monkeypatch.setattr(
-        imager_continuum_single_field, "_model_update_native_mtmfs", unexpected
+        imager_continuum_single_field, "model_update_native_mtmfs", unexpected
     )
     with pytest.raises((TypeError, ValueError), match=message):
         model_update.model_update_mtmfs_single_field(

@@ -46,7 +46,7 @@ def test_mtmfs_passes_every_argument_to_the_continuum_adapter(
     calls = []
     monkeypatch.setattr(
         imager_continuum_single_field,
-        "_model_update_native_mtmfs",
+        "model_update_native_mtmfs",
         lambda *args, **kwargs: calls.append((args, kwargs)) or "results",
     )
     arguments = tuple(object() for _ in range(8))

@@ -41,7 +41,7 @@ from astroviper.utils.task_logging import (
 ###############################################################################
 
 
-def _prepare_continuum_result_for_transfer(result):
+def prepare_continuum_result_for_transfer(result):
     """Clear cached accessors before continuum datasets cross worker boundaries.
 
     XRADIO accessors contain weak references that cannot be pickled. Walk
@@ -49,6 +49,19 @@ def _prepare_continuum_result_for_transfer(result):
     primary-beam and visibility-grid caches. Only accessor caches are cleared;
     arrays and scientific metadata stay in place. Accessors are recreated
     lazily on the receiving worker. Repeated references are visited once.
+
+    Parameters
+    ----------
+    result : object
+        Node-task or reduce result: an ``xarray.Dataset``, or a ``dict``,
+        ``list`` or ``tuple`` holding datasets at any depth; other values are
+        left as they are.
+
+    Returns
+    -------
+    object
+        ``result`` itself, the cached accessors of its datasets cleared in
+        place.
     """
     import xarray as xr
 
@@ -1800,7 +1813,7 @@ def residual_update_continuum_single_field(
         return_dict["task_id"] = int(task_id)
         return_dict["observed_visibility_grid_xds"] = mvc_observed_visibility_grid_xds
 
-    return _prepare_continuum_result_for_transfer(return_dict)
+    return prepare_continuum_result_for_transfer(return_dict)
 
 
 @shares_param_docs
@@ -2149,7 +2162,7 @@ def grid_imaging_weight_density_continuum_node(
     ps_xdt = None
     img_xds = None
 
-    return _prepare_continuum_result_for_transfer(
+    return prepare_continuum_result_for_transfer(
         {
             "task_id": task_id,
             "weight_density": weight_density_xds,
@@ -2553,7 +2566,7 @@ def degrid_imaging_weights_continuum_node(
     ps_xdt = None
     img_xds = None
 
-    return _prepare_continuum_result_for_transfer(
+    return prepare_continuum_result_for_transfer(
         {
             "task_id": task_id,
             "weight_datasets": weight_datasets,
@@ -3543,7 +3556,7 @@ def continuum_cycle_append_node(
         None if psf_fit_return_df is None else psf_fit_return_df.reset_index(drop=True)
     )
 
-    return _prepare_continuum_result_for_transfer(return_dict)
+    return prepare_continuum_result_for_transfer(return_dict)
 
 
 @shares_param_docs
@@ -3709,7 +3722,7 @@ def continuum_finalize_node(
     )
     _add_task_execution_metadata(finalization_timing, finalization_start)
     input_data["timing_finalization"] = finalization_timing
-    return _prepare_continuum_result_for_transfer(input_data)
+    return prepare_continuum_result_for_transfer(input_data)
 
 
 @shares_param_docs
@@ -4049,7 +4062,7 @@ def model_update_continuum_single_field(
         )
         timing["T_convergence"] = time.time() - start
         timing["T_model_update_node_task"] = time.time() - node_start
-        return _prepare_continuum_result_for_transfer(
+        return prepare_continuum_result_for_transfer(
             {
                 "image": img_xds,
                 "timing_node_tasks": input_data.get("timing_node_tasks"),
@@ -4161,7 +4174,7 @@ def model_update_continuum_single_field(
 
     # Preserve the map/reduce timing separately rather than mixing rows from
     # different types of node task.
-    return _prepare_continuum_result_for_transfer(
+    return prepare_continuum_result_for_transfer(
         {
             "image": img_xds,
             "timing_node_tasks": input_data.get("timing_node_tasks"),

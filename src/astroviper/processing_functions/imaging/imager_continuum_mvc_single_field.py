@@ -1176,11 +1176,11 @@ def fit_mvc_primary_beam_taylor(contributions):
         zeroth-order PB is not above the configured PB limit are NaN.
     """
     from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-        _fit_primary_beam_taylor,
+        fit_primary_beam_taylor,
     )
 
     primary_beam_limit = float(contributions.attrs.get("primary_beam_limit", 0.2))
-    result = _fit_primary_beam_taylor(
+    result = fit_primary_beam_taylor(
         contributions,
         numerator_name="MVC_PRIMARY_BEAM_TAYLOR_NUMERATOR",
         moments_name="MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS",
@@ -1324,7 +1324,7 @@ def add_visibility_grid_mvc_single_field(
         GridderAntiAlias,
     )
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
-        _add_grid_single_field,
+        add_grid_single_field,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,
@@ -1581,7 +1581,7 @@ def add_visibility_grid_mvc_single_field(
     if "v" in img_xds.coords:
         visibility_coords["v"] = img_xds.coords["v"]
 
-    _add_grid_single_field(
+    add_grid_single_field(
         ms_xds,
         gcf_xds,
         img_xds,
@@ -1926,7 +1926,7 @@ class ImagerContinuumMvcSingleField(Imager):
     ):
         """:meth:`Imager.residual_update`: in a later cycle the channel model visibilities and the residual, then the channel grids."""
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
-            _residual_visibilities_to_grid,
+            residual_visibilities_to_grid,
         )
         from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
             make_visibility_model_single_field,
@@ -1990,7 +1990,7 @@ class ImagerContinuumMvcSingleField(Imager):
             # before degridding, so report both prediction steps together.
             T_degrid += time.time() - degrid_start
 
-            ps_data_group_name, T_residual_vis = _residual_visibilities_to_grid(
+            ps_data_group_name, T_residual_vis = residual_visibilities_to_grid(
                 ps_xdt, ps_data_group_name, visibility_memory_mode
             )
 
@@ -2195,9 +2195,9 @@ class ImagerContinuumMvcSingleField(Imager):
     ):
         """:meth:`Imager.imaging_conclude`: the Taylor terms restored and divided by the common primary beam."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-            _repeat_for_taylor,
-            _restore_taylor_terms,
+            repeat_for_taylor,
             resolve_restoration_product,
+            restore_taylor_terms,
         )
 
         primary_beam_name = resolve_restoration_product(
@@ -2214,11 +2214,11 @@ class ImagerContinuumMvcSingleField(Imager):
                 primary_beam_plane = primary_beam_plane.isel(
                     {plane_dimension: 0}, drop=True
                 )
-        common_primary_beam_taylor = _repeat_for_taylor(
+        common_primary_beam_taylor = repeat_for_taylor(
             primary_beam_plane, taylor_coord
         ).transpose(*image_dims)
 
-        products, array_timing = _restore_taylor_terms(
+        products, array_timing = restore_taylor_terms(
             residual_ordered,
             model_ordered,
             beam_taylor,

@@ -1330,7 +1330,7 @@ def test_restoration_reports_incomplete_backend_result(monkeypatch):
     def broken_restore(*args, **kwargs):
         return {}, {"apparent": 0.0, "primary_beam_corrected": 0.0}
 
-    monkeypatch.setattr(module, "_restore_image_arrays", broken_restore)
+    monkeypatch.setattr(module, "restore_image_arrays", broken_restore)
     with pytest.raises(RuntimeError, match="did not create"):
         restore_continuum_image(make_continuum_image())
 

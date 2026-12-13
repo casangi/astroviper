@@ -370,8 +370,8 @@ def point_spread_function_cube_single_field(
     from xradio.measurement_set import open_processing_set
 
     from astroviper.distributed_applications.imaging.image_cube_single_field import (
-        _validate_n_mapping_parallelism,
         calculate_mapping_parallelism_for_cube_imaging,
+        validate_n_mapping_parallelism,
     )
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
@@ -411,7 +411,7 @@ def point_spread_function_cube_single_field(
         locals(), input_is_msv2=is_measurement_set_v2(ps_store), allow_msv2=False
     )
     if n_mapping_parallelism is not None:
-        _validate_n_mapping_parallelism(n_mapping_parallelism)
+        validate_n_mapping_parallelism(n_mapping_parallelism)
     # The requested Stokes planes fix the correlations that are loaded and
     # gridded. Checked here, before anything is created.
     correlation_coords = correlations_for_stokes(

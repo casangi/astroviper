@@ -16,6 +16,7 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from astroviper.utils.param_docs import shares_param_docs
 
 # lg = logger.get_logger()
 # lg.setLevel(logging.DEBUG)
@@ -77,15 +78,16 @@ def progress_callback(
         logger.debug(f"  Iteration {iter_num}, peak at ({px}, {py}): {peak:.6f}")
 
 
-def _validate_deconvolve_params(deconvolve_params, *, input_checked=False):
+@shares_param_docs
+def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
     """
     Validate a deconvolution parameter dict and fill in defaults.
 
     Parameters
     ----------
     deconvolve_params : dict or None
-        Parameter dict; missing keys are populated with defaults. If
-        ``None``, a fresh dict of defaults is returned.
+        Parameter dict, not modified. If ``None``, a fresh dict of defaults is
+        returned.
 
         Supported keys
 
@@ -98,10 +100,12 @@ def _validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           ``max_iter_per_cycle_updated``.
         - ``max_iter_per_cycle_updated`` : int or ``(nt, nf, np)`` int array,
           iteration limit of each plane for this model update, as the cycle
-          controller sets it. Default ``min(max_iter_per_cycle, max_iter)``.
+          controller sets it. Not filled in here; without it the model update
+          uses ``min(max_iter_per_cycle, max_iter)``.
         - ``threshold_per_cycle`` : float or ``(nt, nf, np)`` array, stopping
           threshold of each plane for this model update, as the cycle
-          controller sets it. Default ``threshold``.
+          controller sets it. Not filled in here; without it the model update
+          uses ``threshold``.
         - ``primary_beam_limit`` : float in ``[0, 1]``, primary-beam mask
           cutoff as a fraction of the peak primary beam (used to build the
           deconvolution mask, *not* the deconvolver stopping threshold).
@@ -110,6 +114,10 @@ def _validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           upper bounds. The x axis follows ``m`` and y follows ``l``; the
           nonempty rectangle must fit the image. Default
           ``(-1, -1, -1, -1)`` meaning the full image.
+        - ``min_psf_fraction`` and ``max_psf_fraction`` : float in ``[0, 1]``,
+          the first not above the second, recorded per plane in the
+          imaging_dict for cycle control (see :func:`create_imaging_dict`).
+          Defaults 0.05 and 0.8.
         - ``max_iter_divergence`` : int, number of consecutive iterations the
           RMS of a plane's residual may be above ``(1 + gain / 10)`` times
           (``(1 + gain)`` for :func:`asp_clean`) the
@@ -138,15 +146,26 @@ def _validate_deconvolve_params(deconvolve_params, *, input_checked=False):
           that is significant at its scale below the threshold (see
           :func:`asp_clean`). Default ``True``.
 
+    input_checked : bool, optional
+        Skip configuration checks already performed by the calling layer.
+        Runtime checks on newly created data always remain active. For graph nodes
+        using an input_params dictionary, its input_checked entry also carries this
+        flag. Set it only for an unchanged configuration in the same imaging mode.
+
     Returns
     -------
     dict
-        The validated parameter dict, with defaults applied.
+        A new dict: the defaults given above, updated with
+        ``deconvolve_params``.
 
     Raises
     ------
     ValueError
-        If any supplied value is outside its allowed range.
+        If ``input_checked`` is ``False`` and a key is unknown or a supplied
+        value is outside its allowed range.
+    TypeError
+        If ``input_checked`` is ``False`` and a supplied value has the wrong
+        type.
     """
     # NOTE : XXX : This should probably not live here. This validation
     # function should live in utils or something.
@@ -248,7 +267,7 @@ def validate_exact_psf_subtraction(deconvolver, exact_psf_subtraction):
         raise ValueError(str(error)) from error
 
 
-def _divergence_factors(gain):
+def divergence_factors(gain):
     """Factors of the soft and the hard limit of the divergence test.
 
     Both scale with the loop gain, because the ordinary jitter of the residual
@@ -282,7 +301,7 @@ def _divergence_kwargs(deconvolve_params, asp=False):
     Parameters
     ----------
     deconvolve_params : dict
-        Validated deconvolution parameters (:func:`_validate_deconvolve_params`).
+        Validated deconvolution parameters (:func:`validate_deconvolve_params`).
     asp : bool, optional
         ``True`` gives the limits of the Asp kernel. Its least-squares
         components can raise the peak of a healthy residual, and its RMS by
@@ -294,9 +313,9 @@ def _divergence_kwargs(deconvolve_params, asp=False):
     -------
     dict
         ``max_iter_divergence``, ``divergence_rms_factor`` and
-        ``divergence_peak_factor`` (see :func:`_divergence_factors`).
+        ``divergence_peak_factor`` (see :func:`divergence_factors`).
     """
-    rms_factor, peak_factor = _divergence_factors(deconvolve_params["gain"])
+    rms_factor, peak_factor = divergence_factors(deconvolve_params["gain"])
     if asp:
         rms_factor, peak_factor = peak_factor, np.inf
     return {
@@ -707,7 +726,7 @@ def deconvolve(
         CLEAN or ``"asp"`` for Adaptive Scale Pixel CLEAN.
     deconvolve_params : dict, optional
         Algorithm-specific parameters. See
-        :func:`_validate_deconvolve_params` for the common keys and
+        :func:`validate_deconvolve_params` for the common keys and
         defaults. The ``"asp"`` algorithm additionally honours the
         ``asp_*`` keys (see :func:`asp_clean`).
     processing_function_threads : int, optional
@@ -866,7 +885,7 @@ def deconvolve(
         img_xds, data_group_name=image_data_group_in_name
     )
 
-    deconvolve_params = _validate_deconvolve_params(
+    deconvolve_params = validate_deconvolve_params(
         deconvolve_params, input_checked=True
     )
 
@@ -1168,7 +1187,7 @@ def _hogbom_clean(
         )
         check_kernels(kernels)
 
-    deconvolve_params = _validate_deconvolve_params(
+    deconvolve_params = validate_deconvolve_params(
         deconvolve_params, input_checked=True
     )
 
@@ -1266,7 +1285,7 @@ def hogbom_clean(
         across calls. Must be C-contiguous, writeable, and share the
         dtype of ``residual_cube``.
     deconvolve_params : dict, optional
-        Algorithm parameters. See :func:`_validate_deconvolve_params`
+        Algorithm parameters. See :func:`validate_deconvolve_params`
         for supported keys and defaults.
     processing_function_threads : int, optional
         Number of ``std::thread`` workers used to run per-plane CLEAN in
@@ -1460,7 +1479,7 @@ def asp_clean(
     deconvolve_params : dict, optional
         Algorithm parameters. The common keys (``gain``, ``max_iter``,
         ``threshold``) are validated by
-        :func:`_validate_deconvolve_params`. The following Asp-specific
+        :func:`validate_deconvolve_params`. The following Asp-specific
         keys are read with sensible defaults if present:
 
         - ``asp_fused_threshold`` : float, residual/strength level below which
@@ -1625,7 +1644,7 @@ def asp_clean(
         )
         check_kernels(kernels)
 
-    deconvolve_params = _validate_deconvolve_params(
+    deconvolve_params = validate_deconvolve_params(
         deconvolve_params, input_checked=True
     )
 

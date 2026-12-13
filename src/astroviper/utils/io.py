@@ -390,12 +390,32 @@ def write_result_chunk(
     )
 
 
-def _to_zarr_v3_codec(compressor):
+def to_zarr_v3_codec(compressor):
     """Translate a numcodecs compressor to a Zarr v3 ``BytesBytesCodec``.
 
     Zarr v3's ``create_array`` rejects numcodecs compressor instances and
     requires codecs from ``zarr.codecs``. Pass-through if ``compressor`` is
     already a v3 codec.
+
+    Parameters
+    ----------
+    compressor : numcodecs codec or zarr.abc.codec.BytesBytesCodec
+        A numcodecs compressor whose ``get_config()["id"]`` is ``"blosc"``,
+        ``"zstd"`` or ``"gzip"``, or a Zarr v3 bytes-to-bytes codec.
+
+    Returns
+    -------
+    zarr.abc.codec.BytesBytesCodec
+        ``compressor`` itself when it is a ``BytesBytesCodec``; else the
+        ``zarr.codecs.BloscCodec``, ``ZstdCodec`` or ``GzipCodec`` with the
+        settings of its ``get_config()`` (a Blosc ``shuffle`` of 0, 1 or 2 is
+        ``"noshuffle"``, ``"shuffle"`` or ``"bitshuffle"``, any other ``None``).
+
+    Raises
+    ------
+    TypeError
+        If the ``id`` of ``compressor.get_config()`` is not ``"blosc"``,
+        ``"zstd"`` or ``"gzip"``.
     """
     from zarr.abc.codec import BytesBytesCodec
 
@@ -803,7 +823,7 @@ def create_empty_data_variables_on_disk(
     sharded = bool(image_sharding)
 
     if _ZARR_V3 and compressor is not None:
-        compressor = _to_zarr_v3_codec(compressor)
+        compressor = to_zarr_v3_codec(compressor)
 
     if isinstance(data_variable_definitions, dict):
         pass
