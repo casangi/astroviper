@@ -67,6 +67,10 @@ pytest --cov=astroviper tests # with coverage
   kernel selection: `pytest -p tests.kernels_plugin --kernels=hogbom=fast,...`
   (see `tests/kernels_plugin.py`).
 
+### Development Process
+
+See [DEVELOPMENT_PROCESS.md](DEVELOPMENT_PROCESS.md) for more information.
+
 ### Formatting / pre-commit (required before committing)
 - **Ruff** is the formatter (`ruff format`, black-compatible) and the linter
   (`ruff check --fix`): import sorting plus pyflakes (undefined names, unused
@@ -735,11 +739,7 @@ per-variable nodes.
   unformatted code.
 - ❌ Introduce relative imports outside `__init__.py` re-exports.
 
-## 10. Definition of Done for New Features
-- Tests written with at least 80% coverage.
-- Example notebook created (start from `docs/notebook_template.ipynb`).
-- NumPy-style docstrings on all public functions.
-- Initial performance testing done using larger datasets and relevant timing comparison with CASA.
+
 
 ---
 
