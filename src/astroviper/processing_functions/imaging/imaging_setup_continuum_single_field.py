@@ -217,14 +217,13 @@ def _mfs_channel_imaging_weight_sums(
 def _convert_primary_beam_to_reference_frequency(
     img_xds,
     *,
-    image_params,
     reference_frequency,
     n_taylor_terms,
     float_dtype,
+    primary_beam_params=None,
     image_data_group_in_name="residual",
     make_primary_beam_taylor=True,
     channel_imaging_weight_sums=None,
-    channel_lookup_frequency_max=None,
 ):
     """Build the static and polynomial primary-beam products needed by MFS.
 
@@ -242,10 +241,9 @@ def _convert_primary_beam_to_reference_frequency(
     MFS performs this projection in each first-cycle map task, reduces those
     additive products, and fits the polynomial in the first append node. Channel
     beams are evaluated and accumulated one at a time; peak spatial working
-    memory therefore depends on Taylor order, not channel count. The Airy lookup
-    frequency bound is kept fixed across the task to
-    preserve the beam samples of the previous batched evaluation. Runs without
-    restoration skip that projection.
+    memory therefore depends on Taylor order, not channel count. The cube beam
+    evaluator gives each channel the same samples regardless of partitioning.
+    Runs without restoration skip that projection.
 
     ``n_taylor_terms`` and ``reference_frequency`` are the supplied Taylor basis
     already validated at the setup boundary. Do not infer a different order or
@@ -255,7 +253,11 @@ def _convert_primary_beam_to_reference_frequency(
     import xarray as xr
 
     from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        evaluate_primary_beam,
+        continuum_primary_beam_attrs,
+        iter_continuum_primary_beam_planes,
+    )
+    from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
+        resolve_primary_beam_params,
     )
 
     data_groups = img_xds.attrs.get("data_groups", {})
@@ -266,22 +268,11 @@ def _convert_primary_beam_to_reference_frequency(
     image_data_group = data_groups[image_data_group_in_name]
 
     reference_frequency = float(reference_frequency)
-    dish_diameters = image_params.get("list_dish_diameters")
-    blockage_diameters = image_params.get("list_blockage_diameters")
-    if dish_diameters is None:
-        dish_diameters = np.asarray([10.7])
-    if blockage_diameters is None:
-        blockage_diameters = np.asarray([0.75])
-
-    pb_image_params = {
-        **image_params,
-        "image_center": (np.asarray(image_params["image_size"]) // 2).tolist(),
-    }
-    pb_params = {
-        "list_dish_diameters": np.asarray(dish_diameters),
-        "list_blockage_diameters": np.asarray(blockage_diameters),
-        "ipower": image_params.get("primary_beam_ipower", 2),
-    }
+    beam_model = resolve_primary_beam_params(
+        {} if primary_beam_params is None else primary_beam_params
+    )["beam_model"]
+    l_axis = img_xds.l.values
+    m_axis = img_xds.m.values
     common_coords = {
         dim: img_xds.coords[dim]
         for dim in ("time", "polarization", "l", "m")
@@ -346,39 +337,20 @@ def _convert_primary_beam_to_reference_frequency(
                 img_xds.sizes["time"],
                 n_taylor_terms,
                 img_xds.sizes["polarization"],
-                *pb_image_params["image_size"],
+                l_axis.size,
+                m_axis.size,
             ),
             dtype=np.float64,
         )
-        weighted_beam = np.empty(pb_image_params["image_size"], dtype=np.float64)
-        if channel_lookup_frequency_max is None:
-            channel_lookup_frequency_max = np.full(
-                channel_frequencies.shape, channel_frequencies.max()
-            )
-        else:
-            channel_lookup_frequency_max = np.asarray(
-                channel_lookup_frequency_max, dtype=np.float64
-            )
-            if (
-                channel_lookup_frequency_max.shape != channel_frequencies.shape
-                or not np.all(np.isfinite(channel_lookup_frequency_max))
-                or np.any(channel_lookup_frequency_max < channel_frequencies)
-            ):
-                raise ValueError(
-                    "MFS beam lookup bounds must cover their channel frequencies."
-                )
-        for channel, frequency in enumerate(channel_frequencies):
-            channel_data = evaluate_primary_beam(
-                np.asarray([frequency]),
-                img_xds.polarization.values,
-                pb_params,
-                pb_image_params,
-                dtype=float_dtype,
-                lookup_frequency_max=channel_lookup_frequency_max[channel],
-            )[0, 0]
+        weighted_beam = np.empty((l_axis.size, m_axis.size), dtype=np.float64)
+        beam_planes = iter_continuum_primary_beam_planes(
+            channel_frequencies, beam_model, l_axis, m_axis, float_dtype
+        )
+        for channel in range(channel_frequencies.size):
+            channel_data = next(beam_planes)
             for polarization in range(img_xds.sizes["polarization"]):
                 np.multiply(
-                    channel_data[polarization],
+                    channel_data,
                     spectral_weights[channel, polarization],
                     out=weighted_beam,
                     dtype=np.float64,
@@ -387,9 +359,9 @@ def _convert_primary_beam_to_reference_frequency(
                     numerator[:, order, polarization] += weighted_beam
                     if order + 1 < n_taylor_terms:
                         weighted_beam *= x_frequency[channel]
-            # Release this view before evaluating the next channel's beam.
+            # Release this plane before evaluating the next channel's beam.
             del channel_data
-        del weighted_beam
+        del beam_planes, weighted_beam
 
         # These spectral moments have no spatial axes and remain small even
         # for many channels. Keep their existing reduction and normalization.
@@ -439,16 +411,14 @@ def _convert_primary_beam_to_reference_frequency(
                 "spectral_weighting": "post_flagging_imaging_weight_sum",
             },
         )
-    reference_data = evaluate_primary_beam(
-        np.asarray([reference_frequency]),
-        img_xds.polarization.values,
-        pb_params,
-        pb_image_params,
-        dtype=float_dtype,
-    )[0, 0, ...][None, ...]
+    reference_data = next(
+        iter_continuum_primary_beam_planes(
+            [reference_frequency], beam_model, l_axis, m_axis, float_dtype
+        )
+    )
     reference_data = np.broadcast_to(
         reference_data,
-        (img_xds.sizes["time"], *reference_data.shape[1:]),
+        (img_xds.sizes["time"], img_xds.sizes["polarization"], *reference_data.shape),
     )
     reference_primary_beam = xr.DataArray(
         reference_data,
@@ -457,11 +427,7 @@ def _convert_primary_beam_to_reference_frequency(
         name="PRIMARY_BEAM_REFERENCE",
         attrs={
             "description": "MFS primary beam evaluated at the reference frequency.",
-            "beam_model": image_params.get("primary_beam_model", "airy"),
-            "dish_diameters_m": np.asarray(dish_diameters).tolist(),
-            "blockage_diameters_m": np.asarray(blockage_diameters).tolist(),
-            "type": "primary_beam",
-            "method": "airy_disk",
+            **continuum_primary_beam_attrs(beam_model),
             "continuum_mode": "mfs",
             "continuum_pb_order": 0,
             "reference_frequency": reference_frequency,
@@ -492,6 +458,7 @@ def imaging_setup_continuum_single_field(
     make_primary_beam_taylor=True,
     gridding_kernel_params=None,
     *,
+    primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -505,6 +472,35 @@ def imaging_setup_continuum_single_field(
 
     Parameters
     ----------
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction: ``telescope`` (``"alma"``,
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
+        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted
+        to), ``effective_dish_diameter`` and
+        ``blockage_diameter`` (metres; refused for ``"vla"``) and
+        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
+        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
+        given with a telescope override that telescope's values;
+        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
+        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Zernike aperture models and Jones images are not supported: they are
+        not azimuthally symmetric and depend on the parallactic angle.
     continuum_mode : {"mfs", "mvc"}
         Top-level workflow selection; do not place it inside ``image_params``.
         ``"mfs"`` grids Taylor-weighted
@@ -546,14 +542,7 @@ def imaging_setup_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -862,7 +851,7 @@ def imaging_setup_continuum_single_field(
             )
         img_xds = _convert_primary_beam_to_reference_frequency(
             img_xds,
-            image_params=image_params,
+            primary_beam_params=primary_beam_params,
             reference_frequency=reference_frequency,
             n_taylor_terms=n_taylor_terms,
             float_dtype=float_dtype,
@@ -877,12 +866,9 @@ def imaging_setup_continuum_single_field(
             primary_beam_return_df,
         ) = make_continuum_primary_beam_single_field(
             img_xds,
-            image_params,
+            primary_beam_params=primary_beam_params,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
-            list_dish_diameters=image_params.get("list_dish_diameters"),
-            list_blockage_diameters=image_params.get("list_blockage_diameters"),
-            ipower=image_params.get("primary_beam_ipower", 2),
             float_dtype=float_dtype,
         )
         # MVC requires the full channel-dependent PB cube.

@@ -51,11 +51,21 @@ def test_mvc_time_restriction_is_mode_specific():
     check_residual_update(config, mode=CONTINUUM_SINGLE_FIELD)
 
 
-def test_continuum_mode_must_be_top_level():
-    """Nested workflow selection is rejected instead of being silently ignored."""
-    with pytest.raises(ValueError, match="must be supplied at the top level"):
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("continuum_mode", "mvc"),
+        ("primary_beam_params", {"telescope": "alma"}),
+        ("unexpected_option", True),
+    ],
+)
+def test_continuum_image_params_reject_unknown_keys(key, value):
+    """Reject misspellings and misplaced top-level options without a denylist."""
+    with pytest.raises(
+        ValueError, match=f"Unknown continuum image_params keys: .*{key}"
+    ):
         check_residual_update(
-            {"image_params": {"continuum_mode": "mvc"}},
+            {"image_params": {key: value}},
             mode=CONTINUUM_SINGLE_FIELD,
         )
 

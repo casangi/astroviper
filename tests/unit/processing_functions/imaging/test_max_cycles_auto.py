@@ -767,6 +767,9 @@ class TestImagingCycleLoop:
     def test_asp_records_the_history_of_every_model_update(self):
         params = {"max_cycles": 3, "threshold": 0.01, "record_iteration_history": True}
         img, _, record = _image(params, deconvolver="asp")
+        # Iteration history records the apparent model, not the published
+        # flat-sky model.
+        apparent_model = (img["SKY_MODEL"] * img["PRIMARY_BEAM"]).values
         cleaned = 0
         for key, entry in record.data.items():
             n_updates = len(entry["start_peakres"])
@@ -786,7 +789,7 @@ class TestImagingCycleLoop:
             if not sum(n_components):
                 continue
             cleaned += 1
-            model = img["SKY_MODEL"].values[key.time, key.chan, key.pol]
+            model = apparent_model[key.time, key.chan, key.pol]
             last = next(h for h in reversed(entry["iteration_model_flux"]) if len(h))
             assert last[-1] == pytest.approx(model.sum(), rel=1e-9)
         assert cleaned
@@ -840,11 +843,11 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
     residual_update = importlib.import_module(f"{imaging}.residual_update")
     model_update = importlib.import_module(f"{imaging}.model_update")
     utils = importlib.import_module(f"{imaging}.utils")
-    restore = importlib.import_module(f"{imaging}.restore")
+    finalization = importlib.import_module(f"{imaging}.finalize_image")
     original_ru = residual_update.residual_update_cube_single_field
     original_record = utils.build_residual_imaging_dict
     original_mu = model_update.model_update_cube_single_field
-    original_restore = restore.restore_image
+    original_restore = finalization.restore_finalized_image
     seen = {key: [] for key in ("events", "residuals", "records", "models", "restored")}
 
     def ru(*args, **kwargs):
@@ -877,14 +880,13 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
     monkeypatch.setattr(residual_update, "residual_update_cube_single_field", ru)
     monkeypatch.setattr(utils, "build_residual_imaging_dict", record)
     monkeypatch.setattr(model_update, "model_update_cube_single_field", mu)
-    monkeypatch.setattr(restore, "restore_image", restore_image)
+    monkeypatch.setattr(finalization, "restore_finalized_image", restore_image)
     return seen
 
 
-def _masked_peak(img_xds, pol=0):
-    """Largest absolute value of the written residual inside the clean mask."""
-    residual = img_xds["SKY_RESIDUAL"].values[0, 0, pol]
-    return np.abs(np.where(img_xds["MASK"].values[0, 0, pol], residual, 0.0)).max()
+def _masked_peak(residual, mask, pol=0):
+    """Largest absolute value of the apparent residual inside the clean mask."""
+    return np.abs(np.where(mask[0, 0, pol], residual[0, 0, pol], 0.0)).max()
 
 
 def _diverged(imaging_dict):
@@ -925,7 +927,8 @@ class TestTheStopTestIsOnTheFreshResidual:
         assert seen["events"].count("MU") == timing["n_cycles"].iloc[0] == 3
         assert seen["events"].count("RU") == 4
         assert stokes_i["peakres"][:3] == [0.0, 0.0, 0.0]
-        assert stokes_i["peakres"][3] == _masked_peak(img) > 0.01
+        apparent_peak = _masked_peak(seen["residuals"][-1], img["MASK"].values)
+        assert stokes_i["peakres"][3] == apparent_peak > 0.01
 
     @pytest.mark.parametrize(
         ("controls", "spies", "code", "n_model_updates"),
@@ -1064,15 +1067,29 @@ class TestTheStopTestIsOnTheFreshResidual:
             restore=True,
         )
         assert seen["events"] == ["RU", "check", "MU"] * 3 + ["RU", "check", "restore"]
-        np.testing.assert_array_equal(img["SKY_RESIDUAL"].values, seen["residuals"][-1])
-        np.testing.assert_array_equal(seen["restored"][0], seen["residuals"][-1])
-        np.testing.assert_array_equal(img["SKY_MODEL"].values, seen["models"][-1])
+        last_residual = seen["residuals"][-1]
+        last_model = seen["models"][-1]
+        beam = img["PRIMARY_BEAM"].values
+        supported = (
+            np.isfinite(beam) & (beam > 0) & (beam >= img.attrs["primary_beam_limit"])
+        )
+        flat_residual = np.full_like(last_residual, np.nan)
+        flat_model = np.zeros_like(last_model)
+        np.divide(last_residual, beam, where=supported, out=flat_residual)
+        np.divide(last_model, beam, where=supported, out=flat_model)
+        np.testing.assert_array_equal(img["SKY_RESIDUAL"].values, flat_residual)
+        np.testing.assert_array_equal(seen["restored"][0], flat_residual)
+        np.testing.assert_array_equal(img["SKY_MODEL"].values, flat_model)
         # every model update starts from the peak its stop test saw, and the
-        # record closes with the peak of the residual written
+        # record closes with the apparent peak before flat-sky finalization.
         stokes_i = record.data[STOKES_I]
         tested = [rd.data[STOKES_I]["peakres"][0] for rd in seen["records"]]
         assert [abs(peak) for peak in stokes_i["start_peakres"]] == tested[:-1]
-        assert stokes_i["peakres"][-1] == tested[-1] == _masked_peak(img)
+        assert (
+            stokes_i["peakres"][-1]
+            == tested[-1]
+            == _masked_peak(last_residual, img["MASK"].values)
+        )
 
 
 class TestThePerCycleThresholdOfTheFreshResidual:

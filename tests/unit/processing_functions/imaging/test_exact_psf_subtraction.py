@@ -446,12 +446,12 @@ def test_the_psf_is_freed_before_the_restore(monkeypatch):
     import gc
     import weakref
 
+    import astroviper.processing_functions.imaging.finalize_image as finalization
     import astroviper.processing_functions.imaging.make_point_spread_function as mpsf
-    import astroviper.processing_functions.imaging.restore as restore
 
     made, alive = [], []
     original_make = mpsf.make_subtraction_point_spread_function_single_field
-    original_restore = restore.restore_image
+    original_restore = finalization.restore_finalized_image
 
     def make(*args, **kwargs):
         cube, timing = original_make(*args, **kwargs)
@@ -465,7 +465,7 @@ def test_the_psf_is_freed_before_the_restore(monkeypatch):
     monkeypatch.setattr(
         mpsf, "make_subtraction_point_spread_function_single_field", make
     )
-    monkeypatch.setattr(restore, "restore_image", restore_image)
+    monkeypatch.setattr(finalization, "restore_finalized_image", restore_image)
     # reference counting alone frees it
     gc.disable()
     try:

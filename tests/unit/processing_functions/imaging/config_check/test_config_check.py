@@ -317,7 +317,7 @@ def test_coordinator_rejects_invalid_component_configuration():
             CONTINUUM_SINGLE_FIELD,
             {"continuum_mode": "mvc", "image_params": {"time_coords": [1.0, 2.0]}},
         ),
-        (CONTINUUM_SINGLE_FIELD, {"image_params": {"primary_beam_model": "bad"}}),
+        (CONTINUUM_SINGLE_FIELD, {"image_params": {"unexpected_option": True}}),
         (CUBE_SINGLE_FIELD, {"psf_fitting_method": "bad"}),
         (CUBE_SINGLE_FIELD, {"gridding_kernel_params": {"support": 2}}),
         (CUBE_SINGLE_FIELD, {"primary_beam_params": {"effective_dish_diameter": -1}}),

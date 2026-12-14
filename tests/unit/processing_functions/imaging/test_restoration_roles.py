@@ -1,4 +1,4 @@
-"""Shared restoration roles preserve operation-specific product requirements."""
+"""Restoration roles and the primary-beam requirements of finalization."""
 
 import dask.array as da
 import numpy as np
@@ -80,14 +80,16 @@ def test_bad_registered_products_fail_before_restoration_writes(kind, group, rol
         image.attrs["data_groups"]["residual"]["primary_beam"] = "PRIMARY_BEAM"
     else:
         image = make_continuum_image(continuum_mode=kind)
+    message = "MISSING_PRODUCT"
     if kind == "mfs" and role == "primary_beam":
-        # MFS corrects the Taylor polynomial; MVC and cube use the common beam.
+        # MFS finalization validates the fitted Taylor beam separately.
         role = "primary_beam_taylor"
+        message = "MFS finalization requires fitted PRIMARY_BEAM_TAYLOR coefficients"
     # Keep the conventional variable present: an invalid registration must not
     # be hidden by continuum's compatibility fallback.
     image.attrs["data_groups"][group][role] = "MISSING_PRODUCT"
     snapshot = image.copy(deep=True)
-    with pytest.raises(KeyError, match="MISSING_PRODUCT"):
+    with pytest.raises(KeyError, match=message):
         if kind == "cube":
             restore_image(image, restoration_output="both", consume_model=True)
         else:
@@ -98,25 +100,26 @@ def test_bad_registered_products_fail_before_restoration_writes(kind, group, rol
 
 
 @pytest.mark.parametrize("kind", ["cube", "mfs", "mvc"])
-def test_primary_beam_role_is_required_only_for_correction(kind):
+def test_apparent_restoration_still_requires_the_beam_for_continuum_finalization(kind):
+    """Standalone apparent cube restoration needs no PB; continuum emits flat sky too."""
     if kind == "cube":
         image = _make_restore_xds(ny=8, nx=8)
         assert "POINT_SPREAD_FUNCTION" not in image
-        restore = restore_image
-    else:
-        image = make_continuum_image(continuum_mode=kind)
-        restore = restore_continuum_image
-    image.attrs["data_groups"]["residual"]["primary_beam"] = "MISSING_UNUSED_BEAM"
-    if kind == "mfs":
-        image.attrs["data_groups"]["residual"]["primary_beam_taylor"] = (
-            "MISSING_UNUSED_BEAM"
-        )
-    restored, _ = (
-        restore(image, restoration_output="apparent")
-        if kind == "cube"
-        else restore(image, restoration_output="apparent")
+        image.attrs["data_groups"]["residual"]["primary_beam"] = "MISSING_BEAM"
+        restored, _ = restore_image(image, restoration_output="apparent")
+        assert restored.attrs["data_groups"]["restored"]["sky"] == "SKY_RESTORED"
+        assert np.all(np.isfinite(restored["SKY_RESTORED"]))
+        assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in restored
+        return
+
+    image = make_continuum_image(continuum_mode=kind)
+    role, message = (
+        ("primary_beam_taylor", "requires fitted PRIMARY_BEAM_TAYLOR coefficients")
+        if kind == "mfs"
+        else ("primary_beam", "MISSING_BEAM")
     )
-    restored_group = restored.attrs["data_groups"]["restored"]
-    assert np.all(np.isfinite(restored[restored_group["sky"]]))
-    assert "sky_primary_beam_corrected" not in restored_group
-    assert "sky_flat_sky" not in restored_group
+    image.attrs["data_groups"]["residual"][role] = "MISSING_BEAM"
+    snapshot = image.copy(deep=True)
+    with pytest.raises(KeyError, match=message):
+        restore_continuum_image(image, restoration_output="apparent")
+    xr.testing.assert_identical(image, snapshot)

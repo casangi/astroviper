@@ -38,45 +38,13 @@ _IMAGE_PARAMS_DOC = (
 _CONTINUUM_IMAGE_PARAMS_DOC = (
     _IMAGE_PARAMS_DOC + "\nContinuum imaging also requires ``frequency_coords``,\n"
     "``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.\n"
-    "``spectral_reference``\n"
-    'sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``\n'
-    "selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and\n"
-    "``list_blockage_diameters`` are arrays in metres,\n"
-    "``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and\n"
-    "``primary_beam_ipower`` is the exponent applied to the voltage pattern\n"
-    "(default 2, the power beam). These primary-beam keys override the inferred\n"
-    "beam prescription."
+    '``spectral_reference`` sets the spectral frame (default ``"lsrk"``).'
 )
 
 _PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
     'Image geometry. Must contain ``"image_size"`` (``(nx, ny)``) and\n'
     '``"cell_size"`` (l, m cell sizes in radians). The image centre is derived\n'
     "internally as ``image_size // 2``; the supplied dictionary is not mutated."
-)
-
-_CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
-    _PRIMARY_BEAM_IMAGE_PARAMS_DOC
-    + '\n``primary_beam_model`` selects ``"airy"`` (the default for direct\n'
-    'calls) or ``"casa_airy"``; the continuum driver resolves ``"auto"`` from\n'
-    "telescope metadata first. ``primary_beam_max_radius_1ghz`` is the support\n"
-    "radius in radians at 1 GHz and scales inversely with frequency."
-)
-
-_CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC = (
-    'Primary-beam configuration. ``primary_beam_model`` accepts ``"auto"``\n'
-    '(default), ``"airy"`` (physical annular aperture), or ``"casa_airy"``.\n'
-    "``list_dish_diameters`` and ``list_blockage_diameters`` contain metres;\n"
-    "``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz; and\n"
-    "``primary_beam_ipower`` is the voltage-pattern exponent (default 2, the\n"
-    "power beam). Explicit values take precedence over telescope inference."
-)
-
-_CONTINUUM_PRIMARY_BEAM_MODE_DOC = (
-    "Continuum mode used for beam selection. Both modes select a VLA band at\n"
-    "the Taylor reference frequency so channel order cannot change the\n"
-    "prescription; CASA ``makePBImage`` instead selects the MVC beam from the\n"
-    "first image channel. Resolve once before partitioning so every task uses\n"
-    "the same prescription."
 )
 
 _PRIMARY_BEAM_IMAGE_DATASET_DOC = (
@@ -563,24 +531,24 @@ IMAGING_PARAM_DOCS = {
     "image_cube_single_field.field_name": _FIELD_NAME_DOC,
     "image_continuum_single_field.field_name": _FIELD_NAME_DOC,
     "point_spread_function_cube_single_field.field_name": _FIELD_NAME_DOC,
-    "feather.selection": """``xarray`` ``isel`` selection applied to both input images (e.g. a
-frequency channel range or an ``l``/``m`` sub-window). Chunking is determined
-from the selected images.""",
+    "feather.selection": (
+        "``xarray`` ``isel`` selection applied to both input images (e.g. a\n"
+        "frequency channel range or an ``l``/``m`` sub-window). Chunking is determined\n"
+        "from the selected images."
+    ),
     "feather.fft_backend": """FFT backend used by the feather combination (``"scipy"`` or ``"pyfftw"``).""",
-    "require_complete": """Require all coordinates and cycle controls needed by a distributed driver.
-Lower-level entry points check only the configuration they receive.""",
-    "input_checked": """Skip configuration checks already performed by the calling layer.
-Runtime checks on newly created data always remain active. For graph nodes
-using an input_params dictionary, its input_checked entry also carries this
-flag. Set it only for an unchanged configuration in the same imaging mode.""",
+    "require_complete": (
+        "Require all coordinates and cycle controls needed by a distributed driver.\n"
+        "Lower-level entry points check only the configuration they receive."
+    ),
+    "input_checked": (
+        "Skip configuration checks already performed by the calling layer.\n"
+        "Runtime checks on newly created data always remain active. For graph nodes\n"
+        "using an input_params dictionary, its input_checked entry also carries this\n"
+        "flag. Set it only for an unchanged configuration in the same imaging mode."
+    ),
     "image_params": _IMAGE_PARAMS_DOC,
     "make_primary_beam_single_field.image_params": _PRIMARY_BEAM_IMAGE_PARAMS_DOC,
-    "make_continuum_primary_beam_single_field.image_params": (
-        _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC
-    ),
-    "resolve_continuum_primary_beam.image_params": (
-        _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC
-    ),
     "make_auto_mask.auto_mask_params": (
         "Keys of :data:`AUTO_MASK_DEFAULTS`; those left out take these defaults."
     ),
@@ -608,17 +576,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_primary_beam_single_field.list_dish_diameters": (
         _PRIMARY_BEAM_DISH_DIAMETERS_DOC
     ),
-    "make_continuum_primary_beam_single_field.list_dish_diameters": (
-        _PRIMARY_BEAM_DISH_DIAMETERS_DOC
-    ),
     "make_primary_beam_single_field.list_blockage_diameters": (
         _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
     ),
-    "make_continuum_primary_beam_single_field.list_blockage_diameters": (
-        _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
-    ),
     "make_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
-    "make_continuum_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
     "make_primary_beam_single_field.float_dtype": _PRIMARY_BEAM_FLOAT_DTYPE_DOC,
     "make_continuum_primary_beam_single_field.float_dtype": (
         _PRIMARY_BEAM_FLOAT_DTYPE_DOC
@@ -662,7 +623,6 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "independent of this scope."
     ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
-    "resolve_continuum_primary_beam.continuum_mode": (_CONTINUUM_PRIMARY_BEAM_MODE_DOC),
     "gridding_kernel_params": (
         "The gridding convolution kernel the gridder and degridder use:\n"
         '``type`` (``"prolate_spheroidal_casa"``, Schwab\'s rational\n'
@@ -721,7 +681,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "primary_beam_params": (
         "The primary beam of the imager, the power pattern that gives the clean\n"
         'mask and the primary beam correction: ``telescope`` (``"alma"``,\n'
-        '``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the\n'
+        '``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the\n'
         "diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no\n"
         'cut; ``"vla"``, the EVLA beam polynomial of CASA\'s ``PBMath1DEVLA``,\n'
         "with the coefficients CASA picks for each channel (of its two 10052 MHz\n"
@@ -1022,17 +982,17 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "precision. If ``False`` the image-domain arrays are double precision."
     ),
     "weight_memory_mode": (
-        "Storage policy for calculated continuum imaging weights.\n"
-        '``"in_memory"``\n'
-        "returns task-local weights to the driver and embeds them in subsequent\n"
-        'graphs. ``"in_place"`` writes each task\'s weights into a temporary group\n'
-        "in the output image store and reloads only the required partition during\n"
-        "each imaging cycle. It is the default because it bounds scheduler and\n"
-        "worker memory without modifying the input Processing Set. The temporary\n"
-        "group is removed when the run ends, also after an error. A completed cache\n"
-        "is copied into the input only when ``write_imaging_weights_to_ps=True``.\n"
-        "This option remains separate from ``memory_mode`` for now; the policies\n"
-        "may be unified later."
+        'Storage policy for calculated continuum imaging weights. ``"in_memory"``\n'
+        'retains task-local weights in RAM for subsequent graphs. ``"in_place"``\n'
+        'uses a disposable output-store cache and is the default. ``"in_processing_set"``\n'
+        "writes and reloads task-local regions in staged Processing Set arrays.\n"
+        "Only after imaging succeeds are WEIGHT_IMAGING and its provenance registered\n"
+        "and retained in the input Processing Set; failed runs remove their staging\n"
+        "targets. Existing persisted weights are protected against replacement.\n"
+        "Every run calculates its own weights; retained weights are not reused\n"
+        "automatically. No completed full-array cache is copied. If XRADIO lacks\n"
+        "the staged Processing Set weight API (#661), the run raises\n"
+        "``NotImplementedError`` before it opens input or creates output."
     ),
     "visibility_memory_mode": (
         "Continuum residual-update storage policy for observed visibility grids.\n"
@@ -1050,12 +1010,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "caching; other modes and first cycles leave it unset."
     ),
     "wideband_primary_beam_memory_mode": (
-        "MVC-only storage policy for the frequency-dependent primary beam.\n"
-        '``"in_place"`` stores it temporarily in the image Zarr store and reads\n'
-        'only task-local channels. The default ``"recompute"`` regenerates the\n'
-        'analytic beam inside every later map, and ``"in_memory"`` retains it at\n'
-        "the driver but passes each map only its local beam. The setting is ignored\n"
-        "for MFS."
+        'Must be ``"recompute"``. Continuum imaging regenerates frequency-dependent\n'
+        "channel beams for each residual update and retains only the fitted\n"
+        "``PRIMARY_BEAM`` polynomial when primary_beam is requested for output.\n"
+        "That request also retains MVC's frequency-independent COMMON_PRIMARY_BEAM.\n"
+        "Channel-beam cache policies are disabled."
     ),
     "mvc_model_update_approximation": (
         "MVC approximation used to construct the Taylor residuals and PSFs.\n"
@@ -1116,6 +1075,15 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "The distributed cube writer does not publish UV grids; standalone\n"
         "processing functions may retain their working grids in memory."
     ),
+    "image_cube_single_field.image_data_variables_keep": (
+        'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
+        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
+        "Model and residual are always retained. Primary beam and PSF are included\n"
+        "by default but are omitted when absent from an explicit keep list.\n"
+        "find_continuum_first_round requires primary_beam in the keep list.\n"
+        "The distributed cube writer does not publish UV grids; standalone\n"
+        "processing functions may retain their working grids in memory."
+    ),
     "restore_continuum_image.continuum_mode": (
         "Continuum construction convention. When omitted, infer it from the\n"
         "residual or image metadata. An explicit value must agree with any\n"
@@ -1124,36 +1092,43 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "beam."
     ),
     "restore_continuum_image.deconvolver": (
-        "Deconvolver that produced the model. MT-MFS restoration applies the\n"
-        "Taylor Hessian's principal solution to a private copy of every residual\n"
-        "Taylor term before restoration. The stored residual remains unchanged."
+        "Deconvolver that produced the internal model. MT-MFS finalization applies\n"
+        "the Taylor Hessian inverse to the normal-equation residual before primary-\n"
+        "beam correction. The public residual is this flat-sky principal residual;\n"
+        "the input cycle-control residual is unchanged."
     ),
     "restoration_output": (
-        'Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,\n'
-        'or ``"both"``. Cube outputs are ``SKY_RESTORED`` and\n'
-        "``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are\n"
-        "``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.\n"
-        "Cube corrects the model and residual by the channel power primary beam\n"
-        "before convolution. MFS divides their Taylor polynomials; MVC divides\n"
-        "by its common power primary beam. Corrected pixels below\n"
-        "``primary_beam_limit`` are blanked with NaN. Imaging workflows use this\n"
-        "selector only when ``restore=True``."
+        'Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``\n'
+        '(flat noise), ``"primary_beam_corrected"`` gives\n'
+        '``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.\n'
+        "Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space\n"
+        "``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens\n"
+        "before convolution: channel-wise division for cubes, coupled triangular\n"
+        "polynomial division for MFS, and common-beam division for MVC. MVC reconstructs\n"
+        "apparent coefficients using the frequency-dependent beam polynomial.\n"
+        "Only requested restored products are allocated. Spectral diagnostics require\n"
+        "the separate ``spectral_products`` analysis tool."
+    ),
+    "defer_beam_fallback": (
+        "Preserve missing native beam markers until the full cube is assembled.\n"
+        "The caller must fill beam metadata after every channel has been written."
     ),
     "restoring_beam": (
         "``None`` restores each plane with its own PSF fit [CASA ``tclean``\n"
         "``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle\n"
         "in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,\n"
-        "``|pa| <= pi``) restores every plane to that beam as ``tclean`` does\n"
+        "``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does\n"
         "since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak\n"
         "target beam, and the residual with the Gaussian that takes the plane's\n"
         "PSF beam to the target, times the ratio of the beam areas, so it is in\n"
-        "Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF\n"
-        "beam the target does not contain, or that has no PSF fit, keeps its\n"
-        "residual unconvolved and unscaled, as ``tclean`` does, and is named in a\n"
-        "warning. The continuum imager refuses a target that does not contain its\n"
-        "PSF beam, and any target when its PSF fit failed, right after that fit\n"
-        "in its first imaging cycle: the residual update has run, but no model\n"
-        "update. With primary-beam correction a restore cutoff below 1e-3 is\n"
+        "Jy per target beam. SKY_RESIDUAL records the residual at the target beam,\n"
+        "preserving the public restoration identity. In a cube, planes known\n"
+        "to have no usable data from their zero UV sampling normalization\n"
+        "are left untransformed. For all other planes, a missing native beam\n"
+        "or a target that cannot contain it raises ValueError. Imaging checks\n"
+        "this immediately after the PSF fit, before any model update; standalone\n"
+        "restoration checks the supplied metadata before convolution. With\n"
+        "primary-beam correction a restore cutoff below 1e-3 is\n"
         "refused (``primary_beam_limit``; in cube imaging that of\n"
         "``cycle_control_params``, where 0 restores at 0.2): in the transform to\n"
         "the target, the float32 rounding of the residual divided by the primary\n"
@@ -1168,30 +1143,27 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "(the fit behind ``tclean``'s restoring beam)."
     ),
     "restore": (
-        "If ``True`` produce a restored image after deconvolution: the model\n"
-        "convolved with the clean beam (the Gaussian fit to the PSF) plus the\n"
-        "residual, written to the ``sky_restored`` (``SKY_RESTORED``) variable."
+        "Whether to compute the products selected by ``restoration_output`` in the\n"
+        "same imaging workflow. Flat-sky model and residual outputs are always\n"
+        "finalized. ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` are computed only by the\n"
+        "separate ``spectral_products`` analysis tool."
     ),
     "image_continuum_single_field.image_data_variables_keep": (
-        'Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,\n'
-        '``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).\n'
-        "Restoration automatically retains its selected restored Taylor\n"
-        'products, the derived ``"alpha"``, ``"alpha_error"``, and, when\n'
-        'available, ``"beta"``, and ``"beam_fit_params_sky_restored"``, the beam\n'
-        "the restore applied; with a ``restoring_beam`` also\n"
-        '``"beam_fit_params_point_spread_function"``.\n'
-        "Restored and spectral products require ``restore=True``. Alpha products\n"
-        "require at least two Taylor terms; beta requires at least three.\n"
-        "MFS can retain the Taylor UV grids ``visibility`` and ``uv_sampling``;\n"
-        "MVC cannot publish channel UV grids. Unavailable products are rejected\n"
-        "before input reads or graph construction."
+        "Logical image-variable keys to retain on disk. Flat-sky model and residual\n"
+        "are always retained. Primary beam and PSF are included by default but\n"
+        "omitted when absent from an explicit keep list. Requesting primary_beam\n"
+        "also retains the MVC common beam. Restoration retains only its selected\n"
+        "restored images and their clean-beam metadata.\n"
+        "A target restoring beam also retains metadata for the transformed residual.\n"
+        "ALPHA, ALPHA_ERROR, and BETA are requested separately through spectral_products.\n"
+        "The visibility and uv_sampling grids are internal, not output options.\n"
+        "Unavailable requests are rejected before reading input or building graphs."
     ),
     "image_continuum_single_field.restore": (
-        "If ``True`` restore every Taylor coefficient after deconvolution and\n"
-        "write the products selected by ``restoration_output``. With at least\n"
-        "two Taylor terms also write ``ALPHA`` and ``ALPHA_ERROR``; with at least\n"
-        "three also write ``BETA``. ``ALPHA_ERROR`` is a pixel-residual diagnostic,\n"
-        "not a statistically calibrated one-sigma uncertainty."
+        "Whether to restore every finalized flat-sky coefficient in this imaging\n"
+        "workflow. Compute only products selected by ``restoration_output``.\n"
+        "Model and principal-residual finalization also runs with ``restore=False``.\n"
+        "Spectral diagnostics are requested separately through ``spectral_products``."
     ),
     "clean_mask": (
         'Two-dimensional CLEAN mask of shape ``image_params["image_size"]``:\n'

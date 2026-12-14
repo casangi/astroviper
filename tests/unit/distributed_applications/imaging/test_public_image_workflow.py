@@ -1,0 +1,593 @@
+"""Generated off-axis data exercise the PDF workflow through the real drivers."""
+
+import dask
+import numpy as np
+import pytest
+from xradio.image import check_image, load_image
+from xradio.measurement_set import open_processing_set
+
+import astroviper.distributed_applications as applications
+from astroviper.utils.beam_models import airy_disk_model
+from astroviper.utils.telescope_layout import read_telescope_layout
+
+ARCSEC = np.pi / (180 * 3600)
+CENTER = np.array([5.2336866, 0.7109449])
+
+
+@pytest.fixture(scope="module")
+def observation(tmp_path_factory):
+    store = str(tmp_path_factory.mktemp("public_workflow") / "input.ps.zarr")
+    antennas = read_telescope_layout("vla.d")
+    with dask.config.set(scheduler="synchronous"):
+        applications.simulation.simulate_processing_set(
+            ps_store=store,
+            antenna_xds=antennas,
+            time_params={
+                "time_start": "2019-10-03T19:00:00.000",
+                "time_delta": 1800.0,
+                "n_samples": 6,
+            },
+            frequency_params={
+                "freq_start": 2e9,
+                "freq_delta": 5e8,
+                "n_channels": 4,
+                "channel_width": 5e8,
+            },
+            polarization=["RR", "LL"],
+            sky_components=[
+                {
+                    "kind": "point",
+                    "flux": 1.0,
+                    "ra_dec": CENTER
+                    + np.array([120.0, -90.0])
+                    * ARCSEC
+                    / np.array([np.cos(CENTER[1]), 1.0]),
+                }
+            ],
+            phase_center_ra_dec=CENTER[None, :],
+            beam_models=[airy_disk_model("vla_nvss")],
+            beam_model_map=np.zeros(antennas.sizes["antenna_name"], int),
+            n_time_chunks=1,
+            n_frequency_chunks=1,
+            overwrite=True,
+        )
+    return store
+
+
+def workflow_arguments(tmp_path, observation, mode, restore):
+    params = {
+        "image_size": [64, 64],
+        "cell_size": np.array([-15.0, 15.0]) * ARCSEC,
+        "phase_direction": CENTER,
+        "frequency_coords": open_processing_set(observation)
+        .xr_ps.get_freq_axis()
+        .values,
+        "polarization_coords": ["I", "V"],
+        "time_coords": [0],
+        "fft_padding": 1.2,
+    }
+    if mode != "cube":
+        params.update(n_taylor_terms=2, reference_frequency=2.75e9)
+    arguments = dict(
+        ps_store=observation,
+        image_store=str(tmp_path / "output.img.zarr"),
+        image_params=params,
+        instrument_polarization_basis="circular",
+        processing_set_data_group_name="base",
+        imaging_weights_params={"weighting": "natural"},
+        cycle_control_params={
+            "max_iter": 80,
+            "max_cycles": 2,
+            "max_iter_per_cycle": 40,
+            "threshold": 1e-3,
+            "gain": 0.1,
+            "psf_sidelobe_factor": 1.0,
+            "min_psf_fraction": 0.05,
+            "max_psf_fraction": 0.8,
+        },
+        image_data_variables_keep=[
+            "primary_beam",
+            "point_spread_function",
+            "beam_fit_params_point_spread_function",
+        ],
+        single_precision_image=False,
+        n_mapping_parallelism={"frequency": 4},
+        processing_function_threads=1,
+        overwrite=True,
+        restore=restore,
+        restoration_output="both",
+    )
+    return arguments
+
+
+@pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
+@pytest.mark.parametrize(
+    "restore,target,output",
+    [
+        (False, None, "both"),
+        (True, None, "apparent"),
+        (True, None, "primary_beam_corrected"),
+        (True, None, "both"),
+        (True, [300 * ARCSEC, 300 * ARCSEC, 0.0], "both"),
+    ],
+)
+def test_off_axis_workflow_public_outputs(
+    tmp_path, observation, mode, restore, target, output, monkeypatch
+):
+    import importlib
+
+    finalizer = importlib.import_module(
+        "astroviper.processing_functions.imaging.finalize_image"
+    )
+    finalize = finalizer.finalize_image_products
+    captured = []
+    restored_groups = []
+    restore_image = finalizer.restore_finalized_image
+
+    def record_restoration(*args, **kwargs):
+        result, timing = restore_image(*args, **kwargs)
+        restored_groups.append(
+            {
+                name: {
+                    role: value
+                    for role, value in group.items()
+                    if role not in ("date", "description")
+                }
+                for name, group in result.attrs["data_groups"].items()
+                if name in ("restored", "primary_beam_corrected_restored")
+            }
+        )
+        return result, timing
+
+    monkeypatch.setattr(finalizer, "restore_finalized_image", record_restoration)
+
+    def record(*args, **kwargs):
+        captured.append(kwargs["apparent_inputs"])
+        return finalize(*args, **kwargs)
+
+    monkeypatch.setattr(finalizer, "finalize_image_products", record)
+    arguments = workflow_arguments(tmp_path, observation, mode, restore)
+    arguments["restoring_beam"] = target
+    arguments["restoration_output"] = output
+    with dask.config.set(scheduler="synchronous"):
+        if mode == "cube":
+            applications.imaging.image_cube_single_field(
+                deconvolver="hogbom", **arguments
+            )
+        else:
+            applications.imaging.image_continuum_single_field(
+                deconvolver="mtmfs", continuum_mode=mode, **arguments
+            )
+    assert captured
+    assert all(
+        value == {} if restore and output in ("apparent", "both") else value is None
+        for value in captured
+    )
+    image = load_image(arguments["image_store"])
+    assert not check_image(image), str(check_image(image))
+    assert image.SKY_MODEL.attrs["sky_convention"] == "flat_sky"
+    assert image.SKY_RESIDUAL.attrs["residual_representation"] == "coefficient_space"
+    assert all(name not in image for name in ("ALPHA", "ALPHA_ERROR", "BETA"))
+    saved_groups = {
+        name: {
+            role: value
+            for role, value in group.items()
+            if role not in ("date", "description")
+        }
+        for name, group in image.attrs["data_groups"].items()
+        if name in ("restored", "primary_beam_corrected_restored")
+    }
+    if restore:
+        assert restored_groups
+        retained_groups = [
+            {
+                name: {role: value for role, value in group.items() if value in image}
+                for name, group in groups.items()
+            }
+            for groups in restored_groups
+        ]
+        assert all(groups == saved_groups for groups in retained_groups)
+        expected_sky = (
+            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+            if output == "primary_beam_corrected"
+            else "SKY_RESTORED"
+        )
+        assert saved_groups["restored"]["sky"] == expected_sky
+        assert ("primary_beam_corrected_restored" in saved_groups) == (output == "both")
+        from astroviper.processing_functions.image_analysis.image_statistics import (
+            get_image_masksum,
+        )
+
+        assert (
+            get_image_masksum(image, "restored").shape == image[expected_sky].shape[:3]
+        )
+    else:
+        assert not saved_groups
+        assert not restored_groups
+    for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
+        requested = output == "both" or output == (
+            "apparent" if name == "SKY_RESTORED" else "primary_beam_corrected"
+        )
+        assert (name in image) == (restore and requested)
+    if mode == "cube":
+        assert "frequency" in image.PRIMARY_BEAM.dims
+    else:
+        assert image.SKY_MODEL.sizes["frequency_polynomial"] == 2
+        assert image.POINT_SPREAD_FUNCTION.sizes["frequency_polynomial_moment"] == 3
+        assert image.PRIMARY_BEAM.dims == image.SKY_MODEL.dims
+        assert image.frequency_polynomial.attrs["channel_width"]["data"] == 2e9
+        assert image.frequency.attrs["reference_frequency"]["data"] == 2.75e9
+        assert image.frequency_polynomial.attrs["reference_frequency"]["data"] == 2.75e9
+        if mode == "mvc":
+            assert "COMMON_PRIMARY_BEAM" in image
+    if target is not None:
+        assert (
+            image.attrs["data_groups"]["residual"]["beam_fit_params_sky"]
+            == "BEAM_FIT_PARAMS_SKY_RESIDUAL"
+        )
+    if restore and output in ("primary_beam_corrected", "both"):
+        from astroviper.processing_functions.imaging.restore import (
+            _clean_beam_kernel_ft,
+            _convolve_with_clean_beam,
+        )
+
+        beam = image.BEAM_FIT_PARAMS_SKY_RESTORED.values
+        for ti, fi, pi in np.ndindex(image.SKY_MODEL.shape[:3]):
+            fit = beam[ti, fi if mode == "cube" else 0, pi]
+            kernel = _clean_beam_kernel_ft(fit, 64, 64, 15 * ARCSEC, np.float64, 1)
+            expected = (
+                _convolve_with_clean_beam(image.SKY_MODEL.values[ti, fi, pi], kernel, 1)
+                + image.SKY_RESIDUAL.values[ti, fi, pi]
+            )
+            np.testing.assert_allclose(
+                image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values[ti, fi, pi],
+                expected,
+                rtol=1e-11,
+                atol=1e-13,
+            )
+
+
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("input_checked", [False, True])
+def test_unavailable_weight_persistence_fails_before_input_or_output_io(
+    tmp_path, observation, mode, input_checked, monkeypatch
+):
+    """Neither a checked caller nor overwrite may bypass the XRADIO capability guard."""
+    from pathlib import Path
+
+    import xradio
+    import xradio.measurement_set
+
+    arguments = workflow_arguments(tmp_path, observation, mode, False)
+    output = Path(arguments["image_store"])
+    if input_checked:
+        output.mkdir()
+        (output / "existing-output").touch()
+
+    def unexpected_input_read(*args, **kwargs):
+        pytest.fail("An unsupported persistence request must not open input")
+
+    monkeypatch.delattr(xradio, "create_data_variable", raising=False)
+    monkeypatch.setattr(
+        xradio.measurement_set, "open_processing_set", unexpected_input_read
+    )
+    with pytest.raises(
+        NotImplementedError,
+        match=r"in_processing_set.*xradio #661.*create_data_variable",
+    ):
+        applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs",
+            continuum_mode=mode,
+            weight_memory_mode="in_processing_set",
+            input_checked=input_checked,
+            **arguments,
+        )
+
+    if input_checked:
+        assert list(output.iterdir()) == [output / "existing-output"]
+    else:
+        assert not output.exists()
+
+
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("weighting", ["natural", "uniform", "briggs"])
+@pytest.mark.parametrize("reference_mode", ["in_memory", "in_place"])
+def test_persisted_weights_are_written_directly_to_the_processing_set(
+    tmp_path, observation, mode, weighting, reference_mode
+):
+    import shutil
+
+    import zarr
+
+    store = str(tmp_path / "persistent.ps.zarr")
+    shutil.copytree(observation, store)
+    arguments = workflow_arguments(tmp_path, store, mode, False)
+    weight_params = {"weighting": weighting}
+    if weighting != "natural":
+        weight_params["weighting_scope"] = "global"
+    if weighting == "briggs":
+        weight_params["robust"] = 0.5
+    arguments["imaging_weights_params"] = weight_params
+    with dask.config.set(scheduler="synchronous"):
+        applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs",
+            continuum_mode=mode,
+            weight_memory_mode="in_processing_set",
+            **arguments,
+        )
+    reopened = open_processing_set(store)
+    for name, child in reopened.items():
+        assert (
+            child.dataset.attrs["data_groups"]["base"]["weight_imaging"]
+            == "WEIGHT_IMAGING"
+        )
+        assert np.isfinite(child.dataset.WEIGHT_IMAGING.values).any()
+        disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
+        assert not disk["WEIGHT_IMAGING"].attrs["xradio_incomplete"]
+        assert (
+            disk["WEIGHT_IMAGING"].attrs["provenance"]["imaging_weights_params"][
+                "weighting"
+            ]
+            == weighting
+        )
+        assert disk["WEIGHT_IMAGING"].attrs["provenance"]["data_selection"]
+        assert not any(key.startswith("_WEIGHT_IMAGING_") for key in disk.array_keys())
+    image = zarr.open_group(arguments["image_store"], mode="r", use_consolidated=False)
+    assert "_CONTINUUM_WEIGHT_CACHE" not in image
+
+    # The persistent cache must feed the same imaging weights back into each
+    # cycle as the independent RAM or disposable-cache path.
+    baseline = dict(
+        arguments,
+        image_store=str(tmp_path / "baseline.img.zarr"),
+        ps_store=observation,
+        weight_memory_mode=reference_mode,
+    )
+    with dask.config.set(scheduler="synchronous"):
+        applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs", continuum_mode=mode, **baseline
+        )
+    persisted_image = load_image(arguments["image_store"])
+    reference_image = load_image(baseline["image_store"])
+    for variable in ("SKY_MODEL", "SKY_RESIDUAL"):
+        np.testing.assert_allclose(
+            persisted_image[variable],
+            reference_image[variable],
+            rtol=1e-12,
+            atol=1e-14,
+            equal_nan=True,
+        )
+
+
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
+def test_failed_imaging_graph_does_not_publish_weights(
+    tmp_path, observation, monkeypatch
+):
+    import importlib
+    import shutil
+
+    import zarr
+
+    driver = importlib.import_module(
+        "astroviper.distributed_applications.imaging.image_continuum_single_field"
+    )
+
+    def failed_graph(**kwargs):
+        raise RuntimeError("injected graph failure")
+
+    monkeypatch.setattr(driver, "compute_continuum_graph", failed_graph)
+    store = str(tmp_path / "failed.ps.zarr")
+    shutil.copytree(observation, store)
+    arguments = workflow_arguments(tmp_path, store, "mfs", False)
+    with (
+        dask.config.set(scheduler="synchronous"),
+        pytest.raises(RuntimeError, match="injected"),
+    ):
+        applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs",
+            continuum_mode="mfs",
+            weight_memory_mode="in_processing_set",
+            **arguments,
+        )
+    for name, child in open_processing_set(store).items():
+        assert "weight_imaging" not in child.dataset.attrs["data_groups"]["base"]
+        disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
+        assert "WEIGHT_IMAGING" not in disk
+        assert not any(key.startswith("_WEIGHT_IMAGING_") for key in disk.array_keys())
+
+
+@pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
+@pytest.mark.parametrize(
+    "kept",
+    [
+        None,
+        [],
+        ["primary_beam"],
+        ["point_spread_function"],
+        ["primary_beam", "point_spread_function"],
+    ],
+)
+def test_beam_and_psf_retention_is_default_but_optional(
+    tmp_path, observation, mode, kept
+):
+    """Discard optional products only after restoration has used them."""
+    arguments = workflow_arguments(tmp_path, observation, mode, restore=True)
+    arguments["cycle_control_params"].update(
+        max_iter=1, max_cycles=1, max_iter_per_cycle=1
+    )
+    if kept is None:
+        arguments.pop("image_data_variables_keep")
+    else:
+        arguments["image_data_variables_keep"] = kept
+    original = None if kept is None else list(kept)
+    with dask.config.set(scheduler="synchronous"):
+        if mode == "cube":
+            applications.imaging.image_cube_single_field(
+                deconvolver="hogbom", **arguments
+            )
+        else:
+            applications.imaging.image_continuum_single_field(
+                deconvolver="mtmfs", continuum_mode=mode, **arguments
+            )
+    image = load_image(arguments["image_store"])
+    assert {
+        "SKY_MODEL",
+        "SKY_RESIDUAL",
+        "SKY_RESTORED",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+    } <= set(image.data_vars)
+    for key, name in [
+        ("primary_beam", "PRIMARY_BEAM"),
+        ("point_spread_function", "POINT_SPREAD_FUNCTION"),
+    ]:
+        requested = kept is None or key in kept
+        assert (name in image) == requested
+        assert (key in image.attrs["data_groups"]["residual"]) == requested
+    if mode == "mvc":
+        assert ("COMMON_PRIMARY_BEAM" in image) == (
+            kept is None or "primary_beam" in kept
+        )
+    if "POINT_SPREAD_FUNCTION" in image and mode != "cube":
+        assert image.POINT_SPREAD_FUNCTION.sizes["frequency_polynomial_moment"] == 3
+    assert kept == original
+
+
+@pytest.mark.parametrize("mode", ["cube", "mfs", "mvc"])
+def test_impossible_target_stops_at_first_psf_fit(
+    tmp_path, observation, mode, monkeypatch
+):
+    import importlib
+
+    fit_module = importlib.import_module(
+        "astroviper.processing_functions.image_analysis.point_spread_function_gaussian_fit"
+    )
+    original_fit = fit_module.point_spread_function_gaussian_fit
+    fits = []
+
+    def fitted(*args, **kwargs):
+        image = original_fit(*args, **kwargs)
+        fits.append(True)
+        # The exact fitted numbers are irrelevant: force a known native beam
+        # whose minor axis exceeds the target's, despite its smaller area.
+        image.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values[...] = [3e-5, 2e-5, 0.0]
+        return image
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("An impossible target must stop before residual/model updates")
+
+    monkeypatch.setattr(fit_module, "point_spread_function_gaussian_fit", fitted)
+    for module, function in [
+        ("residual_update", "residual_update_cube_single_field"),
+        ("model_update", "model_update_cube_single_field"),
+        ("image_continuum_single_field", "model_update_mtmfs_single_field"),
+    ]:
+        monkeypatch.setattr(
+            importlib.import_module(
+                "astroviper.processing_functions.imaging." + module
+            ),
+            function,
+            unexpected,
+        )
+    arguments = workflow_arguments(tmp_path, observation, mode, restore=True)
+    arguments["restoring_beam"] = [5e-5, 1.5e-5, 0.0]
+    with dask.config.set(scheduler="synchronous"), pytest.raises(ValueError):
+        if mode == "cube":
+            applications.imaging.image_cube_single_field(
+                deconvolver="hogbom", **arguments
+            )
+        else:
+            applications.imaging.image_continuum_single_field(
+                deconvolver="mtmfs", continuum_mode=mode, **arguments
+            )
+    assert fits == [True]
+
+
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("weighting", ["uniform", "briggs"])
+@pytest.mark.parametrize("failure_stage", ["weight_write", "imaging"])
+def test_global_persistent_weight_failures_clean_staging_and_preserve_input(
+    tmp_path, observation, monkeypatch, mode, weighting, failure_stage
+):
+    import copy
+    import importlib
+    import shutil
+
+    import zarr
+
+    driver = importlib.import_module(
+        "astroviper.distributed_applications.imaging.image_continuum_single_field"
+    )
+    node = importlib.import_module(
+        "astroviper.node_tasks.imaging.image_continuum_single_field"
+    )
+    store = str(tmp_path / "failed-global.ps.zarr")
+    shutil.copytree(observation, store)
+    original = open_processing_set(store)
+    snapshots = {
+        name: {
+            "groups": copy.deepcopy(child.dataset.attrs["data_groups"]),
+            "variables": set(child.dataset.data_vars),
+            "weight": child.dataset.WEIGHT.values.copy(),
+            "flag": child.dataset.FLAG.values.copy(),
+        }
+        for name, child in original.items()
+    }
+    write = node._write_continuum_weights_in_place
+    writes = []
+
+    def record_write(ps_xdt, image_store, io_engine, persisted_imaging_weights=None):
+        assert persisted_imaging_weights
+        write(ps_xdt, image_store, io_engine, persisted_imaging_weights)
+        for name in ps_xdt:
+            transaction = persisted_imaging_weights[name]
+            disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
+            staged = disk[transaction["staging_name"]]
+            assert np.isfinite(staged[:]).any()
+            assert staged.attrs["xradio_incomplete"]
+            assert "weight_imaging" not in disk.attrs["data_groups"]["base"]
+        writes.append(True)
+        if failure_stage == "weight_write":
+            raise RuntimeError("injected failure after persistent weight write")
+
+    monkeypatch.setattr(node, "_write_continuum_weights_in_place", record_write)
+    if failure_stage == "imaging":
+
+        def failed_graph(**kwargs):
+            assert len(writes) > 1
+            raise RuntimeError("injected failure after global weighting")
+
+        monkeypatch.setattr(driver, "compute_continuum_graph", failed_graph)
+    arguments = workflow_arguments(tmp_path, store, mode, False)
+    arguments["imaging_weights_params"] = {
+        "weighting": weighting,
+        "weighting_scope": "global",
+    }
+    if weighting == "briggs":
+        arguments["imaging_weights_params"]["robust"] = 0.5
+    with (
+        dask.config.set(scheduler="synchronous"),
+        pytest.raises(RuntimeError, match="injected"),
+    ):
+        applications.imaging.image_continuum_single_field(
+            deconvolver="mtmfs",
+            continuum_mode=mode,
+            weight_memory_mode="in_processing_set",
+            **arguments,
+        )
+    assert writes
+    for name, child in open_processing_set(store).items():
+        before = snapshots[name]
+        assert child.dataset.attrs["data_groups"] == before["groups"]
+        assert set(child.dataset.data_vars) == before["variables"]
+        np.testing.assert_array_equal(child.dataset.WEIGHT, before["weight"])
+        np.testing.assert_array_equal(child.dataset.FLAG, before["flag"])
+        disk = zarr.open_group(store, path=name, mode="r", use_consolidated=False)
+        assert "WEIGHT_IMAGING" not in disk
+        assert not any(key.startswith("_WEIGHT_IMAGING_") for key in disk.array_keys())
+        from pathlib import Path
+
+        assert not (Path(store) / name / ".WEIGHT_IMAGING.lock").exists()
+    image = zarr.open_group(arguments["image_store"], mode="r", use_consolidated=False)
+    assert "_CONTINUUM_WEIGHT_CACHE" not in image

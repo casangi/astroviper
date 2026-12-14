@@ -14,36 +14,25 @@ from tests.unit.processing_functions.imaging.config_check.test_full_validation i
 )
 
 
-@pytest.mark.parametrize(
-    "key",
-    [
-        "sky_restored_flat_noise",
-        "sky_restored_flat_sky",
-        "alpha",
-        "alpha_error",
-        "beta",
-    ],
-)
-def test_cube_rejects_continuum_only_products(key):
-    with pytest.raises(ValueError, match="continuum-only"):
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+@pytest.mark.parametrize("key", ["alpha", "alpha_error", "beta"])
+def test_imagers_redirect_spectral_products_to_the_analysis_tool(mode, key):
+    with pytest.raises(ValueError, match="separate spectral_products"):
         check_driver_workflow(
             {"image_data_variables_keep": [key], "restore": True},
-            mode=CUBE_SINGLE_FIELD,
+            mode=mode,
         )
 
 
 @pytest.mark.parametrize(
     "mode,keys",
     [
-        (CUBE_SINGLE_FIELD, ["sky_restored", "sky_restored_primary_beam_corrected"]),
+        (CUBE_SINGLE_FIELD, ["sky_restored", "sky_primary_beam_corrected_restored"]),
         (
             CONTINUUM_SINGLE_FIELD,
             [
-                "sky_restored_flat_noise",
-                "sky_restored_flat_sky",
-                "alpha",
-                "alpha_error",
-                "beta",
+                "sky_restored",
+                "sky_primary_beam_corrected_restored",
             ],
         ),
     ],
@@ -56,35 +45,37 @@ def test_restoration_products_require_restoration(mode, keys):
             )
 
 
-@pytest.mark.parametrize("key", ["sky_restored", "sky_restored_primary_beam_corrected"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "sky_restored_flat_noise",
+        "sky_restored_flat_sky",
+        "sky_restored_primary_beam_corrected",
+    ],
+)
 def test_continuum_legacy_keys_report_replacements(key):
-    with pytest.raises(ValueError, match="sky_restored_flat_sky"):
+    with pytest.raises(ValueError, match="unknown imaging variable"):
         check_driver_workflow(
             {"image_data_variables_keep": [key], "restore": True},
             mode=CONTINUUM_SINGLE_FIELD,
         )
 
 
-@pytest.mark.parametrize(
-    "key,nterms", [("alpha", 1), ("alpha_error", 1), ("beta", 1), ("beta", 2)]
-)
-def test_spectral_products_require_their_taylor_coefficients(key, nterms):
-    with pytest.raises(ValueError, match="n_taylor_terms"):
-        check_driver_workflow(
-            {
-                "image_data_variables_keep": [key],
-                "restore": True,
-                "image_params": {"n_taylor_terms": nterms},
-            },
-            mode=CONTINUUM_SINGLE_FIELD,
-        )
+@pytest.mark.parametrize("key", ["alpha", "alpha_error", "beta"])
+def test_direct_output_validation_redirects_spectral_products(key):
+    from astroviper.processing_functions.imaging.config_check._output import (
+        check_kept_variables,
+    )
+
+    with pytest.raises(ValueError, match="separate spectral_products"):
+        check_kept_variables({"image_data_variables_keep": [key]})
 
 
 def test_cube_corrected_output_requires_correction():
     with pytest.raises(ValueError, match="unavailable with restoration_output"):
         check_driver_workflow(
             {
-                "image_data_variables_keep": ["sky_restored_primary_beam_corrected"],
+                "image_data_variables_keep": ["sky_primary_beam_corrected_restored"],
                 "restore": True,
                 "restoration_output": "apparent",
             },
@@ -97,15 +88,13 @@ def test_cube_corrected_output_requires_correction():
     [
         (CUBE_SINGLE_FIELD, ["sky_residual"], 1, False),
         (CUBE_SINGLE_FIELD, ["sky_restored"], 1, False),
-        (CUBE_SINGLE_FIELD, ["sky_restored_primary_beam_corrected"], 1, True),
+        (CUBE_SINGLE_FIELD, ["sky_primary_beam_corrected_restored"], 1, True),
         (
             CONTINUUM_SINGLE_FIELD,
-            ["sky_restored_flat_noise", "sky_restored_flat_sky"],
+            ["sky_restored", "sky_primary_beam_corrected_restored"],
             1,
             False,
         ),
-        (CONTINUUM_SINGLE_FIELD, ["alpha", "alpha_error"], 2, False),
-        (CONTINUUM_SINGLE_FIELD, ["beta"], 3, False),
     ],
 )
 def test_available_products_preserve_configuration(mode, kept, nterms, correct):
@@ -128,11 +117,10 @@ def test_available_products_preserve_configuration(mode, kept, nterms, correct):
     "kind,key,restore,nterms",
     [
         ("cube", "alpha", True, 1),
-        ("cube", "sky_restored_flat_sky", True, 1),
         ("cube", "sky_restored", False, 1),
         ("continuum", "alpha", False, 2),
-        ("continuum", "sky_restored_flat_noise", False, 2),
-        ("continuum", "sky_restored_flat_sky", False, 2),
+        ("continuum", "sky_restored", False, 2),
+        ("continuum", "sky_primary_beam_corrected_restored", False, 2),
         ("continuum", "beta", True, 2),
         ("continuum", "sky_restored", True, 2),
     ],
@@ -156,7 +144,12 @@ def test_public_drivers_reject_unavailable_outputs_before_opening_input(
     config["deconvolver"] = "hogbom" if kind == "cube" else "mtmfs"
     driver = image_cube_single_field if kind == "cube" else image_continuum_single_field
     output = tmp_path / "unavailable.img.zarr"
-    with pytest.raises(ValueError):
+    message = (
+        "separate spectral_products"
+        if key in {"alpha", "alpha_error", "beta"}
+        else None
+    )
+    with pytest.raises(ValueError, match=message):
         driver(
             ps_store="unopened.ps.zarr",
             image_store=str(output),
@@ -165,3 +158,14 @@ def test_public_drivers_reject_unavailable_outputs_before_opening_input(
             **config,
         )
     assert not output.exists()
+
+
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+def test_distributed_fits_keeps_model_and_residual_with_empty_optional_list(mode):
+    from astroviper.processing_functions.imaging.config_check._output import (
+        check_kept_variables,
+    )
+
+    config = {"image_data_variables_keep": [], "restore": False}
+    check_kept_variables(config, mode=mode, fits=True, distributed=True)
+    assert config["image_data_variables_keep"] == []
