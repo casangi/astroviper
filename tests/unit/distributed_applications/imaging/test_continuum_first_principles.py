@@ -290,6 +290,7 @@ def _image_alma_point_source(
     n_taylor_terms=2,
     image_size=ALMA_CENTRE_IMAGE_SIZE,
     primary_beam_limit=0.2,
+    clean_iteration_budget=None,
 ):
     """Reconstruct a point, Gaussian or mixed sky using its known source mask."""
     arcsec = np.pi / (180 * 3600)
@@ -330,6 +331,13 @@ def _image_alma_point_source(
     extended = bool(case.get("gaussian")) or any(
         source.get("gaussian") for source in case.get("sources") or []
     )
+    if clean_iteration_budget is None:
+        clean_iteration_budget = 10_000 if extended else 1_000
+    iterations_per_cycle = 500 if extended else 100
+    # Preserve ten spare major cycles while allowing a larger minor-iteration budget.
+    max_cycles = (
+        clean_iteration_budget + iterations_per_cycle - 1
+    ) // iterations_per_cycle + 10
     with dask.config.set(scheduler="synchronous"):
         image_continuum_single_field(
             ps_store=case["store"],
@@ -348,14 +356,14 @@ def _image_alma_point_source(
             primary_beam_params={"beam_model": case["beam"]},
             imaging_weights_params={"weighting": "natural"},
             cycle_control_params={
-                "max_iter": 10000 if extended else 1000,
-                "max_cycles": 30 if extended else 20,
+                "max_iter": clean_iteration_budget,
+                "max_cycles": max_cycles,
                 "threshold": case["flux_jy"] * 1e-8,
                 "gain": 0.1,
                 "psf_sidelobe_factor": 1.5,
                 "min_psf_fraction": 0.05,
                 "max_psf_fraction": 0.8,
-                "max_iter_per_cycle": 500 if extended else 100,
+                "max_iter_per_cycle": iterations_per_cycle,
             },
             deconvolver="mtmfs",
             clean_mask=str(mask_file),
@@ -1239,10 +1247,16 @@ def test_alma_extended_gaussian_source(
     Analytical channel-image fits separate spectral approximation from imaging
     errors. Noisy cases use fixed peak positions, aperture photometry, and
     weight-based five-sigma bounds; zero noise retains the original checks.
-    Keep failures visible while restoring conventions evolve. The extended peak
-    expectation includes the restoring beam and differs from total source flux.
+    Noiseless elliptical sources need a deeper CLEAN budget to recover the
+    integrated spectrum in their weak wings. The extended peak expectation
+    includes the restoring beam and differs from total source flux.
     """
     case = alma_gaussian_source
+    profile = case["gaussian"]
+    noiseless_ellipse = (
+        case["noise_sigma_jy"] == 0
+        and profile["major_arcsec"] != profile["minor_arcsec"]
+    )
     image, _ = _image_alma_point_source(
         tmp_path,
         case,
@@ -1250,6 +1264,7 @@ def test_alma_extended_gaussian_source(
         n_taylor_terms=4,
         image_size=ALMA_FIELD_IMAGE_SIZE,
         primary_beam_limit=0.1,
+        clean_iteration_budget=30_000 if noiseless_ellipse else None,
     )
     truth = _gaussian_restored_truth(image, case, continuum_configuration)
     covariance, amplification = _thermal_image_noise(
