@@ -14,6 +14,20 @@ from astroviper.processing_functions.imaging.config_check._predicates import (
 )
 from astroviper.utils.param_docs import shares_param_docs
 
+_REQUIRED_IMAGE_PARAMS = (
+    "image_size",
+    "cell_size",
+    "phase_direction",
+    "frequency_coords",
+    "time_coords",
+    "polarization_coords",
+    "fft_padding",
+)
+_CONTINUUM_TAYLOR_PARAMS = ("reference_frequency", "n_taylor_terms")
+_CONTINUUM_IMAGE_PARAMS = frozenset(
+    (*_REQUIRED_IMAGE_PARAMS, *_CONTINUUM_TAYLOR_PARAMS, "spectral_reference")
+)
+
 # ========================================================================
 # Configuration checks
 # ========================================================================
@@ -106,10 +120,12 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- Required image coordinates ---
     # Full application calls need every coordinate before any output is created.
     image_params = require_mapping("image_params", config.get("image_params", {}))
-    if mode.imaging_kind == "continuum" and "continuum_mode" in image_params:
-        raise ValueError(
-            "continuum_mode must be supplied at the top level, not inside image_params."
-        )
+    if mode.imaging_kind == "continuum":
+        unknown = image_params.keys() - _CONTINUUM_IMAGE_PARAMS
+        if unknown:
+            raise ValueError(
+                f"Unknown continuum image_params keys: {sorted(unknown, key=str)}."
+            )
     # Leaf gridders receive these same settings as separate keyword arguments.
     # A local view lets them reuse this validator without rewriting their inputs.
     image_params = {
@@ -121,15 +137,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         },
     }
     if require_complete:
-        for name in (
-            "image_size",
-            "cell_size",
-            "phase_direction",
-            "frequency_coords",
-            "time_coords",
-            "polarization_coords",
-            "fft_padding",
-        ):
+        for name in _REQUIRED_IMAGE_PARAMS:
             if name not in image_params:
                 raise KeyError(f"image_params must contain {name!r}.")
 
@@ -184,18 +192,17 @@ def check_residual_update(config, *, mode, require_complete=False):
             raise ValueError("Cube imaging does not support weighting_scope='global'.")
 
     # --- Canonical continuum basis ---
-    # Require one explicit Taylor basis. Deprecated spellings are not rewritten.
-    if mode.imaging_kind == "continuum" and "image_params" in config:
-        if "nterms" in image_params:
-            raise ValueError(
-                "Use image_params['n_taylor_terms']; nterms is not accepted."
-            )
-        if require_complete:
-            for name in ("reference_frequency", "n_taylor_terms"):
-                if name not in image_params:
-                    raise KeyError(
-                        f"image_params must contain {name!r} for continuum imaging."
-                    )
+    # Require both members of the Taylor basis for distributed imaging.
+    if (
+        mode.imaging_kind == "continuum"
+        and "image_params" in config
+        and require_complete
+    ):
+        for name in _CONTINUUM_TAYLOR_PARAMS:
+            if name not in image_params:
+                raise KeyError(
+                    f"image_params must contain {name!r} for continuum imaging."
+                )
 
     # ========================================================================
     # 3. Image geometry and time sampling
@@ -348,13 +355,10 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- Primary-beam prescription ---
     # Explicit choices and physical apertures are known without a PSF.
     from astroviper.processing_functions.imaging.config_check._primary_beam import (
-        check_continuum_primary_beam,
         check_cube_primary_beam,
     )
 
-    if mode.imaging_kind == "continuum":
-        check_continuum_primary_beam(image_params)
-    elif "primary_beam_params" in config:
+    if "primary_beam_params" in config:
         check_cube_primary_beam(config["primary_beam_params"])
 
     # ========================================================================
@@ -676,54 +680,6 @@ def check_selected_samples(samples):
         raise ValueError(
             "Spectral-design preflight: no source channels match the requested frequency selection."
         )
-
-
-def check_continuum_beam_metadata(image_params, antenna_xds, *, continuum_mode):
-    """Check and return inferred continuum apertures before output creation.
-
-    Parameters
-    ----------
-    image_params : mapping
-        Unchanged caller configuration, including optional explicit apertures.
-    antenna_xds : xarray.Dataset
-        Small combined antenna metadata dataset.
-    continuum_mode : {"mfs", "mvc"}
-        Beam-selection context, shared by all frequency tasks.
-
-    Returns
-    -------
-    dict
-        Validated copy with the resolved beam prescription. Reuse it throughout
-        the workflow so all tasks share the same metadata-derived apertures.
-        The caller's configuration and antenna metadata are unchanged.
-    """
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
-        check_continuum_primary_beam,
-    )
-    from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
-        resolve_continuum_primary_beam,
-    )
-
-    # --- Physical antenna metadata ---
-    # A missing/mixed aperture cannot be inferred from a single common dish.
-    if (
-        image_params.get("list_dish_diameters") is None
-        and "ANTENNA_DISH_DIAMETER" in antenna_xds
-    ):
-        require_finite_real(
-            "ANTENNA_DISH_DIAMETER",
-            antenna_xds.ANTENNA_DISH_DIAMETER.values,
-            positive=True,
-        )
-
-    # --- Inferred prescription ---
-    # The resolver checks common diameters and ALMA aperture support.
-    # It returns a copy; validate that copy without changing the caller config.
-    resolved = resolve_continuum_primary_beam(
-        image_params, antenna_xds, continuum_mode=continuum_mode
-    )
-    check_continuum_primary_beam(resolved)
-    return resolved
 
 
 # ========================================================================

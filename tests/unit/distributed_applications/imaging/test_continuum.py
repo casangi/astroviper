@@ -38,7 +38,10 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     prepare_continuum_imaging_weights_global,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.utils.beam_models import (
+    airy_disk_model,
+    read_beam_polynomial_coefficients,
+)
 from astroviper.utils.clean_mask import load_clean_mask
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
 from astroviper.utils.data_group_tools import (
@@ -171,7 +174,7 @@ def _final_continuum_image():
             "POINT_SPREAD_FUNCTION": (psf_dims, np.ones((1, 3, 1, 2, 3))),
             "PRIMARY_BEAM": (pb_dims, np.full((1, 1, 1, 2, 3), 0.8)),
             "MASK": (sky_dims, np.ones((1, 2, 1, 2, 3), dtype=bool)),
-            "SKY_RESTORED_FLAT_SKY": (
+            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED": (
                 sky_dims,
                 np.full((1, 2, 1, 2, 3), 2.5),
             ),
@@ -187,7 +190,7 @@ def _final_continuum_image():
                     "mask": "MASK",
                 },
                 "model": {"sky": "SKY_MODEL"},
-                "restored": {"sky_flat_sky": ("SKY_RESTORED_FLAT_SKY")},
+                "restored": {"sky_flat_sky": ("SKY_PRIMARY_BEAM_CORRECTED_RESTORED")},
             },
         },
     )
@@ -207,6 +210,8 @@ def test_continuum_public_api_matches_shared_imaging_names_and_defaults():
     assert "continuum_mode" in parameters
     assert parameters["mvc_model_update_approximation"].default == "local_beam_moments"
     assert "wideband_primary_beam_memory_mode" in parameters
+    assert parameters["weight_memory_mode"].default == "in_place"
+    assert "write_imaging_weights_to_ps" not in parameters
 
 
 def test_continuum_image_for_disk_keeps_requested_products_without_copying_data():
@@ -218,7 +223,11 @@ def test_continuum_image_for_disk_keeps_requested_products_without_copying_data(
         ["sky_residual", "point_spread_function"],
     )
 
-    assert set(output.data_vars) == {"SKY_RESIDUAL", "POINT_SPREAD_FUNCTION"}
+    assert set(output.data_vars) == {
+        "SKY_RESIDUAL",
+        "SKY_MODEL",
+        "POINT_SPREAD_FUNCTION",
+    }
     assert output["SKY_RESIDUAL"].dims == (
         "time",
         "taylor_term",
@@ -243,7 +252,7 @@ def test_final_continuum_image_round_trips_finite_taylor_data(tmp_path):
             "sky_residual",
             "point_spread_function",
             "primary_beam",
-            "sky_restored_flat_sky",
+            "sky_primary_beam_corrected_restored",
         ],
     )
     store = tmp_path / "continuum.img.zarr"
@@ -264,37 +273,37 @@ def test_final_continuum_image_round_trips_finite_taylor_data(tmp_path):
     )
     assert np.isfinite(persisted["SKY_RESIDUAL"].values).all()
     assert np.isfinite(persisted["POINT_SPREAD_FUNCTION"].values).all()
-    assert "SKY_RESTORED_FLAT_SKY" in persisted
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in persisted
 
 
 def test_continuum_image_for_disk_keeps_registry_mask_and_role():
     """The canonical mask registry key retains MASK and its residual role."""
     output = _continuum_image_for_disk(_final_continuum_image(), ["mask"])
 
-    assert set(output.data_vars) == {"MASK"}
+    assert set(output.data_vars) == {
+        "MASK",
+        "SKY_MODEL",
+        "SKY_RESIDUAL",
+    }
     assert output.attrs["data_groups"]["residual"]["mask"] == "MASK"
 
 
-def test_continuum_image_for_disk_keeps_restored_spectral_products():
-    """Alpha, its error, and beta survive finalized-image filtering."""
+def test_continuum_image_for_disk_does_not_publish_spectral_products():
+    """Keep the restored Taylor stack, not separately derived diagnostics."""
     image = _final_continuum_image()
     dims = ("time", "polarization", "l", "m")
     shape = (1, 1, 2, 3)
     image["ALPHA"] = (dims, np.full(shape, -0.7))
     image["ALPHA_ERROR"] = (dims, np.full(shape, 0.1))
     image["BETA"] = (dims, np.full(shape, 0.05))
-    image.attrs["data_groups"]["restored"].update(
-        alpha="ALPHA", alpha_error="ALPHA_ERROR", beta="BETA"
-    )
+    output = _continuum_image_for_disk(image, ["sky_primary_beam_corrected_restored"])
 
-    output = _continuum_image_for_disk(image, ["alpha", "alpha_error", "beta"])
-
-    assert set(output.data_vars) == {"ALPHA", "ALPHA_ERROR", "BETA"}
-    assert output.attrs["data_groups"]["restored"] == {
-        "alpha": "ALPHA",
-        "alpha_error": "ALPHA_ERROR",
-        "beta": "BETA",
+    assert set(output.data_vars) == {
+        "SKY_MODEL",
+        "SKY_RESIDUAL",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
     }
+    assert {"ALPHA", "ALPHA_ERROR", "BETA"} <= set(image.data_vars)
 
 
 def _mfs_map_result(task_id, value=1.0):
@@ -698,7 +707,6 @@ def _tw_hydra_image_params(processing_set, overrides=None):
         "polarization_coords": ["I", "Q"],
         "time_coords": [0],
         "fft_padding": 1.2,
-        "cpp_gridder": True,
         "n_taylor_terms": 2,
         "reference_frequency": reference_frequency,
     }
@@ -723,6 +731,7 @@ def _run_tw_hydra_continuum(
     restoration_output="primary_beam_corrected",
     restoring_beam=None,
     primary_beam_limit=0.2,
+    primary_beam_params=None,
     single_precision_image=False,
     io_engine="xradio",
     output_image_format="zarr",
@@ -737,7 +746,6 @@ def _run_tw_hydra_continuum(
     visibility_memory_mode="recompute",
     wideband_primary_beam_memory_mode="recompute",
     write_visibility_model_to_ps=False,
-    write_imaging_weights_to_ps=False,
     clear_cache=True,
     scheduler="synchronous",
     processing_set_data_group_name="base",
@@ -778,6 +786,7 @@ def _run_tw_hydra_continuum(
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
             primary_beam_limit=primary_beam_limit,
+            primary_beam_params=primary_beam_params,
             continuum_mode=continuum_mode,
             mvc_model_update_approximation=mvc_model_update_approximation,
             scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
@@ -803,7 +812,6 @@ def _run_tw_hydra_continuum(
             wideband_primary_beam_memory_mode=wideband_primary_beam_memory_mode,
             cache_directory=cache_directory,
             write_visibility_model_to_ps=write_visibility_model_to_ps,
-            write_imaging_weights_to_ps=write_imaging_weights_to_ps,
             clear_cache=clear_cache,
             io_engine=io_engine,
             output_image_format=output_image_format,
@@ -823,20 +831,11 @@ def _run_tw_hydra_continuum(
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("existing_output", [False, True])
-def test_beam_metadata_rejection_precedes_weight_scan_and_output(
-    tmp_path, tw_hydra_store, monkeypatch, continuum_mode, existing_output
+def test_beam_configuration_rejection_precedes_weight_scan_and_output(
+    tmp_path, wideband_store, monkeypatch, continuum_mode, existing_output
 ):
-    """An unsupported inferred aperture must fail before expensive preflight."""
-    processing_set = open_processing_set(str(tw_hydra_store))
-    unsupported_antenna = xr.Dataset(
-        {"ANTENNA_DISH_DIAMETER": ("antenna_name", [15.0])},
-        attrs={"overall_telescope_name": "ALMA"},
-    )
-    monkeypatch.setattr(
-        type(processing_set.xr_ps),
-        "get_combined_antenna_xds",
-        lambda self: unsupported_antenna,
-    )
+    """Reject a cube-incompatible beam configuration before imaging preflight."""
+    processing_set = open_processing_set(str(wideband_store))
 
     def unexpected_weight_scan(*args, **kwargs):
         raise AssertionError("Weight preflight ran before the beam metadata check")
@@ -849,14 +848,15 @@ def test_beam_metadata_rejection_precedes_weight_scan_and_output(
     if existing_output:
         output.mkdir()
         (output / "marker").write_text("keep existing output")
-    with pytest.raises(ValueError, match="12-m or 7-m"):
+    with pytest.raises(ValueError, match="do not accept dish/blockage overrides"):
         _run_tw_hydra_continuum(
-            tw_hydra_store,
+            wideband_store,
             output,
             processing_set,
             1,
             continuum_mode,
             {"weighting": "natural"},
+            primary_beam_params={"telescope": "vla", "effective_dish_diameter": 25.0},
         )
     if existing_output:
         assert list(output.iterdir()) == [output / "marker"]
@@ -903,6 +903,49 @@ def test_tw_hydra_mvc_local_beam_moments_are_frequency_partition_invariant(
         "PRIMARY_BEAM",
     ):
         xr.testing.assert_allclose(images[0][variable], images[1][variable])
+
+
+@pytest.mark.parametrize("explicit_model", [False, True])
+def test_mvc_approximations_share_primary_beam(
+    tmp_path, wideband_store, explicit_model
+):
+    """Either cube-style spelling reaches both MVC paths, including recomputation."""
+    processing_set = open_processing_set(str(wideband_store))
+    beam_params = (
+        {"beam_model": read_beam_polynomial_coefficients("EVLA_")}
+        if explicit_model
+        else {"telescope": "vla"}
+    )
+    images = []
+    for approximation in ("channel_psf", "local_beam_moments"):
+        _, image = _run_tw_hydra_continuum(
+            wideband_store,
+            tmp_path / f"{approximation}.img.zarr",
+            processing_set,
+            2,
+            "mvc",
+            {"weighting": "natural"},
+            mvc_model_update_approximation=approximation,
+            primary_beam_params=beam_params,
+            image_param_overrides={
+                "cell_size": np.deg2rad(np.array([-8.0, 8.0]) / 3600),
+            },
+            cycle_control_params={
+                "max_iter": 2,
+                "max_cycles": 2,
+                "threshold": 0.0,
+                "gain": 0.1,
+                "psf_sidelobe_factor": 1.5,
+                "max_iter_per_cycle": 1,
+                "min_psf_fraction": 0.05,
+                "max_psf_fraction": 0.8,
+            },
+            restore=True,
+        )
+        images.append(image)
+
+    np.testing.assert_array_equal(images[0].PRIMARY_BEAM, images[1].PRIMARY_BEAM)
+    assert np.nanmax(images[0].PRIMARY_BEAM) > 0
 
 
 def test_tw_hydra_default_output_keeps_nonzero_model(tmp_path, tw_hydra_store):
@@ -961,10 +1004,10 @@ def test_tw_hydra_primary_beam_keeps_reference_frequency_through_cycles(
         },
     )
 
-    assert "frequency" in image.PRIMARY_BEAM.coords
-    np.testing.assert_array_equal(
-        image.PRIMARY_BEAM.frequency,
-        [image_params["reference_frequency"]],
+    assert "frequency_polynomial" in image.PRIMARY_BEAM.coords
+    assert (
+        image.frequency_polynomial.attrs["reference_frequency"]["data"]
+        == image_params["reference_frequency"]
     )
 
 
@@ -994,68 +1037,32 @@ def test_task_primary_beam_mapping_rejects_incomplete_cache():
 
 
 @pytest.mark.parametrize("wideband_primary_beam_memory_mode", ["in_place", "in_memory"])
-def test_tw_hydra_wideband_primary_beam_memory_modes_match_recompute(
-    tmp_path, tw_hydra_store, wideband_primary_beam_memory_mode
+def test_removed_primary_beam_cache_policies_are_rejected(
+    wideband_primary_beam_memory_mode,
 ):
-    """MVC disk-backed and task-local memory PBs reproduce recomputation."""
-    processing_set = open_processing_set(str(tw_hydra_store))
-    _, reference = _run_tw_hydra_continuum(
-        tw_hydra_store,
-        tmp_path / "widebandpb_reference.img.zarr",
-        processing_set,
-        2,
-        "mvc",
-        {"weighting": "natural", "weighting_scope": "local"},
-    )
-    output_store = tmp_path / f"widebandpb_{wideband_primary_beam_memory_mode}.img.zarr"
-    _, actual = _run_tw_hydra_continuum(
-        tw_hydra_store,
-        output_store,
-        processing_set,
-        2,
-        "mvc",
-        {"weighting": "natural", "weighting_scope": "local"},
-        wideband_primary_beam_memory_mode=wideband_primary_beam_memory_mode,
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+        check_driver_workflow,
     )
 
-    for variable in ("SKY_RESIDUAL", "POINT_SPREAD_FUNCTION", "PRIMARY_BEAM"):
-        np.testing.assert_allclose(
-            actual[variable],
-            reference[variable],
-            rtol=TW_HYDRA_RELATIVE_TOLERANCE,
-            atol=0.0,
-            equal_nan=True,
+    with pytest.raises(ValueError, match="wideband_primary_beam_memory_mode"):
+        check_driver_workflow(
+            {"wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode},
+            mode=CONTINUUM_SINGLE_FIELD,
         )
-    assert "_WIDEBAND_PRIMARY_BEAM_CACHE" not in zarr.open_group(output_store)
 
 
-def test_tw_hydra_mfs_ignores_wideband_primary_beam_memory_mode(
-    tmp_path, tw_hydra_store
-):
-    """The MVC-specific PB storage keyword leaves MFS products unchanged."""
-    processing_set = open_processing_set(str(tw_hydra_store))
-    _, reference = _run_tw_hydra_continuum(
-        tw_hydra_store,
-        tmp_path / "mfs_pb_reference.img.zarr",
-        processing_set,
-        2,
-        "mfs",
-        {"weighting": "natural", "weighting_scope": "local"},
-    )
-    output_store = tmp_path / "mfs_pb_in_place.img.zarr"
-    _, actual = _run_tw_hydra_continuum(
-        tw_hydra_store,
-        output_store,
-        processing_set,
-        2,
-        "mfs",
-        {"weighting": "natural", "weighting_scope": "local"},
-        wideband_primary_beam_memory_mode="in_place",
+def test_mfs_also_rejects_removed_primary_beam_cache_policy():
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+        check_driver_workflow,
     )
 
-    for variable in ("SKY_RESIDUAL", "POINT_SPREAD_FUNCTION", "PRIMARY_BEAM"):
-        np.testing.assert_array_equal(actual[variable], reference[variable])
-    assert "_WIDEBAND_PRIMARY_BEAM_CACHE" not in zarr.open_group(output_store)
+    with pytest.raises(ValueError, match="wideband_primary_beam_memory_mode"):
+        check_driver_workflow(
+            {"continuum_mode": "mfs", "wideband_primary_beam_memory_mode": "in_place"},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
 def _store_snapshot(store, parse_metadata=False):
@@ -1176,8 +1183,9 @@ def test_tw_hydra_in_place_weights_match_memory_and_are_cleaned(
         assert "weight_imaging" not in ms_xdt.dataset.attrs["data_groups"]["base"]
 
 
-def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
-    """The persistence flag explicitly copies usable weights into the input PS."""
+@pytest.mark.usefixtures("requires_xradio_staged_weight_io")
+def test_tw_hydra_processing_set_weights_can_be_retained(tmp_path, tw_hydra_store):
+    """Processing Set storage explicitly retains usable weights in the input."""
     in_place_store = tmp_path / "retained.ps.zarr"
     shutil.copytree(tw_hydra_store, in_place_store)
     processing_set = open_processing_set(str(in_place_store))
@@ -1188,14 +1196,13 @@ def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
         2,
         "mfs",
         {"weighting": "natural", "weighting_scope": "local"},
-        weight_memory_mode="in_place",
-        write_imaging_weights_to_ps=True,
+        weight_memory_mode="in_processing_set",
     )
 
     reopened = open_processing_set(str(in_place_store))
     for _, ms_xdt in reopened.items():
         cache_name = ms_xdt.dataset.attrs["data_groups"]["base"]["weight_imaging"]
-        assert cache_name == "WEIGHT_IMAGING_CONTINUUM_CACHE"
+        assert cache_name == "WEIGHT_IMAGING"
         cached_weights = ms_xdt.dataset[cache_name].values
         # Flagged or absent samples may remain NaN, as they do in memory.  The
         # cache is valid when it contains finite, positive imaging weights.
@@ -1214,10 +1221,10 @@ def test_tw_hydra_in_place_weights_can_be_retained(tmp_path, tw_hydra_store):
     )
     cleaned = open_processing_set(str(in_place_store))
     for _, ms_xdt in cleaned.items():
-        assert "WEIGHT_IMAGING_CONTINUUM_CACHE" in ms_xdt.dataset
+        assert "WEIGHT_IMAGING" in ms_xdt.dataset
         assert (
             ms_xdt.dataset.attrs["data_groups"]["base"]["weight_imaging"]
-            == "WEIGHT_IMAGING_CONTINUUM_CACHE"
+            == "WEIGHT_IMAGING"
         )
 
 
@@ -1254,7 +1261,7 @@ def test_tw_hydra_refused_deconvolvers_write_nothing(
 
 
 @pytest.mark.parametrize(
-    ("weighting", "options", "message"),
+    ("weighting", "options", "error", "message"),
     [
         pytest.param(
             {
@@ -1264,29 +1271,28 @@ def test_tw_hydra_refused_deconvolvers_write_nothing(
                 "weighting_scope": "global",
             },
             {"weight_memory_mode": "in_place"},
+            ValueError,
             "briggs_abs requires weighting_scope='local'",
             id="briggs_abs-global",
         ),
         pytest.param(
             {"weighting": "natural", "weighting_scope": "local"},
-            {
-                "weight_memory_mode": "in_memory",
-                "write_imaging_weights_to_ps": True,
-            },
-            "requires weight_memory_mode='in_place'",
-            id="keep-weights-in-memory",
+            {"weight_memory_mode": "cache"},
+            AssertionError,  # ToolVIPER rejects values outside the public enum.
+            None,
+            id="unsupported-weight-mode",
         ),
     ],
 )
 def test_tw_hydra_refused_weight_requests_write_nothing(
-    tmp_path, tw_hydra_store, weighting, options, message
+    tmp_path, tw_hydra_store, weighting, options, error, message
 ):
     """A refused request leaves the input Processing Set byte for byte unchanged."""
     store = tmp_path / "input.ps.zarr"
     shutil.copytree(tw_hydra_store, store)
     files = _store_snapshot(store)
     output_store = tmp_path / "refused.img.zarr"
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         _run_tw_hydra_continuum(
             store,
             output_store,
@@ -1378,7 +1384,7 @@ def test_tw_hydra_frequency_subset_uses_shared_cube_selection(tmp_path, tw_hydra
         weight_memory_mode="in_place",
     )
 
-    assert image.SKY_RESIDUAL.sizes["taylor_term"] == 2
+    assert image.SKY_RESIDUAL.sizes["frequency_polynomial"] == 2
     assert np.isfinite(image.SKY_RESIDUAL.values).all()
     assert np.isfinite(image.POINT_SPREAD_FUNCTION.values).all()
 
@@ -1462,7 +1468,7 @@ def test_tw_hydra_failed_in_place_run_removes_its_weights(
     contents = _store_snapshot(store, parse_metadata=True)
     write_weights = node_module._write_continuum_weights_in_place
 
-    def write_then_fail(ps_xdt, image_store, io_engine):
+    def write_then_fail(ps_xdt, image_store, io_engine, persisted_imaging_weights=None):
         write_weights(ps_xdt, image_store, io_engine)
         raise RuntimeError("injected failure")
 
@@ -1543,7 +1549,7 @@ def _flag_one_hand(store):
 @pytest.mark.parametrize("weight_memory_mode", ["in_memory", "in_place"])
 @pytest.mark.parametrize("earlier_run", ["retained", "foreign"])
 def test_tw_hydra_rerun_calculates_its_own_weights(
-    tmp_path, tw_hydra_store, monkeypatch, earlier_run, weight_memory_mode
+    tmp_path, tw_hydra_store, monkeypatch, earlier_run, weight_memory_mode, request
 ):
     """Imaging weights registered by an earlier run or another tool are not used.
 
@@ -1552,6 +1558,9 @@ def test_tw_hydra_rerun_calculates_its_own_weights(
     two imaging cycles equals the same run on a clean copy with the same flags.
     """
     import toolviper.utils.logger
+
+    if earlier_run == "retained":
+        request.getfixturevalue("requires_xradio_staged_weight_io")
 
     cycle_control_params = {
         "max_iter": 20,
@@ -1566,9 +1575,7 @@ def test_tw_hydra_rerun_calculates_its_own_weights(
     natural = {"weighting": "natural", "weighting_scope": "local"}
     briggs = {"weighting": "briggs", "robust": -2.0, "weighting_scope": "local"}
     registered_name = (
-        "WEIGHT_IMAGING_FOREIGN"
-        if earlier_run == "foreign"
-        else "WEIGHT_IMAGING_CONTINUUM_CACHE"
+        "WEIGHT_IMAGING_FOREIGN" if earlier_run == "foreign" else "WEIGHT_IMAGING"
     )
 
     reference_store = tmp_path / "reference.ps.zarr"
@@ -1596,8 +1603,7 @@ def test_tw_hydra_rerun_calculates_its_own_weights(
             2,
             "mfs",
             briggs,
-            weight_memory_mode="in_place",
-            write_imaging_weights_to_ps=True,
+            weight_memory_mode="in_processing_set",
         )
         assert not np.array_equal(
             earlier.POINT_SPREAD_FUNCTION.values,
@@ -1720,20 +1726,20 @@ def test_tw_hydra_distributed_continuum_is_partition_invariant(
         weighting,
     )
 
-    assert five_chunks.SKY_RESIDUAL.sizes["taylor_term"] == 2
-    assert five_chunks.POINT_SPREAD_FUNCTION.sizes["psf_taylor_order"] == 3
-    assert five_chunks.PRIMARY_BEAM.sizes["frequency"] == 1
+    assert five_chunks.SKY_RESIDUAL.sizes["frequency_polynomial"] == 2
+    assert five_chunks.POINT_SPREAD_FUNCTION.sizes["frequency_polynomial_moment"] == 3
+    assert five_chunks.PRIMARY_BEAM.sizes["frequency_polynomial"] == 2
     variables = ["SKY_RESIDUAL", "POINT_SPREAD_FUNCTION", "PRIMARY_BEAM"]
     if continuum_mode == "mvc":
-        assert five_chunks.PRIMARY_BEAM_TAYLOR.dims == (
+        assert five_chunks.PRIMARY_BEAM.dims == (
             "time",
-            "taylor_term",
+            "frequency_polynomial",
             "polarization",
             "l",
             "m",
         )
-        assert five_chunks.PRIMARY_BEAM_TAYLOR.sizes["taylor_term"] == 2
-        variables.append("PRIMARY_BEAM_TAYLOR")
+        assert five_chunks.PRIMARY_BEAM.sizes["frequency_polynomial"] == 2
+        variables.append("PRIMARY_BEAM")
     for variable in variables:
         actual = np.asarray(five_chunks[variable].values)
         reference = np.asarray(one_chunk[variable].values)
@@ -1771,7 +1777,7 @@ def test_tw_hydra_cleaning_runs_later_imaging_cycles_and_builds_a_model(
     )
 
     assert result["n_cycles"] == 2
-    expected_final_graphs = 1 if continuum_mode == "mvc" else 0
+    expected_final_graphs = 1
     assert (
         len(result["timing_graphs"]) == result["n_cycles"] + 1 + expected_final_graphs
     )
@@ -1779,14 +1785,11 @@ def test_tw_hydra_cleaning_runs_later_imaging_cycles_and_builds_a_model(
     assert result["timing_graphs"][-1 - expected_final_graphs]["stage"] == (
         "final residual"
     )
-    if continuum_mode == "mvc":
-        assert result["timing_graphs"][-1]["stage"] == "finalization"
-        assert result["timing_graphs"][-1]["stage_kind"] == "final"
-        assert result["timing_graphs"][-1]["includes_restoration"] is False
-        assert "timing_finalization" in result["timing_graphs"][-1]
-        assert "timing_node_tasks" not in result["timing_graphs"][-1]
-    else:
-        assert "T_install_final_model" in result["timing_distributed_application"]
+    assert result["timing_graphs"][-1]["stage"] == "finalization"
+    assert result["timing_graphs"][-1]["stage_kind"] == "final"
+    assert result["timing_graphs"][-1]["includes_restoration"] is False
+    assert "timing_finalization" in result["timing_graphs"][-1]
+    assert "timing_node_tasks" not in result["timing_graphs"][-1]
     assert result["timing_distributed_application"]["T_get_compute_resources"] >= 0
     assert result["compute_resources"]["compute_backend"] == "dask"
     assert result["compute_resources"]["scheduler"] == "synchronous"
@@ -1850,9 +1853,9 @@ def test_tw_hydra_native_mtmfs_matches_reduction_and_visibility_cache_modes(
         assert result["controller"].cycles_done == 2
         assert result["controller"].total_iter_done > 0
         assert result["deconvolution"].data
-        assert image.SKY_MODEL.sizes["taylor_term"] == 2
-        assert np.nanmax(np.abs(image.SKY_MODEL.isel(taylor_term=0))) > 0.0
-        assert np.nanmax(np.abs(image.SKY_MODEL.isel(taylor_term=1))) > 0.0
+        assert image.SKY_MODEL.sizes["frequency_polynomial"] == 2
+        assert np.nanmax(np.abs(image.SKY_MODEL.isel(frequency_polynomial=0))) > 0.0
+        assert np.nanmax(np.abs(image.SKY_MODEL.isel(frequency_polynomial=1))) > 0.0
         for fields in result["deconvolution"].data.values():
             assert np.isfinite(fields["hessian_condition_number"]).all()
             np.testing.assert_array_equal(fields["scales"], [0.0])
@@ -2068,7 +2071,7 @@ def test_tw_hydra_corrected_data_group_matches_base(
         assert actual.tobytes() == expected.tobytes()
 
 
-@pytest.mark.parametrize("wideband_primary_beam_memory_mode", ["in_place", "recompute"])
+@pytest.mark.parametrize("wideband_primary_beam_memory_mode", ["recompute"])
 def test_tw_hydra_widebandpb_modes_preserve_later_mvc_imaging_cycles(
     tmp_path, tw_hydra_store, wideband_primary_beam_memory_mode
 ):
@@ -2134,14 +2137,16 @@ def test_tw_hydra_restoration_and_pbcor_apply_the_primary_beam_limit(
         primary_beam_limit=0.2,
     )
 
-    assert "SKY_RESTORED_FLAT_NOISE" not in image
-    assert "SKY_RESTORED_FLAT_SKY" in image
-    assert image.attrs["data_groups"]["restored"]["sky"] == ("SKY_RESTORED_FLAT_SKY")
+    assert "SKY_RESTORED" not in image
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image
+    assert image.attrs["data_groups"]["restored"]["sky"] == (
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+    )
     assert "sky_flat_sky" not in image.attrs["data_groups"]["restored"]
-    pbcor_finite = np.isfinite(image.SKY_RESTORED_FLAT_SKY.values)
+    pbcor_finite = np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values)
     assert np.any(pbcor_finite)
     assert np.any(~pbcor_finite)
-    primary_beam = np.squeeze(np.asarray(image.PRIMARY_BEAM.values), axis=1)
+    primary_beam = np.asarray(image.PRIMARY_BEAM.isel(frequency_polynomial=0).values)
     primary_beam = np.broadcast_to(
         primary_beam[:, None, ...],
         pbcor_finite.shape,
@@ -2262,29 +2267,29 @@ def test_tw_hydra_mvc_global_cleaning_restoration_and_pbcor(tmp_path, tw_hydra_s
     assert result["timing_graphs"][-1]["includes_restoration"] is True
     assert np.nanmax(np.abs(image.SKY_MODEL.values)) > 0.0
     assert image.SKY_RESIDUAL.dtype == np.dtype(np.float32)
-    assert image.PRIMARY_BEAM_TAYLOR.dims == (
+    assert image.PRIMARY_BEAM.dims == (
         "time",
-        "taylor_term",
+        "frequency_polynomial",
         "polarization",
         "l",
         "m",
     )
-    assert image.PRIMARY_BEAM_TAYLOR.dtype == np.dtype(np.float32)
-    assert image.attrs["data_groups"]["restored"]["primary_beam_taylor"] == (
-        "PRIMARY_BEAM_TAYLOR"
-    )
-    assert "SKY_RESTORED_FLAT_NOISE" not in image
-    assert image.SKY_RESTORED_FLAT_SKY.dims == (
+    assert image.PRIMARY_BEAM.dtype == np.dtype(np.float32)
+    assert image.attrs["data_groups"]["restored"]["primary_beam"] == ("PRIMARY_BEAM")
+    assert "SKY_RESTORED" not in image
+    assert image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.dims == (
         "time",
-        "taylor_term",
+        "frequency_polynomial",
         "polarization",
         "l",
         "m",
     )
-    assert image.attrs["data_groups"]["restored"]["sky"] == ("SKY_RESTORED_FLAT_SKY")
+    assert image.attrs["data_groups"]["restored"]["sky"] == (
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+    )
     assert "sky_flat_sky" not in image.attrs["data_groups"]["restored"]
-    assert np.isfinite(image.SKY_RESTORED_FLAT_SKY.values).any()
-    assert not np.isfinite(image.SKY_RESTORED_FLAT_SKY.values).all()
+    assert np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values).any()
+    assert not np.isfinite(image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.values).all()
 
 
 @pytest.mark.parametrize(
@@ -2432,7 +2437,7 @@ def test_wideband_uniform_and_briggs_weights_default_to_the_global_density(
     major = {
         scope: float(
             images[scope].BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.isel(
-                time=0, polarization=0, beam_params=0
+                time=0, frequency=0, polarization=0, beam_params_label=0
             )
         )
         for scope in ("global", "local")
@@ -2548,9 +2553,10 @@ def test_tw_hydra_supports_alternate_taylor_orders(
         deconvolver="hogbom" if n_taylor_terms == 1 else "mtmfs",
     )
 
-    assert image.SKY_RESIDUAL.sizes["taylor_term"] == n_taylor_terms
+    assert image.SKY_RESIDUAL.sizes["frequency_polynomial"] == n_taylor_terms
     assert (
-        image.POINT_SPREAD_FUNCTION.sizes["psf_taylor_order"] == 2 * n_taylor_terms - 1
+        image.POINT_SPREAD_FUNCTION.sizes["frequency_polynomial_moment"]
+        == 2 * n_taylor_terms - 1
     )
 
 
@@ -2699,7 +2705,7 @@ def test_tw_hydra_continuum_transfers_results_between_processes(
     kwargs = dict(
         cycle_control_params=params,
         visibility_memory_mode="in_memory",
-        wideband_primary_beam_memory_mode="in_memory",
+        wideband_primary_beam_memory_mode="recompute",
     )
     _, reference = _run_tw_hydra_continuum(
         tw_hydra_store,
@@ -2794,6 +2800,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     expected_updates,
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
+    import astroviper.processing_functions.imaging.finalize_image as finalization
     import astroviper.processing_functions.imaging.image_continuum_single_field as processing
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,
@@ -2801,7 +2808,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     )
 
     original_update = processing.model_update_mtmfs_single_field
-    original_restore = processing.restore_continuum_image
+    original_restore = finalization.restore_finalized_image
     events = []
 
     def optimistic_update(*args, **kwargs):
@@ -2823,7 +2830,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     monkeypatch.setattr(
         processing, "model_update_mtmfs_single_field", optimistic_update
     )
-    monkeypatch.setattr(processing, "restore_continuum_image", counted_restore)
+    monkeypatch.setattr(finalization, "restore_finalized_image", counted_restore)
     processing_set = open_processing_set(str(tw_hydra_store))
     result, image = _run_tw_hydra_continuum(
         tw_hydra_store,
@@ -2848,6 +2855,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         },
     )
     assert events == ["update"] * expected_updates + ["restore"]
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image
     assert result["stopcode"].imaging == (
         IMAGING_MAX_CYCLES if max_iter == 100 else IMAGING_MAX_ITER
     )
@@ -2877,7 +2885,7 @@ def test_tw_hydra_in_place_caches_equal_with_both_io_engines(
             io_engine=io_engine,
             weight_memory_mode="in_place",
             visibility_memory_mode="in_place",
-            wideband_primary_beam_memory_mode="in_place",
+            wideband_primary_beam_memory_mode="recompute",
         )
     for name in ("SKY_RESIDUAL", "POINT_SPREAD_FUNCTION"):
         np.testing.assert_allclose(
@@ -2933,10 +2941,11 @@ def test_tw_hydra_fits_output_of_a_restore(tmp_path, tw_hydra_store, restoring_b
 
     _, psf_rows = beams("SKY_RESIDUAL.tt0.fits")
     assert psf_rows is not None and np.all(psf_rows[:, :2] > 0)
-    noise_beam, noise_rows = beams("SKY_RESTORED_FLAT_NOISE.tt0.fits")
-    sky_beam, sky_rows = beams("SKY_RESTORED_FLAT_SKY.tt0.fits")
+    noise_beam, noise_rows = beams("SKY_RESTORED.tt0.fits")
+    sky_beam, sky_rows = beams("SKY_PRIMARY_BEAM_CORRECTED_RESTORED.tt0.fits")
     if restoring_beam is None:
-        assert noise_beam is None and sky_beam is None and sky_rows is None
+        assert noise_beam is None and sky_beam is None and sky_rows is not None
+        np.testing.assert_array_equal(sky_rows, noise_rows)
         # The restore applies the PSF beam of Stokes I to Stokes Q too.
         np.testing.assert_array_equal(noise_rows, psf_rows[[0, 0]])
     else:
@@ -2975,12 +2984,12 @@ def test_tw_hydra_fits_output_per_taylor_term(tmp_path, tw_hydra_store, continuu
     )
     names = sorted(os.listdir(fits_store))
     assert "SKY_RESIDUAL.tt0.fits" in names and "SKY_RESIDUAL.tt1.fits" in names
-    assert "PRIMARY_BEAM.fits" in names
-    for term in range(zarr_image.sizes["taylor_term"]):
+    assert "PRIMARY_BEAM.tt0.fits" in names and "PRIMARY_BEAM.tt1.fits" in names
+    for term in range(zarr_image.sizes["frequency_polynomial"]):
         fits = open_image({"sky": str(fits_store / f"SKY_RESIDUAL.tt{term}.fits")})
         np.testing.assert_allclose(
             fits.SKY.values[:, 0],
-            zarr_image.SKY_RESIDUAL.isel(taylor_term=term).values,
+            zarr_image.SKY_RESIDUAL.isel(frequency_polynomial=term).values,
             rtol=1e-6,
             atol=1e-9,
         )
@@ -3208,9 +3217,7 @@ def test_single_image_channel_retains_each_observations_full_axis_tolerance(
                 deconvolver="hogbom",
                 restore=False,
                 visibility_memory_mode=cache_mode,
-                wideband_primary_beam_memory_mode=(
-                    cache_mode if mode == "mvc" else "recompute"
-                ),
+                wideband_primary_beam_memory_mode="recompute",
             )
     assert recorded
     image = load_image(path)

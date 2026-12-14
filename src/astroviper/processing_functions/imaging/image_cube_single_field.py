@@ -20,6 +20,7 @@ def imaging_preparation_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    restoring_beam=None,
 ):
     """Run the once-per-chunk imaging setup before the imaging cycle loop.
 
@@ -376,7 +377,7 @@ def imaging_preparation_single_field(
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
         diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
@@ -434,6 +435,30 @@ def imaging_preparation_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+
+    restoring_beam : list of float or None, optional
+        ``None`` restores each plane with its own PSF fit [CASA ``tclean``
+        ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
+        in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
+        since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
+        target beam, and the residual with the Gaussian that takes the plane's
+        PSF beam to the target, times the ratio of the beam areas, so it is in
+        Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. With
+        primary-beam correction a restore cutoff below 1e-3 is
+        refused (``primary_beam_limit``; in cube imaging that of
+        ``cycle_control_params``, where 0 restores at 0.2): in the transform to
+        the target, the float32 rounding of the residual divided by the primary
+        beam, large near its nulls, would spread over the corrected image. The
+        beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
+        ``tclean``'s ``restoringbeam='common'``, see
+        :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
 
     Returns
     -------
@@ -514,6 +539,7 @@ def imaging_preparation_single_field(
         psf_fitting_method=psf_fitting_method,
         gridding_kernel_params=gridding_kernel_params,
         primary_beam_params=primary_beam_params,
+        restoring_beam=restoring_beam,
         kernels=kernels,
         input_checked=True,
     )
@@ -537,7 +563,7 @@ def image_cube_single_field(
     fft_backend="pyfftw",
     image_data_variables_keep=None,
     restore=False,
-    restoration_output="apparent",
+    restoration_output="primary_beam_corrected",
     restoring_beam=None,
     psf_fitting_method="astroviper",
     gridding_kernel_params=None,
@@ -548,6 +574,7 @@ def image_cube_single_field(
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
+    defer_beam_fallback=False,
 ):
     """Run the imaging cycle CLEAN loop for one single-field image chunk.
 
@@ -869,37 +896,43 @@ def image_cube_single_field(
     image_data_variables_keep : list of str, optional
         Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
         ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        Model and residual are always retained. Primary beam and PSF are included
+        by default but are omitted when absent from an explicit keep list.
+        find_continuum_first_round requires primary_beam in the keep list.
         The distributed cube writer does not publish UV grids; standalone
         processing functions may retain their working grids in memory.
     restore : bool, optional
-        If ``True`` produce a restored image after deconvolution: the model
-        convolved with the clean beam (the Gaussian fit to the PSF) plus the
-        residual, written to the ``sky_restored`` (``SKY_RESTORED``) variable.
+        Whether to compute the products selected by ``restoration_output`` in the
+        same imaging workflow. Flat-sky model and residual outputs are always
+        finalized. ``ALPHA``, ``ALPHA_ERROR`` and ``BETA`` are computed only by the
+        separate ``spectral_products`` analysis tool.
     restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
-        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
-        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
-        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
-        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
-        Cube corrects the model and residual by the channel power primary beam
-        before convolution. MFS divides their Taylor polynomials; MVC divides
-        by its common power primary beam. Corrected pixels below
-        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
-        selector only when ``restore=True``.
+        Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
+        (flat noise), ``"primary_beam_corrected"`` gives
+        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
+        ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
+        before convolution: channel-wise division for cubes, coupled triangular
+        polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
+        apparent coefficients using the frequency-dependent beam polynomial.
+        Only requested restored products are allocated. Spectral diagnostics require
+        the separate ``spectral_products`` analysis tool.
     restoring_beam : list of float or None, optional
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
         in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
         since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
         target beam, and the residual with the Gaussian that takes the plane's
         PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
+        Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. With
+        primary-beam correction a restore cutoff below 1e-3 is
         refused (``primary_beam_limit``; in cube imaging that of
         ``cycle_control_params``, where 0 restores at 0.2): in the transform to
         the target, the float32 rounding of the residual divided by the primary
@@ -963,7 +996,7 @@ def image_cube_single_field(
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
-        ``"aca"`` or ``"ngvla"``, the textbook obscured Airy disk with the
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
         diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
         cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
         with the coefficients CASA picks for each channel (of its two 10052 MHz
@@ -1088,6 +1121,10 @@ def image_cube_single_field(
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
 
+    defer_beam_fallback : bool, optional
+        Preserve missing native beam markers until the full cube is assembled.
+        The caller must fill beam metadata after every channel has been written.
+
     Returns
     -------
     img_xds : xarray.Dataset
@@ -1190,6 +1227,7 @@ def image_cube_single_field(
         psf_fitting_method=psf_fitting_method,
         gridding_kernel_params=gridding_kernel_params,
         primary_beam_params=primary_beam_params,
+        restoring_beam=restoring_beam if restore else None,
         task_id=task_id,
         kernels=kernels,
         input_checked=True,
@@ -1449,36 +1487,44 @@ def image_cube_single_field(
             img_xds, "model", model_group, description="Created model."
         )
 
+    from astroviper.processing_functions.imaging.finalize_image import (
+        finalize_image_products,
+    )
+
+    apparent_inputs = (
+        {} if restore and restoration_output in ("apparent", "both") else None
+    )
+    img_xds = finalize_image_products(
+        img_xds,
+        primary_beam_limit=(cycle_control_params.get("primary_beam_limit", 0.0) or 0.2),
+        apparent_inputs=apparent_inputs,
+    )
+
     # Restore: convolve the model with the clean beam and add the residual
     # (a zero model restores to the residual); the model/residual/beam-fit all
-    # live on img_xds at this point. restore_image self-times and returns a
+    # live on img_xds at this point. Restoration self-times and returns a
     # one-row timing frame (``T_restore``) folded in like the other steps.
     timing["T_restore"] = 0.0
-    # The primary beam corrected restored image is made in the same pass as
-    # the restored image: the model is divided by the primary beam before its
-    # convolution with the clean beam, which needs the model plane before the
-    # restore may overwrite it. The deconvolver's primary_beam_limit is the
-    # blanking cutoff when set, else the CASA pblimit default of 0.2.
+    # The public model was divided by the primary beam before convolution.
+    # Its unblanked apparent counterpart is only retained for flat-noise
+    # restoration, which can use that buffer for its output.
     timing["T_correct_sky_by_primary_beam"] = 0.0
     if restore:
-        from astroviper.processing_functions.imaging.restore import restore_image
+        from astroviper.processing_functions.imaging.finalize_image import (
+            restore_finalized_image,
+        )
 
-        img_xds, restore_return_df = restore_image(
+        img_xds, restore_return_df = restore_finalized_image(
             img_xds,
             image_data_group_in_residual_name="residual",
             image_data_group_in_model_name="model",
             image_data_group_out_restore_name="restored",
             processing_function_threads=processing_function_threads,
-            # The model cube is dead weight after the restore unless it is
-            # written to the output store; let the restore reuse its buffer
-            # instead of allocating a fresh restored cube.
-            consume_model="sky_model" not in image_data_variables_keep,
+            apparent_inputs=apparent_inputs,
             restoration_output=restoration_output,
             restoring_beam=restoring_beam,
-            input_checked=True,
-            primary_beam_limit=(
-                cycle_control_params.get("primary_beam_limit", 0.0) or 0.2
-            ),
+            defer_beam_fallback=defer_beam_fallback,
+            consume_cube_inputs=True,
         )
         accumulate_timing(timing, restore_return_df)
 

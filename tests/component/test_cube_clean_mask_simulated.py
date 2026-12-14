@@ -4,13 +4,13 @@ and a 1 Jy Gaussian, flat spectra, two channels).
 
 The mask is a ``.npy`` file of 17 x 17 pixels around the point source. In every
 channel the deconvolver must clean the point source and leave the Gaussian in
-the residual: the model of the point source holds its apparent flux within
-8 percent (measured: within 3.6 percent), the model of the Gaussian less than
-3 percent of its own (measured: 0 for Hogbom, at most 1.6 percent for Asp,
-whose components reach past the mask), the largest model pixel lies in the
-mask and the Gaussian's residual peak is more than 10 times the largest
-residual in the mask (measured: at least 105 times). The mask written is the
-one given, on every plane.
+the residual. In the apparent-sky comparison, the model of the point source
+holds its flux within 8 percent (largest measured error: 3.77 percent), the
+model of the Gaussian contains less than 3 percent of its flux (measured:
+zero for both deconvolvers), and the largest model pixel lies in the mask.
+The Gaussian's residual peak is more than 10 times the largest residual in
+the mask (smallest measured ratio: 121.49). The mask written is the one
+given, on every plane.
 """
 
 import shutil
@@ -22,13 +22,13 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.utils.beam_models import airy_disk_model
 from tests.component.test_continuum_asp_simulated import (
     CELL_SIZE,
     IMAGE_SIZE,
     simulate_input,
     source_boxes,
 )
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +85,7 @@ def run_cube(simulated, directory, deconvolver, clean_mask):
             deconvolver=deconvolver,
             clean_mask=clean_mask,
             instrument_polarization_basis="circular",
-            primary_beam_params={"beam_model": airy_disk_model("vla_nvss")},
+            primary_beam_params={"telescope": "vla"},
             processing_set_data_group_name="base",
             image_data_variables_keep=[
                 "sky_model",
@@ -111,6 +111,7 @@ def test_cube_cleans_only_inside_an_explicit_clean_mask(
     boxes = source_boxes()
 
     assert (image.MASK.values == mask).all()
+    image = apparent_model_and_residual_for_numerics(image)
     for frequency in range(image.sizes["frequency"]):
         model = image.SKY_MODEL.values[0, frequency, 0]  # Stokes I
         residual = image.SKY_RESIDUAL.values[0, frequency, 0]

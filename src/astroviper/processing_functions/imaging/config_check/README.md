@@ -75,12 +75,12 @@ Cube and continuum restoration use the same `restoration_output` selector:
 
 | Selector | Cube product | Continuum product |
 | --- | --- | --- |
-| `apparent` | `SKY_RESTORED` | `SKY_RESTORED_FLAT_NOISE` |
-| `primary_beam_corrected` | `SKY_RESTORED_PRIMARY_BEAM_CORRECTED` | `SKY_RESTORED_FLAT_SKY` |
+| `apparent` | `SKY_RESTORED` | `SKY_RESTORED` |
+| `primary_beam_corrected` | `SKY_PRIMARY_BEAM_CORRECTED_RESTORED` | `SKY_PRIMARY_BEAM_CORRECTED_RESTORED` |
 | `both` | Both cube products | Both Taylor stacks |
 
-Cube workflows and direct restoration default to apparent output; the
-continuum distributed driver defaults to corrected output. Imaging workflows
+Cube and continuum imaging workflows default to corrected output. Standalone
+legacy cube restoration retains its apparent-output default. Imaging workflows
 compute restoration products only when `restore=True`; the selector is still
 validated when restoration is disabled. Neither workflow accepts the retired
 `primary_beam_correction` Boolean. Cube correction divides model and residual
@@ -109,9 +109,11 @@ imaging restores at `cycle_control_params['primary_beam_limit']`, or at 0.2
 for 0.
 `beam_fit_params_sky_restored` can be kept only with `restore=True`. Whether
 the target contains a plane's PSF beam, and whether that plane has a PSF fit,
-is known only after the PSF fit: the cube restore keeps the residual of such a
-plane unscaled and warns, and the continuum append node refuses the target
-right after its PSF fit.
+is known only after the PSF fit. Cube planes with zero UV sampling weight
+have no data to restore and do not require a fit. For all other cube planes
+and for continuum, imaging rejects an impossible target or a missing fit
+before any model update. Standalone restoration applies the same check
+before convolution, without assuming missing fits mean no data.
 
 Output requests must match the selected workflow and restoration products.
 Restored images and spectral products require `restore=True`; alpha products
@@ -493,7 +495,8 @@ Stokes I index and the channel range of a `find_continuum_ultra` frequency
 task called without `input_checked`.
 
 `check_find_continuum_first_round` requires the Stokes I plane and a Zarr
-output (FITS is refused) when `image_cube_single_field` makes the first round.
+output (FITS is refused), with `primary_beam` explicitly included in
+`image_data_variables_keep`, when `image_cube_single_field` makes the first round.
 `check_find_continuum_first_round_store` refuses a first-round store that is
 missing, incomplete or of another version, that was made with another primary
 beam limit, Stokes I index, tile shape or data variables than the call's, that
@@ -539,10 +542,10 @@ Distributed single-field drivers require explicit FFT padding and exactly one
 image time coordinate. The default designed kernel needs padding >= 1.05;
 CASA's fixed kernel also permits 1.0. These checks precede input I/O. Standalone
 processing functions retain their supported multi-time array contracts.
-MFS can publish its Taylor UV grids; an explicitly requested sampling grid
-remains in the static cache for final publication after cleaning. Ordinary runs
-retain no extra grid buffers. Cube and MVC reject UV-grid disk requests before
-creating output. MVC does not silently omit requested channel grids.
+The distributed drivers reject requests to publish `VISIBILITY` or
+`UV_SAMPLING` before creating output. MFS still uses both Taylor grids
+internally, and `visibility_memory_mode="in_place"` still uses a temporary
+observed-grid cache.
 
 Continuum automatic cycle limits are resolved from the first dirty Taylor-zero
 image before convergence is checked. Positive thresholds require no extra
@@ -562,6 +565,46 @@ finalization forwards it without changing the caller's mapping. Accumulated
 model/static-state checks and restoration's actual-product checks always run,
 including when the configuration was already validated.
 
+
+Every imager finalizes flat-sky `SKY_MODEL` and coefficient-space `SKY_RESIDUAL`,
+even with restoration disabled. With a target clean beam, the public residual
+is transformed to that beam, preserving `corrected_restored = clean_beam * model + residual`.
+Continuum outputs require XRADIO image schema 0.0.4 or newer. Coefficients,
+including `PRIMARY_BEAM`, use `frequency_polynomial`; PSFs and normal-equation
+moments use `frequency_polynomial_moment` (2N−1 planes). These variables keep
+their names and data-group roles and use XRADIO's corresponding `*_polynomial`
+types.
+MVC retains `COMMON_PRIMARY_BEAM` and reconstructs optional apparent coefficients
+using the actual frequency-dependent beam polynomial. Channel-beam caches are
+disabled; `wideband_primary_beam_memory_mode` must be `recompute`.
+
+`ALPHA`, `ALPHA_ERROR`, and `BETA` are produced by the separate
+`processing_functions.image_analysis.spectral_products` tool, from flat-sky
+restored coefficients and the reported residual. The diagnostics have their own
+XRADIO types and a singleton reference-frequency axis; they do not belong to a
+data group. Imaging keep lists reject these diagnostics. `ALPHA_ERROR` is a
+residual diagnostic, not a calibrated uncertainty.
+
+### Continuum imaging-weight storage
+
+`weight_memory_mode` is the single imaging-weight storage control:
+
+- `in_memory`: retain task-local weights in RAM between imaging cycles.
+- `in_place` (default): write a disposable cache in the image store and remove
+  it when the run ends.
+- `in_processing_set`: the only continuum mode that retains `WEIGHT_IMAGING`
+  after a run. It requires the XRADIO #661 staged region-I/O API to write and
+  read task-local regions, register completed weights with provenance, and
+  remove unpublished arrays on failure. If the installed XRADIO lacks any
+  required operation, imaging raises `NotImplementedError` before opening the
+  input or creating output. It does not fall back to temporary storage.
+  Existing persisted weights are protected; later runs calculate new weights.
+
+The former continuum `write_imaging_weights_to_ps` switch has been removed;
+configuration dictionaries containing it are rejected. Processing Set persistence
+is not available for read-only Measurement Set v2 input. Node tasks require
+matching staging descriptors for `in_processing_set`, even when configuration
+validation was skipped with `input_checked=True`.
 ## Kernel implementations
 
 `kernels` selects the implementations of the compute kernels (see

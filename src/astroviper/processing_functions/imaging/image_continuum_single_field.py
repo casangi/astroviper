@@ -99,6 +99,7 @@ def imaging_preparation_continuum_single_field(
     make_primary_beam_taylor=True,
     gridding_kernel_params=None,
     *,
+    primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -109,6 +110,35 @@ def imaging_preparation_continuum_single_field(
 
     Parameters
     ----------
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction: ``telescope`` (``"alma"``,
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
+        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted
+        to), ``effective_dish_diameter`` and
+        ``blockage_diameter`` (metres; refused for ``"vla"``) and
+        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
+        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
+        given with a telescope override that telescope's values;
+        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
+        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Zernike aperture models and Jones images are not supported: they are
+        not azimuthally symmetric and depend on the parallactic angle.
     continuum_mode : {"mfs", "mvc"}
         Top-level workflow selection; do not place it inside ``image_params``.
         ``"mfs"`` grids Taylor-weighted
@@ -150,14 +180,7 @@ def imaging_preparation_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
 
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
@@ -329,6 +352,7 @@ def imaging_preparation_continuum_single_field(
         image_data_variables_keep=image_data_variables_keep,
         make_primary_beam_taylor=make_primary_beam_taylor,
         gridding_kernel_params=gridding_kernel_params,
+        primary_beam_params=primary_beam_params,
         input_checked=True,
         kernels=kernels,
     )
@@ -645,14 +669,7 @@ def prepare_model_uv_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
 
     instrument_polarization_basis : {"linear", "circular"}, optional
         Correlation (instrument) polarization basis the gridding is performed in:
@@ -1109,14 +1126,7 @@ def prepare_model_uv_mvc_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
     instrument_polarization_basis : {"linear", "circular"}, optional
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the
@@ -1896,15 +1906,23 @@ def finalize_mvc_taylor_normal_equations(
         # Apply the spatially varying preconditioner Abar C G^-1 to the
         # exact-gradient numerator u. Pixels with too few supported channels
         # retain only the scalar Taylor-zero solution.
+        taylor_dims = ("time", "taylor_term", "polarization", "l", "m")
+        moment_dims = (
+            "time",
+            "psf_taylor_order",
+            "polarization",
+            "l",
+            "m",
+        )
         pixel_dims = ("time", "polarization", "l", "m")
         numerator = contributions["MVC_RESIDUAL_TAYLOR_NUMERATOR"].transpose(
-            *pixel_dims, "taylor_term"
+            *taylor_dims
         )
         n_taylor_terms = numerator.sizes["taylor_term"]
         hankel = np.add.outer(np.arange(n_taylor_terms), np.arange(n_taylor_terms))
         beam_squared = (
             contributions["MVC_RESIDUAL_BEAM_SQUARED_TAYLOR_SUM"]
-            .transpose(*pixel_dims, "psf_taylor_order")
+            .transpose(*moment_dims)
             .values
         )
         supported = valid_effective_pb.transpose(*pixel_dims).values
@@ -1926,24 +1944,33 @@ def finalize_mvc_taylor_normal_equations(
                 contributions["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"] >= n_taylor_terms
             )
         determined = supported & channel_support.transpose(*pixel_dims).values
-        gram = beam_squared[..., hankel]
+        # Keep xarray and persistent NumPy products in canonical
+        # spectral-before-polarization order. Only these private solver views
+        # move the Taylor axes to the end as required by np.linalg.solve.
+        gram = np.moveaxis(beam_squared[:, hankel, ...], (1, 2), (-2, -1))
         gram[~determined] = np.eye(n_taylor_terms)
+        numerator_solver = np.moveaxis(numerator.values, 1, -1)
         coefficients = np.linalg.solve(
             gram,
-            np.where(determined[..., None], numerator.values, 0.0)[..., None],
+            np.where(determined[..., None], numerator_solver, 0.0)[..., None],
         )[..., 0]
-        flat = supported & ~determined & (beam_squared[..., 0] > 0.0)
-        coefficients[flat, 0] = numerator.values[flat, 0] / beam_squared[flat, 0]
+        flat = supported & ~determined & (beam_squared[:, 0] > 0.0)
+        np.divide(
+            numerator_solver[..., 0],
+            beam_squared[:, 0],
+            out=coefficients[..., 0],
+            where=flat,
+        )
         spectral_moments = (
             (contributions["MVC_RESIDUAL_WEIGHT_TAYLOR_SUM"] / residual_sum)
-            .transpose("time", "polarization", "psf_taylor_order")
-            .values[..., hankel]
+            .transpose("time", "psf_taylor_order", "polarization")
+            .values[:, hankel, :]
         )
         residual_taylor = xr.where(
             valid_effective_pb,
             effective_primary_beam
             * contributions["MVC_RESIDUAL_TAYLOR_NUMERATOR"].copy(
-                data=np.einsum("tpij,tplmj->tiplm", spectral_moments, coefficients)
+                data=np.einsum("tijp,tplmj->tiplm", spectral_moments, coefficients)
             ),
             0.0,
         )
@@ -2093,6 +2120,7 @@ def _fit_primary_beam_taylor(
     continuum_mode,
     primary_beam_limit,
     usage,
+    mask_below_limit=True,
 ):
     """Solve a globally reduced primary-beam polynomial fit.
 
@@ -2134,20 +2162,12 @@ def _fit_primary_beam_taylor(
 
     taylor_orders = np.arange(nterms)
     hankel = np.add.outer(taylor_orders, taylor_orders)
-    gram = np.asarray(
-        moments.transpose("time", "polarization", "psf_taylor_order").values[
-            ..., hankel
-        ],
-        dtype=np.float64,
-    )
-    rhs = np.asarray(
-        numerator.transpose("time", "polarization", "taylor_term", "l", "m").values,
-        dtype=np.float64,
-    )
+    gram = np.asarray(moments.values[:, hankel, :], dtype=np.float64)
+    rhs = np.asarray(numerator.values, dtype=np.float64)
     coefficients = np.empty_like(rhs)
     for time_index in range(rhs.shape[0]):
-        for polarization_index in range(rhs.shape[1]):
-            matrix = gram[time_index, polarization_index]
+        for polarization_index in range(rhs.shape[2]):
+            matrix = gram[time_index, :, :, polarization_index]
             if nterms == 1:
                 frequency_scale = 1.0
             else:
@@ -2178,7 +2198,7 @@ def _fit_primary_beam_taylor(
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
                 scaled_matrix = matrix / frequency_scale**hankel
                 scaled_rhs = (
-                    rhs[time_index, polarization_index].reshape(nterms, -1)
+                    rhs[time_index, :, polarization_index].reshape(nterms, -1)
                     / coefficient_scale[:, None]
                 )
             if not np.all(np.isfinite(scaled_matrix)) or not np.all(
@@ -2211,19 +2231,18 @@ def _fit_primary_beam_taylor(
                     "non-finite coefficients for "
                     f"time={time_index}, polarization={polarization_index}."
                 )
-            coefficients[time_index, polarization_index] = fitted_coefficients.reshape(
-                rhs.shape[2:]
+            coefficients[time_index, :, polarization_index] = (
+                fitted_coefficients.reshape((nterms, *rhs.shape[3:]))
             )
 
-    supported = np.isfinite(coefficients[:, :, 0]) & (
-        coefficients[:, :, 0] >= primary_beam_limit
-    )
-    coefficients = np.where(supported[:, :, None], coefficients, np.nan)
+    if mask_below_limit:
+        supported = np.isfinite(coefficients[:, 0]) & (
+            coefficients[:, 0] >= primary_beam_limit
+        )
+        coefficients = np.where(supported[:, None], coefficients, np.nan)
     coefficients = coefficients.astype(numerator.dtype, copy=False)
 
-    result = numerator.copy(
-        data=coefficients.transpose(0, 2, 1, 3, 4),
-    )
+    result = numerator.copy(data=coefficients)
     result.name = "PRIMARY_BEAM_TAYLOR"
     result.attrs = {
         "description": (
@@ -2265,27 +2284,31 @@ def fit_mfs_primary_beam_taylor(contributions, primary_beam_limit=0.2):
     )
 
 
-def fit_mvc_primary_beam_taylor(contributions):
+def fit_mvc_primary_beam_taylor(contributions, *, mask_below_limit=True):
     """Fit the frequency-dependent MVC primary beam in the Taylor basis.
 
     Map tasks supply additive weighted PB projections and spectral weight
     moments.  Solving their globally reduced normal equations produces the PB
     polynomial without carrying a channel-sized image cube through reduce.
-    This product is diagnostic only: MVC has already incorporated the channel
-    PB in its common-beam normal equations, so it must not be applied again to
-    the restored Taylor coefficients.
+    MVC finalization removes the common beam from its model and principal
+    residual. This actual frequency-dependent beam polynomial reconstructs
+    their apparent coefficients for optional flat-noise restoration.
 
     Parameters
     ----------
     contributions : xarray.Dataset
         Globally reduced first-cycle MVC contributions.
+    mask_below_limit : bool, optional
+        Set False only when reconstructing apparent inputs for flat-noise
+        restoration, which requires beam coefficients below the sky cutoff.
 
     Returns
     -------
     xarray.DataArray
         ``PRIMARY_BEAM_TAYLOR`` with dimensions
         ``(time, taylor_term, polarization, l, m)``. Pixels whose fitted
-        zeroth-order PB is not above the configured PB limit are NaN.
+        zeroth-order PB is below the configured PB limit are NaN unless
+        mask_below_limit is False.
     """
     primary_beam_limit = float(contributions.attrs.get("primary_beam_limit", 0.2))
     result = _fit_primary_beam_taylor(
@@ -2294,7 +2317,8 @@ def fit_mvc_primary_beam_taylor(contributions):
         moments_name="MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS",
         continuum_mode="mvc",
         primary_beam_limit=primary_beam_limit,
-        usage="diagnostic_only_already_incorporated_by_mvc",
+        usage="reconstruct_apparent_polynomial_after_common_beam_removal",
+        mask_below_limit=mask_below_limit,
     )
     output_dtype = contributions.attrs.get("mvc_output_dtype")
     if output_dtype is not None:
@@ -2502,6 +2526,7 @@ def residual_update_continuum_single_field(
     mvc_model_update_approximation="local_beam_moments",
     gridding_kernel_params=None,
     *,
+    primary_beam_params=None,
     kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
@@ -2544,6 +2569,35 @@ def residual_update_continuum_single_field(
         ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
         match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
         parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+    primary_beam_params : dict, optional
+        The primary beam of the imager, the power pattern that gives the clean
+        mask and the primary beam correction: ``telescope`` (``"alma"``,
+        ``"aca"``, ``"ngvla"`` or ``"vla_nvss"`` for the textbook Airy disk with the
+        diameters of :func:`~astroviper.utils.beam_models.airy_disk_model`, no
+        cut; ``"vla"``, the EVLA beam polynomial of CASA's ``PBMath1DEVLA``,
+        with the coefficients CASA picks for each channel (of its two 10052 MHz
+        rows, the first), at the exact radius and zero beyond 58 arcmin at
+        1 GHz, past the 5 percent power level its polynomials were fitted
+        to), ``effective_dish_diameter`` and
+        ``blockage_diameter`` (metres; refused for ``"vla"``) and
+        ``max_rad_1GHz`` (radians at 1 GHz, scaled as 1 / frequency, beyond
+        which the beam is zero; ``None`` is no cut for an Airy disk). Numbers
+        given with a telescope override that telescope's values;
+        no telescope means ``"alma"``. ``None`` is the ALMA 12 m beam (10.7 m,
+        0.75 m, no cut). Or ``beam_model`` alone: an analytic dict
+        or a beam-polynomial dataset as ``simulate_processing_set`` takes it in
+        ``beam_models`` (``"vla"`` is
+        ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
+        of the voltage pattern the simulator applies for the model, computed by
+        the same function
+        (:func:`~astroviper.processing_functions.simulation.antenna_beams.symmetric_beam_response`);
+        an Airy disk (``func="airy"``) the imager interpolates from a radial
+        table, within 1e-9 of it.
+        The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
+        models: ``airy_disk_model(telescope, func="casa_airy")`` and
+        ``read_beam_polynomial_coefficients("EVLA_", n_sample=10000)``.
+        Zernike aperture models and Jones images are not supported: they are
+        not azimuthally symmetric and depend on the parallactic angle.
     primary_beam_xds : xarray.Dataset, optional
         Cached primary beam for this MVC partition.
     observed_visibility_grid_xds : xarray.Dataset, optional
@@ -2577,14 +2631,7 @@ def residual_update_continuum_single_field(
         require padding at least 1.05; CASA's fixed kernel permits 1.0.
         Continuum imaging also requires ``frequency_coords``,
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        ``spectral_reference`` sets the spectral frame (default ``"lsrk"``).
 
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
@@ -2828,6 +2875,7 @@ def residual_update_continuum_single_field(
             task_id=task_id,
             make_primary_beam_taylor=make_primary_beam_taylor,
             gridding_kernel_params=gridding_kernel_params,
+            primary_beam_params=primary_beam_params,
             input_checked=True,
             kernels=kernels,
         )
@@ -4688,84 +4736,60 @@ def restore_continuum_image(
     primary_beam_limit=0.2,
     primary_beam_key="primary_beam",
     deconvolver="hogbom",
-    restoration_output="apparent",
+    restoration_output="primary_beam_corrected",
     restoring_beam=None,
     continuum_mode=None,
     input_checked=False,
 ):
-    """Restore the continuum image.
-
-    Taylor planes are passed directly to the same array-level restoration core
-    used by cube imaging. No temporary frequency cube is constructed. The
-    caller may request the apparent restored stack, the intrinsic
-    primary-beam-corrected stack, or both. These are stored as
-    ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``, respectively.
-
-    Every Taylor coefficient is restored independently with the same fitted
-    clean beam. MFS first divides the apparent model and residual Taylor
-    polynomials by ``PRIMARY_BEAM_TAYLOR``; MVC retains its common-primary-beam
-    correction. Spectral-product values use the primary-beam-corrected Taylor
-    stack whenever it is calculated, because that stack represents the
-    inferred on-sky emission; their validity mask remains in the flat-noise
-    convention so primary-beam-amplified edge noise cannot set its threshold.
-    Invalid pixels are represented by NaN rather than a CASA lattice mask.
+    """Finalize and restore continuum coefficients using the public flat-sky contract.
 
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Continuum image dataset containing the residual image, sky model,
-        point-spread function, and fitted restoring-beam parameters.
-
-    image_data_group_in_residual_name : str, optional
-        Name of the residual image data group.
-
-    image_data_group_in_model_name : str, optional
-        Name of the sky-model data group.
-
+        Internal or finalized continuum model, residual, PSF and primary beam.
+    image_data_group_in_residual_name, image_data_group_in_model_name : str, optional
+        Groups identifying the input model and residual.
     image_data_group_out_restore_name : str, optional
-        Name under which the restored image is registered.
-
+        Group for the requested restored product.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels.
-
     primary_beam_limit : float, optional
-        Primary-beam cutoff below which the corrected image is blanked.
-
+        Valid-sky primary-beam cutoff.
     primary_beam_key : str, optional
-        Role key of the primary beam in the residual data group.
-
-    deconvolver : {"hogbom", "asp", "mtmfs"}, optional
-        Deconvolver that produced the model. MT-MFS restoration applies the
-        Taylor Hessian's principal solution to a private copy of every residual
-        Taylor term before restoration. The stored residual remains unchanged.
-
-    restoration_output : {"apparent", "primary_beam_corrected", "both"}, default "apparent"
-        Restored products to compute: ``"apparent"``, ``"primary_beam_corrected"``,
-        or ``"both"``. Cube outputs are ``SKY_RESTORED`` and
-        ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED``; continuum outputs are
-        ``SKY_RESTORED_FLAT_NOISE`` and ``SKY_RESTORED_FLAT_SKY``.
-        Cube corrects the model and residual by the channel power primary beam
-        before convolution. MFS divides their Taylor polynomials; MVC divides
-        by its common power primary beam. Corrected pixels below
-        ``primary_beam_limit`` are blanked with NaN. Imaging workflows use this
-        selector only when ``restore=True``.
-
-    restoring_beam : list of float, optional
+        Primary-beam role. The public contract uses primary_beam.
+    deconvolver : str, optional
+        Deconvolver that produced the internal model. MT-MFS finalization applies
+        the Taylor Hessian inverse to the normal-equation residual before primary-
+        beam correction. The public residual is this flat-sky principal residual;
+        the input cycle-control residual is unchanged.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}, optional
+        Restored products to compute: ``"apparent"`` gives ``SKY_RESTORED``
+        (flat noise), ``"primary_beam_corrected"`` gives
+        ``SKY_PRIMARY_BEAM_CORRECTED_RESTORED`` (flat sky), and ``"both"`` gives both.
+        Every imager returns flat-sky ``SKY_MODEL`` and coefficient-space
+        ``SKY_RESIDUAL`` even with ``restore=False``. Primary-beam correction happens
+        before convolution: channel-wise division for cubes, coupled triangular
+        polynomial division for MFS, and common-beam division for MVC. MVC reconstructs
+        apparent coefficients using the frequency-dependent beam polynomial.
+        Only requested restored products are allocated. Spectral diagnostics require
+        the separate ``spectral_products`` analysis tool.
+    restoring_beam : array_like or None, optional
         ``None`` restores each plane with its own PSF fit [CASA ``tclean``
         ``restoringbeam=''``]. ``[major, minor, pa]`` (FWHM and position angle
         in radians, as ``BEAM_FIT_PARAMS``; ``major >= minor > 0``,
-        ``|pa| <= pi``) restores every plane to that beam as ``tclean`` does
+        ``|pa| <= pi``) restores planes with data to that beam as ``tclean`` does
         since CASA 5.6 (CAS-12148): the model is convolved with the unit-peak
         target beam, and the residual with the Gaussian that takes the plane's
         PSF beam to the target, times the ratio of the beam areas, so it is in
-        Jy per target beam. ``SKY_RESIDUAL`` is unchanged. A plane whose PSF
-        beam the target does not contain, or that has no PSF fit, keeps its
-        residual unconvolved and unscaled, as ``tclean`` does, and is named in a
-        warning. The continuum imager refuses a target that does not contain its
-        PSF beam, and any target when its PSF fit failed, right after that fit
-        in its first imaging cycle: the residual update has run, but no model
-        update. With primary-beam correction a restore cutoff below 1e-3 is
+        Jy per target beam. SKY_RESIDUAL records the residual at the target beam,
+        preserving the public restoration identity. In a cube, planes known
+        to have no usable data from their zero UV sampling normalization
+        are left untransformed. For all other planes, a missing native beam
+        or a target that cannot contain it raises ValueError. Imaging checks
+        this immediately after the PSF fit, before any model update; standalone
+        restoration checks the supplied metadata before convolution. With
+        primary-beam correction a restore cutoff below 1e-3 is
         refused (``primary_beam_limit``; in cube imaging that of
         ``cycle_control_params``, where 0 restores at 0.2): in the transform to
         the target, the float32 rounding of the residual divided by the primary
@@ -4773,14 +4797,12 @@ def restore_continuum_image(
         beam is recorded as ``BEAM_FIT_PARAMS_SKY_RESTORED``. For
         ``tclean``'s ``restoringbeam='common'``, see
         :func:`~astroviper.processing_functions.image_analysis.common_beam.common_beam`.
-
     continuum_mode : {"mfs", "mvc"} or None, optional
         Continuum construction convention. When omitted, infer it from the
         residual or image metadata. An explicit value must agree with any
         stored metadata. MFS corrects the Taylor polynomial as a whole; MVC
         divides each coefficient by its already-constructed common primary
         beam.
-
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active. For graph nodes
@@ -4789,41 +4811,16 @@ def restore_continuum_image(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Continuum dataset with the requested restored Taylor product or
-        products. For at least two Taylor terms it also contains ``ALPHA`` and
-        ``ALPHA_ERROR``; for at least three terms it additionally contains
-        ``BETA``. It also holds ``BEAM_FIT_PARAMS_SKY_RESTORED`` (role
-        ``beam_fit_params_sky``), the beam the restore applied: the target, or
-        without one the Taylor-zero PSF beam of the first polarization
-        (Stokes I), in every polarization. Without a target a plane without a
-        fit holds the beam ``tclean`` gives it, the first beam of largest area
-        of the planes with a fit, or a circle of 1e-6 arcsec when no plane has
-        one.
-
-    timing_df : pandas.DataFrame
-        Timing information returned by the shared restoration core.
-
-    Notes
-    -----
-    Primary-beam correction is not a post-restoration division: the apparent
-    model and residual coefficients are corrected before clean-beam
-    convolution. When corrected Taylor images are available, ``ALPHA`` and
-    ``BETA`` are therefore formed from those images, and ``ALPHA_ERROR`` uses
-    the corresponding corrected residual coefficients. ``ALPHA_ERROR`` is a
-    CASA-style pixel-residual diagnostic, not a statistically calibrated
-    one-sigma uncertainty. Validity is determined per time/polarization plane
-    from the absolute flat-noise Taylor-zero image and one tenth of the peak
-    absolute flat-noise principal Taylor-zero residual.
-
-    With ``restoring_beam`` every Taylor term takes the Taylor-zero correction
-    of its residual, as CASA restores every term with the Taylor-zero beam. For
-    MFS with primary-beam correction it acts on the Taylor-divided residual
-    terms, zero outside the cutoff, after the division,
-    ``TaylorDivide(M) * B_T + TaylorDivide(R) * K``: the residual is divided
-    before it is convolved, as the model is. ``ALPHA_ERROR`` and the validity
-    threshold keep the unconvolved residuals, as CASA's ``calculateAlphaBeta``
-    does."""
+    tuple
+        Finalized polynomial image dataset and restoration timing dataframe.
+        Spectral diagnostics are calculated only by the separate analysis tool.
+    """
+    from astroviper.processing_functions.imaging.finalize_image import (
+        _restoring_beams,
+        finalize_image_products,
+        public_continuum_layout,
+        restore_finalized_image,
+    )
 
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -4852,371 +4849,64 @@ def restore_continuum_image(
                 ],
             )
 
-    import numpy as np
-    import pandas as pd
-
     from astroviper.processing_functions.imaging.restore import (
-        NO_FIT_BEAM,
-        _divide_taylor_polynomials,
-        _restore_image_arrays,
-        _restored_beam_variable,
-        fill_planes_without_fit,
         resolve_restoration_product,
     )
-    from astroviper.utils.data_group_tools import (
-        create_data_groups_in_and_out,
-        modify_data_groups_xds,
-    )
 
-    # ------------------------------------------------------------------
-    # Resolve the residual and model variables using the shared role contract.
-    # Taylor-axis checks and cube-view construction remain local to continuum.
-    # ------------------------------------------------------------------
     residual_name = resolve_restoration_product(
         img_xds, image_data_group_in_residual_name, "sky"
     )
-    model_name = resolve_restoration_product(
-        img_xds, image_data_group_in_model_name, "sky"
-    )
-
-    residual_da = img_xds[residual_name]
-    model_da = img_xds[model_name]
-
-    for variable_name, data_array in (
-        (residual_name, residual_da),
-        (model_name, model_da),
-    ):
-        if "taylor_term" not in data_array.dims:
-            raise ValueError(
-                f"{variable_name!r} must contain a 'taylor_term' "
-                f"dimension. Found {data_array.dims}."
-            )
-
-        if data_array.sizes["taylor_term"] < 1:
-            raise ValueError(f"{variable_name!r} contains no Taylor terms.")
-
-    continuum_mode = _resolve_restoration_continuum_mode(
-        img_xds,
-        residual_da,
-        continuum_mode,
-    )
-
-    # ------------------------------------------------------------------
-    # Resolve the PSF.
-    # ------------------------------------------------------------------
-    psf_name = resolve_restoration_product(
+    resolve_restoration_product(img_xds, image_data_group_in_model_name, "sky")
+    resolve_restoration_product(
         img_xds,
         image_data_group_in_residual_name,
         "point_spread_function",
         fallback="POINT_SPREAD_FUNCTION",
     )
-
-    psf_da = img_xds[psf_name]
-    for plane_dimension in ("psf_taylor_order", "taylor_term", "frequency"):
-        if plane_dimension in psf_da.dims and psf_da.sizes[plane_dimension] < 1:
-            raise ValueError(
-                f"PSF variable {psf_name!r} contains no Taylor-order planes."
-            )
-
-    restoration_residual_da = residual_da
-    if deconvolver == "mtmfs":
-        restoration_residual_da = _mtmfs_principal_residual_for_restoration(
-            residual_da, psf_da
-        )
-
-    # ------------------------------------------------------------------
-    # Resolve the fitted restoring beam.
-    # ------------------------------------------------------------------
-    beam_fit_key = "beam_fit_params_point_spread_function"
-    beam_name = resolve_restoration_product(
+    resolve_restoration_product(
         img_xds,
         image_data_group_in_residual_name,
-        beam_fit_key,
+        "beam_fit_params_point_spread_function",
         fallback="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
     )
-
-    beam_da = img_xds[beam_name]
-
-    needs_primary_beam = restoration_output in {"primary_beam_corrected", "both"}
-
-    image_dims = ("time", "taylor_term", "polarization", "l", "m")
-    for variable_name, data_array in (
-        (residual_name, restoration_residual_da),
-        (model_name, model_da),
-    ):
-        missing_dims = [dim for dim in image_dims if dim not in data_array.dims]
-        if missing_dims:
-            raise ValueError(
-                f"{variable_name!r} is missing restoration dimensions {missing_dims}."
-            )
-    residual_ordered = restoration_residual_da.transpose(*image_dims)
-    model_ordered = model_da.transpose(*image_dims)
-    taylor_coord = residual_ordered.taylor_term
-
-    def _repeat_for_taylor(data_array):
-        """Repeat one continuum plane across the Taylor coordinate."""
-        axis = data_array.dims.index("time") + 1 if "time" in data_array.dims else 0
-        return data_array.expand_dims(
-            taylor_term=taylor_coord.values,
-            axis=axis,
-        )
-
-    beam_plane = beam_da
-    for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
-        if plane_dimension in beam_plane.dims:
-            beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
-    beam_taylor = _repeat_for_taylor(beam_plane)
-    expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
-    missing_beam_dims = [
-        dim for dim in expected_beam_dims if dim not in beam_taylor.dims
-    ]
-    if missing_beam_dims:
-        raise ValueError(
-            f"Beam variable {beam_name!r} cannot be converted to dimensions "
-            f"{expected_beam_dims}. Missing dimensions: {missing_beam_dims}."
-        )
-    beam_taylor = beam_taylor.transpose(*expected_beam_dims)
-
-    common_primary_beam_taylor = None
-    mfs_primary_beam_taylor = None
-    intrinsic_model_da = None
-    intrinsic_residual_da = None
-    if needs_primary_beam:
-        if continuum_mode == "mfs":
-            primary_beam_taylor_name = resolve_restoration_product(
-                img_xds,
-                image_data_group_in_residual_name,
-                "primary_beam_taylor",
-                fallback="PRIMARY_BEAM_TAYLOR",
-            )
-            mfs_primary_beam_taylor = img_xds[primary_beam_taylor_name].transpose(
-                *image_dims
-            )
-            intrinsic_model_da = _divide_taylor_polynomials(
-                model_ordered,
-                mfs_primary_beam_taylor,
-                primary_beam_limit,
-                outside_value=0.0,
-            )
-            intrinsic_residual_da = _divide_taylor_polynomials(
-                residual_ordered,
-                mfs_primary_beam_taylor,
-                primary_beam_limit,
-            )
-        else:
-            primary_beam_name = resolve_restoration_product(
-                img_xds, image_data_group_in_residual_name, primary_beam_key
-            )
-            primary_beam_plane = img_xds[primary_beam_name]
-            for plane_dimension in ("frequency", "taylor_term"):
-                if plane_dimension in primary_beam_plane.dims:
-                    if primary_beam_plane.sizes[plane_dimension] != 1:
-                        raise ValueError(
-                            "MVC restoration requires one common primary-beam "
-                            f"plane along {plane_dimension!r}."
-                        )
-                    primary_beam_plane = primary_beam_plane.isel(
-                        {plane_dimension: 0}, drop=True
-                    )
-            common_primary_beam_taylor = _repeat_for_taylor(
-                primary_beam_plane
-            ).transpose(*image_dims)
-
-    pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
-
-    def _require_backend_product(backend_products, product_name):
-        if product_name not in backend_products:
-            raise RuntimeError(
-                f"The shared restoration backend did not create {product_name!r}."
-            )
-        return backend_products[product_name]
-
-    if continuum_mode == "mfs" and needs_primary_beam:
-        products = {}
-        array_timing = {"apparent": 0.0, "primary_beam_corrected": 0.0}
-        if restoration_output in {"apparent", "both"}:
-            apparent_products, apparent_timing = _restore_image_arrays(
-                residual_ordered.values,
-                model_ordered.values,
-                beam_taylor.values,
-                pixel_size,
-                processing_function_threads=processing_function_threads,
-                output="apparent",
-                restoring_beam=restoring_beam,
-            )
-            products["apparent"] = _require_backend_product(
-                apparent_products,
-                "apparent",
-            )
-            array_timing["apparent"] = apparent_timing["apparent"]
-
-        # With a target the divided residual terms, NaN outside the cutoff, are
-        # convolved after the division, as the divided model terms are.
-        corrected_products, corrected_timing = _restore_image_arrays(
-            intrinsic_residual_da.values,
-            intrinsic_model_da.values,
-            beam_taylor.values,
-            pixel_size,
-            processing_function_threads=processing_function_threads,
-            output="apparent",
-            restoring_beam=restoring_beam,
-        )
-        products["primary_beam_corrected"] = _require_backend_product(
-            corrected_products,
-            "apparent",
-        )
-        array_timing["primary_beam_corrected"] = corrected_timing["apparent"]
-    else:
-        products, array_timing = _restore_image_arrays(
-            residual_ordered.values,
-            model_ordered.values,
-            beam_taylor.values,
-            pixel_size,
-            processing_function_threads=processing_function_threads,
-            primary_beam=(
-                common_primary_beam_taylor.values
-                if common_primary_beam_taylor is not None
-                else None
-            ),
-            primary_beam_limit=primary_beam_limit,
-            output=restoration_output,
-            restoring_beam=restoring_beam,
-        )
-        for required_product in (
-            {"apparent"} if restoration_output in {"apparent", "both"} else set()
-        ) | (
-            {"primary_beam_corrected"}
-            if restoration_output in {"primary_beam_corrected", "both"}
-            else set()
-        ):
-            _require_backend_product(products, required_product)
-
-    apparent_name = "SKY_RESTORED_FLAT_NOISE"
-    corrected_name = "SKY_RESTORED_FLAT_SKY"
-    sky_name = (
-        corrected_name
-        if restoration_output == "primary_beam_corrected"
-        else apparent_name
-    )
-    _, continuum_restored_group = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_residual_name,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out_modified={"sky": sky_name},
-        overwrite=True,
-    )
-    if restoring_beam is None:
-        # The restore applies the plane zero beam of the first polarization to
-        # every Taylor term and polarization.
-        restored_beams = fill_planes_without_fit(
-            beam_da.isel(
-                {
-                    dim: [0]
-                    for dim in (
-                        "frequency",
-                        "taylor_term",
-                        "psf_taylor_order",
-                        "polarization",
-                    )
-                    if dim in beam_da.dims
-                }
-            ).values,
-            NO_FIT_BEAM,
-        )
-    else:
-        restored_beams = restoring_beam
-    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = _restored_beam_variable(
-        beam_da, restored_beams
-    )
-    continuum_restored_group["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
-
-    apparent_da = None
-    if "apparent" in products:
-        apparent_da = residual_ordered.copy(data=products["apparent"]).transpose(
-            *residual_da.dims
-        )
-        img_xds[apparent_name] = apparent_da
-
-    corrected_da = None
-    if "primary_beam_corrected" in products:
-        corrected_da = residual_ordered.copy(
-            data=products["primary_beam_corrected"]
-        ).transpose(*residual_da.dims)
-        img_xds[corrected_name] = corrected_da
-        if restoration_output == "both":
-            continuum_restored_group["sky_flat_sky"] = corrected_name
-
-    spectral_restored_da = apparent_da
-    spectral_residual_da = restoration_residual_da
-    if corrected_da is not None:
-        # The corrected Taylor stack is the best estimate of the intrinsic sky.
-        spectral_restored_da = corrected_da
-        if continuum_mode == "mfs":
-            spectral_residual_da = intrinsic_residual_da.transpose(
-                *restoration_residual_da.dims
-            )
-        else:
-            primary_beam_inside = (
-                np.isfinite(common_primary_beam_taylor)
-                & (common_primary_beam_taylor > 0.0)
-                & (common_primary_beam_taylor >= primary_beam_limit)
-            )
-            spectral_residual_da = (
-                (residual_ordered / common_primary_beam_taylor)
-                .where(primary_beam_inside)
-                .transpose(*restoration_residual_da.dims)
-            )
-
-    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
-    flat_noise_restored_zero_da = None
-    if spectral_restored_da is not None:
-        if apparent_da is not None:
-            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
-        elif corrected_da is not None:
-            correction_beam_zero = (
-                mfs_primary_beam_taylor
-                if continuum_mode == "mfs"
-                else common_primary_beam_taylor
-            ).isel(taylor_term=0, drop=True)
-            # Corrected-only output deliberately avoids constructing another
-            # full restored Taylor stack; only its tt0 flat-noise proxy is
-            # needed for the spectral-product validity mask.
-            flat_noise_restored_zero_da = (
-                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
-            )
-    spectral_products = (
-        _restored_spectral_products(
-            spectral_restored_da,
-            spectral_residual_da,
-            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
-            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
-        )
-        if spectral_restored_da is not None
-        else {}
-    )
-    for product_name, product in spectral_products.items():
-        img_xds[product_name] = product
-    if "ALPHA" in spectral_products:
-        continuum_restored_group["alpha"] = "ALPHA"
-        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
-    if "BETA" in spectral_products:
-        continuum_restored_group["beta"] = "BETA"
-
-    description = (
-        "Continuum Taylor images restored with the shared clean-beam and "
-        "primary-beam implementation."
+    mode = _resolve_restoration_continuum_mode(
+        img_xds, img_xds[residual_name], continuum_mode
     )
     if restoring_beam is not None:
-        description += f" Restored to the beam {list(map(float, restoring_beam))} rad."
-    modify_data_groups_xds(
+        from astroviper.processing_functions.imaging.restore import (
+            _correcting_transforms,
+        )
+
+        native_beam, _, _ = _restoring_beams(
+            img_xds,
+            image_data_group_in_residual_name,
+            img_xds[residual_name],
+            "beam_fit_params_point_spread_function",
+            0,
+        )
+        _correcting_transforms(
+            native_beam.values[:, :, 0],
+            restoring_beam,
+            abs(float(img_xds.l.values[1] - img_xds.l.values[0])),
+        )
+    apparent_inputs = {} if restoration_output in ("apparent", "both") else None
+    finalized = finalize_image_products(
         img_xds,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out=continuum_restored_group,
-        description=description,
+        continuum_mode=mode,
+        apparent_inputs=apparent_inputs,
+        deconvolver=deconvolver,
+        primary_beam_limit=primary_beam_limit,
+        image_data_group_in_residual_name=image_data_group_in_residual_name,
+        image_data_group_in_model_name=image_data_group_in_model_name,
     )
-    timing = {"T_restore": [float(array_timing["apparent"])]}
-    if needs_primary_beam:
-        timing["T_correct_sky_by_primary_beam"] = [
-            float(array_timing["primary_beam_corrected"])
-        ]
-    return img_xds, pd.DataFrame(timing)
+    restored, timing = restore_finalized_image(
+        finalized,
+        apparent_inputs=apparent_inputs,
+        restoration_output=restoration_output,
+        restoring_beam=restoring_beam,
+        processing_function_threads=processing_function_threads,
+        image_data_group_in_residual_name=image_data_group_in_residual_name,
+        image_data_group_in_model_name=image_data_group_in_model_name,
+        image_data_group_out_restore_name=image_data_group_out_restore_name,
+    )
+    return public_continuum_layout(restored), timing

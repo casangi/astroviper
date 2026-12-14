@@ -25,6 +25,7 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.grid
 from astroviper.processing_functions.imaging.utils.imaging_dict import Key
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 # RA = local sidereal time at ALMA, Dec at the zenith (as the flux recovery test)
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
@@ -34,6 +35,7 @@ NATURAL = {"weighting": "natural", "robust": 0.5}
 BRIGGS = {"weighting": "briggs", "robust": 0.5}
 NOISE_RTOL = 0.05  # dirty image noise against the theoretical sensitivity
 EDGE_PIXELS = 32  # left out when measuring the dirty image noise
+PRIMARY_BEAM_LIMIT = 0.2
 
 
 @pytest.fixture(scope="module")
@@ -114,6 +116,7 @@ def _dirty_image(noise_processing_set, imaging_weights_params, name):
             "max_iter": 0,
             "max_cycles": 0,
             "threshold": 0.0,
+            "primary_beam_limit": PRIMARY_BEAM_LIMIT,
             "gain": 0.1,
             "psf_sidelobe_factor": 1.5,
             "max_iter_per_cycle": -1,
@@ -122,6 +125,7 @@ def _dirty_image(noise_processing_set, imaging_weights_params, name):
         },
         image_data_variables_keep=[
             "sky_residual",
+            "primary_beam",
             "point_spread_function",
             "beam_fit_params_point_spread_function",
         ],
@@ -138,12 +142,16 @@ def natural_dirty_image(noise_processing_set):
 
 
 def _robust_sigma(dirty_image):
-    """MAD noise of every plane of a source free dirty image, edges left out."""
-    sky = dirty_image.SKY_RESIDUAL.values[
-        0, :, :, EDGE_PIXELS:-EDGE_PIXELS, EDGE_PIXELS:-EDGE_PIXELS
-    ]
-    median = np.median(sky, axis=(-2, -1), keepdims=True)
-    return 1.4826 * np.median(np.abs(sky - median), axis=(-2, -1))
+    """Measure apparent-sky noise inside the beam cutoff and away from edges."""
+    crop = np.s_[0, :, :, EDGE_PIXELS:-EDGE_PIXELS, EDGE_PIXELS:-EDGE_PIXELS]
+    apparent = apparent_model_and_residual_for_numerics(dirty_image)
+    sky = apparent.SKY_RESIDUAL.values[crop]
+    supported = dirty_image.PRIMARY_BEAM.values[crop] >= PRIMARY_BEAM_LIMIT
+    assert supported.any(axis=(-2, -1)).all()
+    assert np.isfinite(sky[supported]).all()
+    sky = np.where(supported, sky, np.nan)
+    median = np.nanmedian(sky, axis=(-2, -1), keepdims=True)
+    return 1.4826 * np.nanmedian(np.abs(sky - median), axis=(-2, -1))
 
 
 def test_returned_dataset_layout(noise_processing_set, natural_point_spread_function):

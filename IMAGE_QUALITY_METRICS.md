@@ -179,10 +179,12 @@ statistics pass float64.
 - **Clean mask.** The pipeline's clean mask is a float image, outside where it
   is below 0.1; AstroVIPER's is bool, `True` inside.
 - **Continuum images.** The functions take the image and its primary beam on
-  `frequency`. The continuum imager puts its restored planes on `taylor_term`,
-  also for one term, and its primary beam on one `frequency` plane, so a
-  continuum image is measured from a dataset that puts its first term on that
-  `frequency` plane.
+  `frequency`. For continuum output, select order zero from
+  `SKY_PRIMARY_BEAM_CORRECTED_RESTORED` and `PRIMARY_BEAM` on
+  `frequency_polynomial`, then put both planes on the dataset's singleton
+  reference-frequency axis before calling the metrics. Use the primary-beam
+  polynomial, not MVC's `COMMON_PRIMARY_BEAM`, for the reference-frequency
+  beam.
 
 ## Validation
 

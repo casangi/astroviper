@@ -1,10 +1,11 @@
 """Component test: continuum imaging with the Asp deconvolver on simulated data.
 
 No downloads: the simulator writes the input processing set. A 6 x 30 min
-VLA D configuration observation with circular feeds (``RR``, ``LL`` in that
-order), two channels at 3.0 and 3.4 GHz and thermal noise sees a 2 Jy point
-source 4.2 arcmin from the phase centre and a 1 Jy Gaussian of
-60 x 40 arcsec. The simulator also writes the true sky on the imaging grid.
+VLA D configuration observation with the EVLA polynomial primary beam and
+circular feeds (``RR``, ``LL`` in that order), two channels at 3.0 and 3.4 GHz
+and thermal noise sees a 2 Jy point source 4.2 arcmin from the phase centre
+and a 1 Jy Gaussian of 60 x 40 arcsec. The simulator also writes the true
+sky on the imaging grid.
 
 The public continuum application images it with ``deconvolver="asp"`` and one
 Taylor term (128 x 128 pixels of 8 arcsec), in MFS and in MVC, with the Asp
@@ -18,12 +19,11 @@ its mask, the pixels outside the primary-beam support, where MVC sets the
 residual to 0. The application warns about it in MVC with the options on, and
 only there.
 
-The CLEAN model of each source (a box around it) must hold the true flux
-times the effective primary beam of the image (the model of continuum
-imaging is the sky seen through that beam, in MFS and MVC alike) within
-5 percent (measured: within 2.2 percent), the Stokes I residual must stay
-below 3 percent of the point source's apparent flux (measured: at most
-1.4 percent), and the cycle controller must have booked every model update.
+The public flat-sky CLEAN model of each source (a box around it) must hold
+the true flux within 5 percent (largest measured error: 3.34 percent).
+The apparent Stokes I residual must stay below 3 percent of the point
+source's apparent flux (largest measured ratio: 1.45 percent), and the
+cycle controller must have booked every model update.
 A second test gives the application an explicit ``clean_mask`` around the
 point source only.
 """
@@ -44,7 +44,7 @@ from astroviper.distributed_applications.imaging import image_continuum_single_f
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     MODEL_UPDATE_STOP_DESCRIPTIONS,
 )
-from astroviper.utils.beam_models import airy_disk_model
+from astroviper.utils.beam_models import read_beam_polynomial_coefficients
 from astroviper.utils.coordinate_transforms import celestial_coord_to_sin_pixel
 from astroviper.utils.telescope_layout import read_telescope_layout
 
@@ -96,7 +96,7 @@ def simulate_input(directory):
         gaussian_source_ra_dec=gaussian[None, None, :],
         gaussian_source_shape=np.array([[60.0 * ARCSEC, 40.0 * ARCSEC, 0.5]]),
         phase_center_ra_dec=PC[None, :],
-        beam_models=[airy_disk_model("vla_nvss")],
+        beam_models=[read_beam_polynomial_coefficients("EVLA_")],
         beam_model_map=np.zeros(27, int),
         noise_params={"t_receiver": 50.0, "random_seed": 5},
         sky_image_params={
@@ -134,6 +134,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
         result = image_continuum_single_field(
             ps_store=ps_store,
             image_store=image_store,
+            primary_beam_params={"telescope": "vla"},
             image_params={
                 "image_size": IMAGE_SIZE,
                 "cell_size": CELL_SIZE,
@@ -144,7 +145,6 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
                 "polarization_coords": ["I", "V"],
                 "time_coords": [0],
                 "fft_padding": 1.2,
-                "cpp_gridder": True,
                 "n_taylor_terms": 1,
                 "reference_frequency": reference_frequency,
             },
@@ -186,7 +186,7 @@ def run_continuum_asp(simulated, directory, continuum_mode, options, clean_mask=
             memory_mode="in_memory",
             weight_memory_mode="in_memory",
             visibility_memory_mode="recompute",
-            wideband_primary_beam_memory_mode="in_memory",
+            wideband_primary_beam_memory_mode="recompute",
             overwrite=True,
             compute_backend="dask",
         )
@@ -236,7 +236,7 @@ def test_continuum_asp_recovers_simulated_sources(
     # MVC without a clean mask leaves the significance test no noise to measure.
     assert len(warnings) == int(continuum_mode == "mvc" and options == "asp_options_on")
 
-    assert image.sizes["taylor_term"] == 1
+    assert image.sizes["frequency_polynomial"] == 1
     assert image.sizes["frequency"] == 1
     assert list(image.polarization.values) == ["I", "V"]
     assert controller.cycles_done >= 2
@@ -253,29 +253,41 @@ def test_continuum_asp_recovers_simulated_sources(
 
     model = image.SKY_MODEL.values[0, 0, 0]  # Stokes I, Taylor term 0
     residual = image.SKY_RESIDUAL.values[0, 0, 0]
-    primary_beam = image.PRIMARY_BEAM.isel(frequency=0).values[0, 0]
+    primary_beam = image.PRIMARY_BEAM.isel(frequency_polynomial=0).values[0, 0]
     apparent = {}
     for name, box in source_boxes().items():
         apparent[name] = float(np.sum(truth[box] * primary_beam[box]))
         np.testing.assert_allclose(
             model[box].sum(),
-            apparent[name],
+            float(truth[box].sum()),
             rtol=0.05,
             err_msg=f"{continuum_mode} {name}",
         )
-    assert np.isfinite(residual).all() and np.isfinite(model).all()
-    assert np.abs(residual).max() < 0.03 * apparent["point"]
+    assert np.isfinite(model).all()
+    support_beam = (
+        image.COMMON_PRIMARY_BEAM.values[0, 0, 0]
+        if continuum_mode == "mvc"
+        else primary_beam
+    )
+    assert np.isfinite(
+        residual[np.isfinite(support_beam) & (support_beam >= 0.2)]
+    ).all()
+    assert np.nanmax(np.abs(residual * primary_beam)) < 0.03 * apparent["point"]
 
     # Asp writes the same sole, intrinsic restored product as Hogbom.
     beam = (
-        image.PRIMARY_BEAM_TAYLOR.isel(taylor_term=0, drop=True)
-        if continuum_mode == "mfs"
-        else image.PRIMARY_BEAM.isel(frequency=0, drop=True)
+        image.COMMON_PRIMARY_BEAM.isel(frequency=0, drop=True)
+        if continuum_mode == "mvc"
+        else image.PRIMARY_BEAM.isel(frequency_polynomial=0, drop=True)
     )
-    assert "SKY_RESTORED_FLAT_SKY" in image
-    assert "SKY_RESTORED_FLAT_NOISE" not in image
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in image
+    assert "SKY_RESTORED" not in image
     np.testing.assert_array_equal(
-        np.isfinite(image.SKY_RESTORED_FLAT_SKY.isel(taylor_term=0, drop=True)),
+        np.isfinite(
+            image.SKY_PRIMARY_BEAM_CORRECTED_RESTORED.isel(
+                frequency_polynomial=0, drop=True
+            )
+        ),
         np.isfinite(beam) & (beam >= 0.2),
     )
 
@@ -287,14 +299,15 @@ def test_continuum_asp_with_an_explicit_clean_mask(
 ):
     """An explicit ``clean_mask`` (a ``.npy`` file) of 17 x 17 pixels around
     the point source only: Asp cleans the point source and leaves the Gaussian
-    in the residual. The model of the point source holds its apparent flux
-    within 8 percent (measured: within 5.1 percent), the model of the Gaussian
-    less than 3 percent of its own (measured: at most 1.3 percent; the wings
-    of Asp components reach past the mask), the residual in the mask stays
-    below 3 percent of the point source's apparent flux (measured: at most
-    1.9 percent) and the Gaussian's residual peak is more than 10 times the
-    largest residual in the mask (measured: at least 14 times). With the Asp
-    options on, the noise of the significance test per scale is measured on
+    in the residual. The flat-sky model holds the point source's intrinsic
+    flux within 8 percent (largest measured error: 4.39 percent), and
+    contains less than 3 percent of the Gaussian's intrinsic flux (measured:
+    zero; Asp components can extend past the mask). The apparent residual
+    in the mask stays below 3 percent of the point source's apparent flux
+    (largest measured ratio: 0.79 percent). The Gaussian's residual peak is
+    more than 10 times the largest residual in the mask (smallest measured
+    ratio: 17.45). With the Asp options on, the noise of the significance
+    test per scale is measured on
     the pixels outside the mask (in MVC these include the pixels outside the
     primary-beam support, where the residual is 0), and the application logs
     no warning about it."""
@@ -324,14 +337,16 @@ def test_continuum_asp_with_an_explicit_clean_mask(
     )
     model = image.SKY_MODEL.values[0, 0, 0]  # Stokes I, Taylor term 0
     residual = image.SKY_RESIDUAL.values[0, 0, 0]
-    primary_beam = image.PRIMARY_BEAM.isel(frequency=0).values[0, 0]
+    primary_beam = image.PRIMARY_BEAM.isel(frequency_polynomial=0).values[0, 0]
     apparent = {
         name: float(np.sum(truth[box] * primary_beam[box]))
         for name, box in source_boxes().items()
     }
     gaussian_box = source_boxes()["gaussian"]
     assert mask[np.unravel_index(np.argmax(model), model.shape)]
-    np.testing.assert_allclose(model[point_box].sum(), apparent["point"], rtol=0.08)
-    assert abs(model[gaussian_box].sum()) < 0.03 * apparent["gaussian"]
-    assert np.abs(residual[mask]).max() < 0.03 * apparent["point"]
+    np.testing.assert_allclose(
+        model[point_box].sum(), float(truth[point_box].sum()), rtol=0.08
+    )
+    assert abs(model[gaussian_box].sum()) < 0.03 * float(truth[gaussian_box].sum())
+    assert np.abs((residual * primary_beam)[mask]).max() < 0.03 * apparent["point"]
     assert residual[gaussian_box].max() > 10 * np.abs(residual[mask]).max()

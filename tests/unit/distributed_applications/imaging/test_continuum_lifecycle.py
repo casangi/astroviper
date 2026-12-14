@@ -18,6 +18,9 @@ node = importlib.import_module(
 processing = importlib.import_module(
     "astroviper.processing_functions.imaging.image_continuum_single_field"
 )
+finalization = importlib.import_module(
+    "astroviper.processing_functions.imaging.finalize_image"
+)
 
 
 @pytest.mark.parametrize("prepared", [False, True])
@@ -41,14 +44,14 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
         assert kwargs["initialize_static_products"] is False
         return data, xr.Dataset(), None
 
-    original_restore = processing.restore_continuum_image
+    original_restore = finalization.restore_finalized_image
 
     def restore_once(data, **kwargs):
         calls.append("restore")
         return original_restore(data, **kwargs)
 
     monkeypatch.setattr(node, "_prepare_continuum_image", prepare)
-    monkeypatch.setattr(processing, "restore_continuum_image", restore_once)
+    monkeypatch.setattr(finalization, "restore_finalized_image", restore_once)
     result = node.continuum_finalize_node(
         {"image": image},
         {
@@ -61,35 +64,36 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     )
     assert calls == ([] if prepared else ["prepare"]) + (["restore"] if restore else [])
     xr.testing.assert_identical(model, model_snapshot)
-    xr.testing.assert_identical(result["image"].SKY_MODEL, model.SKY_MODEL)
+    np.testing.assert_allclose(result["image"].SKY_MODEL, model.SKY_MODEL / 0.5)
+    assert result["image"].SKY_MODEL.attrs["sky_convention"] == "flat_sky"
     assert not np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
     if restore:
-        expected, _ = original_restore(
+        expected, _ = processing.restore_continuum_image(
             make_continuum_image(),
             restoration_output=restoration_output,
         )
         expected_name = (
-            "SKY_RESTORED_FLAT_SKY"
+            "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
             if restoration_output == "primary_beam_corrected"
-            else "SKY_RESTORED_FLAT_NOISE"
+            else "SKY_RESTORED"
         )
         xr.testing.assert_allclose(
             result["image"][expected_name], expected[expected_name]
         )
     else:
-        assert "SKY_RESTORED_FLAT_NOISE" not in result["image"]
-        assert "SKY_RESTORED_FLAT_SKY" not in result["image"]
+        assert "SKY_RESTORED" not in result["image"]
+        assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in result["image"]
         assert result["timing_restore"] is None
     if restoration_output == "primary_beam_corrected":
-        assert "SKY_RESTORED_FLAT_NOISE" not in result["image"]
+        assert "SKY_RESTORED" not in result["image"]
         assert (
             result["image"].attrs["data_groups"]["restored"]["sky"]
-            == "SKY_RESTORED_FLAT_SKY"
+            == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
         )
         assert "sky_flat_sky" not in result["image"].attrs["data_groups"]["restored"]
-        assert "T_correct_sky_by_primary_beam" in result["timing_restore"]
+        assert "T_restore" in result["timing_restore"]
     else:
-        assert "SKY_RESTORED_FLAT_SKY" not in result["image"]
+        assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in result["image"]
         if restore:
             assert "T_correct_sky_by_primary_beam" not in result["timing_restore"]
 
@@ -113,9 +117,12 @@ def test_continuum_finalization_exposes_only_the_flat_sky(continuum_mode):
     )
 
     restored = result["image"]
-    assert "SKY_RESTORED_FLAT_NOISE" not in restored
-    assert "SKY_RESTORED_FLAT_SKY" in restored
-    assert restored.attrs["data_groups"]["restored"]["sky"] == "SKY_RESTORED_FLAT_SKY"
+    assert "SKY_RESTORED" not in restored
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" in restored
+    assert (
+        restored.attrs["data_groups"]["restored"]["sky"]
+        == "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"
+    )
     assert "sky_flat_sky" not in restored.attrs["data_groups"]["restored"]
 
 

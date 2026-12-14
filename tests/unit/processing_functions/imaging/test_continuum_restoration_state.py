@@ -14,37 +14,39 @@ from astroviper.processing_functions.imaging.image_continuum_single_field import
 from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
     _convert_primary_beam_to_reference_frequency,
 )
+from astroviper.utils.beam_models import airy_disk_model
 from tests.unit.processing_functions.imaging.test_continuum_contracts import _mvc_inputs
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("beam_model", ["airy", "casa_airy"])
+@pytest.mark.parametrize(
+    "primary_beam_params",
+    [
+        None,
+        {"beam_model": airy_disk_model("alma", func="casa_airy")},
+        {"telescope": "vla"},
+    ],
+    ids=["airy", "casa_airy", "evla"],
+)
 @pytest.mark.parametrize("nterms", [2, 3, 4])
-def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, nterms):
+def test_reduced_mfs_fit_matches_partition_local_projection(
+    dtype, primary_beam_params, nterms
+):
     # Each map task streams its local channels before the additive products are
     # globally reduced and fitted in the first append node.
     frequency = np.asarray([0.8, 0.95, 1.1, 1.2, 1.3, 1.5, 1.7]) * 1e9
-    params = {
-        "image_size": [11, 9],
-        "cell_size": [-2e-3, 2e-3],
-        "n_taylor_terms": nterms,
-        "reference_frequency": 1e9,
-        "primary_beam_model": beam_model,
-    }
     values = np.random.default_rng(42).uniform(0.2, 5, (len(frequency), 2))
     partitions = ([0, 2, 4], [1, 3, 5, 6])
     images = []
-    lookup_frequency_max = np.empty_like(frequency)
     for indices in partitions:
         local_frequency = frequency[indices]
-        lookup_frequency_max[indices] = local_frequency.max()
         image = xr.Dataset(
             coords={
                 "time": [0, 1],
                 "frequency": local_frequency,
                 "polarization": ["XX", "YY"],
-                "l": np.arange(11),
-                "m": np.arange(9),
+                "l": (np.arange(11) - 5) * -2e-3,
+                "m": (np.arange(9) - 4) * 2e-3,
             },
             attrs={"data_groups": {"residual": {}}},
         )
@@ -57,7 +59,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         images.append(
             _convert_primary_beam_to_reference_frequency(
                 image,
-                image_params=params,
+                primary_beam_params=primary_beam_params,
                 reference_frequency=1e9,
                 n_taylor_terms=nterms,
                 float_dtype=dtype,
@@ -69,8 +71,8 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
             "time": [0, 1],
             "frequency": frequency,
             "polarization": ["XX", "YY"],
-            "l": np.arange(11),
-            "m": np.arange(9),
+            "l": (np.arange(11) - 5) * -2e-3,
+            "m": (np.arange(9) - 4) * 2e-3,
         },
         attrs={"data_groups": {"residual": {}}},
     )
@@ -79,17 +81,16 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         dims=("frequency", "polarization"),
         coords={"frequency": frequency, "polarization": ["XX", "YY"]},
     )
-    previous_deferred_projection = _convert_primary_beam_to_reference_frequency(
+    full_band_projection = _convert_primary_beam_to_reference_frequency(
         global_image,
-        image_params=params,
+        primary_beam_params=primary_beam_params,
         reference_frequency=1e9,
         n_taylor_terms=nterms,
         float_dtype=dtype,
         channel_imaging_weight_sums=global_weights,
-        channel_lookup_frequency_max=lookup_frequency_max,
     )
     names = ["MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR", "MFS_PRIMARY_BEAM_FIT_MOMENTS"]
-    expected = fit_mfs_primary_beam_taylor(previous_deferred_projection[names])
+    expected = fit_mfs_primary_beam_taylor(full_band_projection[names])
     actual = fit_mfs_primary_beam_taylor(
         images[1][names] + images[0][names], primary_beam_limit=0.2
     )

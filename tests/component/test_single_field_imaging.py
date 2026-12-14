@@ -78,8 +78,10 @@ from astroviper.processing_functions.imaging.utils.imaging_dict import (
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.coordinate_transforms import inverse_sin_project
 from astroviper.utils.telescope_layout import read_telescope_layout
+from tests.utils.continuum_images import apparent_model_and_residual_for_numerics
 
 PS_STORE = "twhya_selfcal_lsrk_5chans.ps.zarr"
+PRIMARY_BEAM_LIMIT = 0.2
 
 # Astroviper truth (reference) images. niter0 and niter100 each have a single
 # double-precision truth; multi_cycle has both a double- and a single-precision
@@ -290,6 +292,7 @@ _CONFIGS = {
         "extra_kwargs": {
             "fft_backend": "scipy",
             "restore": True,
+            "restoration_output": "apparent",
         },
         "compare_variables": [
             "SKY_MODEL",
@@ -300,7 +303,7 @@ _CONFIGS = {
         ],
     },
     # Same numeric parameters as "niter100" except max_cycles=0, which must run
-    # zero deconvolution -- so no MASK/SKY_MODEL/SKY_RESTORED is ever created.
+    # zero deconvolution. The public model is zero and no CLEAN mask is created.
     "max_cycles0": {
         "cycle_control_params": {
             "max_iter": 100,
@@ -348,6 +351,7 @@ _CONFIGS = {
         "extra_kwargs": {
             "fft_backend": "scipy",
             "restore": True,
+            "restoration_output": "apparent",
         },
         "compare_variables": [
             "SKY_MODEL",
@@ -618,12 +622,22 @@ def _check_image_statistics(imaging_dict, img_av_xds, expect_mask):
     assert bool(residual_stats.attrs["mask_present"]) is True
     if expect_mask:
         assert residual_stats.attrs["mask_source"] == "MASK"
+        mask = img_av_xds["MASK"]
     else:
-        assert residual_stats.attrs["mask_source"] == "PRIMARY_BEAM > 0.2"
+        assert (
+            residual_stats.attrs["mask_source"]
+            == f"PRIMARY_BEAM > {PRIMARY_BEAM_LIMIT}"
+        )
+        mask = img_av_xds["PRIMARY_BEAM"] > PRIMARY_BEAM_LIMIT
+    mask = mask.transpose("time", "frequency", "polarization", "l", "m").values
+    valid = ~np.isnan(residual)
+    # The published flat-sky residual can already exclude all pixels the PB
+    # fallback masks, so equality between the masked and unmasked counts is valid.
+    np.testing.assert_array_equal(residual_stats["n_pixels"], valid.sum(axis=(-2, -1)))
+    np.testing.assert_array_equal(
+        residual_stats["n_pixels_masked"], (valid & mask).sum(axis=(-2, -1))
+    )
     assert np.isfinite(residual_stats["peak_masked"].values).all()
-    assert (
-        residual_stats["n_pixels_masked"].values < residual_stats["n_pixels"].values
-    ).all()
     assert "T_image_statistics" in imaging_dict["timing_node_tasks"].columns
 
 
@@ -731,7 +745,7 @@ def _check_deep_clean_history(deconvolve_dict):
             )
 
 
-def _check_deep_clean_images(actual, reference, *, tol, polarization=0):
+def _check_deep_clean_images(actual, reference, *, tol, polarization=0, supported=None):
     """Bound restored-image agreement and residual RMS for deep CLEAN.
 
     The reference CLEAN mask defines one common comparison region for the L2
@@ -790,8 +804,11 @@ def _check_deep_clean_images(actual, reference, *, tol, polarization=0):
 
         image = values(actual, "SKY_RESTORED")
         truth = values(reference, "SKY_RESTORED")
-        residual = values(actual, "SKY_RESIDUAL")
-        truth_residual = values(reference, "SKY_RESIDUAL")
+        residual_region = mask
+        if supported is not None:
+            residual_region = mask & supported.isel(**selection).values
+        residual = values(actual, "SKY_RESIDUAL", mask=residual_region)
+        truth_residual = values(reference, "SKY_RESIDUAL", mask=residual_region)
         norm = np.linalg.norm(truth)
         source = truth > DEEP_CLEAN_SOURCE_APERTURE_FRACTION * truth.max()
         flux = truth[source].sum()
@@ -838,6 +855,36 @@ def _compare_to_truth(
     restored peak difference uses ``tol``. Additional observable and invariant
     checks are applied by ``_check_deep_clean_images``.
     """
+    supported = None
+    if any(
+        image.attrs.get("public_image_convention") == "flat_sky"
+        for image in (img_av_xds, truth_xds)
+    ):
+        # The archived references contain apparent-sky values even outside the
+        # beam cutoff. The public cube has no recoverable residual there.
+        supported = truth_xds.PRIMARY_BEAM >= PRIMARY_BEAM_LIMIT
+
+        def comparison_view(image):
+            if image.attrs.get("public_image_convention") == "flat_sky":
+                beam_support = image.PRIMARY_BEAM >= PRIMARY_BEAM_LIMIT
+                for name in ("SKY_MODEL", "SKY_RESIDUAL"):
+                    if name not in image:
+                        continue
+                    data = image[name].values
+                    assert np.isfinite(data[beam_support.values]).all(), name
+                    outside = data[~beam_support.values]
+                    if name == "SKY_RESIDUAL":
+                        assert np.isnan(outside).all(), name
+                    else:
+                        assert (outside == 0).all(), name
+            view = apparent_model_and_residual_for_numerics(image).copy(deep=False)
+            for name in ("SKY_MODEL", "SKY_RESIDUAL"):
+                if name in view:
+                    view[name] = view[name].where(supported, 0)
+            return view
+
+        img_av_xds = comparison_view(img_av_xds)
+        truth_xds = comparison_view(truth_xds)
     n_freq = img_av_xds.sizes["frequency"]
     n_pol = img_av_xds.sizes["polarization"]
     pol_labels = [str(p) for p in np.atleast_1d(img_av_xds.polarization.values)]
@@ -948,7 +995,11 @@ def _compare_to_truth(
     # Final pass: assertions only (all plots have already been generated).
     if deep_clean:
         _check_deep_clean_images(
-            img_av_xds, truth_xds, tol=tol, polarization=polarization
+            img_av_xds,
+            truth_xds,
+            tol=tol,
+            polarization=polarization,
+            supported=supported,
         )
     for i_f, channel_diffs in enumerate(per_channel_diffs):
         for var, rel_diff in channel_diffs.items():
@@ -1287,7 +1338,7 @@ def test_single_field_imaging_max_cycles0(plot_saver, processing_function_thread
     Regression test: max_cycles=0 used to still run one full deconvolution
     regardless of the setting. Per CASA's own documented ``max_cycles`` contract,
     0 means only the initial residual is computed -- no model update
-    iterations, no model, no mask.
+    iterations and no mask. The required public SKY_MODEL is identically zero.
     """
     _ensure_ps_store()
 
@@ -1306,8 +1357,11 @@ def test_single_field_imaging_max_cycles0(plot_saver, processing_function_thread
     print_imaging_dict(imaging_dict["deconvolution"])
 
     _check_image_statistics(imaging_dict, img_av_xds, expect_mask=False)
-    assert "SKY_MODEL" not in img_av_xds.data_vars
-    assert "model" not in img_av_xds.attrs.get("data_groups", {})
+    assert img_av_xds.attrs["data_groups"]["model"]["sky"] == "SKY_MODEL"
+    np.testing.assert_array_equal(img_av_xds.SKY_MODEL.values, 0.0)
+    assert "MASK" not in img_av_xds
+    assert "SKY_RESTORED" not in img_av_xds
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in img_av_xds
 
     deconv = imaging_dict["deconvolution"]
     n_planes = (
@@ -1722,6 +1776,14 @@ def test_restoring_beam_restores_point_sources_to_the_common_beam(common_beam_cu
     # beam of another channel
     assert np.isnan(area_ratio[COMMON_BEAM_FLAGGED_CHANNEL])
     assert np.nanmax(area_ratio) > 1
+    # The target beam is metadata on the flagged channel, not a new measurement.
+    empty = image.isel(frequency=COMMON_BEAM_FLAGGED_CHANNEL)
+    empty_without_target = common_beam_cube["none_image"].isel(
+        frequency=COMMON_BEAM_FLAGGED_CHANNEL
+    )
+    np.testing.assert_array_equal(empty.SKY_MODEL.values, 0.0)
+    for name in ("SKY_RESIDUAL", "SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
+        np.testing.assert_array_equal(empty[name], empty_without_target[name])
     cell = abs(COMMON_BEAM_CELL_SIZE[0])
     beam = [target[0] / cell, target[1] / cell, target[2]]
     for channel in range(image.sizes["frequency"]):
@@ -1729,7 +1791,7 @@ def test_restoring_beam_restores_point_sources_to_the_common_beam(common_beam_cu
             continue
         plane = {"time": 0, "frequency": channel, "polarization": 0}
         primary_beam = image.PRIMARY_BEAM.isel(plane).values
-        for name in ("SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"):
+        for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
             restored = image[name].isel(plane).values
             for pixel, flux in COMMON_BEAM_SOURCES:
                 peak = flux * (primary_beam[pixel] if name == "SKY_RESTORED" else 1.0)
@@ -1754,8 +1816,9 @@ def test_restoring_beam_casa_image_has_one_restoring_beam(common_beam_cube, tmp_
     CASA image with one restoring beam, the target."""
     arcae = pytest.importorskip("arcae")
     restored = common_beam_cube["image"].xr_img.sel(data_group_name="restored")
-    restored.xr_img.delete_data_variables(["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"])
-    (path,) = write_image(restored, str(tmp_path / "restored.im"), out_format="casa")
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in restored
+    paths = write_image(restored, str(tmp_path / "restored.im"), out_format="casa")
+    (path,) = (path for path in paths if path.endswith(".restored.sky"))
     with arcae.table(path) as table:
         imageinfo = table.getkeywords()["imageinfo"]
     assert "perplanebeams" not in imageinfo
@@ -1785,7 +1848,7 @@ def test_restoring_beam_fits_files_carry_the_target_as_their_beam(common_beam_cu
     from xradio.image import open_image
 
     target = common_beam_cube["target"]
-    for name in ("SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"):
+    for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
         path = os.path.join(common_beam_cube["fits_store"], f"{name}.fits")
         with fits.open(path) as hdulist:
             assert len(hdulist) == 1, name
@@ -1843,7 +1906,7 @@ def test_without_a_restoring_beam_the_casa_image_has_a_beam_per_plane(
     from xradio.image import open_image
 
     restored = common_beam_cube["none_image"].xr_img.sel(data_group_name="restored")
-    restored.xr_img.delete_data_variables(["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"])
+    assert "SKY_PRIMARY_BEAM_CORRECTED_RESTORED" not in restored
     (path,) = write_image(restored, str(tmp_path / "restored.im"), out_format="casa")
     with arcae.table(path) as table:
         imageinfo = table.getkeywords()["imageinfo"]
@@ -1866,35 +1929,26 @@ def test_without_a_restoring_beam_the_casa_image_has_a_beam_per_plane(
 def test_without_a_restoring_beam_the_restored_fits_file_has_a_beam_per_plane(
     common_beam_cube,
 ):
-    """The restored FITS file of the cube restored without a restoring beam
-    carries the restored beams in its BEAMS table, the flagged channel's
-    filled, and no header beam; XRADIO reads them. The primary beam corrected
-    file has no beam."""
+    """Both restored FITS files carry the per-plane beams, including the
+    fallback beam of the flagged channel. XRADIO reads both tables."""
     from astropy.io import fits
     from xradio.image import open_image
 
     expected = _beams_restored_without_a_target(common_beam_cube["psf_beams"])
-    path = os.path.join(common_beam_cube["none_fits_store"], "SKY_RESTORED.fits")
-    with fits.open(path) as hdulist:
-        assert hdulist[0].header["CASAMBM"]
-        assert "BMAJ" not in hdulist[0].header
-        rows = hdulist["BEAMS"].data
-        assert [rows.columns[name].format for name in ("BMAJ", "BMIN", "BPA")] == [
-            "E"
-        ] * 3
-        table = np.stack([rows[name] for name in ("BMAJ", "BMIN", "BPA")], -1)
-    np.testing.assert_array_equal(
-        table.reshape(expected[0].shape), expected[0].astype(np.float32)
-    )
-    beams = open_image({"sky_restored": path}).BEAM_FIT_PARAMS_SKY_RESTORED.values
-    np.testing.assert_allclose(beams, expected, rtol=np.finfo(np.float32).eps)
-    path = os.path.join(
-        common_beam_cube["none_fits_store"], "SKY_RESTORED_PRIMARY_BEAM_CORRECTED.fits"
-    )
-    with fits.open(path) as hdulist:
-        assert len(hdulist) == 1
-        assert "CASAMBM" not in hdulist[0].header
-        assert "BMAJ" not in hdulist[0].header
+    columns = ("BMAJ", "BMIN", "BPA")
+    for name in ("SKY_RESTORED", "SKY_PRIMARY_BEAM_CORRECTED_RESTORED"):
+        path = os.path.join(common_beam_cube["none_fits_store"], f"{name}.fits")
+        with fits.open(path) as hdul:
+            assert hdul[0].header["CASAMBM"]
+            assert "BMAJ" not in hdul[0].header
+            rows = hdul["BEAMS"].data
+            assert [rows.columns[column].format for column in columns] == ["E"] * 3
+            table = np.stack([rows[column] for column in columns], -1)
+        np.testing.assert_array_equal(
+            table.reshape(expected[0].shape), expected[0].astype(np.float32)
+        )
+        beams = open_image({name.lower(): path})[f"BEAM_FIT_PARAMS_{name}"].values
+        np.testing.assert_allclose(beams, expected, rtol=np.finfo(np.float32).eps)
 
 
 def _regenerate_truth_images():

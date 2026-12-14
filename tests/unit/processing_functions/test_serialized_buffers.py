@@ -340,7 +340,7 @@ def test_process_workflows_match_after_forced_spilling(tmp_path, mode):
                     processing_function_threads=1,
                     weight_memory_mode="in_memory",
                     visibility_memory_mode="in_memory",
-                    wideband_primary_beam_memory_mode="in_memory",
+                    wideband_primary_beam_memory_mode="recompute",
                 )
                 image = load_image(output)
                 arrays = {
@@ -348,6 +348,25 @@ def test_process_workflows_match_after_forced_spilling(tmp_path, mode):
                     for name in ("SKY_MODEL", "SKY_RESIDUAL", "POINT_SPREAD_FUNCTION")
                 }
                 assert np.max(np.abs(arrays["SKY_MODEL"])) > 0
+                # The finalized residual is blanked outside the primary-beam
+                # cutoff, using the Taylor-zero beam for MFS or MVC's common beam.
+                beam = (
+                    image.PRIMARY_BEAM.isel(frequency_polynomial=0, drop=True)
+                    if mode == "mfs"
+                    else image.COMMON_PRIMARY_BEAM.isel(frequency=0, drop=True)
+                )
+                supported = (
+                    (
+                        np.isfinite(beam)
+                        & (beam > 0)
+                        & (beam >= image.attrs["primary_beam_limit"])
+                    )
+                    .broadcast_like(image.SKY_RESIDUAL)
+                    .values
+                )
+                residual = arrays["SKY_RESIDUAL"]
+                assert np.isfinite(residual[supported]).all()
+                np.testing.assert_array_equal(np.isnan(residual), ~supported)
             counts = client.run(_spill_counts)
             if spill:
                 assert sum(v[0] for v in counts.values()) > 0, (
@@ -357,12 +376,21 @@ def test_process_workflows_match_after_forced_spilling(tmp_path, mode):
                     assert sum(v[1] for v in counts.values()) > 0, (
                         "No restored array was unaligned"
                     )
-            assert all(np.isfinite(array).all() for array in arrays.values())
+            assert all(
+                np.isfinite(array).all()
+                for name, array in arrays.items()
+                if name != "SKY_RESIDUAL"
+            )
             products.append(arrays)
     assert products[0].keys() == products[1].keys()
     for name in products[0]:
         np.testing.assert_allclose(
-            products[1][name], products[0][name], rtol=1e-12, atol=1e-12, err_msg=name
+            products[1][name],
+            products[0][name],
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+            err_msg=name,
         )
 
 
