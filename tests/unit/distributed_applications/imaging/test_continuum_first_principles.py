@@ -10,13 +10,13 @@ Shared helpers come first, followed by eight documented experiments:
 7. Extended Gaussian sources, including the thermal-noise sweep.
 8. Mixed point/Gaussian field, including the thermal-noise sweep.
 
-Every experiment covers MFS and both MVC approximations and explicitly checks
-apparent and flat sky. Intrinsic and apparent source spectra coincide at the
-phase centre, so both products there have the same analytical source truth.
-MFS apparent truth includes the chromatic primary beam, whereas MVC apparent
-truth uses its frequency-independent common beam. Polynomial-fit expectations
-separate finite-basis errors from imaging errors. Resolve products by data-group
-role, and retain failures while restoring conventions evolve.
+Every experiment covers MFS and both MVC approximations and checks flat noise
+(apparent sky) and flat sky. The two coincide at the phase centre. MFS flat
+noise fits the beam-attenuated spectrum directly; MVC flat noise multiplies
+the intrinsic and chromatic beam polynomials, then truncates to the image order.
+The common beam used internally in MVC is not the flat-noise beam. Independent
+polynomial fits separate finite-basis errors from imaging errors. Resolve the
+two products by their public data groups and keep scientific failures visible.
 
 Generated simulation directories are removed when their shared fixtures finish.
 Per-test images and masks are removed at teardown, including after failures.
@@ -51,6 +51,13 @@ ALMA_FIELD_IMAGE_SIZE = (512, 512)
 
 ALMA_OFF_AXIS_RADII_ARCSEC = tuple(range(0, 49, 6))
 VISIBILITY_NOISE_RMS_JY = (0.0, 0.01, 0.1, 0.3, 1.0)
+RESTORED_PRODUCTS = {
+    "flat_noise": ("restored", "SKY_RESTORED"),
+    "flat_sky": (
+        "primary_beam_corrected_restored",
+        "SKY_PRIMARY_BEAM_CORRECTED_RESTORED",
+    ),
+}
 
 
 # -----------------------------------------------------------------------------
@@ -281,7 +288,6 @@ def _image_alma_point_source(
     continuum_configuration,
     n_taylor_terms=2,
     image_size=ALMA_CENTRE_IMAGE_SIZE,
-    restoration_output="apparent",
     primary_beam_limit=0.2,
 ):
     """Reconstruct a point, Gaussian or mixed sky using its known source mask."""
@@ -337,10 +343,8 @@ def _image_alma_point_source(
                 "fft_padding": 1.2,
                 "n_taylor_terms": n_taylor_terms,
                 "reference_frequency": 100e9,
-                "primary_beam_model": "airy",
-                "list_dish_diameters": [case["beam"]["dish_diameter"]],
-                "list_blockage_diameters": [case["beam"]["blockage_diameter"]],
             },
+            primary_beam_params={"beam_model": case["beam"]},
             imaging_weights_params={"weighting": "natural"},
             cycle_control_params={
                 "max_iter": 10000 if extended else 1000,
@@ -360,13 +364,34 @@ def _image_alma_point_source(
             fft_backend="scipy",
             n_mapping_parallelism={"frequency": 2},
             restore=True,
-            restoration_output=restoration_output,
+            restoration_output="both",
             primary_beam_limit=primary_beam_limit,
             overwrite=True,
             **continuum_configuration,
         )
     image = load_image(str(output))
+    for convention in RESTORED_PRODUCTS:
+        restored = _restored_image(image, convention)
+        np.testing.assert_array_equal(
+            restored.frequency_polynomial.values, np.arange(n_taylor_terms)
+        )
     return image, source_pixel
+
+
+def _restored_group(image, convention):
+    """Resolve one of the two registered groups when both restores were requested."""
+    group_name, product_name = RESTORED_PRODUCTS[convention]
+    group = image.attrs["data_groups"][group_name]
+    assert group["sky"] == product_name
+    return group
+
+
+def _restored_image(image, convention):
+    """Verify the public convention before measuring the restored coefficients."""
+    restored = image[_restored_group(image, convention)["sky"]]
+    assert restored.attrs["sky_convention"] == convention
+    assert restored.dims == ("time", "frequency_polynomial", "polarization", "l", "m")
+    return restored
 
 
 # -----------------------------------------------------------------------------
@@ -443,23 +468,44 @@ def _catalogue_source_profile(image, source):
     return profile
 
 
-def _expected_source_coefficients(case, configuration, nterms, beam_limit=0.1):
-    """Independent equal-channel polynomial fits for both restored conventions."""
-    design = np.vander((case["frequencies"] - 100e9) / 100e9, nterms, increasing=True)
-    beam = _analytic_alma_beam(case)
+def _expected_sky_coefficients(design, intrinsic, beam, configuration):
+    """Fit analytic channel data with equal weights, independently of the imager."""
+    n_channel, nterms = design.shape
+
+    def fit(spectrum):
+        return np.linalg.lstsq(design, spectrum.reshape(n_channel, -1), rcond=None)[
+            0
+        ].reshape(nterms, *spectrum.shape[1:])
+
+    flat_sky = fit(intrinsic)
     if configuration["continuum_mode"] == "mvc":
-        beam = np.mean(np.where(beam > beam_limit, beam, 0.0))
-    return {
-        "sky": np.linalg.lstsq(design, case["spectrum_jy"] * beam, rcond=None)[0],
-        "sky_flat_sky": np.linalg.lstsq(design, case["spectrum_jy"], rcond=None)[0],
-    }
+        # Coefficient q of A(x) I(x) uses only A_p I_(q-p), for p <= q.
+        chromatic_beam = fit(beam)
+        flat_noise = np.stack(
+            [
+                sum(chromatic_beam[p] * flat_sky[q - p] for p in range(q + 1))
+                for q in range(nterms)
+            ]
+        )
+    else:
+        flat_noise = fit(intrinsic * beam)
+    return {"flat_noise": flat_noise, "flat_sky": flat_sky}
+
+
+def _expected_source_coefficients(case, configuration, nterms):
+    """Return the exact model-basis expectations for an unresolved source."""
+    design = np.vander((case["frequencies"] - 100e9) / 100e9, nterms, increasing=True)
+    return _expected_sky_coefficients(
+        design, case["spectrum_jy"], _analytic_alma_beam(case), configuration
+    )
 
 
 def _gaussian_restored_truth(image, case, configuration):
     """Fit analytic channel images and convolve with the fitted restoring beam.
 
     The DFT input is a sampled Gaussian in Jy/pixel, with an Airy beam evaluated
-    at every pixel. MFS fits those attenuated spectra; MVC uses the common beam.
+    at every pixel. MFS fits those attenuated spectra; MVC remultiplies the
+    intrinsic polynomial by the chromatic beam polynomial for flat noise.
     Flat-sky truth is the intrinsic Gaussian. Convolving these coefficient images
     with a unit-peak Gaussian gives the peak expectation in Jy/beam. Total flux
     is conserved by restoration, so its truth comes from the preconvolution sum.
@@ -476,11 +522,8 @@ def _restored_channel_image_truth(image, case, configuration, intrinsic):
     radius = np.hypot(image.l.values[:, None], image.m.values[None, :]) / arcsec
     beam = _analytic_alma_beam({**case, "radius_arcsec": radius[..., None]})
     beam = np.moveaxis(beam, -1, 0)
-    if configuration["continuum_mode"] == "mvc":
-        beam = np.mean(np.where(beam > 0.1, beam, 0.0), axis=0)
     design = np.vander((case["frequencies"] - 100e9) / 100e9, 4, increasing=True)
-    group = image.attrs["data_groups"]["restored"]
-    fit = image[group["beam_fit_params_sky"]]
+    fit = image[_restored_group(image, "flat_sky")["beam_fit_params_sky"]]
     fit = fit.isel({dim: 0 for dim in fit.dims if dim != "beam_params_label"})
     major, minor, pa = (
         float(fit.sel(beam_params_label=key)) for key in ("major", "minor", "pa")
@@ -495,14 +538,13 @@ def _restored_channel_image_truth(image, case, configuration, intrinsic):
     v = (di * np.cos(pa) + dj * np.sin(pa)) * cell
     kernel = np.exp(-4 * np.log(2) * ((u / major) ** 2 + (v / minor) ** 2))
     truth = {}
-    for role, spectrum in (("sky", intrinsic * beam), ("sky_flat_sky", intrinsic)):
-        coefficients = np.linalg.lstsq(
-            design, spectrum.reshape(len(case["frequencies"]), -1), rcond=None
-        )[0].reshape(4, image.sizes["l"], image.sizes["m"])
+    for convention, coefficients in _expected_sky_coefficients(
+        design, intrinsic, beam, configuration
+    ).items():
         restored = np.stack(
             [fftconvolve(plane, kernel, mode="same") for plane in coefficients]
         )
-        truth[role] = (restored, coefficients.sum(axis=(1, 2)))
+        truth[convention] = (restored, coefficients.sum(axis=(1, 2)))
     return truth
 
 
@@ -513,19 +555,18 @@ def _restored_channel_image_truth(image, case, configuration, intrinsic):
 # uncertainty bounds from visibility weights and primary-beam amplification.
 
 
-def _restored_peak_and_integrated_flux(image, sky_role="sky"):
+def _restored_peak_and_integrated_flux(image, convention):
     """Measure peak (Jy/beam) and integrated flux (Jy) of Taylor term zero.
 
     A Gaussian restoring beam has solid angle pi * major * minor / (4 ln 2).
     Divide the pixel sum in Jy/beam by its area in pixels to obtain Jy.
     Both restored sky and beam are selected via the registered restored group.
     """
-    restored_group = image.attrs["data_groups"]["restored"]
-    restored = image[restored_group[sky_role]].isel(
-        time=0, polarization=0, taylor_term=0
+    restored = _restored_image(image, convention).isel(
+        time=0, polarization=0, frequency_polynomial=0
     )
     assert restored.dims == ("l", "m")
-    beam = image[restored_group["beam_fit_params_sky"]]
+    beam = image[_restored_group(image, convention)["beam_fit_params_sky"]]
     beam = beam.isel({dim: 0 for dim in beam.dims if dim != "beam_params_label"})
     assert beam.attrs["units"] == "rad"
     major = float(beam.sel(beam_params_label="major"))
@@ -564,7 +605,7 @@ def _source_aperture(image, pixel, radius_arcsec=12.0):
     flux. This permits per-source integrated flux checks without summing unrelated
     sources. The test separately verifies negligible Gaussian neighbour leakage.
     """
-    group = image.attrs["data_groups"]["restored"]
+    group = _restored_group(image, "flat_sky")
     beam = image[group["beam_fit_params_sky"]]
     beam = beam.isel({dim: 0 for dim in beam.dims if dim != "beam_params_label"})
     major, minor, pa = (
@@ -593,7 +634,7 @@ def _thermal_image_noise(image, case, configuration):
     covariance = np.zeros((4, 4))
     if case["noise_sigma_jy"] > 0:
         ps = load_processing_set(case["store"])
-        data = ps[next(iter(ps))].ds
+        data = ps[next(iter(ps))].dataset
         group = data.attrs["data_groups"]["base"]
         weights = data[group["weight"]].where(~data[group["flag"]], 0.0)
         np.testing.assert_allclose(
@@ -610,11 +651,14 @@ def _thermal_image_noise(image, case, configuration):
     )
     # These bounds are used only inside source apertures, away from beam nulls.
     minimum_beam = np.maximum(beam.min(axis=-1), np.finfo(float).tiny)
-    apparent = np.ones_like(minimum_beam)
+    flat_noise = np.ones_like(minimum_beam)
     if configuration["continuum_mode"] == "mvc":
-        common = np.mean(np.where(beam > 0.1, beam, 0.0), axis=-1)
-        apparent = np.maximum(1.0, common / minimum_beam)
-    return covariance, {"sky": apparent, "sky_flat_sky": 1 / minimum_beam}
+        # MVC's zeroth apparent coefficient gets the fitted zeroth beam factor
+        # after undoing attenuation. Keep the same conservative noise bound.
+        design = np.vander((case["frequencies"] - 100e9) / 100e9, 4, increasing=True)
+        beam_zero = beam @ np.linalg.pinv(design)[0]
+        flat_noise = np.maximum(1.0, np.abs(beam_zero) / minimum_beam)
+    return covariance, {"flat_noise": flat_noise, "flat_sky": 1 / minimum_beam}
 
 
 def _spectral_index_sigma(coefficients, covariance):
@@ -656,10 +700,8 @@ def test_alma_centre_point_source_flux_recovery(
 ):
     """Check apparent/flat-sky peak and total flux over four decades."""
     case = alma_centre_source
-    image, centre = _image_alma_point_source(
-        tmp_path, case, continuum_configuration, restoration_output="both"
-    )
-    for role in ("sky", "sky_flat_sky"):
+    image, centre = _image_alma_point_source(tmp_path, case, continuum_configuration)
+    for role in RESTORED_PRODUCTS:
         peak, integrated, restored = _restored_peak_and_integrated_flux(image, role)
         assert (
             np.unravel_index(np.nanargmax(restored.values), restored.shape) == centre
@@ -710,15 +752,13 @@ def test_alma_centre_point_source_spectral_index_sweep(
         case,
         continuum_configuration,
         n_taylor_terms=4,
-        restoration_output="both",
     )
     x_frequency = (case["frequencies"] - 100e9) / 100e9
     design = np.vander(x_frequency, 4, increasing=True)
     expected_coefficients = np.linalg.lstsq(design, case["spectrum_jy"], rcond=None)[0]
-    group = image.attrs["data_groups"]["restored"]
-    for role in ("sky", "sky_flat_sky"):
+    for role in RESTORED_PRODUCTS:
         coefficients = (
-            image[group[role]]
+            _restored_image(image, role)
             .isel(time=0, polarization=0, l=centre[0], m=centre[1])
             .values
         )
@@ -786,17 +826,15 @@ def test_alma_point_source_taylor_terms(
         case,
         continuum_configuration,
         n_taylor_terms=case["nterms"],
-        restoration_output="both",
     )
     # (nu/nu0)**p = (1+x)**p: independent exact binomial coefficients.
     expected = np.array(
         [1.0, 2.0, 1.0] if case["nterms"] == 3 else [1.0, 3.0, 3.0, 1.0]
     )
-    group = image.attrs["data_groups"]["restored"]
     failures = []
-    for role in ("sky", "sky_flat_sky"):
+    for role in RESTORED_PRODUCTS:
         measured = (
-            image[group[role]]
+            _restored_image(image, role)
             .isel(time=0, polarization=0, l=pixel[0], m=pixel[1])
             .values
         )
@@ -867,7 +905,7 @@ def test_alma_centre_point_source_noise_sweep(
     """
     case = alma_noisy_centre_source
     ps = load_processing_set(case["store"])
-    visibility = ps[next(iter(ps))].ds
+    visibility = ps[next(iter(ps))].dataset
     group = visibility.attrs["data_groups"]["base"]
     data = (
         visibility[group["correlated_data"]]
@@ -912,7 +950,6 @@ def test_alma_centre_point_source_noise_sweep(
         case,
         continuum_configuration,
         n_taylor_terms=4,
-        restoration_output="both",
         primary_beam_limit=0.1,
     )
     aperture, enclosed_beam_pixels, _ = _source_aperture(image, pixel)
@@ -920,16 +957,15 @@ def test_alma_centre_point_source_noise_sweep(
     channel_beam = _analytic_alma_beam(
         {**case, "radius_arcsec": (radius * 180 * 3600 / np.pi)[..., None]}
     )
-    flat_noise_amplification = 1 / np.min(channel_beam[aperture])
-    restored = image.attrs["data_groups"]["restored"]
+    flat_sky_amplification = 1 / np.min(channel_beam[aperture])
     failures = []
-    for role in ("sky", "sky_flat_sky"):
-        planes = image[restored[role]].isel(time=0, polarization=0).values
+    for role in RESTORED_PRODUCTS:
+        planes = _restored_image(image, role).isel(time=0, polarization=0).values
         coefficients = planes[:, pixel[0], pixel[1]]
         peak = coefficients[0]
         total = np.nansum(planes[0][aperture]) / enclosed_beam_pixels
         alpha = coefficients[1] / coefficients[0]
-        amplification = flat_noise_amplification if role == "sky_flat_sky" else 1.0
+        amplification = flat_sky_amplification if role == "flat_sky" else 1.0
         total_sigma_bound = (
             flux_sigma * aperture.sum() / enclosed_beam_pixels * amplification
         )
@@ -964,8 +1000,8 @@ def test_alma_centre_point_source_noise_sweep(
 # 5. Off-axis point source: primary-beam sweep
 # -----------------------------------------------------------------------------
 # Flat, noiseless 1 Jy source at offsets 0 to 48 arcsec. Check peak/total flux,
-# alpha and beam-support blanking in both skies. Four Taylor terms; distinguish
-# MFS chromatic attenuation from MVC common-beam apparent emission.
+# alpha and beam-support blanking in both skies. Four Taylor terms; both
+# methods' flat-noise spectra include chromatic primary-beam attenuation.
 
 
 @pytest.fixture(
@@ -991,10 +1027,9 @@ def test_alma_flat_spectrum_off_axis_sweep(
 ):
     """Check peak, total flux and spectral index for apparent and flat sky.
 
-    MFS represents the chromatically attenuated apparent spectrum. MVC's native
-    apparent product uses a frequency-independent common beam. Its expected
-    apparent slope therefore differs from the physical beam-attenuated slope.
-    These are live analytical-truth checks, not expected failures or skips.
+    Flat sky has the intrinsic slope of zero. Flat noise has a chromatic slope:
+    MFS fits the attenuated spectrum directly, and MVC applies the fitted
+    chromatic beam to the intrinsic Taylor coefficients for restoration.
     """
     case = alma_off_axis_source
     beam_limit = 0.1
@@ -1004,33 +1039,14 @@ def test_alma_flat_spectrum_off_axis_sweep(
         continuum_configuration,
         n_taylor_terms=4,
         image_size=ALMA_FIELD_IMAGE_SIZE,
-        restoration_output="both",
         primary_beam_limit=beam_limit,
     )
-    channel_beam = _analytic_alma_beam(case)
-    design = np.vander((case["frequencies"] - 100e9) / 100e9, 4, increasing=True)
-    if continuum_configuration["continuum_mode"] == "mfs":
-        apparent_coefficients = np.linalg.lstsq(
-            design, case["spectrum_jy"] * channel_beam, rcond=None
-        )[0]
-    else:
-        # The common beam clips each channel before averaging, retaining all
-        # channel weights in the denominator. This simulation has equal weights.
-        common_beam = np.mean(np.where(channel_beam > beam_limit, channel_beam, 0.0))
-        apparent_coefficients = np.linalg.lstsq(
-            design, case["spectrum_jy"] * common_beam, rcond=None
-        )[0]
-    intrinsic_coefficients = np.linalg.lstsq(design, case["spectrum_jy"], rcond=None)[0]
-    expectations = {
-        "apparent": ("sky", apparent_coefficients),
-        "flat_sky": ("sky_flat_sky", intrinsic_coefficients),
-    }
+    expectations = _expected_source_coefficients(case, continuum_configuration, 4)
     failures = []
-    group = image.attrs["data_groups"]["restored"]
-    for convention, (role, expected) in expectations.items():
-        peak, total, plane = _restored_peak_and_integrated_flux(image, sky_role=role)
+    for convention, expected in expectations.items():
+        peak, total, plane = _restored_peak_and_integrated_flux(image, convention)
         coefficients = (
-            image[group[role]]
+            _restored_image(image, convention)
             .isel(time=0, polarization=0, l=pixel[0], m=pixel[1])
             .values
         )
@@ -1050,7 +1066,7 @@ def test_alma_flat_spectrum_off_axis_sweep(
             failures.append(
                 f"{convention} peak is not at the simulated source pixel {pixel}"
             )
-    flat = image[group["sky_flat_sky"]]
+    flat = _restored_image(image, "flat_sky")
     if not np.isnan(flat.isel(time=0, polarization=0, l=0, m=0)).all():
         failures.append(
             "flat-sky correction does not blank the corner outside beam support"
@@ -1092,9 +1108,9 @@ def test_alma_multiple_point_sources(
 ):
     """Recover each source's peak, aperture-integrated flux and spectral index.
 
-    Both sky conventions use independent channel-spectrum fits as truth. MFS
-    includes the chromatic beam; MVC includes its frequency-independent common
-    beam. Flat sky always uses the intrinsic spectrum. Noninteger power laws
+    Both sky conventions use independent channel-spectrum fits as truth. Flat
+    noise includes the chromatic beam; flat sky uses the intrinsic spectrum.
+    Noninteger power laws
     also have a small, explicitly modelled polynomial approximation error.
     """
     case = alma_multiple_sources
@@ -1104,10 +1120,8 @@ def test_alma_multiple_point_sources(
         continuum_configuration,
         n_taylor_terms=4,
         image_size=ALMA_FIELD_IMAGE_SIZE,
-        restoration_output="both",
         primary_beam_limit=0.1,
     )
-    group = image.attrs["data_groups"]["restored"]
     truths = []
     for source in case["sources"]:
         east, north = source["offset_arcsec"]
@@ -1131,10 +1145,12 @@ def test_alma_multiple_point_sources(
         zip(truths, apertures, strict=True)
     ):
         for role, coefficients in expected.items():
-            plane = image[group[role]].isel(time=0, polarization=0)
+            plane = _restored_image(image, role).isel(time=0, polarization=0)
             measured = plane.isel(l=pixel[0], m=pixel[1]).values
             peak = measured[0]
-            total = np.nansum(plane.isel(taylor_term=0).values[aperture]) / area
+            total = (
+                np.nansum(plane.isel(frequency_polynomial=0).values[aperture]) / area
+            )
             alpha = measured[1] / peak
             leakage = sum(
                 other_expected[role][0] * other_gaussian[aperture].sum() / area
@@ -1215,7 +1231,6 @@ def test_alma_extended_gaussian_source(
         continuum_configuration,
         n_taylor_terms=4,
         image_size=ALMA_FIELD_IMAGE_SIZE,
-        restoration_output="both",
         primary_beam_limit=0.1,
     )
     truth = _gaussian_restored_truth(image, case, continuum_configuration)
@@ -1223,11 +1238,10 @@ def test_alma_extended_gaussian_source(
         image, case, continuum_configuration
     )
     record_property("visibility_rms_jy", case["noise_sigma_jy"])
-    group = image.attrs["data_groups"]["restored"]
     failures = []
     for role, (expected, expected_totals) in truth.items():
         peak, total, _ = _restored_peak_and_integrated_flux(image, role)
-        planes = image[group[role]].isel(time=0, polarization=0).values
+        planes = _restored_image(image, role).isel(time=0, polarization=0).values
         pixel = np.unravel_index(np.argmax(expected[0]), expected[0].shape)
         alpha = planes[1][pixel] / planes[0][pixel]
         integrated_alpha = np.nansum(planes[1]) / np.nansum(planes[0])
@@ -1373,10 +1387,8 @@ def test_alma_mixed_point_and_gaussian_sources(
         continuum_configuration,
         n_taylor_terms=4,
         image_size=ALMA_FIELD_IMAGE_SIZE,
-        restoration_output="both",
         primary_beam_limit=0.1,
     )
-    group = image.attrs["data_groups"]["restored"]
     covariance, amplification = _thermal_image_noise(
         image, case, continuum_configuration
     )
@@ -1393,7 +1405,7 @@ def test_alma_mixed_point_and_gaussian_sources(
                 image, case, continuum_configuration, intrinsic
             )
         )
-    fit = image[group["beam_fit_params_sky"]]
+    fit = image[_restored_group(image, "flat_sky")["beam_fit_params_sky"]]
     fit = fit.isel({dim: 0 for dim in fit.dims if dim != "beam_params_label"})
     cell_area = abs(float((image.l[1] - image.l[0]) * (image.m[1] - image.m[0])))
     beam_area_pixels = (
@@ -1411,8 +1423,8 @@ def test_alma_mixed_point_and_gaussian_sources(
                 f"tolerance={tolerance:.3g}"
             )
 
-    for role in ("sky", "sky_flat_sky"):
-        planes = image[group[role]].isel(time=0, polarization=0).values
+    for role in RESTORED_PRODUCTS:
+        planes = _restored_image(image, role).isel(time=0, polarization=0).values
         field_coefficients = np.zeros(4)
         field_noise_scale = 0.0
         for index, source in enumerate(case["sources"]):
