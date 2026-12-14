@@ -103,7 +103,7 @@ def test_application_schemas_allow_the_deconvolvers_of_their_imaging_kind(
         f"astroviper.distributed_applications.imaging.{application}"
     )
     schema = json.loads(
-        pathlib.Path(module.__file__).with_name(f"{application}.param.json").read_text()
+        pathlib.Path(module._PARAM_CONFIG_DIR, f"{application}.param.json").read_text()
     )
     assert schema[application]["deconvolver"]["allowed"] == [
         name

@@ -331,16 +331,16 @@ def test_the_callers_mapping_is_not_changed(tmp_path, mode):
 
 #: The distributed applications' schemas and the function each one describes.
 SCHEMAS = {
-    "distributed_applications/imaging/image_cube_single_field.param.json": (
+    "distributed_applications/imaging/parameter_json/image_cube_single_field.param.json": (
         "image_cube_single_field"
     ),
-    "distributed_applications/imaging/image_continuum_single_field.param.json": (
+    "distributed_applications/imaging/parameter_json/image_continuum_single_field.param.json": (
         "image_continuum_single_field"
     ),
-    "distributed_applications/imaging/point_spread_function_cube_single_field.param.json": (
+    "distributed_applications/imaging/parameter_json/point_spread_function_cube_single_field.param.json": (
         "point_spread_function_cube_single_field"
     ),
-    "distributed_applications/imaging/image_cube_single_field_delphi.param.json": (
+    "distributed_applications/imaging/parameter_json/image_cube_single_field_delphi.param.json": (
         "image_cube_single_field_delphi"
     ),
     "distributed_applications/simulation/simulate_processing_set.param.json": (

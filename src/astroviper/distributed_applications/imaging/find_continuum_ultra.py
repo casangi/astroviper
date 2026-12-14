@@ -42,7 +42,11 @@ if TYPE_CHECKING:
         FirstRoundStatistics,
     )
 
-_PARAM_CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 # The layout of ``timing_distributed_application`` (format_timing_summary and
 # the processing section of the report): the graph and compute times are

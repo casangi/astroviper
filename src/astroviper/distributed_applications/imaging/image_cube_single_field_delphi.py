@@ -30,7 +30,11 @@ from astroviper.processing_functions.imaging.utils.imaging_parameter_heuristics 
 )
 from astroviper.utils.param_docs import shares_param_docs
 
-_PARAM_CONFIG_DIR = os.path.dirname(__file__)
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 PSF_FITTING_METHOD = "astroviper"
 IMAGE_DATA_VARIABLES_KEEP = [

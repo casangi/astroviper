@@ -197,9 +197,9 @@ def test_the_continuum_schema_allows_the_continuum_modes_of_the_imagers():
         "astroviper.distributed_applications.imaging.image_continuum_single_field"
     )
     schema = json.loads(
-        pathlib.Path(module.__file__)
-        .with_name("image_continuum_single_field.param.json")
-        .read_text()
+        pathlib.Path(
+            module._PARAM_CONFIG_DIR, "image_continuum_single_field.param.json"
+        ).read_text()
     )
     assert schema["image_continuum_single_field"]["continuum_mode"]["allowed"] == [
         imager.continuum_mode

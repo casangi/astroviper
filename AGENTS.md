@@ -804,14 +804,20 @@ per-variable nodes.
   keep that bookkeeping when adding stages.
 - **Parameter validation**: the user-facing distributed-graph entry points use
   **toolviper's schema validation** — decorate the function with
-  `@toolviper.utils.parameter.validate(config_dir=...)`. **Rule: the
-  `<module_name>.param.json` schema file lives right next to the module it
-  validates** (not in a central `config/` directory), and the decorator points
-  the validator at the module's own directory, e.g.
-  `validate(config_dir=os.path.dirname(os.path.abspath(__file__)))`. The schema
-  key is the function name. JSON schemas check basic structure, types, and
-  allowed strings; numerical bounds and conditional relationships belong in
-  Python.
+  `@toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)`, which
+  reads `<config_dir>/<module_name>.param.json` (`<module_name>`: the last part
+  of the function's `__module__`); the file holds one block per validated
+  function of the module, keyed by the function name. **Rule: the schema file
+  lives in the package of the module it validates** (not in a central
+  `config/` directory): for the applications at the top of
+  `distributed_applications/imaging/` in its `parameter_json/` folder
+  (`os.path.join(os.path.dirname(os.path.abspath(__file__)), "parameter_json")`),
+  for every other application (`imaging/find_continuum/` included) next to its
+  module (`os.path.dirname(os.path.abspath(__file__))`). A `config_dir` without
+  the file does not fail: toolviper warns and searches the whole package, so
+  `tests/unit/distributed_applications/imaging/test_parameter_json.py` pins the
+  imaging folder. JSON schemas check basic structure, types, and allowed
+  strings; numerical bounds and conditional relationships belong in Python.
   A schema runs only at the distributed application it decorates; the validators
   of `processing_functions/imaging/config_check/` can also run below it (next
   bullet), so an allowed-value list may be in both: change both together.

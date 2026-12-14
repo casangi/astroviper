@@ -5,9 +5,11 @@ import toolviper.utils.parameter
 
 from astroviper.utils.param_docs import shares_param_docs
 
-# The toolviper parameter-check schema lives next to this module (rather than in
-# a central config/ directory) so it is easy to find; point the validator at it.
-_PARAM_CONFIG_DIR = os.path.dirname(__file__)
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 
 @shares_param_docs
