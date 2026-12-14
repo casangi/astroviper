@@ -1,0 +1,316 @@
+"""Shared helpers and options of the kernel-switch tests.
+
+The kernels are selected per call, by a ``kernels`` value; the tests that
+need a fresh interpreter (what a default call imports, Dask clusters) run
+Python in a subprocess, with their values in its arguments.
+
+The suite's options, which ``tests/conftest.py`` registers (so that any run
+of the tests takes them, ``pytest tests/ --help`` included): ``--kernels-isa``
+(the instruction set of the fast entries that the comparisons call),
+``--kernels-build-dir`` and ``--kernels-expect-fast`` (``test_binary_isa.py``).
+Test modules read them from ``OPTIONS`` at their import.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_IMAGING = "astroviper.processing_functions.imaging"
+
+#: The checkout these tests belong to, where ``run_python`` starts its
+#: interpreter: ``-c`` and ``-m`` put the working directory first on the path,
+#: and the scripts import this checkout's ``tests`` package, whichever
+#: directory pytest was started in (another package's checkout, in the
+#: ecosystem's integration run, has a ``tests`` package of its own).
+_CHECKOUT = Path(__file__).resolve().parents[3]
+
+#: The suite's options as the session gives them (``pytest_configure``); these
+#: are their defaults.
+OPTIONS = {"isa": "best", "build_dir": None, "expect_fast": False}
+
+
+def pytest_configure(config):
+    OPTIONS.update(
+        isa=config.getoption("kernels_isa"),
+        build_dir=config.getoption("kernels_build_dir"),
+        expect_fast=config.getoption("kernels_expect_fast"),
+    )
+
+
+def patch_device(monkeypatch, device, name, value):
+    """Patch ``device.<name>`` on the shared Device instance and leave nothing
+    on it afterwards: ``monkeypatch.setattr``'s undo would set the class's
+    bound method back as an instance attribute, which shadows every later
+    class-level patch of ``Device`` (another test file's ``type(device)``);
+    the instance dict's key is deleted instead."""
+    monkeypatch.setitem(vars(device), name, value)
+
+
+#: kernel -> (shim, its extension module, switched entries)
+SHIMS = {
+    "dft": (
+        f"{_IMAGING}.gridders.direct_fourier_transform_cpp",
+        "_direct_fourier_transform_ext",
+        ("dft_predict",),
+    ),
+    "hogbom": (
+        f"{_IMAGING}.deconvolvers.hogbom",
+        "_hogbom_ext",
+        ("clean_cube", "clean_cube_many_threads"),
+    ),
+    "asp": (
+        f"{_IMAGING}.deconvolvers.aspclean",
+        "_aspclean_ext",
+        ("clean", "clean_cube"),
+    ),
+    "grid": (
+        f"{_IMAGING}.gridders.anti_alias_grid_cpp",
+        "_anti_alias_grid_ext",
+        ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
+    ),
+    "weights": (
+        f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp",
+        "_grid_imaging_weights_ext",
+        ("grid_imaging_weights", "degrid_imaging_weights"),
+    ),
+    "dft_image": (
+        f"{_IMAGING}.gridders.direct_fourier_transform_cpp",
+        "_direct_fourier_transform_ext",
+        ("dft_image", "dft_image_uv_sampling"),
+    ),
+}
+
+#: kernel -> (module, switched entries, modules that import the entries by
+#: name): the kernels whose reference entries are Python functions of their
+#: own module (``_switch._PYTHON_REFERENCE``).
+SELF_HOOKED = {
+    "fft": (
+        f"{_IMAGING}.fft_normalize_anti_alias_gridder",
+        ("ifft_uv_to_lm", "fft_lm_to_uv"),
+        (f"{_IMAGING}.feather",),
+    ),
+}
+
+#: Selection that names every kernel and runs the reference everywhere.
+ALL_REF = "dft=ref,hogbom=ref,asp=ref,fft=ref,grid=ref,weights=ref,dft_image=ref"
+
+#: Source of ``tiny_hogbom(kernels=None)``: one small ``hogbom.clean_cube`` call
+#: through the shim, or through the entry that ``resolve`` gives for
+#: ``kernels`` when it is not None (as a call site does), for subprocesses.
+TINY_HOGBOM = """
+def tiny_hogbom(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+
+    clean_cube = hogbom.clean_cube
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        clean_cube = resolve(kernels, "hogbom", "clean_cube")
+    residual = np.zeros((1, 1, 1, 8, 8))
+    residual[..., 4, 4] = 1.0
+    return clean_cube(
+        residual_cube=residual,
+        psf_cube=residual.copy(),
+        model_cube=np.zeros_like(residual),
+        max_iter_per_cycle_updated=np.full((1, 1, 1), 5, np.int32),
+        gain=0.5,
+        threshold_per_cycle=np.zeros((1, 1, 1)),
+    )
+"""
+
+
+#: Source of ``tiny_fft(kernels=None)``: one call of each FFT entry through the
+#: module that defines them (or through ``resolve``, as ``tiny_hogbom``), on an
+#: 8 x 8 plane (below the GPU's default pixel floor).
+TINY_FFT = """
+def tiny_fft(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging import (
+        fft_normalize_anti_alias_gridder as fft,
+    )
+
+    lm_to_uv, uv_to_lm = fft.fft_lm_to_uv, fft.ifft_uv_to_lm
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        lm_to_uv = resolve(kernels, "fft", "fft_lm_to_uv")
+        uv_to_lm = resolve(kernels, "fft", "ifft_uv_to_lm")
+    plane = np.zeros((8, 8))
+    plane[4, 4] = 1.0
+    return uv_to_lm(lm_to_uv(plane))
+"""
+
+
+#: Source of ``tiny_asp(kernels=None)``: one small ``aspclean.clean`` call
+#: through the shim (or through ``resolve``, as ``tiny_hogbom``), on a 32 x 32
+#: plane (below asp=gpu's default floor).
+TINY_ASP = """
+def tiny_asp(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.deconvolvers import aspclean
+
+    clean = aspclean.clean
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        clean = resolve(kernels, "asp", "clean")
+    n = 32
+    y, x = np.mgrid[0:n, 0:n] - n // 2
+    psf = np.exp(-0.5 * (x**2 + y**2) / 2.0)
+    residual = np.roll(psf, (2, -3), (0, 1))
+    return clean(residual, psf, np.zeros_like(residual), max_iter_per_cycle_updated=5)
+"""
+
+
+#: Source of ``tiny_dft(kernels=None)``: one ``dft_predict`` call through the
+#: shim (or through ``resolve``, as ``tiny_hogbom``) of 4 x 4 pixels and two rows
+#: with w != 0 (path B, engine R: dft=gpu's route to the GPU at a floor of 0; its
+#: 32 terms are below its default floor).
+TINY_DFT = """
+def tiny_dft(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders import (
+        direct_fourier_transform_cpp as shim,
+    )
+
+    dft_predict = shim.dft_predict
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_predict = resolve(kernels, "dft", "dft_predict")
+    l = (np.arange(4) - 2) * 1.0e-3
+    vis = np.zeros((1, 2, 1, 1), np.complex128)
+    uvw = np.array([[[10.0, 20.0, 5.0], [-30.0, 15.0, 2.5]]])
+    maps = [np.zeros(1, np.int64)] * 3  # the frequency, time and pol maps
+    dft_predict(np.ones((1, 1, 1, 4, 4)), vis, uvw, np.array([1.0e9]), *maps, l, l)
+    return vis
+"""
+
+
+#: Source of ``tiny_dft_image(kernels=None)``: one ``dft_image`` call through the
+#: shim (or through ``resolve``, as ``tiny_hogbom``) of 4 x 4 pixels and two
+#: samples with w != 0 (dft_image=gpu's route to the GPU at a floor of 0; its 32
+#: terms, kept samples x pixels, are below its default floor).
+TINY_DFT_IMAGE = """
+def tiny_dft_image(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders import (
+        direct_fourier_transform_cpp as shim,
+    )
+
+    dft_image = shim.dft_image
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        dft_image = resolve(kernels, "dft_image", "dft_image")
+    l = (np.arange(4) - 2) * 1.0e-3
+    image = np.zeros((1, 1, 1, 4, 4), np.complex128)
+    vis = np.ones((1, 2, 1, 1), np.complex128)
+    uvw = np.array([[[10.0, 20.0, 5.0], [-30.0, 15.0, 2.5]]])
+    maps = [np.zeros(1, np.int64)] * 3  # the frequency, time and pol maps
+    weight = np.ones((1, 2, 1, 1))
+    dft_image(image, np.zeros((1, 1, 1)), vis, uvw, np.array([1.0e9]), *maps, weight, l, l)
+    return image
+"""
+
+
+#: Source of ``tiny_grid(kernels=None)``: one call of each gridder entry
+#: through the shim (or through ``resolve``, as ``tiny_hogbom``), of one sample
+#: at the centre of a 16 x 16 grid.
+TINY_GRID = """
+def tiny_grid(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.gridders import (
+        anti_alias_grid_cpp as gridder,
+    )
+
+    names = ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid")
+    grid_vis, grid_uv, degrid = (getattr(gridder, name) for name in names)
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        grid_vis, grid_uv, degrid = (resolve(kernels, "grid", n) for n in names)
+    grid = np.zeros((1, 1, 1, 16, 16), np.complex128)
+    normalization = np.zeros((1, 1, 1))
+    vis, weight = np.ones((1, 1, 1, 1), np.complex128), np.ones((1, 1, 1, 1))
+    # uvw, the frequency, its map, and the time and pol maps
+    axes = (np.zeros((1, 1, 3)), np.array([1.0e9]), *[np.zeros(1, np.int64)] * 3)
+    kernel = np.linspace(1.0, 0.0, 400)  # oversampling * (support // 2 + 1)
+    # n_uv, delta_lm, support and oversampling
+    plane = (np.array([16, 16]), np.array([1.0e-3, 1.0e-3]), 7, 100)
+    grid_vis(grid, normalization, vis, *axes, weight, kernel, *plane)
+    grid_uv(grid.copy(), normalization.copy(), *axes, weight, kernel, *plane)
+    degrid(grid, vis, *axes, kernel, *plane)
+    return grid, normalization, vis
+"""
+
+
+#: Source of ``tiny_weights(kernels=None)``: one call of each imaging-weight
+#: entry through the shim (or through ``resolve``, as ``tiny_hogbom``), of one
+#: sample at the centre of a 16 x 16 grid (below weights=gpu's sample floor).
+TINY_WEIGHTS = """
+def tiny_weights(kernels=None):
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.imaging_weighting import (
+        grid_imaging_weights_cpp as shim,
+    )
+
+    names = ("grid_imaging_weights", "degrid_imaging_weights")
+    grid_weights, degrid_weights = (getattr(shim, name) for name in names)
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        grid_weights, degrid_weights = (resolve(kernels, "weights", n) for n in names)
+    grid, sum_weight = np.zeros((1, 1, 16, 16)), np.zeros((1, 1))
+    # uvw, the frequency, its map, and the data weights
+    axes = (np.zeros((1, 1, 3)), np.array([1.0e9]), np.zeros(1, np.int64))
+    weights = np.ones((1, 1, 1, 1))
+    plane = (np.array([16, 16]), np.array([1.0e-3, 1.0e-3]))  # n_uv, delta_lm
+    grid_weights(grid, sum_weight, *axes, weights, *plane)
+    out, briggs = np.zeros((1, 1, 1, 1)), np.array([[[0.5]], [[1.0]]])
+    degrid_weights(out, grid, briggs, *axes, np.zeros(1, np.int64), weights, *plane)
+    return grid, sum_weight, out
+"""
+
+
+@pytest.fixture
+def run_python():
+    """Run a fresh interpreter: ``run_python(*args, check=True, timeout=300, **env)``.
+
+    It runs in the checkout (``_CHECKOUT``), so that its scripts import this
+    checkout's ``tests`` package wherever pytest was started.
+    ``args`` are the interpreter's arguments (``"-c", code`` or ``"-m", ...``).
+    ``env`` is added to the environment (third-party settings, such as a
+    blank ``PYTEST_ADDOPTS``). Returns the standard output; a non-zero exit
+    fails the test with the standard error. With ``check=False`` the
+    ``CompletedProcess`` is returned instead.
+    """
+
+    def run(*args, check=True, timeout=300, **env):
+        environ = {**os.environ, **env}
+        done = subprocess.run(
+            [sys.executable, *args],
+            cwd=_CHECKOUT,
+            env=environ,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if not check:
+            return done
+        if done.returncode != 0:
+            pytest.fail(f"subprocess exited with {done.returncode}:\n{done.stderr}")
+        return done.stdout
+
+    return run

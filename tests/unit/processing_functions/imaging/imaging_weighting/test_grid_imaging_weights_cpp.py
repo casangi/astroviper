@@ -746,7 +746,9 @@ def test_weight_bindings_reject_inconsistent_coordinates_before_writing(
     _assert_weight_binding_rejects_without_writes(kernel, kwargs, message)
 
 
-def _assert_weight_binding_rejects_without_writes(kernel, kwargs, message):
+def _assert_weight_binding_rejects_without_writes(
+    kernel, kwargs, message, error=RuntimeError
+):
     # Retain guard storage beyond every accumulator, including deliberately
     # undersized outputs from the review reproductions.
     guarded = []
@@ -764,7 +766,7 @@ def _assert_weight_binding_rejects_without_writes(kernel, kwargs, message):
         for name, value in kwargs.items()
         if isinstance(value, np.ndarray)
     }
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(error, match=message):
         kernel(**kwargs)
     for name, expected in snapshots.items():
         np.testing.assert_array_equal(kwargs[name], expected, err_msg=name)
@@ -851,6 +853,36 @@ def test_degrid_weights_accepts_valid_unaligned_maps_and_polarization_prefixes(
     kernel(**kwargs)
     np.testing.assert_array_equal(kwargs["imaging_weight"][..., :n_pol_out], 1.0 / 3.0)
     np.testing.assert_array_equal(kwargs["imaging_weight"][..., n_pol_out:], -7.0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("plane", [0, 1])
+def test_degrid_weights_rejects_read_nan_briggs_factors_before_writing(dtype, plane):
+    # Every sample is on the grid with weight 1 and density 2. pol_map [1, 0]
+    # makes channel 1's second output read factor [plane, 1, 0], so a check in
+    # the kernel loop would already have written the elements before it.
+    kernel, kwargs = _binding_validation_case(True, dtype)
+    kwargs["briggs_factors"][plane, 1, 0] = np.nan
+    _assert_weight_binding_rejects_without_writes(
+        kernel, kwargs, "NaN in briggs_factors", ValueError
+    )
+
+    # A NaN factor that is never read still runs: no output maps to grid
+    # polarization 0, or the samples that map to it have zero weight.
+    kernel, kwargs = _binding_validation_case(True, dtype)
+    kwargs["briggs_factors"][plane, :, 0] = np.nan
+    kwargs["pol_map"] = kwargs["pol_map"][:1].copy()
+    kernel(**kwargs)
+    np.testing.assert_array_equal(kwargs["imaging_weight"][..., 0], 1.0 / 3.0)
+    np.testing.assert_array_equal(kwargs["imaging_weight"][..., 1], -7.0)
+
+    kernel, kwargs = _binding_validation_case(True, dtype)
+    kwargs["briggs_factors"][plane, 1, 0] = np.nan
+    kwargs["data_weight"][:, :, 1::2, 1] = 0.0
+    kernel(**kwargs)
+    expected = np.full_like(kwargs["imaging_weight"], 1.0 / 3.0)
+    expected[:, :, 1::2, 1] = 0.0
+    np.testing.assert_array_equal(kwargs["imaging_weight"], expected)
 
 
 if __name__ == "__main__":

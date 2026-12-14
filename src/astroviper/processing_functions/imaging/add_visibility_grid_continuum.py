@@ -27,6 +27,7 @@ def add_visibility_grid_continuum_single_field(
     processing_function_threads: int = 1,
     complex_dtype=None,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ):
     """Grid visibilities into MT-MFS residual Taylor uv grids.
@@ -85,6 +86,9 @@ def add_visibility_grid_continuum_single_field(
     complex_dtype : numpy dtype, optional
         Complex precision of the visibility grid.
 
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip shared configuration checks after validation by an upper layer.
         Existing data/product checks always run.
@@ -106,6 +110,12 @@ def add_visibility_grid_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
         anti_alias_grid,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_grid = resolve(kernels, "grid", "anti_alias_grid")
+
     from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
         as_gridding_kernel,
     )

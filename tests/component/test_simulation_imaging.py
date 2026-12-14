@@ -164,7 +164,7 @@ def test_noise_level_matches_theory(tmp_path):
     result = simulate(
         tmp_path, "noise", flux=0.0, noise_params={"t_receiver": 50.0, "random_seed": 5}
     )
-    ms = load_processing_set(result["ps_store"])[result["ms_name"]].ds
+    ms = load_processing_set(result["ps_store"])[result["ms_name"]].dataset
     # natural weighting: image RMS = 1 / sqrt(sum of the weights that enter the image)
     weight_sum_per_pol = ms.WEIGHT.values.sum(axis=(0, 1, 2))  # [polarization]
     expected_rms = np.sqrt(

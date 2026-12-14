@@ -711,7 +711,7 @@ def reference_image(ps_store, weights, sky, pixels):
     pixel).
     """
     (ms_xdt,) = load_processing_set(ps_store).values()
-    ms_xds = ms_xdt.ds
+    ms_xds = ms_xdt.dataset
     labels = [str(label) for label in ms_xds.polarization.values]
     assert labels == ["XX", "XY", "YX", "YY"], labels
     assert not ms_xds.FLAG.values.any()

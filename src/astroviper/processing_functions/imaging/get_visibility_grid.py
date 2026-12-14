@@ -21,6 +21,8 @@ def get_visibility_grid_single_field(
     chan_mode: str = "cube",
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Degrid a UV-domain model onto measurement-set visibility coordinates.
 
@@ -88,6 +90,9 @@ def get_visibility_grid_single_field(
     processing_function_threads : int, default ``1``
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
@@ -167,4 +172,5 @@ def get_visibility_grid_single_field(
         + " to ms_xds "
         + ms_data_group_out_name
         + " with get_visibility_grid_single_field.",
+        kernels=kernels,
     )

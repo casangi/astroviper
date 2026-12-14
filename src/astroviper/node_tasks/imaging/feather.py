@@ -37,7 +37,7 @@ def feather(input_params, graph_mode=True):
         set by the driver: ``input_data_store`` (``{"sd": path, "int": path}``),
         ``image_store``, ``image_data_variables_keep`` (``["sky"]``),
         ``sdfactor``, ``axes``, ``selection``, ``fft_backend``,
-        ``processing_function_threads``, ``io_engine`` and
+        ``processing_function_threads``, ``io_engine``, ``kernels`` and
         ``output_image_format``.
     graph_mode : bool, optional
         If ``True`` (default) the ``SKY`` slice is written into the pre-allocated
@@ -89,6 +89,7 @@ def feather(input_params, graph_mode=True):
         axes=input_params["axes"],
         fft_backend=input_params.get("fft_backend", "scipy"),
         processing_function_threads=input_params.get("processing_function_threads", 1),
+        kernels=input_params.get("kernels"),
     )
     T_feather = time.time() - start
 

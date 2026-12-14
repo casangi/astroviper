@@ -182,7 +182,7 @@ def test_image_cube_single_field_signature_keeps_required_arguments():
     assert parameters["ps_store"].default is inspect.Parameter.empty
     assert parameters["input_checked"].default is False
     assert parameters["input_checked"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert list(parameters)[-2:] == ["parameters_file", "input_checked"]
+    assert list(parameters)[-3:] == ["parameters_file", "kernels", "input_checked"]
 
 
 def test_read_parameters_file_json_round_trip(tmp_path):
@@ -730,7 +730,7 @@ def _metadata_processing_set(
     """The parts of a processing set that _processing_set_metadata reads."""
     measurement_sets = {
         f"ms_{i}": types.SimpleNamespace(
-            ds=xr.Dataset(
+            dataset=xr.Dataset(
                 coords={"polarization": list(labels)},
                 attrs={"observation_info": observation_info or {}},
             )

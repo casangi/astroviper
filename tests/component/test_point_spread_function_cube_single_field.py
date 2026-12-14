@@ -221,7 +221,7 @@ def test_natural_sensitivity(
     _, dirty_image = natural_dirty_image
     ms_xds = load_processing_set(noise_processing_set["ps_store"])[
         noise_processing_set["ms_name"]
-    ].ds
+    ].dataset
     weight = ms_xds.WEIGHT.values
     assert np.unique(weight).size == 1  # the simulator writes equal weights
     n_samples = weight.shape[0] * weight.shape[1]  # per channel and correlation

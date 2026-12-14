@@ -398,3 +398,195 @@ def test_performance_measures_table_keeps_the_finite_rows():
         {"n_worker_slots": 4, "work": np.nan, "ideal_time": None, "n_map_tasks": 8}
     )
     assert list(table.index) == ["parallelism p", "map tasks"]
+
+
+def test_parameters_section_parts_the_call_from_the_defaults():
+    """The parameters the call set, those at their defaults and the derived
+    values, each value a short text (arrays and data sets summarised)."""
+    import xarray as xr
+
+    from astroviper.utils.report import _parameter_text, add_parameters_section
+
+    document = _Document()
+    add_parameters_section(
+        document,
+        {"a": np.arange(100.0), "b": 2, "c": {"threshold": [1e-3, 1.0]}, "d": "x"},
+        defaults={"b": 2, "c": None, "d": "x", "kernels": None},
+        derived={"cell (arcsec)": 0.25},
+    )
+    tables = [args[0] for args in _calls(document, "table")]
+    assert [table.index.name for table in tables] == [
+        "parameter",
+        "parameter (default)",
+        "derived from the parameters",
+        "c",  # a dict the call set, key by key
+    ]
+    assert tables[3].loc["threshold", "value"] == "[0.001, 1]"
+    assert list(tables[0].index) == ["a", "c"]
+    assert tables[0].loc["a", "value"] == "array (100,) float64, 0 to 99"
+    assert tables[0].loc["c", "value"] == "{threshold: [0.001, 1]}"
+    assert list(tables[1].index) == ["b", "d"]
+    assert tables[1].loc["d", "value"] == "'x'"
+    assert tables[2].loc["cell (arcsec)", "value"] == "0.25"
+    dataset = xr.Dataset(coords={"antenna_name": np.arange(148)})
+    assert _parameter_text(dataset) == "Dataset (antenna_name: 148)"
+    assert _parameter_text(list(range(20))) == "20 items [0, 1, 2, ..., 19]"
+    assert len(_parameter_text("x" * 1000)) == 300
+
+    document = _Document()
+    add_parameters_section(document, None)
+    assert _calls(document, "note") == [
+        ("The parameters of the run were not given to the report.",)
+    ]
+
+
+def test_report_kernels_traces_a_selection_into_the_report_files(tmp_path):
+    from astroviper.utils.report import report_kernels
+
+    store = str(tmp_path / "cube.img.zarr")
+    trace = str(tmp_path / "cube_report_files" / "kernels_trace")
+    assert report_kernels(None, store) is None
+    assert report_kernels("fast", store) == {"selection": "fast", "trace": trace}
+    given = {"selection": "fast", "gpu_memory_limit": "50%"}
+    assert report_kernels(given, store) == {**given, "trace": trace}
+    assert "trace" not in given  # the caller's dict is not modified
+    traced = {"selection": "fast", "trace": "elsewhere"}
+    assert report_kernels(traced, store) is traced
+
+
+def _trace_line(start, **fields):
+    import json
+
+    return (
+        json.dumps(
+            {
+                "kernel": "dft_image",
+                "entry": "dft_image",
+                "impl": "gpu",
+                "path": "gpu",
+                "error": None,
+                "t_start": start,
+                "wall_s": 2.0,
+                **fields,
+            }
+        )
+        + "\n"
+    )
+
+
+def test_kernels_section_counts_the_paths_of_the_run(tmp_path):
+    """The selection of every kernel and, from the trace, the calls of the run
+    (between its start and end) per path: a routed gpu call is shown with its
+    reason and CPU path."""
+    from astroviper.utils.report import add_kernels_section
+
+    trace = tmp_path / "trace"
+    trace.mkdir()
+    (trace / "kernels-host-1.jsonl").write_text(
+        _trace_line(100.0)
+        + _trace_line(101.0, path="routed", reason="fill", cpu_path="I")
+        + _trace_line(102.0, path="routed", reason="fill", cpu_path="I")
+        + _trace_line(50.0)  # an earlier run
+        + "not json\n"
+    )
+    return_dict = {
+        "timing_distributed_application": {
+            "application_start_unixtime": 99.0,
+            "application_end_unixtime": 200.0,
+        }
+    }
+    document = _Document()
+    add_kernels_section(
+        document,
+        {"selection": "fast,dft_image=gpu", "trace": str(trace)},
+        return_dict,
+        {"hogbom": "fast", "fft": "ref", "dft_image": "gpu"},
+    )
+    selection, calls = (args[0] for args in _calls(document, "table"))
+    assert selection.loc["dft_image", "selected"] == "gpu"
+    assert selection.loc["hogbom", "selected"] == "fast"
+    assert selection.loc["fft", "selected"] == "ref"
+    gpu = calls.xs("gpu", level="path").iloc[0]
+    assert (gpu["calls"], gpu["wall (s)"]) == (1, 2.0)
+    routed = calls.xs("routed", level="path").iloc[0]
+    assert (routed["reason"], routed["CPU path"], routed["calls"]) == ("fill", "I", 2)
+
+    document = _Document()
+    add_kernels_section(document, "fast", return_dict)
+    (note,) = _calls(document, "note")
+    assert "the kernel trace was not set" in note[0]
+    document = _Document()
+    add_kernels_section(document, None, return_dict)
+    assert "every kernel call ran the reference" in _calls(document, "text")[0][0]
+
+
+def test_report_time_is_added_after_the_run():
+    from astroviper.utils.report import add_report_time
+
+    document = _Document()
+    document.started = 0.0
+    add_report_time(document, {"timing_distributed_application": {"T_total": 4.0}})
+    assert ("subsection", ("This report",), {}) in document.calls
+    (text,) = _calls(document, "text")
+    assert "after the application's TOTAL of 4.0 s" in text[0]
+
+
+def test_processing_section_of_one_task(tmp_path):
+    """One task has no time distribution, and a phase no task spent time in is
+    named instead of drawn."""
+    return_dict = _return_dict(n_tasks=1, monitored=False)
+    return_dict["timing_node_tasks"]["T_auto_mask"] = 0.0
+    document = _Document()
+    add_processing_section(
+        document,
+        return_dict,
+        PHASES,
+        node_task_timing_phases=[
+            ("NODE I/O", None, [("load", "T_load"), ("write", "T_write")]),
+            ("AUTO MASK", "T_auto_mask", []),
+        ],
+    )
+    notes = [args[0] for args in _calls(document, "note")]
+    assert "Task time distribution: one task, of 2 s." in notes
+    assert "Task phase times: no task spent time in AUTO MASK." in notes
+    plt.close("all")
+
+
+def test_processing_section_of_tasks_shorter_than_two_samples(tmp_path):
+    """Tasks shorter than two sample intervals of the monitor give the
+    wall-clock figures no line: they are left out with the reason."""
+    return_dict = _return_dict()
+    frame = return_dict["timing_node_tasks"]
+    frame["sample_interval_seconds"] = 2.0
+    frame["start_unixtime"] = 1.75e9
+    path = str(tmp_path / "r.html")
+    with Report("t", "html", path) as document:
+        add_processing_section(document, return_dict, PHASES)
+    text = (tmp_path / "r.html").read_text()
+    assert "Cluster CPU, memory and I/O: plot_cluster_resource_usage: the tasks" in text
+    assert "less than two sample intervals of the resource monitor (2 s)" in text
+    assert "CPU per task" in text
+
+
+def test_captured_takes_the_notes_of_a_quieter_logger():
+    """A run whose logger is set to WARNING still gives the report the INFO
+    notes of the plot functions, and the logger and its handlers keep their
+    levels."""
+    import logging
+
+    import toolviper.utils.logger as logger
+
+    target = logger.get_logger()
+    level = target.level
+    handler_levels = [handler.level for handler in target.handlers]
+    target.setLevel(logging.WARNING)
+    try:
+
+        def plot():
+            logger.info("plot: too few samples; skipping.")
+
+        assert _captured(plot) == (None, "plot: too few samples; skipping.")
+        assert target.level == logging.WARNING
+        assert [handler.level for handler in target.handlers] == handler_levels
+    finally:
+        target.setLevel(level)

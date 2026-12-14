@@ -1159,7 +1159,7 @@ def test_load_processing_set_reconstruction(
 
     # The science writes WEIGHT_IMAGING back; the reconstructed tree must allow it.
     ps[ms_name]["WEIGHT_IMAGING"] = xr.ones_like(ms["WEIGHT"])
-    assert "WEIGHT_IMAGING" in ps[ms_name].ds.data_vars
+    assert "WEIGHT_IMAGING" in ps[ms_name].dataset.data_vars
 
     # drop_auto_correlations: antenna1 != antenna2 keeps the 3 cross-corrs.
     mask = ms["baseline_antenna1_name"] != ms["baseline_antenna2_name"]

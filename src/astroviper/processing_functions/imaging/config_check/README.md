@@ -561,3 +561,21 @@ preparation. A checked caller may supply the keyword or dictionary trust flag;
 finalization forwards it without changing the caller's mapping. Accumulated
 model/static-state checks and restoration's actual-product checks always run,
 including when the configuration was already validated.
+
+## Kernel implementations
+
+`kernels` selects the implementations of the compute kernels (see
+`astroviper._kernels`). `check_kernels` in `_common.py` imports what it
+validates, as `check_fft_backend` does. `None`, the default, returns at once and
+imports nothing. A string or dict is parsed strictly, every implementation it
+selects must be built, a `gpu` implementation must find CuPy, NVRTC and the
+CUDA headers (`fft=gpu` also cuFFT, `asp=gpu` its host module
+`_aspclean_dev_ext`, and `dft_image=gpu` the fast imager `_dft_image_fast_ext`
+built in this build's small-angle mode) without touching the device, and a
+`trace` directory must be writable (it is made when it is missing). The
+residual-update and model-update validators each call it when `kernels` is
+supplied and not `None`; feather, simulate, delphi and the four deconvolution
+entry points (`deconvolve`, `hogbom_clean`, `hogbom_clean_many_threads`,
+`asp_clean`) call it themselves, before they change their inputs. The value is
+never rewritten. Each kernel call site validates it again, so a bad value is
+refused with `input_checked=True` and on direct calls.

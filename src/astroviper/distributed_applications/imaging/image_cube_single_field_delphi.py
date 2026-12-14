@@ -77,6 +77,7 @@ def image_cube_single_field_delphi(
     mpi_cluster_setup: dict[str, Any] | None = None,
     processing_function_threads: int = 1,
     *,
+    kernels: str | dict | None = None,
     input_checked=False,
 ) -> dict:
     """
@@ -191,6 +192,31 @@ def image_cube_single_field_delphi(
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -226,12 +252,16 @@ def image_cube_single_field_delphi(
             CUBE_SINGLE_FIELD,
             check_driver_workflow,
         )
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
         from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
             check_delphi_parameters,
         )
 
         check_delphi_parameters(locals())
         check_driver_workflow(locals(), mode=CUBE_SINGLE_FIELD)
+        check_kernels(kernels)
 
     import numpy as np
     import toolviper.utils.logger as logger
@@ -315,6 +345,7 @@ def image_cube_single_field_delphi(
         "psf_fitting_method": PSF_FITTING_METHOD,
         "processing_function_threads": processing_function_threads,
         "compute_backend": compute_backend,
+        "kernels": kernels,
     }
     # graphviper arms teardown_force_exit_seconds at the end of a compute and
     # never disarms it, so only the last compute gets it.
@@ -427,6 +458,7 @@ def image_cube_single_field_delphi(
         primary_beam_params=primary_beam_params,
         compute_backend=compute_backend,
         mpi_cluster_setup=mpi_cluster_setup,
+        kernels=kernels,
     )
     derived = {
         "telescope_name": metadata["telescope_name"],
@@ -482,7 +514,7 @@ def _processing_set_metadata(ps_xdt, field_name):
 
     first_ms = next(iter(ps_xdt.values()))
     antenna_xds = ps_xdt.xr_ps.get_combined_antenna_xds()
-    telescope_name = first_ms.ds.attrs.get("observation_info", {}).get(
+    telescope_name = first_ms.dataset.attrs.get("observation_info", {}).get(
         "telescope_name"
     ) or antenna_xds.attrs.get("overall_telescope_name")
     if not telescope_name and "telescope_name" in antenna_xds.coords:
@@ -495,7 +527,7 @@ def _processing_set_metadata(ps_xdt, field_name):
     # The Stokes planes are made from the correlations every MSv4 holds.
     correlations = None
     for ms_xdt in ps_xdt.values():
-        labels = {str(label) for label in ms_xdt.ds.polarization.values}
+        labels = {str(label) for label in ms_xdt.dataset.polarization.values}
         correlations = labels if correlations is None else correlations & labels
     combined = ps_xdt.xr_ps.get_combined_field_and_source_xds()
     if combined.sizes.get("field_name", 1) > 1:

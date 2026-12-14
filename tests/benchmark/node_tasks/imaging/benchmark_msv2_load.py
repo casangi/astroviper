@@ -162,7 +162,9 @@ def channel_slice_probe(ps_xdt, data_group_name, tile_shapes, n_times=16):
     ms_name = names[0]
     ms_xdt = ps_xdt[ms_name]
     variable = ms_xdt.attrs["data_groups"][data_group_name]["correlated_data"]
-    window = ms_xdt.ds[variable].isel(time=slice(0, min(n_times, ms_xdt.sizes["time"])))
+    window = ms_xdt.dataset[variable].isel(
+        time=slice(0, min(n_times, ms_xdt.sizes["time"]))
+    )
     start = read_chars()
     window.isel(frequency=slice(0, 1)).load()
     one_channel = read_chars() - start
@@ -264,7 +266,7 @@ def digest(ps_xdt):
 
     sha = hashlib.sha1()
     for ms_name in sorted(ps_xdt.children):
-        dataset = ps_xdt[ms_name].ds
+        dataset = ps_xdt[ms_name].dataset
         for name in sorted(dataset.data_vars):
             values = np.asarray(dataset[name].values)
             sha.update(f"{ms_name}/{name}{values.dtype}{values.shape}".encode())
@@ -278,7 +280,7 @@ def numpy_ready(ps_xdt):
 
     bad = 0
     for ms_name in ps_xdt.children:
-        for variable in ps_xdt[ms_name].ds.data_vars.values():
+        for variable in ps_xdt[ms_name].dataset.data_vars.values():
             values = variable.values
             if not (
                 isinstance(values, np.ndarray)

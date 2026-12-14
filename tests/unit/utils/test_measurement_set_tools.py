@@ -121,7 +121,7 @@ def test_empty_measurement_set_is_schema_valid(empty_store):
     ps_store, ms_path, _ = empty_store
     ps_xdt = open_processing_set(ps_store)
     assert str(check_datatree(ps_xdt)) == "No schema issues found"
-    ms = ps_xdt["vla_sim"].ds
+    ms = ps_xdt["vla_sim"].dataset
     assert ms.sizes == {
         "time": 6,
         "baseline_id": 6,
@@ -169,7 +169,7 @@ def test_write_visibility_chunk(empty_store):
         }
     )
     write_visibility_chunk_to_disk(ms_path, task_coords, chunk)
-    ms = load_processing_set(ps_store)["vla_sim"].ds
+    ms = load_processing_set(ps_store)["vla_sim"].dataset
     np.testing.assert_array_equal(ms.VISIBILITY.values[3:, :, :2], 1 + 2j)
     assert np.isnan(ms.VISIBILITY.values[:3]).all()
     assert np.isnan(ms.VISIBILITY.values[3:, :, 2:]).all()
@@ -221,6 +221,6 @@ def test_measurement_sets_share_a_processing_set(empty_store):
     zarr.consolidate_metadata(ps_store)
     ps_xdt = open_processing_set(ps_store)
     assert set(ps_xdt.children) == {"vla_sim", "x"}
-    assert ps_xdt["vla_sim"].ds.sizes["frequency"] == 4
-    assert ps_xdt["x"].ds.sizes["frequency"] == 2
+    assert ps_xdt["vla_sim"].dataset.sizes["frequency"] == 4
+    assert ps_xdt["x"].dataset.sizes["frequency"] == 2
     assert str(check_datatree(ps_xdt)) == "No schema issues found"

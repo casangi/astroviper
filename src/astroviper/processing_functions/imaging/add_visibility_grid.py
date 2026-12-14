@@ -209,6 +209,8 @@ def add_visibility_grid_single_field(
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Grid correlated visibilities for a single-field observation into an image dataset.
 
@@ -273,12 +275,21 @@ def add_visibility_grid_single_field(
         Padding factor applied to the image size when computing the UV-grid
         dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
         Values greater than ``1.0`` reduce aliasing from the FFT.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
     None
         Modifies ``img_xds`` in place (data variables and ``data_groups``
         attribute); no return value.
+
+    Raises
+    ------
+    ValueError
+        If ``img_xds`` and the measurement set have different numbers of
+        polarizations.
 
     See Also
     --------
@@ -369,6 +380,13 @@ def add_visibility_grid_single_field(
 
     grid = img_xds[image_data_group_out["visibility"]].values
     normalization = img_xds[image_data_group_out["visibility_normalization"]].values
+    # The C++ kernel does not bounds-check the polarization map.
+    if grid.shape[2] != n_imag_pol:
+        raise ValueError(
+            "the grid polarization axis must match the measurement set: "
+            f"{grid.shape[2]} grid polarizations for {n_imag_pol} visibility "
+            "polarizations."
+        )
 
     vis_data = ms_xds[ms_data_group_in["correlated_data"]].values
     uvw = ms_xds[ms_data_group_in["uvw"]].values
@@ -378,6 +396,12 @@ def add_visibility_grid_single_field(
     from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
         anti_alias_grid,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_grid = resolve(kernels, "grid", "anti_alias_grid")
+
     from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
         as_gridding_kernel,
     )

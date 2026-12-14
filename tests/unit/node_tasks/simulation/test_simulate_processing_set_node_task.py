@@ -152,7 +152,7 @@ def test_tasks_write_disjoint_regions_and_timing(setup):
     # the assembled processing set must pass the XRADIO MSv4 schema checker
     issues = check_datatree(open_processing_set(ps_store))
     assert str(issues) == "No schema issues found", str(issues)
-    ms = load_processing_set(ps_store)["vla"].ds
+    ms = load_processing_set(ps_store)["vla"].dataset
     assert not np.isnan(ms.VISIBILITY.values).any()
     assert not np.isnan(ms.UVW.values).any()
     assert np.all(ms.WEIGHT.values > 0)
@@ -166,7 +166,7 @@ def test_tasks_write_disjoint_regions_and_timing(setup):
             data_selection={},
             task_id=task_id,
         )
-    ms = load_processing_set(ps_store)["vla"].ds
+    ms = load_processing_set(ps_store)["vla"].dataset
     ref, _ = simulate_processing_set_pf(
         np.asarray(tc["data"]), np.asarray(fc["data"]), ["RR", "LL"],
         params["antenna_position"], params["site_position"], params["point_source_flux"],

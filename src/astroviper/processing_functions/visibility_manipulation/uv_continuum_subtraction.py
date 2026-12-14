@@ -538,7 +538,7 @@ def uv_continuum_subtraction(
             )
     check_output_data_group(
         data_groups,
-        {name: variable.dims for name, variable in ms_xdt.ds.variables.items()},
+        {name: variable.dims for name, variable in ms_xdt.dataset.variables.items()},
         ms_data_group_in_name,
         ms_data_group_out_name,
         out_modified,

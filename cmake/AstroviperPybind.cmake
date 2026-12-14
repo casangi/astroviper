@@ -32,12 +32,14 @@ include_guard(GLOBAL)
 # keeps the same compiler available in Ubuntu's default repos AND in the
 # manylinux_2_28 wheel image (gcc-toolset-14; there is no gcc-toolset-15 for
 # el8), so no PPA or custom image is needed. The Clang / Apple Clang floors are
-# the equivalents that spell the flag -std=c++23. Raise these only if you start
-# using a feature that requires a newer toolchain.
+# the equivalents that spell the flag -std=c++23 and whose libc++ has
+# std::atomic_ref (the reference gridder's accumulation): LLVM 19, Apple Clang 17
+# (Xcode 16.3). Raise these only if you start using a feature that requires a
+# newer toolchain.
 # ---------------------------------------------------------------------------
 set(AV_MIN_GNU_VERSION        14)   # GCC
-set(AV_MIN_CLANG_VERSION      17)   # LLVM Clang (first release spelled -std=c++23)
-set(AV_MIN_APPLECLANG_VERSION 16)   # Apple Clang (Xcode 16; ~ LLVM 18)
+set(AV_MIN_CLANG_VERSION      19)   # LLVM Clang (libc++ std::atomic_ref)
+set(AV_MIN_APPLECLANG_VERSION 17)   # Apple Clang (Xcode 16.3; libc++ std::atomic_ref)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS AV_MIN_GNU_VERSION)
         message(FATAL_ERROR
@@ -126,6 +128,19 @@ target_compile_options(astroviper_cpp_flags INTERFACE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-pipe>
 )
+
+# The baseline x86-64 instruction set (SSE2), whatever the compiler's own
+# default. A compiler may default to a higher level: GCC 14 on the GitHub
+# ubuntu-26.04 runners emitted AVX2 into every module, so that a wheel built
+# there would fault on an x86-64 CPU without AVX2 and the fast kernels'
+# generic routines would not be generic. The fast kernels' AVX2 units add
+# -mavx2 after this flag (cmake/AstroviperKernels.cmake), and
+# tests/unit/kernels/test_binary_isa.py checks the installed modules.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$"
+   AND (NOT CMAKE_OSX_ARCHITECTURES OR CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64"))
+    target_compile_options(astroviper_cpp_flags INTERFACE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-march=x86-64>)
+endif()
 
 # Use libc++ with any Clang (the default on macOS; needed for a consistent
 # standard library when building with Clang on Linux).

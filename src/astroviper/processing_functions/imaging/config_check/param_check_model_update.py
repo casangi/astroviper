@@ -108,6 +108,17 @@ def check_model_update(config, *, mode, require_complete=False):
     if "deconvolver" in config:
         check_deconvolver(deconvolver, mode=mode)
 
+    # --- Kernel implementations ---
+    # Fail before any model plane is changed if a selected implementation is not
+    # built or cannot run here; None selects the reference kernels and imports
+    # nothing.
+    if config.get("kernels") is not None:
+        from astroviper.processing_functions.imaging.config_check._common import (
+            check_kernels,
+        )
+
+        check_kernels(config["kernels"])
+
     # --- Cube spectral model ---
     # Cube planes are independent images; a multi-term continuum model is invalid.
     if mode.imaging_kind == "cube" and "n_taylor_terms" in image_params:

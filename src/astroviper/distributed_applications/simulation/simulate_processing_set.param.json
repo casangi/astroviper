@@ -35,6 +35,7 @@
         "ms_name": { "type": ["str"], "nullable": true },
         "n_time_chunks": { "type": ["int"], "nullable": true, "min": 1 },
         "n_frequency_chunks": { "type": ["int"], "nullable": true, "min": 1 },
+        "kernels": { "type": ["str", "dict"], "nullable": true },
         "processing_function_threads": { "type": ["int"] },
         "implementation": { "type": ["str"], "allowed": ["numpy", "cpp"] },
         "compressor": { "nullable": true },

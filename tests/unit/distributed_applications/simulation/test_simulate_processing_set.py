@@ -86,7 +86,7 @@ def test_full_stack_matches_processing_function(tmp_path):
     ps_xdt = open_processing_set(result["ps_store"])
     issues = check_datatree(ps_xdt)  # XRADIO MSv4 schema checker
     assert str(issues) == "No schema issues found", str(issues)
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     assert ms.sizes == {
         "time": 4,
         "baseline_id": 28,
@@ -112,10 +112,10 @@ def test_full_stack_matches_processing_function(tmp_path):
     np.testing.assert_allclose(ms.VISIBILITY.values, ref.VISIBILITY.values, atol=1e-12)
     np.testing.assert_allclose(ms.UVW.values, ref.UVW.values, atol=1e-9)
     # antenna and field sub-datasets
-    field = ps_xdt["VLA_SBand"]["field_and_source_base_xds"].ds
+    field = ps_xdt["VLA_SBand"]["field_and_source_base_xds"].dataset
     np.testing.assert_allclose(field.FIELD_PHASE_CENTER_DIRECTION.values, PC)
     assert field.FIELD_PHASE_CENTER_DIRECTION.attrs["frame"] == "icrs"
-    assert ps_xdt["VLA_SBand"]["antenna_xds"].ds.sizes["antenna_name"] == 8
+    assert ps_xdt["VLA_SBand"]["antenna_xds"].dataset.sizes["antenna_name"] == 8
 
 
 def test_mosaic_fields_noise_and_zernike(tmp_path):
@@ -138,9 +138,9 @@ def test_mosaic_fields_noise_and_zernike(tmp_path):
     ps_xdt = open_processing_set(result["ps_store"])
     issues = check_datatree(ps_xdt)  # XRADIO MSv4 schema checker
     assert str(issues) == "No schema issues found", str(issues)
-    ms = load_processing_set(result["ps_store"])["mosaic"].ds
+    ms = load_processing_set(result["ps_store"])["mosaic"].dataset
     assert list(ms.field_name.values) == ["A", "A", "B", "B"]
-    field = ps_xdt["mosaic"]["field_and_source_base_xds"].ds
+    field = ps_xdt["mosaic"]["field_and_source_base_xds"].dataset
     assert list(field.field_name.values) == ["A", "B"]
     np.testing.assert_allclose(
         field.FIELD_PHASE_CENTER_DIRECTION.values, np.concatenate([PC, pc2])
@@ -163,7 +163,7 @@ def test_mosaic_fields_noise_and_zernike(tmp_path):
         n_frequency_chunks=1,
         ms_name="mosaic",
     )
-    ms2 = load_processing_set(result2["ps_store"])["mosaic"].ds
+    ms2 = load_processing_set(result2["ps_store"])["mosaic"].dataset
     np.testing.assert_array_equal(ms.VISIBILITY.values, ms2.VISIBILITY.values)
 
 
@@ -185,7 +185,7 @@ def test_noise_collecting_area_is_the_antenna_dish_diameter(tmp_path):
         n_time_chunks=2,
         n_frequency_chunks=1,
     )
-    ms = load_processing_set(result["ps_store"])[result["ms_name"]].ds
+    ms = load_processing_set(result["ps_store"])[result["ms_name"]].dataset
     diameter = ant.ANTENNA_DISH_DIAMETER
     d1 = diameter.sel(antenna_name=ms.baseline_antenna1_name.values).values
     d2 = diameter.sel(antenna_name=ms.baseline_antenna2_name.values).values
@@ -225,7 +225,7 @@ def simulated_noise(tmp_path, name, **overrides):
         point_source_flux=np.zeros((1, 1, 1, 4)),
         **overrides,
     )
-    ms = load_processing_set(result["ps_store"])[result["ms_name"]].ds
+    ms = load_processing_set(result["ps_store"])[result["ms_name"]].dataset
     return ms.VISIBILITY.values
 
 
@@ -294,8 +294,8 @@ def test_spectral_windows_share_a_processing_set(tmp_path):
     run(tmp_path)  # replaces VLA_SBand and keeps VLA_CBand
     ps = open_processing_set(str(tmp_path / "vla_sim.ps.zarr"))
     assert set(ps.children) == {"VLA_SBand", "VLA_CBand"}
-    assert ps["VLA_SBand"].ds.frequency.values[0] == FREQ_PARAMS["freq_start"]
-    assert ps["VLA_CBand"].ds.frequency.values[0] == c_band["freq_start"]
+    assert ps["VLA_SBand"].dataset.frequency.values[0] == FREQ_PARAMS["freq_start"]
+    assert ps["VLA_CBand"].dataset.frequency.values[0] == c_band["freq_start"]
     assert str(check_datatree(ps)) == "No schema issues found"
 
 
@@ -320,7 +320,7 @@ def test_disk_sources_through_the_driver_match_the_processing_function(tmp_path)
         disk_source_shape=disk_shape,
         disk_source_limb_darkening=limb_darkening,
     )
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     assert (
         "2 limb-darkened disk source(s)"
         in ms.attrs["data_groups"]["base"]["description"]
@@ -376,7 +376,7 @@ def test_sky_components_through_the_driver(tmp_path):
         point_source_ra_dec=SRC + 2e-4,
         sky_components=components,
     )
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     description = ms.attrs["data_groups"]["base"]["description"]
     assert "2 point source(s), 1 annulus source(s), 1 m-ring source(s)" in description
     ant = kwargs["antenna_xds"]
@@ -465,7 +465,7 @@ def test_sky_image_output(tmp_path):
         rest.sum(axis=(2, 3)), [[2.0, 0.0, 0.0, 0.0]] * 3, atol=1e-3
     )
     # the store is a readable XRADIO image with the simulated frequency axis
-    ms = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+    ms = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     np.testing.assert_allclose(img.frequency.values, ms.frequency.values)
     with pytest.raises(ValueError, match="polarization_coords"):
         run(
@@ -539,8 +539,8 @@ def test_sky_model_image_through_the_driver(tmp_path):
         sky_model_image=store,
         noise_params=None,
     )
-    point_ms = load_processing_set(point["ps_store"])["VLA_SBand"].ds
-    pixel_ms = load_processing_set(pixel["ps_store"])["VLA_SBand"].ds
+    point_ms = load_processing_set(point["ps_store"])["VLA_SBand"].dataset
+    pixel_ms = load_processing_set(pixel["ps_store"])["VLA_SBand"].dataset
     np.testing.assert_allclose(
         pixel_ms.VISIBILITY.values, point_ms.VISIBILITY.values, rtol=0, atol=1e-9
     )
@@ -615,14 +615,43 @@ def test_html_report_of_a_monitored_single_task_run(tmp_path):
         "Noise",
         "Point spread function",
         "Sky components",
+        "Run",
+        "Parameters",
+        "Kernels",
+        "This report",
     ):
         assert f">{heading}</h" in text, heading
+    assert "<th>noise_params</th>" in text and "w term</th>" in text
+    assert "in the simulated phases (uvw_params w_term True)" in text
+    assert "kernels=None: every kernel call ran the reference" in text
+    for row in (
+        "w, centre frequency",
+        "elevation of the phase centre",
+        "hour angle of the phase centre",
+        "shortest projected baseline",
+    ):
+        assert f"<th>{row}</th>" in text, row
+    assert "(icrs)" in text and "wavelengths, RMS" in text
+    assert "The beam spans" in text
+    assert "The sky components at channel 1" in text and "<td>gaussian</td>" in text
+    # what the run returned and wrote
+    for heading in ("Output", "Processing set", "MSv4 VLA_SBand"):
+        assert f">{heading}</h" in text, heading
+    assert "ps_xdt.xr_ps.summary(), 1 MSv4s" in text
+    assert "The MSv4 VLA_SBand conforms to its XRADIO schema" in text
+    assert "The node task timing frame" in text
+    assert "observation_info" in text and "The dimensions of the antenna_xds." in text
+    assert "The output section could not be made" not in text
     assert "Cluster CPU" in text and "CPU per worker slot" in text
     assert "CPU per task" in text
-    assert "most a given time (T_simulate_task)" in text
+    assert "Task time distribution: one task, of " in text
     assert "shortest baseline" in text and "longest baseline" in text
-    # processing (9 without I/O counters) and the 6 results figures
-    assert text.count("data:image/png;base64,") >= 9 + 6
+    # processing: the task stream, the task phase times (one task has no time
+    # distribution) and the cluster, per-slot and per-task CPU and memory
+    # figures, each with an I/O figure where the monitor recorded I/O (its
+    # counters exist on Linux only); then the 6 results figures
+    io = "read_chars" in timing and bool(timing["read_chars"].notna().any())
+    assert text.count("data:image/png;base64,") == 1 + 1 + 3 * (2 + io) + 6
     assert (
         tmp_path / "vla_sim_report_files" / "point_spread_function.img.zarr"
     ).exists()
@@ -660,7 +689,10 @@ def test_report_of_a_spectral_window_added_to_a_processing_set(tmp_path):
     run(tmp_path, frequency_params=c_band)
     result, _ = run(tmp_path, report="html")
     text = _report_text(result["report"])
-    assert "VLA_SBand" in text and "VLA_CBand" not in text
+    observation = text.split("<h3>Observation</h3>")[1].split("<h3>")[0]
+    assert "VLA_SBand" in observation and "VLA_CBand" not in observation
+    # the summary of the processing set lists both
+    assert "ps_xdt.xr_ps.summary(), 2 MSv4s (this run wrote VLA_SBand)" in text
 
 
 def test_unknown_report_format_is_refused(tmp_path):
@@ -697,8 +729,71 @@ def test_io_engines_write_the_same_visibilities(tmp_path):
             noise_params={"random_seed": 3},
             io_engine=io_engine,
         )
-        loaded[io_engine] = load_processing_set(result["ps_store"])["VLA_SBand"].ds
+        loaded[io_engine] = load_processing_set(result["ps_store"])["VLA_SBand"].dataset
     for name in ("VISIBILITY", "UVW", "WEIGHT", "FLAG"):
         np.testing.assert_array_equal(
             loaded["chunk"][name].values, loaded["xradio"][name].values, err_msg=name
         )
+
+
+def test_report_parts_of_the_observation():
+    """The channels text, the w term and the truncation note of the point
+    spread function of the simulation report."""
+    from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
+        _add_psf_uv_grid_coverage,
+        _channels_text,
+    )
+
+    assert _channels_text([8e9], 5e7) == "1 of 50 MHz at 8 GHz"
+    assert _channels_text([8e9, 8.05e9], 5e7) == "2 of 50 MHz, 8 to 8.05 GHz"
+
+    class Document:
+        def __init__(self):
+            self.notes = []
+
+        def note(self, text):
+            self.notes.append(text)
+
+    arcsec = np.pi / (180 * 3600)
+    rng = np.random.default_rng(1)
+    observation = {
+        "uvw": rng.uniform(-3e3, 3e3, size=(1000, 3)),
+        "frequency": np.array([3e9]),
+        "time_stride": 2,
+    }
+    document = Document()
+    _add_psf_uv_grid_coverage(
+        document, observation, [64, 64], [-2 * arcsec, 2 * arcsec]
+    )
+    assert document.notes == []  # at most 30 of 45.8 kilo wavelengths: on the grid
+    document = Document()
+    _add_psf_uv_grid_coverage(
+        document, observation, [64, 64], [-20 * arcsec, 20 * arcsec]
+    )
+    (note,) = document.notes
+    assert note.startswith("This point spread function is truncated: ")
+    assert "of every 2nd time" in note and "keeps them all" in note
+
+
+def test_report_of_a_sky_model_image_run(tmp_path):
+    """A sky_model_image run: the report shows the image, its nonzero pixels,
+    its total flux and zooms on its emission."""
+    arcsec = np.pi / (180 * 3600)
+    sky_image_params = {
+        "image_store": str(tmp_path / "sky.img.zarr"),
+        "image_size": [64, 64],
+        "cell_size": [-10 * arcsec, 10 * arcsec],
+    }
+    run(tmp_path, sky_image_params=sky_image_params)  # the sky image to predict
+    result, _ = run(
+        tmp_path,
+        point_source_flux=None,
+        point_source_ra_dec=None,
+        sky_model_image=sky_image_params["image_store"],
+        report="html",
+    )
+    text = _report_text(result["report"])
+    assert ">Sky model image</h3>" in text
+    assert "1 nonzero pixels" in text and "totals 1 " in text
+    assert "Zooms on the 1 largest regions of nonzero pixels" in text
+    assert "The sky model image could not be shown" not in text

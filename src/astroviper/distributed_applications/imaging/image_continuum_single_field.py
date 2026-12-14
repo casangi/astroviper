@@ -482,7 +482,7 @@ def _create_continuum_weight_cache_store(
     image_root = zarr.open_group(image_store, mode="r+", use_consolidated=False)
 
     for ms_name, ms_xdt in ps_xdt.items():
-        data_groups = ms_xdt.ds.attrs.get("data_groups", {})
+        data_groups = ms_xdt.dataset.attrs.get("data_groups", {})
         if processing_set_data_group_name not in data_groups:
             raise KeyError(
                 f"Processing-set child {ms_name!r} does not contain data group "
@@ -553,12 +553,12 @@ def _create_continuum_weight_cache_store(
             target.attrs["_ARRAY_DIMENSIONS"] = list(dimensions)
 
         for dimension, size in zip(dimensions, source.shape, strict=True):
-            if dimension not in ms_xdt.ds.coords:
+            if dimension not in ms_xdt.dataset.coords:
                 raise KeyError(
                     f"Coordinate {dimension!r} required by the imaging weights "
                     f"is missing from processing-set child {ms_name!r}."
                 )
-            values = np.asarray(ms_xdt.ds.coords[dimension].values)
+            values = np.asarray(ms_xdt.dataset.coords[dimension].values)
             if values.shape != (size,):
                 raise ValueError(
                     f"Coordinate {dimension!r} in processing-set child "
@@ -655,7 +655,7 @@ def _persist_continuum_weight_cache_to_processing_set(
             destination[selection] = cached[selection]
 
         _, data_group_out = create_data_groups_in_and_out(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_in_name=processing_set_data_group_name,
             data_group_out_name=processing_set_data_group_name,
             data_group_out_modified={
@@ -664,12 +664,14 @@ def _persist_continuum_weight_cache_to_processing_set(
             overwrite=True,
         )
         modify_data_groups_xds(
-            ms_xdt.ds,
+            ms_xdt.dataset,
             data_group_out_name=processing_set_data_group_name,
             data_group_out=data_group_out,
             description="AstroVIPER continuum imaging weights retained by request.",
         )
-        ms_group.attrs["data_groups"] = copy.deepcopy(ms_xdt.ds.attrs["data_groups"])
+        ms_group.attrs["data_groups"] = copy.deepcopy(
+            ms_xdt.dataset.attrs["data_groups"]
+        )
         zarr.consolidate_metadata(ps_store, path=ms_name)
     zarr.consolidate_metadata(ps_store)
 
@@ -2575,6 +2577,7 @@ def image_continuum_single_field(
     cycle_acceleration: str = "none",
     momentum_coefficient: float = 0.5,
     *,
+    kernels: str | dict | None = None,
     input_checked: bool = False,
 ) -> dict:
     """Run distributed MFS or MVC continuum imaging.
@@ -3361,6 +3364,31 @@ def image_continuum_single_field(
         updates, caps of 0.7 and 0.9 needed 18 imaging cycles, 0.5 needed 22
         and ``"none"`` 33; the paper found models oscillating with constant
         coefficients of 0.7 to 0.9.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
@@ -3744,6 +3772,7 @@ def image_continuum_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
+    input_params["kernels"] = kernels
     input_params["restore"] = restore
     input_params["make_primary_beam_taylor"] = bool(restore)
     input_params["io_engine"] = io_engine
@@ -3783,7 +3812,7 @@ def image_continuum_single_field(
     # supporting the direct-Zarr path, this lets cached-grid MFS cycles omit the
     # observed correlated-data variable from ordinary eager loads.
     first_ms = next(iter(ps_xdt.values()))
-    input_params["data_group"] = first_ms.ds.attrs["data_groups"][
+    input_params["data_group"] = first_ms.dataset.attrs["data_groups"][
         processing_set_data_group_name
     ]
 
@@ -3846,7 +3875,7 @@ def image_continuum_single_field(
     # behind by an earlier run, or written by another tool) are not used.
     registered_weight_names = set()
     for ms_xdt in ps_xdt.values():
-        data_group = ms_xdt.ds.attrs["data_groups"].get(
+        data_group = ms_xdt.dataset.attrs["data_groups"].get(
             processing_set_data_group_name, {}
         )
         if "weight_imaging" in data_group:
@@ -3925,6 +3954,7 @@ def image_continuum_single_field(
             "image_store": image_store,
             "data_group": input_params["data_group"],
             "io_engine": io_engine,
+            "kernels": kernels,
         }
 
         if weighting in ("natural", "briggs", "briggs_abs", "uniform"):
@@ -4119,6 +4149,7 @@ def image_continuum_single_field(
                 "restoring_beam": input_params["restoring_beam"],
                 "cycle_acceleration": cycle_acceleration,
                 "momentum_coefficient": momentum_coefficient,
+                "kernels": kernels,
             }
 
             check_configuration_consistency(validated_stage_config, cycle_input_params)
@@ -4410,6 +4441,7 @@ def image_continuum_single_field(
                 "restoring_beam": input_params["restoring_beam"],
                 "primary_beam_limit": primary_beam_limit,
                 "processing_function_threads": processing_function_threads,
+                "kernels": kernels,
             }
             finalized, final_timings = compute_continuum_finalization_graph(
                 final_payload, final_params
@@ -4490,7 +4522,7 @@ def image_continuum_single_field(
                 image_data_variables_keep,
                 not single_precision_image,
                 next(iter(ps_xdt.values()))
-                .ds.attrs.get("observation_info", {})
+                .dataset.attrs.get("observation_info", {})
                 .get("telescope_name")
                 or "UNKNOWN",
                 img_xds.frequency.attrs,

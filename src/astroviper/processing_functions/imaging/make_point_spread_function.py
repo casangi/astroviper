@@ -216,6 +216,8 @@ def add_uv_sampling_grid_single_field(
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Accumulate the UV-sampling grid for a single-field observation into an image dataset.
 
@@ -277,12 +279,21 @@ def add_uv_sampling_grid_single_field(
         Complex precision of the gridded UV-sampling data (``complex64`` for a
         single-precision image, ``complex128`` otherwise).  Defaults to
         ``numpy.complex128``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
     Returns
     -------
     None
         Modifies ``img_xds`` in place (data variables and ``data_groups``
         attribute); no return value.
+
+    Raises
+    ------
+    ValueError
+        If ``img_xds`` and the measurement set have different numbers of
+        polarizations.
 
     See Also
     --------
@@ -367,6 +378,13 @@ def add_uv_sampling_grid_single_field(
 
     grid = img_xds[image_data_group_out["uv_sampling"]].values
     normalization = img_xds[image_data_group_out["uv_sampling_normalization"]].values
+    # The C++ kernel does not bounds-check the polarization map.
+    if grid.shape[2] != n_imag_pol:
+        raise ValueError(
+            "the grid polarization axis must match the measurement set: "
+            f"{grid.shape[2]} grid polarizations for {n_imag_pol} visibility "
+            "polarizations."
+        )
 
     uvw = ms_xdt[ms_data_group_in["uvw"]].values
     frequency_coord = ms_xdt.frequency.values
@@ -375,6 +393,14 @@ def add_uv_sampling_grid_single_field(
     from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
         anti_alias_grid_uv_sampling,
     )
+
+    if kernels is not None:
+        from astroviper._kernels import resolve
+
+        anti_alias_grid_uv_sampling = resolve(
+            kernels, "grid", "anti_alias_grid_uv_sampling"
+        )
+
     from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
         as_gridding_kernel,
     )
@@ -412,6 +438,8 @@ def make_point_spread_function_single_field(
     processing_function_threads=1,
     fft_backend="pyfftw",
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Build the point spread function for a single-field image chunk.
 
@@ -535,6 +563,31 @@ def make_point_spread_function_single_field(
     complex_dtype : numpy.dtype, optional
         Complex precision of the gridded data.  Defaults to
         ``numpy.complex128``.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -580,6 +633,7 @@ def make_point_spread_function_single_field(
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
         )
 
     T_start_gcf = time.time()
@@ -610,6 +664,7 @@ def make_point_spread_function_single_field(
             fft_padding=image_params["fft_padding"],
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            kernels=kernels,
         )  # Will become the PSF.
         T_uv_sampling_grid += time.time() - T_start_uv
 
@@ -627,6 +682,7 @@ def make_point_spread_function_single_field(
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
         gridding_kernel=cgk_1D,
+        kernels=kernels,
     )
     T_fft_norm = time.time() - T_start_fft_norm
 
@@ -653,6 +709,8 @@ def make_subtraction_point_spread_function_single_field(
     processing_function_threads=1,
     fft_backend="pyfftw",
     complex_dtype=None,
+    *,
+    kernels: str | dict | None = None,
 ):
     """Build the PSF of twice the image size that exact PSF subtraction uses.
 
@@ -767,6 +825,31 @@ def make_subtraction_point_spread_function_single_field(
     complex_dtype : numpy.dtype, optional
         Complex precision of the gridded data: ``complex64`` gives a float32
         PSF, ``complex128`` (the default) a float64 one.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels: the DFT prediction (``dft``),
+        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
+        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
+        (``grid``) and the imaging-weight gridder (``weights``). It does not
+        choose the gridding convolution kernel (the table that ``grid``
+        convolves with). ``None`` (default) calls the reference kernels, as
+        without this parameter. A string selects implementations: an optional
+        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
+        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
+        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
+        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
+        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
+        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
+        calls they take; a call they decline (a float32 ``weight`` or a strided
+        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
+        the reference as given, on ``processing_function_threads`` threads.
+        ``grid=ref1`` is the reference gridder at one thread, whose grids do
+        not change from run to run. A dict holds the string under ``"selection"``
+        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
+        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
+        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
+        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
+        in the free device memory runs on the CPU) and ``"trace"`` (a directory
+        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
 
     Returns
     -------
@@ -818,6 +901,7 @@ def make_subtraction_point_spread_function_single_field(
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
+        kernels=kernels,
     )
     point_spread_function = psf_xds["POINT_SPREAD_FUNCTION"].values
     if made_once:

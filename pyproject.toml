@@ -1,6 +1,6 @@
 [project]
 name = "astroviper"
-version = "0.0.44"
+version = "0.1.0"
 description = "Astro Visibility and Image Parallel Execution Reduction "
 authors = [{ name = "Jan-Willem Steeb", email = "jsteeb@nrao.edu"},
     {name = "Dave Mehringer", email="dmehring@nrao.edu"},
@@ -10,10 +10,11 @@ authors = [{ name = "Jan-Willem Steeb", email = "jsteeb@nrao.edu"},
 ]
 license = { file = "LICENSE.txt" }
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.12,<3.15"  # numpy >= 2.5.5 is not installable on 3.11
 
 # ✅ Core runtime dependencies must live here
 dependencies = [
+  "numpy>=2.5.5", #Latest version of BLAS with threading fixes
   "graphviper>=0.0.57",
   "opt_einsum",
   "pyfftw",
@@ -26,6 +27,9 @@ dependencies = [
 casacore = [
   "xradio[casacore]>=1.3.0"
 ]
+
+# GPU kernels (kernels="hogbom=gpu,fft=gpu"): CuPy with its NVRTC and cuFFT, Linux x86-64.
+gpu = ["cupy-cuda13x[ctk]>=14.2; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
 
 interactive = [
   "matplotlib",
@@ -80,7 +84,7 @@ all = [
 [build-system]
 # Include numpy so headers are present at build time
 requires = [
-  "scikit-build-core>=0.5.0",
+  "scikit-build-core>=0.10",
   "pybind11>=2.10.0",
   "setuptools",
   "wheel",
@@ -110,6 +114,24 @@ build-type = "Release"
 
 [tool.scikit-build.build]
 verbose = false
+
+[tool.scikit-build.messages]
+# pip shows these only with -v (or when the build fails); the installed package keeps the same facts in
+# astroviper._kernels._build_info: python -m astroviper._kernels --report.
+after-success = "AstroVIPER is built: python -m astroviper._kernels --report lists the kernel modules built and whether GPU kernels can run here."
+after-failure = "AstroVIPER's C++ extensions need GCC >= 14, Clang >= 19 or Apple Clang >= 17 (Xcode 16.3); e.g. CXX=g++-14 pip install -e . (NVHPC is not supported)."
+
+[tool.cibuildwheel]
+# The wheel builds require every fast kernel module (and, on Linux, asp=gpu's host module): a module the build
+# would skip stops it instead, so no wheel ships without its kernels.
+config-settings = { "cmake.define.ASTROVIPER_REQUIRE_FAST_KERNELS" = "ON" }
+
+[[tool.cibuildwheel.overrides]]
+select = "*-manylinux_*"
+config-settings = { "cmake.define.ASTROVIPER_REQUIRE_FAST_KERNELS" = "ON", "cmake.define.ASTROVIPER_REQUIRE_GPU_HOST" = "ON" }
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }  # the oldest macOS of pyfftw's and arcae's arm64 wheels
 
 [tool.scikit-build.cmake.define]
 PYBIND11_FINDPYTHON = "ON"

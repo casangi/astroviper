@@ -373,7 +373,11 @@ def moments(
         makes with other distributed applications are kept in
         ``<name>_report_files`` next to the output store. It is made after
         the output is written: a failure while making it is logged and leaves
-        the results intact. ``None`` (default): no report.
+        the results intact. The reports of ``image_cube_single_field`` and
+        ``simulate_processing_set`` start with the parameters of the call and
+        the kernels that ran: for them a ``kernels`` selection without a
+        ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
+        results do not change). ``None`` (default): no report.
 
     Returns
     -------
