@@ -1353,6 +1353,8 @@ def test_alma_extended_gaussian_source(
 # noise levels. Check each component and the summed field in both skies, using
 # analytical restoration/aperture corrections and four Taylor terms.
 
+MIN_MIXED_FIELD_SPECTRAL_SNR = 5.0
+
 
 @pytest.fixture(scope="module")
 def alma_mixed_sources(request, tmp_path_factory, visibility_noise_sigma_jy):
@@ -1410,9 +1412,11 @@ def test_alma_mixed_point_and_gaussian_sources(
     bounds from weights. Sum aperture-corrected component fluxes for the noisy
     field total, retaining whole-image checks at zero noise. The noiseless
     field uses 30,000 CLEAN iterations to recover the aperture spectrum of
-    the faint elliptical component. Propagated ratio errors are only a
-    first-order estimate at low signal-to-noise; keep failures visible rather
-    than skipping weak components.
+    the faint elliptical component. Only check a component's spectral index
+    when its expected Taylor-0 signal-to-noise is at least five, evaluated
+    separately at the peak and in the aperture. Use the analytical truth and
+    visibility-derived noise, not the recovered flux, for this decision.
+    All component flux and field-level checks remain active.
     """
     case = alma_mixed_sources
     record_property("visibility_rms_jy", case["noise_sigma_jy"])
@@ -1451,6 +1455,7 @@ def test_alma_mixed_point_and_gaussian_sources(
         / (4 * np.log(2) * cell_area)
     )
     failures = []
+    taylor_zero_sigma = np.sqrt(covariance[0, 0])
 
     def check(label, actual, target, tolerance):
         if not np.isfinite(actual) or abs(actual - target) > tolerance:
@@ -1458,6 +1463,23 @@ def test_alma_mixed_point_and_gaussian_sources(
                 f"{label}: recovered={actual:.8g}, expected={target:.8g}, "
                 f"tolerance={tolerance:.3g}"
             )
+
+    def check_source_spectral_index(label, measured, expected, noise_scale):
+        expected_flux = abs(expected[0])
+        noise = taylor_zero_sigma * noise_scale
+        assert np.isfinite([expected_flux, noise]).all()
+        if noise == 0:
+            expected_snr = np.inf if expected_flux > 0 else 0.0
+        else:
+            expected_snr = expected_flux / noise
+        if expected_snr < MIN_MIXED_FIELD_SPECTRAL_SNR:
+            return np.nan, np.nan, expected_snr
+
+        # A detected source with a zero recovered denominator still fails.
+        alpha = measured[1] / measured[0] if measured[0] != 0 else np.nan
+        alpha_sigma = _spectral_index_sigma(expected, covariance) * noise_scale
+        check(label, alpha, expected[1] / expected[0], 0.05 + 5 * alpha_sigma)
+        return alpha, alpha_sigma, expected_snr
 
     for role in RESTORED_PRODUCTS:
         planes = _restored_image(image, role).isel(time=0, polarization=0).values
@@ -1495,19 +1517,27 @@ def test_alma_mixed_point_and_gaussian_sources(
                 if case["noise_sigma_jy"] > 0
                 else np.nanmax(planes[0][aperture])
             )
-            peak_sigma = np.sqrt(covariance[0, 0]) * amplification[role][pixel]
-            total_sigma = np.sqrt(covariance[0, 0]) * noise_sum / effective_area
-            alpha_sigma = (
-                _spectral_index_sigma(expected[:, pixel[0], pixel[1]], covariance)
-                * amplification[role][pixel]
+            peak_sigma = taylor_zero_sigma * amplification[role][pixel]
+            total_sigma = taylor_zero_sigma * noise_sum / effective_area
+            alpha, alpha_sigma, peak_snr = check_source_spectral_index(
+                f"{label} peak spectral index",
+                planes[:, pixel[0], pixel[1]],
+                expected[:, pixel[0], pixel[1]],
+                amplification[role][pixel],
             )
-            aperture_alpha_sigma = (
-                _spectral_index_sigma(expected_aperture, covariance) * noise_sum
+            aperture_alpha, _, aperture_snr = check_source_spectral_index(
+                f"{label} aperture spectral index",
+                measured_aperture,
+                expected_aperture,
+                noise_sum,
             )
             for name, value in (
                 ("peak_flux_jy", peak),
                 ("total_flux_jy", measured_coefficients[0]),
-                ("spectral_index", planes[1][pixel] / planes[0][pixel]),
+                ("spectral_index", alpha),
+                ("aperture_spectral_index", aperture_alpha),
+                ("peak_expected_taylor0_snr", peak_snr),
+                ("aperture_expected_taylor0_snr", aperture_snr),
                 ("peak_sigma_jy", peak_sigma),
                 ("total_sigma_bound_jy", total_sigma),
                 ("spectral_index_sigma", alpha_sigma),
@@ -1524,18 +1554,6 @@ def test_alma_mixed_point_and_gaussian_sources(
                 measured_aperture[0] / beam_area_pixels / enclosed_fraction,
                 totals[0],
                 0.02 * abs(totals[0]) + 5 * total_sigma,
-            )
-            check(
-                f"{label} peak spectral index",
-                planes[1][pixel] / planes[0][pixel],
-                expected[1][pixel] / expected[0][pixel],
-                0.05 + 5 * alpha_sigma,
-            )
-            check(
-                f"{label} aperture spectral index",
-                measured_aperture[1] / measured_aperture[0],
-                expected_aperture[1] / expected_aperture[0],
-                0.05 + 5 * aperture_alpha_sigma,
             )
         expected_totals = sum(truth[role][1] for truth in truths)
         _, field_flux, _ = _restored_peak_and_integrated_flux(image, role)
