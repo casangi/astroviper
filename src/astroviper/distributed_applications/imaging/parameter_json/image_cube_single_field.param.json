@@ -65,5 +65,17 @@
         "report": { "type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"] },
         "report_known_sky_image": { "type": ["str"], "nullable": true },
         "find_continuum_first_round": { "type": "boolean" }
+    },
+    "make_report": {
+        "return_dict": {
+            "required": true,
+            "type": ["dict"],
+            "allow_unknown": true,
+            "schema": {
+                "report_arguments": { "required": true, "type": ["dict"] }
+            }
+        },
+        "report": { "type": ["str"], "allowed": ["html", "pdf", "notebook"] },
+        "thread_info": { "type": ["dict"], "nullable": true }
     }
 }

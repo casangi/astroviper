@@ -18,5 +18,14 @@
     "monitor_resources_seconds": {"type": ["int", "float"], "nullable": true},
     "report": {"type": ["str"], "nullable": true, "allowed": ["html", "pdf", "notebook"]},
     "input_checked": {"type": "boolean"}
+  },
+  "make_report": {
+    "return_dict": {
+      "required": true,
+      "type": ["dict"],
+      "allow_unknown": true,
+      "schema": {"report_arguments": {"required": true, "type": ["dict"]}}
+    },
+    "report": {"type": ["str"], "allowed": ["html", "pdf", "notebook"]}
   }
 }

@@ -19,9 +19,9 @@ IMAGING = Path(imaging.__file__).resolve().parent
 PARAMETER_JSON = IMAGING / "parameter_json"
 #: {module: the functions its schema describes (toolviper's keys)}.
 SCHEMAS = {
-    "find_continuum_ultra": ["find_continuum_ultra"],
+    "find_continuum_ultra": ["find_continuum_ultra", "make_report"],
     "image_continuum_single_field": ["image_continuum_single_field"],
-    "image_cube_single_field": ["image_cube_single_field"],
+    "image_cube_single_field": ["image_cube_single_field", "make_report"],
     "image_cube_single_field_delphi": ["image_cube_single_field_delphi"],
     "point_spread_function_cube_single_field": [
         "point_spread_function_cube_single_field"
@@ -69,3 +69,25 @@ def test_only_parameter_json_holds_imaging_schemas():
         f"{module_name}.param.json" for module_name in SCHEMAS
     )
     assert list(IMAGING.glob("*.param.json")) == []
+
+
+@pytest.mark.parametrize(
+    "module_name", ["find_continuum_ultra", "image_cube_single_field"]
+)
+@pytest.mark.parametrize(
+    "return_dict, report",
+    [
+        ({"deconvolution": {}}, "html"),
+        ({"report_arguments": {}}, "docx"),
+        ({"report_arguments": {}}, None),
+    ],
+    ids=["no report_arguments", "an unknown format", "no format"],
+)
+def test_make_report_refuses_what_it_cannot_make(
+    module_name, return_dict, report, no_package_search
+):
+    from toolviper.utils.parameter import ParameterError
+
+    module = importlib.import_module(f"{imaging.__name__}.{module_name}")
+    with pytest.raises(ParameterError):  # the "make_report" block of the schema
+        module.make_report(return_dict, report=report)

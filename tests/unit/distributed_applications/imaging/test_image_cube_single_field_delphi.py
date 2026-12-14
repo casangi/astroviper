@@ -519,6 +519,8 @@ def test_delphi_end_to_end_with_stand_in_psf_pass(ps_store, tmp_path, psf_calls)
         "derived",
         "provenance",
     }
+    # make_report makes the report of the run from it
+    assert result["report_arguments"]["image_store"] == image_store
     img = load_image(image_store)
     size = result["parameters"]["image_cube_single_field"]["image_params"]["image_size"]
     assert img.sizes["l"] == size[0] and img.sizes["m"] == size[1]

@@ -258,7 +258,9 @@ def image_cube_single_field_delphi(
         "delphi_inputs": {the arguments of this call, with
         processing_function_threads as resolved}}}``. Otherwise the result
         of :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.image_cube_single_field`
-        with the parameters added under ``"parameters"``.
+        with the parameters added under ``"parameters"``;
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
+        makes its report (the run makes none).
 
     Raises
     ------

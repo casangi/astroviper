@@ -239,7 +239,19 @@ of the worker slots and of the tasks); the application's results section lives
 in `<application>_report.py`, built with `utils.report.Report` and the
 pyplot-free figures of `utils/report_plots.py`: next to the application or, for
 the applications at the top of `distributed_applications/imaging/`, in its
-`reports_generation/` package. For the task stream and the
+`reports_generation/` package. `image_cube_single_field` and
+`find_continuum_ultra` return, with or without `report`,
+`return_dict["report_arguments"]`: copies (not the caller's objects) of the
+keyword arguments of their report function but `return_dict`, `report` and
+`thread_info`. Their module's `make_report(return_dict, report="html", ...)` passes
+them to the report function; it is validated by the `"make_report"` block of the
+module's schema and has no configuration validator, so no `input_checked`. The
+application hands it to `utils.report.make_report`; a user calls it to make the
+report of a finished run later (a direct call raises). A new argument of such a
+report function goes into `report_arguments`. Import `make_report` with
+`from <module> import make_report`: the package `distributed_applications.imaging`
+binds each application function over its module's name, so
+`import <module> as name` gives the function. For the task stream and the
 resource monitor, a node task records `start_unixtime` and its execution identity
 (`hostname`, `process_pid`, `thread_native_id`, `worker_name`) and returns a dict.
 Right before its first compute the application records what its graphs run on
@@ -820,9 +832,11 @@ per-variable nodes.
   `tests/unit/distributed_applications/imaging/test_parameter_json.py` pins the
   imaging folder. JSON schemas check basic structure, types, and allowed
   strings; numerical bounds and conditional relationships belong in Python.
-  A schema runs only at the distributed application it decorates; the validators
-  of `processing_functions/imaging/config_check/` can also run below it (next
-  bullet), so an allowed-value list may be in both: change both together.
+  A schema runs only at the function it decorates (a distributed application, or
+  the `make_report` of its module); the validators of
+  `processing_functions/imaging/config_check/` can also run below it (next
+  bullet), so an allowed-value list may be in both: change both together (the
+  report formats also in `utils.report.REPORT_FORMATS`).
   - **Validate at every callable layer:** distributed applications, node tasks,
     and processing functions validate direct calls by default. Imaging entry
     points use keyword-only `input_checked=False`. Import and call the applicable

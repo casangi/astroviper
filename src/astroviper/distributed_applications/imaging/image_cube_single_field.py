@@ -1,4 +1,5 @@
 import contextlib
+import copy
 import functools
 import inspect
 import json
@@ -868,13 +869,19 @@ def image_cube_single_field(
         ``simulate_processing_set`` start with the parameters of the call and
         the kernels that ran: for them a ``kernels`` selection without a
         ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
-        results do not change). ``None`` (default): no report.
+        results do not change).
+        The report of a finished run can also be made later, from the dict
+        it returns, with
+        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`
+        (a run without ``report`` records less for it; see its Notes).
+        ``None`` (default): no report.
     report_known_sky_image : str, optional
-        With ``report``: a Zarr image store whose ``SKY`` variable is the
-        known sky in Jy/pixel on the image grid, such as the sky a simulation
-        predicted the visibilities from. The report's maximum over frequency
-        then also compares the images with it (see the ``known_sky_image``
-        parameter of
+        For the report (made with ``report``, or later by :func:`make_report`,
+        which reads it from ``"report_arguments"``): a Zarr image store whose
+        ``SKY`` variable is the known sky in Jy/pixel on the image grid, such
+        as the sky a simulation predicted the visibilities from. The report's
+        maximum over frequency then also compares the images with it (see the
+        ``known_sky_image`` parameter of
         :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`).
         ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
@@ -944,7 +951,8 @@ def image_cube_single_field(
     -------
     dict
         ``{"timing_node_tasks", "deconvolution", "image_statistics",
-        "timing_distributed_application", "compute_resources", "report"}``:
+        "timing_distributed_application", "compute_resources",
+        "report_arguments", "report"}``:
 
         * ``"timing_node_tasks"`` is a :class:`pandas.DataFrame` with one row per
           frequency chunk and a ``T_*`` column per processing function (the
@@ -974,10 +982,25 @@ def image_cube_single_field(
           the grand total ``T_total``.
         * ``"compute_resources"``: what the graphs ran on, see
           :func:`astroviper.utils.data_partitioning.get_compute_resources`.
+        * ``"report_arguments"``, with or without ``report``: what the report
+          of the run reads besides this dict, the keyword arguments that
+          :func:`make_report` passes to the report function:
+          ``image_store`` (the store written), ``output_image_format``,
+          ``image_data_variables_keep`` (the variables written),
+          ``restoring_beam``, ``planes_without_fit`` (FITS output: which
+          planes ``(frequency, polarization)`` of each image variable had no
+          beam fit before the run filled its ``BEAMS`` rows; ``None`` for
+          Zarr), ``parameters`` (a copy of the call's arguments, those of a
+          ``parameters_file`` included), ``kernels`` (the value the node
+          tasks were given), ``parameter_defaults`` (the defaults of this
+          function's signature), ``kernel_selection`` (``{kernel:
+          implementation}`` of ``kernels``; ``None`` without) and
+          ``known_sky_image`` (``report_known_sky_image``).
         * ``"report"`` is the path of the report file written (``None``
-          without one, for ``report="notebook"`` and when the report failed).
-          With a report the image statistics of the residual also hold
-          ``entropy``, the entropy of every plane's final residual.
+          without one, for ``report="notebook"`` and when the report failed;
+          :func:`make_report` makes it later from this dict). With a report
+          the image statistics of the residual also hold ``entropy``, the
+          entropy of every plane's final residual.
         * ``"find_continuum_first_round"`` (with
           ``find_continuum_first_round=True``) is ``{"store",
           "primary_beam_limit", "complete", "moments_complete"}``: the path of
@@ -992,7 +1015,7 @@ def image_cube_single_field(
 
     Notes
     -----
-    The report (see
+    The report (made by :func:`make_report`, see
     :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`)
     starts with the parameters of the call and the kernels that ran; its
     results section: cross sections of the point spread function (Stokes I,
@@ -1019,6 +1042,10 @@ def image_cube_single_field(
     fit holding the beam ``tclean`` gives them, the first beam of largest area
     of the planes with one (a circle of 1e-6 arcsec when no plane has one).
 
+    The call's arguments are deep-copied for ``"report_arguments"`` before
+    any work: an argument that :func:`copy.deepcopy` cannot copy, such as a
+    :class:`types.MappingProxyType`, raises ``TypeError``.
+
     The Zarr image store is created with :func:`xradio.image.write_image`.
     XRADIO versions that give image Zarr stores the ``.img.zarr`` extension
     give it to an ``image_store`` without it (``cube.zarr`` gives
@@ -1036,8 +1063,9 @@ def image_cube_single_field(
     first (:func:`xradio.measurement_set.convert_msv2_to_processing_set`) or
     using fewer, wider tasks is faster.
     """
-    # The call as made, for the report.
-    call_parameters = dict(locals())
+    # The call as made, for the report: a copy, which the caller's later
+    # changes do not reach and which shares no default list of this function.
+    call_parameters = copy.deepcopy(dict(locals()))
     from astroviper.utils.data_partitioning import resolve_processing_function_threads
 
     processing_function_threads = resolve_processing_function_threads(
@@ -1547,42 +1575,166 @@ def image_cube_single_field(
         ).to_string(float_format="{:.3f}".format)
     )
 
+    # What a report of the run reads besides this dict, with or without
+    # report: the keyword arguments of the report function but return_dict,
+    # report and thread_info. The defaults are read here, as only CHAIN
+    # functions may read this function's signature (test_kernels_threading).
+    kernel_selection = None
+    if kernels is not None:
+        from astroviper._kernels import parse_kernels
+
+        kernel_selection = dict(parse_kernels(kernels).selection)
+    imaging_dict["report_arguments"] = {
+        "image_store": image_store,
+        "output_image_format": output_image_format,
+        "image_data_variables_keep": list(image_data_variables_keep),
+        "restoring_beam": call_parameters["restoring_beam"],
+        "planes_without_fit": planes_without_fit,
+        "parameters": call_parameters,
+        "kernels": copy.deepcopy(kernels),
+        "parameter_defaults": copy.deepcopy(
+            {
+                name: parameter.default
+                for name, parameter in inspect.signature(
+                    image_cube_single_field
+                ).parameters.items()
+                if parameter.default is not inspect.Parameter.empty
+            }
+        ),
+        "kernel_selection": kernel_selection,
+        "known_sky_image": report_known_sky_image,
+    }
     imaging_dict["report"] = None
     if report is not None:
-        from inspect import signature
+        # The module, not its make_report: that name would be local to this
+        # whole function.
+        import astroviper.utils.report
 
-        from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
-            image_cube_single_field_report,
-        )
-        from astroviper.utils.report import make_report
-
-        # The defaults of the call and the selection, which the report shows.
-        parameter_defaults = {
-            name: parameter.default
-            for name, parameter in signature(image_cube_single_field).parameters.items()
-        }
-        kernel_selection = None
-        if kernels is not None:
-            from astroviper._kernels import parse_kernels
-
-            kernel_selection = dict(parse_kernels(kernels).selection)
-        imaging_dict["report"] = make_report(
-            image_cube_single_field_report,
-            imaging_dict,
-            image_store=image_store,
-            report=report,
-            output_image_format=output_image_format,
-            image_data_variables_keep=image_data_variables_keep,
-            thread_info=thread_info,
-            restoring_beam=restoring_beam,
-            planes_without_fit=planes_without_fit,
-            parameters=call_parameters,
-            parameter_defaults=parameter_defaults,
-            kernel_selection=kernel_selection,
-            kernels=kernels,
-            known_sky_image=report_known_sky_image,
+        imaging_dict["report"] = astroviper.utils.report.make_report(
+            make_report, imaging_dict, report=report, thread_info=thread_info
         )
     return imaging_dict
+
+
+@shares_param_docs
+@toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
+def make_report(
+    return_dict: dict, report: str = "html", thread_info: dict | None = None
+) -> str | None:
+    """Make the report of an ``image_cube_single_field`` run from its return dict.
+
+    A run given ``report`` makes its report with this function once its
+    output is written, through :func:`astroviper.utils.report.make_report`,
+    which logs a failure and keeps the results. Called after the run, it
+    makes the report of a run made without ``report``, again in another
+    format, or after a report failed, also in another session from a return
+    dict saved with ``pickle`` (its ``"report_arguments"`` holds the call's
+    arguments, which must then pickle: a ``lambda`` as the
+    ``partition_filter`` of ``msv2_open_options`` does not). It passes
+    ``return_dict`` and its ``"report_arguments"`` to
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`,
+    which reads the files of the run.
+
+    Parameters
+    ----------
+    return_dict : dict
+        The dict the distributed application returned, with or without
+        ``report`` (also a copy saved with ``pickle``, when everything in its
+        ``"report_arguments"`` pickles): its results and ``"report_arguments"``,
+        what the report reads besides them. It is not modified.
+    report : str, optional
+        The report to make: ``"html"`` (default; one self contained file) or
+        ``"pdf"``, written where a run of the application with this
+        ``report`` writes it, or ``"notebook"``, displayed in the calling
+        Jupyter notebook.
+    thread_info : dict, optional
+        Thread information for the maximum over frequency, which the report
+        makes with
+        :func:`~astroviper.distributed_applications.image_analysis.moments.moments`,
+        as :func:`~astroviper.utils.data_partitioning.get_thread_info` returns
+        it. ``None`` (default): ``moments`` queries the cluster. The run
+        passes its own ``thread_info``.
+
+    Returns
+    -------
+    str or None
+        The path of the report written, ``<name>_report.html`` or
+        ``<name>_report.pdf`` next to the image store (``cube.img.zarr``
+        gives ``cube_report.html``), replacing a report there; the maps it
+        makes are kept in ``<name>_report_files``. ``None`` for
+        ``"notebook"``.
+
+    Raises
+    ------
+    toolviper.utils.parameter.ParameterError
+        A ``ValueError``, from the ``"make_report"`` block of the module's
+        schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``,
+        ``thread_info`` is not a dict or ``None``, or ``return_dict`` is not
+        a dict holding ``"report_arguments"`` (not a return dict of the
+        application, or one of an AstroVIPER without this function).
+
+    See Also
+    --------
+    image_cube_single_field : The run, which makes this report with ``report``.
+    astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report
+
+    Notes
+    -----
+    A direct call raises what the report raises (an image store that is
+    gone, for example), where the run logs it.
+
+    A run without ``report`` records less, and its report leaves out, each
+    with a note:
+
+    - the counts of the samples beyond the uv grid (the ``uv_grid_*``
+      columns of ``timing_node_tasks`` are counted only for a report);
+    - the entropy of the final residual;
+    - what reads ``beam_fit_params_point_spread_function`` (the cross
+      sections of the point spread function, the clean beams, the PSF beams
+      against the restoring beam and the fluxes of the residual in Jy): a
+      run keeps it for a report with ``point_spread_function`` or a restore
+      to a ``restoring_beam``, otherwise only when
+      ``image_data_variables_keep`` names it or ``find_continuum_first_round``
+      is set;
+    - the kernel trace of a ``kernels`` selection without a ``"trace"``: the
+      kernels section then shows the selection, not what ran.
+
+    Naming that variable and giving a ``"trace"`` records the last two
+    without a report.
+
+    The report reads the files where the run had them: the image store,
+    the input processing set, ``clean_mask``, the known sky and the kernel
+    trace; a relative path is resolved from the current working directory.
+    For an image store that was moved, or a known sky the run was not
+    given, pass a copy of ``return_dict`` whose ``"report_arguments"``
+    holds the new ``"image_store"`` or ``"known_sky_image"``. The dict that
+    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_delphi.image_cube_single_field_delphi`
+    returns works too.
+
+    Import this function with ``from ... import make_report``, as in the
+    Examples: the package ``astroviper.distributed_applications.imaging``
+    binds the function ``image_cube_single_field`` over the module's name,
+    so ``import astroviper.distributed_applications.imaging.image_cube_single_field as module``
+    gives that function, which has no ``make_report``.
+
+    Examples
+    --------
+    >>> from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    ...     make_report,
+    ... )
+    >>> path = make_report(return_dict, report="pdf")  # doctest: +SKIP
+    """
+    # Imported here: the tests replace it, and only a report needs it.
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
+        image_cube_single_field_report,
+    )
+
+    return image_cube_single_field_report(
+        return_dict,
+        report=report,
+        thread_info=thread_info,
+        **return_dict["report_arguments"],
+    )
 
 
 def _kept_image_variables(

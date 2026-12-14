@@ -220,6 +220,9 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
     import IPython.display
 
     import astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report as module
+    from astroviper.distributed_applications.imaging.image_cube_single_field import (
+        make_report,
+    )
 
     shown = []
     monkeypatch.setattr(IPython.display, "display", shown.append)
@@ -235,6 +238,8 @@ def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypa
     assert result["report"] is None  # logged; the run's results are intact
     assert not result["deconvolution"] == {}
     assert not os.path.exists(tmp_path / "again_report.html")
+    with pytest.raises(RuntimeError, match="no report"):  # a direct call raises
+        make_report(result)
 
 
 def test_pdf_report_of_fits_output(processing_set, tmp_path):
@@ -290,8 +295,15 @@ def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
 
 
 def test_report_after_the_run(processing_set, tmp_path):
-    """The report function makes the report of a finished run; what the run
-    did not write is left out with a note."""
+    """make_report makes the report of a finished run made without one from
+    its return dict alone, here through pickle as in another session; what
+    the run did not write or record is left out with a note."""
+    import pickle
+    from inspect import signature
+
+    from astroviper.distributed_applications.imaging.image_cube_single_field import (
+        make_report,
+    )
     from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         image_cube_single_field_report,
     )
@@ -305,8 +317,18 @@ def test_report_after_the_run(processing_set, tmp_path):
         restore=False,
         restoration_output="apparent",
     )
-    path = image_cube_single_field_report(result, image_store, report="html")
+    assert result["report"] is None
+    # the arguments of the report function but those make_report passes itself
+    assert set(result["report_arguments"]) == set(
+        signature(image_cube_single_field_report).parameters
+    ) - {"return_dict", "report", "thread_info"}
+    copied = pickle.loads(pickle.dumps(result))
+    path = make_report(copied)
+    assert copied.keys() == result.keys() and copied["report"] is None  # not modified
+    assert path == str(tmp_path / "dirty_report.html")
     text = _text(path)
+    assert "The parameters the call set." in text
+    assert "The samples beyond the uv grid were not counted" in text
     assert "The point spread function was not kept" in text
     assert "No restoring beam: beam_fit_params_sky_restored was not written" in text
     assert "No model: sky_model was not written." in text

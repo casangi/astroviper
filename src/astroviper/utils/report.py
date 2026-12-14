@@ -141,8 +141,10 @@ def make_report(report_function, *args, **kwargs):
     Parameters
     ----------
     report_function : callable
-        The application's report function, e.g.
-        :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`.
+        The function that makes the report, such as the ``make_report`` of an
+        application's module
+        (:func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`)
+        or a report function.
     *args, **kwargs
         Passed to ``report_function``.
 
@@ -1069,11 +1071,7 @@ def add_report_time(document, return_dict):
     document.text(
         f"Making this report took {elapsed:.1f} s (its figures and the images it "
         "makes), after the application"
-        + (
-            f"'s TOTAL of {total:.1f} s: the call took about {total + elapsed:.1f} s."
-            if total is not None
-            else "."
-        )
+        + (f"'s TOTAL of {total:.1f} s." if total is not None else ".")
     )
 
 

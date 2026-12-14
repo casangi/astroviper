@@ -528,7 +528,8 @@ def test_report_time_is_added_after_the_run():
     add_report_time(document, {"timing_distributed_application": {"T_total": 4.0}})
     assert ("subsection", ("This report",), {}) in document.calls
     (text,) = _calls(document, "text")
-    assert "after the application's TOTAL of 4.0 s" in text[0]
+    # true for a report made later too: no duration of the call is claimed
+    assert text[0].endswith("after the application's TOTAL of 4.0 s.")
 
 
 def test_processing_section_of_one_task(tmp_path):

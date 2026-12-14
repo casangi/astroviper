@@ -380,7 +380,10 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
                 "processing section of every distributed application and the results:\n"
                 "the ranges, flags, the spectrum of the last computed round with its\n"
                 "selection, the rounds and the passes. A failure while making it is\n"
-                "logged and leaves the results intact. ``None`` (default): no report."
+                "logged and leaves the results intact. The report of a finished run can\n"
+                "also be made later, from the dict it returns, with\n"
+                ":func:`~astroviper.distributed_applications.imaging.find_continuum_ultra.make_report`.\n"
+                "``None`` (default): no report."
             ),
             "input_checked": (
                 "Skip the configuration checks already done by the calling layer. The\n"
@@ -537,6 +540,28 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
         "primary beam is invalid [tclean ``pblimit``]."
     ),
 }
+
+# The report parameter of the distributed applications, without its last
+# sentence ("``None`` (default): no report."), which each text ends with.
+_REPORT_DOC = (
+    'Make a report of the run: ``"html"`` (one self contained file) or\n'
+    '``"pdf"``, written next to the output store as\n'
+    "``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``\n"
+    'gives ``cube_report.html``), or ``"notebook"``, displayed in the\n'
+    "calling Jupyter notebook. The report has a processing section common\n"
+    "to all distributed applications (performance measures, timing, task\n"
+    "stream, task times and, with ``monitor_resources_seconds``, the CPU,\n"
+    "memory and I/O of the cluster, of every worker slot and of the tasks)\n"
+    "and a results section of the application's own; the products it\n"
+    "makes with other distributed applications are kept in\n"
+    "``<name>_report_files`` next to the output store. It is made after\n"
+    "the output is written: a failure while making it is logged and leaves\n"
+    "the results intact. The reports of ``image_cube_single_field`` and\n"
+    "``simulate_processing_set`` start with the parameters of the call and\n"
+    "the kernels that ran: for them a ``kernels`` selection without a\n"
+    '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
+    "results do not change)."
+)
 
 IMAGING_PARAM_DOCS = {
     "full_image_frequencies": (
@@ -1372,24 +1397,28 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "image_store": "Path/URL of the on-disk Zarr image cube.",
     # Shared by every distributed application that makes a report.
-    "report": (
-        'Make a report of the run: ``"html"`` (one self contained file) or\n'
-        '``"pdf"``, written next to the output store as\n'
-        "``<name>_report.html`` or ``<name>_report.pdf`` (``cube.img.zarr``\n"
-        'gives ``cube_report.html``), or ``"notebook"``, displayed in the\n'
-        "calling Jupyter notebook. The report has a processing section common\n"
-        "to all distributed applications (performance measures, timing, task\n"
-        "stream, task times and, with ``monitor_resources_seconds``, the CPU,\n"
-        "memory and I/O of the cluster, of every worker slot and of the tasks)\n"
-        "and a results section of the application's own; the products it\n"
-        "makes with other distributed applications are kept in\n"
-        "``<name>_report_files`` next to the output store. It is made after\n"
-        "the output is written: a failure while making it is logged and leaves\n"
-        "the results intact. The reports of ``image_cube_single_field`` and\n"
-        "``simulate_processing_set`` start with the parameters of the call and\n"
-        "the kernels that ran: for them a ``kernels`` selection without a\n"
-        '``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the\n'
-        "results do not change). ``None`` (default): no report."
+    "report": _REPORT_DOC + " ``None`` (default): no report.",
+    "image_cube_single_field.report": (
+        _REPORT_DOC
+        + "\nThe report of a finished run can also be made later, from the dict\n"
+        "it returns, with\n"
+        ":func:`~astroviper.distributed_applications.imaging.image_cube_single_field.make_report`\n"
+        "(a run without ``report`` records less for it; see its Notes).\n"
+        "``None`` (default): no report."
+    ),
+    # The make_report functions of image_cube_single_field and
+    # find_continuum_ultra.
+    "make_report.return_dict": (
+        "The dict the distributed application returned, with or without\n"
+        "``report`` (also a copy saved with ``pickle``, when everything in its\n"
+        '``"report_arguments"`` pickles): its results and ``"report_arguments"``,\n'
+        "what the report reads besides them. It is not modified."
+    ),
+    "make_report.report": (
+        'The report to make: ``"html"`` (default; one self contained file) or\n'
+        '``"pdf"``, written where a run of the application with this\n'
+        '``report`` writes it, or ``"notebook"``, displayed in the calling\n'
+        "Jupyter notebook."
     ),
     "task_id": "Identifier of the parallel chunk being processed.",
     "task_coords": (
