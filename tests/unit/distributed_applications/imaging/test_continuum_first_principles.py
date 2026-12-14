@@ -716,7 +716,7 @@ def test_alma_centre_point_source_flux_recovery(
 # 2. Central point source: spectral-index sweep
 # -----------------------------------------------------------------------------
 # No noise, fixed 1 Jy reference flux, alpha=-2 to +2. Check Taylor coefficients,
-# peak/total flux and alpha in both skies against cubic-fit and physical truth.
+# peak/aperture flux and alpha in both skies against cubic-fit and physical truth.
 
 
 @pytest.fixture(
@@ -737,14 +737,16 @@ def alma_spectral_source(request, tmp_path_factory):
 
 
 def test_alma_centre_point_source_spectral_index_sweep(
-    tmp_path, alma_spectral_source, continuum_configuration
+    tmp_path, alma_spectral_source, continuum_configuration, record_property
 ):
-    """Recover peak/total flux and slope in both skies as spectral index varies.
+    """Recover peak/aperture flux and slope in both skies as spectral index varies.
 
     Negative indices have a small, unavoidable cubic-fit bias. Check the imager
     against an independent least-squares oracle as well as the physical 1 Jy
     reference flux. Equal sampling and unit noiseless weights give equal channel
     weights. The nonnegative indices in this sweep are exactly representable.
+    Use the noise sweep's 12 arcsec aperture and enclosed restoring-beam area
+    so beam-corrected residuals far from the source do not enter its flux.
     """
     case = alma_spectral_source
     image, centre = _image_alma_point_source(
@@ -756,12 +758,10 @@ def test_alma_centre_point_source_spectral_index_sweep(
     x_frequency = (case["frequencies"] - 100e9) / 100e9
     design = np.vander(x_frequency, 4, increasing=True)
     expected_coefficients = np.linalg.lstsq(design, case["spectrum_jy"], rcond=None)[0]
+    aperture, enclosed_beam_pixels, _ = _source_aperture(image, centre)
     for role in RESTORED_PRODUCTS:
-        coefficients = (
-            _restored_image(image, role)
-            .isel(time=0, polarization=0, l=centre[0], m=centre[1])
-            .values
-        )
+        sky = _restored_image(image, role).isel(time=0, polarization=0)
+        coefficients = sky.isel(l=centre[0], m=centre[1]).values
         np.testing.assert_allclose(
             coefficients,
             expected_coefficients,
@@ -774,7 +774,10 @@ def test_alma_centre_point_source_spectral_index_sweep(
             f"{role} spectral index"
         )
 
-        peak, integrated, restored = _restored_peak_and_integrated_flux(image, role)
+        restored = sky.isel(frequency_polynomial=0)
+        peak = float(restored.max(skipna=True))
+        integrated = np.nansum(restored.values[aperture]) / enclosed_beam_pixels
+        record_property(f"{role}_integrated_flux_jy", integrated)
         assert (
             np.unravel_index(np.nanargmax(restored.values), restored.shape) == centre
         ), role
