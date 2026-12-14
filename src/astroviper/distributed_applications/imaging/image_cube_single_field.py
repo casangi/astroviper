@@ -875,7 +875,7 @@ def image_cube_single_field(
         predicted the visibilities from. The report's maximum over frequency
         then also compares the images with it (see the ``known_sky_image``
         parameter of
-        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_report.image_cube_single_field_report`).
+        :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`).
         ``None`` (default): no comparison.
     find_continuum_first_round : bool, optional
         Also make findContinuum's first round of the Stokes I cube as each
@@ -993,7 +993,7 @@ def image_cube_single_field(
     Notes
     -----
     The report (see
-    :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_report.image_cube_single_field_report`)
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`)
     starts with the parameters of the call and the kernels that ran; its
     results section: cross sections of the point spread function (Stokes I,
     centre channel) with the fitted Gaussian and the pixels across its beam;
@@ -1551,7 +1551,7 @@ def image_cube_single_field(
     if report is not None:
         from inspect import signature
 
-        from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
+        from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
             image_cube_single_field_report,
         )
         from astroviper.utils.report import make_report

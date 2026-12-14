@@ -142,7 +142,7 @@ def make_report(report_function, *args, **kwargs):
     ----------
     report_function : callable
         The application's report function, e.g.
-        :func:`~astroviper.distributed_applications.imaging.image_cube_single_field_report.image_cube_single_field_report`.
+        :func:`~astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report.image_cube_single_field_report`.
     *args, **kwargs
         Passed to ``report_function``.
 

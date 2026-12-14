@@ -534,7 +534,7 @@ def find_continuum_ultra(
             )
         )
     if report is not None:
-        from astroviper.distributed_applications.imaging.find_continuum_ultra_report import (
+        from astroviper.distributed_applications.imaging.reports_generation.find_continuum_ultra_report import (
             find_continuum_ultra_report,
         )
         from astroviper.utils.report import make_report

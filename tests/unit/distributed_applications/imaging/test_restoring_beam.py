@@ -266,7 +266,7 @@ def test_fits_rows_without_a_fit_hold_the_tclean_beam(flagged_processing_set, tm
 
 def _record_at_report(monkeypatch, read):
     """What ``read()`` returns when the driver starts its report."""
-    import astroviper.distributed_applications.imaging.image_cube_single_field_report as report_module
+    import astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report as report_module
 
     recorded = []
     report_function = report_module.image_cube_single_field_report

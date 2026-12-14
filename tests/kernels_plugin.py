@@ -136,7 +136,8 @@ MANIFEST = {
     | _DFT_IMAGE
     | _GRID
     | _HOGBOM_CUBE,
-    f"{_DA}/imaging/test_image_cube_single_field_report.py": _GRID | _HOGBOM_CUBE,
+    f"{_DA}/imaging/reports_generation/test_image_cube_single_field_report.py": _GRID
+    | _HOGBOM_CUBE,
     f"{_DA}/imaging/test_point_spread_function_cube_single_field.py": _DFT_IMAGE_UV
     | _GRID_UV,
     f"{_DA}/imaging/test_restoring_beam.py": _GRID,

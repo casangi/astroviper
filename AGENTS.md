@@ -236,8 +236,10 @@ once its output is written, makes a report through `utils.report.make_report`
 starts with the common processing section (`utils.report.add_processing_section`:
 performance measures, timing, task stream, task times, the resources of the cluster,
 of the worker slots and of the tasks); the application's results section lives
-next to it (`<application>_report.py`), built with `utils.report.Report` and the
-pyplot-free figures of `utils/report_plots.py`. For the task stream and the
+in `<application>_report.py`, built with `utils.report.Report` and the
+pyplot-free figures of `utils/report_plots.py`: next to the application or, for
+the applications at the top of `distributed_applications/imaging/`, in its
+`reports_generation/` package. For the task stream and the
 resource monitor, a node task records `start_unixtime` and its execution identity
 (`hostname`, `process_pid`, `thread_native_id`, `worker_name`) and returns a dict.
 Right before its first compute the application records what its graphs run on

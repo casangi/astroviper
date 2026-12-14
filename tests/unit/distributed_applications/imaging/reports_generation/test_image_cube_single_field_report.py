@@ -219,7 +219,7 @@ def test_no_report(processing_set, tmp_path):
 def test_notebook_report_and_a_failing_report(processing_set, tmp_path, monkeypatch):
     import IPython.display
 
-    import astroviper.distributed_applications.imaging.image_cube_single_field_report as module
+    import astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report as module
 
     shown = []
     monkeypatch.setattr(IPython.display, "display", shown.append)
@@ -292,7 +292,7 @@ def test_report_of_a_run_with_a_restoring_beam(processing_set, tmp_path):
 def test_report_after_the_run(processing_set, tmp_path):
     """The report function makes the report of a finished run; what the run
     did not write is left out with a note."""
-    from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         image_cube_single_field_report,
     )
 
@@ -387,7 +387,7 @@ def _restoring_beam_section(
 ):
     import html
 
-    from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_restoring_beam,
     )
     from astroviper.utils.report import Report
@@ -560,7 +560,7 @@ class _Document:
 
 
 def test_results_notes_without_statistics_or_record():
-    from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_deconvolution,
         _add_image_statistics,
     )
@@ -784,7 +784,7 @@ def _known_sky_section(tmp_path, model_scale, primary_beam=True, n=16):
     primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere."""
     from xradio.image import make_empty_sky_image
 
-    from astroviper.distributed_applications.imaging.image_cube_single_field_report import (
+    from astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report import (
         _add_known_sky,
     )
     from astroviper.utils.io import write_zarr_image_store
