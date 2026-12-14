@@ -1,4 +1,8 @@
-"""Direct staged PS writes using the proposed XRADIO #661 API."""
+"""Weight persistence orchestration and the XRADIO #661 integration contract."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -11,8 +15,10 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
 )
 from astroviper.utils.imaging_weight_persistence import (
     discard_imaging_weights,
+    imaging_weight_provenance,
     prepare_imaging_weights,
     publish_imaging_weights,
+    weight_region_selection,
 )
 
 
@@ -47,6 +53,239 @@ def weight_store(tmp_path, request):
         store, group="ms", mode="a", consolidated=False, zarr_format=request.param
     )
     return store, xr.DataTree.from_dict({"ms": ds})
+
+
+def test_weight_region_selection_preserves_partition_order(weight_store):
+    """Read real Zarr coordinates and keep sparse, reordered task selections."""
+    store, tree = weight_store
+    source = tree["ms"].dataset
+    positions = {
+        "time": [1],
+        "baseline_id": [2, 0],
+        "frequency": [2, 0, 3],
+        "polarization": [1, 0],
+    }
+    transaction = {
+        "store": store,
+        "group_path": "ms",
+        "dimensions": source.WEIGHT.dims,
+    }
+    actual = weight_region_selection(source.isel(positions), transaction)
+    assert tuple(actual) == source.WEIGHT.dims
+    for dim, expected in positions.items():
+        np.testing.assert_array_equal(
+            actual[dim], np.array(expected, dtype=np.int64), strict=True
+        )
+
+
+@pytest.mark.parametrize(
+    "corrupt_store",
+    [False, True],
+    ids=["missing-task-label", "duplicate-stored-label"],
+)
+def test_weight_region_selection_rejects_ambiguous_or_missing_labels(
+    weight_store, corrupt_store
+):
+    """Refuse to read or write the wrong region after coordinate mismatches."""
+    store, tree = weight_store
+    source = tree["ms"].dataset
+    if corrupt_store:
+        disk = zarr.open_group(store, path="ms", mode="r+", use_consolidated=False)
+        disk["frequency"][1] = source.frequency.values[0]
+        task = source.isel(frequency=[0])
+        message = "Persisted coordinate 'frequency' must be unique"
+    else:
+        task = source.isel(frequency=[0]).assign_coords(frequency=[9e9])
+        message = "Selected 'frequency' coordinate is absent from persisted weights"
+    with pytest.raises(ValueError, match=message):
+        weight_region_selection(
+            task,
+            {"store": store, "group_path": "ms", "dimensions": source.WEIGHT.dims},
+        )
+
+
+def test_imaging_weight_provenance_serializes_graph_selections():
+    """Record geometry and selected regions in JSON without losing index order."""
+    processing_set = xr.DataTree.from_dict(
+        {"ms": xr.Dataset(coords={"frequency": [1e9, 1.1e9, 1.2e9, 1.3e9]})}
+    )
+    provenance = imaging_weight_provenance(
+        {"weighting": "briggs", "robust": np.float32(-0.5)},
+        {
+            "image_size": (8, 16),
+            "cell_size": np.array([-1e-5, 1e-5]),
+            "frequency_coords": np.array([1e9, 1.2e9]),
+            "reference_frequency": np.float64(1.1e9),
+            "other": object(),  # Unrelated parameters are not persisted.
+        },
+        {
+            4: {
+                "data_selection": {
+                    "ms": {
+                        "frequency": np.array([2, 0], dtype=np.int32),
+                        "time": slice(None, 5, 2),
+                    },
+                    "unselected": None,
+                }
+            },
+            7: {},
+        },
+        processing_set,
+    )
+    assert json.loads(json.dumps(provenance, allow_nan=False)) == {
+        "application": "image_continuum_single_field",
+        "imaging_weights_params": {"weighting": "briggs", "robust": -0.5},
+        "image_geometry": {
+            "image_size": [8, 16],
+            "cell_size": [-1e-5, 1e-5],
+            "frequency_coords": [1e9, 1.2e9],
+            "reference_frequency": 1.1e9,
+        },
+        "source_dimensions": {"ms": {"frequency": 4}},
+        "data_selection": {
+            "4": {
+                "ms": {
+                    "frequency": [2, 0],
+                    "time": {"start": None, "stop": 5, "step": 2},
+                },
+                "unselected": None,
+            },
+            "7": {},
+        },
+    }
+
+
+@pytest.fixture
+def staged_xradio(monkeypatch):
+    """Stub the unavailable XRADIO calls, not AstroVIPER or input-store I/O."""
+    import xradio
+
+    def descriptor(store, *, group_path, variable_name, dimensions, **kwargs):
+        return {
+            "store": store,
+            "group_path": group_path,
+            "variable_name": variable_name,
+            "dimensions": dimensions,
+        }
+
+    operations = {
+        "create_data_variable": Mock(side_effect=descriptor),
+        "read_data_variable_region": Mock(
+            side_effect=AssertionError("unexpected read")
+        ),
+        "write_data_variable_region": Mock(
+            side_effect=AssertionError("unexpected write")
+        ),
+        "update_data_group": Mock(),
+        "delete_data_variable": Mock(),
+    }
+    for name, mock in operations.items():
+        monkeypatch.setattr(xradio, name, mock, raising=False)
+    return SimpleNamespace(**operations)
+
+
+def test_stages_only_selected_children_and_registers_completed_weights(
+    weight_store, staged_xradio
+):
+    """Check unregistered allocation, metadata-only publication and safe cleanup."""
+    store, tree = weight_store
+    source = tree["ms"].dataset
+    # This unselected child has no on-disk group and must not be opened.
+    tree = xr.DataTree.from_dict({"ms": source, "unselected": source})
+    mapping = {
+        0: {"data_selection": {"ms": {"frequency": slice(1, 3)}, "unselected": None}}
+    }
+    handles = prepare_imaging_weights(tree, store, "base", mapping)
+    assert set(handles) == {"ms"}
+
+    staged_xradio.create_data_variable.assert_called_once()
+    (location,), spec = staged_xradio.create_data_variable.call_args
+    assert location == store
+    assert spec["group_path"] == "ms"
+    assert spec["variable_name"] == "WEIGHT_IMAGING"
+    assert spec["dimensions"] == ("time", "baseline_id", "frequency", "polarization")
+    assert spec["shape"] == (2, 3, 4, 2)
+    assert np.dtype(spec["dtype"]) == np.dtype("<f8")
+    original_chunks = zarr.open_group(store, path="ms", mode="r")["WEIGHT"].chunks
+    assert tuple(spec["chunks"]) == (*original_chunks[:2], 1, original_chunks[3])
+    assert spec["register"] is False
+    for dim in source.WEIGHT.dims:
+        np.testing.assert_array_equal(spec["coordinates"][dim], source[dim])
+    staged_xradio.update_data_group.assert_not_called()
+
+    provenance = {"imaging_weights_params": {"weighting": "natural"}}
+    publish_imaging_weights(handles, "base", provenance)
+    staged_xradio.update_data_group.assert_called_once()
+    (location,), publication = staged_xradio.update_data_group.call_args
+    assert location == store
+    assert publication["group_path"] == "ms"
+    assert publication["data_group_name"] == "base"
+    assert publication["roles"] == {"weight_imaging": "WEIGHT_IMAGING"}
+    assert publication["transaction"] is handles["ms"]
+    assert publication["complete"] is True
+    assert publication["provenance"] == provenance
+    staged_xradio.read_data_variable_region.assert_not_called()
+    staged_xradio.write_data_variable_region.assert_not_called()
+
+    discard_imaging_weights(handles)
+    staged_xradio.delete_data_variable.assert_called_once_with(
+        store,
+        group_path="ms",
+        variable_name="WEIGHT_IMAGING",
+        transaction=handles["ms"],
+        require_unregistered=True,
+    )
+
+
+@pytest.mark.parametrize("existing", ["variable", "registered-role"])
+def test_preflight_rejects_existing_weights_before_allocating_any_targets(
+    weight_store, staged_xradio, existing
+):
+    """A conflict in a later child must not create staging in an earlier child."""
+    store, tree = weight_store
+    source = tree["ms"].dataset
+    if existing == "variable":
+        protected = source.assign(WEIGHT_IMAGING=2 * source.WEIGHT)
+    else:
+        protected = source.assign_attrs(
+            data_groups={"base": {"weight": "WEIGHT", "weight_imaging": "EXISTING"}}
+        )
+    protected.to_zarr(store, group="protected", mode="a", consolidated=False)
+    tree = xr.DataTree.from_dict({"ms": source, "protected": protected})
+    with pytest.raises(
+        FileExistsError, match="Imaging weights already exist in 'protected'"
+    ):
+        prepare_imaging_weights(tree, store, "base")
+    staged_xradio.create_data_variable.assert_not_called()
+    staged_xradio.delete_data_variable.assert_not_called()
+
+
+def test_staging_failure_cleans_up_only_the_target_already_created(
+    weight_store, staged_xradio
+):
+    """Re-raise a failed second allocation and discard only this run's first target."""
+    store, tree = weight_store
+    source = tree["ms"].dataset
+    source.to_zarr(store, group="second", mode="a", consolidated=False)
+    tree = xr.DataTree.from_dict({"ms": source, "second": source})
+    first = {"store": store, "group_path": "ms", "variable_name": "WEIGHT_IMAGING"}
+    error = OSError("second allocation failed")
+    staged_xradio.create_data_variable.side_effect = [first, error]
+    with pytest.raises(OSError) as caught:
+        prepare_imaging_weights(tree, store, "base")
+    assert caught.value is error
+    assert [
+        call.kwargs["group_path"]
+        for call in staged_xradio.create_data_variable.call_args_list
+    ] == ["ms", "second"]
+    staged_xradio.delete_data_variable.assert_called_once_with(
+        store,
+        group_path="ms",
+        variable_name="WEIGHT_IMAGING",
+        transaction=first,
+        require_unregistered=True,
+    )
+    staged_xradio.update_data_group.assert_not_called()
 
 
 @pytest.mark.usefixtures("requires_xradio_staged_weight_io")
