@@ -1408,9 +1408,11 @@ def test_alma_mixed_point_and_gaussian_sources(
     Sweep the same five seeded noise levels as the central point source. In
     noisy fields measure peak at its analytical location and derive uncertainty
     bounds from weights. Sum aperture-corrected component fluxes for the noisy
-    field total, retaining whole-image checks at zero noise. Propagated ratio
-    errors are only a first-order estimate at low signal-to-noise; keep failures
-    visible rather than skipping weak components.
+    field total, retaining whole-image checks at zero noise. The noiseless
+    field uses 30,000 CLEAN iterations to recover the aperture spectrum of
+    the faint elliptical component. Propagated ratio errors are only a
+    first-order estimate at low signal-to-noise; keep failures visible rather
+    than skipping weak components.
     """
     case = alma_mixed_sources
     record_property("visibility_rms_jy", case["noise_sigma_jy"])
@@ -1421,6 +1423,7 @@ def test_alma_mixed_point_and_gaussian_sources(
         n_taylor_terms=4,
         image_size=ALMA_FIELD_IMAGE_SIZE,
         primary_beam_limit=0.1,
+        clean_iteration_budget=30_000 if case["noise_sigma_jy"] == 0 else None,
     )
     covariance, amplification = _thermal_image_noise(
         image, case, continuum_configuration
