@@ -11,11 +11,11 @@ Shared helpers come first, followed by eight documented experiments:
 8. Mixed point/Gaussian field, including the thermal-noise sweep.
 
 The experiments cover MFS and both MVC approximations and check flat noise
-(apparent sky) and flat sky. The off-axis sweep excludes two MVC channel-PSF
-cases at the edge of the primary beam. The two sky conventions coincide at
-the phase centre. MFS flat noise fits the beam-attenuated spectrum directly;
-MVC flat noise multiplies
-the intrinsic and chromatic beam polynomials, then truncates to the image order.
+(apparent sky) and flat sky. The off-axis sweep excludes the MVC channel-PSF
+case at its largest offset. The two sky conventions coincide at the phase
+centre. MFS flat noise fits the beam-attenuated spectrum directly; MVC flat
+noise multiplies the intrinsic and chromatic beam polynomials, then truncates
+to the image order.
 The common beam used internally in MVC is not the flat-noise beam. Independent
 polynomial fits separate finite-basis errors from imaging errors. Resolve the
 two products by their public data groups and keep scientific failures visible.
@@ -27,6 +27,12 @@ All cases use the full bundled ALMA Cycle 8 C-3 layout (43 twelve-metre antennas
 903 cross baselines), matching alma_sed_simulation.ipynb. Half-arcsecond pixels
 sample its longest baselines through 120 GHz; 256/512-pixel central/field images
 preserve the original angular fields.
+
+The default five-channel setup samples 80, 90, 100, 110 and 120 GHz.
+Run this module with ``--first-principles-channels=21`` for the same cases
+on a 2 GHz grid retaining the original five frequencies. Both setups use
+2 MHz channels, a 100 GHz reference, and the same noise RMS per visibility
+component, so the total thermal sensitivity differs in the noisy cases.
 """
 
 import shutil
@@ -50,8 +56,10 @@ ALMA_LAYOUT = "alma.cycle8.3"
 ALMA_CELL_ARCSEC = 0.5
 ALMA_CENTRE_IMAGE_SIZE = (256, 256)
 ALMA_FIELD_IMAGE_SIZE = (512, 512)
+ALMA_BAND_HZ = (80e9, 120e9)
+ALMA_CHANNEL_WIDTH_HZ = 2e6
 
-ALMA_OFF_AXIS_RADII_ARCSEC = tuple(range(0, 49, 6))
+ALMA_OFF_AXIS_RADII_ARCSEC = tuple(range(0, 43, 6))
 VISIBILITY_NOISE_RMS_JY = (0.0, 0.01, 0.1, 0.3, 1.0)
 RESTORED_PRODUCTS = {
     "flat_noise": ("restored", "SKY_RESTORED"),
@@ -103,8 +111,10 @@ def visibility_noise_sigma_jy(request):
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_generated_images(tmp_path):
-    """Remove this module's per-test images and masks even when a test fails."""
+def _cleanup_generated_images(tmp_path, pytestconfig, record_property):
+    """Record the frequency setup and remove per-test outputs even on failure."""
+    n_channels = pytestconfig.getoption("--first-principles-channels")
+    record_property("n_channels", n_channels)
     try:
         yield
     finally:
@@ -148,7 +158,8 @@ def _simulate_alma_point_source(
             phase_center, np.array([radius_arcsec * np.pi / (180 * 3600), 0.0])
         )
     )
-    frequencies = np.linspace(80e9, 120e9, 5)
+    n_channels = request.config.getoption("--first-principles-channels")
+    frequencies = np.linspace(*ALMA_BAND_HZ, n_channels)
     spectrum_jy = flux_jy * (frequencies / 100e9) ** spectral_index
     correlation_flux = np.column_stack(
         [
@@ -228,7 +239,7 @@ def _simulate_alma_point_source(
         receiver_temperature = (
             noise_sigma_jy
             * area
-            * np.sqrt(2e6 * 600.0)
+            * np.sqrt(ALMA_CHANNEL_WIDTH_HZ * 600.0)
             / (np.sqrt(2) * 1.380649e-23 * 1e26)
         )
         noise_params = {
@@ -254,7 +265,7 @@ def _simulate_alma_point_source(
                 "freq_start": frequencies[0],
                 "freq_delta": frequencies[1] - frequencies[0],
                 "n_channels": len(frequencies),
-                "channel_width": 2e6,
+                "channel_width": ALMA_CHANNEL_WIDTH_HZ,
             },
             polarization=["XX", "YY"],
             sky_components=sky_components,
@@ -786,7 +797,10 @@ def test_alma_centre_point_source_spectral_index_sweep(
         restored = sky.isel(frequency_polynomial=0)
         peak = float(restored.max(skipna=True))
         integrated = np.nansum(restored.values[aperture]) / enclosed_beam_pixels
+        record_property(f"{role}_peak_flux_jy", peak)
         record_property(f"{role}_integrated_flux_jy", integrated)
+        record_property(f"{role}_fit_flux_jy", expected_coefficients[0])
+        record_property(f"{role}_spectral_index", recovered_index)
         assert (
             np.unravel_index(np.nanargmax(restored.values), restored.shape) == centre
         ), role
@@ -796,8 +810,8 @@ def test_alma_centre_point_source_spectral_index_sweep(
         assert integrated == pytest.approx(expected_coefficients[0], rel=1e-3), (
             f"{role} fitted integrated flux"
         )
-        # At alpha=-2 the cubic reference-flux bias is 0.111%; allow that known
-        # approximation while retaining a direct check against the simulated truth.
+        # At alpha=-2 the five-channel cubic fit biases the reference flux by
+        # 0.111%. Allow that basis error while still checking the injected truth.
         assert peak == pytest.approx(case["flux_jy"], rel=0.002), (
             f"{role} physical peak flux"
         )
@@ -1011,16 +1025,16 @@ def test_alma_centre_point_source_noise_sweep(
 # -----------------------------------------------------------------------------
 # 5. Off-axis point source: primary-beam sweep
 # -----------------------------------------------------------------------------
-# Flat, noiseless 1 Jy source at offsets 0 to 48 arcsec. Check peak/total flux,
+# Flat, noiseless 1 Jy source at offsets 0 to 42 arcsec. Check peak/total flux,
 # alpha and beam-support blanking in both skies. Four Taylor terms; both
 # methods' flat-noise spectra include chromatic primary-beam attenuation.
+# Stop at 42 arcsec to avoid testing total flux from a clipped restoring beam.
 #
-# Exclude only channel_psf at 42 and 48 arcsec. In this 80–120 GHz C-3 setup,
-# the channel beams differ too much from the common beam at those offsets
+# Exclude channel_psf at 42 arcsec. In this 80–120 GHz C-3 setup,
+# the channel beams differ too much from the common beam at that offset
 # for the minor-cycle approximation A_nu / A_common ≈ 1 to be reliable.
-# The two cases already failed before the #374 restoration changes. Keep
-# both offsets in MFS and local_beam_moments, and keep channel_psf at the
-# smaller offsets. These radii are specific to this setup, not a general cutoff.
+# Keep 42 arcsec in MFS and local_beam_moments, and keep channel_psf at the
+# smaller offsets. This radius is specific to this setup, not a general cutoff.
 
 
 @pytest.fixture(scope="module")
@@ -1043,13 +1057,13 @@ def alma_off_axis_source(request, alma_offset_arcsec, tmp_path_factory):
         pytest.param(radius, configuration, id=f"offset_{radius:02d}arcsec-{mode}")
         for radius in ALMA_OFF_AXIS_RADII_ARCSEC
         for mode, configuration in CONTINUUM_CONFIGURATIONS.items()
-        if (radius, mode) not in {(42, "mvc_channel_psf"), (48, "mvc_channel_psf")}
+        if (radius, mode) != (42, "mvc_channel_psf")
     ],
     indirect=True,
     scope="module",
 )
 def test_alma_flat_spectrum_off_axis_sweep(
-    tmp_path, alma_off_axis_source, continuum_configuration
+    tmp_path, alma_off_axis_source, continuum_configuration, record_property
 ):
     """Check peak, total flux and spectral index for apparent and flat sky.
 
@@ -1078,6 +1092,14 @@ def test_alma_flat_spectrum_off_axis_sweep(
         )
         recovered_index = coefficients[1] / coefficients[0]
         expected_index = expected[1] / expected[0]
+        for name, value in (
+            ("peak_flux_jy", peak),
+            ("integrated_flux_jy", total),
+            ("fit_flux_jy", expected[0]),
+            ("spectral_index", recovered_index),
+            ("fit_spectral_index", expected_index),
+        ):
+            record_property(f"{convention}_{name}", value)
         for quantity, actual, truth, tolerance in (
             ("peak flux", peak, expected[0], 0.01 * abs(expected[0])),
             ("integrated flux", total, expected[0], 0.01 * abs(expected[0])),

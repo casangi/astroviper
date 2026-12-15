@@ -1,4 +1,4 @@
-"""Shared input data for continuum tests, and the kernel suite's options."""
+"""Shared input data and options for the continuum and kernel test suites."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,10 +10,7 @@ TW_HYDRA_STORE_NAME = "twhya_selfcal_lsrk_5chans.ps.zarr"
 
 
 def pytest_addoption(parser):
-    """The options of the kernel suite (``tests/unit/kernels``, which reads
-    them in its ``conftest.py``), here so that every run takes them, such as
-    a CI job's ``pytest tests/ --kernels-expect-fast``: pytest reads the
-    options of the conftest files at or above its arguments only."""
+    """Register suite options here so they also work with ``pytest tests/``."""
     group = parser.getgroup(
         "kernels-suite", "AstroVIPER kernel suite (tests/unit/kernels)"
     )
@@ -37,6 +34,13 @@ def pytest_addoption(parser):
         default=False,
         help="fail, instead of skip, the tests of test_binary_isa.py on a fast "
         "module that is not installed (as the Linux x86-64 and aarch64 CI jobs should)",
+    )
+    parser.getgroup("first-principles", "Continuum first-principles imaging").addoption(
+        "--first-principles-channels",
+        type=int,
+        choices=(5, 21),
+        default=5,
+        help="number of simulated channels across 80–120 GHz (default: 5)",
     )
 
 
