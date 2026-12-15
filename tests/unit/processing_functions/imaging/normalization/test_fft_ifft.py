@@ -404,8 +404,9 @@ def test_fftw_unaligned_transform_uses_line_scratch(
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("shape,axes", [((18, 24), (-2, -1)), ((6, 3, 10), (0, 2))])
 def test_numpy_unaligned_transform_stays_in_place(dtype, inverse, shape, axes):
-    """Under "numpy" an unaligned array is transformed in its own memory, with the
-    bits of the aligned array's transform."""
+    """Under "numpy" an unaligned array is transformed in its own memory, within 8
+    eps of the peak of the aligned array's transform: one aligned row at a time
+    can round otherwise than 8 lines at a time, as on Linux aarch64."""
     rng = np.random.default_rng(42)
     values = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
     transform = ifft_uv_to_lm if inverse else fft_lm_to_uv
@@ -419,7 +420,8 @@ def test_numpy_unaligned_transform_stays_in_place(dtype, inverse, shape, axes):
         unaligned[...] = values
         result = transform(unaligned, **kwargs)
         assert np.shares_memory(result, unaligned)
-        np.testing.assert_array_equal(result, reference)
+        bound = 8 * np.finfo(dtype).eps * np.abs(reference).max()
+        assert np.abs(result - reference).max() <= bound
         assert backing[:offset] == bytes([0xA5]) * offset
         assert backing[-1] == 0xA5
 

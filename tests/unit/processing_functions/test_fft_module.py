@@ -68,6 +68,14 @@ def _spilled(values):
     return view
 
 
+def _assert_within_rounding(got, expected):
+    """``got`` within 8 eps of the peak of ``expected``. numpy's 1-D passes, 8
+    lines or one aligned row at a time, can round otherwise than numpy's own
+    transform of the whole plane, as they do on Linux aarch64."""
+    bound = 8 * np.finfo(expected.dtype).eps * np.abs(expected).max()
+    assert np.abs(got - expected).max() <= bound
+
+
 def _laid_out(values, layout):
     return values.copy() if layout == "aligned" else _spilled(values)
 
@@ -103,9 +111,10 @@ def _peak(call):
 def test_each_option_gives_its_library_bits(
     fft_backend, name, shape, axes, dtype, layout, overwrite_x
 ):
-    """numpy's in-place blocks and aligned row give the bits of numpy's own 2-D
-    transform; scipy and pyFFTW's interface are called as given; pyFFTW's line path
-    gives its own bits, within 8 eps of the peak of the interface's."""
+    """numpy's in-place blocks and aligned row stay within 8 eps of the peak of
+    numpy's own 2-D transform; scipy and pyFFTW's interface are called as given;
+    pyFFTW's line path gives its own bits, within 8 eps of the peak of the
+    interface's."""
     values = _values(shape, dtype, sum(shape))
     x = _laid_out(values, layout)
     got = getattr(fft, name)(
@@ -118,8 +127,9 @@ def test_each_option_gives_its_library_bits(
     assert got.dtype == dtype and got.shape == shape
     line_path = fft_backend == "pyfftw" and overwrite_x and layout == "spilled"
     if fft_backend == "numpy":
-        expected = getattr(np.fft, name)(values.copy(), axes=axes)
-    elif line_path:
+        _assert_within_rounding(got, getattr(np.fft, name)(values.copy(), axes=axes))
+        return
+    if line_path:
         expected = fft._fftw_unaligned_inplace(
             _spilled(values), axes, 1, inverse=name == "ifft2"
         )
@@ -158,13 +168,13 @@ def test_real_input_takes_the_library_transform(fft_backend, dtype):
 @pytest.mark.parametrize("name", ["fft2", "ifft2", "rfft2"])
 def test_numpy_passes_take_norm(name, norm, layout):
     """Under "numpy" the module's 1-D passes take norm as numpy.fft's own 2-D
-    transform does."""
+    transform does, to within 8 eps of its peak."""
     if name == "rfft2":
         values = np.random.default_rng(9).standard_normal((48, 64))
     else:
         values = _values((48, 64), np.complex128)
     got = getattr(fft, name)(_laid_out(values, layout), norm=norm, fft_backend="numpy")
-    np.testing.assert_array_equal(got, getattr(np.fft, name)(values.copy(), norm=norm))
+    _assert_within_rounding(got, getattr(np.fft, name)(values.copy(), norm=norm))
 
 
 @pytest.mark.parametrize("layout", ["aligned", "spilled"])
@@ -436,9 +446,10 @@ def _library_forms(x, library, **workers):
 @pytest.mark.parametrize("n", RESTORE_SIZES)
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
 def test_restore_forms_give_their_library_bits(fft_backend, n, dtype, layout):
-    """numpy's line blocks give numpy.fft's own bits and scipy is called as given;
-    pyFFTW's direct plans stay within 8 eps of the peak of pyFFTW's interface. The
-    input is left as it is and the precision kept."""
+    """numpy's line blocks stay within 8 eps of the peak of numpy.fft's own
+    transform and scipy is called as given; pyFFTW's direct plans stay within 8 eps
+    of the peak of pyFFTW's interface. The input is left as it is and the precision
+    kept."""
     values = _real_plane(n, dtype, n)
     x = _laid_out(values, layout)
     got = _forms(x, fft_backend)
@@ -455,7 +466,10 @@ def test_restore_forms_give_their_library_bits(fft_backend, n, dtype, layout):
         workers = {"workers": 1} if fft_backend == "scipy" else {}
         expected = _library_forms(values.copy(), LIBRARIES[fft_backend], **workers)
         for result, reference in zip(got, expected, strict=True):
-            np.testing.assert_array_equal(result, reference)
+            if fft_backend == "numpy":
+                _assert_within_rounding(result, reference)
+            else:
+                np.testing.assert_array_equal(result, reference)
 
 
 @pytest.mark.parametrize("size", [64, 182, 600])
