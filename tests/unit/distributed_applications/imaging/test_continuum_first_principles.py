@@ -28,11 +28,10 @@ All cases use the full bundled ALMA Cycle 8 C-3 layout (43 twelve-metre antennas
 sample its longest baselines through 120 GHz; 256/512-pixel central/field images
 preserve the original angular fields.
 
-The default five-channel setup samples 80, 90, 100, 110 and 120 GHz.
-Run this module with ``--first-principles-channels=21`` for the same cases
-on a 2 GHz grid retaining the original five frequencies. Both setups use
-2 MHz channels, a 100 GHz reference, and the same noise RMS per visibility
-component, so the total thermal sensitivity differs in the noisy cases.
+Every case runs by default on both the five-channel and 21-channel grids
+across 80–120 GHz. The denser 2 GHz grid retains the original five frequencies.
+Both setups use 2 MHz channels, a 100 GHz reference, and the same noise RMS per
+visibility component, so the total thermal sensitivity differs in noisy cases.
 """
 
 import shutil
@@ -111,14 +110,21 @@ def visibility_noise_sigma_jy(request):
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_generated_images(tmp_path, pytestconfig, record_property):
+def _cleanup_generated_images(tmp_path, alma_channel_count, record_property):
     """Record the frequency setup and remove per-test outputs even on failure."""
-    n_channels = pytestconfig.getoption("--first-principles-channels")
-    record_property("n_channels", n_channels)
+    record_property("n_channels", alma_channel_count)
     try:
         yield
     finally:
         shutil.rmtree(tmp_path)
+
+
+@pytest.fixture(
+    scope="session", params=[pytest.param(5, id="5ch"), pytest.param(21, id="21ch")]
+)
+def alma_channel_count(request):
+    """Group cases by frequency grid so module-scoped simulations can be reused."""
+    return request.param
 
 
 # -----------------------------------------------------------------------------
@@ -137,6 +143,7 @@ def _simulate_alma_point_source(
     gaussian=None,
     noise_sigma_jy=0.0,
     *,
+    n_channels,
     request,
 ):
     """Simulate a sky and register its owned directory for fixture teardown.
@@ -158,7 +165,6 @@ def _simulate_alma_point_source(
             phase_center, np.array([radius_arcsec * np.pi / (180 * 3600), 0.0])
         )
     )
-    n_channels = request.config.getoption("--first-principles-channels")
     frequencies = np.linspace(*ALMA_BAND_HZ, n_channels)
     spectrum_jy = flux_jy * (frequencies / 100e9) ** spectral_index
     correlation_flux = np.column_stack(
@@ -710,9 +716,11 @@ def _spectral_index_sigma(coefficients, covariance):
         pytest.param(10.0, id="10Jy"),
     ],
 )
-def alma_centre_source(request, tmp_path_factory):
+def alma_centre_source(request, tmp_path_factory, alma_channel_count):
     """Simulate a flat, unpolarized phase-centre source once per total flux."""
-    return _simulate_alma_point_source(tmp_path_factory, request.param, request=request)
+    return _simulate_alma_point_source(
+        tmp_path_factory, request.param, n_channels=alma_channel_count, request=request
+    )
 
 
 def test_alma_centre_point_source_flux_recovery(
@@ -749,10 +757,14 @@ def test_alma_centre_point_source_flux_recovery(
         pytest.param(2.0, id="alpha2"),
     ],
 )
-def alma_spectral_source(request, tmp_path_factory):
+def alma_spectral_source(request, tmp_path_factory, alma_channel_count):
     """Keep S(100 GHz) = 1 Jy while changing a noiseless power-law spectrum."""
     return _simulate_alma_point_source(
-        tmp_path_factory, flux_jy=1.0, spectral_index=request.param, request=request
+        tmp_path_factory,
+        flux_jy=1.0,
+        spectral_index=request.param,
+        n_channels=alma_channel_count,
+        request=request,
     )
 
 
@@ -834,10 +846,14 @@ def test_alma_centre_point_source_spectral_index_sweep(
         pytest.param(4, id="nterms4_cubic"),
     ],
 )
-def alma_taylor_source(request, tmp_path_factory):
+def alma_taylor_source(request, tmp_path_factory, alma_channel_count):
     """Use nu**2/nu**3 so the highest fitted coefficient is nonzero and exact."""
     case = _simulate_alma_point_source(
-        tmp_path_factory, 1.0, spectral_index=request.param - 1, request=request
+        tmp_path_factory,
+        1.0,
+        spectral_index=request.param - 1,
+        n_channels=alma_channel_count,
+        request=request,
     )
     return {**case, "nterms": request.param}
 
@@ -899,13 +915,14 @@ def test_alma_point_source_taylor_terms(
     params=VISIBILITY_NOISE_RMS_JY,
     ids=lambda sigma: f"visibility_rms_{sigma:g}Jy",
 )
-def alma_noisy_centre_source(request, tmp_path_factory):
+def alma_noisy_centre_source(request, tmp_path_factory, alma_channel_count):
     """Increase thermal noise at fixed 1 Jy reference flux and alpha=-1."""
     return _simulate_alma_point_source(
         tmp_path_factory,
         1.0,
         spectral_index=-1.0,
         noise_sigma_jy=request.param,
+        n_channels=alma_channel_count,
         request=request,
     )
 
@@ -1044,10 +1061,16 @@ def alma_offset_arcsec(request):
 
 
 @pytest.fixture(scope="module")
-def alma_off_axis_source(request, alma_offset_arcsec, tmp_path_factory):
+def alma_off_axis_source(
+    request, alma_offset_arcsec, tmp_path_factory, alma_channel_count
+):
     """Share one noiseless, flat 1 Jy simulation per offset across the three modes."""
     return _simulate_alma_point_source(
-        tmp_path_factory, flux_jy=1.0, radius_arcsec=alma_offset_arcsec, request=request
+        tmp_path_factory,
+        flux_jy=1.0,
+        radius_arcsec=alma_offset_arcsec,
+        n_channels=alma_channel_count,
+        request=request,
     )
 
 
@@ -1130,7 +1153,7 @@ def test_alma_flat_spectrum_off_axis_sweep(
 
 
 @pytest.fixture(scope="module")
-def alma_multiple_sources(request, tmp_path_factory):
+def alma_multiple_sources(request, tmp_path_factory, alma_channel_count):
     """Place five different power laws across a noiseless ALMA field."""
     sources = [
         {"offset_arcsec": offset, "flux_jy": flux, "spectral_index": alpha}
@@ -1146,6 +1169,7 @@ def alma_multiple_sources(request, tmp_path_factory):
         tmp_path_factory,
         flux_jy=min(s["flux_jy"] for s in sources),
         sources=sources,
+        n_channels=alma_channel_count,
         request=request,
     )
     return {**case, "sources": sources}
@@ -1246,7 +1270,9 @@ def test_alma_multiple_point_sources(
         pytest.param((12.0, 6.0, 0.6, 1.0, -1.0, 24), id="elliptical_falling_off_axis"),
     ],
 )
-def alma_gaussian_source(request, tmp_path_factory, visibility_noise_sigma_jy):
+def alma_gaussian_source(
+    request, tmp_path_factory, visibility_noise_sigma_jy, alma_channel_count
+):
     """Circular/elliptical Gaussians, several fluxes/slopes, centre and off-axis."""
     major, minor, pa, flux, alpha, radius = request.param
     return _simulate_alma_point_source(
@@ -1256,6 +1282,7 @@ def alma_gaussian_source(request, tmp_path_factory, visibility_noise_sigma_jy):
         radius_arcsec=radius,
         gaussian={"major_arcsec": major, "minor_arcsec": minor, "pa": pa},
         noise_sigma_jy=visibility_noise_sigma_jy,
+        n_channels=alma_channel_count,
         request=request,
     )
 
@@ -1379,7 +1406,9 @@ MIN_MIXED_FIELD_SPECTRAL_SNR = 5.0
 
 
 @pytest.fixture(scope="module")
-def alma_mixed_sources(request, tmp_path_factory, visibility_noise_sigma_jy):
+def alma_mixed_sources(
+    request, tmp_path_factory, visibility_noise_sigma_jy, alma_channel_count
+):
     """Two points and two resolved Gaussians with distinct fluxes and slopes."""
     sources = [
         {
@@ -1414,6 +1443,7 @@ def alma_mixed_sources(request, tmp_path_factory, visibility_noise_sigma_jy):
         flux_jy=min(s["flux_jy"] for s in sources),
         sources=sources,
         noise_sigma_jy=visibility_noise_sigma_jy,
+        n_channels=alma_channel_count,
         request=request,
     )
 
