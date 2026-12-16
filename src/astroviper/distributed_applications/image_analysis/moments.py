@@ -325,16 +325,20 @@ def moments(
         overwritten; otherwise its presence, or that of
         ``moments_image_store``, raises ``RuntimeError`` (see Notes).
     memory_budget_gb : float or None, default None
-        Memory budget (GiB) for one streaming read request of a node task
-        along the moment axis, covering the decoded block AND the zarr
-        decode transient (see
+        Memory budget (GiB) for one read request of a node task along the
+        moment axis, covering the decoded block AND the zarr decode transient
+        (see
         :func:`~astroviper.node_tasks.image_analysis.moments.moment_axis_read_block`).
-        ``None`` (default) targets a TOTAL task footprint of ~80% of the
-        per-thread memory (``MOMENTS_MEMORY_FRACTION`` x memory_per_thread
-        minus the ``MOMENTS_TASK_BASELINE_GB`` process baseline) -- as few,
-        large read requests as the worker's memory allows; an explicit value
-        is clamped to that same ceiling. Ignored by the ``median`` slab
-        path.
+        Without ``median`` the distributed application resolves it: ``None``
+        (its default) gives ``MOMENTS_MEMORY_FRACTION x M - b`` (0.8 M - b),
+        ``M`` the ``memory_per_thread`` and ``b`` the task baseline
+        ``min(MOMENTS_TASK_BASELINE_GB, 0.2 M)`` (1.5 GiB at most), so that a
+        task's TOTAL footprint is about 80% of ``M`` -- as few, large read
+        requests as the worker's memory allows; an explicit value is clamped
+        to that ceiling. With ``median`` the application passes the value on
+        unchanged, and the budget sizes the blocks the node task reads the
+        slab in. The node task reads with 1 GiB for ``None`` (in a direct
+        call, or with ``median`` and the application's default).
 
     monitor_resources_seconds : float, optional
         If set, sample each node task's worker-process CPU / memory / I/O
