@@ -73,6 +73,12 @@ def test_generated_continuum_image_records_coordinate_and_actual_product_checks(
         == "all_half_fourier_modes"
     )
     assert result["input_validation"] == validation
+    # The returned record is independent of the returned image's.
+    returned = deepcopy(result["input_validation"])
+    image_record = result["image"].attrs["input_validation"]
+    image_record["spectral_design"]["spectral_design_rank"] = 0
+    image_record["model_products"]["effective_scales"] = [1.0]
+    assert result["input_validation"] == returned
 
 
 def _run_cube(store, output, image_params, *, single_precision_image):

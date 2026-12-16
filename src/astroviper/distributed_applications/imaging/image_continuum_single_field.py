@@ -4000,8 +4000,10 @@ def image_continuum_single_field(
         )
         return_dict["image"].attrs.setdefault("input_validation", {})[
             "spectral_design"
-        ] = spectral_diagnostics
-        return_dict["input_validation"] = output_image.attrs["input_validation"]
+        ] = copy.deepcopy(spectral_diagnostics)
+        return_dict["input_validation"] = copy.deepcopy(
+            output_image.attrs["input_validation"]
+        )
         if write_imaging_weights_to_ps:
             persist_start = time.time()
             _persist_continuum_weight_cache_to_processing_set(

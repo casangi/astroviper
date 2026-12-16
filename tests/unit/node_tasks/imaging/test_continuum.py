@@ -1,5 +1,6 @@
 """Unit tests for continuum map, reduce-root, and append node tasks."""
 
+import copy
 import importlib
 
 import numpy as np
@@ -17,6 +18,9 @@ from astroviper.processing_functions.imaging.imaging_conclude import restore
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
 from astroviper.utils.clean_mask import install_clean_mask
+from tests.unit.processing_functions.imaging.test_continuum_restoration_state import (
+    _global_mvc_contributions,
+)
 from tests.utils.continuum_images import (
     make_runaway_taylor_image,
     make_single_term_continuum_image,
@@ -521,6 +525,50 @@ def test_install_static_products_rejects_frequency_still_in_use():
     )
     with pytest.raises(ValueError, match="variables still use it"):
         continuum_node._install_static_continuum_products(image, _static_products())
+
+
+def test_static_products_keep_their_own_metadata(monkeypatch):
+    """Data groups and validation records written into the image after the
+    first append caches its static products leave the cache unchanged."""
+
+    def fit(img_xds, image_data_group_out_name, **kwargs):
+        img_xds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"] = xr.DataArray(
+            np.ones((2, 1, 2, 3)),
+            dims=("time", "frequency", "polarization", "beam_params"),
+        )
+        img_xds["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"] = xr.DataArray(
+            np.zeros((2, 1, 2)), dims=("time", "frequency", "polarization")
+        )
+        img_xds.attrs["data_groups"][image_data_group_out_name].update(
+            beam_fit_params_point_spread_function="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+            max_sidelobe_point_spread_function="MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
+        )
+        return img_xds, None
+
+    monkeypatch.setattr(
+        imager_continuum_single_field,
+        "point_spread_function_gaussian_fit_continuum",
+        fit,
+    )
+    reduced = _global_mvc_contributions().assign_coords(polarization=["XX", "YY"])
+    reduced.attrs["data_groups"] = {"residual": {}}
+    reduced.attrs["input_validation"] = {"spectral_design": {"spectral_design_rank": 2}}
+    image, static, _ = continuum_node._prepare_continuum_image(
+        reduced,
+        {
+            "continuum_mode": "mvc",
+            "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
+        },
+        initialize_static_products=True,
+    )
+    cached = copy.deepcopy(static.attrs)
+
+    install_clean_mask(image, np.ones((2, 2), dtype=bool))
+    image.attrs["input_validation"]["spectral_design"]["spectral_design_rank"] = 1
+    image.attrs["input_validation"]["model_products"] = {}
+
+    assert static.attrs["data_groups"] is not image.attrs["data_groups"]
+    assert static.attrs == cached
 
 
 def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):

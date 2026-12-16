@@ -2641,6 +2641,8 @@ def _prepare_continuum_image(
         PSF Gaussian-fit timing information. It is non-null only when static
         products are initialized.
     """
+    import copy
+
     import numpy as np
 
     from astroviper.processing_functions.image_analysis.common_beam import (
@@ -2811,7 +2813,8 @@ def _prepare_continuum_image(
             # polarization conversion, so the cache can retain them without a
             # second image-sized allocation.
             static_xds[name] = img_xds[name].copy(deep=False)
-        static_xds.attrs = dict(img_xds.attrs)
+        # The image's data groups and validation records change in place later.
+        static_xds.attrs = copy.deepcopy(img_xds.attrs)
         img_xds = img_xds.drop_vars(
             [
                 "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
@@ -3843,6 +3846,7 @@ def model_update_continuum_single_field(
         check_model_update(input_params, mode=CONTINUUM_SINGLE_FIELD)
         check_driver_workflow(input_params, mode=CONTINUUM_SINGLE_FIELD)
 
+    import copy
     import time
 
     import pandas as pd
@@ -3927,7 +3931,7 @@ def model_update_continuum_single_field(
     hessian_cache = dict(input_params.get("hessian_cache") or {})
     if "spectral_diagnostics" in input_params:
         img_xds.attrs.setdefault("input_validation", {})["spectral_design"] = (
-            input_params["spectral_diagnostics"]
+            copy.deepcopy(input_params["spectral_diagnostics"])
         )
 
     # -------------------------------------------------------------
