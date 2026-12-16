@@ -456,59 +456,26 @@ def point_spread_function_cube_single_field(
         + str(len(parallel_coords["frequency"]["data_chunks"]))
     )
 
-    # The point spread function cube is written like the imager's image store:
-    # an empty store with the kept variables' data groups, filled by the node
-    # tasks one frequency chunk each.
-    if image_store is not None:
-        img_xds.attrs.get("data_groups", {}).pop("base", None)
-        for data_group_name, data_group in image_data_groups_for_kept_variables(
-            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES
-        ).items():
-            modify_data_groups_xds(
-                img_xds,
-                data_group_out_name=data_group_name,
-                data_group_out=data_group,
-                description="Created by the point_spread_function_cube_single_field "
-                "driver; populated by its node tasks.",
-            )
-        if output_image_format == "zarr":
-            image_store = write_zarr_image_store(
-                img_xds, image_store, overwrite=overwrite
-            )
-            create_empty_data_variables_on_disk(
-                image_store,
-                POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
-                shape_dict=img_xds.sizes,
-                parallel_coords=parallel_coords,
-                compressor=Blosc(cname="lz4", clevel=5),
-                double_precision=not single_precision_image,
-                data_variable_definitions="imaging",
-            )
-
+    # The input is opened and checked before the output is created, so that
+    # an invalid input leaves no output and an existing one untouched.
     ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
-    if image_store is not None and output_image_format == "fits":
-        from astroviper.utils.chunk_io import create_empty_fits_images
-        from astroviper.utils.io import (
-            imaging_data_variables_and_dims_double_precision,
-            imaging_data_variables_and_dims_single_precision,
-        )
-
-        create_empty_fits_images(
-            image_store,
-            img_xds,
-            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
-            double_precision=not single_precision_image,
-            telescope_name=next(iter(ps_xdt.values()))
-            .dataset.attrs.get("observation_info", {})
-            .get("telescope_name")
-            or "UNKNOWN",
-            overwrite=overwrite,
-            data_variable_definitions=(
-                imaging_data_variables_and_dims_single_precision
-                if single_precision_image
-                else imaging_data_variables_and_dims_double_precision
-            ),
-        )
+    if len(ps_xdt) == 0:
+        raise ValueError("The Processing Set is empty after the requested selection.")
+    first_ms_name, first_ms_xdt = next(iter(ps_xdt.items()))
+    ms_data_group = first_ms_xdt.dataset.attrs["data_groups"][
+        processing_set_data_group_name
+    ]
+    # The roles the node tasks read; the xradio engine's loader also names
+    # the correlated data it leaves out.
+    roles = ("weight", "flag", "uvw")
+    if io_engine == "xradio":
+        roles += ("correlated_data",)
+    for role in roles:
+        if role not in ms_data_group:
+            raise KeyError(
+                f"{first_ms_name}: data group "
+                f"{processing_set_data_group_name!r} lacks {role!r}."
+            )
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         calculate_observation_frequency_boundaries,
     )
@@ -546,6 +513,59 @@ def point_spread_function_cube_single_field(
             if task["data_selection"].get(ms_name) is not None:
                 task["data_selection"][ms_name]["polarization"] = selection
 
+    # The point spread function cube is written like the imager's image store:
+    # an empty store with the kept variables' data groups, filled by the node
+    # tasks one frequency chunk each.
+    if image_store is not None:
+        img_xds.attrs.get("data_groups", {}).pop("base", None)
+        for data_group_name, data_group in image_data_groups_for_kept_variables(
+            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES
+        ).items():
+            modify_data_groups_xds(
+                img_xds,
+                data_group_out_name=data_group_name,
+                data_group_out=data_group,
+                description="Created by the point_spread_function_cube_single_field "
+                "driver; populated by its node tasks.",
+            )
+        if output_image_format == "zarr":
+            image_store = write_zarr_image_store(
+                img_xds, image_store, overwrite=overwrite
+            )
+            create_empty_data_variables_on_disk(
+                image_store,
+                POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
+                shape_dict=img_xds.sizes,
+                parallel_coords=parallel_coords,
+                compressor=Blosc(cname="lz4", clevel=5),
+                double_precision=not single_precision_image,
+                data_variable_definitions="imaging",
+            )
+
+    if image_store is not None and output_image_format == "fits":
+        from astroviper.utils.chunk_io import create_empty_fits_images
+        from astroviper.utils.io import (
+            imaging_data_variables_and_dims_double_precision,
+            imaging_data_variables_and_dims_single_precision,
+        )
+
+        create_empty_fits_images(
+            image_store,
+            img_xds,
+            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
+            double_precision=not single_precision_image,
+            telescope_name=next(iter(ps_xdt.values()))
+            .dataset.attrs.get("observation_info", {})
+            .get("telescope_name")
+            or "UNKNOWN",
+            overwrite=overwrite,
+            data_variable_definitions=(
+                imaging_data_variables_and_dims_single_precision
+                if single_precision_image
+                else imaging_data_variables_and_dims_double_precision
+            ),
+        )
+
     input_params = {}
     # frequency_coords is not used by the node tasks (they use
     # task_coords["frequency"]["data"]).
@@ -570,9 +590,7 @@ def point_spread_function_cube_single_field(
     input_params["io_engine"] = io_engine
     input_params["kernels"] = kernels
     input_params["output_image_format"] = output_image_format
-    input_params["data_group"] = next(iter(ps_xdt.values())).dataset.attrs[
-        "data_groups"
-    ][processing_set_data_group_name]
+    input_params["data_group"] = ms_data_group
     input_params["input_checked"] = True
 
     viper_graph = map(

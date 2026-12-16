@@ -1,6 +1,7 @@
 """Tests of the point_spread_function_cube_single_field driver: the reduce,
 the channels in the image's order whatever order the reduce leaves them in,
-and the refusal of a Measurement Set v2."""
+the refusal of a Measurement Set v2, and the input checks that leave the
+output untouched."""
 
 import importlib
 
@@ -213,6 +214,132 @@ def test_psf_driver_checks_nested_configuration_before_io(tmp_path):
             image_store=str(output),
         )
     assert not output.exists()
+
+
+@pytest.fixture(scope="module")
+def linear_ps_store(tmp_path_factory):
+    """Linear feeds: FITS output needs consecutive Stokes planes (I, Q)."""
+    from tests.unit.distributed_applications.simulation.test_simulate_processing_set import (
+        run,
+    )
+
+    simulated, _ = run(
+        tmp_path_factory.mktemp("psf_driver_linear"),
+        polarization=["XX", "YY"],
+        noise_params=None,
+    )
+    return simulated["ps_store"]
+
+
+def _linear_psf(ps_store, output_image_format, **options):
+    return psf_module.point_spread_function_cube_single_field(
+        ps_store,
+        {**_image_params([3e9]), "polarization_coords": ["I", "Q"]},
+        {"weighting": "natural"},
+        instrument_polarization_basis="linear",
+        output_image_format=output_image_format,
+        **options,
+    )
+
+
+def _files(directory):
+    """Every path under ``directory`` with its bytes (None for a directory)."""
+    return {
+        str(path.relative_to(directory)): path.read_bytes() if path.is_file() else None
+        for path in sorted(directory.rglob("*"))
+    }
+
+
+def _without_role(ps_store, directory, role):
+    """A copy of ``ps_store`` whose data group ``base`` lacks ``role``."""
+    import shutil
+
+    import zarr
+
+    copy = directory / f"no_{role}.ps.zarr"
+    shutil.copytree(ps_store, copy)
+    for ms_path in copy.iterdir():
+        if ms_path.is_dir():
+            ms_group = zarr.open_group(str(ms_path), mode="r+")
+            data_groups = dict(ms_group.attrs["data_groups"])
+            data_groups["base"] = {
+                name: variable
+                for name, variable in data_groups["base"].items()
+                if name != role
+            }
+            ms_group.attrs["data_groups"] = data_groups
+    zarr.consolidate_metadata(str(copy))
+    return str(copy)
+
+
+@pytest.mark.parametrize(
+    "invalid_input, output_image_format, error, match",
+    [
+        ("missing_processing_set", "zarr", FileNotFoundError, "missing.ps.zarr"),
+        ("missing_processing_set", "fits", FileNotFoundError, "missing.ps.zarr"),
+        ("no_selected_scan_intent", "zarr", ValueError, "is empty after"),
+        ("no_selected_scan_intent", "fits", ValueError, "is empty after"),
+        ("no_uvw_role", "zarr", KeyError, "lacks 'uvw'"),
+        ("no_uvw_role", "fits", KeyError, "lacks 'uvw'"),
+        ("no_correlated_data_role", "zarr", KeyError, "lacks 'correlated_data'"),
+    ],
+)
+def test_an_invalid_input_leaves_no_output(
+    linear_ps_store, tmp_path, invalid_input, output_image_format, error, match
+):
+    """The input is opened and checked before the output is created."""
+    ps_store = linear_ps_store
+    scan_intents = ["OBSERVE_TARGET#ON_SOURCE"]
+    io_engine = "chunk"
+    if invalid_input == "missing_processing_set":
+        ps_store = str(tmp_path / "missing.ps.zarr")
+    elif invalid_input == "no_selected_scan_intent":
+        scan_intents = ["CALIBRATE_PHASE#ON_SOURCE"]
+    elif invalid_input == "no_uvw_role":
+        ps_store = _without_role(ps_store, tmp_path, "uvw")
+    else:  # The xradio engine's loader names the correlated data it leaves out.
+        ps_store = _without_role(ps_store, tmp_path, "correlated_data")
+        io_engine = "xradio"
+        # XRADIO's selection by scan intent reads the correlated data role.
+        scan_intents = None
+    output = tmp_path / "output"
+    output.mkdir()
+    with pytest.raises(error, match=match):
+        _linear_psf(
+            ps_store,
+            output_image_format,
+            image_store=str(output / "psf"),
+            scan_intents=scan_intents,
+            processing_set_data_group_name="base",
+            io_engine=io_engine,
+        )
+    assert list(output.iterdir()) == []
+
+
+@pytest.mark.parametrize("output_image_format", ["zarr", "fits"])
+def test_an_unknown_data_group_leaves_an_existing_output_untouched(
+    linear_ps_store, tmp_path, output_image_format
+):
+    """With overwrite=True, a data group the processing set lacks is refused
+    before the existing output is replaced."""
+    image_store = str(tmp_path / "psf")
+    _linear_psf(
+        linear_ps_store,
+        output_image_format,
+        image_store=image_store,
+        processing_set_data_group_name="base",
+    )
+    before = _files(tmp_path)
+    assert any("POINT_SPREAD_FUNCTION" in name for name in before)
+    with pytest.raises(KeyError, match="no_such_group"):
+        _linear_psf(
+            linear_ps_store,
+            output_image_format,
+            image_store=image_store,
+            processing_set_data_group_name="no_such_group",
+            overwrite=True,
+        )
+    assert _files(tmp_path) == before
 
 
 def test_both_io_engines_and_fits_write_the_same_cube(tmp_path):
