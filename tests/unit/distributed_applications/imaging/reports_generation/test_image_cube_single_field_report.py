@@ -800,7 +800,14 @@ def _known_sky(path, n, cell, frequencies=(1e11,), labels=("I",), flux=2.0):
     return write_zarr_image_store(known, str(path), overwrite=True)
 
 
-def _known_sky_section(tmp_path, model_scale, primary_beam=True, n=16):
+def _known_sky_section(
+    tmp_path,
+    model_scale,
+    primary_beam=True,
+    n=16,
+    fft_backend="scipy",
+    processing_function_threads=1,
+):
     """The known sky section of a 2-channel I, Q cube whose model is
     ``model_scale`` times the known sky (2 Jy in the centre pixel) through a
     primary beam of 0.5, with a residual of 0.01 Jy/beam everywhere."""
@@ -844,6 +851,8 @@ def _known_sky_section(tmp_path, model_scale, primary_beam=True, n=16):
         "zarr",
         available,
         _known_sky(tmp_path / "known.img.zarr", n, 1.0),
+        fft_backend,
+        processing_function_threads,
     )
     return document.calls
 
@@ -857,6 +866,37 @@ def test_known_sky_of_a_perfect_model(tmp_path):
     frame = calls[3][2]
     assert frame.index.tolist() == ["I"]
     row = frame.iloc[0]
+    assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
+    assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
+    assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)
+    assert row["largest |F|"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_known_sky_hands_its_backend_and_count_to_the_ffts(tmp_path, monkeypatch):
+    """The convolutions with the restoring beam run on the given fft_backend
+    with the given processing_function_threads, to the values of a perfect
+    model."""
+    from astroviper.processing_functions import fft
+
+    calls = []
+
+    def spy(name, real):
+        def wrapper(*args, **kwargs):
+            calls.append(
+                (name, kwargs["fft_backend"], kwargs["processing_function_threads"])
+            )
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    for name in ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft"):
+        monkeypatch.setattr(fft, name, spy(name, getattr(fft, name)))
+    sections = _known_sky_section(
+        tmp_path, 1.0, fft_backend="numpy", processing_function_threads=2
+    )
+    assert {name for name, _, _ in calls} == {"rfft2", "ifft", "irfft"}
+    assert {call[1:] for call in calls} == {("numpy", 2)}
+    row = sections[3][2].iloc[0]
     assert row["peak of known sky * beam (Jy/beam)"] == pytest.approx(1.0)
     assert row["peak of restored (Jy/beam)"] == pytest.approx(1.01)
     assert row["largest |restored - known sky * beam| (Jy/beam)"] == pytest.approx(0.01)

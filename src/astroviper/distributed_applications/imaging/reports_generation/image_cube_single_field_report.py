@@ -71,6 +71,9 @@ def image_cube_single_field_report(
     parameter_defaults=None,
     kernel_selection=None,
     known_sky_image=None,
+    *,
+    fft_backend,
+    processing_function_threads,
 ):
     """Make the report of an ``image_cube_single_field`` run.
 
@@ -162,6 +165,16 @@ def image_cube_single_field_report(
         the restoring beam of each channel, the absolute difference of the
         restored image from it, and ``|F|`` (see :func:`_add_known_sky`).
         ``None`` (default): no comparison.
+    fft_backend : {"numpy", "scipy", "pyfftw"}
+        The run's ``fft_backend``: the FFT library of the convolutions with
+        the restoring beam of the comparison with the known sky,
+        ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW).
+    processing_function_threads : int
+        The run's ``processing_function_threads`` as it resolved it (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`):
+        the threads of those FFTs. numpy.fft takes no count: under
+        ``"numpy"`` they run one thread.
 
     Returns
     -------
@@ -255,6 +268,8 @@ def image_cube_single_field_report(
                 output_image_format,
                 available,
                 known_sky_image,
+                fft_backend,
+                processing_function_threads,
                 planes_without_fit,
             )
         _guarded(
@@ -1034,6 +1049,8 @@ def _add_known_sky(
     output_image_format,
     available,
     known_sky_image,
+    fft_backend,
+    processing_function_threads,
     planes_without_fit=None,
 ):
     """The run's images against the known sky, the largest over the channels
@@ -1043,7 +1060,8 @@ def _add_known_sky(
     model * beam + residual when it was not kept), and ``|F|``, ``F = (model -
     known sky through the primary beam) * beam / peak`` with ``peak`` the
     largest ``|known sky through the primary beam * beam|`` of the channel.
-    Channels without a restoring beam are left out."""
+    Channels without a restoring beam are left out. The convolutions run on
+    ``fft_backend`` with ``processing_function_threads`` threads."""
     import pandas as pd
     import xarray as xr
 
@@ -1108,7 +1126,9 @@ def _add_known_sky(
         if beam is None:
             without_beam.append(channel)
             continue
-        kernel_ft = clean_beam_kernel_ft(beam, n_l, n_m, delta, dtype, -1)
+        kernel_ft = clean_beam_kernel_ft(
+            beam, n_l, n_m, delta, dtype, processing_function_threads, fft_backend
+        )
         if known.sizes["frequency"] == len(frequencies):
             known_channel = channel
         else:
@@ -1131,9 +1151,14 @@ def _add_known_sky(
                 "frequency": channel,
                 "polarization": image_labels.index(label),
             }
-            known_conv = convolve_with_clean_beam(sky, kernel_ft, -1)
+            known_conv = convolve_with_clean_beam(
+                sky, kernel_ft, processing_function_threads, fft_backend
+            )
             model_conv = convolve_with_clean_beam(
-                model.isel(plane).values.astype(dtype), kernel_ft, -1
+                model.isel(plane).values.astype(dtype),
+                kernel_ft,
+                processing_function_threads,
+                fft_backend,
             )
             restored_plane = (
                 restored.isel(plane).values.astype(dtype)

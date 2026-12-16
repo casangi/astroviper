@@ -994,8 +994,9 @@ def image_cube_single_field(
           ``parameters_file`` included), ``kernels`` (the value the node
           tasks were given), ``parameter_defaults`` (the defaults of this
           function's signature), ``kernel_selection`` (``{kernel:
-          implementation}`` of ``kernels``; ``None`` without) and
-          ``known_sky_image`` (``report_known_sky_image``).
+          implementation}`` of ``kernels``; ``None`` without),
+          ``known_sky_image`` (``report_known_sky_image``), ``fft_backend``
+          and ``processing_function_threads`` (as resolved).
         * ``"report"`` is the path of the report file written (``None``
           without one, for ``report="notebook"`` and when the report failed;
           :func:`make_report` makes it later from this dict). With a report
@@ -1603,6 +1604,8 @@ def image_cube_single_field(
         ),
         "kernel_selection": kernel_selection,
         "known_sky_image": report_known_sky_image,
+        "fft_backend": fft_backend,
+        "processing_function_threads": processing_function_threads,
     }
     imaging_dict["report"] = None
     if report is not None:

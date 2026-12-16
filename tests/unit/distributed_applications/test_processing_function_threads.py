@@ -135,7 +135,8 @@ SPATIAL_HESSIAN = {"fft.rfft2[pyfftw]"}
 MTMFS = {"mtmfs.clean", "mtmfs.hessian"}
 VISIBILITY_KERNEL = "visibility_kernel_cpp.calculate_visibilities"
 # The entry points each run reaches, and no others; R6's report runs the
-# point spread function application (uv sampling and ifft2).
+# point spread function application (uv sampling and ifft2), and R1's
+# convolves the known sky with the restoring beam (RESTORE's FFTs).
 REACHED = {
     "R1": GRIDDED_IMAGING | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "R2": GRIDDED_IMAGING | WEIGHTS | RESTORE | MASK_FFTS | MTMFS | SPATIAL_HESSIAN,
@@ -383,6 +384,18 @@ def _cube(inputs, threads, directory, weighting=NATURAL, **kwargs):
     return result, store
 
 
+def _cube_with_known_sky(inputs, threads, directory, **kwargs):
+    """``_cube`` with a report that compares the run with the sky model image."""
+    return _cube(
+        inputs,
+        threads,
+        directory,
+        report="html",
+        report_known_sky_image=inputs["model"],
+        **kwargs,
+    )
+
+
 def _continuum(
     inputs, threads, directory, n_taylor_terms=2, weighting=NATURAL, **kwargs
 ):
@@ -473,7 +486,7 @@ GRIDDED_PREDICTION = {
 }
 RUNS = {
     "R1": partial(
-        _cube,
+        _cube_with_known_sky,
         weighting=BRIGGS,
         auto_mask_params=MASK,
         restore=True,
@@ -605,8 +618,11 @@ def test_every_entry_point_gets_the_count(run, three_thread_runs):
     assert {count for _, count, caller in calls if caller in ONE_THREAD} <= {1}
     hessian_callers = {caller for label, _, caller in calls if label == "mtmfs.hessian"}
     assert hessian_callers <= HESSIAN_CALLERS
-    if run == "R6":
+    if run in ("R1", "R6"):
         assert os.path.isfile(outcome["result"]["report"])
+    if run == "R1":
+        with open(outcome["result"]["report"], encoding="utf-8") as report:
+            assert "The largest |F| over the channels" in report.read()
 
 
 def test_every_count_consumer_is_reached(three_thread_runs):
