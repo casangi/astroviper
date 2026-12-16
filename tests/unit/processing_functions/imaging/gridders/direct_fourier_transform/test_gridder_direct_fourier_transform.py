@@ -509,12 +509,17 @@ def _model_image():
     return image
 
 
-def _image_to_uv(image, image_data_group_out_name):
+def _image_to_uv(
+    image,
+    image_data_group_out_name,
+    plane_dim="taylor_term",
+    new_polarization_basis=None,
+):
     return GridderDirectFourierTransform.image_to_uv(
         image,
         image_params={},
         gcf_xds=None,
-        plane_dim="taylor_term",
+        plane_dim=plane_dim,
         image_data_group_in_name="model_in",
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified={"visibility": "VISIBILITY_MODEL"},
@@ -524,7 +529,7 @@ def _image_to_uv(image, image_data_group_out_name):
         fft_backend="scipy",
         data_variables_to_process=None,
         complex_dtype=np.complex128,
-        new_polarization_basis=None,
+        new_polarization_basis=new_polarization_basis,
     )
 
 
@@ -536,12 +541,13 @@ def test_image_to_uv_leaves_the_model_images_as_they_are():
     xr.testing.assert_identical(result, expected)
 
 
-def test_image_to_uv_registers_another_output_group_as_main():
+@pytest.mark.parametrize("plane_dim", ["frequency", "taylor_term"])
+def test_image_to_uv_registers_another_output_group_as_main(plane_dim):
     """The group main's prepare_model_uv_continuum_single_field registered for
     the direct Fourier transform: the input group's sky image, nothing else."""
     image = _model_image()
     model = image["SKY_MODEL"].values
-    result = _image_to_uv(image, "model_out")
+    result = _image_to_uv(image, "model_out", plane_dim)
     assert result is image
     assert result["SKY_MODEL"].values is model
     group = dict(result.attrs["data_groups"]["model_out"])
@@ -549,3 +555,21 @@ def test_image_to_uv_registers_another_output_group_as_main():
     group.pop("date")
     assert group == {"sky": "SKY_MODEL"}
     assert result.attrs["data_groups"]["model_in"] == {"sky": "SKY_MODEL"}
+
+
+@pytest.mark.parametrize(
+    "plane_dim, new_polarization_basis",
+    [("channel", None), ("frequency", "linear"), ("taylor_term", "circular")],
+)
+def test_image_to_uv_refuses_another_plane_dimension_and_a_polarization_basis(
+    plane_dim, new_polarization_basis
+):
+    image = _model_image()
+    original = copy.deepcopy(image)
+    with pytest.raises(
+        ValueError,
+        match="plane_dim must be 'frequency' or 'taylor_term', and "
+        "new_polarization_basis None: the direct Fourier transform degrids",
+    ):
+        _image_to_uv(image, "model_out", plane_dim, new_polarization_basis)
+    xr.testing.assert_identical(image, original)

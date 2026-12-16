@@ -300,7 +300,11 @@ class GridderDirectFourierTransform(Gridder):
 
         The accumulated arrays are the images of the roles of
         ``image_data_group_out_modified`` in the output data group; they are
-        divided by their normalization in place.
+        divided by their normalization in place. It transforms nothing, so it
+        accepts and does not use ``image_params``, ``gcf_xds``,
+        ``image_data_group_in_name``, ``overwrite``,
+        ``image_data_variables_keep``, ``processing_function_threads``,
+        ``fft_backend``, ``complex_dtype`` and ``kernels``.
         """
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             normalize_dft_image,
@@ -337,7 +341,30 @@ class GridderDirectFourierTransform(Gridder):
 
         An output data group of another name than the input group is
         registered with the images of the roles of ``data_variables_to_process``.
+        It makes no arrays, so it accepts and does not use ``image_params``,
+        ``gcf_xds``, ``image_data_group_out_modified``, ``overwrite``,
+        ``image_data_variables_keep`` (the images stay in ``img_xds``),
+        ``processing_function_threads``, ``fft_backend``, ``complex_dtype``
+        and ``kernels``.
+
+        Raises
+        ------
+        ValueError
+            If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``, or
+            ``new_polarization_basis`` is not ``None``.
         """
+        if (
+            plane_dim not in ("frequency", "taylor_term")
+            or new_polarization_basis is not None
+        ):
+            raise ValueError(
+                "plane_dim must be 'frequency' or 'taylor_term', and "
+                "new_polarization_basis None: the direct Fourier transform "
+                "degrids from the images, so the caller converts them "
+                "(transform_polarization_basis); received "
+                f"plane_dim={plane_dim!r} and "
+                f"new_polarization_basis={new_polarization_basis!r}."
+            )
         if image_data_group_out_name != image_data_group_in_name:
             from astroviper.utils.data_group_tools import modify_data_groups_xds
 

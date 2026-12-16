@@ -282,7 +282,9 @@ def residual_update_cube_single_field(
         # to the correlation basis and back, which rounds with Q, U or V in
         # it, and is put back below. Its uv grid is made from its Stokes
         # planes, combined into the correlations as they are padded, before
-        # the dataset turns to that basis (which relabels the grid).
+        # the dataset turns to that basis (which relabels the grid). A
+        # gridder that degrids from the model image takes no basis: a copy of
+        # the model is converted below.
         start = time.time()
         img_xds = GRIDDERS[gridder].image_to_uv(
             img_xds,
@@ -300,7 +302,11 @@ def residual_update_cube_single_field(
             data_variables_to_process=None,
             complex_dtype=complex_dtype,
             gcf_xds=gcf_xds,
-            new_polarization_basis=instrument_polarization_basis,
+            new_polarization_basis=(
+                None
+                if GRIDDERS[gridder].degrid_role == "sky"
+                else instrument_polarization_basis
+            ),
             kernels=kernels,
         )
         T_fft_degrid += time.time() - start

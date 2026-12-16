@@ -459,9 +459,12 @@ class Gridder(metaclass=Interface):
         Makes the arrays that ``image_data_group_out_modified`` names from the
         images of the roles in ``data_variables_to_process``, and registers
         the output data group. A gridder that degrids from the images
-        themselves (:attr:`degrid_role` ``"sky"``) makes no arrays: it
-        registers those images under the output data group when its name
-        differs from that of the input data group.
+        themselves (:attr:`degrid_role` ``"sky"``) makes no arrays and keeps
+        the images: it registers those images under the output data group
+        when its name differs from that of the input data group. It refuses
+        a ``new_polarization_basis``: the caller converts the model images
+        (:func:`~astroviper.processing_functions.image_analysis.transform_polarization_basis.transform_polarization_basis`)
+        before :meth:`degrid`.
 
         Parameters
         ----------
@@ -529,7 +532,9 @@ class Gridder(metaclass=Interface):
             ``numpy.complex128``).
         new_polarization_basis : {"linear", "circular"} or None
             The basis whose correlations the Stokes planes of the images are
-            combined into; ``None`` transforms the planes as they are.
+            combined into; ``None`` transforms the planes as they are. Only
+            frequency planes, for a gridder that makes arrays, are combined;
+            otherwise it must be ``None``.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -560,5 +565,12 @@ class Gridder(metaclass=Interface):
         -------
         xarray.Dataset
             ``img_xds``.
+
+        Raises
+        ------
+        ValueError
+            If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``, or
+            a ``new_polarization_basis`` is given with ``"taylor_term"``
+            planes or to a gridder whose :attr:`degrid_role` is ``"sky"``.
         """
         raise NotImplementedError
