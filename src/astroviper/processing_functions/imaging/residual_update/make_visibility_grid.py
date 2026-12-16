@@ -63,7 +63,7 @@ def add_visibility_grid_mosaic(
     image_data_group_in_name : str, default ``"mosaic"``
         Key of the image input data group in ``img_xds.attrs["data_groups"]``.
         Typically set by a preceding call to
-        :func:`~astroviper.processing_functions.imaging.add_uv_sampling_grid.add_uv_sampling_grid_mosaic`.
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.add_uv_sampling_grid_mosaic`.
     image_data_group_out_name : str, default ``"mosaic"``
         Key under which the output data group is registered in
         ``img_xds.attrs["data_groups"]``.
@@ -245,11 +245,11 @@ def add_visibility_grid_single_field(
         Key of the MS input data group in ``ms_xds.attrs["data_groups"]``.
         Must provide ``"correlated_data"``, ``"uvw"``, and ``"weight_imaging"``
         role keys.
-    image_data_group_in_name : str, default ``"single_field"``
-        Key of the image input data group in ``img_xds.attrs["data_groups"]``.
-        Typically set by a preceding call to
-        :func:`~astroviper.processing_functions.imaging.add_uv_sampling_grid.add_uv_sampling_grid_single_field`.
-    image_data_group_out_name : str, default ``"single_field"``
+    image_data_group_in_name : str, default ``"residual"``
+        Key of the image input data group in ``img_xds.attrs["data_groups"]``,
+        created by
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
+    image_data_group_out_name : str, default ``"residual"``
         Key under which the output data group is registered in
         ``img_xds.attrs["data_groups"]``.
     image_data_group_out_modified : dict, default the ``grid_roles`` of the gridder
