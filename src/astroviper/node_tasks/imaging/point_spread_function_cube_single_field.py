@@ -40,10 +40,11 @@ def point_spread_function_cube_single_field(
 
     Thin node task: loads this chunk's weights, flags and uvw (``VISIBILITY``
     is never read when ``load_correlated_data`` is false), then, **once
-    per frequency channel**, runs
-    :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`
-    (imaging weights, point spread function, primary beam, Stokes basis and
-    Gaussian beam fit, exactly as the imager's setup) followed by
+    per frequency channel**, runs the cube imager's setup,
+    :meth:`~astroviper.processing_functions.imaging.imager_cube_single_field.ImagerCubeSingleField.imaging_setup`,
+    with ``cycle_control_params`` ``None`` (imaging weights, point spread
+    function, primary beam, Stokes basis and Gaussian beam fit, exactly as the
+    imager's setup, without the PSF of twice the image size) followed by
     :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`
     on the same weights. Each call receives the visibility channels that map
     onto that image channel, as in
@@ -299,8 +300,10 @@ def point_spread_function_cube_single_field(
         visibility_to_image_frequency_maps,
         whole_processing_set_channel,
     )
-    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-        imaging_setup_single_field,
+    from astroviper.processing_functions.imaging.config_check import CUBE_SINGLE_FIELD
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         correlations_for_stokes,
@@ -371,6 +374,7 @@ def point_spread_function_cube_single_field(
     statistics_channels = []
     timing_frames = []
     T_weight_statistics = 0.0
+    imager = IMAGERS[imager_name(CUBE_SINGLE_FIELD)]
     for chan_index in range(n_chan):
         ps_chan = select_processing_set_channel(ps_xdt, frequency_maps, chan_index)
         use_whole_chunk = ps_chan is None
@@ -388,11 +392,12 @@ def point_spread_function_cube_single_field(
             img_chan.frequency.attrs.pop("full_image_frequencies", None)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
 
-        img_chan, timing_chan = imaging_setup_single_field(
+        img_chan, timing_chan, _ = imager.imaging_setup(
             ps_chan,
             img_chan,
             image_params,
             imaging_weights_params,
+            cycle_control_params=None,
             processing_set_data_group_name=processing_set_data_group_name,
             single_precision_image=single_precision_image,
             processing_function_threads=processing_function_threads,

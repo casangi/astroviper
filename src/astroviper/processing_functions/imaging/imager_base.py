@@ -95,10 +95,11 @@ class Imager(metaclass=Interface):
         ps_xdt, img_xds, image_params, imaging_weights_params, processing_set_data_group_name, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_out_name, psf_fitting_method, gridding_kernel_params, primary_beam_params, input_checked, gridder
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
-        cycle_control_params : dict
+        cycle_control_params : dict or None
             The cycle controls of the imaging cycles; with
             ``exact_psf_subtraction`` and ``max_iter > 0`` the setup also
-            makes the PSF of twice the image size.
+            makes the PSF of twice the image size. ``None`` for a setup
+            without imaging cycles (the PSF node task), which does not make it.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.

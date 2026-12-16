@@ -8,7 +8,8 @@ uv grid for imaging weights equal in every correlation) and on the 48 x 48
 imaging cycle loop of ``test_max_cycles_auto``: the default is
 unchanged, the option gives to the bit what the image-sized kernel gives on a
 2n image holding the residual, with a 2n PSF made independently, and the 2n
-PSF is freed before the restore.
+PSF is freed before the restore. The cube imager's setup without cycle
+controls makes no 2n PSF.
 """
 
 import importlib
@@ -440,6 +441,46 @@ def test_the_psf_is_made_once_when_a_model_update_can_use_it(
         assert timing["T_prep"].iloc[0] >= timing["T_prep_subtraction_psf"].iloc[0] > 0
     n = IMAGE_PARAMS["image_size"][0]
     assert (img_xds.sizes["l"], img_xds.sizes["m"]) == (n, n)
+
+
+def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
+    """With ``cycle_control_params`` ``None`` (the PSF node task's setup) the
+    cube imager's setup is ``imaging_setup_single_field`` alone."""
+    import astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function as mpsf
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
+    )
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        imaging_setup_single_field,
+    )
+
+    def no_psf(*args, **kwargs):
+        raise AssertionError("the PSF of twice the image size was made")
+
+    monkeypatch.setattr(
+        mpsf, "make_subtraction_point_spread_function_single_field", no_psf
+    )
+    n = IMAGE_PARAMS["image_size"][0]
+    options = {"processing_set_data_group_name": "base", "fft_backend": "scipy"}
+    img_xds, timing, setup_deconvolve_params = ImagerCubeSingleField.imaging_setup(
+        _processing_set(),
+        _empty_image(n),
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        None,
+        **options,
+    )
+    expected, expected_timing = imaging_setup_single_field(
+        _processing_set(),
+        _empty_image(n),
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        **options,
+    )
+    assert setup_deconvolve_params == {}
+    assert list(timing.columns) == list(expected_timing.columns)
+    # equals, not identical: the data groups' dates are the times of the calls
+    assert img_xds.equals(expected)
 
 
 def test_the_psf_is_freed_before_the_restore(monkeypatch):

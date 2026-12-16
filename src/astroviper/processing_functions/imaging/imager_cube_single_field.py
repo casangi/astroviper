@@ -31,7 +31,7 @@ class ImagerCubeSingleField(Imager):
         input_checked: bool = False,
         gridder="anti_alias",
     ):
-        """:meth:`Imager.imaging_setup` by :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`, then the PSF of the exact PSF subtraction."""
+        """:meth:`Imager.imaging_setup` by :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`, then the PSF of the exact PSF subtraction (none with ``cycle_control_params`` ``None``)."""
         import time
 
         import numpy as np
@@ -43,7 +43,10 @@ class ImagerCubeSingleField(Imager):
             make_subtraction_point_spread_function_single_field,
         )
 
-        exact_psf_subtraction = cycle_control_params.get("exact_psf_subtraction", False)
+        exact_psf_subtraction = (
+            cycle_control_params is not None
+            and cycle_control_params.get("exact_psf_subtraction", False)
+        )
         # The polarization basis of the imaging weights, which the setup below
         # turns to Stokes on img_xds.
         correlation_coords = img_xds.polarization.values.copy()

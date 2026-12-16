@@ -104,6 +104,50 @@ def test_channel_properties_and_whole_chunk_fallback():
     assert timing["T_write"].iloc[0] >= 0.0
 
 
+def test_every_channel_runs_the_cube_imager_setup_without_cycle_controls(
+    monkeypatch,
+):
+    """The setup of each channel is the cube imager's, looked up in the
+    registry, with ``cycle_control_params`` ``None``."""
+    import inspect
+
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    reached = []
+
+    class _SpyImager(ImagerCubeSingleField):
+        @staticmethod
+        def imaging_setup(*args, **kwargs):
+            arguments = (
+                inspect.signature(ImagerCubeSingleField.imaging_setup)
+                .bind(*args, **kwargs)
+                .arguments
+            )
+            reached.append(arguments["cycle_control_params"])
+            return ImagerCubeSingleField.imaging_setup(*args, **kwargs)
+
+    monkeypatch.setitem(IMAGERS, "cube_single_field", _SpyImager)
+    point_spread_function_cube_single_field(
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        task_coords={
+            "frequency": {
+                "data": np.array([FREQUENCY, 1.05 * FREQUENCY]),
+                "slice": slice(0, 2),
+            }
+        },
+        data_selection={"ms_0": {"frequency": slice(0, 1)}},
+        input_data_store="unused.ps.zarr",
+        processing_set_data_group_name="base",
+        fft_backend="scipy",
+        input_data=_processing_set(),
+    )
+    assert reached == [None, None]
+
+
 def test_psf_node_checks_configuration_before_loading():
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         point_spread_function_cube_single_field,

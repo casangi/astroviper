@@ -442,6 +442,14 @@ REACHES = {
     (f"{IM}/imaging_cycle.py", "imaging_cycle", "combine"): {
         (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField"),
     },
+    # the PSF node task looks up the imager of CUBE_SINGLE_FIELD
+    (
+        f"{NT}/imaging/point_spread_function_cube_single_field.py",
+        "point_spread_function_cube_single_field",
+        "imaging_setup",
+    ): {
+        (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField"),
+    },
 }
 
 #: Keyword functions that have no docstring, so no entry to check.
