@@ -6,8 +6,8 @@ Supports 4-pol (XX,XY,YX,YY or RR,RL,LR,LL ↔ I,Q,U,V) and
 
 The workhorse is :func:`select_transform_matrix`, which is the single
 source of truth for every supported (input basis, output basis) pair.
-:func:`transform_polarization_basis` and
-:func:`transform_polarization_basis_image_data_variable` both delegate to it
+:func:`transform_polarization_basis` and :func:`get_transformation_matrix`
+both delegate to it
 so that the output polarization labels are never computed in two places.
 """
 

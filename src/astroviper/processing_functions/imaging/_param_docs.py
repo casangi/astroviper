@@ -603,6 +603,13 @@ IMAGING_PARAM_DOCS = {
     "image_cube_single_field.field_name": _FIELD_NAME_DOC,
     "image_continuum_single_field.field_name": _FIELD_NAME_DOC,
     "point_spread_function_cube_single_field.field_name": _FIELD_NAME_DOC,
+    "image_cube_single_field.task_time_kill_switch_seconds": (
+        "Watchdog: if a node task's total wall time exceeds this many seconds, it\n"
+        "writes an error log with that task's full timing breakdown and then raises,\n"
+        "aborting the whole distributed computation. Use to fail fast (and capture\n"
+        "the offending task) when a node hits a pathological I/O / compute stall\n"
+        "instead of hanging the run. ``None`` (default) disables the watchdog."
+    ),
     "feather.selection": """``xarray`` ``isel`` selection applied to both input images (e.g. a
 frequency channel range or an ``l``/``m`` sub-window). Chunking is determined
 from the selected images.""",

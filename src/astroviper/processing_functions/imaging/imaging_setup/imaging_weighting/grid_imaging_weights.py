@@ -32,11 +32,10 @@ def grid_imaging_weights(
     uvw: np.ndarray,
     data_weight: np.ndarray,
     freq_chan: np.ndarray,
-    # grid_parms: dict,
     n_uv: list,
     delta_lm: list,
-    # Currently unused: the weight gridding kernel stays serial so weight sums
-    # are bit-reproducible; accepted for API consistency across the stack.
+    # Ignored by the serial reference kernel (bit-reproducible sums); the
+    # threads of kernels weights=fast, which gives the reference's bits.
     processing_function_threads: int = 1,
     frequency_map: np.ndarray | None = None,
     *,
@@ -68,12 +67,25 @@ def grid_imaging_weights(
     uvw : np.ndarray (float64), shape (n_time, n_baseline, 3)
         UVW coordinates in meters for each time and baseline. Only the
         u and v components ([..., 0] and [..., 1]) are used here.
-    dataweight : np.ndarray (float64), shape (n_time, n_baseline, n_vis_chan, n_pol)
+    data_weight : np.ndarray (float64), shape (n_time, n_baseline, n_vis_chan, n_pol)
         Per-visibility *data weights* (e.g., 1/variance). The kernel currently
         uses polarization index 0 (see Notes).
-    freq_chan : np.ndarray (float64), shape (n_chan,)
+    freq_chan : np.ndarray (float64), shape (n_vis_chan,)
         Sky frequencies (Hz) for each visibility channel used to scale
         meters -> wavelengths and to compute UV pixel coordinates.
+    n_uv : tuple(int, int)
+        Target padded image size in pixels along (u, v). This is also
+        the UV grid size.
+    delta_lm : tuple(float, float)
+        Pixel scale (Δl, Δm) in radians along the two image axes.
+    processing_function_threads : int, default ``1``
+        Threads of the call. The reference kernel is serial and ignores the
+        count, so its sums are bit-reproducible. With ``kernels``
+        ``"weights=fast"`` the calls that the fast kernel takes run on that
+        many threads, at least one and at most the CPUs of the process and
+        one per 2**15 samples, with the reference's bits at every count.
+        With ``"weights=gpu"`` the count changes neither the GPU's work nor
+        its bits; it keeps its meaning for the calls that run on the CPU.
     frequency_map : np.ndarray (int64), shape (n_vis_chan,), optional
         Grid plane (image channel) each visibility channel accumulates into.
         ``None`` (default) uses the identity map, i.e. the grid has one plane
@@ -82,12 +94,6 @@ def grid_imaging_weights(
         when the visibility channels are a subset of, or offset from, the
         image frequency axis. An all-zero map accumulates all visibility
         channels into one continuum plane.
-
-    n_uv : tuple(int, int)
-            Target padded image size in pixels along (u, v). This is also
-            the UV grid size.
-    cell_size : tuple(float, float)
-            Pixel scale (Δl, Δm) in radians along the two image axes.
     truncate_uv_cells : bool, default ``False``
         If True, use CASA continuum integer truncation after shifting UV
         coordinates into the grid domain. If False, use nearest-cell assignment.
@@ -103,7 +109,7 @@ def grid_imaging_weights(
     Notes
     -----
     * Polarization handling: the wrapper enforces
-      ``assert weight.shape[3] < 3`` and the kernel currently grids only
+      ``assert data_weight.shape[3] < 3`` and the kernel currently grids only
       polarization 0. If you intend to combine polarizations (e.g., average PP
       and QQ), adjust the polarization logic in the C++ kernel accordingly.
     * Cell assignment defaults to nearest-cell ``floor(x + 0.5)``. CASA's
@@ -147,8 +153,8 @@ def degrid_imaging_weights(
     freq_chan,
     n_uv,
     delta_lm,
-    # Currently unused: the weight degridding kernel stays serial so weight
-    # sums are bit-reproducible; accepted for API consistency across the stack.
+    # Ignored by the serial reference kernel; the threads of kernels
+    # weights=fast, which gives the reference's bits.
     processing_function_threads: int = 1,
     frequency_map: np.ndarray | None = None,
     *,
@@ -173,17 +179,19 @@ def degrid_imaging_weights(
     briggs_factors : np.ndarray (float64), shape (2, n_grid_chan, n_pol)
         Pre-computed Briggs/robust factors. The per-sample denominator is:
         ``briggs_factors[0, grid_chan, pol] * grid_imaging_weight + briggs_factors[1, grid_chan, pol]``.
-    freq_chan : np.ndarray (float64), shape (n_chan,)
+    freq_chan : np.ndarray (float64), shape (n_vis_chan,)
         Frequencies (Hz) of visibility channels.
+    n_uv : tuple(int, int)
+        UV grid size in pixels along (u, v).
+    delta_lm : tuple(float, float)
+        Image pixel scale (Δl, Δm) in radians.
+    processing_function_threads : int, default ``1``
+        As for :func:`grid_imaging_weights`.
     frequency_map : np.ndarray (int64), shape (n_vis_chan,), optional
         Grid plane (image channel) each visibility channel samples for both the
         density grid and Briggs factors; must be the same map used to grid the
         weights. ``None`` (default) uses the identity map. An all-zero map lets
         every visibility channel sample one collapsed continuum plane.
-    grid_parms : dict
-        Dictionary with required keys:
-        - ``"image_size"`` : tuple(int, int), UV grid size.
-        - ``"cell_size"`` : tuple(float, float), image pixel scale (Δl, Δm) in radians.
     truncate_uv_cells : bool, default ``False``
         If True, sample the CASA continuum truncated UV cell. If False, sample
         the nearest UV cell used by cube and continuum weighting.

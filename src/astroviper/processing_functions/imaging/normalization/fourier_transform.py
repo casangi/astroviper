@@ -60,10 +60,10 @@ def ifft_uv_to_lm(
 
     Notes
     -----
-    When running inside a single-threaded dask worker keep
-    ``processing_function_threads=1`` to avoid spawning threads that fight
-    dask's own scheduler.  Set ``processing_function_threads > 1`` only when
-    calling outside a dask context.
+    Inside a Dask worker the count is the one the distributed application
+    passes down: it resolves ``0`` to the CPUs per Dask worker thread and
+    warns when a host's worker threads times the count exceed its CPUs (see
+    :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
     """
     start = time.time()
     even = all(grid_2d.shape[ax] % 2 == 0 for ax in fft_plane_dims)

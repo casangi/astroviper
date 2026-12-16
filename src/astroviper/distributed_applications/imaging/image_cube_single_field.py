@@ -30,17 +30,18 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
         None,
         [
             ("create empty image xds", "T_make_empty_image_xds"),
-            ("write empty image to disk", "T_write_empty_image"),
             (
                 "determine chunks + parallel coords",
                 "T_determine_chunks_and_parallel_coords",
             ),
-            ("create empty data vars on disk", "T_create_empty_data_variables"),
+            # Measurement Set v2 input: opened before the empty image.
             ("open processing set", "T_open_processing_set"),
             ("interpolate data coords", "T_interpolate_data_coords"),
-            ("input preflight", "T_input_preflight"),
             # Measurement Set v2 input only (0.0 for a processing set).
             ("add lazy input data", "T_add_lazy_input_data"),
+            ("input preflight", "T_input_preflight"),
+            ("write empty image to disk", "T_write_empty_image"),
+            ("create empty data vars on disk", "T_create_empty_data_variables"),
             ("create map/reduce graph", "T_create_map_reduce_graph"),
             ("get compute resources", "T_get_compute_resources"),
             ("generate dask graph", "T_generate_dask_graph"),
@@ -516,6 +517,11 @@ def image_cube_single_field(
     field_name : str
         Reserved field-selection argument, retained for future support. It does
         not currently filter fields; prepare a single-field input Processing Set.
+    image_data_variables_keep : list of str, optional
+        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
+        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
+        The distributed cube writer does not publish UV grids; standalone
+        processing functions may retain their working grids in memory.
     compressor : numcodecs compressor
         Compressor applied to each chunk of the on-disk image.
     processing_set_data_group_name : str
@@ -2121,11 +2127,12 @@ def combine_return_data_frames(input_data, input_params):
     ``{image_variable_key: xarray.Dataset}`` of per-plane statistics for its
     channel chunk. This reducer concatenates the timing frames (one row per
     chunk), merges the per-chunk deconvolution dicts with
-    :func:`merge_imaging_dicts` and concatenates the per-chunk statistics along
-    ``frequency`` (:func:`concatenate_plane_statistics`). Because every chunk
-    covers a disjoint global channel range, the merges never collide. The
-    rows of find_continuum's first round are concatenated and their
-    ``write_failed`` or-ed.
+    :func:`~astroviper.processing_functions.imaging.utils.cycle_control.merge_imaging_dicts`
+    and concatenates the per-chunk statistics along ``frequency``
+    (:func:`~astroviper.processing_functions.image_analysis.plane_statistics.concatenate_plane_statistics`).
+    Because every chunk covers a disjoint global channel range, the merges
+    never collide. The rows of find_continuum's first round are concatenated
+    and their ``write_failed`` or-ed.
 
     Returns the same ``{"timing_node_tasks", "deconvolution",
     "image_statistics"}`` shape so it composes under tree-mode reduction (its
@@ -2293,9 +2300,9 @@ def calculate_mapping_parallelism_for_cube_imaging(
     imaging.
 
     Computes the memory required per single-frequency chunk and delegates to
-    :func:`calculate_data_chunking` to find a chunk count that satisfies both
-    memory and parallelism constraints. If ``n_frequency_chunks`` is already
-    provided it is returned unchanged.
+    :func:`~astroviper.utils.data_partitioning.calculate_frequency_chunking` to
+    find a chunk count that satisfies both memory and parallelism constraints.
+    If ``n_frequency_chunks`` is already provided it is returned unchanged.
 
     Parameters
     ----------
@@ -2310,7 +2317,8 @@ def calculate_mapping_parallelism_for_cube_imaging(
         driver's ``n_mapping_parallelism`` dict). If not ``None``, this value
         is returned directly without any computation.
     thread_info : dict or None
-        Thread information as returned by :func:`get_thread_info`.
+        Thread information as returned by
+        :func:`~astroviper.utils.data_partitioning.get_thread_info`.
         If ``None``, thread information is queried automatically.
     exact_psf_subtraction : bool, optional
         ``cycle_control_params["exact_psf_subtraction"]``: a channel also

@@ -118,9 +118,10 @@ def ifft_norm_img_xds(
 
     processing_function_threads : int, optional
         Number of threads passed to the FFT backend for each 2-D transform.
-        Default is ``1``, which is appropriate for a single-threaded dask
-        worker.  Set to a higher value only when calling outside of a dask
-        context (e.g. in a notebook or test).
+        Default is ``1``. Inside a Dask worker it is the count that the
+        distributed application passes down, having resolved ``0`` to the
+        CPUs per Dask worker thread (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
         FFT library to use.  Default is ``"pyfftw"``.  Use ``"pyfftw"`` for
         potentially faster transforms when pyfftw is installed; plan caching

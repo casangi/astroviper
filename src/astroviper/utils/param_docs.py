@@ -4,17 +4,21 @@ A parameter such as ``image_params`` is spelled out in every layer of the
 imaging stack (the distributed-graph driver, the node task, and the science
 processing functions).  To keep those NumPy-style ``Parameters`` descriptions
 identical without editing each docstring by hand, the canonical description of
-each shared parameter lives in **one** registry
-(:data:`astroviper.processing_functions.imaging._param_docs.IMAGING_PARAM_DOCS`),
-and the :func:`sync_param_docs` codegen rewrites the matching ``Parameters``
-entries in the source files of every function marked with
-:func:`shares_param_docs`.
+each shared parameter lives in the registry of its subdomain
+(``IMAGING_PARAM_DOCS``, ``IMAGE_ANALYSIS_PARAM_DOCS``,
+``SIMULATION_PARAM_DOCS`` and ``VISIBILITY_MANIPULATION_PARAM_DOCS`` in
+``processing_functions/<subdomain>/_param_docs.py``, merged by
+:func:`_load_registry`); a ``"<function name>.<parameter name>"`` key gives the
+functions of that name their own description. The :func:`sync_param_docs`
+codegen rewrites the matching ``Parameters`` entries in the source files of
+every function marked with :func:`shares_param_docs`.
 
 Workflow
 --------
 1. Edit a description in the registry.
 2. Run ``python -m astroviper.utils.param_docs sync`` to rewrite the source
-   docstrings (or ``--check`` to verify they are in sync, e.g. in CI).
+   docstrings (``python -m astroviper.utils.param_docs check`` verifies that
+   they are in sync, e.g. in CI).
 
 This module is intentionally dependency-light at import time; ``libcst`` is
 imported lazily inside the engine so that decorating a function with
@@ -246,7 +250,7 @@ def _rewrite_docstring(docstring, registry):
 
 
 def sync_param_docs(check=False):
-    """Sync (or check) shared parameter descriptions across the imaging stack.
+    """Sync (or check) shared parameter descriptions across the subdomains.
 
     Parameters
     ----------
@@ -348,7 +352,7 @@ def _main(argv=None):
 
     parser = argparse.ArgumentParser(
         prog="python -m astroviper.utils.param_docs",
-        description="Sync shared imaging parameter docstrings from the central registry.",
+        description="Sync shared parameter docstrings from the subdomains' registries.",
     )
     parser.add_argument(
         "command",

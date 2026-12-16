@@ -1417,12 +1417,32 @@ def hogbom_clean_many_threads(
 
     Parameters
     ----------
+    residual_cube : numpy.ndarray
+        As for :func:`hogbom_clean`.
+    psf_cube : numpy.ndarray
+        As for :func:`hogbom_clean`.
+    model_cube : numpy.ndarray
+        As for :func:`hogbom_clean`.
+    deconvolve_params : dict, optional
+        As for :func:`hogbom_clean`.
+    processing_function_threads : int, optional
+        Number of ``std::thread`` workers of the reference kernel, which
+        share each iteration's peak search and PSF subtraction over the rows
+        of all planes; a count below 1 runs one, and the count is capped at
+        the planes times their rows. Default 1.
+    mask_cube : numpy.ndarray, optional
+        As for :func:`hogbom_clean`.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     input_checked : bool, optional
         Skip configuration checks already performed by the calling layer.
         Runtime checks on newly created data always remain active.
+
+    Returns
+    -------
+    dict
+        As for :func:`hogbom_clean`.
     """
     return _hogbom_clean(
         "clean_cube_many_threads",

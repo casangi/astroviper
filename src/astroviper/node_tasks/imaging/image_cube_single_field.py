@@ -1339,6 +1339,12 @@ def image_cube_single_field(
         (:func:`~astroviper.utils.chunk_io.write_fits`;
         the driver created them with
         :func:`~astroviper.utils.chunk_io.create_empty_fits_images`).
+    task_time_kill_switch_seconds : float, optional
+        Watchdog: if a node task's total wall time exceeds this many seconds, it
+        writes an error log with that task's full timing breakdown and then raises,
+        aborting the whole distributed computation. Use to fail fast (and capture
+        the offending task) when a node hits a pathological I/O / compute stall
+        instead of hanging the run. ``None`` (default) disables the watchdog.
     report_statistics : bool, optional
         The statistics only a report of the run needs; the distributed
         application sets it when it makes one. With ``True`` the image
