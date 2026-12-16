@@ -491,7 +491,7 @@ def _finalize_reference_primary_beam(
 
 
 class ImagerContinuumSingleField(ImagerContinuum):
-    """Single-field continuum imaging by MFS; its methods follow the contracts of :class:`Imager`."""
+    """Single-field continuum imaging by MFS; its methods follow the contracts of :class:`~astroviper.processing_functions.imaging.imager_base.Imager`."""
 
     name = "continuum_single_field"
     imaging_kind = "continuum"
@@ -523,7 +523,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         gridder,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Imager.imaging_setup`: the Taylor PSFs and the primary beam at the reference frequency."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.imaging_setup`: the Taylor PSFs and the primary beam at the reference frequency."""
         import time
 
         import pandas as pd
@@ -613,7 +613,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         gridder,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Imager.residual_update`: in a later cycle the model visibilities and the residual, then the Taylor grids."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.residual_update`: in a later cycle the model visibilities and the residual, then the Taylor grids."""
         import time
 
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
@@ -727,7 +727,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         *,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Imager.prepare_combine`: nothing to prepare; the reduction combines the Taylor grids."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.prepare_combine`: nothing to prepare; the reduction combines the Taylor grids."""
         return img_xds, 0.0
 
     @staticmethod
@@ -748,7 +748,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         beam_taylor,
         pixel_size,
     ):
-        """:meth:`Imager.imaging_conclude`: the Taylor terms divided by the primary-beam Taylor polynomial, then restored."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.imaging_conclude`: the Taylor terms divided by the primary-beam Taylor polynomial, then restored."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             divide_taylor_polynomials,
             require_backend_product,
@@ -835,7 +835,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         *,
         initialize_static_products,
     ):
-        """:meth:`Imager.combine`: the residual Taylor images of the reduced products, and in the first cycle the Taylor PSFs."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.combine`: the residual Taylor images of the reduced products, and in the first cycle the Taylor PSFs."""
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
@@ -926,7 +926,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         mvc_model_update_approximation,
         static_image_variable_names,
     ):
-        """:meth:`Imager.static_products`: the primary beam at the reference frequency, and the UV sampling when kept."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.static_products`: the primary beam at the reference frequency, and the UV sampling when kept."""
         # Install the static PB evaluated at the Taylor reference frequency.
         img_xds = _finalize_reference_primary_beam(
             img_xds,
@@ -940,7 +940,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
 
     @staticmethod
     def fit_primary_beam_taylor(input_data, input_params):
-        """:meth:`Imager.fit_primary_beam_taylor`: with ``make_primary_beam_taylor``, the fit of the reduced MFS contributions."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.fit_primary_beam_taylor`: with ``make_primary_beam_taylor``, the fit of the reduced MFS contributions."""
         restoration_xds = None
         if input_params.get("make_primary_beam_taylor", False):
             restoration_xds = fit_mfs_primary_beam_taylor(
@@ -951,7 +951,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
 
     @staticmethod
     def prepare_model_uv(model_xds, input_params, *, input_checked=False):
-        """:meth:`Imager.prepare_model_uv` by :func:`~astroviper.processing_functions.imaging.imager_continuum_single_field.prepare_model_uv_continuum_single_field`."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.prepare_model_uv` by :func:`~astroviper.processing_functions.imaging.imager_continuum_single_field.prepare_model_uv_continuum_single_field`."""
         model_uv_xds = prepare_model_uv_continuum_single_field(
             model_xds,
             image_params=input_params["image_params"],
@@ -979,7 +979,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
     def additive_variables(
         gridder, is_first_cycle, restore, mvc_model_update_approximation
     ):
-        """:meth:`Imager.additive_variables`: what the gridder accumulates, in the first cycle with its sampling and with ``restore`` the primary-beam fit sums."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.additive_variables`: what the gridder accumulates, in the first cycle with its sampling and with ``restore`` the primary-beam fit sums."""
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )

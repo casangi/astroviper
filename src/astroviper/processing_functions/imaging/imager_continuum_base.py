@@ -142,7 +142,8 @@ def imaging_preparation_continuum_single_field(
     """Prepare static products once per continuum map task.
 
     Require existing imaging weights and delegate metadata, PSF sampling-grid,
-    and primary-beam setup to :func:`imaging_setup_continuum_single_field`.
+    and primary-beam setup to
+    :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_continuum_single_field`.
 
     Parameters
     ----------
@@ -347,7 +348,7 @@ def imaging_preparation_continuum_single_field(
 
     return_df : pandas.DataFrame
         Timing information returned by
-        :func:`imaging_setup_continuum_single_field`.
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_continuum_single_field`.
 
     T_setup : float
         Total wall-clock duration of the setup call, in seconds.

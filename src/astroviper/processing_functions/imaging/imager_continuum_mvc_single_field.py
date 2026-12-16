@@ -1799,7 +1799,7 @@ def make_undeconvolved_image_mvc_single_field(
 
 
 class ImagerContinuumMvcSingleField(ImagerContinuum):
-    """Single-field continuum imaging by MVC; its methods follow the contracts of :class:`Imager`."""
+    """Single-field continuum imaging by MVC; its methods follow the contracts of :class:`~astroviper.processing_functions.imaging.imager_base.Imager`."""
 
     name = "continuum_mvc_single_field"
     imaging_kind = "continuum"
@@ -1831,7 +1831,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         gridder,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Imager.imaging_setup`: the channel PSFs and the channel primary beams."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.imaging_setup`: the channel PSFs and the channel primary beams."""
         from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
             make_point_spread_function_mvc_single_field,
         )
@@ -1920,7 +1920,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         gridder,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Imager.residual_update`: in a later cycle the channel model visibilities and the residual, then the channel grids."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.residual_update`: in a later cycle the channel model visibilities and the residual, then the channel grids."""
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             residual_visibilities_to_grid,
         )
@@ -2056,7 +2056,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         *,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Imager.prepare_combine`: the channel residual and first-cycle PSF images, the map task's Taylor normal-equation contributions, and in a cached first cycle the observed grid."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.prepare_combine`: the channel residual and first-cycle PSF images, the map task's Taylor normal-equation contributions, and in a cached first cycle the observed grid."""
         from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
             GridderAntiAlias,
         )
@@ -2189,7 +2189,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         beam_taylor,
         pixel_size,
     ):
-        """:meth:`Imager.imaging_conclude`: the Taylor terms restored and divided by the common primary beam."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.imaging_conclude`: the Taylor terms restored and divided by the common primary beam."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             repeat_for_taylor,
             resolve_restoration_product,
@@ -2253,7 +2253,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         *,
         initialize_static_products,
     ):
-        """:meth:`Imager.combine`: the global normalization of the reduced Taylor contributions, and the effective primary beam."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.combine`: the global normalization of the reduced Taylor contributions, and the effective primary beam."""
         if (
             initialize_static_products
             and mvc_model_update_approximation == "local_beam_moments"
@@ -2397,7 +2397,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         mvc_model_update_approximation,
         static_image_variable_names,
     ):
-        """:meth:`Imager.static_products`: the checks of the effective primary beam, and the local-beam moments when kept."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.static_products`: the checks of the effective primary beam, and the local-beam moments when kept."""
         # MVC already constructed PRIMARY_BEAM immediately after the
         # frequency-cube-to-Taylor conversion.
         if "PRIMARY_BEAM" not in img_xds:
@@ -2431,13 +2431,13 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
 
     @staticmethod
     def fit_primary_beam_taylor(input_data, input_params):
-        """:meth:`Imager.fit_primary_beam_taylor`: the fit of the reduced MVC contributions."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.fit_primary_beam_taylor`: the fit of the reduced MVC contributions."""
         restoration_xds = fit_mvc_primary_beam_taylor(input_data["image"]).to_dataset()
         return restoration_xds
 
     @staticmethod
     def prepare_model_uv(model_xds, input_params, *, input_checked=False):
-        """:meth:`Imager.prepare_model_uv`: none; the residual update predicts from the image-domain model."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.prepare_model_uv`: none; the residual update predicts from the image-domain model."""
         model_uv_xds = None
         return model_uv_xds
 
@@ -2445,7 +2445,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
     def additive_variables(
         gridder, is_first_cycle, restore, mvc_model_update_approximation
     ):
-        """:meth:`Imager.additive_variables`: the residual Taylor sums, in the first cycle with the local-beam moments of ``"local_beam_moments"`` and the PSF and primary-beam sums."""
+        """:meth:`~astroviper.processing_functions.imaging.imager_base.Imager.additive_variables`: the residual Taylor sums, in the first cycle with the local-beam moments of ``"local_beam_moments"`` and the PSF and primary-beam sums."""
         mvc_residual_additive_variables = (
             "MVC_RESIDUAL_TAYLOR_NUMERATOR",
             "MVC_RESIDUAL_WEIGHT_SUM",
