@@ -69,15 +69,6 @@ def test_direct_psf_builder_rejects_config_before_accessing_data(mode):
         builder(None, None, {"n_taylor_terms": 0})
 
 
-def test_direct_accumulator_rejects_mode_before_accessing_products():
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
-        accumulate_continuum_model,
-    )
-
-    with pytest.raises(ValueError, match="continuum_mode"):
-        accumulate_continuum_model(None, continuum_mode="typo")
-
-
 def test_direct_restoration_rejects_cutoff_before_accessing_products():
     from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         restore_continuum_image,

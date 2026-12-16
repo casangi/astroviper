@@ -21,6 +21,7 @@ from astroviper.processing_functions.imaging.imager_continuum_base import (
     residual_update_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
+    ImagerContinuumMvcSingleField,
     _convert_mvc_cubes_to_taylor_normal_equations,
     add_visibility_grid_mvc_single_field,
     apply_mvc_primary_beam_convention,
@@ -151,7 +152,10 @@ def test_accumulate_continuum_model_copies_initial_mvc_state():
     """The initial MVC state retains its Taylor model and effective beam."""
     initial = _model_dataset(2.0, include_primary_beam=True)
 
-    actual = accumulate_continuum_model(initial, continuum_mode="mvc")
+    actual = accumulate_continuum_model(
+        initial,
+        model_state_variables=ImagerContinuumMvcSingleField.model_state_variables,
+    )
 
     assert set(actual.data_vars) == {"SKY_MODEL", "PRIMARY_BEAM"}
     np.testing.assert_array_equal(actual["SKY_MODEL"], initial["SKY_MODEL"])
@@ -285,7 +289,6 @@ def test_accumulate_continuum_model_adds_later_increment_positionally():
     actual = accumulate_continuum_model(
         increment,
         previous_model_xds=previous,
-        continuum_mode="mfs",
     )
 
     np.testing.assert_array_equal(actual.SKY_MODEL.isel(taylor_term=0), 2.5)

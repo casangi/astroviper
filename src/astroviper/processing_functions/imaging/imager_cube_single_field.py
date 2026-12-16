@@ -148,6 +148,53 @@ class ImagerCubeSingleField(Imager):
         return img_xds
 
     @staticmethod
+    def auto_mask(
+        img_xds,
+        auto_mask_params,
+        primary_beam_limit=0.0,
+        planes_stopped=None,
+        threshold_reached=None,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="residual",
+        image_data_group_out_modified=None,
+        fft_backend="scipy",
+        *,
+        input_checked: bool = False,
+    ):
+        """:meth:`Imager.auto_mask` by :func:`~astroviper.processing_functions.image_analysis.make_auto_mask.make_auto_mask`."""
+        from astroviper.processing_functions.image_analysis.make_auto_mask import (
+            make_auto_mask,
+        )
+
+        return make_auto_mask(
+            img_xds,
+            auto_mask_params,
+            primary_beam_limit=primary_beam_limit,
+            planes_stopped=planes_stopped,
+            threshold_reached=threshold_reached,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            image_data_group_out_modified=image_data_group_out_modified,
+            fft_backend=fft_backend,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+        """:meth:`Imager.residual_imaging_dict` by :func:`~astroviper.processing_functions.imaging.utils.cycle_control.build_residual_imaging_dict`."""
+        from astroviper.processing_functions.imaging.utils import (
+            build_residual_imaging_dict,
+        )
+
+        return build_residual_imaging_dict(
+            img_xds,
+            image_data_group_in_name=image_data_group_in_name,
+            cycle_control_params=cycle_control_params,
+        )
+
+    @staticmethod
     def model_update(
         img_xds,
         deconvolver,

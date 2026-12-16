@@ -2207,7 +2207,7 @@ def model_update_native_mtmfs(
 def accumulate_continuum_model(
     model_increment_xds,
     previous_model_xds=None,
-    continuum_mode="mfs",
+    model_state_variables=("SKY_MODEL",),
     input_checked=False,
 ):
     """Create the accumulated continuum model for the next residual update.
@@ -2223,14 +2223,17 @@ def accumulate_continuum_model(
     model_increment_xds : xarray.Dataset
         Image dataset returned by the current model-update cycle, or with
         ``previous_model_xds`` the step to add to that model. It must contain
-        ``SKY_MODEL``. Without ``previous_model_xds`` in MVC it must also
-        contain the singleton effective ``PRIMARY_BEAM``.
+        ``SKY_MODEL``. Without ``previous_model_xds`` it must also contain
+        the other ``model_state_variables`` (with MVC's, the singleton
+        effective ``PRIMARY_BEAM``).
     previous_model_xds : xarray.Dataset, optional
         Accumulated model returned by the preceding append node. If omitted,
         the model of ``model_increment_xds`` is copied as the model state.
-    continuum_mode : {"mfs", "mvc"}, default ``"mfs"``
-        Continuum execution mode. MVC retains the effective primary beam with
-        the accumulated Taylor model.
+    model_state_variables : tuple of str, default ``("SKY_MODEL",)``
+        The variables of the model state, copied from ``model_increment_xds``
+        without ``previous_model_xds``: the ``model_state_variables`` of the
+        imager. MVC's retain the effective primary beam with the accumulated
+        Taylor model.
 
     input_checked : bool, optional
         Whether an upper layer has validated this unchanged configuration.
@@ -2240,17 +2243,16 @@ def accumulate_continuum_model(
     -------
     xarray.Dataset
         Independent, in-memory accumulated model state containing
-        ``SKY_MODEL`` and, for MVC, ``PRIMARY_BEAM``.
+        ``SKY_MODEL`` and the other ``model_state_variables``.
 
     Raises
     ------
     TypeError
         If either supplied model object is not an xarray dataset.
     KeyError
-        If a required model or MVC primary-beam variable is absent.
+        If a required model or model-state variable is absent.
     ValueError
-        If the mode is unsupported or the increment layout differs from the
-        previous accumulated model.
+        If the increment layout differs from the previous accumulated model.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -2272,16 +2274,7 @@ def accumulate_continuum_model(
         raise KeyError("model_increment_xds does not contain 'SKY_MODEL'.")
 
     if previous_model_xds is None:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-        )
-        from astroviper.processing_functions.imaging.imager_registry import (
-            IMAGERS,
-            imager_name,
-        )
-
-        imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-        model_variable_names = list(imager.model_state_variables)
+        model_variable_names = list(model_state_variables)
 
         missing = [
             name for name in model_variable_names if name not in model_increment_xds
@@ -2456,6 +2449,41 @@ class ImagerContinuum(Imager):
     """Base class of the continuum imagers, not registered; its methods follow the contracts of :class:`Imager`."""
 
     @staticmethod
+    def auto_mask(
+        img_xds,
+        auto_mask_params,
+        auto_mask_state=None,
+        primary_beam_limit=0.0,
+        threshold_reached=None,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="residual",
+        fft_backend="scipy",
+        *,
+        input_checked: bool = False,
+    ):
+        """:meth:`Imager.auto_mask` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.make_auto_mask_continuum`."""
+        return make_auto_mask_continuum(
+            img_xds,
+            auto_mask_params,
+            auto_mask_state=auto_mask_state,
+            primary_beam_limit=primary_beam_limit,
+            threshold_reached=threshold_reached,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            fft_backend=fft_backend,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+        """:meth:`Imager.residual_imaging_dict` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.build_continuum_residual_imaging_dict`."""
+        return build_continuum_residual_imaging_dict(
+            img_xds, image_data_group_in_name, cycle_control_params
+        )
+
+    @staticmethod
     def model_update(
         img_xds,
         deconvolver,
@@ -2490,3 +2518,23 @@ class ImagerContinuum(Imager):
             product_config=product_config,
             hessian_cache=hessian_cache,
         )
+
+    @staticmethod
+    def accumulate_model(
+        model_increment_xds,
+        previous_model_xds,
+        model_state_variables,
+        input_checked=False,
+    ):
+        """:meth:`Imager.accumulate_model` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.accumulate_continuum_model`."""
+        return accumulate_continuum_model(
+            model_increment_xds,
+            previous_model_xds=previous_model_xds,
+            model_state_variables=model_state_variables,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    def install_model(img_xds, model_xds):
+        """:meth:`Imager.install_model` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.install_continuum_model`."""
+        return install_continuum_model(img_xds, model_xds)

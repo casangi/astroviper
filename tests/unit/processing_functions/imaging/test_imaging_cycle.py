@@ -2,9 +2,10 @@
 
 A recording imager registered for the test calls the cube imager's methods on
 the 48 x 48 imaging cycle loop of ``test_max_cycles_auto``: one setup, then
-every residual update followed by ``combine``, a model update after each but
-the last, and the conclusion last. An imager of another imaging mode, or a name
-that is not registered, is refused before any imaging.
+every residual update followed by ``combine`` and the record of the stop test,
+a model update after each but the last, and the conclusion last. An imager of
+another imaging mode, or a name that is not registered, is refused before any
+imaging.
 """
 
 import pytest
@@ -48,6 +49,11 @@ class _RecordingImager(Imager):
         return ImagerCubeSingleField.combine(img_xds)
 
     @staticmethod
+    def residual_imaging_dict(*args, **kwargs):
+        CALLS.append("residual_imaging_dict")
+        return ImagerCubeSingleField.residual_imaging_dict(*args, **kwargs)
+
+    @staticmethod
     def model_update(*args, **kwargs):
         CALLS.append("model_update")
         return ImagerCubeSingleField.model_update(*args, **kwargs)
@@ -83,8 +89,9 @@ def test_the_stages_run_through_the_imager_in_order(monkeypatch):
     assert n_cycles > 0
     assert CALLS == (
         ["imaging_setup"]
-        + ["residual_update", "combine", "model_update"] * n_cycles
-        + ["residual_update", "combine", "imaging_conclude"]
+        + ["residual_update", "combine", "residual_imaging_dict", "model_update"]
+        * n_cycles
+        + ["residual_update", "combine", "residual_imaging_dict", "imaging_conclude"]
     )
 
 

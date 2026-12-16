@@ -2946,9 +2946,6 @@ def _prepare_post_update_continuum_model_state(
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
     )
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
-        accumulate_continuum_model,
-    )
     from astroviper.processing_functions.imaging.imager_registry import (
         IMAGERS,
         imager_name,
@@ -2962,14 +2959,14 @@ def _prepare_post_update_continuum_model_state(
         )
 
     continuum_mode = input_params.get("continuum_mode", "mfs")
-    model_xds = accumulate_continuum_model(
+    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    model_xds = imager.accumulate_model(
         model_update_xds,
         previous_model_xds=previous_model_xds,
-        continuum_mode=continuum_mode,
+        model_state_variables=imager.model_state_variables,
         input_checked=input_checked or input_params.get("input_checked", False),
     )
 
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
     model_uv_xds = imager.prepare_model_uv(
         model_xds, input_params=input_params, input_checked=input_checked
     )
@@ -3401,10 +3398,19 @@ def continuum_cycle_append_node(
     if input_params.get("auto_mask_params") is not None:
         import numpy as np
 
-        from astroviper.processing_functions.imaging.imager_continuum_base import (
-            make_auto_mask_continuum,
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+        )
+        from astroviper.processing_functions.imaging.imager_registry import (
+            IMAGERS,
+            imager_name,
         )
 
+        imager = IMAGERS[
+            imager_name(
+                CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs")
+            )
+        ]
         start = time.time()
         cycle_control_params = input_params["cycle_control_params"]
         image_data_group_name = input_params.get("image_data_group_in_name", "residual")
@@ -3420,7 +3426,7 @@ def continuum_cycle_append_node(
                     "threshold_per_cycle"
                 ][-1]
             threshold_reached = (threshold > 0) & (threshold_per_cycle <= threshold)
-        auto_mask_state = make_auto_mask_continuum(
+        auto_mask_state = imager.auto_mask(
             img_xds,
             input_params["auto_mask_params"],
             auto_mask_state=previous_state,
@@ -3643,11 +3649,18 @@ def continuum_finalize_node(
         )
 
     model_xds = input_params["model_xds"]
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
-        install_continuum_model,
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
     )
 
-    img_xds = install_continuum_model(img_xds, model_xds)
+    imager = IMAGERS[
+        imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
+    ]
+    img_xds = imager.install_model(img_xds, model_xds)
 
     beam_fit_start = time.time()
     restoration_xds = input_params.get("restoration_xds")
@@ -3852,9 +3865,6 @@ def model_update_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
-        build_continuum_residual_imaging_dict,
-    )
     from astroviper.processing_functions.imaging.utils import (
         check_convergence,
         check_refreshed_residual_divergence,
@@ -3965,18 +3975,6 @@ def model_update_continuum_single_field(
     ensure_planes(
         cycle_control_state, img_xds.sizes["time"], 1, img_xds.sizes["polarization"]
     )
-    residual_imaging_dict = build_continuum_residual_imaging_dict(
-        img_xds, image_data_group_in_name, cycle_control_params
-    )
-    # The residual update of this cycle ran in the map tasks before this one:
-    # its time is that of the longest of them.
-    residual_timing = input_data.get("timing_node_tasks")
-    if residual_timing is not None and "T_image_cube_task" in residual_timing:
-        record_cycle_time(
-            residual_imaging_dict,
-            "t_residual_update",
-            residual_timing["T_image_cube_task"].max(),
-        )
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
     )
@@ -3988,6 +3986,18 @@ def model_update_continuum_single_field(
     imager = IMAGERS[
         imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
     ]
+    residual_imaging_dict = imager.residual_imaging_dict(
+        img_xds, image_data_group_in_name, cycle_control_params
+    )
+    # The residual update of this cycle ran in the map tasks before this one:
+    # its time is that of the longest of them.
+    residual_timing = input_data.get("timing_node_tasks")
+    if residual_timing is not None and "T_image_cube_task" in residual_timing:
+        record_cycle_time(
+            residual_imaging_dict,
+            "t_residual_update",
+            residual_timing["T_image_cube_task"].max(),
+        )
     # MVC's minor-cycle Hessian is approximate. Compare successive exact,
     # visibility-refreshed Taylor-zero residuals and stop a runaway before
     # another model update. Asp is excluded because a healthy scale change can

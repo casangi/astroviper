@@ -28,8 +28,12 @@ def test_imager_declares_no_imager():
         "combine",
         "static_products",
         "fit_primary_beam_taylor",
+        "auto_mask",
+        "residual_imaging_dict",
         "model_update",
+        "accumulate_model",
         "prepare_model_uv",
+        "install_model",
         "imaging_conclude",
     ],
 )

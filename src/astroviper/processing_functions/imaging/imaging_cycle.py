@@ -645,13 +645,9 @@ def imaging_cycle(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.image_analysis.make_auto_mask import (
-        make_auto_mask,
-    )
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
-        build_residual_imaging_dict,
         check_convergence,
         copy_residual_statistics,
         ensure_planes,
@@ -751,7 +747,7 @@ def imaging_cycle(
             if threshold_per_cycle is not None:
                 threshold = np.asarray(cycle_control_params["threshold"], dtype=float)
                 threshold_reached = (threshold > 0) & (threshold_per_cycle <= threshold)
-            auto_mask_planes_stopped = make_auto_mask(
+            auto_mask_planes_stopped = IMAGERS[imager].auto_mask(
                 img_xds,
                 auto_mask_params,
                 primary_beam_limit=cycle_control_params.get("primary_beam_limit", 0.0),
@@ -789,7 +785,7 @@ def imaging_cycle(
         # loop ends only here, so every model update is followed by a
         # residual update and the residual written is the one tested last.
         start = time.time()
-        residual_imaging_dict = build_residual_imaging_dict(
+        residual_imaging_dict = IMAGERS[imager].residual_imaging_dict(
             img_xds,
             image_data_group_in_name="residual",
             cycle_control_params=cycle_control_params,

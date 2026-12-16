@@ -1,8 +1,9 @@
 """The interface of the imagers.
 
 An imager holds the stages of one imaging mode that the imaging cycle calls:
-the setup, the residual update, the combination of its parts, the model
-update and the conclusion.
+the setup, the residual update, the combination of its parts, the automatic
+mask, the statistics of the stop test, the model update, the accumulation
+and installation of a continuum model, and the conclusion.
 """
 
 from astroviper.utils.interface import Interface
@@ -39,7 +40,7 @@ class Imager(metaclass=Interface):
         ``static_variables``; ``()`` for a cube.
     model_state_variables : tuple of str
         The variables of a continuum imager's model state, which
-        ``accumulate_continuum_model`` copies from a model-update image;
+        :meth:`accumulate_model` copies from a model-update image;
         ``()`` for a cube.
     approximate_hessian : bool or None
         Whether the model update of a continuum imager uses an approximate
@@ -321,6 +322,69 @@ class Imager(metaclass=Interface):
         raise NotImplementedError
 
     @staticmethod
+    def auto_mask(
+        img_xds,
+        auto_mask_params,
+        primary_beam_limit=0.0,
+        planes_stopped=None,
+        threshold_reached=None,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="residual",
+        image_data_group_out_modified=None,
+        fft_backend="scipy",
+        *,
+        input_checked: bool = False,
+    ):
+        """Update the automatic clean mask from the residual.
+
+        For ``"continuum"``: the arguments ``img_xds, auto_mask_params,
+        auto_mask_state, primary_beam_limit, threshold_reached,
+        processing_function_threads, image_data_group_in_name,
+        image_data_group_out_name, fft_backend, *, input_checked`` of
+        :func:`~astroviper.processing_functions.imaging.imager_continuum_base.make_auto_mask_continuum`,
+        which
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
+        passes; it updates the mask from Taylor term zero and returns what
+        that function returns.
+
+        Parameters
+        ----------
+        img_xds, auto_mask_params, primary_beam_limit, planes_stopped, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, fft_backend, input_checked
+            As for
+            :func:`~astroviper.processing_functions.image_analysis.make_auto_mask.make_auto_mask`.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(time, frequency, polarization)`` bool ``planes_stopped``,
+            updated.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+        """Record the statistics of the residual for the stop test of cycle control.
+
+        For ``"continuum"``: those of Taylor term zero as one frequency plane
+        (:func:`~astroviper.processing_functions.imaging.imager_continuum_base.build_continuum_residual_imaging_dict`),
+        for
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.model_update_continuum_single_field`.
+
+        Parameters
+        ----------
+        img_xds, image_data_group_in_name, cycle_control_params
+            As for
+            :func:`~astroviper.processing_functions.imaging.utils.cycle_control.build_residual_imaging_dict`.
+
+        Returns
+        -------
+        dict
+            The per-plane statistics of the residual.
+        """
+        raise NotImplementedError
+
+    @staticmethod
     def model_update(
         img_xds,
         deconvolver,
@@ -364,6 +428,33 @@ class Imager(metaclass=Interface):
         raise NotImplementedError
 
     @staticmethod
+    def accumulate_model(
+        model_increment_xds,
+        previous_model_xds,
+        model_state_variables,
+        input_checked=False,
+    ):
+        """Make the accumulated model for the next residual update.
+
+        For ``"continuum"`` only:
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
+        calls it after the model update, with the imager's
+        :attr:`model_state_variables`.
+
+        Parameters
+        ----------
+        model_increment_xds, previous_model_xds, model_state_variables, input_checked
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.accumulate_continuum_model`.
+
+        Returns
+        -------
+        xarray.Dataset
+            The accumulated model state.
+        """
+        raise NotImplementedError
+
+    @staticmethod
     def prepare_model_uv(model_xds, input_params, *, input_checked=False):
         """Prepare the model for the visibility prediction of the next residual update.
 
@@ -387,6 +478,29 @@ class Imager(metaclass=Interface):
             The model that the visibility prediction of the next residual
             update reads; ``None`` when that prediction starts from the
             image-domain model.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def install_model(img_xds, model_xds):
+        """Install the accumulated model in the final image.
+
+        For ``"continuum"`` only:
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_finalize_node`
+        and
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field._finalize_continuum_image`
+        call it.
+
+        Parameters
+        ----------
+        img_xds, model_xds
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.install_continuum_model`.
+
+        Returns
+        -------
+        xarray.Dataset
+            The image with the model.
         """
         raise NotImplementedError
 

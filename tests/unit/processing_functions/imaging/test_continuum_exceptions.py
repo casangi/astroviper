@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
+)
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
 )
@@ -15,6 +18,7 @@ from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field i
     apply_mvc_primary_beam_convention,
     make_mvc_taylor_normal_equation_contributions,
 )
+from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
 )
@@ -118,7 +122,7 @@ def test_restore_rejects_invalid_model_or_residual(group, fault, message):
 def test_mode_and_deconvolver_names_are_exact():
     image = _image()
     with pytest.raises(ValueError, match="continuum_mode"):
-        accumulate_continuum_model(image, continuum_mode="MFS")
+        imager_name(CONTINUUM_SINGLE_FIELD, "MFS")
     with pytest.raises(ValueError, match="deconvolver"):
         model_update_mtmfs_single_field(image, "MTMFS", {})
     with pytest.raises(ValueError, match="deconvolver"):
@@ -346,7 +350,6 @@ def test_pb_prediction_rejects_coordinate_misalignment(index, coordinate):
     "fault,error,message",
     [
         ("increment_type", TypeError, "model_increment_xds"),
-        ("mode", ValueError, "continuum_mode"),
         ("initial_pb", KeyError, "PRIMARY_BEAM"),
         ("previous_type", TypeError, "previous_model_xds"),
         ("previous_model", KeyError, "SKY_MODEL"),
@@ -355,19 +358,17 @@ def test_pb_prediction_rejects_coordinate_misalignment(index, coordinate):
 def test_accumulation_rejects_invalid_initial_or_previous_state(fault, error, message):
     increment = _image()
     previous = None
-    mode = "mfs"
+    variables = ("SKY_MODEL",)
     if fault == "increment_type":
         increment = None
-    elif fault == "mode":
-        mode = "unknown"
     elif fault == "initial_pb":
-        mode = "mvc"
+        variables = ("SKY_MODEL", "PRIMARY_BEAM")
     elif fault == "previous_type":
         previous = []
     else:
         previous = xr.Dataset()
     with pytest.raises(error, match=message):
-        accumulate_continuum_model(increment, previous, continuum_mode=mode)
+        accumulate_continuum_model(increment, previous, model_state_variables=variables)
 
 
 @pytest.mark.parametrize(

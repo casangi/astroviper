@@ -238,9 +238,8 @@ def test_cached_residual_rejects_incompatible_cache(axis, fault):
         form_residual_grid_from_cache(observed, model)
 
 
-@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("fault", ["missing_model", "dimensions", "shape"])
-def test_model_accumulation_rejects_incompatible_state(continuum_mode, fault):
+def test_model_accumulation_rejects_incompatible_state(fault):
     previous = xr.Dataset({"SKY_MODEL": (("taylor_term", "l"), np.ones((2, 2)))})
     increment = previous.copy(deep=True)
     if fault == "missing_model":
@@ -250,7 +249,7 @@ def test_model_accumulation_rejects_incompatible_state(continuum_mode, fault):
     else:
         increment = increment.isel(l=slice(0, 1))
     with pytest.raises(KeyError if fault == "missing_model" else ValueError):
-        accumulate_continuum_model(increment, previous, continuum_mode=continuum_mode)
+        accumulate_continuum_model(increment, previous)
 
 
 @pytest.mark.parametrize(

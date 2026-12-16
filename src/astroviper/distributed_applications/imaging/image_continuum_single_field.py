@@ -4382,12 +4382,17 @@ def _finalize_continuum_image(
         # MFS without restoration has no remaining image-domain science.
         # Install the accumulated model locally and avoid transferring the
         # complete image and model through an otherwise one-node graph.
-        from astroviper.processing_functions.imaging.imager_continuum_base import (
-            install_continuum_model,
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+        )
+        from astroviper.processing_functions.imaging.imager_registry import (
+            IMAGERS,
+            imager_name,
         )
 
+        imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
         start = time.time()
-        final_return_dict["image"] = install_continuum_model(
+        final_return_dict["image"] = imager.install_model(
             final_return_dict["image"], model_xds
         )
         final_return_dict["model_xds"] = model_xds
