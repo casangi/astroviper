@@ -1018,9 +1018,19 @@ def _documenting(tree, key, seen=()):
     if _docstring_entry(function) is not None:
         return key
     reference = _reference(tree, key)
-    if reference is None or reference[0] not in (ast.get_docstring(function) or ""):
+    docstring = ast.get_docstring(function) or ""
+    if reference is None or not any(
+        name in docstring for name in _named_as(tree, reference)
+    ):
         return None
     return _documenting(tree, reference[1], (*seen, key))
+
+
+def _named_as(tree, reference):
+    """How a docstring may name the function ``reference`` gives: as written, or
+    by its full path with ``~``."""
+    written, (rel, qual) = reference
+    return written, f":meth:`~{tree.modules[rel].name}.{qual}`"
 
 
 def check_signatures(tree):
