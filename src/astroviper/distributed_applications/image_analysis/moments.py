@@ -324,7 +324,7 @@ def moments(
         If ``True`` an existing store the moment maps are written to is
         overwritten; otherwise its presence, or that of
         ``moments_image_store``, raises ``RuntimeError`` (see Notes).
-    memory_budget_gb : float, default 1.0
+    memory_budget_gb : float or None, default None
         Memory budget (GiB) for one streaming read request of a node task
         along the moment axis, covering the decoded block AND the zarr
         decode transient (see

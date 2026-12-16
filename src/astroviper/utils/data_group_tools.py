@@ -24,10 +24,11 @@ def create_ps_xdt_data_groups_in_and_out(
     removing the original groups.
 
     This function iterates over every measurement set (MS) in the processing
-    set DataTree, delegates per-MS validation to :func:`check_sel_params`, and
-    then asserts that the resolved input and output data groups are structurally
-    identical across all MSes (metadata keys such as ``"date"`` and
-    ``"description"`` are ignored during comparison).
+    set DataTree, delegates per-MS validation to
+    :func:`create_data_groups_in_and_out`, and then asserts that the resolved
+    input and output data groups are structurally identical across all MSes
+    (metadata keys such as ``"date"`` and ``"description"`` are ignored
+    during comparison).
 
     Parameters
     ----------
@@ -62,8 +63,8 @@ def create_ps_xdt_data_groups_in_and_out(
     ------
     AssertionError
         If the input or output data groups differ across measurement sets
-        (ignoring metadata keys), or if :func:`check_sel_params` raises for
-        any individual MS.
+        (ignoring metadata keys), or if :func:`create_data_groups_in_and_out`
+        raises for any individual MS.
     """
     data_group_in_list = []
     data_group_out_list = []

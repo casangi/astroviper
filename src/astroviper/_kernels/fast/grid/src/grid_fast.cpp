@@ -5,7 +5,7 @@
 // only) for the kernel values, which are then the reference's own.
 //
 // The arithmetic below mirrors the reference line by line; the comments cite
-// gridders/anti_alias_grid_cpp/src/anti_alias_grid.cpp (grid.cpp),
+// gridders/anti_alias/anti_alias_grid_cpp/src/anti_alias_grid.cpp (grid.cpp),
 // src/anti_alias_degrid.cpp (degrid.cpp) and include/kernel_lookup.hpp.
 
 #include "grid_fast.hpp"

@@ -120,8 +120,8 @@ constexpr const char* kScratch = "rule 6: scratch";
 constexpr const char* kThreadStart = "rule 6: thread start";
 
 // The parameters of the reference's entries, in order
-// (gridders/anti_alias_grid_cpp/python/bindings.cpp:367-434); the last two of
-// each have defaults (0 and 1).
+// (gridders/anti_alias/anti_alias_grid_cpp/python/bindings.cpp:367-434); the
+// last two of each have defaults (0 and 1).
 constexpr std::array<const char*, 16> kGridParameters = {
     "grid",       "normalization", "vis_data", "uvw",          "frequency_coord",
     "frequency_map", "time_map",   "pol_map",  "weight",       "cgk_1D",
