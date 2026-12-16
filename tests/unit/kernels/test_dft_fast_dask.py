@@ -55,7 +55,7 @@ from xradio.measurement_set import open_processing_set
 import astroviper.distributed_applications as distributed_applications
 from astroviper._kernels import impl
 from astroviper._kernels.fast.dft import _dft_fast_ext as fast_ext
-from astroviper.processing_functions.imaging.gridders import direct_fourier_transform_cpp as shim
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import direct_fourier_transform_cpp as shim
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
 
@@ -64,7 +64,7 @@ def predict(model, uvw, frequency, maps, l, m, kernels):
     import os
     import numpy as np
     from astroviper._kernels import resolve
-    from astroviper.processing_functions.imaging.gridders import (
+    from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import (
         direct_fourier_transform_cpp as shim,
     )
     vis = np.zeros(uvw.shape[:2] + (frequency.size, maps[2].size), np.complex128)

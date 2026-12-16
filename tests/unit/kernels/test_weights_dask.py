@@ -42,7 +42,7 @@ from distributed import Client, LocalCluster
 import numpy as np
 
 from tests.unit.kernels import weights_cases as wc
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
     _grid_imaging_weights_ext as reference,
 )
 

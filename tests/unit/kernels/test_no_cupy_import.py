@@ -17,7 +17,7 @@ production modules that call them, and calls a Hogbom, the FFT, an Asp, the
 gridder, the DFT, the imaging-weight and the DFT imager's entries through
 ``resolve`` with that value, as the call sites do. A positive control, an
 AstroVIPER-path ``import cupy`` made after zarr's, must be caught.
-The FFT module defines its own entries: it is imported with the shims, and
+``fourier_transform`` defines its own entries: it is imported with the shims, and
 feather.py, which imports them by name, with the callers. The prewarm module
 imports where ``click`` is missing too (only its Dask preload hook needs it).
 """
@@ -52,8 +52,8 @@ HOOKED = [shim for shim, _, _ in SHIMS.values()]
 HOOKED += [name for name, _, _ in SELF_HOOKED.values()]
 #: Production modules that import the shims (or their entries).
 CALLERS = [
-    "astroviper.processing_functions.imaging.deconvolution",
-    "astroviper.processing_functions.imaging.direct_fourier_transform",
+    "astroviper.processing_functions.imaging.model_update.deconvolve",
+    "astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform",
 ]
 CALLERS += [caller for _, _, callers in SELF_HOOKED.values() for caller in callers]
 

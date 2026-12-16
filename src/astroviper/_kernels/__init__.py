@@ -46,13 +46,16 @@ rule takes for dense mirror-symmetric planes, agree to rounding.
 ``weights=fast`` and ``weights=gpu`` give the reference's bits at any
 ``processing_function_threads`` (the reference ignores it). The ``fft``
 entries are the uv <-> lm transforms of
-``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``: its
-callers there (the image, PSF and model transforms) and in ``feather.py``
-call them by these names. The ``grid`` entries are those of the gridder shim,
-``gridders/anti_alias_grid_cpp``, the ``weights`` entries those of the
-imaging-weight shim, ``imaging_weighting/grid_imaging_weights_cpp``, and the
+``processing_functions/imaging/normalization/fourier_transform.py``: their
+callers in ``normalization/normalize_image.py`` (the image, PSF and model
+transforms) and in ``feather.py`` call them by these names. The ``grid``
+entries are those of the gridder shim,
+``gridders/anti_alias/anti_alias_grid_cpp``, the ``weights`` entries those
+of the imaging-weight shim,
+``imaging_setup/imaging_weighting/grid_imaging_weights_cpp``, and the
 ``dft_image`` entries (the DFT imaging) those of the DFT shim,
-``gridders/direct_fourier_transform_cpp``, beside ``dft_predict``.
+``gridders/direct_fourier_transform/direct_fourier_transform_cpp``, beside
+``dft_predict``.
 ``dft_image=fast`` (``_kernels.fast.dft_image``) gives the reference's
 normalizations bit for bit. Where the image grid folds (its l and m
 values pair into mirror classes, as on xradio's centred grids) and a

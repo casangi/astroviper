@@ -161,8 +161,8 @@ i64 record_bytes(int support, i64 n_pol);
 i64 block_length(i64 n, int support, i64 n_pol);
 
 // The thread count of a call (DESIGN section 4.3): the requested
-// processing_function_threads (<= 0: std::thread::hardware_concurrency, at
-// least 1), at most the CPUs of the process's affinity mask and, with
+// processing_function_threads (below 1: one), at most the CPUs of the
+// process's affinity mask and, with
 // work_cap, at most one thread per 2^21 cell updates of
 // n * n_pol * support^2 (at least 1).
 int thread_count(int requested, i64 n, i64 n_pol, int support, bool work_cap);

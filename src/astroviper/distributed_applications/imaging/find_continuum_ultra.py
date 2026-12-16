@@ -15,9 +15,11 @@ its spectrum, channel selection and selection maps; the steps after the
 rounds; and the products. The values that cross the rounds are local
 variables of :func:`_run_rounds`. The driver reads planes of the primary beam
 and writes the joint mask through
-:mod:`~astroviper.node_tasks.imaging.find_continuum_ultra`. ``fC`` line numbers
-are those of the pipeline's ``findContinuum.py`` and ``heur`` those of its
-``hif/heuristics/findcont.py`` (pipeline 2026.3.0.7).
+:mod:`~astroviper.node_tasks.imaging.find_continuum_ultra`. :func:`make_report`
+makes the report of a run from its return dict, with
+:mod:`~astroviper.distributed_applications.imaging.reports_generation.find_continuum_ultra_report`.
+``fC`` line numbers are those of the pipeline's ``findContinuum.py`` and
+``heur`` those of its ``hif/heuristics/findcont.py`` (pipeline 2026.3.0.7).
 """
 
 from __future__ import annotations
@@ -42,7 +44,11 @@ if TYPE_CHECKING:
         FirstRoundStatistics,
     )
 
-_PARAM_CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 # The layout of ``timing_distributed_application`` (format_timing_summary and
 # the processing section of the report): the graph and compute times are
@@ -258,7 +264,10 @@ def find_continuum_ultra(
         processing section of every distributed application and the results:
         the ranges, flags, the spectrum of the last computed round with its
         selection, the rounds and the passes. A failure while making it is
-        logged and leaves the results intact. ``None`` (default): no report.
+        logged and leaves the results intact. The report of a finished run can
+        also be made later, from the dict it returns, with
+        :func:`~astroviper.distributed_applications.imaging.find_continuum_ultra.make_report`.
+        ``None`` (default): no report.
     input_checked : bool, default False
         Skip the configuration checks already done by the calling layer. The
         checks of the opened window, of the first-round store and of the
@@ -317,8 +326,10 @@ def find_continuum_ultra(
         of the imager's store); ``memory_plan`` (``n_threads``,
         ``memory_per_thread_gib``, ``budget_bytes``, ``n_frequency_tasks``,
         ``channels_per_task``, ``merge_tile_shape``, ``n_merge_tiles``,
-        ``plane_bytes``, ``driver_memory_estimate_bytes``) and ``report``
-        (the path of the report written, else ``None``).
+        ``plane_bytes``, ``driver_memory_estimate_bytes``);
+        ``report_arguments`` (``{"report_store": <run directory>}``, what
+        :func:`make_report` passes to the report function besides the dict)
+        and ``report`` (the path of the report written, else ``None``).
 
     Raises
     ------
@@ -509,6 +520,7 @@ def find_continuum_ultra(
         rss_peak_start,
         output.get("resource_usage"),
         monitor_resources_seconds,
+        run_directory,
     )
     logger.info(
         format_timing_summary(
@@ -530,18 +542,91 @@ def find_continuum_ultra(
             )
         )
     if report is not None:
-        from astroviper.distributed_applications.imaging.find_continuum_ultra_report import (
-            find_continuum_ultra_report,
-        )
-        from astroviper.utils.report import make_report
+        # The module, not its make_report: that name would be local to this
+        # whole function.
+        import astroviper.utils.report
 
-        return_dict["report"] = make_report(
-            find_continuum_ultra_report,
-            return_dict,
-            report_store=run_directory,
-            report=report,
+        return_dict["report"] = astroviper.utils.report.make_report(
+            make_report, return_dict, report=report
         )
     return return_dict
+
+
+@shares_param_docs
+@toolviper.utils.parameter.validate(config_dir=_PARAM_CONFIG_DIR)
+def make_report(return_dict: dict, report: str = "html") -> str | None:
+    """Make the report of a ``find_continuum_ultra`` run from its return dict.
+
+    A run given ``report`` makes its report with this function at its end,
+    through :func:`astroviper.utils.report.make_report`, which logs a
+    failure and keeps the results. Called after the run, it makes the report
+    of a run made without ``report``, again in another format, or after a
+    report failed, also in another session from a return dict saved with
+    ``pickle``. A run records everything its report reads, with or without
+    ``report``: this function makes the report the run made, or would have
+    made, but for the time it was made. It passes ``return_dict`` and its
+    ``"report_arguments"`` to
+    :func:`~astroviper.distributed_applications.imaging.reports_generation.find_continuum_ultra_report.find_continuum_ultra_report`.
+
+    Parameters
+    ----------
+    return_dict : dict
+        The dict the distributed application returned, with or without
+        ``report`` (also a copy saved with ``pickle``, when everything in its
+        ``"report_arguments"`` pickles): its results and ``"report_arguments"``,
+        what the report reads besides them. It is not modified.
+    report : str, optional
+        The report to make: ``"html"`` (default; one self contained file) or
+        ``"pdf"``, written where a run of the application with this
+        ``report`` writes it, or ``"notebook"``, displayed in the calling
+        Jupyter notebook.
+
+    Returns
+    -------
+    str or None
+        The path of the report written, ``<run directory>_report.html`` or
+        ``.pdf`` next to the run's directory, replacing a report there;
+        ``None`` for ``"notebook"``.
+
+    Raises
+    ------
+    toolviper.utils.parameter.ParameterError
+        A ``ValueError``, from the ``"make_report"`` block of the module's
+        schema: ``report`` is not ``"html"``, ``"pdf"`` or ``"notebook"``, or
+        ``return_dict`` is not a dict holding ``"report_arguments"`` (not a
+        return dict of the application, or one of an AstroVIPER without this
+        function).
+
+    See Also
+    --------
+    find_continuum_ultra : The run, which makes this report with ``report``.
+    astroviper.distributed_applications.imaging.reports_generation.find_continuum_ultra_report.find_continuum_ultra_report
+
+    Notes
+    -----
+    A direct call raises what the report raises, where the run logs it.
+
+    Import this function with ``from ... import make_report``, as in the
+    Examples: the package ``astroviper.distributed_applications.imaging``
+    binds the function ``find_continuum_ultra`` over the module's name, so
+    ``import astroviper.distributed_applications.imaging.find_continuum_ultra as module``
+    gives that function, which has no ``make_report``.
+
+    Examples
+    --------
+    >>> from astroviper.distributed_applications.imaging.find_continuum_ultra import (
+    ...     make_report,
+    ... )
+    >>> path = make_report(return_dict, report="pdf")  # doctest: +SKIP
+    """
+    # Imported here: only a report needs it.
+    from astroviper.distributed_applications.imaging.reports_generation.find_continuum_ultra_report import (
+        find_continuum_ultra_report,
+    )
+
+    return find_continuum_ultra_report(
+        return_dict, report=report, **return_dict["report_arguments"]
+    )
 
 
 def _open_window(
@@ -1724,9 +1809,10 @@ def _return_dict(
     rss_peak_start,
     resource_usage,
     monitor_resources_seconds,
+    run_directory,
 ):
-    """The return dictionary: the results, the diagnostics and the profiling
-    of the passes and of the driver."""
+    """The return dictionary: the results, the diagnostics, the profiling of
+    the passes and of the driver, and what its report reads."""
     import pandas as pd
 
     from astroviper.distributed_applications.imaging.find_continuum_ultra_passes import (
@@ -1854,6 +1940,7 @@ def _return_dict(
                 settings.n_l, settings.n_m
             ),
         },
+        "report_arguments": {"report_store": run_directory},
         "report": None,
     }
 

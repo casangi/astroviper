@@ -225,10 +225,10 @@ def stokes_weight_statistics(sums, correlation_labels, stokes_labels):
         sensitivity.
     """
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
-        _select_transform_matrix,
+        select_transform_matrix,
     )
 
-    matrix, in_labels, out_labels = _select_transform_matrix(
+    matrix, in_labels, out_labels = select_transform_matrix(
         frozenset(correlation_labels), "stokes"
     )
     rows = [out_labels.index(stokes) for stokes in stokes_labels]

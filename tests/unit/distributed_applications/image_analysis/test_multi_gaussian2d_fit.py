@@ -1,5 +1,5 @@
 """
-Unified pytest module for astroviper.fitting.multi_gaussian2d_fit
+Unified pytest module for astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit
 
 Covers:
 - NumPy-backed success paths, vectorization, flags, world coords
@@ -10,7 +10,7 @@ Covers:
 Run:
     pytest -q
     # optional coverage:
-    # pytest -q --cov=astroviper.fitting.multi_gaussian2d_fit --cov-report=term-missing
+    # pytest -q --cov=astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit --cov-report=term-missing
 """
 
 from __future__ import annotations

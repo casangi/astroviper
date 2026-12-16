@@ -1291,7 +1291,7 @@ def test_pwrite_eio_retry_exhausts_and_raises(tmp_path, monkeypatch):
     import errno
 
     from astroviper.utils.chunk_io.zarr_chunks import (
-        _EIO_RETRY_BACKOFF_SECONDS,
+        EIO_RETRY_BACKOFF_SECONDS,
         _pwrite_shard_slot_with_eio_retry,
     )
 
@@ -1304,7 +1304,7 @@ def test_pwrite_eio_retry_exhausts_and_raises(tmp_path, monkeypatch):
         _pwrite_shard_slot_with_eio_retry(str(shard), 0, 32, b"payload!")
     assert excinfo.value.errno == errno.EIO
     # one pwrite attempt per open (the first of the pair fails each time)
-    assert calls["n"] == 1 + len(_EIO_RETRY_BACKOFF_SECONDS)
+    assert calls["n"] == 1 + len(EIO_RETRY_BACKOFF_SECONDS)
 
 
 def test_pwrite_non_eio_oserror_propagates_immediately(tmp_path, monkeypatch):

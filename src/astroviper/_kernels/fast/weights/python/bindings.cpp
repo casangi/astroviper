@@ -59,10 +59,9 @@
 // Every array is read (and written) by memcpy at any alignment, as the
 // reference's ScalarBuffer does, so the arrays that Dask hands its workers at
 // arbitrary offsets run without copies. The drivers run without the GIL, on
-// processing_function_threads threads at most (<= 0: the hardware
-// concurrency; at most the CPUs of the affinity mask and one thread per 2^15
-// samples), which the reference accepts and ignores; the bits do not depend
-// on the thread count.
+// processing_function_threads threads at most (below 1: one; at most the
+// CPUs of the affinity mask and one thread per 2^15 samples), which the
+// reference accepts and ignores; the bits do not depend on the thread count.
 //
 // Private entries (for the tests and for weights=gpu):
 // _weights_blocked(entry, *args, block=0, bands_per_thread=2, work_cap=True,

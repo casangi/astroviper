@@ -1,0 +1,261 @@
+"""Steps that the cube and continuum imaging drivers share."""
+
+
+def make_empty_image_xds(
+    image_params,
+    image_data_variables_keep,
+    application_name,
+    timing,
+    **sky_image_options,
+):
+    """The empty image dataset of a driver, with the data groups of its kept variables.
+
+    Parameters
+    ----------
+    image_params : dict
+        The image's ``phase_direction``, ``image_size``, ``cell_size``,
+        ``frequency_coords``, ``polarization_coords`` and ``time_coords``.
+    image_data_variables_keep : list of str
+        The image variables the run keeps.
+    application_name : str
+        The driver, named in the description of each data group.
+    timing : dict
+        The driver's timing, which gets ``T_make_empty_image_xds``.
+    **sky_image_options
+        Further arguments of ``xradio.image.make_empty_sky_image``.
+
+    Returns
+    -------
+    xarray.Dataset
+    """
+    import time
+
+    from xradio.image import make_empty_sky_image
+
+    from astroviper.utils.data_group_tools import modify_data_groups_xds
+    from astroviper.utils.io import image_data_groups_for_kept_variables
+
+    start = time.time()
+    img_xds = make_empty_sky_image(
+        phase_center=image_params["phase_direction"],
+        image_size=image_params["image_size"],
+        cell_size=image_params["cell_size"],
+        frequency_coords=image_params["frequency_coords"],
+        pol_coords=image_params["polarization_coords"],
+        time_coords=image_params["time_coords"],
+        do_sky_coords=False,
+        **sky_image_options,
+    )
+    timing["T_make_empty_image_xds"] = time.time() - start
+
+    # Register the image data groups for the kept variables so the on-disk
+    # store carries the same group layout the node tasks build in memory
+    # (make_empty_sky_image only stamps an empty "base" placeholder, which is
+    # dropped here in favor of the real groups).
+    img_xds.attrs.get("data_groups", {}).pop("base", None)
+    for data_group_name, data_group in image_data_groups_for_kept_variables(
+        image_data_variables_keep
+    ).items():
+        modify_data_groups_xds(
+            img_xds,
+            data_group_out_name=data_group_name,
+            data_group_out=data_group,
+            description=f"Created by the {application_name} driver; "
+            "populated by its node tasks.",
+        )
+    return img_xds
+
+
+def make_frequency_parallel_coords(img_xds, n_frequency_chunks):
+    """The parallel coordinates of a driver's node tasks, on frequency.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The empty image dataset.
+    n_frequency_chunks : int
+        The number of frequency chunks, one node task each.
+
+    Returns
+    -------
+    parallel_coords : dict
+        ``{"frequency": ...}`` of ``make_parallel_coord``.
+    frequency_boundaries : dict or None
+        The frequency boundaries of the image channels.
+    """
+    import toolviper.utils.logger as logger
+    from graphviper.graph_tools.coordinate_utils import make_parallel_coord
+
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_frequency_boundaries,
+    )
+
+    frequency_boundaries = calculate_frequency_boundaries(img_xds.frequency.values)
+
+    parallel_coords = {}
+    parallel_coords["frequency"] = make_parallel_coord(
+        coord=img_xds.frequency, n_chunks=n_frequency_chunks
+    )
+    logger.info(
+        "Number of frequency chunks ... : "
+        + str(len(parallel_coords["frequency"]["data_chunks"]))
+    )
+    return parallel_coords, frequency_boundaries
+
+
+def map_tasks_to_input(parallel_coords, ps_xdt, img_xds, frequency_boundaries, timing):
+    """The node-task data mapping, with the frequency boundaries of each task.
+
+    Parameters
+    ----------
+    parallel_coords : dict
+        The parallel coordinates of the node tasks.
+    ps_xdt : xarray.DataTree
+        The input processing set.
+    img_xds : xarray.Dataset
+        The empty image dataset.
+    frequency_boundaries : dict or None
+        The frequency boundaries of the image channels.
+    timing : dict
+        The driver's timing, which gets ``T_interpolate_data_coords``.
+
+    Returns
+    -------
+    dict
+        The mapping of ``interpolate_data_coords_onto_parallel_coords``; each
+        task's frequency coordinate holds the boundaries of its channels (None
+        for a one-channel image) and, for a one-channel image, those of each
+        measurement set it reads.
+    """
+    import time
+
+    from graphviper.graph_tools.coordinate_utils import (
+        interpolate_data_coords_onto_parallel_coords,
+    )
+
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        calculate_observation_frequency_boundaries,
+        select_frequency_boundaries,
+    )
+
+    start = time.time()
+    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
+        img_xds.frequency.values, ps_xdt
+    )
+    node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
+        parallel_coords, ps_xdt
+    )
+    for task in node_task_data_mapping.values():
+        coordinate = task["task_coords"]["frequency"]
+        coordinate["frequency_boundaries"] = select_frequency_boundaries(
+            frequency_boundaries, coordinate["data"]
+        )
+        if observation_frequency_boundaries:
+            coordinate["observation_frequency_boundaries"] = {
+                name: observation_frequency_boundaries[name]
+                for name, selection in task["data_selection"].items()
+                if selection is not None
+            }
+
+    timing["T_interpolate_data_coords"] = time.time() - start
+    return node_task_data_mapping
+
+
+def select_correlations(node_task_data_mapping, correlation_selections):
+    """Add each measurement set's correlation selection to the tasks that read it.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The node-task data mapping, changed in place.
+    correlation_selections : dict
+        ``{measurement set name: selection}``: the positions of the needed
+        correlations (``correlation_selection``), or None to select nothing.
+    """
+    for ms_name, selection in correlation_selections.items():
+        if selection is None:
+            continue
+        for task in node_task_data_mapping.values():
+            if task["data_selection"].get(ms_name) is not None:
+                task["data_selection"][ms_name]["polarization"] = selection
+
+
+def check_task_inputs(
+    node_task_data_mapping, ps_xdt, config, *, image_params, mode, timing
+):
+    """Check the channel partitions of the node tasks, then preflight the input.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The node-task data mapping.
+    ps_xdt : xarray.DataTree
+        The input processing set.
+    config : dict
+        The driver's ``locals()``, which the preflight reads.
+    image_params : dict
+        The image parameters the partitions are checked against.
+    mode : ImagingMode
+        The driver's imaging mode.
+    timing : dict
+        The driver's timing, which gets ``T_input_preflight``.
+
+    Returns
+    -------
+    dict
+        The spectral diagnostics of ``preflight_imaging_inputs``.
+    """
+    import time
+
+    from astroviper.node_tasks.imaging.config_check import preflight_imaging_inputs
+    from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
+        check_channel_partitions,
+    )
+
+    check_channel_partitions(
+        node_task_data_mapping,
+        ps_xdt,
+        image_params=image_params,
+        mode=mode,
+    )
+    preflight_start = time.time()
+    spectral_diagnostics = preflight_imaging_inputs(ps_xdt, config, mode=mode)
+    timing["T_input_preflight"] = time.time() - preflight_start
+    return spectral_diagnostics
+
+
+def with_resource_usage(timing, usage):
+    """A copy of a node task's one-row ``timing`` frame with the monitor's
+    ``usage`` series as columns: a list series becomes ONE cell of the single
+    row; scalars (``sample_interval_seconds``) broadcast."""
+    timing = timing.copy()
+    for key, value in usage.items():
+        timing[key] = [value] if isinstance(value, list) else value
+    return timing
+
+
+def log_driver_timing(timing, phases, total_key):
+    """Log the summary of a driver's timing.
+
+    Parameters
+    ----------
+    timing : dict
+        The driver's timing.
+    phases : list
+        The driver's layout of its timing (``format_timing_summary``).
+    total_key : str
+        The key of the total in ``timing``.
+    """
+    import toolviper.utils.logger as logger
+
+    from astroviper.utils.timing import format_timing_summary
+
+    logger.info(
+        format_timing_summary(
+            timing,
+            phases,
+            total_key=total_key,
+            title="AstroVIPER distributed-application timing (driver, seconds)",
+            total_label="TOTAL (driver wall time)",
+        )
+    )

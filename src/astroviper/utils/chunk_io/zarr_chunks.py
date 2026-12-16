@@ -255,7 +255,7 @@ def _read_shard_index(fd, file_size, meta, inner_per_shard, path=""):
     A file smaller than its index, or a short ``pread`` of the index (Lustre
     can return fewer bytes than requested WITHOUT raising during an eviction
     window; both are also the signature of a truncated shard), raises
-    ``OSError(EIO)`` so :func:`_retry_transient_io` retries the whole shard
+    ``OSError(EIO)`` so :func:`retry_transient_io` retries the whole shard
     with a fresh descriptor; persistent truncation exhausts the schedule and
     surfaces naming the file.
     """
@@ -296,7 +296,7 @@ def _read_inner_chunk(fd, offsets, flat, inner_shape, sharding_cfg, dtype, path=
     raising during an eviction window; an index entry pointing past EOF reads
     short too) and a blob that fails to decode/reshape both raise
     ``OSError(EIO)`` naming the shard and inner chunk, so
-    :func:`_retry_transient_io` retries the whole shard with a fresh
+    :func:`retry_transient_io` retries the whole shard with a fresh
     descriptor. Genuine on-disk corruption fails every attempt and surfaces as
     that labeled error -- previously it escaped as a bare, unattributable,
     never-retried ``Zstd decompression error: invalid input data`` (jobs
@@ -353,7 +353,7 @@ def read_array_region(
     holds a unit to read.
 
     Every filesystem unit (metadata, one shard's index + inner chunks, one
-    plain chunk file) runs under :func:`_retry_transient_io`, so a Lustre
+    plain chunk file) runs under :func:`retry_transient_io`, so a Lustre
     client eviction mid-read is retried with a fresh descriptor instead of
     failing the task (the read-side counterpart of the sharded writer's EIO
     retry; job 7856457 died on exactly this).
@@ -401,7 +401,7 @@ def read_array_region(
     IndexError
         If an integer selection is out of bounds.
     """
-    meta = _retry_transient_io(
+    meta = retry_transient_io(
         f"metadata of {array_path}", lambda: _read_array_meta(array_path)
     )
     shape, dims, dtype = meta["shape"], meta["dims"], meta["dtype"]
@@ -565,7 +565,7 @@ def read_array_region(
 
             try:
                 # Tallied after the retried unit succeeds, so a retry counts once.
-                read = _retry_transient_io(f"shard {path}", _read_shard)
+                read = retry_transient_io(f"shard {path}", _read_shard)
             except BaseException:
                 if executor is not None:
                     executor.shutdown(wait=True)
@@ -601,7 +601,7 @@ def read_array_region(
                     f"decode of chunk {path} failed ({len(raw)} bytes): {exc!r}",
                 ) from exc
 
-        read = _retry_transient_io(f"chunk {path}", _read_chunk)
+        read = retry_transient_io(f"chunk {path}", _read_chunk)
         if read is None:
             buffer[out_sl] = fill
             continue
@@ -812,7 +812,19 @@ def load_processing_set(
         is used only if none of its loaded correlations is flagged.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     load_correlated_data : bool, optional
         If false, omit the observed correlated-data array. This is used by
         cached-grid MFS residual updates, which require only UVW, flags, and
@@ -1134,12 +1146,34 @@ def _write_blob(path, blob):
         fh.write(blob)
 
 
-def _encode_and_write(variables, encode, write, processing_function_threads):
+@shares_param_docs
+def encode_and_write(variables, encode, write, processing_function_threads):
     """Encode and write ``variables`` in batches of ``processing_function_threads``.
 
     A batch is encoded concurrently and written serially before the next one
     is encoded, so a task holds the blobs of one batch at a time, not of every
     variable.
+
+    Parameters
+    ----------
+    variables : list
+        The variables to encode and write, written in this order.
+    encode : callable
+        ``encode(variable)`` returns what ``write`` takes for ``variable``; it
+        runs in a thread pool unless the variables are taken one at a time
+        (see ``processing_function_threads``).
+    write : callable
+        ``write(encoded)`` writes the result of ``encode`` for one variable, in
+        the calling thread; its return value is not used.
+    processing_function_threads : int
+        Number of variables in a batch, encoded concurrently by as many threads
+        (at most ``len(variables)``). With 1, a count below 1 or a single
+        variable, each variable is encoded and written in turn in the calling
+        thread.
+
+    Returns
+    -------
+    None
     """
     batch = max(1, int(processing_function_threads))
     if batch == 1 or len(variables) <= 1:
@@ -1207,7 +1241,7 @@ def write_zarr(
         for path, blob in encoded:
             _write_blob(path, blob)
 
-    _encode_and_write(
+    encode_and_write(
         list(image_data_variables_keep),
         lambda dv: _encode_one_variable(dv, image_store, task_coords, img_xds),
         write,
@@ -1434,7 +1468,7 @@ def write_zarr_sharded(
                 shard_path, slot_offset, index_offset, blob
             )
 
-    _encode_and_write(
+    encode_and_write(
         list(image_data_variables_keep),
         lambda dv: _encode_one_variable_sharded(dv, image_store, task_coords, img_xds),
         write,
@@ -1448,40 +1482,63 @@ def write_zarr_sharded(
 # combo 23 and job 7855526, six tasks within 35 ms); the client usually
 # reconnects within seconds, after which a fresh file descriptor works again.
 # Worst case adds ~21 s to the task -- well under the 400 s task watchdog.
-_EIO_RETRY_BACKOFF_SECONDS = (1.0, 5.0, 15.0)
+EIO_RETRY_BACKOFF_SECONDS = (1.0, 5.0, 15.0)
 
 # Errnos an eviction surfaces as: EIO is the classic one (the writes of job
 # 7855526); ESHUTDOWN (108, "Cannot send after transport endpoint shutdown")
 # is what in-flight preads got when the client was evicted mid-read (job
 # 7856457); ENOTCONN is its close sibling. Everything else (ENOENT, EACCES,
 # ...) is a real error and propagates immediately.
-_TRANSIENT_IO_ERRNOS = frozenset({errno.EIO, errno.ESHUTDOWN, errno.ENOTCONN})
+TRANSIENT_IO_ERRNOS = frozenset({errno.EIO, errno.ESHUTDOWN, errno.ENOTCONN})
 
 
-def _retry_transient_io(description, func):
-    """Run ``func()`` -- one self-contained open->read->close unit -- retrying
-    the transient Lustre errnos above with the shared backoff schedule.
+def retry_transient_io(description, func):
+    """Run ``func()``, retrying it after a transient Lustre I/O error.
+
+    ``func`` is one self-contained open->read->close or open->write->close
+    unit, retried on the transient Lustre errnos (:data:`TRANSIENT_IO_ERRNOS`)
+    with the shared backoff schedule (:data:`EIO_RETRY_BACKOFF_SECONDS`).
 
     ``func`` MUST open its own fresh file descriptor on every call: after a
     client eviction the old descriptor stays poisoned, so the reopen is what
     makes the retry effective (same reason the sharded writer reopens).
     ``func`` must also be idempotent -- redoing the whole unit is safe for
-    reads. Returns ``func()``'s value; raises the last transient error when
-    the schedule is exhausted.
+    reads, and for writes of the same values to the same place.
+
+    Parameters
+    ----------
+    description : str
+        What ``func`` reads or writes, named in the warnings logged for a
+        transient error and for a success after one.
+    func : callable
+        The unit, called without arguments; an exception of it other than an
+        ``OSError`` propagates at once.
+
+    Returns
+    -------
+    object
+        The value of the first call of ``func`` that does not raise.
+
+    Raises
+    ------
+    OSError
+        The error of ``func`` at once when its ``errno`` is not in
+        :data:`TRANSIENT_IO_ERRNOS`; the last transient error when all
+        ``1 + len(EIO_RETRY_BACKOFF_SECONDS)`` attempts failed.
     """
     import time
 
     import toolviper.utils.logger as logger
 
-    n_attempts = 1 + len(_EIO_RETRY_BACKOFF_SECONDS)
+    n_attempts = 1 + len(EIO_RETRY_BACKOFF_SECONDS)
     last_exc = None
-    for attempt, delay in enumerate((0.0,) + _EIO_RETRY_BACKOFF_SECONDS):
+    for attempt, delay in enumerate((0.0,) + EIO_RETRY_BACKOFF_SECONDS):
         if delay:
             time.sleep(delay)
         try:
             result = func()
         except OSError as exc:
-            if exc.errno not in _TRANSIENT_IO_ERRNOS:
+            if exc.errno not in TRANSIENT_IO_ERRNOS:
                 raise
             last_exc = exc
             logger.warning(
@@ -1511,7 +1568,7 @@ def _pwrite_shard_slot_with_eio_retry(shard_path, slot_offset, index_offset, blo
     of the retried unit too: an eviction can surface a failed writeback as EIO
     at close() after apparently-successful pwrites (observed: Frontera job
     7860369), and then the data may not be durable. Only the transient eviction
-    errnos (``_TRANSIENT_IO_ERRNOS``) are retried; every other error propagates
+    errnos (``TRANSIENT_IO_ERRNOS``) are retried; every other error propagates
     immediately.
     """
     import time
@@ -1519,7 +1576,7 @@ def _pwrite_shard_slot_with_eio_retry(shard_path, slot_offset, index_offset, blo
     import toolviper.utils.logger as logger
 
     last_exc = None
-    for attempt, delay in enumerate((0.0,) + _EIO_RETRY_BACKOFF_SECONDS):
+    for attempt, delay in enumerate((0.0,) + EIO_RETRY_BACKOFF_SECONDS):
         if delay:
             time.sleep(delay)
         try:
@@ -1530,13 +1587,13 @@ def _pwrite_shard_slot_with_eio_retry(shard_path, slot_offset, index_offset, blo
                 "run in the driver before the sharded writer."
             ) from exc
         except OSError as exc:
-            if exc.errno not in _TRANSIENT_IO_ERRNOS:
+            if exc.errno not in TRANSIENT_IO_ERRNOS:
                 raise
             last_exc = exc
             logger.warning(
                 f"sharded writer: {errno.errorcode.get(exc.errno, exc.errno)} "
                 f"opening {shard_path} (attempt "
-                f"{attempt + 1}/{1 + len(_EIO_RETRY_BACKOFF_SECONDS)}); retrying."
+                f"{attempt + 1}/{1 + len(EIO_RETRY_BACKOFF_SECONDS)}); retrying."
             )
             continue
         try:
@@ -1565,13 +1622,13 @@ def _pwrite_shard_slot_with_eio_retry(shard_path, slot_offset, index_offset, blo
                         f"attempt {attempt + 1} after transient I/O error."
                     )
                 return
-        if failure.errno not in _TRANSIENT_IO_ERRNOS:
+        if failure.errno not in TRANSIENT_IO_ERRNOS:
             raise failure
         last_exc = failure
         logger.warning(
             f"sharded writer: {errno.errorcode.get(failure.errno, failure.errno)} "
             f"writing slot at offset {slot_offset} of {shard_path} (attempt "
-            f"{attempt + 1}/{1 + len(_EIO_RETRY_BACKOFF_SECONDS)}); "
+            f"{attempt + 1}/{1 + len(EIO_RETRY_BACKOFF_SECONDS)}); "
             "reopening and retrying."
         )
     raise last_exc

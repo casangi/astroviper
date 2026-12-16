@@ -14,8 +14,8 @@ from matplotlib.figure import Figure
 
 from astroviper.utils.report import (
     Report,
-    _captured,
     add_processing_section,
+    captured,
     make_report,
     report_files_directory,
     report_path,
@@ -181,18 +181,18 @@ def test_captured_returns_the_logged_note():
         return value
 
     handlers = list(logger.get_logger().handlers)
-    assert _captured(plot, None) == (
+    assert captured(plot, None) == (
         None,
         "plot: no column; skipping.\nplot: 1 of 3 tasks have no start_unixtime",
     )
-    assert _captured(lambda: 1) == (1, "")
+    assert captured(lambda: 1) == (1, "")
 
     def failing():
         logger.info("plot: failing")
         raise RuntimeError("no figure")
 
     with pytest.raises(RuntimeError):
-        _captured(failing)
+        captured(failing)
     assert logger.get_logger().handlers == handlers
 
 
@@ -405,7 +405,7 @@ def test_parameters_section_parts_the_call_from_the_defaults():
     values, each value a short text (arrays and data sets summarised)."""
     import xarray as xr
 
-    from astroviper.utils.report import _parameter_text, add_parameters_section
+    from astroviper.utils.report import add_parameters_section, parameter_text
 
     document = _Document()
     add_parameters_section(
@@ -429,9 +429,9 @@ def test_parameters_section_parts_the_call_from_the_defaults():
     assert tables[1].loc["d", "value"] == "'x'"
     assert tables[2].loc["cell (arcsec)", "value"] == "0.25"
     dataset = xr.Dataset(coords={"antenna_name": np.arange(148)})
-    assert _parameter_text(dataset) == "Dataset (antenna_name: 148)"
-    assert _parameter_text(list(range(20))) == "20 items [0, 1, 2, ..., 19]"
-    assert len(_parameter_text("x" * 1000)) == 300
+    assert parameter_text(dataset) == "Dataset (antenna_name: 148)"
+    assert parameter_text(list(range(20))) == "20 items [0, 1, 2, ..., 19]"
+    assert len(parameter_text("x" * 1000)) == 300
 
     document = _Document()
     add_parameters_section(document, None)
@@ -528,7 +528,8 @@ def test_report_time_is_added_after_the_run():
     add_report_time(document, {"timing_distributed_application": {"T_total": 4.0}})
     assert ("subsection", ("This report",), {}) in document.calls
     (text,) = _calls(document, "text")
-    assert "after the application's TOTAL of 4.0 s" in text[0]
+    # true for a report made later too: no duration of the call is claimed
+    assert text[0].endswith("after the application's TOTAL of 4.0 s.")
 
 
 def test_processing_section_of_one_task(tmp_path):
@@ -585,7 +586,7 @@ def test_captured_takes_the_notes_of_a_quieter_logger():
         def plot():
             logger.info("plot: too few samples; skipping.")
 
-        assert _captured(plot) == (None, "plot: too few samples; skipping.")
+        assert captured(plot) == (None, "plot: too few samples; skipping.")
         assert target.level == logging.WARNING
         assert [handler.level for handler in target.handlers] == handler_levels
     finally:

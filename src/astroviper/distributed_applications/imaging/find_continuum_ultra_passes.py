@@ -819,12 +819,12 @@ def _run_graphs(
     import dask
     from graphviper.graph_tools import generate_dask_workflow, map, reduce
 
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
 
     graph_start = time.time()
     if moments:
         # A transient I/O error makes the stores again.
-        partials_store, maps_store = _retry_transient_io(
+        partials_store, maps_store = retry_transient_io(
             f"stores of {pass_directory}",
             lambda: _moment_stores(
                 pass_directory, layout, (window_xds.sizes["l"], window_xds.sizes["m"])
@@ -1094,9 +1094,9 @@ def _rss_peak(frame):
 def _stored_bytes(store):
     """Bytes of the chunk and shard files of a Zarr store, counted again after
     a transient I/O error."""
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
 
-    return _retry_transient_io(
+    return retry_transient_io(
         f"sizes of {store}",
         lambda: sum(
             os.path.getsize(os.path.join(root, name))

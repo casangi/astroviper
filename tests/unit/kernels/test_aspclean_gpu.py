@@ -1698,7 +1698,7 @@ def _scene(n, mask, max_iter, seed=0, dtype=np.float64, threshold=1e-7):
     return inputs, 2.0 * _peak(dirty, m)
 
 
-#: Production's options (deconvolution.asp_clean: residual components, scale
+#: Production's options (deconvolve.asp_clean: residual components, scale
 #: significance, positive only, significance gain 0.3, divergence (1, 1.3,
 #: inf)) with the components and residual fits returned.
 PRODUCTION = fast_suite.CORAL | {"record_components": True}

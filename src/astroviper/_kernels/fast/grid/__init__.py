@@ -2,7 +2,8 @@
 Fast anti-aliasing gridder and degridder, selected by ``kernels="grid=fast"``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
-take the arguments of the reference entries (``gridders/anti_alias_grid_cpp``).
+take the arguments of the reference entries
+(``gridders/anti_alias/anti_alias_grid_cpp``).
 
 Contract. The oracle is the reference binding called with the same arguments
 and ``processing_function_threads=1``, in the same process (so under the same
@@ -133,11 +134,10 @@ and 500 of the other 503, those diagnosed, for a strided ``vis_data``
 weight (2.3 s against 3.1 s for the fast calls).
 
 Threads. An accepted call runs on T threads, T the least of
-``processing_function_threads`` (1 when it is not given; 0 or less means the
-hardware concurrency, as in the reference), the CPUs of the process's
-affinity mask, and one thread per 2^21 cell updates
-(``n_samples * n_pol * support**2``, at least one), so that small calls run
-on one. The caller's thread is one of them. The others are started for the
+``processing_function_threads`` (1 when it is not given or below 1, as in the
+reference), the CPUs of the process's affinity mask, and one thread per 2^21
+cell updates (``n_samples * n_pol * support**2``, at least one), so that
+small calls run on one. The caller's thread is one of them. The others are started for the
 call and joined before it returns. They wait for each other (twice per block
 of the gridders) by polling a bounded number of times and then sleeping; the
 polls spend CPU time without work, the more so when the cores are
@@ -234,7 +234,7 @@ import astroviper._kernels.fast.grid._grid_fast_ext as _fast
 from astroviper._kernels._switch import report_path
 from astroviper._kernels.fast import check_isa
 from astroviper._kernels.fast.grid._grid_fast_ext import DECLINED, ISA
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as _reference,
 )
 

@@ -6,13 +6,15 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     finalize_mvc_taylor_normal_equations,
-    fit_mfs_primary_beam_taylor,
     make_mvc_taylor_normal_equation_contributions,
 )
-from astroviper.processing_functions.imaging.imaging_setup_continuum_single_field import (
-    _convert_primary_beam_to_reference_frequency,
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    fit_mfs_primary_beam_taylor,
+)
+from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+    convert_primary_beam_to_reference_frequency,
 )
 from tests.unit.processing_functions.imaging.test_continuum_contracts import _mvc_inputs
 
@@ -55,7 +57,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
             name="MFS_CHANNEL_IMAGING_WEIGHT_SUM",
         )
         images.append(
-            _convert_primary_beam_to_reference_frequency(
+            convert_primary_beam_to_reference_frequency(
                 image,
                 image_params=params,
                 reference_frequency=1e9,
@@ -79,7 +81,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         dims=("frequency", "polarization"),
         coords={"frequency": frequency, "polarization": ["XX", "YY"]},
     )
-    previous_deferred_projection = _convert_primary_beam_to_reference_frequency(
+    previous_deferred_projection = convert_primary_beam_to_reference_frequency(
         global_image,
         image_params=params,
         reference_frequency=1e9,
@@ -151,7 +153,7 @@ def test_global_append_converts_counts_only_after_reduction(monkeypatch):
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
     )
     raw = _global_mvc_contributions()
     expected = raw.MVC_RESIDUAL_BEAM_CHANNEL_COUNT >= 2
@@ -205,7 +207,7 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.image_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_base"
     )
     polarization = importlib.import_module(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis"

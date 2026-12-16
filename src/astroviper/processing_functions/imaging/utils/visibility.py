@@ -7,7 +7,7 @@ def drop_auto_correlations(ms_xdt):
     ``where(mask, drop=True)`` indexes ``baseline_id`` with an integer array,
     which leaves the (numpy-backed) data variables as transposed,
     non-C-contiguous views.  Downstream C++ kernels (e.g. the degridder in
-    :func:`~astroviper.processing_functions.imaging.get_visibility_grid.get_visibility_grid_single_field`,
+    :func:`~astroviper.processing_functions.imaging.residual_update.make_visibility_grid.get_visibility_grid_single_field`,
     reused across imaging cycles) require C-contiguous input, so C-order is
     restored before storing the dataset back.
 

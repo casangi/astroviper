@@ -163,7 +163,7 @@ from astroviper._kernels.fast.dft._dft_fast_ext import DECLINED, ISA, decide
 from astroviper._kernels.fast.dft._dft_fast_ext import _analyse as _analyse
 from astroviper._kernels.fast.dft._dft_fast_ext import _pack as _pack
 from astroviper._kernels.fast.dft._dft_fast_ext import dft_predict as _fast_predict
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp._direct_fourier_transform_ext import (
     dft_predict as _reference_predict,
 )
 

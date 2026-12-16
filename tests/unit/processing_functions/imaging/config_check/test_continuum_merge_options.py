@@ -9,8 +9,10 @@ from astroviper.processing_functions.imaging.config_check import (
     check_driver_workflow,
     check_residual_update,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
 )
 

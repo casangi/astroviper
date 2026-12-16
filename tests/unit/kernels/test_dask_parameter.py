@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 from toolviper.dask.client import local_client
 
-from astroviper.processing_functions.imaging import deconvolution
+from astroviper.processing_functions.imaging.model_update import deconvolve
 
 ARGS = json.loads(sys.argv[1])
 SELECTED = {"selection": "hogbom=ref", "trace": ARGS["trace"]}
@@ -64,10 +64,10 @@ def digest(result):
 
 def on_loop(kernels):
     """One call on the worker's event loop (client.run)."""
-    from astroviper.processing_functions.imaging import deconvolution
+    from astroviper.processing_functions.imaging.model_update import deconvolve
 
     extra = {} if kernels is None else {"kernels": kernels}
-    result = deconvolution.hogbom_clean(**hogbom_inputs(), **extra)
+    result = deconvolve.hogbom_clean(**hogbom_inputs(), **extra)
     return {
         "pid": os.getpid(),
         "thread": threading.get_ident(),
@@ -105,7 +105,7 @@ try:
         for worker, kernels in plan:
             extra = {} if kernels is None else {"kernels": kernels}
             task = client.submit(
-                deconvolution.hogbom_clean, **hogbom_inputs(), **extra,
+                deconvolve.hogbom_clean, **hogbom_inputs(), **extra,
                 workers=[worker], pure=False,
             )
             result = task.result()

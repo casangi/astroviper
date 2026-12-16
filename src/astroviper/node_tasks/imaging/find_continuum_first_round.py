@@ -228,7 +228,7 @@ def write_first_round_rows(first_round_store: str, rows: dict, n_channels: int) 
     """
     import zarr
 
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
 
     def write():
         group = zarr.open_group(first_round_store, mode="r+")
@@ -253,7 +253,7 @@ def write_first_round_rows(first_round_store: str, rows: dict, n_channels: int) 
         return {"complete": complete, "written_channels": written.tolist()}
 
     # A transient I/O error writes the rows again on a fresh open.
-    return _retry_transient_io(f"rows of {first_round_store}", write)
+    return retry_transient_io(f"rows of {first_round_store}", write)
 
 
 def add_first_round_moments(
@@ -401,7 +401,7 @@ def pop_first_round_moments(
         "start_unixtime": start_unixtime,
         "end_unixtime": end_unixtime,
         "T_reduce_node": end_unixtime - start_unixtime,
-        **_execution_identity(),
+        **execution_identity(),
     }
 
 
@@ -468,7 +468,7 @@ def merge_first_round_moment_tile(
         finalize_moments,
         merge_moment_partials_in_tree_order,
     )
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
 
     start_unixtime = time.time()
     (l0, l1), (m0, m1) = tile
@@ -502,7 +502,7 @@ def merge_first_round_moment_tile(
             arrays[field][window, l0:l1, m0:m1] = values[0, 0, 0]
         return bytes_read
 
-    bytes_read = _retry_transient_io(f"merge of window {window} tile {tile}", merge)
+    bytes_read = retry_transient_io(f"merge of window {window} tile {tile}", merge)
     end_unixtime = time.time()
     return {
         "stage": "first_round_merge",
@@ -511,7 +511,7 @@ def merge_first_round_moment_tile(
         "start_unixtime": start_unixtime,
         "end_unixtime": end_unixtime,
         "T_reduce_node": end_unixtime - start_unixtime,
-        **_execution_identity(),
+        **execution_identity(),
     }
 
 
@@ -592,8 +592,17 @@ def read_first_round_moment_maps(
     return integral, maximum, counters
 
 
-def _execution_identity():
-    """Where the calling task runs: host, process, thread and Dask worker."""
+def execution_identity():
+    """Where the calling task runs: host, process, thread and Dask worker.
+
+    Returns
+    -------
+    dict
+        ``hostname`` (:func:`socket.gethostname`), ``process_pid``
+        (:func:`os.getpid`), ``thread_native_id``
+        (:func:`threading.get_native_id`) and ``worker_name`` (the name of the
+        Dask worker as a str, ``None`` outside a Dask worker).
+    """
     import socket
 
     try:
@@ -617,7 +626,7 @@ def _write_packed_masks(first_round_store, channels, limit_mask, spectrum_mask):
     for name, packed in zip(_MASKS, (limit_mask, spectrum_mask), strict=True):
         for channel, plane in zip(channels, packed, strict=True):
             channel = int(channel)
-            written += _write_array_region(
+            written += write_array_region(
                 os.path.join(first_round_store, name),
                 (
                     slice(channel, channel + 1),
@@ -629,20 +638,40 @@ def _write_packed_masks(first_round_store, channels, limit_mask, spectrum_mask):
     return written
 
 
-def _write_array_region(path, region, values, config=None):
-    """Write ``values`` to ``region`` (a slice with start and stop per
-    dimension) of a Zarr array, repeated on a fresh open after a transient
-    I/O error; returns the bytes stored in the chunks (shards) it overlaps."""
+def write_array_region(path, region, values, config=None):
+    """Write ``values`` to a region of a Zarr array.
+
+    The array is opened in ``"r+"`` mode; after a transient I/O error the write
+    is repeated on a fresh open.
+
+    Parameters
+    ----------
+    path : str
+        Path of the Zarr array.
+    region : tuple of slice
+        One slice with start and stop per dimension of the array.
+    values : numpy.ndarray
+        Values of ``region``.
+    config : dict, optional
+        ``config`` of :func:`zarr.open_array`, such as
+        ``{"write_empty_chunks": True}``; zarr's defaults if not given.
+
+    Returns
+    -------
+    int
+        Bytes on disk of the chunks (shards) of the array that overlap
+        ``region``, after the write.
+    """
     import zarr
 
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
 
     def write():
         array = zarr.open_array(path, mode="r+", config=config)
         array[region] = values
         return _stored_bytes(array, path, region)
 
-    return _retry_transient_io(f"write of {path}", write)
+    return retry_transient_io(f"write of {path}", write)
 
 
 def _stored_bytes(array, path, region):
@@ -669,7 +698,7 @@ def _flush_first_round_window(entry, window, partials_directory):
     them; a window whose slot cannot be saved is recorded as lost."""
     import toolviper.utils.logger as logger
 
-    from astroviper.utils.chunk_io.zarr_chunks import _retry_transient_io
+    from astroviper.utils.chunk_io.zarr_chunks import retry_transient_io
 
     name = f"{os.getpid()}-{entry['token']}-{entry['sequence']}"
     entry["sequence"] += 1
@@ -685,7 +714,7 @@ def _flush_first_round_window(entry, window, partials_directory):
     try:
         os.makedirs(directory, exist_ok=True)
         slot_bytes = sum(
-            _retry_transient_io(
+            retry_transient_io(
                 f"slot {name} of window {window}",
                 lambda field=field, values=values: save(field, values),
             )

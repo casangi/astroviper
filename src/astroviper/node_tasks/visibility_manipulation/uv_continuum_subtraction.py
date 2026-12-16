@@ -112,7 +112,7 @@ def uv_continuum_subtraction(
         uv_continuum_subtraction as uv_continuum_subtraction_pf,
     )
     from astroviper.utils.measurement_set_tools import write_visibility_chunk_to_disk
-    from astroviper.utils.node_task_io import _stored_data_group
+    from astroviper.utils.node_task_io import stored_data_group
 
     task_start = time.time()
     out_modified = dict(
@@ -121,7 +121,7 @@ def uv_continuum_subtraction(
     time_slice = task_coords["time"]["slice"]
     # Only the variables the fit reads: the output variables are in no data
     # group until the run ends, so the data group selection would keep them.
-    stored_group = _stored_data_group(ps_store, ms_name, ms_data_group_in_name)
+    stored_group = stored_data_group(ps_store, ms_name, ms_data_group_in_name)
     ms_xdt = load_processing_set(
         ps_store,
         sel_parms={ms_name: data_selection[ms_name]},

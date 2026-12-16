@@ -11,7 +11,8 @@ import pytest
 import xarray as xr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
-import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
+import astroviper.processing_functions.imaging.imaging_conclude.restore as continuum_processing
+from astroviper.processing_functions.imaging import imager_continuum_single_field
 from tests.unit.node_tasks.imaging.test_channel_loop import (
     _fake_processing_set,
     _FakeScience,
@@ -28,7 +29,7 @@ FWHM = 2.0 * np.sqrt(2.0 * np.log(2.0))
 PSF_SIGMA_PIXELS = (2.0, 1.5)
 PSF_PARAMS = {
     "continuum_mode": "mfs",
-    "gridding_kernel_params": {"type": "dft"},
+    "gridder": "direct_fourier_transform",
     "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
 }
 
@@ -138,7 +139,9 @@ def stop_after_the_psf_checks(monkeypatch):
     def reached(*args, **kwargs):
         raise _Reached
 
-    monkeypatch.setattr(continuum_node, "_finalize_reference_primary_beam", reached)
+    monkeypatch.setattr(
+        imager_continuum_single_field, "_finalize_reference_primary_beam", reached
+    )
 
 
 def test_continuum_preparation_checks_the_fitted_beam_of_the_first_polarization(

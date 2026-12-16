@@ -101,8 +101,8 @@ from xradio.measurement_set import load_processing_set, open_processing_set
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
-from astroviper.processing_functions.imaging.restore import (
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    elliptical_gaussian_kernel,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_ENTROPY,
@@ -516,7 +516,7 @@ def restore_truth(truth_plane, beam_params, cell_size):
     """Convolve a truth plane (Jy/pixel) with the imager's unit-peak clean beam (Jy/beam)."""
     major, minor, pa = beam_params
     n_l, n_m = truth_plane.shape
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         n_l, n_m, major / abs(cell_size[0]), minor / abs(cell_size[1]), pa, np.float64
     )
     kernel = np.roll(np.roll(kernel, -(n_l // 2), axis=0), -(n_m // 2), axis=1)
@@ -984,10 +984,10 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
     """
     import astroviper.processing_functions.imaging as pf_imaging
     from astroviper.processing_functions.image_analysis.make_mask import make_mask
-    from astroviper.processing_functions.imaging.image_cube_single_field import (
-        imaging_preparation_single_field,
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+        imaging_setup_single_field,
     )
-    from astroviper.processing_functions.imaging.residual_update import (
+    from astroviper.processing_functions.imaging.residual_update.residual_update import (
         residual_update_cube_single_field,
     )
     from astroviper.processing_functions.imaging.utils import (
@@ -1010,8 +1010,8 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
     def processing_function(ps_xdt, img_xds, image_params, weights, controls, **kwargs):
         prep = {key: kwargs[key] for key in prep_keys if key in kwargs}
         update = {key: kwargs[key] for key in update_keys if key in kwargs}
-        _, img_xds, _, _, _ = imaging_preparation_single_field(
-            ps_xdt, img_xds, image_params, weights, controls, **prep
+        img_xds, _ = imaging_setup_single_field(
+            ps_xdt, img_xds, image_params, weights, **prep
         )
         img_xds, _ = residual_update_cube_single_field(
             ps_xdt, img_xds, image_params, False, **update

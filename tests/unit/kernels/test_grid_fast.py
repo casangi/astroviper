@@ -29,7 +29,7 @@ rules are tested in ``test_grid_fast_decline.py``.
   calls through the extension's public entries (which the selected wrapper
   calls: the decline rules, then the drivers);
 * ``test_threads_bitwise``: the same suite on T threads, T in {1, 2, 3, 5,
-  8, 0, -1} (0 and -1: the hardware concurrency; the degrid at T = 6 too),
+  8, 0, -1} (0 and -1: one thread; the degrid at T = 6 too),
   the gridders with R in {64, 100, 1000}, the thread count not capped by the
   work so that the small calls run on T threads: the bits of the reference
   at one thread, and the threads, bands and scratch of the design;
@@ -105,7 +105,7 @@ ext = pytest.importorskip(
 )
 
 from astroviper._kernels.fast import grid as fast_grid  # noqa: E402
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (  # noqa: E402
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (  # noqa: E402
     _anti_alias_grid_ext as reference,
 )
 
@@ -243,11 +243,10 @@ def _cpus():
 
 
 def expected_threads(requested, updates=None):
-    """The thread count of a call (DESIGN section 4.3): ``requested`` (0 or
-    less: the hardware concurrency), at most the CPUs of the affinity mask
-    and, given the call's cell ``updates`` (n * n_pol * S^2), at most one
-    thread per 2^21 of them."""
-    threads = requested if requested > 0 else (os.cpu_count() or 1)
+    """The thread count of a call (DESIGN section 4.3): ``requested`` (below
+    1: one), at most the CPUs of the affinity mask and, given the call's cell
+    ``updates`` (n * n_pol * S^2), at most one thread per 2^21 of them."""
+    threads = max(requested, 1)
     threads = min(threads, _cpus())
     if updates is not None:
         threads = min(threads, max(1, updates >> 21))
@@ -436,7 +435,7 @@ THREAD_DTYPES = {
 def test_threads_and_cap(entry, requested):
     """The thread count with its cap by work (DESIGN section 4.3): a call of
     12,288 samples x 4 polarizations at S = 32 (24 x 2^21 cell updates) runs on
-    min(T, CPUs, 24) threads (T <= 0: the hardware concurrency), a call of 300
+    min(T, CPUs, 24) threads (T below 1: one), a call of 300
     samples on one; each gives the reference's bits at one thread, and no
     thread that the call started outlives it."""
     big = gc.random_case(
@@ -1225,7 +1224,7 @@ import numpy as np
 sys.path.insert(0, sys.argv[1])
 from tests.unit.kernels import grid_cases as gc
 from astroviper._kernels.fast.grid import _grid_fast_ext as ext
-from astroviper.processing_functions.imaging.gridders.anti_alias_grid_cpp import (
+from astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp import (
     _anti_alias_grid_ext as reference,
 )
 

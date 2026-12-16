@@ -27,8 +27,6 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     _continuum_image_for_disk,
     _create_continuum_weight_cache_store,
     _graph_timing_record,
-    _mapping_with_task_primary_beams,
-    _mapping_with_task_weights,
     calculate_number_of_chunks_for_continuum_imaging,
     combine_continuum_chunks,
     combine_continuum_imaging_weight_chunks,
@@ -40,7 +38,10 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
 from astroviper.distributed_applications.simulation import simulate_processing_set
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.clean_mask import load_clean_mask
-from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
+from astroviper.utils.continuum_cache import (
+    MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    mapping_with_task_caches,
+)
 from astroviper.utils.data_group_tools import (
     create_ps_xdt_data_groups_in_and_out,
     modify_data_groups_ps_xdt,
@@ -62,7 +63,7 @@ def test_mapping_with_task_weights_attaches_only_each_task_partition():
         1: {"ms": xr.Dataset({"WEIGHT_IMAGING": ("frequency", [2.0])})},
     }
 
-    actual = _mapping_with_task_weights(mappings, weights)
+    actual = mapping_with_task_caches(mappings, weights, "imaging_weights")
 
     assert actual[0]["weight_datasets"] is weights[0]
     assert actual[1]["weight_datasets"] is weights[1]
@@ -74,7 +75,7 @@ def test_mapping_with_task_weights_requires_every_task_once():
     """A partial or foreign task cache is rejected before graph construction."""
     mappings = {0: {}, 1: {}}
     with pytest.raises(ValueError, match="does not match"):
-        _mapping_with_task_weights(mappings, {0: {}})
+        mapping_with_task_caches(mappings, {0: {}}, "imaging_weights")
 
 
 def test_load_clean_mask_returns_contiguous_boolean_plane(tmp_path):
@@ -649,11 +650,11 @@ def test_global_weight_preparation_builds_factors_and_returns_all_tasks(monkeypa
     )
     monkeypatch.setattr("dask.compute", lambda graph: (graph_result,))
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.calculate_imaging_weights.normalize_imaging_weight_params",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights.normalize_imaging_weight_params",
         lambda params: {"weighting": "briggs", "robust": 0.5},
     )
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.imaging_weighting.briggs_weighting.calculate_briggs_params",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting.calculate_briggs_params",
         lambda density, weights, params: np.ones((2, 1, 1)),
     )
     degrid_calls = []
@@ -741,6 +742,7 @@ def _run_tw_hydra_continuum(
     clear_cache=True,
     scheduler="synchronous",
     processing_set_data_group_name="base",
+    fft_backend="pyfftw",
     image_data_variables_keep=(
         "sky_model",
         "sky_residual",
@@ -791,6 +793,7 @@ def _run_tw_hydra_continuum(
             processing_set_data_group_name=processing_set_data_group_name,
             single_precision_image=single_precision_image,
             processing_function_threads=1,
+            fft_backend=fft_backend,
             n_mapping_parallelism={"frequency": n_chunks},
             overwrite=True,
             memory_mode="in_memory",
@@ -979,7 +982,7 @@ def test_task_primary_beam_mapping_contains_only_each_local_dataset():
         1: xr.Dataset({"PRIMARY_BEAM": ("frequency", [20.0])}),
     }
 
-    actual = _mapping_with_task_primary_beams(mapping, beams)
+    actual = mapping_with_task_caches(mapping, beams, "wideband_primary_beam")
 
     assert actual[0]["primary_beam_xds"] is beams[0]
     assert actual[1]["primary_beam_xds"] is beams[1]
@@ -990,7 +993,9 @@ def test_task_primary_beam_mapping_contains_only_each_local_dataset():
 def test_task_primary_beam_mapping_rejects_incomplete_cache():
     """A missing task PB fails before constructing an invalid distributed graph."""
     with pytest.raises(ValueError, match="does not match the continuum tasks"):
-        _mapping_with_task_primary_beams({0: {}, 1: {}}, {0: xr.Dataset()})
+        mapping_with_task_caches(
+            {0: {}, 1: {}}, {0: xr.Dataset()}, "wideband_primary_beam"
+        )
 
 
 @pytest.mark.parametrize("wideband_primary_beam_memory_mode", ["in_place", "in_memory"])
@@ -1847,13 +1852,13 @@ def test_tw_hydra_native_mtmfs_matches_reduction_and_visibility_cache_modes(
         (cached_result, cached),
     ):
         assert result["n_cycles"] == 2
-        assert result["controller"].cycles_done == 2
-        assert result["controller"].total_iter_done > 0
-        assert result["deconvolution"].data
+        assert result["cycle_control_state"]["cycles_done"] == 2
+        assert result["cycle_control_state"]["total_iter_done"] > 0
+        assert result["deconvolution"]
         assert image.SKY_MODEL.sizes["taylor_term"] == 2
         assert np.nanmax(np.abs(image.SKY_MODEL.isel(taylor_term=0))) > 0.0
         assert np.nanmax(np.abs(image.SKY_MODEL.isel(taylor_term=1))) > 0.0
-        for fields in result["deconvolution"].data.values():
+        for fields in result["deconvolution"].values():
             assert np.isfinite(fields["hessian_condition_number"]).all()
             np.testing.assert_array_equal(fields["scales"], [0.0])
 
@@ -2400,6 +2405,37 @@ def _run_wideband_scopes(tmp_path, store, continuum_mode, weighting, scopes):
     return images
 
 
+@pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
+def test_the_restore_takes_the_application_fft_backend(
+    tmp_path, wideband_store, monkeypatch, fft_backend
+):
+    """The continuum application hands its fft_backend to the final restore."""
+    import astroviper.processing_functions.imaging.imaging_conclude.restore as processing
+
+    received = []
+    original_restore = processing.restore_continuum_image
+
+    def recorded_restore(*args, **kwargs):
+        received.append(kwargs["fft_backend"])
+        return original_restore(*args, **kwargs)
+
+    monkeypatch.setattr(processing, "restore_continuum_image", recorded_restore)
+    _run_tw_hydra_continuum(
+        wideband_store,
+        tmp_path / "restored.img.zarr",
+        open_processing_set(str(wideband_store)),
+        1,
+        "mfs",
+        {"weighting": "natural"},
+        restore=True,
+        fft_backend=fft_backend,
+        image_param_overrides={
+            "cell_size": np.array([-8.0, 8.0]) * np.pi / (180 * 3600)
+        },
+    )
+    assert received == [fft_backend]
+
+
 @pytest.mark.parametrize(
     ("continuum_mode", "weighting", "widening"),
     [
@@ -2794,13 +2830,14 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     expected_updates,
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
-    import astroviper.processing_functions.imaging.image_continuum_single_field as processing
+    import astroviper.processing_functions.imaging.imaging_conclude.restore as processing
+    from astroviper.processing_functions.imaging.model_update import model_update
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,
         IMAGING_MAX_ITER,
     )
 
-    original_update = processing.model_update_mtmfs_single_field
+    original_update = model_update.model_update_mtmfs_single_field
     original_restore = processing.restore_continuum_image
     events = []
 
@@ -2809,7 +2846,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         events.append("update")
         # Emulate an approximate model-update residual below threshold, while
         # keeping the actual model and visibility-based residual untouched.
-        for fields in result.data.values():
+        for fields in result.values():
             if isinstance(fields["peakres"], list):
                 fields["peakres"][-1] = 0.0
             else:
@@ -2821,7 +2858,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         return original_restore(*args, **kwargs)
 
     monkeypatch.setattr(
-        processing, "model_update_mtmfs_single_field", optimistic_update
+        model_update, "model_update_mtmfs_single_field", optimistic_update
     )
     monkeypatch.setattr(processing, "restore_continuum_image", counted_restore)
     processing_set = open_processing_set(str(tw_hydra_store))
@@ -2851,11 +2888,15 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     assert result["stopcode"].imaging == (
         IMAGING_MAX_CYCLES if max_iter == 100 else IMAGING_MAX_ITER
     )
-    assert result["controller"].cycles_done == result["n_cycles"] == expected_updates
+    assert (
+        result["cycle_control_state"]["cycles_done"]
+        == result["n_cycles"]
+        == expected_updates
+    )
     assert len(result["timing_graphs"]) == expected_updates + 2
-    assert result["controller"].total_iter_done > 0
+    assert result["cycle_control_state"]["total_iter_done"] > 0
     assert np.nanmax(np.abs(image.SKY_RESIDUAL.values)) > 1e-8
-    assert result["residual_statistics"].data
+    assert result["residual_statistics"]
 
 
 @pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])

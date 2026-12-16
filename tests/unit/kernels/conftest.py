@@ -52,32 +52,32 @@ def patch_device(monkeypatch, device, name, value):
 #: kernel -> (shim, its extension module, switched entries)
 SHIMS = {
     "dft": (
-        f"{_IMAGING}.gridders.direct_fourier_transform_cpp",
+        f"{_IMAGING}.gridders.direct_fourier_transform.direct_fourier_transform_cpp",
         "_direct_fourier_transform_ext",
         ("dft_predict",),
     ),
     "hogbom": (
-        f"{_IMAGING}.deconvolvers.hogbom",
+        f"{_IMAGING}.model_update.deconvolvers.hogbom",
         "_hogbom_ext",
         ("clean_cube", "clean_cube_many_threads"),
     ),
     "asp": (
-        f"{_IMAGING}.deconvolvers.aspclean",
+        f"{_IMAGING}.model_update.deconvolvers.aspclean",
         "_aspclean_ext",
         ("clean", "clean_cube"),
     ),
     "grid": (
-        f"{_IMAGING}.gridders.anti_alias_grid_cpp",
+        f"{_IMAGING}.gridders.anti_alias.anti_alias_grid_cpp",
         "_anti_alias_grid_ext",
         ("anti_alias_grid", "anti_alias_grid_uv_sampling", "anti_alias_degrid"),
     ),
     "weights": (
-        f"{_IMAGING}.imaging_weighting.grid_imaging_weights_cpp",
+        f"{_IMAGING}.imaging_setup.imaging_weighting.grid_imaging_weights_cpp",
         "_grid_imaging_weights_ext",
         ("grid_imaging_weights", "degrid_imaging_weights"),
     ),
     "dft_image": (
-        f"{_IMAGING}.gridders.direct_fourier_transform_cpp",
+        f"{_IMAGING}.gridders.direct_fourier_transform.direct_fourier_transform_cpp",
         "_direct_fourier_transform_ext",
         ("dft_image", "dft_image_uv_sampling"),
     ),
@@ -88,7 +88,7 @@ SHIMS = {
 #: own module (``_switch._PYTHON_REFERENCE``).
 SELF_HOOKED = {
     "fft": (
-        f"{_IMAGING}.fft_normalize_anti_alias_gridder",
+        f"{_IMAGING}.normalization.fourier_transform",
         ("ifft_uv_to_lm", "fft_lm_to_uv"),
         (f"{_IMAGING}.feather",),
     ),
@@ -104,7 +104,7 @@ TINY_HOGBOM = """
 def tiny_hogbom(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging.deconvolvers import hogbom
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import hogbom
 
     clean_cube = hogbom.clean_cube
     if kernels is not None:
@@ -131,8 +131,8 @@ TINY_FFT = """
 def tiny_fft(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging import (
-        fft_normalize_anti_alias_gridder as fft,
+    from astroviper.processing_functions.imaging.normalization import (
+        fourier_transform as fft,
     )
 
     lm_to_uv, uv_to_lm = fft.fft_lm_to_uv, fft.ifft_uv_to_lm
@@ -154,7 +154,7 @@ TINY_ASP = """
 def tiny_asp(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging.deconvolvers import aspclean
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import aspclean
 
     clean = aspclean.clean
     if kernels is not None:
@@ -177,7 +177,7 @@ TINY_DFT = """
 def tiny_dft(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging.gridders import (
+    from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import (
         direct_fourier_transform_cpp as shim,
     )
 
@@ -203,7 +203,7 @@ TINY_DFT_IMAGE = """
 def tiny_dft_image(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging.gridders import (
+    from astroviper.processing_functions.imaging.gridders.direct_fourier_transform import (
         direct_fourier_transform_cpp as shim,
     )
 
@@ -230,7 +230,7 @@ TINY_GRID = """
 def tiny_grid(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging.gridders import (
+    from astroviper.processing_functions.imaging.gridders.anti_alias import (
         anti_alias_grid_cpp as gridder,
     )
 
@@ -262,7 +262,7 @@ TINY_WEIGHTS = """
 def tiny_weights(kernels=None):
     import numpy as np
 
-    from astroviper.processing_functions.imaging.imaging_weighting import (
+    from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting import (
         grid_imaging_weights_cpp as shim,
     )
 

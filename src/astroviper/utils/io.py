@@ -390,12 +390,32 @@ def write_result_chunk(
     )
 
 
-def _to_zarr_v3_codec(compressor):
+def to_zarr_v3_codec(compressor):
     """Translate a numcodecs compressor to a Zarr v3 ``BytesBytesCodec``.
 
     Zarr v3's ``create_array`` rejects numcodecs compressor instances and
     requires codecs from ``zarr.codecs``. Pass-through if ``compressor`` is
     already a v3 codec.
+
+    Parameters
+    ----------
+    compressor : numcodecs codec or zarr.abc.codec.BytesBytesCodec
+        A numcodecs compressor whose ``get_config()["id"]`` is ``"blosc"``,
+        ``"zstd"`` or ``"gzip"``, or a Zarr v3 bytes-to-bytes codec.
+
+    Returns
+    -------
+    zarr.abc.codec.BytesBytesCodec
+        ``compressor`` itself when it is a ``BytesBytesCodec``; else the
+        ``zarr.codecs.BloscCodec``, ``ZstdCodec`` or ``GzipCodec`` with the
+        settings of its ``get_config()`` (a Blosc ``shuffle`` of 0, 1 or 2 is
+        ``"noshuffle"``, ``"shuffle"`` or ``"bitshuffle"``, any other ``None``).
+
+    Raises
+    ------
+    TypeError
+        If the ``id`` of ``compressor.get_config()`` is not ``"blosc"``,
+        ``"zstd"`` or ``"gzip"``.
     """
     from zarr.abc.codec import BytesBytesCodec
 
@@ -690,7 +710,7 @@ def fill_zarr_restored_beams_without_fit(image_store):
     (a flagged channel, a failed fit, a skipped task) take the first beam of
     largest area of the planes with one, or a circle of 1e-6 arcsec at 0
     degrees when no plane has one
-    (:func:`~astroviper.processing_functions.imaging.restore.fill_planes_without_fit`).
+    (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.fill_planes_without_fit`).
 
     Parameters
     ----------
@@ -699,7 +719,7 @@ def fill_zarr_restored_beams_without_fit(image_store):
     """
     import zarr
 
-    from astroviper.processing_functions.imaging.restore import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         NO_FIT_BEAM,
         fill_planes_without_fit,
     )
@@ -803,7 +823,7 @@ def create_empty_data_variables_on_disk(
     sharded = bool(image_sharding)
 
     if _ZARR_V3 and compressor is not None:
-        compressor = _to_zarr_v3_codec(compressor)
+        compressor = to_zarr_v3_codec(compressor)
 
     if isinstance(data_variable_definitions, dict):
         pass

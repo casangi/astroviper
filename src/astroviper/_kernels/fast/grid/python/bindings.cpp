@@ -50,10 +50,9 @@
 // any alignment, so that the arrays Dask hands its workers at arbitrary
 // offsets run without copies; a misaligned cgk_1D, which the reference's
 // kernel lookup dereferences, is read through an aligned copy. The drivers
-// run without the GIL, on processing_function_threads threads at most (DESIGN
-// section 4.3: <= 0 is the hardware concurrency; at most the CPUs of the
-// affinity mask and one thread per 2^21 cell updates); the bits do not
-// depend on the thread count.
+// run without the GIL, on processing_function_threads threads at most (one
+// below 1; DESIGN section 4.3: at most the CPUs of the affinity mask and one
+// thread per 2^21 cell updates); the bits do not depend on the thread count.
 //
 // Test entries (private): _grid_blocked(entry, *args, block=0,
 // bands_per_thread=2, work_cap=True, fail_alloc=False, fail_thread_start=0,
@@ -121,8 +120,8 @@ constexpr const char* kScratch = "rule 6: scratch";
 constexpr const char* kThreadStart = "rule 6: thread start";
 
 // The parameters of the reference's entries, in order
-// (gridders/anti_alias_grid_cpp/python/bindings.cpp:367-434); the last two of
-// each have defaults (0 and 1).
+// (gridders/anti_alias/anti_alias_grid_cpp/python/bindings.cpp:367-434); the
+// last two of each have defaults (0 and 1).
 constexpr std::array<const char*, 16> kGridParameters = {
     "grid",       "normalization", "vis_data", "uvw",          "frequency_coord",
     "frequency_map", "time_map",   "pol_map",  "weight",       "cgk_1D",

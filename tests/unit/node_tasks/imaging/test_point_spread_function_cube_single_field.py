@@ -104,6 +104,50 @@ def test_channel_properties_and_whole_chunk_fallback():
     assert timing["T_write"].iloc[0] >= 0.0
 
 
+def test_every_channel_runs_the_cube_imager_setup_without_cycle_controls(
+    monkeypatch,
+):
+    """The setup of each channel is the cube imager's, looked up in the
+    registry, with ``cycle_control_params`` ``None``."""
+    import inspect
+
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    reached = []
+
+    class _SpyImager(ImagerCubeSingleField):
+        @staticmethod
+        def imaging_setup(*args, **kwargs):
+            arguments = (
+                inspect.signature(ImagerCubeSingleField.imaging_setup)
+                .bind(*args, **kwargs)
+                .arguments
+            )
+            reached.append(arguments["cycle_control_params"])
+            return ImagerCubeSingleField.imaging_setup(*args, **kwargs)
+
+    monkeypatch.setitem(IMAGERS, "cube_single_field", _SpyImager)
+    point_spread_function_cube_single_field(
+        IMAGE_PARAMS,
+        {"weighting": "natural"},
+        task_coords={
+            "frequency": {
+                "data": np.array([FREQUENCY, 1.05 * FREQUENCY]),
+                "slice": slice(0, 2),
+            }
+        },
+        data_selection={"ms_0": {"frequency": slice(0, 1)}},
+        input_data_store="unused.ps.zarr",
+        processing_set_data_group_name="base",
+        fft_backend="scipy",
+        input_data=_processing_set(),
+    )
+    assert reached == [None, None]
+
+
 def test_psf_node_checks_configuration_before_loading():
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         point_spread_function_cube_single_field,
@@ -116,4 +160,40 @@ def test_psf_node_checks_configuration_before_loading():
             None,
             None,
             "missing.ps.zarr",
+        )
+
+
+def test_the_gridder_reaches_the_setup(monkeypatch):
+    """GraphVIPER hands a node task only the keys of input_params it declares:
+    the node task receives the gridder and hands it to the setup of the
+    channel (one without it would grid with the anti-alias gridder)."""
+    import importlib
+
+    graph_map = importlib.import_module("graphviper.graph_tools.map")
+    imaging_setup = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_setup"
+    )
+
+    class SetupReached(Exception):
+        pass
+
+    def setup(*args, **kwargs):
+        raise SetupReached(kwargs["gridder"])
+
+    monkeypatch.setattr(imaging_setup, "imaging_setup_single_field", setup)
+    node_task = graph_map.make_graph_node_task(point_spread_function_cube_single_field)
+    with pytest.raises(SetupReached, match="^direct_fourier_transform$"):
+        node_task(
+            {
+                "image_params": IMAGE_PARAMS,
+                "imaging_weights_params": {"weighting": "natural"},
+                "task_coords": {
+                    "frequency": {"data": np.array([FREQUENCY]), "slice": slice(0, 1)}
+                },
+                "data_selection": {"ms_0": {"frequency": slice(0, 1)}},
+                "input_data_store": "unused.ps.zarr",
+                "processing_set_data_group_name": "base",
+                "input_data": _processing_set(),
+                "gridder": "direct_fourier_transform",
+            }
         )

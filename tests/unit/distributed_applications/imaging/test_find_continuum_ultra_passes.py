@@ -986,7 +986,7 @@ def test_transient_errors_of_the_drivers_stores_are_retried(
     from astroviper.utils.chunk_io import zarr_chunks
 
     store = _new_store(cube, layout, str(tmp_path / "first_round.zarr"))
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     targets = {
         "partials store": lambda path, mode: (
             path.endswith("partials.zarr") and mode == "w"
@@ -1036,7 +1036,7 @@ def test_stored_bytes_retries_a_transient_error(tmp_path, monkeypatch):
     (store / "zarr.json").write_bytes(b"{}")
     (store / "c" / "0").write_bytes(b"0" * 10)
     (store / "c" / "1").write_bytes(b"0" * 5)
-    monkeypatch.setattr(zarr_chunks, "_EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(zarr_chunks, "EIO_RETRY_BACKOFF_SECONDS", (0.0, 0.0, 0.0))
     getsize, failures = os.path.getsize, []
 
     def evicted_once(path):

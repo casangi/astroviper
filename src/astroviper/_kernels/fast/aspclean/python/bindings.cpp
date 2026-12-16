@@ -1429,7 +1429,7 @@ static bool declines(const py::buffer_info& residual, const py::buffer_info& mod
                                              static_cast<std::size_t>(psf.size), threads);
 }
 
-static constexpr const char* kReference = "astroviper.processing_functions.imaging.deconvolvers.aspclean._aspclean_ext";
+static constexpr const char* kReference = "astroviper.processing_functions.imaging.model_update.deconvolvers.aspclean._aspclean_ext";
 
 // Runs a declined call: the reference's entry with the call's arguments (so
 // its result, exception and bits are the reference's), after telling the
@@ -2051,7 +2051,7 @@ PYBIND11_MODULE(_aspclean_dev_ext, m) {
 PYBIND11_MODULE(_aspclean_fast_ext, m) {
     m.doc() =
         "Fast Asp model update: clean and clean_cube of the reference "
-        "(deconvolvers.aspclean), with its arguments and results, bit for bit.";
+        "(model_update.deconvolvers.aspclean), with its arguments and results, bit for bit.";
     // Lane U1, tests only: private attributes of this module (asp_clean_fast.hpp's CertifiedCall, PassCheck), never
     // impl() entries or kernels values (WAVE2 §2.0). bind(entry, _force={...}) of __init__.py checks the knobs with
     // _parse_force and returns a wrapper of _with_force (the result only); the tests read the counts from _with_force.

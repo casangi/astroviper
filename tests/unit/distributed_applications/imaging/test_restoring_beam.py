@@ -5,6 +5,7 @@ beam before any model update."""
 
 import functools
 import importlib
+import pickle
 
 import dask
 import numpy as np
@@ -17,9 +18,13 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
+from astroviper.distributed_applications.imaging.image_cube_single_field import (
+    make_report,
+)
 from astroviper.distributed_applications.simulation import simulate_processing_set
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
+from tests.utils.reports import report_without_times
 
 ARCSEC = np.pi / (180 * 3600)
 PHASE_CENTER = np.array([5.233686, 0.71094])
@@ -266,7 +271,7 @@ def test_fits_rows_without_a_fit_hold_the_tclean_beam(flagged_processing_set, tm
 
 def _record_at_report(monkeypatch, read):
     """What ``read()`` returns when the driver starts its report."""
-    import astroviper.distributed_applications.imaging.image_cube_single_field_report as report_module
+    import astroviper.distributed_applications.imaging.reports_generation.image_cube_single_field_report as report_module
 
     recorded = []
     report_function = report_module.image_cube_single_field_report
@@ -326,7 +331,8 @@ def test_fits_rows_are_filled_before_the_report(
     """With a restoring beam: the report starts once the rows of the flagged
     channel are filled, and names that channel as without a PSF fit in the
     section of the point spread function (its centre channel) and in that of
-    the restoring beam."""
+    the restoring beam. make_report makes the same report later from the
+    return dict, which records those planes and the kept variables."""
     import html
 
     from astropy.io import fits
@@ -360,6 +366,11 @@ def test_fits_rows_are_filled_before_the_report(
         text = html.unescape(file.read())
     assert "The beam fit of the centre channel failed" in text
     assert text.count("<td>no fit</td>") == 1
+    made = report_without_times(result["report"])
+    with dask.config.set(scheduler="synchronous"):
+        later = make_report(pickle.loads(pickle.dumps(result)))
+    assert later == result["report"]
+    assert report_without_times(later) == made
 
 
 def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
@@ -371,7 +382,7 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target the restored beam, kept although the default list does not have
     it, is the PSF beam of Stokes I, which the restore applies to Stokes Q
     too."""
-    import astroviper.processing_functions.imaging.image_continuum_single_field as continuum_processing
+    import astroviper.processing_functions.imaging.imaging_conclude.restore as continuum_processing
 
     reference = _image_continuum(processing_set, tmp_path / "none.img.zarr")
     psf_beam = reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values

@@ -14,6 +14,7 @@ import toolviper.utils.logger as logger
 import xarray as xr
 
 from astroviper.utils._gaussian_math import SIG2FWHM
+from astroviper.utils.param_docs import shares_param_docs
 
 # casacore's C::arcsec and C::degree, the factors of its units "arcsec" and "deg". CASA keeps
 # its enclosing ellipses in arcsec; its unit conversions are part of its result.
@@ -167,7 +168,7 @@ def common_beam(beam_fit_params):
                 outer.unwrapped_pa,
             )
             if np.all(
-                _correcting_covariance(usable, _result(right_angle))[2] == "contained"
+                correcting_covariance(usable, _result(right_angle))[2] == "contained"
             ):
                 return _result(right_angle)
             # A beam sticks out of it (Notes). It touches both beams, where the
@@ -243,7 +244,7 @@ def correcting_beam(beam_fit_params, restoring_beam):
     if beams.shape[-1:] != (3,):
         raise ValueError(f"beam_fit_params must be shaped (..., 3), not {beams.shape}.")
     target = np.asarray(restoring_beam, dtype=np.float64)
-    covariance, area_ratio, state = _correcting_covariance(beams, target)
+    covariance, area_ratio, state = correcting_covariance(beams, target)
     planes = [
         index for index in np.ndindex(state.shape) if state[index] == "not contained"
     ]
@@ -504,7 +505,8 @@ def _beam_from_covariance(covariance):
     )
 
 
-def _correcting_covariance(beam_fit_params, restoring_beam):
+@shares_param_docs
+def correcting_covariance(beam_fit_params, restoring_beam):
     """The covariance of the correcting Gaussian of every beam, without raising.
 
     Parameters
@@ -576,9 +578,26 @@ def _correcting_covariance(beam_fit_params, restoring_beam):
     return covariance, area_ratio, state
 
 
-def _growth_factor(beam_fit_params, restoring_beam):
-    """The factor ``(...)`` by which both axes of the target must grow to contain each
-    fitted beam ``(..., 3)``, ``sqrt(max eig(S_T^-1 S_p))``."""
+@shares_param_docs
+def growth_factor(beam_fit_params, restoring_beam):
+    """The factor by which both axes of the target must grow to contain each beam.
+
+    ``sqrt(max eig(S_T^-1 S_p))``, with ``S_T`` and ``S_p`` the covariances of the
+    target and of the beam.
+
+    Parameters
+    ----------
+    beam_fit_params : array_like
+        Fitted beams ``(..., 3)``, ``[major, minor, pa]`` in radians.
+    restoring_beam : array_like
+        The target ``[major, minor, pa]`` in radians.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(...)``: the factor of every beam; a ``numpy.float64`` for one beam
+        ``(3,)``.
+    """
     return np.sqrt(
         np.linalg.eigvals(
             np.linalg.solve(
@@ -591,7 +610,7 @@ def _growth_factor(beam_fit_params, restoring_beam):
 def _not_contained_message(beam_fit_params, beams, target, planes):
     """The error of :func:`correcting_beam` for the planes whose beam the target misses."""
     selected = np.array([beams[index] for index in planes])
-    growth = _growth_factor(selected, target)
+    growth = growth_factor(selected, target)
     lines = [
         f"  {_plane_name(beam_fit_params, index)}: {_format_beam(beam)}, growth "
         f"factor {factor:.7g}"

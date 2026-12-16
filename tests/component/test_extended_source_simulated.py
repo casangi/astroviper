@@ -21,7 +21,7 @@ the image, sigma, is 1.27e-4 Jy by the weights).
   0.991 to 1.010 over eight other seeds), with a mean within four standard
   errors of 0.
 * ``test_gridding_kernel_floor``: without noise, the dirty image against that
-  of the exact transform (``gridding_kernel_params={"type": "dft"}``) and the
+  of the exact transform (``gridder="direct_fourier_transform"``) and the
   residual of the true model (the model update leaves the truth, so one
   residual update measures the kernel alone), over the peak of the exact
   dirty image, and the PSF against the exact one (its peak is 1), in both
@@ -94,11 +94,11 @@ from astroviper.distributed_applications.imaging import (
     image_continuum_single_field,
     image_cube_single_field,
 )
-from astroviper.processing_functions.imaging import model_update
-from astroviper.processing_functions.imaging.restore import (
-    _clean_beam_kernel_ft,
-    _convolve_with_clean_beam,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    clean_beam_kernel_ft,
+    convolve_with_clean_beam,
 )
+from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
     MODEL_UPDATE_MAX_ITER_PER_CYCLE,
@@ -377,6 +377,7 @@ def run_image(
     controls,
     kernel=None,
     restore=False,
+    gridder="anti_alias",
 ):
     """Image a copy of ``ps_store`` with the cube or the continuum imager: the
     convergence record, imaging stop code and final residual entropy of
@@ -414,6 +415,7 @@ def run_image(
         # are compared bit for bit
         "processing_function_threads": 1,
         "gridding_kernel_params": kernel,
+        "gridder": gridder,
         "restore": restore,
         "overwrite": True,
     }
@@ -465,27 +467,19 @@ def run_image(
     # a continuum run that makes the dirty image only has no record
     run = {
         "record": next(
-            (
-                fields
-                for key, fields in result["deconvolution"].data.items()
-                if key.pol == 0
-            ),
+            (fields for key, fields in result["deconvolution"].items() if key.pol == 0),
             None,
         ),
         "stop_code": next(
             (
                 int(fields["stop_code"].imaging)
-                for key, fields in stops.data.items()
+                for key, fields in stops.items()
                 if key.pol == 0
             ),
             None,
         ),
         "final entropy": next(
-            (
-                fields["entropy"][-1]
-                for key, fields in stops.data.items()
-                if key.pol == 0
-            ),
+            (fields["entropy"][-1] for key, fields in stops.items() if key.pol == 0),
             None,
         ),
         "beam": beam.isel({dim: 0 for dim in beam.dims if dim != label}).values,
@@ -561,7 +555,7 @@ def kernel_floors(noise_free, clean_mask, tmp_path_factory):
                 "hogbom",
                 mask_file,
                 DIRTY_CONTROLS,
-                {"type": "dft"},
+                gridder="direct_fourier_transform",
             )
         dirty = run_image(
             noise_free["ps_store"],
@@ -636,10 +630,10 @@ def deconvolution(simulated, clean_mask, tmp_path_factory):
 def truth_at_the_clean_beam(run, apparent):
     """The truth at the clean beam (Jy/beam), the model error there over its
     peak, and where that truth is above 1e-3 of its peak."""
-    kernel_ft = _clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    smoothed = _convolve_with_clean_beam(apparent, kernel_ft, 1)
+    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
+    smoothed = convolve_with_clean_beam(apparent, kernel_ft, 1)
     peak = smoothed.max()
-    error = _convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
+    error = convolve_with_clean_beam(run["model"] - apparent, kernel_ft, 1) / peak
     return smoothed, error, smoothed > 1e-3 * peak
 
 
@@ -705,8 +699,8 @@ def check_stops(run):
 
 def check_restored(run):
     """The restored image is the model at the clean beam plus the residual."""
-    kernel_ft = _clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
-    restored = _convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
+    kernel_ft = clean_beam_kernel_ft(run["beam"], *IMAGE_SIZE, CELL_SIZE[1], float, 1)
+    restored = convolve_with_clean_beam(run["model"], kernel_ft, 1) + run["residual"]
     assert np.abs(run["restored"] - restored).max() <= 1e-12 * run["restored"].max()
 
 

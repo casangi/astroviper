@@ -2,7 +2,7 @@
 GPU gridder and degridder, selected by ``kernels="grid=gpu"``.
 
 ``anti_alias_grid``, ``anti_alias_grid_uv_sampling`` and ``anti_alias_degrid``
-take the arguments of the reference binding (``gridders/anti_alias_grid_cpp``)
+take the arguments of the reference binding (``gridders/anti_alias/anti_alias_grid_cpp``)
 and change its arrays as it does. Let ref1 be the same call made to the
 reference binding with ``processing_function_threads=1`` (``grid=ref1``), on
 the calling thread's default floating-point environment (round to nearest,

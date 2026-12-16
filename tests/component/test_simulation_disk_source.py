@@ -27,8 +27,8 @@ except (ImportError, OSError):
     )
 
 import astroviper.distributed_applications as distributed_applications  # noqa: E402
-from astroviper.processing_functions.imaging.restore import (  # noqa: E402
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (  # noqa: E402
+    elliptical_gaussian_kernel,
 )
 from astroviper.processing_functions.simulation import (  # noqa: E402
     limb_darkened_disk_image,
@@ -190,7 +190,7 @@ def test_protoplanetary_disk_is_simulated_and_recovered(
         * pixel_area
     )
     model[tuple(IMAGE_SIZE // 2)] += FLUX_STAR
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         *IMAGE_SIZE, beam[0] / (CELL_ARCSEC * ARC), beam[1] / (CELL_ARCSEC * ARC), beam[2], np.float64
     )  # fmt: skip
     expected_restored = scipy.fft.irfft2(

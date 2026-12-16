@@ -1,0 +1,308 @@
+"""The imager of a single-field cube."""
+
+from astroviper.processing_functions.imaging.imager_base import Imager
+
+
+class ImagerCubeSingleField(Imager):
+    """Single-field cube imaging; its methods follow the contracts of :class:`Imager`."""
+
+    name = "cube_single_field"
+    imaging_kind = "cube"
+    field_layout = "single_field"
+
+    @staticmethod
+    def imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        imaging_weights_params,
+        cycle_control_params,
+        processing_set_data_group_name="corrected",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="pyfftw",
+        image_data_variables_keep=None,
+        image_data_group_out_name="residual",
+        psf_fitting_method="astroviper",
+        gridding_kernel_params=None,
+        primary_beam_params=None,
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
+    ):
+        """:meth:`Imager.imaging_setup` by :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`, then the PSF of the exact PSF subtraction (none with ``cycle_control_params`` ``None``)."""
+        import time
+
+        import numpy as np
+
+        from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+            imaging_setup_single_field,
+        )
+        from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+            make_subtraction_point_spread_function_single_field,
+        )
+
+        exact_psf_subtraction = (
+            cycle_control_params is not None
+            and cycle_control_params.get("exact_psf_subtraction", False)
+        )
+        # The polarization basis of the imaging weights, which the setup below
+        # turns to Stokes on img_xds.
+        correlation_coords = img_xds.polarization.values.copy()
+
+        img_xds, timing_df = imaging_setup_single_field(
+            ps_xdt,
+            img_xds,
+            image_params,
+            imaging_weights_params,
+            processing_set_data_group_name=processing_set_data_group_name,
+            single_precision_image=single_precision_image,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            image_data_variables_keep=image_data_variables_keep,
+            image_data_group_out_name=image_data_group_out_name,
+            psf_fitting_method=psf_fitting_method,
+            gridding_kernel_params=gridding_kernel_params,
+            primary_beam_params=primary_beam_params,
+            kernels=kernels,
+            input_checked=input_checked,
+            gridder=gridder,
+        )
+
+        # exact_psf_subtraction: the PSF of twice the image size, made once and
+        # used by the model updates only for the subtraction.
+        setup_deconvolve_params = {}
+        if exact_psf_subtraction and cycle_control_params["max_iter"] > 0:
+            start = time.time()
+            subtraction_psf_cube, _ = (
+                make_subtraction_point_spread_function_single_field(
+                    ps_xdt,
+                    img_xds,
+                    image_params,
+                    correlation_coords,
+                    ms_data_group_in_name=processing_set_data_group_name,
+                    gridding_kernel_params=gridding_kernel_params,
+                    processing_function_threads=processing_function_threads,
+                    fft_backend=fft_backend,
+                    complex_dtype=np.complex64
+                    if single_precision_image
+                    else np.complex128,
+                    kernels=kernels,
+                    gridder=gridder,
+                )
+            )
+            timing_df["T_subtraction_psf"] = time.time() - start
+            setup_deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
+        return img_xds, timing_df, setup_deconvolve_params
+
+    @staticmethod
+    def residual_update(
+        ps_xdt,
+        img_xds,
+        image_params,
+        model_exists,
+        processing_set_data_group_name="corrected",
+        instrument_polarization_basis="linear",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="pyfftw",
+        image_data_variables_keep=None,
+        image_data_group_in_name="model",
+        image_data_group_out_name="residual",
+        last_residual_update=False,
+        gridding_kernel_params=None,
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
+    ):
+        """:meth:`Imager.residual_update` by :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_cube_single_field`."""
+        from astroviper.processing_functions.imaging.residual_update.residual_update import (
+            residual_update_cube_single_field,
+        )
+
+        return residual_update_cube_single_field(
+            ps_xdt,
+            img_xds,
+            image_params,
+            model_exists,
+            processing_set_data_group_name=processing_set_data_group_name,
+            instrument_polarization_basis=instrument_polarization_basis,
+            single_precision_image=single_precision_image,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            image_data_variables_keep=image_data_variables_keep,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            last_residual_update=last_residual_update,
+            gridding_kernel_params=gridding_kernel_params,
+            kernels=kernels,
+            input_checked=input_checked,
+            gridder=gridder,
+        )
+
+    @staticmethod
+    def combine(img_xds):
+        """:meth:`Imager.combine`: one task makes the whole cube."""
+        return img_xds
+
+    @staticmethod
+    def auto_mask(
+        img_xds,
+        auto_mask_params,
+        primary_beam_limit=0.0,
+        planes_stopped=None,
+        threshold_reached=None,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="residual",
+        image_data_group_out_modified=None,
+        fft_backend="scipy",
+        *,
+        input_checked: bool = False,
+    ):
+        """:meth:`Imager.auto_mask` by :func:`~astroviper.processing_functions.image_analysis.make_auto_mask.make_auto_mask`."""
+        from astroviper.processing_functions.image_analysis.make_auto_mask import (
+            make_auto_mask,
+        )
+
+        return make_auto_mask(
+            img_xds,
+            auto_mask_params,
+            primary_beam_limit=primary_beam_limit,
+            planes_stopped=planes_stopped,
+            threshold_reached=threshold_reached,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            image_data_group_out_modified=image_data_group_out_modified,
+            fft_backend=fft_backend,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
+        """:meth:`Imager.residual_imaging_dict` by :func:`~astroviper.processing_functions.imaging.utils.cycle_control.build_residual_imaging_dict`."""
+        from astroviper.processing_functions.imaging.utils import (
+            build_residual_imaging_dict,
+        )
+
+        return build_residual_imaging_dict(
+            img_xds,
+            image_data_group_in_name=image_data_group_in_name,
+            cycle_control_params=cycle_control_params,
+        )
+
+    @staticmethod
+    def model_update(
+        img_xds,
+        deconvolver,
+        deconvolve_params,
+        model_exists,
+        processing_function_threads=1,
+        image_data_group_in_name="residual",
+        image_data_group_out_name="model",
+        *,
+        kernels: str | dict | None = None,
+        input_checked: bool = False,
+    ):
+        """:meth:`Imager.model_update` by :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_cube_single_field`."""
+        from astroviper.processing_functions.imaging.model_update.model_update import (
+            model_update_cube_single_field,
+        )
+
+        return model_update_cube_single_field(
+            img_xds,
+            deconvolver,
+            deconvolve_params,
+            model_exists,
+            processing_function_threads=processing_function_threads,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            kernels=kernels,
+            input_checked=input_checked,
+        )
+
+    @staticmethod
+    def imaging_conclude(
+        img_xds,
+        cycle_control_params,
+        model_exists,
+        restore,
+        restoration_output,
+        restoring_beam,
+        image_data_variables_keep,
+        processing_function_threads,
+        fft_backend,
+        *,
+        input_checked: bool = False,
+    ):
+        """:meth:`Imager.imaging_conclude`: the zero model and the restore."""
+        if not model_exists:
+            # No model update ran. Make what one without components would have
+            # left, so that every channel of a node task holds the same
+            # variables: a zero model, as continuum imaging writes, and, when a
+            # model update could run, the mask it would have made.
+            import xarray as xr
+
+            from astroviper.processing_functions.image_analysis.make_mask import (
+                make_mask,
+            )
+            from astroviper.utils.data_group_tools import (
+                create_data_groups_in_and_out,
+                modify_data_groups_xds,
+            )
+
+            if (
+                cycle_control_params["max_iter"] > 0
+                and cycle_control_params["max_cycles"] != 0
+                and img_xds.attrs["data_groups"]["residual"].get("mask") is None
+            ):
+                make_mask(
+                    img_xds,
+                    primary_beam_limit=cycle_control_params.get(
+                        "primary_beam_limit", 0.0
+                    ),
+                    image_data_group_in_name="residual",
+                    image_data_group_out_name="residual",
+                    combine_mask=False,
+                    overwrite=False,
+                )
+            residual_group, model_group = create_data_groups_in_and_out(
+                img_xds,
+                data_group_in_name="residual",
+                data_group_out_name="model",
+                data_group_out_modified={"sky": "SKY_MODEL"},
+                overwrite=True,
+            )
+            img_xds[model_group["sky"]] = xr.zeros_like(img_xds[residual_group["sky"]])
+            modify_data_groups_xds(
+                img_xds, "model", model_group, description="Created model."
+            )
+
+        restore_return_df = None
+        if restore:
+            from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+                restore_image,
+            )
+
+            img_xds, restore_return_df = restore_image(
+                img_xds,
+                image_data_group_in_residual_name="residual",
+                image_data_group_in_model_name="model",
+                image_data_group_out_restore_name="restored",
+                processing_function_threads=processing_function_threads,
+                # The model cube is dead weight after the restore unless it is
+                # written to the output store; let the restore reuse its buffer
+                # instead of allocating a fresh restored cube.
+                consume_model="sky_model" not in image_data_variables_keep,
+                restoration_output=restoration_output,
+                restoring_beam=restoring_beam,
+                input_checked=input_checked,
+                primary_beam_limit=(
+                    cycle_control_params.get("primary_beam_limit", 0.0) or 0.2
+                ),
+                fft_backend=fft_backend,
+            )
+        return img_xds, restore_return_df

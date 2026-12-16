@@ -5,9 +5,11 @@ import toolviper.utils.parameter
 
 from astroviper.utils.param_docs import shares_param_docs
 
-# The toolviper parameter-check schema lives next to this module (rather than in
-# a central config/ directory) so it is easy to find; point the validator at it.
-_PARAM_CONFIG_DIR = os.path.dirname(__file__)
+# toolviper reads the parameter-check schemas of this module's functions from
+# parameter_json/<module name>.param.json beside it.
+_PARAM_CONFIG_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "parameter_json"
+)
 
 
 @shares_param_docs
@@ -33,9 +35,11 @@ def point_spread_function_cube_single_field(
     mpi_cluster_setup: dict[str, Any] | None = None,
     io_engine: str = "chunk",
     output_image_format: str = "zarr",
+    fft_backend: str = "pyfftw",
     *,
     kernels: str | dict | None = None,
     input_checked=False,
+    gridder: str = "anti_alias",
 ):
     """
     Make the point spread function of a spectral cube, with its beam fit and
@@ -141,20 +145,8 @@ def point_spread_function_cube_single_field(
         the image kept (a support too large for the ``fft_padding``, e.g. 17
         at 1.05) is refused. The kernel of the
         former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. ``{"type": "dft"}`` (no other key) replaces
-        the gridding and the FFTs by the exact direct Fourier transform over the
-        unpadded image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. Its cost is
-        proportional to the samples times the image pixels (30 to 40 s per
-        residual update of 451,500 samples, four correlations and 160 x 160
-        pixels on one core), so give it several
-        ``processing_function_threads``; its results do not depend on their
-        number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        gridders' that sum times the kernel's stencil sums.
+        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
+        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
     primary_beam_params : dict, optional
         The primary beam of the imager, the power pattern that gives the clean
         mask and the primary beam correction: ``telescope`` (``"alma"``,
@@ -202,7 +194,19 @@ def point_spread_function_cube_single_field(
         automatically when ``None``.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels.
+        kernels. A distributed application resolves ``0`` (auto) once, before
+        its checks, to the CPUs per Dask worker thread of the host with the
+        fewest, at least 1 (1 where these are not known, as under MPI), and
+        warns when a host's worker threads times the count exceed its CPUs
+        (see
+        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
+        Node tasks and processing functions do not resolve ``0``; those that
+        check the count refuse it. Given a count below 1, a C++ kernel and the
+        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
+        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
+        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
+        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
+        thread.
     overwrite : bool
         Whether to overwrite an existing ``image_store``. Default is False.
     io_engine : {"chunk", "xradio"}, optional
@@ -215,6 +219,10 @@ def point_spread_function_cube_single_field(
     output_image_format : {"zarr", "fits"}, optional
         Format of ``image_store``: a Zarr store, or a directory with one FITS
         file per variable (``io_engine="chunk"`` only). Default ``"zarr"``.
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
+        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
+        kernels' FFTs do not use it.
     compute_backend : str
         Engine used to execute the map/reduce graph. ``"dask"`` (default) builds
         a ``dask.delayed`` graph with
@@ -260,6 +268,26 @@ def point_spread_function_cube_single_field(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
+    gridder : str, optional
+        Registry name of the gridder (a key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
+        ``"anti_alias"`` (the default), convolutional gridding with the
+        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
+        ``least_misfit`` kernel of support 9, oversampling 300 and linear
+        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
+        and the FFTs by the exact direct Fourier transform over the unpadded
+        image, w term included: with the phase
+        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
+        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
+        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
+        the measurement equation of ``simulate_processing_set``. It uses no
+        kernel and no ``fft_padding``. Its cost is proportional to the samples
+        times the image pixels (30 to 40 s per residual update of 451,500
+        samples, four correlations and 160 x 160 pixels on one core), so give
+        it several ``processing_function_threads``; its results do not depend
+        on their number. Its ``VISIBILITY_NORMALIZATION`` and
+        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
+        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
@@ -301,8 +329,14 @@ def point_spread_function_cube_single_field(
 
         Attributes: ``image_size``, ``cell_size`` (radians), ``fft_padding``,
         ``imaging_weights_params``, ``gridding_kernel_params`` (defaults filled
-        in) and ``psf_fitting_method``.
+        in; ``None`` for a gridder that uses no kernel) and
+        ``psf_fitting_method``.
     """
+    from astroviper.utils.data_partitioning import resolve_processing_function_threads
+
+    processing_function_threads = resolve_processing_function_threads(
+        processing_function_threads, compute_backend
+    )
 
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -338,8 +372,8 @@ def point_spread_function_cube_single_field(
     from xradio.measurement_set import open_processing_set
 
     from astroviper.distributed_applications.imaging.image_cube_single_field import (
-        _validate_n_mapping_parallelism,
         calculate_mapping_parallelism_for_cube_imaging,
+        validate_n_mapping_parallelism,
     )
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
@@ -347,7 +381,10 @@ def point_spread_function_cube_single_field(
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         point_spread_function_cube_single_field as point_spread_function_node_task,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.gridding_kernel import (
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         resolve_gridding_kernel_params,
     )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
@@ -376,7 +413,7 @@ def point_spread_function_cube_single_field(
         locals(), input_is_msv2=is_measurement_set_v2(ps_store), allow_msv2=False
     )
     if n_mapping_parallelism is not None:
-        _validate_n_mapping_parallelism(n_mapping_parallelism)
+        validate_n_mapping_parallelism(n_mapping_parallelism)
     # The requested Stokes planes fix the correlations that are loaded and
     # gridded. Checked here, before anything is created.
     correlation_coords = correlations_for_stokes(
@@ -419,59 +456,26 @@ def point_spread_function_cube_single_field(
         + str(len(parallel_coords["frequency"]["data_chunks"]))
     )
 
-    # The point spread function cube is written like the imager's image store:
-    # an empty store with the kept variables' data groups, filled by the node
-    # tasks one frequency chunk each.
-    if image_store is not None:
-        img_xds.attrs.get("data_groups", {}).pop("base", None)
-        for data_group_name, data_group in image_data_groups_for_kept_variables(
-            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES
-        ).items():
-            modify_data_groups_xds(
-                img_xds,
-                data_group_out_name=data_group_name,
-                data_group_out=data_group,
-                description="Created by the point_spread_function_cube_single_field "
-                "driver; populated by its node tasks.",
-            )
-        if output_image_format == "zarr":
-            image_store = write_zarr_image_store(
-                img_xds, image_store, overwrite=overwrite
-            )
-            create_empty_data_variables_on_disk(
-                image_store,
-                POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
-                shape_dict=img_xds.sizes,
-                parallel_coords=parallel_coords,
-                compressor=Blosc(cname="lz4", clevel=5),
-                double_precision=not single_precision_image,
-                data_variable_definitions="imaging",
-            )
-
+    # The input is opened and checked before the output is created, so that
+    # an invalid input leaves no output and an existing one untouched.
     ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
-    if image_store is not None and output_image_format == "fits":
-        from astroviper.utils.chunk_io import create_empty_fits_images
-        from astroviper.utils.io import (
-            imaging_data_variables_and_dims_double_precision,
-            imaging_data_variables_and_dims_single_precision,
-        )
-
-        create_empty_fits_images(
-            image_store,
-            img_xds,
-            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
-            double_precision=not single_precision_image,
-            telescope_name=next(iter(ps_xdt.values()))
-            .dataset.attrs.get("observation_info", {})
-            .get("telescope_name")
-            or "UNKNOWN",
-            overwrite=overwrite,
-            data_variable_definitions=(
-                imaging_data_variables_and_dims_single_precision
-                if single_precision_image
-                else imaging_data_variables_and_dims_double_precision
-            ),
-        )
+    if len(ps_xdt) == 0:
+        raise ValueError("The Processing Set is empty after the requested selection.")
+    first_ms_name, first_ms_xdt = next(iter(ps_xdt.items()))
+    ms_data_group = first_ms_xdt.dataset.attrs["data_groups"][
+        processing_set_data_group_name
+    ]
+    # The roles the node tasks read; the xradio engine's loader also names
+    # the correlated data it leaves out.
+    roles = ("weight", "flag", "uvw")
+    if io_engine == "xradio":
+        roles += ("correlated_data",)
+    for role in roles:
+        if role not in ms_data_group:
+            raise KeyError(
+                f"{first_ms_name}: data group "
+                f"{processing_set_data_group_name!r} lacks {role!r}."
+            )
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         calculate_observation_frequency_boundaries,
     )
@@ -509,6 +513,59 @@ def point_spread_function_cube_single_field(
             if task["data_selection"].get(ms_name) is not None:
                 task["data_selection"][ms_name]["polarization"] = selection
 
+    # The point spread function cube is written like the imager's image store:
+    # an empty store with the kept variables' data groups, filled by the node
+    # tasks one frequency chunk each.
+    if image_store is not None:
+        img_xds.attrs.get("data_groups", {}).pop("base", None)
+        for data_group_name, data_group in image_data_groups_for_kept_variables(
+            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES
+        ).items():
+            modify_data_groups_xds(
+                img_xds,
+                data_group_out_name=data_group_name,
+                data_group_out=data_group,
+                description="Created by the point_spread_function_cube_single_field "
+                "driver; populated by its node tasks.",
+            )
+        if output_image_format == "zarr":
+            image_store = write_zarr_image_store(
+                img_xds, image_store, overwrite=overwrite
+            )
+            create_empty_data_variables_on_disk(
+                image_store,
+                POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
+                shape_dict=img_xds.sizes,
+                parallel_coords=parallel_coords,
+                compressor=Blosc(cname="lz4", clevel=5),
+                double_precision=not single_precision_image,
+                data_variable_definitions="imaging",
+            )
+
+    if image_store is not None and output_image_format == "fits":
+        from astroviper.utils.chunk_io import create_empty_fits_images
+        from astroviper.utils.io import (
+            imaging_data_variables_and_dims_double_precision,
+            imaging_data_variables_and_dims_single_precision,
+        )
+
+        create_empty_fits_images(
+            image_store,
+            img_xds,
+            POINT_SPREAD_FUNCTION_IMAGE_VARIABLES,
+            double_precision=not single_precision_image,
+            telescope_name=next(iter(ps_xdt.values()))
+            .dataset.attrs.get("observation_info", {})
+            .get("telescope_name")
+            or "UNKNOWN",
+            overwrite=overwrite,
+            data_variable_definitions=(
+                imaging_data_variables_and_dims_single_precision
+                if single_precision_image
+                else imaging_data_variables_and_dims_double_precision
+            ),
+        )
+
     input_params = {}
     # frequency_coords is not used by the node tasks (they use
     # task_coords["frequency"]["data"]).
@@ -522,8 +579,10 @@ def point_spread_function_cube_single_field(
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["processing_function_threads"] = processing_function_threads
+    input_params["fft_backend"] = fft_backend
     input_params["psf_fitting_method"] = psf_fitting_method
     input_params["gridding_kernel_params"] = gridding_kernel_params
+    input_params["gridder"] = gridder
     input_params["primary_beam_params"] = primary_beam_params
     # The point spread function and the weight statistics read only the data
     # group's weight, flag and uvw variables: VISIBILITY is never loaded.
@@ -531,9 +590,7 @@ def point_spread_function_cube_single_field(
     input_params["io_engine"] = io_engine
     input_params["kernels"] = kernels
     input_params["output_image_format"] = output_image_format
-    input_params["data_group"] = next(iter(ps_xdt.values())).dataset.attrs[
-        "data_groups"
-    ][processing_set_data_group_name]
+    input_params["data_group"] = ms_data_group
     input_params["input_checked"] = True
 
     viper_graph = map(
@@ -571,8 +628,10 @@ def point_spread_function_cube_single_field(
         "cell_size": [float(cell) for cell in np.asarray(image_params["cell_size"])],
         "fft_padding": float(image_params["fft_padding"]),
         "imaging_weights_params": dict(imaging_weights_params),
-        "gridding_kernel_params": resolve_gridding_kernel_params(
-            gridding_kernel_params
+        "gridding_kernel_params": (
+            resolve_gridding_kernel_params(gridding_kernel_params)
+            if "anti_alias" in GRIDDERS[gridder].gcf_terms
+            else None
         ),
         "psf_fitting_method": psf_fitting_method,
     }

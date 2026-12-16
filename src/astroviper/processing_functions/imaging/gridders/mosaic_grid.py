@@ -172,13 +172,8 @@ def mosaic_grid_numpy_wrap(
 ):
     # print('imaging_weight ', imaging_weight.shape)
 
-    n_chan = imaging_weight.shape[2]
-    if grid_params["chan_mode"] == "cube":
-        n_imag_chan = n_chan
-        chan_map = (np.arange(0, n_chan)).astype(np.int)
-    else:  # continuum
-        n_imag_chan = 1  # Making only one continuum image.
-        chan_map = (np.zeros(n_chan)).astype(np.int)
+    n_imag_chan = grid_params["n_frequency_planes"]
+    chan_map = grid_params["frequency_map"]
 
     n_imag_pol = imaging_weight.shape[3]
     pol_map = (np.arange(0, n_imag_pol)).astype(np.int)
@@ -244,13 +239,8 @@ def mosaic_psf_grid_numpy_wrap(
 ):
     # print('imaging_weight ', imaging_weight.shape)
 
-    n_chan = imaging_weight.shape[2]
-    if grid_params["chan_mode"] == "cube":
-        n_imag_chan = n_chan
-        chan_map = (np.arange(0, n_chan)).astype(np.int)
-    else:  # continuum
-        n_imag_chan = 1  # Making only one continuum image.
-        chan_map = (np.zeros(n_chan)).astype(np.int)
+    n_imag_chan = grid_params["n_frequency_planes"]
+    chan_map = grid_params["frequency_map"]
 
     n_imag_pol = imaging_weight.shape[3]
     pol_map = (np.arange(0, n_imag_pol)).astype(np.int)

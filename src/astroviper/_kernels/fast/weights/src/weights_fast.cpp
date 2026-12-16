@@ -728,11 +728,7 @@ i64 block_length(i64 n) {
 }
 
 int thread_count(int requested, i64 n, bool work_cap) {
-    i64 threads = requested;
-    if (threads <= 0) {
-        const unsigned hardware = std::thread::hardware_concurrency();
-        threads = hardware > 0 ? static_cast<i64>(hardware) : 1;
-    }
+    i64 threads = requested < 1 ? 1 : requested;
     threads = min64(threads, available_cpus());
     if (work_cap) threads = min64(threads, max64(1, n >> 15));
     return static_cast<int>(threads);

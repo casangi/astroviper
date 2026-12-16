@@ -384,7 +384,7 @@ def test_shared_basis_cannot_change_between_stages():
 
 
 def test_later_plane_hessian_failure_precedes_every_clean_update():
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.model_update.model_update import (
         model_update_mtmfs_single_field,
     )
 

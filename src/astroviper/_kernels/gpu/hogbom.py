@@ -2,7 +2,7 @@
 GPU Hogbom model update, selected by ``kernels="hogbom=gpu"``.
 
 ``clean_cube`` and ``clean_cube_many_threads`` take the arguments of the
-reference entries (``deconvolvers/hogbom``) and give their results bit for
+reference entries (``model_update/deconvolvers/hogbom``) and give their results bit for
 bit: the residual and model cubes (in place), the iterations, stop codes,
 flags, ``final_peak``, ``total_flux_cleaned`` and the iteration history. NaNs
 too: an operation returns its NaN operand, quieted, or makes the default NaN,

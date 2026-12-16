@@ -59,10 +59,10 @@ import numpy as np
 # The FITS writers share the transient-I/O (Lustre eviction) retry machinery
 # with the Zarr chunk writers.
 from astroviper.utils.chunk_io.zarr_chunks import (
-    _EIO_RETRY_BACKOFF_SECONDS,
-    _TRANSIENT_IO_ERRNOS,
-    _encode_and_write,
-    _retry_transient_io,
+    EIO_RETRY_BACKOFF_SECONDS,
+    TRANSIENT_IO_ERRNOS,
+    encode_and_write,
+    retry_transient_io,
 )
 
 _FITS_BLOCK = 2880
@@ -94,7 +94,7 @@ _BEAM_CARRYING_VARIABLES = frozenset(
 )
 # With beam_fit_params_sky_restored kept, these carry a restoring beam in their
 # header (cube and continuum restored images).
-_RESTORED_VARIABLES = frozenset(
+RESTORED_VARIABLES = frozenset(
     {
         "sky_restored",
         "sky_restored_primary_beam_corrected",
@@ -124,17 +124,36 @@ def _header_beam(image_variable, beam_variables, restoring_beam):
     ``beam_fit_params_sky_restored`` is kept."""
     return (
         restoring_beam is not None
-        and image_variable in _RESTORED_VARIABLES
+        and image_variable in RESTORED_VARIABLES
         and "beam_fit_params_sky_restored" in beam_variables
     )
 
 
-def _beams_table_variable(image_variable, beam_variables):
-    """The beam-fit-params variable whose rows fill the ``BEAMS`` table of
-    ``image_variable`` (``None`` for a file without one): for the restored
-    image the beams the restore applied (with a restoring beam the file has
-    its header beam instead, :func:`_header_beam`); else the clean beam (PSF
-    fit), else the first other beam-fit-params variable kept."""
+def beams_table_variable(image_variable, beam_variables):
+    """The beam-fit-params variable that fills the ``BEAMS`` table of an image file.
+
+    For the restored image the beams the restore applied (with a restoring
+    beam the file has its header beam instead, :func:`_header_beam`); else the
+    clean beam (PSF fit), else the first other beam-fit-params variable kept.
+
+    Parameters
+    ----------
+    image_variable : str
+        Logical key of the image variable (e.g. ``"sky_residual"``).
+    beam_variables : list of str
+        Logical keys of the kept beam-fit-params variables.
+
+    Returns
+    -------
+    str or None
+        ``None`` for an image variable not in ``_BEAM_CARRYING_VARIABLES`` (such
+        as a mask or a primary beam, whose file has no ``BEAMS`` table).
+        Otherwise, for ``"sky_restored"`` and ``"sky_restored_flat_noise"``,
+        ``"beam_fit_params_sky_restored"`` when it is in ``beam_variables``;
+        else ``"beam_fit_params_point_spread_function"`` when it is in
+        ``beam_variables``, else the first of ``beam_variables`` that is not
+        ``"beam_fit_params_sky_restored"``, else ``None``.
+    """
     if image_variable not in _BEAM_CARRYING_VARIABLES:
         return None
     if (
@@ -472,7 +491,7 @@ def create_empty_fits_images(
       no pixel data is materialised, so creation is metadata-cost only;
     * a ``BEAMS`` binary-table extension of zero beams (and ``CASAMBM = T``)
       on every variable a kept beam-fit-params variable labels
-      (:func:`_beams_table_variable`), whose fixed-size rows the node tasks
+      (:func:`beams_table_variable`), whose fixed-size rows the node tasks
       later overwrite in place and :func:`fill_fits_beams_without_fit`
       completes after the run;
     * with ``beam_fit_params_sky_restored`` kept, ``restoring_beam`` as the
@@ -545,7 +564,7 @@ def create_empty_fits_images(
         bunit, btype = _VARIABLE_FITS_UNITS.get(key, _DEFAULT_FITS_UNITS)
         header_beam = _header_beam(key, beam_variables, restoring_beam)
         has_beams = (
-            not header_beam and _beams_table_variable(key, beam_variables) is not None
+            not header_beam and beams_table_variable(key, beam_variables) is not None
         )
         header = _build_primary_header(
             img_xds,
@@ -617,7 +636,7 @@ def _encode_image_chunk(variable_key, image_store, chan_start, img_xds):
     name = variable_key.upper()
     path = os.path.join(image_store, name + ".fits")
     try:
-        structure = _retry_transient_io(
+        structure = retry_transient_io(
             f"FITS structure of {path}", lambda: _fits_file_structure(path)
         )
     except FileNotFoundError as exc:
@@ -664,8 +683,8 @@ def _pwrite_with_eio_retry(path, offset, blob):
     import toolviper.utils.logger as logger
 
     last_exc = None
-    n_attempts = 1 + len(_EIO_RETRY_BACKOFF_SECONDS)
-    for attempt, delay in enumerate((0.0,) + _EIO_RETRY_BACKOFF_SECONDS):
+    n_attempts = 1 + len(EIO_RETRY_BACKOFF_SECONDS)
+    for attempt, delay in enumerate((0.0,) + EIO_RETRY_BACKOFF_SECONDS):
         if delay:
             time.sleep(delay)
         try:
@@ -676,7 +695,7 @@ def _pwrite_with_eio_retry(path, offset, blob):
                 "in the driver before the FITS chunk writer."
             ) from exc
         except OSError as exc:
-            if exc.errno not in _TRANSIENT_IO_ERRNOS:
+            if exc.errno not in TRANSIENT_IO_ERRNOS:
                 raise
             last_exc = exc
             logger.warning(
@@ -704,7 +723,7 @@ def _pwrite_with_eio_retry(path, offset, blob):
                         f"{attempt + 1} after transient I/O error."
                     )
                 return
-        if failure.errno not in _TRANSIENT_IO_ERRNOS:
+        if failure.errno not in TRANSIENT_IO_ERRNOS:
             raise failure
         last_exc = failure
         logger.warning(
@@ -741,7 +760,7 @@ def write_fits(
 
     Every kept image file that carries a ``BEAMS`` extension gets full table
     rows (values plus their ``CHAN``/``POL`` indices) of the beam-fit-params
-    variable that :func:`_beams_table_variable` assigns to it, the clean beam
+    variable that :func:`beams_table_variable` assigns to it, the clean beam
     (PSF fit) when it is kept, the restored beam for the restored image; the
     rows of planes without a fit are filled after the run
     (:func:`fill_fits_beams_without_fit`). A restoring beam is not written
@@ -781,7 +800,7 @@ def write_fits(
         key, (path, offset, blob, structure) = encoded
         _pwrite_with_eio_retry(path, offset, blob)
         beams = structure["beams"]
-        beam_variable = _beams_table_variable(key, beam_variables)
+        beam_variable = beams_table_variable(key, beam_variables)
         if beams is None or beam_variable is None:
             return
         if beams["row_bytes"] != _BEAMS_ROW_DTYPE.itemsize:
@@ -797,7 +816,7 @@ def write_fits(
             rows[beam_variable],
         )
 
-    _encode_and_write(
+    encode_and_write(
         image_variables,
         lambda dv: (dv, _encode_image_chunk(dv, image_store, chan_start, img_xds)),
         write,
@@ -912,7 +931,7 @@ def _fill_beams_table_without_fit(path):
     planes had no fit, ``None`` for a file without a ``BEAMS`` table."""
     import toolviper.utils.logger as logger
 
-    beams = _retry_transient_io(
+    beams = retry_transient_io(
         f"FITS structure of {path}", lambda: _fits_file_structure(path)
     )["beams"]
     if beams is None:
@@ -926,7 +945,7 @@ def _fill_beams_table_without_fit(path):
                 dtype=_BEAMS_ROW_DTYPE,
             ).copy()
 
-    rows = _retry_transient_io(f"BEAMS rows of {path}", read_rows)
+    rows = retry_transient_io(f"BEAMS rows of {path}", read_rows)
     values = np.stack([rows[name] for name in ("BMAJ", "BMIN", "BPA")], axis=-1)
     fitted = np.isfinite(values).all(axis=1) & (values[:, 0] > 0) & (values[:, 1] > 0)
     without_fit = (~fitted).reshape(-1, beams["n_pol"])

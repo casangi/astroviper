@@ -39,7 +39,7 @@ ext = pytest.importorskip(
 )
 
 from astroviper._kernels.fast import weights as fast  # noqa: E402
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (  # noqa: E402
     _grid_imaging_weights_ext as reference,
 )
 
@@ -199,8 +199,9 @@ def test_teams_blocks_and_bands_are_the_reference(name, build, bands, threads, b
             **case.kwargs,
         )
     assert (path, stats["reason"]) == ("fast", None)
-    if _works(case) and "threads" not in name:
-        assert stats["threads"] == min(threads, _cpus())
+    if _works(case):
+        given = int(case.kwargs["processing_function_threads"])
+        assert stats["threads"] == min(max(given, 1), _cpus())
     assert wc.same_bytes(case.snapshot(), oracle) == []
 
 
@@ -456,7 +457,7 @@ sys.path.insert(0, sys.argv[1])
 from tests.unit.kernels import weights_cases as wc
 from astroviper._kernels.fast import weights as fast
 from astroviper._kernels.fast.weights import _weights_fast_ext as ext
-from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp import (
+from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp import (
     _grid_imaging_weights_ext as reference,
 )
 
@@ -571,7 +572,7 @@ def test_an_unencodable_keyword_is_the_reference(run_python):
         "from tests.unit.kernels import weights_cases as wc\n"
         "from astroviper._kernels.fast import weights as fast\n"
         "from astroviper._kernels.fast.weights import _weights_fast_ext as ext\n"
-        "from astroviper.processing_functions.imaging.imaging_weighting.grid_imaging_weights_cpp "
+        "from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp "
         "import _grid_imaging_weights_ext as reference\n"
         "case = wc.random_case(62, 'grid_imaging_weights')\n"
         "kwargs = case.kwargs | {'\\udcff': 1}\n"

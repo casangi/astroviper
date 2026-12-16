@@ -511,10 +511,10 @@ RESIDUAL_BEAM = "beam_fit_params_sky_residual"
 )
 def test_beams_table_variable(image_variable, beam_variables, expected):
     from astroviper.utils.chunk_io.fits_blocks import (
-        _beams_table_variable,
+        beams_table_variable,
     )
 
-    assert _beams_table_variable(image_variable, beam_variables) == expected
+    assert beams_table_variable(image_variable, beam_variables) == expected
 
 
 # --------------------------------------------------------------------------- #

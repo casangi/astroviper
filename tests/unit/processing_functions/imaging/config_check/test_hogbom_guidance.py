@@ -13,7 +13,7 @@ from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
     check_model_update,
 )
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
+from astroviper.processing_functions.imaging.model_update.model_update import (
     model_update_mtmfs_single_field,
 )
 from tests.utils.continuum_images import make_runaway_taylor_image

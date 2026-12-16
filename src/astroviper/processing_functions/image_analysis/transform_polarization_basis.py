@@ -4,10 +4,10 @@ Transform image data between polarization bases.
 Supports 4-pol (XX,XY,YX,YY or RR,RL,LR,LL ↔ I,Q,U,V) and
 2-pol (XX,YY ↔ I,Q  or  RR,LL ↔ I,V) conversions.
 
-The workhorse is :func:`_select_transform_matrix`, which is the single
+The workhorse is :func:`select_transform_matrix`, which is the single
 source of truth for every supported (input basis, output basis) pair.
-:func:`transform_polarization_basis` and
-:func:`transform_polarization_basis_image_data_variable` both delegate to it
+:func:`transform_polarization_basis` and :func:`get_transformation_matrix`
+both delegate to it
 so that the output polarization labels are never computed in two places.
 """
 
@@ -112,17 +112,17 @@ _CUSTOM_MATRIX_OUTPUT_LABELS: dict[tuple[str, int], list[str]] = {
 }
 
 
-def _select_transform_matrix(
+def select_transform_matrix(
     pol_set: frozenset,
     new_polarization_basis: str,
 ) -> tuple[np.ndarray, list[str], list[str]]:
     """Return the transformation matrix and ordered polarization labels.
 
     This is the single source of truth for every supported conversion.
-    Both :func:`transform_polarization_basis` and
-    :func:`transform_polarization_basis_image_data_variable` call this
-    function so that input/output labels and the matrix are always derived
-    from the same place.
+    :func:`transform_polarization_basis`, :func:`get_transformation_matrix` and
+    :func:`~astroviper.processing_functions.imaging.weight_statistics.stokes_weight_statistics`
+    call this function so that input/output labels and the matrix are always
+    derived from the same place.
 
     Parameters
     ----------
@@ -202,7 +202,7 @@ def transform_polarization_basis(
 ) -> xr.Dataset:
     """Transform the polarization basis of every data variable in an image dataset.
 
-    Output polarization labels are determined by :func:`_select_transform_matrix`
+    Output polarization labels are determined by :func:`select_transform_matrix`
     for all standard conversions.  When a custom *transformation_matrix* is
     supplied the labels are looked up from ``_CUSTOM_MATRIX_OUTPUT_LABELS``
     using *new_polarization_basis* and the matrix output size; if no match is
@@ -256,7 +256,7 @@ def transform_polarization_basis(
             else list(range(n_out))
         )
     else:
-        _, _, new_pol_labels = _select_transform_matrix(
+        _, _, new_pol_labels = select_transform_matrix(
             frozenset(img_xds.polarization.values), new_polarization_basis
         )
 
@@ -397,7 +397,7 @@ def get_transformation_matrix(
             raise ValueError(
                 "new_polarization_basis must be provided when transformation_matrix is None."
             )
-        matrix, in_pol_labels, out_pol_labels = _select_transform_matrix(
+        matrix, in_pol_labels, out_pol_labels = select_transform_matrix(
             frozenset(in_pol_labels), new_polarization_basis
         )
         logger.debug(
@@ -431,7 +431,7 @@ def get_transformation_matrix(
 #         are accepted.
 #     new_polarization_basis : str, optional
 #         Target basis: ``'stokes'``, ``'linear'``, or ``'circular'``.
-#         Drives the automatic matrix selection via :func:`_select_transform_matrix`.
+#         Drives the automatic matrix selection via :func:`select_transform_matrix`.
 #         Ignored when *transformation_matrix* is provided, except as a hint
 #         for the output polarization labels (see *transformation_matrix*).
 #     transformation_matrix : np.ndarray of shape (n_out, n_in), optional

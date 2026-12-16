@@ -4,13 +4,19 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.image_continuum_single_field import (
-    _convert_mvc_cubes_to_taylor_normal_equations,
+from astroviper.processing_functions.imaging.imager_continuum_base import (
     accumulate_continuum_model,
+)
+from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
+    _convert_mvc_cubes_to_taylor_normal_equations,
     finalize_mvc_taylor_normal_equations,
-    form_residual_grid_from_cache,
     make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
+)
+from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+    form_residual_grid_from_cache,
 )
 from tests.utils.continuum_images import make_continuum_image
 
@@ -232,9 +238,8 @@ def test_cached_residual_rejects_incompatible_cache(axis, fault):
         form_residual_grid_from_cache(observed, model)
 
 
-@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
 @pytest.mark.parametrize("fault", ["missing_model", "dimensions", "shape"])
-def test_model_accumulation_rejects_incompatible_state(continuum_mode, fault):
+def test_model_accumulation_rejects_incompatible_state(fault):
     previous = xr.Dataset({"SKY_MODEL": (("taylor_term", "l"), np.ones((2, 2)))})
     increment = previous.copy(deep=True)
     if fault == "missing_model":
@@ -244,7 +249,7 @@ def test_model_accumulation_rejects_incompatible_state(continuum_mode, fault):
     else:
         increment = increment.isel(l=slice(0, 1))
     with pytest.raises(KeyError if fault == "missing_model" else ValueError):
-        accumulate_continuum_model(increment, previous, continuum_mode=continuum_mode)
+        accumulate_continuum_model(increment, previous)
 
 
 @pytest.mark.parametrize(
@@ -292,7 +297,7 @@ def test_restoration_accepts_inclusive_primary_beam_limit():
 
 @pytest.mark.parametrize("deconvolver", ["MTMFS", "unknown", None])
 def test_restoration_rejects_algorithm_before_accessing_products(deconvolver):
-    from astroviper.processing_functions.imaging.image_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imaging_conclude.restore import (
         restore_continuum_image,
     )
 

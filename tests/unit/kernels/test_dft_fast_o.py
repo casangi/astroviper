@@ -110,10 +110,10 @@ import numpy as np
 import pytest
 
 from astroviper._kernels import impl
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as reference_ext,
 )
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     cos_sin_turns as reference_cos_sin_turns,
 )
 from tests.unit.kernels import oracles
@@ -1190,9 +1190,8 @@ CORE_ERROR = (
     r"^turns: .* at index \d+ is outside the core's domain, finite turns with "
     r"\|t\| <= 1/8$"
 )
-GRIDDERS = REPO / "src/astroviper/processing_functions/imaging/gridders"
 REFERENCE_SOURCE = (
-    GRIDDERS / "direct_fourier_transform_cpp/src/direct_fourier_transform.cpp"
+    REPO / "src/astroviper/processing_functions/include/cos_sin_of_turns.hpp"
 )
 CORE_SOURCE = REPO / "src/astroviper/_kernels/fast/dft/src/dft_o_kernels.inc"
 
@@ -2994,7 +2993,7 @@ import json
 import sys
 import numpy as np
 from astroviper._kernels import resolve
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import _direct_fourier_transform_ext as ref
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import _direct_fourier_transform_ext as ref
 
 # the entry that the call sites resolve for this kernels value
 entry = resolve(json.loads(sys.argv[1]), "dft", "dft_predict")

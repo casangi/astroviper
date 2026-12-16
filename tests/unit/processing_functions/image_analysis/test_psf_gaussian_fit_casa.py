@@ -7,8 +7,8 @@ from astroviper.processing_functions.image_analysis.psf_gaussian_fit_cpp import 
     casa_psf_fit_available,
     fit_psf_beam,
 )
-from astroviper.processing_functions.imaging.restore import (
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    elliptical_gaussian_kernel,
 )
 
 ARCSEC = np.pi / (180 * 3600)
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.skipif(
 def test_recovers_synthetic_gaussian(major_pix, minor_pix, pa):
     """A noiseless Gaussian PSF is recovered in the restore-kernel convention."""
     cell = 0.5 * ARCSEC
-    kernel = _elliptical_gaussian_kernel(128, 128, major_pix, minor_pix, pa, np.float64)
+    kernel = elliptical_gaussian_kernel(128, 128, major_pix, minor_pix, pa, np.float64)
     beams = fit_psf_beam(kernel[None, None, None], np.array([-cell, cell]))
     major, minor, fit_pa = beams[0, 0, 0]
     np.testing.assert_allclose(major / cell, major_pix, rtol=5e-3)
@@ -38,8 +38,8 @@ def test_float32_matches_float64_and_threads():
     cell = 2.0 * ARCSEC
     planes = np.stack(
         [
-            _elliptical_gaussian_kernel(96, 96, 8.0, 5.0, 0.3, np.float64),
-            _elliptical_gaussian_kernel(96, 96, 10.0, 6.0, -0.8, np.float64),
+            elliptical_gaussian_kernel(96, 96, 8.0, 5.0, 0.3, np.float64),
+            elliptical_gaussian_kernel(96, 96, 10.0, 6.0, -0.8, np.float64),
         ]
     )[None, :, None]
     double = fit_psf_beam(planes, np.array([-cell, cell]))
@@ -49,6 +49,27 @@ def test_float32_matches_float64_and_threads():
         processing_function_threads=2,
     )
     np.testing.assert_allclose(single, double, rtol=1e-4)
+
+
+def test_threads_give_the_beams_of_one_thread():
+    """2, 3 and 7 threads on 3 planes (fewer, as many as and more threads
+    than planes) fit the beams of one thread, bit for bit."""
+    cell = 2.0 * ARCSEC
+    planes = np.stack(
+        [
+            elliptical_gaussian_kernel(96, 96, 8.0, 5.0, 0.3, np.float64),
+            elliptical_gaussian_kernel(96, 96, 10.0, 6.0, -0.8, np.float64),
+            elliptical_gaussian_kernel(96, 96, 7.0, 6.5, 1.1, np.float64),
+        ]
+    )[None, :, None]
+    one = fit_psf_beam(planes, np.array([-cell, cell]))
+    for threads in (2, 3, 7):
+        np.testing.assert_array_equal(
+            fit_psf_beam(
+                planes, np.array([-cell, cell]), processing_function_threads=threads
+            ),
+            one,
+        )
 
 
 def test_peak_checks():
@@ -82,7 +103,7 @@ def test_pipeline_fitting_method(tmp_path):
         do_sky_coords=False,
     )
     img_xds.attrs["type"] = "image_dataset"
-    psf = _elliptical_gaussian_kernel(128, 128, 9.0, 5.0, 0.6, np.float64)
+    psf = elliptical_gaussian_kernel(128, 128, 9.0, 5.0, 0.6, np.float64)
     img_xds["POINT_SPREAD_FUNCTION"] = xr.DataArray(
         psf[None, None, None], dims=("time", "frequency", "polarization", "l", "m")
     )

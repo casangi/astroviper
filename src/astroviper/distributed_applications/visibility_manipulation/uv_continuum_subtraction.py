@@ -569,13 +569,13 @@ def uv_continuum_subtraction(
         from astroviper.distributed_applications.visibility_manipulation.uv_continuum_subtraction_report import (
             uv_continuum_subtraction_report,
         )
-        from astroviper.utils.report import _report_name, make_report
+        from astroviper.utils.report import make_report, report_name
 
         result["report"] = make_report(
             uv_continuum_subtraction_report,
             result,
             # One report per spectral window of the processing set.
-            report_store=f"{_report_name(ps_store)}_{spectral_window_name}",
+            report_store=f"{report_name(ps_store)}_{spectral_window_name}",
             report=report,
             fit={
                 "spectral_window_name": spectral_window_name,

@@ -2,7 +2,7 @@
 GPU uv <-> lm transforms, selected by ``kernels="fft=gpu"``.
 
 ``ifft_uv_to_lm`` and ``fft_lm_to_uv`` take the arguments of the reference
-functions (``processing_functions/imaging/fft_normalize_anti_alias_gridder.py``)
+functions (``processing_functions/imaging/normalization/fourier_transform.py``)
 and return what they return, transformed on the GPU by CuPy's cuFFT: per plane
 of the last two axes, the inverse transform divided by the plane's pixel count
 and the forward one unscaled, between the reference's shifts:

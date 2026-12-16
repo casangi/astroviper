@@ -16,9 +16,9 @@ import xarray as xr
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging import image_continuum_single_field
-from astroviper.processing_functions.imaging.restore import (
-    _divide_taylor_polynomials,
-    _elliptical_gaussian_kernel,
+from astroviper.processing_functions.imaging.imaging_conclude.restore import (
+    divide_taylor_polynomials,
+    elliptical_gaussian_kernel,
 )
 
 
@@ -175,7 +175,7 @@ def test_natural_scopes_preserve_cleaned_and_restored_images(
 def _circular_clean_beam_convolution(plane, beam_parameters, cell_size):
     """Independently apply the fitted unit-peak beam on the periodic image grid."""
     major, minor, position_angle = np.asarray(beam_parameters, dtype=float)
-    kernel = _elliptical_gaussian_kernel(
+    kernel = elliptical_gaussian_kernel(
         *plane.shape,
         major / cell_size,
         minor / cell_size,
@@ -216,13 +216,13 @@ def _assert_restoration_values(image, primary_beam_limit=0.2):
     primary_beam_taylor = image.PRIMARY_BEAM_TAYLOR
     continuum_mode = primary_beam_taylor.attrs["continuum_mode"]
     if continuum_mode == "mfs":
-        corrected_model_stack = _divide_taylor_polynomials(
+        corrected_model_stack = divide_taylor_polynomials(
             model,
             primary_beam_taylor,
             primary_beam_limit,
             outside_value=0.0,
         )
-        corrected_residual_stack = _divide_taylor_polynomials(
+        corrected_residual_stack = divide_taylor_polynomials(
             residual,
             primary_beam_taylor,
             primary_beam_limit,
@@ -355,10 +355,14 @@ def test_continuum_configuration_cache_and_reduction_regression(
     assert "SKY_RESTORED_FLAT_NOISE" not in reference
     assert result["n_cycles"] == reference_result["n_cycles"] == 2
     # max_iter is per image plane; the reported total sums polarizations.
-    assert 0 < result["controller"].total_iter_done <= 8 * actual.sizes["polarization"]
     assert (
-        result["controller"].total_iter_done
-        == reference_result["controller"].total_iter_done
+        0
+        < result["cycle_control_state"]["total_iter_done"]
+        <= 8 * actual.sizes["polarization"]
+    )
+    assert (
+        result["cycle_control_state"]["total_iter_done"]
+        == reference_result["cycle_control_state"]["total_iter_done"]
     )
     assert actual.sizes["taylor_term"] == 2
     assert actual.sizes["psf_taylor_order"] == 3
@@ -669,7 +673,7 @@ def test_hessian_reuse_matches_fresh_checks_across_cycles(
 ):
     from importlib import import_module
 
-    from astroviper.processing_functions.imaging.deconvolvers import mtmfs
+    from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
 
     checks = import_module(
         "astroviper.processing_functions.imaging.config_check.param_check_model_update"
@@ -762,14 +766,15 @@ def test_automatic_cycles_match_the_resolved_explicit_limit(
     limit = max(
         (
             value
-            for value in automatic["controller"].max_cycles_auto.values()
+            for value in automatic["cycle_control_state"]["max_cycles_auto"].values()
             if value is not None
         ),
         default=1,
     )
     assert isinstance(limit, int) and limit > 0
     assert any(
-        value is not None for value in automatic["controller"].max_cycles_auto.values()
+        value is not None
+        for value in automatic["cycle_control_state"]["max_cycles_auto"].values()
     )
     explicit, explicit_image = _run(
         store,

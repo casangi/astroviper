@@ -110,7 +110,7 @@ from astroviper._kernels.fast.dft_image._dft_image_fast_ext import (
     SMALL_ANGLE,
     XA_MIN_SAMPLES,
 )
-from astroviper.processing_functions.imaging.gridders.direct_fourier_transform_cpp import (
+from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
     _direct_fourier_transform_ext as _reference,
 )
 

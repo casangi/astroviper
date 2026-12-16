@@ -22,6 +22,7 @@ import numpy as np
 import xarray as xr
 
 from astroviper.processing_functions.image_analysis.statistics import DEFAULT_STATISTICS
+from astroviper.utils.param_docs import shares_param_docs
 
 _IMAGE_DIMS = ("time", "frequency", "polarization", "l", "m")
 ImageIndexer = slice | np.ndarray
@@ -553,17 +554,22 @@ def _choose_data_array(
     return image, candidates[0]
 
 
-def _open_metadata(image, data_variable, io_engine):
+@shares_param_docs
+def open_metadata(image, data_variable, io_engine):
     """Open lazy Zarr metadata or normalize an in-memory image.
 
     Parameters
     ----------
     image : str, pathlib.Path, xarray.DataArray, or xarray.Dataset
         On-disk Zarr image or in-memory image object.
-    data_variable : str, optional
-        Explicit image-variable name.
+    data_variable : str or None
+        Explicit image-variable name; ``None`` takes the name of a DataArray
+        (``"IMAGE"`` without one) or the only variable of a Dataset with all five
+        image dimensions.
     io_engine : {"chunk", "xradio"}
-        I/O engine of an on-disk image.
+        I/O engine of an on-disk image, passed to
+        :func:`~astroviper.utils.node_task_io.open_image`; not used for an
+        in-memory ``image``.
 
     Returns
     -------
@@ -918,7 +924,7 @@ def image_statistics(
         finalize_statistics_state,
     )
 
-    metadata, variable = _open_metadata(image, data_variable, io_engine)
+    metadata, variable = open_metadata(image, data_variable, io_engine)
     data = metadata[variable]
     graph_partition = None
     if data_selection:
