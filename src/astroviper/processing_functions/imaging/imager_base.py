@@ -15,9 +15,8 @@ class Imager(metaclass=Interface):
     An interface class (:class:`~astroviper.utils.interface.Interface`): the
     constants declare an imager, and its static methods are called through
     the class. Here the methods raise ``NotImplementedError``. The arguments
-    and the return value of each method follow :attr:`imaging_kind`: those
-    listed are for ``"cube"`` unless the method is for ``"continuum"`` only,
-    and a method whose ``"continuum"`` arguments are others states them.
+    and the return value of each method follow :attr:`imaging_kind` (see
+    Notes).
 
     Attributes
     ----------
@@ -46,6 +45,27 @@ class Imager(metaclass=Interface):
         Whether the model update of a continuum imager uses an approximate
         Hessian, so that the model-update node checks the refreshed residual
         for divergence (except with Asp); ``None`` for a cube.
+
+    Notes
+    -----
+    The imagers form two families, by :attr:`imaging_kind`; within a family
+    each method has one signature and one return structure.
+
+    ``"cube"``
+        Implements :meth:`imaging_setup`, :meth:`residual_update`,
+        :meth:`combine`, :meth:`auto_mask`, :meth:`residual_imaging_dict`,
+        :meth:`model_update` and :meth:`imaging_conclude` with the arguments
+        and return values listed in each;
+        :func:`~astroviper.processing_functions.imaging.imaging_cycle.imaging_cycle`
+        calls them, on frequency planes. The other methods are left to this
+        class.
+    ``"continuum"``
+        The subclasses of
+        :class:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum`.
+        They implement every method, on Taylor terms, with the
+        ``"continuum"`` arguments and return values that each method states
+        (those listed, for a method for ``"continuum"`` only); the caller is
+        named in each method.
     """
 
     name = None

@@ -2447,7 +2447,15 @@ def install_continuum_model(img_xds, model_xds):
 
 
 class ImagerContinuum(Imager):
-    """Base class of the continuum imagers, not registered; its methods follow the contracts of :class:`Imager`."""
+    """Base class of the continuum imagers, not registered; its methods follow the contracts of :class:`Imager`.
+
+    The family of :attr:`imaging_kind` ``"continuum"``: its subclasses share
+    one signature and one return structure per method, the ``"continuum"``
+    ones that each method of :class:`Imager` states. This class implements
+    :meth:`auto_mask`, :meth:`residual_imaging_dict`, :meth:`model_update`,
+    :meth:`accumulate_model` and :meth:`install_model` for all of them;
+    each subclass implements the other methods.
+    """
 
     @staticmethod
     def auto_mask(

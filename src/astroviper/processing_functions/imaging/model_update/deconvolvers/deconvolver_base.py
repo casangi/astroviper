@@ -24,6 +24,31 @@ class Deconvolver(metaclass=Interface):
     imaging_kinds : tuple of str
         The imaging kinds that use the deconvolver: ``"cube"``,
         ``"continuum"`` or both.
+
+    Notes
+    -----
+    The deconvolvers form two families, by :attr:`model_basis`; within a
+    family each method has one signature and one return structure.
+    :meth:`prepare_restoration` has one signature in both and returns a
+    ``xarray.DataArray``.
+
+    ``"pixels"`` (``hogbom``, ``hogbom_many_threads`` and ``asp``)
+        :meth:`deconvolve` takes the NumPy cubes listed there, updates the
+        residual and the model in place and returns a dict of arrays over
+        ``(time, frequency, polarization)``, ``iterations_performed`` and
+        ``stop_code`` among them;
+        :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve`
+        calls it, in continuum imaging on Taylor term zero as one frequency
+        plane. :meth:`prepare_restoration` returns the residual itself.
+    ``"taylor_terms"`` (``mtmfs``)
+        :meth:`deconvolve` takes the continuum image dataset and the names
+        of its variables and data groups, updates the residual Taylor terms
+        and ``SKY_MODEL`` in place and returns ``(imaging_dict,
+        timing_df)``;
+        :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`
+        calls it after recording the checked model products in
+        ``img_xds.attrs["input_validation"]["model_products"]``, which it
+        reads. :meth:`prepare_restoration` returns a new residual.
     """
 
     name = None

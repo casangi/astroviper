@@ -37,6 +37,19 @@ class Gridder(metaclass=Interface):
         The same for :meth:`grid_uv_sampling`. Read-only.
     degrid_role : str or None
         The image data-group role of the model that :meth:`degrid` reads.
+
+    Notes
+    -----
+    The gridders form one family: each method has the signature and the
+    return structure given here in every gridder, and the constants declare
+    what differs. A gridder whose :attr:`degrid_role` is ``"visibility"``
+    (``anti_alias``) accumulates into uv grids and transforms them; one
+    whose :attr:`degrid_role` is ``"sky"`` (``direct_fourier_transform``)
+    accumulates into the images and degrids from them. :meth:`new_grid`
+    returns ``(values, spatial_dims, variable_type)``; :meth:`grid`,
+    :meth:`grid_uv_sampling` and :meth:`degrid` write in place and return
+    ``None``; :meth:`uv_to_image` and :meth:`image_to_uv` return
+    ``img_xds``.
     """
 
     name = None
