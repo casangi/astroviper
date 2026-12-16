@@ -33,6 +33,11 @@ DIMS = ("time", "baseline_id", "frequency", "polarization")
 GUARD = 8192
 SENTINEL = 1234.5
 FUNCTIONS = [add_visibility_grid_single_field, add_uv_sampling_grid_single_field]
+#: The frequency map of the cube, whose image channels are the visibility channels.
+CUBE = {
+    "frequency_map": np.arange(FREQUENCIES.size),
+    "n_frequency_planes": FREQUENCIES.size,
+}
 
 
 def _ms(n_pol):
@@ -95,12 +100,12 @@ def test_a_later_measurement_set_with_other_polarizations_is_refused(
     the memory after them are unchanged."""
     gcf_xds = make_gridding_kernel(None, 1.2)
     img_xds = _image(n_pol)
-    function(_ms(n_pol), gcf_xds, img_xds)
+    function(_ms(n_pol), gcf_xds, img_xds, **CUBE)
     tails = _guard(img_xds)
     before = {name: img_xds[name].values.copy() for name in tails}
 
     with pytest.raises(ValueError, match="polarization axis must match"):
-        function(_ms(later_n_pol), gcf_xds, img_xds)
+        function(_ms(later_n_pol), gcf_xds, img_xds, **CUBE)
 
     for name, tail in tails.items():
         np.testing.assert_array_equal(img_xds[name].values, before[name])
@@ -113,7 +118,7 @@ def test_a_first_measurement_set_with_other_polarizations_than_the_image_is_refu
 ):
     """xarray refuses the new grid when it is added to the image."""
     with pytest.raises(ValueError, match="polarization"):
-        function(_ms(4), make_gridding_kernel(None, 1.2), _image(2))
+        function(_ms(4), make_gridding_kernel(None, 1.2), _image(2), **CUBE)
 
 
 @pytest.mark.parametrize(

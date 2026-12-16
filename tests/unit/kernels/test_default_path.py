@@ -69,6 +69,9 @@ from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_fun
     add_uv_sampling_grid_continuum_single_field,
     add_uv_sampling_grid_single_field,
 )
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
+)
 from astroviper.utils.data_group_tools import modify_data_groups_xds
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,
@@ -205,7 +208,13 @@ def dft_inputs():
         data_group_out={"correlated_data": "VISIBILITY", "uvw": "UVW"},
         description="Prediction samples.",
     )
-    return {"ms_xds": ms_xds, "gcf_xds": None, "img_xds": img_xds, "gridder": DFT}
+    return {
+        "ms_xds": ms_xds,
+        "gcf_xds": None,
+        "img_xds": img_xds,
+        "gridder": DFT,
+        "frequency_map": get_frequency_map(img_xds, ms_xds),
+    }
 
 
 def dft_image_inputs(continuum):
@@ -261,7 +270,8 @@ def dft_image_inputs(continuum):
         if continuum:
             planes = {"n_psf_taylor_terms": 2, "reference_frequency": 1e9}
             return inputs | planes | {"ms_xdt": ms_xds}
-        return inputs | {"ms_xds": ms_xds, "chan_mode": "continuum"}
+        collapse = {"frequency_map": np.zeros(2, np.int64), "n_frequency_planes": 1}
+        return inputs | {"ms_xds": ms_xds} | collapse
 
     return make
 
@@ -375,9 +385,10 @@ def feather_inputs():
     }
 
 
-def gridder_inputs(ms_name):
+def gridder_inputs(ms_name, degrid=False):
     """The inputs of a gridder site: two channels, two polarizations, 16
-    baselines (the degridder's test datasets), the prolate spheroidal kernel."""
+    baselines (the degridder's test datasets), the prolate spheroidal kernel,
+    the cube's frequency map and, unless ``degrid``, its number of planes."""
 
     def make():
         ms_xds, img_xds, _ = build_datasets(n_chan=2)
@@ -385,7 +396,15 @@ def gridder_inputs(ms_name):
         # add_visibility_grid / add_uv_sampling_grid read the "residual" group
         img_xds.attrs["data_groups"]["residual"] = {}
         kernel = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
-        return {ms_name: ms_xds, "gcf_xds": as_gridding_kernel(kernel), "img_xds": img_xds}
+        inputs = {
+            ms_name: ms_xds,
+            "gcf_xds": as_gridding_kernel(kernel),
+            "img_xds": img_xds,
+            "frequency_map": get_frequency_map(img_xds, ms_xds),
+        }
+        if degrid:
+            return inputs
+        return inputs | {"n_frequency_planes": img_xds.sizes["frequency"]}
 
     return make
 
@@ -460,7 +479,7 @@ SITES = {
     ),
     "get_visibility_grid_single_field": (
         get_visibility_grid_single_field,
-        gridder_inputs("ms_xds"),
+        gridder_inputs("ms_xds", degrid=True),
         peak("VISIBILITY_MODEL", "ms_xds"),
     ),
     "grid_imaging_weights": (

@@ -64,6 +64,9 @@ def make_visibility_model_single_field(
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
         get_visibility_grid_single_field,
     )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
+    )
 
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {
@@ -79,10 +82,10 @@ def make_visibility_model_single_field(
             ms_data_group_out_modified=ms_data_group_out_modified,
             image_data_group_in_name=image_data_group_in_name,
             overwrite=True,
-            chan_mode="cube",
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             gridder=gridder,
+            frequency_map=get_frequency_map(img_xds, ms_xdt),
             kernels=kernels,
         )
 

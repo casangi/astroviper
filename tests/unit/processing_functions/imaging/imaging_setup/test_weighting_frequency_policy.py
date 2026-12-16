@@ -103,7 +103,8 @@ def test_mvc_psf_accepts_shifted_frequency_with_cube_gridder():
     ):
         make_point_spread_function_mvc_single_field(ps, image, {"fft_padding": 1.2})
     grid.assert_called_once()
-    assert grid.call_args.kwargs["chan_mode"] == "cube"
+    np.testing.assert_array_equal(grid.call_args.kwargs["frequency_map"], [2, 0])
+    assert grid.call_args.kwargs["n_frequency_planes"] == 3
 
 
 def test_collapsed_global_weight_lookup_maps_channels_without_repeating_grid():

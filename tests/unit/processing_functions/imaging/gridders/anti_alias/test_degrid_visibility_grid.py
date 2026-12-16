@@ -4,7 +4,7 @@ Coverage:
   * Input contracts: frequency-map length and range, grid dimensionality,
     polarization-axis agreement with the measurement set.
   * A direct call with an identity frequency map reproduces
-    ``get_visibility_grid_single_field`` in cube mode.
+    ``get_visibility_grid_single_field`` with the map of ``get_frequency_map``.
   * Output allocation (complex128) and data-group registration.
 """
 
@@ -23,6 +23,9 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     get_visibility_grid_single_field,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
 )
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,
@@ -109,7 +112,12 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
             sky[:, channel] = channel + 1.0
         ms_wrapper = ms_direct.copy(deep=True)
 
-        get_visibility_grid_single_field(ms_wrapper, self.cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_wrapper,
+            self.cgk,
+            img_xds,
+            frequency_map=get_frequency_map(img_xds, ms_wrapper),
+        )
         degrid_visibility_grid_single_field(
             ms_direct,
             self.cgk,

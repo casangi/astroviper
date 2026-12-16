@@ -3,7 +3,7 @@
 Coverage:
   * Smoke: uniform UV model produces constant visibilities.
   * Output allocation and data-group registration on first call.
-  * Channel-mode `cube` vs `continuum`.
+  * The cube's frequency map vs an all-zero map.
   * NaN UVW samples and out-of-bounds samples are skipped.
   * `overwrite=False` guards against accidental overwrites on a second call.
   * Agreement with a direct call to the pure-Python reference degridder.
@@ -17,6 +17,9 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     get_visibility_grid_single_field,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
 )
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,
@@ -52,7 +55,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         out = ms_xds["VISIBILITY_MODEL"].values
         # The degridder allocates the model visibilities in double precision
@@ -68,7 +73,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         out = ms_xds["VISIBILITY_MODEL"].values
         self.assertTrue(np.all(out == 0.0))
@@ -93,8 +100,18 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
         cgk = as_gridding_kernel(
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
-        get_visibility_grid_single_field(contiguous_ms, cgk, contiguous_img)
-        get_visibility_grid_single_field(strided_ms, cgk, strided_img)
+        get_visibility_grid_single_field(
+            contiguous_ms,
+            cgk,
+            contiguous_img,
+            frequency_map=get_frequency_map(contiguous_img, contiguous_ms),
+        )
+        get_visibility_grid_single_field(
+            strided_ms,
+            cgk,
+            strided_img,
+            frequency_map=get_frequency_map(strided_img, strided_ms),
+        )
 
         np.testing.assert_array_equal(
             strided_ms["VISIBILITY_MODEL"].values,
@@ -112,7 +129,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
         )
 
         self.assertNotIn("VISIBILITY_MODEL", ms_xds)
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         self.assertIn("VISIBILITY_MODEL", ms_xds)
         self.assertEqual(
@@ -132,7 +151,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         self.assertIn("model", ms_xds.attrs["data_groups"])
         model_group = ms_xds.attrs["data_groups"]["model"]
@@ -152,9 +173,17 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
         with self.assertRaises(AssertionError):
-            get_visibility_grid_single_field(ms_xds, cgk, img_xds, overwrite=False)
+            get_visibility_grid_single_field(
+                ms_xds,
+                cgk,
+                img_xds,
+                overwrite=False,
+                frequency_map=get_frequency_map(img_xds, ms_xds),
+            )
 
     # ------------------------------------------------------------------
     # Skip behaviour
@@ -169,7 +198,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         out = ms_xds["VISIBILITY_MODEL"].values
         # Skipped baseline retains the zero initial value.
@@ -189,7 +220,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds)
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         out = ms_xds["VISIBILITY_MODEL"].values
         self.assertTrue(np.all(out == 0.0))
@@ -197,8 +230,8 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
     # ------------------------------------------------------------------
     # Channel modes
     # ------------------------------------------------------------------
-    def test_continuum_mode_uses_single_image_channel(self):
-        """In continuum mode every visibility channel samples image chan 0."""
+    def test_all_zero_map_uses_single_image_channel(self):
+        """With an all-zero map every visibility channel samples image chan 0."""
         n_chan = 3
         ms_xds, img_xds, n_uv = _build_datasets(n_chan=n_chan, sky_value=0.0 + 0.0j)
         # Only image channel 0 has a non-zero model; others are zero.
@@ -208,14 +241,16 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds, chan_mode="continuum")
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=np.zeros(n_chan, np.int64)
+        )
 
         out = ms_xds["VISIBILITY_MODEL"].values
         # All vis channels read from image chan 0 => all equal 5.0.
         np.testing.assert_allclose(out, np.full_like(out, 5.0 + 0.0j), atol=1e-12)
 
-    def test_cube_mode_maps_chan_to_chan(self):
-        """Cube mode maps vis chan i to image chan i."""
+    def test_cube_map_maps_chan_to_chan(self):
+        """The cube's map sends vis chan i to image chan i."""
         n_chan = 3
         ms_xds, img_xds, _ = _build_datasets(n_chan=n_chan, sky_value=0.0 + 0.0j)
         # Give each image channel a distinct value.
@@ -227,7 +262,9 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
             create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
         )
 
-        get_visibility_grid_single_field(ms_xds, cgk, img_xds, chan_mode="cube")
+        get_visibility_grid_single_field(
+            ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
+        )
 
         out = ms_xds["VISIBILITY_MODEL"].values
         # For each vis channel the output must match that image channel.
@@ -255,7 +292,12 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
         )
 
         # --- Wrapper call ---
-        get_visibility_grid_single_field(ms_xds, as_gridding_kernel(cgk), img_xds)
+        get_visibility_grid_single_field(
+            ms_xds,
+            as_gridding_kernel(cgk),
+            img_xds,
+            frequency_map=get_frequency_map(img_xds, ms_xds),
+        )
         wrapper_out = ms_xds["VISIBILITY_MODEL"].values.copy()
 
         # --- Direct reference call with the same inputs ---

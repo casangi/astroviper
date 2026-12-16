@@ -423,6 +423,42 @@ def get_frequency_boundaries(img_xds, ms_xds):
     return ms_xds.frequency.attrs.get("image_frequency_boundaries")
 
 
+def get_frequency_map(img_xds, ms_xds):
+    """Map every channel of a measurement set onto its image plane.
+
+    Each channel goes to the image channel nearest in frequency
+    (:func:`map_visibility_frequencies_to_image`), with the
+    ``full_image_frequencies`` attribute of ``img_xds.frequency`` and the
+    intervals of :func:`get_frequency_boundaries`.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image with task-local frequencies and optional common intervals.
+    ms_xds : xarray.Dataset or xarray.DataTree
+        Observation whose ``frequency`` coordinate is mapped, carrying its own
+        intervals on that coordinate when the image has none.
+
+    Returns
+    -------
+    numpy.ndarray
+        Integer (``int64``) index in ``img_xds.frequency`` of every channel of
+        ``ms_xds``.
+
+    Raises
+    ------
+    ValueError
+        From :func:`map_visibility_frequencies_to_image`, if a channel lies
+        outside the accepted image-channel intervals.
+    """
+    return map_visibility_frequencies_to_image(
+        ms_xds.frequency.values,
+        img_xds.frequency.values,
+        full_image_frequencies=img_xds.frequency.attrs.get("full_image_frequencies"),
+        frequency_boundaries=get_frequency_boundaries(img_xds, ms_xds),
+    )
+
+
 def without_frequency_mapping_metadata(img_xds):
     """Remove execution-only frequency metadata from a finished image.
 

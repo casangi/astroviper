@@ -138,6 +138,9 @@ def make_undeconvolved_image_single_field(
         add_visibility_grid_single_field,
     )
     from astroviper.processing_functions.imaging.utils import drop_auto_correlations
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
+    )
 
     if complex_dtype is None:
         complex_dtype = np.complex128
@@ -168,7 +171,6 @@ def make_undeconvolved_image_single_field(
             image_data_group_out_name=image_data_group_out_name,
             image_data_group_out_modified=dict(GRIDDERS[gridder].grid_roles),
             overwrite=True,
-            chan_mode="cube",
             fft_padding=(
                 image_params["fft_padding"]
                 if "anti_alias" in GRIDDERS[gridder].gcf_terms
@@ -177,6 +179,8 @@ def make_undeconvolved_image_single_field(
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             gridder=gridder,
+            frequency_map=get_frequency_map(img_xds, ms_xdt),
+            n_frequency_planes=img_xds.sizes["frequency"],
             kernels=kernels,
         )
         T_vis_grid = T_vis_grid + time.time() - T_start_vis

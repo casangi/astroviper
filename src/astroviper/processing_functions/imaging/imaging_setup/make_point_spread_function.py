@@ -47,8 +47,10 @@ def add_uv_sampling_grid_mosaic(
     image_data_group_out_name: str = "mosaic",
     image_data_group_out_modified: dict | None = None,
     overwrite: bool = True,
-    chan_mode: str = "cube",
     fft_padding: float = 1.2,
+    *,
+    frequency_map: np.ndarray,
+    n_frequency_planes: int,
 ):
     """Accumulate the UV-sampling grid for a mosaic observation into an image dataset.
 
@@ -95,14 +97,16 @@ def add_uv_sampling_grid_mosaic(
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
         is typically called in a loop that accumulates into the same arrays.
-    chan_mode : str, default ``"cube"``
-        Channel mapping mode.  ``"cube"`` maps each input channel to its own
-        image channel; ``"continuum"`` collapses all input channels onto a
-        single image channel.
     fft_padding : float, default ``1.2``
         Padding factor applied to the image size when computing the UV-grid
         dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
         Values greater than ``1.0`` reduce aliasing from the FFT.
+    frequency_map : numpy.ndarray
+        Integer image channel of every channel: ``numpy.arange`` of the
+        channels gives each its own image channel, all zeros (with
+        ``n_frequency_planes`` 1) collapses them onto one image channel.
+    n_frequency_planes : int
+        Number of image channels of the arrays created on the first call.
 
     Returns
     -------
@@ -139,15 +143,6 @@ def add_uv_sampling_grid_mosaic(
     )
 
     weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]].values
-    n_chan = weight_imaging.shape[2]
-
-    if chan_mode == "cube":
-        n_imag_chan = n_chan
-        chan_map = (np.arange(0, n_chan)).astype(int)
-    else:  # continuum
-        n_imag_chan = 1  # Single continuum image collapsed across all channels.
-        chan_map = (np.zeros(n_chan)).astype(int)
-
     n_imag_pol = weight_imaging.shape[3]
     pol_map = (np.arange(0, n_imag_pol)).astype(int)
 
@@ -162,11 +157,13 @@ def add_uv_sampling_grid_mosaic(
     # Initialise output arrays on the first call; subsequent calls accumulate.
     if image_data_group_out["uv_sampling"] not in img_xds:
         img_xds[image_data_group_out["uv_sampling"]] = xr.DataArray(
-            np.zeros((n_imag_chan, n_imag_pol, n_uv[0], n_uv[1]), dtype=np.complex128),
+            np.zeros(
+                (n_frequency_planes, n_imag_pol, n_uv[0], n_uv[1]), dtype=np.complex128
+            ),
             dims=["frequency", "polarization", "u", "v"],
         )
         img_xds[image_data_group_out["uv_sampling_normalization"]] = xr.DataArray(
-            np.zeros((n_imag_chan, n_imag_pol), dtype=np.double),
+            np.zeros((n_frequency_planes, n_imag_pol), dtype=np.double),
             dims=["frequency", "polarization"],
         )
 
@@ -196,7 +193,7 @@ def add_uv_sampling_grid_mosaic(
         vis_data,
         uvw,
         freq_chan,
-        chan_map,
+        frequency_map,
         pol_map,
         cf_baseline_map,
         cf_chan_map,
@@ -227,12 +224,13 @@ def add_uv_sampling_grid_single_field(
     image_data_group_out_name: str = "residual",
     image_data_group_out_modified: dict | None = None,
     overwrite: bool = True,
-    chan_mode: str = "cube",
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     complex_dtype=None,
     gridder: str = "anti_alias",
     *,
+    frequency_map: np.ndarray,
+    n_frequency_planes: int,
     kernels: str | dict | None = None,
 ):
     """Accumulate the UV-sampling grid for a single-field observation into an image dataset.
@@ -284,12 +282,6 @@ def add_uv_sampling_grid_single_field(
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
         is typically called in a loop that accumulates into the same arrays.
-    chan_mode : str, default ``"cube"``
-        Channel mapping mode.  ``"cube"`` maps each input channel to the image
-        channel nearest in frequency (see
-        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`);
-        ``"continuum"`` collapses all input channels onto a single image
-        channel.
     fft_padding : float, default ``1.2``
         Padding factor applied to the image size when computing the UV-grid
         dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
@@ -305,6 +297,14 @@ def add_uv_sampling_grid_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
         ``gcf_xds`` nor ``fft_padding``.
+    frequency_map : numpy.ndarray
+        Integer image channel of every channel of ``ms_xdt``: for a cube the
+        map of
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`;
+        all zeros (with ``n_frequency_planes`` 1) collapses the channels onto
+        one image channel.
+    n_frequency_planes : int
+        Number of image channels of the arrays created on the first call.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -319,7 +319,8 @@ def add_uv_sampling_grid_single_field(
     ------
     ValueError
         If the image and the measurement set have different numbers of
-        polarizations.
+        polarizations, or if ``frequency_map`` does not give every channel
+        of ``ms_xdt`` an image channel of the grid.
     RuntimeError
         With ``gridder="direct_fourier_transform"``, from the kernel, if an
         image pixel lies beyond ``l**2 + m**2 < 1``.
@@ -341,7 +342,8 @@ def add_uv_sampling_grid_single_field(
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
-        chan_mode=chan_mode,
+        frequency_map=frequency_map,
+        n_frequency_planes=n_frequency_planes,
         fft_padding=fft_padding,
         processing_function_threads=processing_function_threads,
         complex_dtype=complex_dtype,
@@ -565,6 +567,9 @@ def make_point_spread_function_single_field(
         make_gridding_kernel,
     )
     from astroviper.processing_functions.imaging.utils import drop_auto_correlations
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
+    )
 
     if complex_dtype is None:
         complex_dtype = np.complex128
@@ -611,11 +616,12 @@ def make_point_spread_function_single_field(
                 GRIDDERS[gridder].grid_uv_sampling_roles
             ),
             overwrite=True,
-            chan_mode="cube",
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             gridder=gridder,
+            frequency_map=get_frequency_map(img_xds, ms_xdt),
+            n_frequency_planes=img_xds.sizes["frequency"],
             kernels=kernels,
         )  # Will become the PSF.
         T_uv_sampling_grid += time.time() - T_start_uv
@@ -1406,20 +1412,12 @@ def make_point_spread_function_mvc_single_field(
     )
     from astroviper.processing_functions.imaging.utils import drop_auto_correlations
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_boundaries,
-        map_visibility_frequencies_to_image,
+        get_frequency_map,
     )
 
     # Validate the shared cube nearest-channel policy before gridding.
     for ms_xdt in ps_xdt.values():
-        map_visibility_frequencies_to_image(
-            ms_xdt.frequency.values,
-            img_xds.frequency.values,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
-        )
+        get_frequency_map(img_xds, ms_xdt)
 
     if complex_dtype is None:
         complex_dtype = np.complex128
@@ -1446,10 +1444,11 @@ def make_point_spread_function_mvc_single_field(
             image_data_group_out_name=image_data_group_out_name,
             image_data_group_out_modified=dict(GridderAntiAlias.grid_uv_sampling_roles),
             overwrite=True,
-            chan_mode="cube",
             fft_padding=image_params["fft_padding"],
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
+            frequency_map=get_frequency_map(img_xds, ms_xdt),
+            n_frequency_planes=img_xds.sizes["frequency"],
             kernels=kernels,
         )
         T_uv_sampling_grid += time.time() - start

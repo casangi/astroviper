@@ -87,6 +87,7 @@ def sky_image_visibilities(
         transform_polarization_basis,
     )
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
         map_visibility_frequencies_to_image,
     )
     from astroviper.processing_functions.simulation.sky_components import (
@@ -185,9 +186,9 @@ def sky_image_visibilities(
             ms_data_group_in_name="base",
             ms_data_group_out_name="model",
             image_data_group_in_name="model",
-            chan_mode="cube",
             processing_function_threads=processing_function_threads,
             gridder="direct_fourier_transform",
+            frequency_map=get_frequency_map(img_xds, ms_xds),
             kernels=kernels,
         )
     else:
@@ -229,10 +230,10 @@ def sky_image_visibilities(
             ms_data_group_out_name="model",
             ms_data_group_out_modified={"correlated_data": "VISIBILITY_MODEL"},
             image_data_group_in_name="model",
-            chan_mode="cube",
             fft_padding=fft_padding,
             processing_function_threads=processing_function_threads,
             gridder="anti_alias",
+            frequency_map=get_frequency_map(img_xds, ms_xds),
             kernels=kernels,
         )
     return np.asarray(ms_xds["VISIBILITY_MODEL"].values, dtype=np.complex128)

@@ -20,8 +20,10 @@ def add_visibility_grid_mosaic(
     image_data_group_out_name: str = "mosaic",
     image_data_group_out_modified: dict | None = None,
     overwrite: bool = True,
-    chan_mode: str = "cube",
     fft_padding: float = 1.2,
+    *,
+    frequency_map: np.ndarray,
+    n_frequency_planes: int,
 ):
     """Grid correlated visibilities for a mosaic observation into an image dataset.
 
@@ -74,14 +76,16 @@ def add_visibility_grid_mosaic(
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
         is typically called in a loop that accumulates into the same arrays.
-    chan_mode : str, default ``"cube"``
-        Channel mapping mode.  ``"cube"`` maps each input channel to its own
-        image channel; ``"continuum"`` collapses all input channels onto a
-        single image channel.
     fft_padding : float, default ``1.2``
         Padding factor applied to the image size when computing the UV-grid
         dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
         Values greater than ``1.0`` reduce aliasing from the FFT.
+    frequency_map : numpy.ndarray
+        Integer image channel of every channel: ``numpy.arange`` of the
+        channels gives each its own image channel, all zeros (with
+        ``n_frequency_planes`` 1) collapses them onto one image channel.
+    n_frequency_planes : int
+        Number of image channels of the arrays created on the first call.
 
     Returns
     -------
@@ -114,15 +118,6 @@ def add_visibility_grid_mosaic(
         overwrite=overwrite,
     )
 
-    n_chan = img_xds.sizes["frequency"]
-
-    if chan_mode == "cube":
-        n_imag_chan = n_chan
-        chan_map = (np.arange(0, n_chan)).astype(int)
-    else:  # continuum
-        n_imag_chan = 1  # Single continuum image collapsed across all channels.
-        chan_map = (np.zeros(n_chan)).astype(int)
-
     n_imag_pol = img_xds.sizes["polarization"]
     pol_map = (np.arange(0, n_imag_pol)).astype(int)
 
@@ -137,11 +132,13 @@ def add_visibility_grid_mosaic(
     # Initialise output arrays on the first call; subsequent calls accumulate.
     if image_data_group_out["visibility"] not in img_xds:
         img_xds[image_data_group_out["visibility"]] = xr.DataArray(
-            np.zeros((n_imag_chan, n_imag_pol, n_uv[0], n_uv[1]), dtype=np.complex128),
+            np.zeros(
+                (n_frequency_planes, n_imag_pol, n_uv[0], n_uv[1]), dtype=np.complex128
+            ),
             dims=["frequency", "polarization", "u", "v"],
         )
         img_xds[image_data_group_out["visibility_normalization"]] = xr.DataArray(
-            np.zeros((n_imag_chan, n_imag_pol), dtype=np.double),
+            np.zeros((n_frequency_planes, n_imag_pol), dtype=np.double),
             dims=["frequency", "polarization"],
         )
 
@@ -169,7 +166,7 @@ def add_visibility_grid_mosaic(
         vis_data,
         uvw,
         freq_chan,
-        chan_map,
+        frequency_map,
         pol_map,
         cf_baseline_map,
         cf_chan_map,
@@ -200,12 +197,13 @@ def add_visibility_grid_single_field(
     image_data_group_out_name: str = "residual",
     image_data_group_out_modified: dict | None = None,
     overwrite: bool = True,
-    chan_mode: str = "cube",
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     complex_dtype=None,
     gridder: str = "anti_alias",
     *,
+    frequency_map: np.ndarray,
+    n_frequency_planes: int,
     kernels: str | dict | None = None,
 ):
     """Grid correlated visibilities for a single-field observation into an image dataset.
@@ -264,12 +262,6 @@ def add_visibility_grid_single_field(
         If ``True``, an existing output data group or output data variables
         are silently overwritten.  Defaults to ``True`` because this function
         is typically called in a loop that accumulates into the same arrays.
-    chan_mode : str, default ``"cube"``
-        Channel mapping mode.  ``"cube"`` maps each input channel to the image
-        channel nearest in frequency (see
-        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`);
-        ``"continuum"`` collapses all input channels onto a single image
-        channel.
     fft_padding : float, default ``1.2``
         Padding factor applied to the image size when computing the UV-grid
         dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
@@ -285,6 +277,14 @@ def add_visibility_grid_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
         ``gcf_xds`` nor ``fft_padding``.
+    frequency_map : numpy.ndarray
+        Integer image channel of every channel of ``ms_xds``: for a cube the
+        map of
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`;
+        all zeros (with ``n_frequency_planes`` 1) collapses the channels onto
+        one image channel.
+    n_frequency_planes : int
+        Number of image channels of the arrays created on the first call.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -299,7 +299,8 @@ def add_visibility_grid_single_field(
     ------
     ValueError
         If the image and the measurement set have different numbers of
-        polarizations.
+        polarizations, or if ``frequency_map`` does not give every channel
+        of ``ms_xds`` an image channel of the grid.
     RuntimeError
         With ``gridder="direct_fourier_transform"``, from the kernel, if an
         image pixel lies beyond ``l**2 + m**2 < 1``.
@@ -319,7 +320,8 @@ def add_visibility_grid_single_field(
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
-        chan_mode=chan_mode,
+        frequency_map=frequency_map,
+        n_frequency_planes=n_frequency_planes,
         fft_padding=fft_padding,
         processing_function_threads=processing_function_threads,
         complex_dtype=complex_dtype,
@@ -341,7 +343,8 @@ def add_grid_single_field(
     image_data_group_out_name,
     image_data_group_out_modified,
     overwrite,
-    chan_mode,
+    frequency_map,
+    n_frequency_planes,
     fft_padding,
     processing_function_threads,
     complex_dtype,
@@ -349,7 +352,6 @@ def add_grid_single_field(
     uv_sampling,
     description,
     coords=None,
-    n_frequency_planes=None,
     kernels: str | dict | None = None,
 ):
     """Grid the visibilities, or the weights, of one measurement set into ``img_xds``.
@@ -364,8 +366,8 @@ def add_grid_single_field(
     ms_xds : xarray.Dataset
         Measurement set, not modified. Its data group ``ms_data_group_in_name``
         provides the ``weight_imaging`` and ``uvw`` roles, and
-        ``correlated_data`` when the visibilities are gridded; its ``frequency``
-        coordinate is read in every ``chan_mode``.
+        ``correlated_data`` when the visibilities are gridded, and its
+        ``frequency`` coordinate.
     gcf_xds : xarray.Dataset
         The ``gcf_xds`` of the gridding kernel, from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
@@ -394,12 +396,14 @@ def add_grid_single_field(
     overwrite : bool
         ``False`` refuses output data variables that ``img_xds`` already holds
         (:func:`~astroviper.utils.data_group_tools.create_data_groups_in_and_out`).
-    chan_mode : str
-        ``"cube"`` maps each input channel to the image channel nearest in
-        frequency (see
-        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`);
-        any other value, such as ``"continuum"``, collapses all input channels
-        onto a single image channel.
+    frequency_map : numpy.ndarray
+        Integer frequency plane of the grid of every channel of ``ms_xds``:
+        for a cube the map of
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`;
+        all zeros (with ``n_frequency_planes`` 1) collapses the channels onto
+        one plane.
+    n_frequency_planes : int
+        Number of frequency planes of the arrays created on the first call.
     fft_padding : float
         Padding factor of the uv grid, handed to the gridder's ``new_grid``
         and its ``grid`` or ``grid_uv_sampling``.
@@ -437,9 +441,6 @@ def add_grid_single_field(
     coords : dict, optional
         Coordinates of the created grid, of which the normalization takes
         ``time``, ``frequency`` and ``polarization``; none by default.
-    n_frequency_planes : int, optional
-        Number of frequency planes of the created arrays in cube mode;
-        ``img_xds.sizes["frequency"]`` by default.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -469,6 +470,12 @@ def add_grid_single_field(
     Returns
     -------
     None
+
+    Raises
+    ------
+    ValueError
+        If ``frequency_map`` does not give every channel of ``ms_xds`` a
+        frequency plane of the grid.
     """
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
@@ -499,29 +506,6 @@ def add_grid_single_field(
     weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]].values
     n_chan = weight_imaging.shape[2]
 
-    if chan_mode == "cube":
-        from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-            get_frequency_boundaries,
-            map_visibility_frequencies_to_image,
-        )
-
-        n_imag_chan = (
-            img_xds.sizes["frequency"]
-            if n_frequency_planes is None
-            else n_frequency_planes
-        )
-        frequency_map = map_visibility_frequencies_to_image(
-            ms_xds.frequency.values,
-            img_xds.frequency.values,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xds),
-        )
-    else:  # continuum
-        n_imag_chan = 1  # Single continuum image collapsed across all channels.
-        frequency_map = (np.zeros(n_chan)).astype(int)
-
     # Time Map #Currently not implemented.
     n_imag_time = 1
 
@@ -536,7 +520,7 @@ def add_grid_single_field(
     if image_data_group_out[grid_role] not in img_xds:
         grid_values, grid_dims, grid_type = GRIDDERS[gridder].new_grid(
             img_xds,
-            (n_imag_time, n_imag_chan, n_imag_pol),
+            (n_imag_time, n_frequency_planes, n_imag_pol),
             uv_sampling=uv_sampling,
             fft_padding=fft_padding,
             complex_dtype=complex_dtype,
@@ -549,7 +533,7 @@ def add_grid_single_field(
         if grid_type is not None:
             img_xds[image_data_group_out[grid_role]].attrs["type"] = grid_type
         img_xds[image_data_group_out[normalization_role]] = xr.DataArray(
-            np.zeros((n_imag_time, n_imag_chan, n_imag_pol), dtype=np.double),
+            np.zeros((n_imag_time, n_frequency_planes, n_imag_pol), dtype=np.double),
             dims=["time", "frequency", "polarization"],
             coords=(
                 None
@@ -567,6 +551,14 @@ def add_grid_single_field(
 
     grid = img_xds[image_data_group_out[grid_role]].values
     normalization = img_xds[image_data_group_out[normalization_role]].values
+
+    # The C++ gridders do not bounds-check the frequency map.
+    planes = np.asarray(frequency_map)
+    if planes.shape != (n_chan,) or np.any((planes < 0) | (planes >= grid.shape[1])):
+        raise ValueError(
+            f"frequency_map must give each of the {n_chan} visibility channels "
+            f"a frequency plane of the grid (0 to {grid.shape[1] - 1})."
+        )
 
     grid_method = (
         GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
@@ -968,11 +960,11 @@ def get_visibility_grid_single_field(
     ms_data_group_out_modified: dict | None = None,
     image_data_group_in_name: str = "model",
     overwrite: bool = True,
-    chan_mode: str = "cube",
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
     gridder: str = "anti_alias",
     *,
+    frequency_map: np.ndarray,
     kernels: str | dict | None = None,
 ):
     """Degrid a UV-domain model onto measurement-set visibility coordinates.
@@ -1034,11 +1026,6 @@ def get_visibility_grid_single_field(
         If ``True``, an existing output data group or output data variable is
         silently overwritten.  Defaults to ``True`` because this function is
         typically called once per imaging cycle.
-    chan_mode : str, default ``"cube"``
-        Channel mapping mode.  ``"cube"`` maps each visibility channel to the
-        image channel nearest in frequency (see
-        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`);
-        ``"continuum"`` sources every visibility channel from image channel 0.
     fft_padding : float, default ``1.2``
         Padding factor applied to the image size when computing the UV-grid
         dimensions.
@@ -1050,6 +1037,11 @@ def get_visibility_grid_single_field(
         :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
         ``"anti_alias"`` or ``"direct_fourier_transform"``, which uses neither
         ``gcf_xds`` nor ``fft_padding``.
+    frequency_map : numpy.ndarray
+        Integer image channel of the model of every channel of ``ms_xds``:
+        for a cube the map of
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`;
+        all zeros samples image channel 0 for every channel.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -1063,9 +1055,13 @@ def get_visibility_grid_single_field(
     Raises
     ------
     ValueError
-        If, in ``"cube"`` mode, a visibility channel lies more than half an
-        image channel width from every image channel, or if the grid's
-        polarization axis does not match ``ms_xds``.
+        If the grid's polarization axis does not match ``ms_xds``, or, with
+        ``gridder="anti_alias"``, if ``frequency_map`` does not give every
+        channel of ``ms_xds`` an image channel of the model.
+    RuntimeError
+        With ``gridder="direct_fourier_transform"``, from the kernel, if
+        ``frequency_map`` does not give every channel of ``ms_xds`` an image
+        channel of the model.
 
     Notes
     -----
@@ -1102,24 +1098,6 @@ def get_visibility_grid_single_field(
     if GRIDDERS[gridder].degrid_role == "sky":
         # A model image may be stored in any dimension order.
         model = model.transpose("time", "frequency", "polarization", "l", "m")
-
-    n_chan = ms_xds.sizes["frequency"]
-    if chan_mode == "cube":
-        from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-            get_frequency_boundaries,
-            map_visibility_frequencies_to_image,
-        )
-
-        frequency_map = map_visibility_frequencies_to_image(
-            ms_xds.frequency.values,
-            img_xds.frequency.values,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xds),
-        )
-    else:  # continuum
-        frequency_map = (np.zeros(n_chan)).astype(int)
 
     GRIDDERS[gridder].degrid(
         ms_xds,

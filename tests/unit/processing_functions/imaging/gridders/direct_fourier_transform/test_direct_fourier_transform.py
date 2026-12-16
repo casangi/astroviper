@@ -570,7 +570,10 @@ def test_dft_rejects_original_parameters_before_accessing_data(name, count, freq
 @pytest.mark.parametrize(
     "function, args",
     [
-        (add_visibility_grid_single_field, {"chan_mode": "continuum"}),
+        (
+            add_visibility_grid_single_field,
+            {"frequency_map": np.zeros(1, np.int64), "n_frequency_planes": 1},
+        ),
         (
             add_visibility_grid_continuum_single_field,
             {"n_taylor_terms": 1, "reference_frequency": 1e9},
