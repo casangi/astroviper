@@ -13,7 +13,10 @@ import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_n
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
     _create_mfs_visibility_grid_cache_store,
 )
-from astroviper.processing_functions.imaging import imager_continuum_single_field
+from astroviper.processing_functions.imaging import (
+    imager_continuum_base,
+    imager_continuum_single_field,
+)
 from astroviper.processing_functions.imaging.imaging_conclude import restore
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
@@ -546,7 +549,7 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
         return img_xds, None
 
     monkeypatch.setattr(
-        imager_continuum_single_field,
+        imager_continuum_base,
         "point_spread_function_gaussian_fit_continuum",
         fit,
     )
@@ -665,7 +668,7 @@ def auto_mask_call(monkeypatch):
         return {"planes_stopped": np.zeros((1, 1, 2), dtype=bool)}
 
     monkeypatch.setattr(
-        imager_continuum_single_field, "make_auto_mask_continuum", fake_auto_mask
+        imager_continuum_base, "make_auto_mask_continuum", fake_auto_mask
     )
     monkeypatch.setattr(
         continuum_node,
@@ -2859,9 +2862,7 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         }
         raise LayoutChecked
 
-    monkeypatch.setattr(
-        imager_continuum_single_field, "check_continuum_taylor_layout", check
-    )
+    monkeypatch.setattr(imager_continuum_base, "check_continuum_taylor_layout", check)
     with pytest.raises(LayoutChecked):
         continuum_node._prepare_continuum_image(
             image, {}, initialize_static_products=True, input_checked=input_checked

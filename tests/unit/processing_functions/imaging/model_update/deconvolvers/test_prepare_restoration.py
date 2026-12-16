@@ -3,7 +3,7 @@
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+from astroviper.processing_functions.imaging.imager_continuum_base import (
     mtmfs_principal_residual_for_restoration,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (

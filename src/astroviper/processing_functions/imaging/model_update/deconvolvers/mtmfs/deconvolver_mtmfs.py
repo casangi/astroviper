@@ -35,7 +35,7 @@ class DeconvolverMtmfs(Deconvolver):
         The MT-MFS model update of
         :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`,
         by ``model_update_native_mtmfs`` of
-        :mod:`~astroviper.processing_functions.imaging.imager_continuum_single_field`.
+        :mod:`~astroviper.processing_functions.imaging.imager_continuum_base`.
 
         Parameters
         ----------
@@ -69,10 +69,10 @@ class DeconvolverMtmfs(Deconvolver):
             ``T_mtmfs`` and ``T_model_update_cycle``.
         """
         from astroviper.processing_functions.imaging import (
-            imager_continuum_single_field,
+            imager_continuum_base,
         )
 
-        return imager_continuum_single_field.model_update_native_mtmfs(
+        return imager_continuum_base.model_update_native_mtmfs(
             img_xds,
             deconvolve_params,
             residual_name,
@@ -89,12 +89,12 @@ class DeconvolverMtmfs(Deconvolver):
         """:meth:`Deconvolver.prepare_restoration`: the principal solution of the Taylor residual.
 
         A copy, made by ``mtmfs_principal_residual_for_restoration`` of
-        :mod:`~astroviper.processing_functions.imaging.imager_continuum_single_field`.
+        :mod:`~astroviper.processing_functions.imaging.imager_continuum_base`.
         """
         from astroviper.processing_functions.imaging import (
-            imager_continuum_single_field,
+            imager_continuum_base,
         )
 
-        return imager_continuum_single_field.mtmfs_principal_residual_for_restoration(
+        return imager_continuum_base.mtmfs_principal_residual_for_restoration(
             residual_da, psf_da
         )

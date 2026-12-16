@@ -15,6 +15,11 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     as_gridding_kernel,
     make_gridding_kernel,
 )
+from astroviper.processing_functions.imaging.imager_continuum_base import (
+    accumulate_continuum_model,
+    make_auto_mask_continuum,
+    residual_update_continuum_single_field,
+)
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     _convert_mvc_cubes_to_taylor_normal_equations,
     add_visibility_grid_mvc_single_field,
@@ -25,11 +30,8 @@ from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field i
     prepare_model_uv_mvc_single_field,
 )
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-    accumulate_continuum_model,
     fit_mfs_primary_beam_taylor,
-    make_auto_mask_continuum,
     prepare_model_uv_continuum_single_field,
-    residual_update_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     NO_FIT_BEAM,
@@ -787,7 +789,7 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
     """Every Taylor term's principal residual takes the Taylor-zero H."""
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         mtmfs_principal_residual_for_restoration,
     )
 
@@ -2445,7 +2447,7 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
     import xradio.image.image_xds  # noqa: F401
 
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.imager_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_base"
     )
     image = xr.Dataset(
         {
@@ -2730,7 +2732,7 @@ def test_shared_degridder_allocates_model_from_weights_without_observed_data(
 
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask):
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         build_continuum_residual_imaging_dict,
     )
     from astroviper.processing_functions.imaging.utils import (
@@ -2773,7 +2775,7 @@ def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask)
 
 
 def test_continuum_statistics_record_taylor_zero_entropy():
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         build_continuum_residual_imaging_dict,
     )
 
@@ -2823,7 +2825,7 @@ def test_continuum_statistics_record_taylor_zero_entropy():
 
 @pytest.mark.parametrize("explicit_mask", [False, True])
 def test_refreshed_statistics_respect_clean_support(explicit_mask):
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         build_continuum_residual_imaging_dict,
         continuum_clean_support,
     )

@@ -70,7 +70,7 @@ def test_direct_psf_builder_rejects_config_before_accessing_data(mode):
 
 
 def test_direct_accumulator_rejects_mode_before_accessing_products():
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         accumulate_continuum_model,
     )
 

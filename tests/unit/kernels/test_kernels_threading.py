@@ -193,7 +193,7 @@ CHAIN = {
         "prepare_model_uv_mvc_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imager_continuum_single_field.py",
+        f"{IM}/imager_continuum_base.py",
         "residual_update_continuum_single_field",
     ): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
@@ -250,12 +250,8 @@ CHAIN = {
         "ImagerContinuumSingleField.combine",
     ): _dict("config"),
     (
-        f"{IM}/imager_continuum_single_field.py",
-        "ImagerContinuumSingleField.model_update",
-    ): KEYWORD,
-    (
-        f"{IM}/imager_continuum_mvc_single_field.py",
-        "ImagerContinuumMvcSingleField.model_update",
+        f"{IM}/imager_continuum_base.py",
+        "ImagerContinuum.model_update",
     ): KEYWORD,
     (
         f"{IM}/imager_continuum_single_field.py",
@@ -367,7 +363,7 @@ CHAIN = {
         "imaging_setup_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imager_continuum_single_field.py",
+        f"{IM}/imager_continuum_base.py",
         "imaging_preparation_continuum_single_field",
     ): KEYWORD,
     # the imaging-weight gridder (weights)
@@ -1684,7 +1680,7 @@ def test_the_walk_sees_every_edge(tree):
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.residual_update"),
         ),
         (
-            (f"{IM}/imager_continuum_single_field.py", "residual_update_continuum_single_field"),
+            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.prepare_combine"),
         ),
         (
@@ -1693,11 +1689,7 @@ def test_the_walk_sees_every_edge(tree):
         ),
         (
             (f"{NT}/imaging/image_continuum_single_field.py", "model_update_continuum_single_field"),
-            (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.model_update"),
-        ),
-        (
-            (f"{NT}/imaging/image_continuum_single_field.py", "model_update_continuum_single_field"),
-            (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.model_update"),
+            (f"{IM}/imager_continuum_base.py", "ImagerContinuum.model_update"),
         ),
         (
             (f"{NT}/imaging/image_continuum_single_field.py", "_prepare_post_update_continuum_model_state"),

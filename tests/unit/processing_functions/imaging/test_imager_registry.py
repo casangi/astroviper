@@ -13,6 +13,9 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
 )
 from astroviper.processing_functions.imaging.imager_base import Imager
+from astroviper.processing_functions.imaging.imager_continuum_base import (
+    ImagerContinuum,
+)
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     ImagerContinuumMvcSingleField,
 )
@@ -79,7 +82,6 @@ DEFINED = {
         "combine",
         "static_products",
         "fit_primary_beam_taylor",
-        "model_update",
         "prepare_model_uv",
         "imaging_conclude",
     ),
@@ -91,11 +93,13 @@ DEFINED = {
         "combine",
         "static_products",
         "fit_primary_beam_taylor",
-        "model_update",
         "prepare_model_uv",
         "imaging_conclude",
     ),
 }
+
+# The methods of Imager that the continuum imagers inherit from ImagerContinuum.
+CONTINUUM_DEFINED = ("model_update",)
 
 
 def test_registry_maps_the_names_to_the_imagers():
@@ -124,6 +128,20 @@ def test_every_registered_imager_is_an_interface_class_of_its_name(name):
     assert tuple(m for m in METHODS if m in imager.__dict__) == DEFINED[name]
     for method in DEFINED[name]:
         assert isinstance(imager.__dict__[method], staticmethod)
+
+
+def test_the_continuum_imagers_share_an_unregistered_base():
+    assert type(ImagerContinuum) is Interface
+    assert ImagerContinuum.__bases__ == (Imager,)
+    assert ImagerContinuum not in IMAGERS.values()
+    assert [
+        name for name, imager in IMAGERS.items() if issubclass(imager, ImagerContinuum)
+    ] == ["continuum_single_field", "continuum_mvc_single_field"]
+    assert tuple(m for m in METHODS if m in ImagerContinuum.__dict__) == (
+        CONTINUUM_DEFINED
+    )
+    for method in CONTINUUM_DEFINED:
+        assert isinstance(ImagerContinuum.__dict__[method], staticmethod)
 
 
 @pytest.mark.parametrize(

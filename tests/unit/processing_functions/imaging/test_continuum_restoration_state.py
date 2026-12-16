@@ -207,7 +207,7 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.imager_continuum_single_field"
+        "astroviper.processing_functions.imaging.imager_continuum_base"
     )
     polarization = importlib.import_module(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis"

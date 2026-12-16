@@ -2654,7 +2654,7 @@ def _prepare_continuum_image(
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
     )
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         check_continuum_taylor_layout,
         point_spread_function_gaussian_fit_continuum,
     )
@@ -2946,7 +2946,7 @@ def _prepare_post_update_continuum_model_state(
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
     )
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         accumulate_continuum_model,
     )
     from astroviper.processing_functions.imaging.imager_registry import (
@@ -3401,7 +3401,7 @@ def continuum_cycle_append_node(
     if input_params.get("auto_mask_params") is not None:
         import numpy as np
 
-        from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+        from astroviper.processing_functions.imaging.imager_continuum_base import (
             make_auto_mask_continuum,
         )
 
@@ -3643,7 +3643,7 @@ def continuum_finalize_node(
         )
 
     model_xds = input_params["model_xds"]
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         install_continuum_model,
     )
 
@@ -3852,7 +3852,7 @@ def model_update_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         build_continuum_residual_imaging_dict,
     )
     from astroviper.processing_functions.imaging.utils import (

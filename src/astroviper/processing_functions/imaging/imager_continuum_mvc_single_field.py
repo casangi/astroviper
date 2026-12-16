@@ -7,7 +7,9 @@ import time
 import numpy as np
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imager_base import Imager
+from astroviper.processing_functions.imaging.imager_continuum_base import (
+    ImagerContinuum,
+)
 from astroviper.utils.continuum_cache import (
     MVC_LOCAL_BEAM_ADDITIVE_VARIABLES,
     MVC_LOCAL_BEAM_STATIC_VARIABLES,
@@ -1175,7 +1177,7 @@ def fit_mvc_primary_beam_taylor(contributions):
         ``(time, taylor_term, polarization, l, m)``. Pixels whose fitted
         zeroth-order PB is not above the configured PB limit are NaN.
     """
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    from astroviper.processing_functions.imaging.imager_continuum_base import (
         fit_primary_beam_taylor,
     )
 
@@ -1796,7 +1798,7 @@ def make_undeconvolved_image_mvc_single_field(
 ###############################################################################
 
 
-class ImagerContinuumMvcSingleField(Imager):
+class ImagerContinuumMvcSingleField(ImagerContinuum):
     """Single-field continuum imaging by MVC; its methods follow the contracts of :class:`Imager`."""
 
     name = "continuum_mvc_single_field"
@@ -2432,42 +2434,6 @@ class ImagerContinuumMvcSingleField(Imager):
         """:meth:`Imager.fit_primary_beam_taylor`: the fit of the reduced MVC contributions."""
         restoration_xds = fit_mvc_primary_beam_taylor(input_data["image"]).to_dataset()
         return restoration_xds
-
-    @staticmethod
-    def model_update(
-        img_xds,
-        deconvolver,
-        deconvolve_params,
-        is_first_cycle=True,
-        processing_function_threads=1,
-        image_data_group_in_name="residual",
-        image_data_group_out_name="model",
-        write_back_deconvolver_residual=False,
-        *,
-        kernels: str | dict | None = None,
-        input_checked: bool = False,
-        product_config=None,
-        hessian_cache=None,
-    ):
-        """:meth:`Imager.model_update` by :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`."""
-        from astroviper.processing_functions.imaging.model_update.model_update import (
-            model_update_mtmfs_single_field,
-        )
-
-        return model_update_mtmfs_single_field(
-            img_xds,
-            deconvolver,
-            deconvolve_params,
-            is_first_cycle=is_first_cycle,
-            processing_function_threads=processing_function_threads,
-            image_data_group_in_name=image_data_group_in_name,
-            image_data_group_out_name=image_data_group_out_name,
-            write_back_deconvolver_residual=write_back_deconvolver_residual,
-            kernels=kernels,
-            input_checked=input_checked,
-            product_config=product_config,
-            hessian_cache=hessian_cache,
-        )
 
     @staticmethod
     def prepare_model_uv(model_xds, input_params, *, input_checked=False):

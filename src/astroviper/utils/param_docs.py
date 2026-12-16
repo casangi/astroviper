@@ -130,6 +130,7 @@ def _target_files():
         "processing_functions/imaging/imaging_cycle.py",
         "processing_functions/imaging/imaging_conclude/restore.py",
         "processing_functions/imaging/imaging_setup/imaging_weighting/calculate_imaging_weights.py",
+        "processing_functions/imaging/imager_continuum_base.py",
         "processing_functions/imaging/imager_continuum_single_field.py",
         "processing_functions/imaging/imaging_setup/imaging_setup.py",
         "processing_functions/imaging/primary_beam/continuum_primary_beam.py",

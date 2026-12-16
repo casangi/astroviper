@@ -7,10 +7,12 @@ from astroviper.processing_functions.imaging.find_continuum import (
 from astroviper.processing_functions.imaging.image_cube_single_field import (
     image_cube_single_field,
 )
-from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+from astroviper.processing_functions.imaging.imager_continuum_base import (
     accumulate_continuum_model,
-    prepare_model_uv_continuum_single_field,
     residual_update_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+    prepare_model_uv_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imaging_conclude.primary_beam_correction import (
     correct_sky_by_primary_beam,

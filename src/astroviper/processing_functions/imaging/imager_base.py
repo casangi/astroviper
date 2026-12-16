@@ -191,14 +191,14 @@ class Imager(metaclass=Interface):
         """Prepare the products of a continuum map task for their reduction.
 
         For ``"continuum"`` only:
-        :func:`~astroviper.processing_functions.imaging.imager_continuum_single_field.residual_update_continuum_single_field`
+        :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`
         calls it after the residual update.
 
         Parameters
         ----------
         img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, mvc_model_update_approximation, gridding_kernel_params
             As for
-            :func:`~astroviper.processing_functions.imaging.imager_continuum_single_field.residual_update_continuum_single_field`.
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
