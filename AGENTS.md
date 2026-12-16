@@ -649,8 +649,9 @@ match them in any new kernel:
    the restore, `primary_beam_correction`, feather, `make_auto_mask`) pass the count to
    scipy.fft and pyfftw as it is: their scipy interfaces refuse `0` and read a
    negative `n` (down to `-os.cpu_count()`) as `os.cpu_count() + 1 + n`, and
-   `pyfftw.FFTW`, which `processing_functions/fft.py` uses for unaligned buffers under
-   `"pyfftw"`, takes it as an unsigned int (a negative count raises `OverflowError`);
+   `pyfftw.FFTW`, which `processing_functions/fft.py` uses for unaligned complex
+   buffers under `"pyfftw"`, takes it as an unsigned int (a negative count raises
+   `OverflowError`);
    the direct `pyfftw.FFTW` plans of the restore and the automatic mask read it as
    scipy.fft does; numpy.fft takes no count: under `"numpy"` the Python FFTs run one
    thread. The MT-MFS spatial-Hessian check, the Zernike beams and the fringe fit,

@@ -247,6 +247,7 @@ def _transform2(
         and overwrite_x
         and s is None
         and norm is None
+        and x.dtype.kind == "c"
         and not x.flags.aligned
     ):
         threads = (
@@ -288,9 +289,9 @@ def fft2(
         As ``scipy.fft.fft2``: ``x`` may be destroyed. Under ``"numpy"`` a complex
         ``x`` without ``s`` is transformed by numpy's 1-D transforms, 8 lines of a
         plane at a time, or one aligned row at a time when ``x`` is not aligned: in
-        place with ``overwrite_x``, else into one new array. Under ``"pyfftw"`` an
-        ``x`` that is not aligned, without ``s`` and ``norm``, is transformed in
-        place through one aligned row with ``overwrite_x``.
+        place with ``overwrite_x``, else into one new array. Under ``"pyfftw"`` a
+        complex ``x`` that is not aligned, without ``s`` and ``norm``, is
+        transformed in place through one aligned row with ``overwrite_x``.
     processing_function_threads : int, optional
         Threads, handed as given to scipy.fft (its ``workers``) and pyFFTW, whose
         scipy interfaces refuse ``0`` and read a negative ``n`` (down to
@@ -348,9 +349,9 @@ def ifft2(
         As ``scipy.fft.ifft2``: ``x`` may be destroyed. Under ``"numpy"`` a complex
         ``x`` without ``s`` is transformed by numpy's 1-D transforms, 8 lines of a
         plane at a time, or one aligned row at a time when ``x`` is not aligned: in
-        place with ``overwrite_x``, else into one new array. Under ``"pyfftw"`` an
-        ``x`` that is not aligned, without ``s`` and ``norm``, is transformed in
-        place through one aligned row with ``overwrite_x``.
+        place with ``overwrite_x``, else into one new array. Under ``"pyfftw"`` a
+        complex ``x`` that is not aligned, without ``s`` and ``norm``, is
+        transformed in place through one aligned row with ``overwrite_x``.
     processing_function_threads : int, optional
         Threads, handed as given to scipy.fft (its ``workers``) and pyFFTW, whose
         scipy interfaces refuse ``0`` and read a negative ``n`` (down to

@@ -5,9 +5,9 @@
 rfft2 without ``s``, a complex plane's ifft in place and irfft with ``n`` along a
 plane's last axis run numpy's 1-D transforms on blocks of lines of each plane, or
 one aligned row at a time when the array is not aligned, with the bits of numpy's
-own transforms; under ``"pyfftw"`` an unaligned array transformed in place goes
-through pyFFTW's line path, and a plane's rfft2 and irfft2, and ifft and irfft with
-``norm="forward"``, run direct ``pyfftw.FFTW`` plans; every other call is the
+own transforms; under ``"pyfftw"`` an unaligned complex array transformed in place
+goes through pyFFTW's line path, and a plane's rfft2 and irfft2, and ifft and irfft
+with ``norm="forward"``, run direct ``pyfftw.FFTW`` plans; every other call is the
 library's own transform. The shifts, the sample frequencies and ``next_fast_len``
 are the libraries' own.
 """
@@ -147,19 +147,21 @@ def test_each_option_gives_its_library_bits(
         np.testing.assert_array_equal(x, values)
 
 
+@pytest.mark.parametrize("layout", ["aligned", "spilled"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
-def test_real_input_takes_the_library_transform(fft_backend, dtype):
-    """A real array is not transformed in place: its complex transform is a new
-    array, in the precision of the input."""
+def test_real_input_takes_the_library_transform(fft_backend, dtype, layout):
+    """A real array, aligned or not, is not transformed in place: its complex
+    transform is the library's, a new array in the precision of the input."""
     plane = np.random.default_rng(5).standard_normal((60, 80)).astype(dtype)
     for name in ("fft2", "ifft2"):
-        x = plane.copy()
+        x = _laid_out(plane, layout)
         got = getattr(fft, name)(
             x, overwrite_x=True, processing_function_threads=1, fft_backend=fft_backend
         )
-        expected = getattr(LIBRARIES[fft_backend], name)(plane.copy())
+        expected = getattr(LIBRARIES[fft_backend], name)(_laid_out(plane, layout))
         assert got.dtype == np.result_type(dtype, np.complex64)
+        assert not np.shares_memory(got, x)
         np.testing.assert_array_equal(got, expected)
 
 
@@ -182,9 +184,10 @@ def test_numpy_passes_take_norm(name, norm, layout):
 def test_only_the_selected_library_transforms(fft_backend, layout, monkeypatch):
     """The transforms of the other libraries are never called; under "numpy" a
     complex array, transformed in place or not, goes through numpy's 1-D
-    transforms only; under "pyfftw" an unaligned plane transformed in place
-    builds one pyfftw.FFTW plan per axis and calls no transform of the
-    interface."""
+    transforms only; under "pyfftw" an unaligned complex plane transformed in
+    place builds one pyfftw.FFTW plan per axis and calls no transform of the
+    interface, and an unaligned real plane takes the interface's transform,
+    not the line path."""
     called = []
     for backend, library in LIBRARIES.items():
         for function_name in LIBRARY_TRANSFORMS:
@@ -221,6 +224,19 @@ def test_only_the_selected_library_transforms(fft_backend, layout, monkeypatch):
             )
     if line_path:
         assert called == [] and plans == [1, 1, 1, 1]
+
+        def refuse_line_path(*args, **kwargs):
+            raise AssertionError("a real plane took the line path")
+
+        monkeypatch.setattr(fft, "_fftw_unaligned_inplace", refuse_line_path)
+        for name in ("fft2", "ifft2"):
+            getattr(fft, name)(
+                _spilled(values.real),
+                overwrite_x=True,
+                processing_function_threads=1,
+                fft_backend=fft_backend,
+            )
+        assert called == ["pyfftw.fft2", "pyfftw.ifft2"]
     elif fft_backend == "numpy":
         assert set(called) == {"numpy.fft", "numpy.ifft"}
     else:
