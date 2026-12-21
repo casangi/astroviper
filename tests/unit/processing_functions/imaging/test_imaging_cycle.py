@@ -10,7 +10,10 @@ imaging.
 
 import pytest
 
-from astroviper.processing_functions.imaging.imager_base import Imager
+from astroviper.processing_functions.imaging.imager_continuum_base import (
+    ImagerContinuum,
+)
+from astroviper.processing_functions.imaging.imager_cube_base import ImagerCube
 from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
 )
@@ -28,9 +31,8 @@ from tests.unit.processing_functions.imaging.test_max_cycles_auto import (
 CALLS = []
 
 
-class _RecordingImager(Imager):
+class _RecordingImager(ImagerCube):
     name = "recording"
-    imaging_kind = "cube"
     field_layout = "single_field"
 
     @staticmethod
@@ -64,9 +66,8 @@ class _RecordingImager(Imager):
         return ImagerCubeSingleField.imaging_conclude(*args, **kwargs)
 
 
-class _ContinuumImager(Imager):
+class _ContinuumImager(ImagerContinuum):
     name = "continuum_test"
-    imaging_kind = "continuum"
     field_layout = "single_field"
     continuum_mode = "mfs"
 

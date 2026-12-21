@@ -205,11 +205,13 @@ CHAIN = {
     ): KEYWORD,
     (f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"): KEYWORD,
     (f"{DC}/mtmfs/deconvolver_mtmfs.py", "DeconvolverMtmfs.deconvolve"): KEYWORD,
-    # the imagers: the interface and its implementations
-    (f"{IM}/imager_base.py", "Imager.imaging_setup"): KEYWORD,
-    (f"{IM}/imager_base.py", "Imager.residual_update"): KEYWORD,
-    (f"{IM}/imager_base.py", "Imager.prepare_combine"): KEYWORD,
-    (f"{IM}/imager_base.py", "Imager.model_update"): KEYWORD,
+    # the imagers: the interfaces of the families and their implementations
+    (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"): KEYWORD,
+    (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"): KEYWORD,
+    (f"{IM}/imager_cube_base.py", "ImagerCube.model_update"): KEYWORD,
+    (f"{IM}/imager_continuum_base.py", "ImagerContinuum.imaging_setup"): KEYWORD,
+    (f"{IM}/imager_continuum_base.py", "ImagerContinuum.residual_update"): KEYWORD,
+    (f"{IM}/imager_continuum_base.py", "ImagerContinuum.prepare_combine"): KEYWORD,
     (
         f"{IM}/imager_cube_single_field.py",
         "ImagerCubeSingleField.imaging_setup",
@@ -237,6 +239,10 @@ CHAIN = {
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
         "ImagerContinuumMvcSingleField.residual_update",
+    ): KEYWORD,
+    (
+        f"{IM}/imager_continuum_single_field.py",
+        "ImagerContinuumSingleField.prepare_combine",
     ): KEYWORD,
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
@@ -417,10 +423,13 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "Gridder.image_to_uv"),
     (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"),
     (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"),
-    # Imager's methods that every imager implements
-    (f"{IM}/imager_base.py", "Imager.imaging_setup"),
-    (f"{IM}/imager_base.py", "Imager.residual_update"),
-    (f"{IM}/imager_base.py", "Imager.model_update"),
+    (f"{IM}/imager_cube_base.py", "ImagerCube.imaging_setup"),
+    (f"{IM}/imager_cube_base.py", "ImagerCube.residual_update"),
+    (f"{IM}/imager_cube_base.py", "ImagerCube.model_update"),
+    # those that ImagerContinuum leaves to every continuum imager
+    (f"{IM}/imager_continuum_base.py", "ImagerContinuum.imaging_setup"),
+    (f"{IM}/imager_continuum_base.py", "ImagerContinuum.residual_update"),
+    (f"{IM}/imager_continuum_base.py", "ImagerContinuum.prepare_combine"),
 }
 
 #: The registries of the interface classes: (file, name) of a module-level
@@ -463,13 +472,6 @@ DOCUMENTED_BY = {
     (f"{GR}/gridder_base.py", "Gridder.grid_uv_sampling"): (
         ":meth:`grid`",
         (f"{GR}/gridder_base.py", "Gridder.grid"),
-    ),
-    (
-        f"{IM}/imager_continuum_mvc_single_field.py",
-        "ImagerContinuumMvcSingleField.prepare_combine",
-    ): (
-        ":meth:`Imager.prepare_combine`",
-        (f"{IM}/imager_base.py", "Imager.prepare_combine"),
     ),
 }
 

@@ -1,48 +1,63 @@
-"""The interface class Imager declares no imager and implements nothing."""
+"""The base classes of the imagers declare no imager and implement only what
+the continuum imagers share."""
 
 import inspect
 
 import pytest
 
 from astroviper.processing_functions.imaging.imager_base import Imager
-
-
-def test_imager_declares_no_imager():
-    assert Imager.name is None
-    assert Imager.imaging_kind is None
-    assert Imager.field_layout is None
-    assert Imager.continuum_mode is None
-    assert Imager.image_formation is None
-    assert Imager.static_variables == ()
-    assert Imager.model_state_variables == ()
-    assert Imager.approximate_hessian is None
+from astroviper.processing_functions.imaging.imager_continuum_base import (
+    ImagerContinuum,
+)
+from astroviper.processing_functions.imaging.imager_cube_base import ImagerCube
 
 
 @pytest.mark.parametrize(
-    "method",
+    "base, imaging_kind",
+    [(Imager, None), (ImagerCube, "cube"), (ImagerContinuum, "continuum")],
+)
+def test_the_base_classes_declare_no_imager(base, imaging_kind):
+    assert base.name is None
+    assert base.imaging_kind == imaging_kind
+    assert base.field_layout is None
+    assert base.continuum_mode is None
+
+
+def test_the_constants_of_the_continuum_family():
+    assert ImagerContinuum.image_formation is None
+    assert ImagerContinuum.static_variables == ()
+    assert ImagerContinuum.model_state_variables == ()
+    assert ImagerContinuum.approximate_hessian is None
+
+
+@pytest.mark.parametrize(
+    "base, method",
     [
-        "imaging_setup",
-        "residual_update",
-        "prepare_combine",
-        "additive_variables",
-        "combine",
-        "static_products",
-        "fit_primary_beam_taylor",
-        "auto_mask",
-        "residual_imaging_dict",
-        "model_update",
-        "accumulate_model",
-        "prepare_model_uv",
-        "install_model",
-        "imaging_conclude",
+        (ImagerCube, "imaging_setup"),
+        (ImagerCube, "residual_update"),
+        (ImagerCube, "combine"),
+        (ImagerCube, "auto_mask"),
+        (ImagerCube, "residual_imaging_dict"),
+        (ImagerCube, "model_update"),
+        (ImagerCube, "imaging_conclude"),
+        (ImagerContinuum, "imaging_setup"),
+        (ImagerContinuum, "residual_update"),
+        (ImagerContinuum, "prepare_combine"),
+        (ImagerContinuum, "additive_variables"),
+        (ImagerContinuum, "combine"),
+        (ImagerContinuum, "static_products"),
+        (ImagerContinuum, "fit_primary_beam_taylor"),
+        (ImagerContinuum, "prepare_model_uv"),
+        (ImagerContinuum, "imaging_conclude"),
     ],
 )
-def test_imager_methods_are_static_and_not_implemented(method):
-    assert isinstance(Imager.__dict__[method], staticmethod)
-    function = getattr(Imager, method)
-    n_positional = sum(
-        parameter.kind is parameter.POSITIONAL_OR_KEYWORD
-        for parameter in inspect.signature(function).parameters.values()
-    )
+def test_declared_methods_are_static_and_not_implemented(base, method):
+    assert isinstance(base.__dict__[method], staticmethod)
+    function = getattr(base, method)
+    required = {
+        name: None
+        for name, parameter in inspect.signature(function).parameters.items()
+        if parameter.default is parameter.empty
+    }
     with pytest.raises(NotImplementedError):
-        function(*[None] * n_positional)
+        function(**required)

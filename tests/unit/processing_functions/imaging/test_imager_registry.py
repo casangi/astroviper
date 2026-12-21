@@ -22,6 +22,7 @@ from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field i
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
     ImagerContinuumSingleField,
 )
+from astroviper.processing_functions.imaging.imager_cube_base import ImagerCube
 from astroviper.processing_functions.imaging.imager_cube_single_field import (
     ImagerCubeSingleField,
 )
@@ -45,23 +46,23 @@ METHODS = (
     "imaging_conclude",
 )
 
-# (imaging_kind, field_layout, continuum_mode, image_formation,
-# static_variables, model_state_variables, approximate_hessian) of each imager.
+# (imaging_kind, field_layout, continuum_mode) of each imager.
 CONSTANTS = {
-    "cube_single_field": ("cube", "single_field", None, None, (), (), None),
+    "cube_single_field": ("cube", "single_field", None),
+    "continuum_single_field": ("continuum", "single_field", "mfs"),
+    "continuum_mvc_single_field": ("continuum", "single_field", "mvc"),
+}
+
+# (image_formation, static_variables, model_state_variables,
+# approximate_hessian) of each continuum imager.
+CONTINUUM_CONSTANTS = {
     "continuum_single_field": (
-        "continuum",
-        "single_field",
-        "mfs",
         "reduced",
         ("PRIMARY_BEAM_REFERENCE",),
         ("SKY_MODEL",),
         False,
     ),
     "continuum_mvc_single_field": (
-        "continuum",
-        "single_field",
-        "mvc",
         "partition",
         (),
         ("SKY_MODEL", "PRIMARY_BEAM"),
@@ -69,7 +70,7 @@ CONSTANTS = {
     ),
 }
 
-# The methods of Imager that each imager defines.
+# The methods that each imager defines.
 DEFINED = {
     "cube_single_field": (
         "imaging_setup",
@@ -104,7 +105,7 @@ DEFINED = {
     ),
 }
 
-# The methods of Imager that the continuum imagers inherit from ImagerContinuum.
+# The methods that the continuum imagers inherit from ImagerContinuum.
 CONTINUUM_DEFINED = (
     "auto_mask",
     "residual_imaging_dict",
@@ -132,28 +133,40 @@ def test_every_registered_imager_is_an_interface_class_of_its_name(name):
         imager.imaging_kind,
         imager.field_layout,
         imager.continuum_mode,
-        imager.image_formation,
-        imager.static_variables,
-        imager.model_state_variables,
-        imager.approximate_hessian,
     ) == CONSTANTS[name]
     assert tuple(m for m in METHODS if m in imager.__dict__) == DEFINED[name]
     for method in DEFINED[name]:
         assert isinstance(imager.__dict__[method], staticmethod)
 
 
-def test_the_continuum_imagers_share_an_unregistered_base():
-    assert type(ImagerContinuum) is Interface
-    assert ImagerContinuum.__bases__ == (Imager,)
-    assert ImagerContinuum not in IMAGERS.values()
-    assert [
-        name for name, imager in IMAGERS.items() if issubclass(imager, ImagerContinuum)
-    ] == ["continuum_single_field", "continuum_mvc_single_field"]
-    assert tuple(m for m in METHODS if m in ImagerContinuum.__dict__) == (
-        CONTINUUM_DEFINED
-    )
+@pytest.mark.parametrize("name", list(CONTINUUM_CONSTANTS))
+def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
+    imager = IMAGERS[name]
+    assert (
+        imager.image_formation,
+        imager.static_variables,
+        imager.model_state_variables,
+        imager.approximate_hessian,
+    ) == CONTINUUM_CONSTANTS[name]
+    assert tuple(m for m in METHODS if m not in DEFINED[name]) == CONTINUUM_DEFINED
     for method in CONTINUUM_DEFINED:
-        assert isinstance(ImagerContinuum.__dict__[method], staticmethod)
+        assert getattr(imager, method) is getattr(ImagerContinuum, method)
+
+
+@pytest.mark.parametrize(
+    "base, names",
+    [
+        (ImagerCube, ["cube_single_field"]),
+        (ImagerContinuum, ["continuum_single_field", "continuum_mvc_single_field"]),
+    ],
+)
+def test_each_family_of_imagers_shares_an_unregistered_base(base, names):
+    assert type(base) is Interface
+    assert base.__bases__ == (Imager,)
+    assert base not in IMAGERS.values()
+    assert [
+        name for name, imager in IMAGERS.items() if issubclass(imager, base)
+    ] == names
 
 
 @pytest.mark.parametrize(

@@ -1,13 +1,13 @@
 """Every registered imager, gridder and deconvolver keeps the contract of its family.
 
-An imager's family is its ``imaging_kind``: ``"cube"``, or ``"continuum"``,
-the subclasses of ``ImagerContinuum``. A deconvolver's is its ``model_basis``:
-``"pixels"``, the subclasses of ``DeconvolverPixels``, or ``"taylor_terms"``,
-those of ``DeconvolverTaylorTerms``. The gridders form one family, the
-subclasses of ``Gridder``. For every registered class the tests check that it
-implements the methods of its family with the signatures (parameter names,
-order, kinds and defaults) that the family's base class declares, for an
-imager those of the family's reference below, and returns the family's
+An imager's family is its ``imaging_kind``: ``"cube"``, the subclasses of
+``ImagerCube``, or ``"continuum"``, those of ``ImagerContinuum``. A
+deconvolver's is its ``model_basis``: ``"pixels"``, the subclasses of
+``DeconvolverPixels``, or ``"taylor_terms"``, those of
+``DeconvolverTaylorTerms``. The gridders form one family, the subclasses of
+``Gridder``. For every registered class the tests check that it implements
+the methods of its family with the signatures (parameter names, order, kinds
+and defaults) that the family's base class declares and returns the family's
 structures: the gridders and deconvolvers on tiny inputs, the imagers with
 the stage functions they call replaced by recorders. Called with distinct
 values that are not the defaults, every argument of an imager method reaches
@@ -41,6 +41,7 @@ from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
 )
+from astroviper.processing_functions.imaging.imager_cube_base import ImagerCube
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     DeconvolverPixels,
@@ -52,124 +53,8 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
 from tests.utils.continuum_images import make_runaway_taylor_image
 
 # --------------------------------------------------------------------------
-# The reference signature of each method of each family, without annotations
+# The families: their base classes and the signatures of the gridders
 # --------------------------------------------------------------------------
-
-CUBE = {
-    "imaging_setup": (
-        "(ps_xdt, img_xds, image_params, imaging_weights_params,"
-        " cycle_control_params, processing_set_data_group_name='corrected',"
-        " single_precision_image=True, processing_function_threads=1,"
-        " fft_backend='pyfftw', image_data_variables_keep=None,"
-        " image_data_group_out_name='residual', psf_fitting_method='astroviper',"
-        " gridding_kernel_params=None, primary_beam_params=None, *,"
-        " kernels=None, input_checked=False, gridder='anti_alias')"
-    ),
-    "residual_update": (
-        "(ps_xdt, img_xds, image_params, model_exists,"
-        " processing_set_data_group_name='corrected',"
-        " instrument_polarization_basis='linear', single_precision_image=True,"
-        " processing_function_threads=1, fft_backend='pyfftw',"
-        " image_data_variables_keep=None, image_data_group_in_name='model',"
-        " image_data_group_out_name='residual', last_residual_update=False,"
-        " gridding_kernel_params=None, *, kernels=None, input_checked=False,"
-        " gridder='anti_alias')"
-    ),
-    "combine": "(img_xds)",
-    "auto_mask": (
-        "(img_xds, auto_mask_params, primary_beam_limit=0.0,"
-        " planes_stopped=None, threshold_reached=None,"
-        " processing_function_threads=1, image_data_group_in_name='residual',"
-        " image_data_group_out_name='residual',"
-        " image_data_group_out_modified=None, fft_backend='scipy', *,"
-        " input_checked=False)"
-    ),
-    "residual_imaging_dict": (
-        "(img_xds, image_data_group_in_name, cycle_control_params)"
-    ),
-    "model_update": (
-        "(img_xds, deconvolver, deconvolve_params, model_exists,"
-        " processing_function_threads=1, image_data_group_in_name='residual',"
-        " image_data_group_out_name='model', *, kernels=None,"
-        " input_checked=False)"
-    ),
-    "imaging_conclude": (
-        "(img_xds, cycle_control_params, model_exists, restore,"
-        " restoration_output, restoring_beam, image_data_variables_keep,"
-        " processing_function_threads, fft_backend, *, input_checked=False)"
-    ),
-}
-
-CONTINUUM = {
-    "imaging_setup": (
-        "(ps_xdt, img_xds, image_params, n_taylor_terms, reference_frequency,"
-        " processing_set_data_group_name, ps_data_group_name,"
-        " image_data_group_out_name, image_data_variables_keep,"
-        " make_primary_beam_taylor, gridding_kernel_params,"
-        " processing_function_threads, fft_backend, complex_dtype,"
-        " float_dtype, *, gridder, kernels=None)"
-    ),
-    "residual_update": (
-        "(ps_xdt, img_xds, model_uv_xds, image_params, is_first_cycle,"
-        " model_xds, primary_beam_xds, instrument_polarization_basis,"
-        " single_precision_image, processing_function_threads, fft_backend,"
-        " visibility_memory_mode, observed_visibility_grid_xds,"
-        " image_data_group_in_name, image_data_group_out_name,"
-        " gridding_kernel_params, n_taylor_terms, reference_frequency,"
-        " complex_dtype, ps_data_group_name, fft_padding, gcf_xds, *, gridder,"
-        " kernels=None)"
-    ),
-    "prepare_combine": (
-        "(img_xds, image_params, primary_beam_xds, single_precision_image,"
-        " processing_function_threads, fft_backend, visibility_memory_mode,"
-        " is_first_cycle, primary_beam_limit, mvc_model_update_approximation,"
-        " gridding_kernel_params, *, kernels=None)"
-    ),
-    "additive_variables": (
-        "(gridder, is_first_cycle, restore, mvc_model_update_approximation)"
-    ),
-    "combine": (
-        "(img_xds, input_params, config, image_params, n_taylor_terms,"
-        " reference_frequency, image_data_group_name,"
-        " mvc_model_update_approximation, residual_output_name, gridder, *,"
-        " initialize_static_products)"
-    ),
-    "static_products": (
-        "(img_xds, input_params, reference_frequency, image_data_group_name,"
-        " mvc_model_update_approximation, static_image_variable_names)"
-    ),
-    "fit_primary_beam_taylor": "(input_data, input_params)",
-    "auto_mask": (
-        "(img_xds, auto_mask_params, auto_mask_state=None,"
-        " primary_beam_limit=0.0, threshold_reached=None,"
-        " processing_function_threads=1, image_data_group_in_name='residual',"
-        " image_data_group_out_name='residual', fft_backend='scipy', *,"
-        " input_checked=False)"
-    ),
-    "residual_imaging_dict": (
-        "(img_xds, image_data_group_in_name, cycle_control_params)"
-    ),
-    "model_update": (
-        "(img_xds, deconvolver, deconvolve_params, is_first_cycle=True,"
-        " processing_function_threads=1, image_data_group_in_name='residual',"
-        " image_data_group_out_name='model',"
-        " write_back_deconvolver_residual=False, *, kernels=None,"
-        " input_checked=False, product_config=None, hessian_cache=None)"
-    ),
-    "accumulate_model": (
-        "(model_increment_xds, previous_model_xds, model_state_variables,"
-        " input_checked=False)"
-    ),
-    "prepare_model_uv": "(model_xds, input_params, *, input_checked=False)",
-    "install_model": "(img_xds, model_xds)",
-    "imaging_conclude": (
-        "(img_xds, image_data_group_in_residual_name,"
-        " processing_function_threads, primary_beam_limit, primary_beam_key,"
-        " restoration_output, restoring_beam, fft_backend,"
-        " restoration_residual_da, image_dims, residual_ordered,"
-        " model_ordered, taylor_coord, beam_taylor, pixel_size)"
-    ),
-}
 
 GRIDDER = {
     "new_grid": "(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype)",
@@ -204,7 +89,7 @@ GRIDDER = {
     ),
 }
 
-IMAGER_FAMILIES = {"cube": CUBE, "continuum": CONTINUUM}
+IMAGER_FAMILIES = {"cube": ImagerCube, "continuum": ImagerContinuum}
 DECONVOLVER_FAMILIES = {
     "pixels": DeconvolverPixels,
     "taylor_terms": DeconvolverTaylorTerms,
@@ -250,12 +135,7 @@ def _check_family(cls, base):
 
 
 def test_the_base_classes_declare_the_references():
-    assert _methods(Imager) == set(CUBE) | set(CONTINUUM)
-    for method in _methods(Imager):
-        reference = CUBE if method in CUBE else CONTINUUM
-        assert _signature(getattr(Imager, method)) == reference[method], method
-    for method in _methods(ImagerContinuum) & set(vars(ImagerContinuum)):
-        assert _signature(getattr(ImagerContinuum, method)) == CONTINUUM[method]
+    assert _methods(Imager) == set()
     assert _methods(Gridder) == set(GRIDDER)
     for method in GRIDDER:
         assert _signature(getattr(Gridder, method)) == GRIDDER[method]
@@ -264,14 +144,7 @@ def test_the_base_classes_declare_the_references():
 @pytest.mark.parametrize("name", list(IMAGERS))
 def test_every_imager_implements_its_family(name):
     imager = IMAGERS[name]
-    assert imager.imaging_kind in IMAGER_FAMILIES
-    assert issubclass(imager, ImagerContinuum) == (imager.imaging_kind == "continuum")
-    reference = IMAGER_FAMILIES[imager.imaging_kind]
-    for method in _methods(Imager):
-        function = getattr(imager, method)
-        assert _is_declaration(function) == (method not in reference), method
-        if method in reference:
-            assert _signature(function) == reference[method], method
+    _check_family(imager, IMAGER_FAMILIES[imager.imaging_kind])
 
 
 @pytest.mark.parametrize("name", list(DECONVOLVERS))
@@ -1270,7 +1143,7 @@ for _name in ("continuum_single_field", "continuum_mvc_single_field"):
 IMAGER_METHODS = [
     (name, method)
     for name, imager in IMAGERS.items()
-    for method in IMAGER_FAMILIES[imager.imaging_kind]
+    for method in sorted(_methods(IMAGER_FAMILIES[imager.imaging_kind]))
 ]
 
 
@@ -1278,7 +1151,7 @@ def test_every_method_of_every_imager_has_a_case():
     assert set(BUILDERS) == set(IMAGER_METHODS)
     assert set(NOT_FORWARDED) <= set(IMAGERS)
     for name, methods in NOT_FORWARDED.items():
-        assert set(methods) <= set(IMAGER_FAMILIES[IMAGERS[name].imaging_kind])
+        assert set(methods) <= _methods(IMAGERS[name])
 
 
 @pytest.mark.parametrize("name, method", IMAGER_METHODS)

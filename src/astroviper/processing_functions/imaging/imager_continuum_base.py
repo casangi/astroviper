@@ -2447,15 +2447,340 @@ def install_continuum_model(img_xds, model_xds):
 
 
 class ImagerContinuum(Imager):
-    """Base class of the continuum imagers, not registered; its methods follow the contracts of :class:`Imager`.
+    """Base class of the continuum imagers, not registered.
 
-    The family of :attr:`imaging_kind` ``"continuum"``: its subclasses share
-    one signature and one return structure per method, the ``"continuum"``
-    ones that each method of :class:`Imager` states. This class implements
+    The continuum driver, its node tasks and their processing functions call
+    their methods (each method names its caller). Every continuum imager has
+    all methods with the signatures and return structures declared here. This
+    class implements
     :meth:`auto_mask`, :meth:`residual_imaging_dict`, :meth:`model_update`,
-    :meth:`accumulate_model` and :meth:`install_model` for all of them;
-    each subclass implements the other methods.
+    :meth:`accumulate_model` and :meth:`install_model` for all of them; the
+    others raise ``NotImplementedError`` here and each subclass implements
+    them.
+
+    Attributes
+    ----------
+    image_formation : str or None
+        Where the images are formed: ``"partition"``, each map task those of
+        its own channels; ``"reduced"``, once, from the reduced products.
+    static_variables : tuple of str
+        The variables of the map tasks that the reducer
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
+        takes from the first input holding each and requires to agree in the
+        others, unless its parameters give ``static_variables``.
+    model_state_variables : tuple of str
+        The variables of the model state, which :meth:`accumulate_model`
+        copies from a model-update image.
+    approximate_hessian : bool or None
+        Whether the model update uses an approximate Hessian, so that the
+        model-update node checks the refreshed residual for divergence
+        (except with Asp).
     """
+
+    imaging_kind = "continuum"
+    image_formation = None
+    static_variables = ()
+    model_state_variables = ()
+    approximate_hessian = None
+
+    @staticmethod
+    def imaging_setup(
+        ps_xdt,
+        img_xds,
+        image_params,
+        n_taylor_terms,
+        reference_frequency,
+        processing_set_data_group_name,
+        ps_data_group_name,
+        image_data_group_out_name,
+        image_data_variables_keep,
+        make_primary_beam_taylor,
+        gridding_kernel_params,
+        processing_function_threads,
+        fft_backend,
+        complex_dtype,
+        float_dtype,
+        *,
+        gridder,
+        kernels: str | dict | None = None,
+    ):
+        """Make the PSFs and the primary beam of one partition before the imaging cycles.
+
+        :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_continuum_single_field`
+        calls it once the imaging weights are there.
+
+        Parameters
+        ----------
+        ps_xdt, img_xds, image_params, processing_set_data_group_name, image_data_group_out_name, image_data_variables_keep, make_primary_beam_taylor, gridding_kernel_params, processing_function_threads, fft_backend, gridder
+            As for
+            :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_continuum_single_field`
+            (``image_data_variables_keep`` a list).
+        n_taylor_terms : int
+            Number of Taylor terms of the residual.
+        reference_frequency : float
+            Reference frequency of the Taylor terms in Hz.
+        ps_data_group_name : str
+            Data group whose imaging weights make the PSFs.
+        complex_dtype : numpy.dtype
+            Complex precision of the uv grids.
+        float_dtype : numpy.dtype
+            Precision of the images.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the PSF products and the primary beam.
+        point_spread_function_return_df : pandas.DataFrame
+            One-row timing frame of the PSFs.
+        T_make_point_spread_function : float
+            Seconds of the PSFs.
+        T_primary_beam : float
+            Seconds of the primary beam.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def residual_update(
+        ps_xdt,
+        img_xds,
+        model_uv_xds,
+        image_params,
+        is_first_cycle,
+        model_xds,
+        primary_beam_xds,
+        instrument_polarization_basis,
+        single_precision_image,
+        processing_function_threads,
+        fft_backend,
+        visibility_memory_mode,
+        observed_visibility_grid_xds,
+        image_data_group_in_name,
+        image_data_group_out_name,
+        gridding_kernel_params,
+        n_taylor_terms,
+        reference_frequency,
+        complex_dtype,
+        ps_data_group_name,
+        fft_padding,
+        gcf_xds,
+        *,
+        gridder,
+        kernels: str | dict | None = None,
+    ):
+        """Grid the observed visibilities or, in a later cycle, the residual of one partition.
+
+        :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_grid_continuum_single_field`
+        calls it. In a later cycle it first predicts the model visibilities
+        and, with ``visibility_memory_mode="recompute"``, forms the residual
+        visibilities.
+
+        Parameters
+        ----------
+        ps_xdt, img_xds, model_uv_xds, image_params, is_first_cycle, model_xds, primary_beam_xds, instrument_polarization_basis, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, observed_visibility_grid_xds, image_data_group_in_name, image_data_group_out_name, gridding_kernel_params, gridder
+            As for
+            :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_grid_continuum_single_field`.
+        n_taylor_terms : int
+            Number of Taylor terms of the residual.
+        reference_frequency : float
+            Reference frequency of the Taylor terms in Hz.
+        complex_dtype : numpy.dtype
+            Complex precision of the uv grids.
+        ps_data_group_name : str
+            Data group of the observed visibilities.
+        fft_padding : float or None
+            Padding factor of the uv grids; ``None`` for a gridder without a
+            gridding kernel.
+        gcf_xds : xarray.Dataset or None
+            The ``gcf_xds`` of the gridding kernel; ``None`` for a gridder
+            without one.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with what the gridder accumulated.
+        T_degrid : float
+            Seconds of the prediction; ``0.0`` in the first cycle.
+        T_residual_vis : float
+            Seconds of the residual visibilities; ``0.0`` where none are formed.
+        T_grid : float
+            Seconds of the gridding.
+        make_undeconvolved_image_return_df : pandas.DataFrame
+            One-row timing frame of the gridding.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def prepare_combine(
+        img_xds,
+        image_params,
+        primary_beam_xds,
+        single_precision_image,
+        processing_function_threads,
+        fft_backend,
+        visibility_memory_mode,
+        is_first_cycle,
+        primary_beam_limit,
+        mvc_model_update_approximation,
+        gridding_kernel_params,
+        *,
+        kernels: str | dict | None = None,
+    ):
+        """Prepare the products of a continuum map task for their reduction.
+
+        :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`
+        calls it after the residual update.
+
+        Parameters
+        ----------
+        img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, mvc_model_update_approximation, gridding_kernel_params
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the products the reduction combines.
+        T_local_ifft : float
+            Seconds of the preparation; ``0.0`` without one.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def additive_variables(
+        gridder, is_first_cycle, restore, mvc_model_update_approximation
+    ):
+        """Name the variables of the continuum map tasks that their reduction sums.
+
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`
+        calls it in each imaging cycle; its reducer
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
+        sums these variables of the map tasks over the frequency partitions.
+
+        Parameters
+        ----------
+        gridder, restore, mvc_model_update_approximation
+            As for
+            :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
+        is_first_cycle : bool
+            Whether the map tasks are those of the first imaging cycle.
+
+        Returns
+        -------
+        tuple of str
+            The names of the variables to sum.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def combine(
+        img_xds,
+        input_params,
+        config,
+        image_params,
+        n_taylor_terms,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        residual_output_name,
+        gridder,
+        *,
+        initialize_static_products,
+    ):
+        """Make the residual Taylor images from the reduced products.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
+        calls it in each imaging cycle.
+
+        Parameters
+        ----------
+        img_xds, input_params, initialize_static_products
+            As for
+            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
+        config : dict
+            The configuration of the append node
+            (:func:`~astroviper.node_tasks.imaging.image_continuum_single_field._resolve_continuum_append_configuration`).
+        image_params, mvc_model_update_approximation, gridder
+            As for
+            :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
+        n_taylor_terms : int
+            Number of Taylor terms of the residual.
+        reference_frequency : float
+            Reference frequency of the Taylor terms in Hz.
+        image_data_group_name : str
+            Image data group of the reduced products.
+        residual_output_name : str
+            Name of the residual image, ``"SKY_RESIDUAL"``.
+
+        Returns
+        -------
+        xarray.Dataset
+            The image dataset with the residual Taylor images and, with
+            ``initialize_static_products``, the Taylor PSFs.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def static_products(
+        img_xds,
+        input_params,
+        reference_frequency,
+        image_data_group_name,
+        mvc_model_update_approximation,
+        static_image_variable_names,
+    ):
+        """Make or check the primary beam of the static products and name them.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
+        calls it in the first imaging cycle, after the PSF fit.
+
+        Parameters
+        ----------
+        img_xds, input_params, reference_frequency, image_data_group_name, mvc_model_update_approximation
+            As in
+            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
+        static_image_variable_names : tuple of str
+            The image variables of the static products common to the imagers.
+
+        Returns
+        -------
+        img_xds : xarray.Dataset
+            The image dataset with the primary beam of the static products.
+        static_image_variable_names : tuple of str
+            The image variables of the static products.
+        static_variable_names : tuple of str
+            Those and the other variables the static products keep.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def fit_primary_beam_taylor(input_data, input_params):
+        """Fit the primary-beam Taylor terms of the restore to the reduced products.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
+        calls it in the first imaging cycle.
+
+        Parameters
+        ----------
+        input_data : dict
+            The reduced result; its ``"image"`` holds the reduced products.
+        input_params : dict
+            The parameters of the append node.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The fitted primary-beam Taylor terms; ``None`` without a fit.
+        """
+        raise NotImplementedError
 
     @staticmethod
     def auto_mask(
@@ -2471,7 +2796,24 @@ class ImagerContinuum(Imager):
         *,
         input_checked: bool = False,
     ):
-        """:meth:`Imager.auto_mask` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.make_auto_mask_continuum`."""
+        """Update the automatic clean mask from Taylor term zero of the residual.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_cycle_append_node`
+        calls it with ``auto_mask_params``, before the model update.
+
+        Parameters
+        ----------
+        img_xds, auto_mask_params, auto_mask_state, primary_beam_limit, threshold_reached, processing_function_threads, image_data_group_in_name, image_data_group_out_name, fft_backend, input_checked
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.make_auto_mask_continuum`.
+
+        Returns
+        -------
+        dict
+            The ``auto_mask_state`` of the next call: ``"mask"``, ``(time, 1,
+            polarization, l, m)`` bool, and ``"planes_stopped"``, ``(time, 1,
+            polarization)`` bool.
+        """
         return make_auto_mask_continuum(
             img_xds,
             auto_mask_params,
@@ -2487,7 +2829,22 @@ class ImagerContinuum(Imager):
 
     @staticmethod
     def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
-        """:meth:`Imager.residual_imaging_dict` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.build_continuum_residual_imaging_dict`."""
+        """Record the statistics of the residual for the stop test of cycle control.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.model_update_continuum_single_field`
+        calls it.
+
+        Parameters
+        ----------
+        img_xds, image_data_group_in_name, cycle_control_params
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.build_continuum_residual_imaging_dict`.
+
+        Returns
+        -------
+        dict
+            The statistics of Taylor term zero, as one frequency plane.
+        """
         return build_continuum_residual_imaging_dict(
             img_xds, image_data_group_in_name, cycle_control_params
         )
@@ -2508,7 +2865,27 @@ class ImagerContinuum(Imager):
         product_config=None,
         hessian_cache=None,
     ):
-        """:meth:`Imager.model_update` by :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`."""
+        """Update the Taylor model from the residual.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.model_update_continuum_single_field`
+        calls it.
+
+        Parameters
+        ----------
+        img_xds, deconvolver, deconvolve_params, is_first_cycle, processing_function_threads, image_data_group_in_name, image_data_group_out_name, write_back_deconvolver_residual, input_checked, product_config, hessian_cache
+            As for
+            :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`.
+        kernels : str, dict or None, optional
+            Implementations of the compute kernels, as the distributed applications
+            take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+        Returns
+        -------
+        deconvolve_dict : dict
+            The statistics of the model update.
+        return_df : pandas.DataFrame
+            Timing frame of the model update.
+        """
         from astroviper.processing_functions.imaging.model_update.model_update import (
             model_update_mtmfs_single_field,
         )
@@ -2535,7 +2912,23 @@ class ImagerContinuum(Imager):
         model_state_variables,
         input_checked=False,
     ):
-        """:meth:`Imager.accumulate_model` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.accumulate_continuum_model`."""
+        """Make the accumulated model for the next residual update.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
+        calls it after the model update, with the imager's
+        :attr:`model_state_variables`.
+
+        Parameters
+        ----------
+        model_increment_xds, previous_model_xds, model_state_variables, input_checked
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.accumulate_continuum_model`.
+
+        Returns
+        -------
+        xarray.Dataset
+            The accumulated model state.
+        """
         return accumulate_continuum_model(
             model_increment_xds,
             previous_model_xds=previous_model_xds,
@@ -2544,6 +2937,110 @@ class ImagerContinuum(Imager):
         )
 
     @staticmethod
+    def prepare_model_uv(model_xds, input_params, *, input_checked=False):
+        """Prepare the model for the visibility prediction of the next residual update.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`
+        calls it after accumulating the model.
+
+        Parameters
+        ----------
+        model_xds : xarray.Dataset
+            The accumulated image-domain Taylor model.
+        input_params : dict
+            The parameters of the append node.
+        input_checked : bool, optional
+            As in
+            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_post_update_continuum_model_state`.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The model that the visibility prediction of the next residual
+            update reads; ``None`` when that prediction starts from the
+            image-domain model.
+        """
+        raise NotImplementedError
+
+    @staticmethod
     def install_model(img_xds, model_xds):
-        """:meth:`Imager.install_model` by :func:`~astroviper.processing_functions.imaging.imager_continuum_base.install_continuum_model`."""
+        """Install the accumulated model in the final image.
+
+        :func:`~astroviper.node_tasks.imaging.image_continuum_single_field.continuum_finalize_node`
+        and
+        :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field._finalize_continuum_image`
+        call it.
+
+        Parameters
+        ----------
+        img_xds, model_xds
+            As for
+            :func:`~astroviper.processing_functions.imaging.imager_continuum_base.install_continuum_model`.
+
+        Returns
+        -------
+        xarray.Dataset
+            The image with the model.
+        """
         return install_continuum_model(img_xds, model_xds)
+
+    @staticmethod
+    def imaging_conclude(
+        img_xds,
+        image_data_group_in_residual_name,
+        processing_function_threads,
+        primary_beam_limit,
+        primary_beam_key,
+        restoration_output,
+        restoring_beam,
+        fft_backend,
+        restoration_residual_da,
+        image_dims,
+        residual_ordered,
+        model_ordered,
+        taylor_coord,
+        beam_taylor,
+        pixel_size,
+    ):
+        """Restore the Taylor terms with the correction for the primary beam.
+
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`
+        calls it with ``restoration_output`` ``"primary_beam_corrected"`` or
+        ``"both"``.
+
+        Parameters
+        ----------
+        img_xds, image_data_group_in_residual_name, processing_function_threads, primary_beam_limit, primary_beam_key, restoration_output, restoring_beam, fft_backend
+            As for
+            :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`.
+        restoration_residual_da : xarray.DataArray
+            The residual Taylor terms to restore, from the deconvolver's
+            ``prepare_restoration``.
+        image_dims : tuple of str
+            ``("time", "taylor_term", "polarization", "l", "m")``.
+        residual_ordered, model_ordered : xarray.DataArray
+            The residual to restore and the model, in the order ``image_dims``.
+        taylor_coord : xarray.DataArray
+            Their ``taylor_term`` coordinate.
+        beam_taylor : xarray.DataArray
+            PSF beam of every Taylor term, ``(time, taylor_term,
+            polarization, beam_params)``.
+        pixel_size : float
+            Pixel size in radians.
+
+        Returns
+        -------
+        products : dict of str to numpy.ndarray
+            The restored Taylor terms in the order ``image_dims``:
+            ``"primary_beam_corrected"`` and, with ``restoration_output``
+            ``"both"``, ``"apparent"``.
+        array_timing : dict
+            Its ``"apparent"`` and ``"primary_beam_corrected"`` are the seconds
+            of the two products.
+        corrected_spectral_residual : xarray.DataArray
+            The primary-beam corrected residual, in the order of
+            ``restoration_residual_da``.
+        correction_primary_beam : xarray.DataArray
+            The primary beam of the correction, in the order ``image_dims``.
+        """
+        raise NotImplementedError

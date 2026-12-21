@@ -226,10 +226,14 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   its node tasks call the methods of the continuum imagers directly.
 - **Imager methods** — `imager_cube_single_field.py`,
   `imager_continuum_single_field.py` (MFS) and
-  `imager_continuum_mvc_single_field.py` (MVC), with the interface `Imager`
-  in `imager_base.py`: static methods of an interface class, without state
-  (AGENTS.md §8). Each calls the stage function of its mode and holds the
-  glue of its mode; for the cube, `imaging_setup` adds the PSF of twice the
+  `imager_continuum_mvc_single_field.py` (MVC): static methods of an
+  interface class, without state (AGENTS.md §8). The base class of each
+  family declares its methods, with their signatures and return structures:
+  `ImagerCube` in `imager_cube_base.py` and `ImagerContinuum` in
+  `imager_continuum_base.py`, both derived from `Imager` in
+  `imager_base.py`, which holds the constants of every imager. Each method
+  calls the stage function of its mode and holds the glue of its mode; for
+  the cube, `imaging_setup` adds the PSF of twice the
   image size, `residual_update` sequences the stage itself, `combine`
   returns the image as it is, and `imaging_conclude` makes the zero model
   and calls the restore.
@@ -238,12 +242,13 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   of each stage. Those of the setup, the model update and the restore, and
   the cube imager's `residual_update`, are public and callable alone
   (they check their configuration unless `input_checked`) and share their
-  parameter descriptions (`@shares_param_docs`, 12.6). The operations of
+  parameter descriptions (`@shares_param_docs`, 12.6; those of
+  `residual_update` are at `ImagerCube`). The operations of
   `residual_update/` that it calls know nothing of the imaging mode.
 - **Free helpers in the imager modules** — `imager_cube_single_field.py`
   holds only its class. `imager_continuum_base.py` holds the continuum
-  functions that MFS and MVC share and their base class `ImagerContinuum`
-  (not registered), with the methods the two share;
+  functions that MFS and MVC share and their base class `ImagerContinuum`,
+  which implements the methods the two share;
   `imager_continuum_single_field.py` and `imager_continuum_mvc_single_field.py`
   hold, beside their classes, the functions of MFS only and of MVC only.
 - **Gridders and deconvolvers** — interface classes looked up by the user's
@@ -277,7 +282,8 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 
 - **Loop and imagers**: `imaging_cycle.py` (`imaging_cycle`);
   `imager_registry.py` (`IMAGERS`, `imager_name`); `imager_base.py`
-  (`Imager`), `imager_cube_single_field.py`, `imager_continuum_base.py`
+  (`Imager`), `imager_cube_base.py` (`ImagerCube`),
+  `imager_cube_single_field.py`, `imager_continuum_base.py`
   (`ImagerContinuum`), `imager_continuum_single_field.py`,
   `imager_continuum_mvc_single_field.py`.
 - **Setup**:
