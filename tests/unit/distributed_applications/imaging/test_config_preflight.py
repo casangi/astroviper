@@ -6,6 +6,9 @@ from xradio.measurement_set import open_processing_set
 from tests.unit.distributed_applications.imaging import (
     test_continuum as continuum_tests,
 )
+from tests.unit.distributed_applications.imaging.test_point_spread_function_cube_single_field import (
+    two_measurement_sets,
+)
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +84,7 @@ def test_generated_continuum_image_records_coordinate_and_actual_product_checks(
     assert result["input_validation"] == returned
 
 
-def _run_cube(store, output, image_params, *, single_precision_image):
+def _run_cube(store, output, image_params, *, single_precision_image, overwrite=False):
     """Run the cube entry point with a fixed zero-iteration configuration."""
     import dask
     import xarray as xr
@@ -109,8 +112,65 @@ def _run_cube(store, output, image_params, *, single_precision_image):
             n_mapping_parallelism={"frequency": 2},
             single_precision_image=single_precision_image,
             processing_function_threads=1,
+            overwrite=overwrite,
         )
     return result, xr.open_zarr(output)
+
+
+def _image(imager, store, output, processing_set):
+    """The image of a cube or MFS run of the chunk engine, replacing ``output``."""
+    image_params = continuum_tests._tw_hydra_image_params(processing_set)
+    if imager == "cube":
+        image_params["n_taylor_terms"] = 1
+        return _run_cube(
+            store, output, image_params, single_precision_image=True, overwrite=True
+        )[1]
+    return continuum_tests._run_tw_hydra_continuum(
+        store,
+        output,
+        processing_set,
+        2,
+        "mfs",
+        {"weighting": "natural"},
+        image_params=image_params,
+        io_engine="chunk",
+    )[1]
+
+
+@pytest.mark.parametrize("imager", ["cube", "mfs"])
+def test_measurement_sets_that_name_other_variables(tmp_path, generated_store, imager):
+    """The chunk reader takes the variables of every measurement set from one
+    data group. Sets that are read and name others are refused before the
+    existing output is replaced; the names of a set that is not read, here the
+    first, do not matter."""
+    import numpy as np
+
+    processing_set = open_processing_set(str(generated_store))
+    output = tmp_path / "existing.img.zarr"
+    output.mkdir()
+    (output / "marker").write_bytes(b"existing output")
+    refused = two_measurement_sets(
+        generated_store, tmp_path / "refused.ps.zarr", second={"uvw": "UVW_2"}
+    )
+    with pytest.raises(ValueError, match="ms_1.*'UVW_2' as 'uvw'.*ms_0"):
+        _image(imager, refused, output, processing_set)
+    assert [path.name for path in output.iterdir()] == ["marker"]
+    assert (output / "marker").read_bytes() == b"existing output"
+
+    first_not_read = two_measurement_sets(
+        generated_store,
+        tmp_path / "first_not_read.ps.zarr",
+        first={"uvw": "UVW_2"},
+        offsets=(5e9, 0),
+    )
+    image = _image(imager, first_not_read, output, processing_set)
+    reference = _image(
+        imager, generated_store, tmp_path / "one.img.zarr", processing_set
+    )
+    np.testing.assert_array_equal(
+        image.POINT_SPREAD_FUNCTION, reference.POINT_SPREAD_FUNCTION
+    )
+    assert np.all(np.isfinite(image.POINT_SPREAD_FUNCTION))
 
 
 def test_generated_cube_records_channel_preflight(tmp_path, generated_store):

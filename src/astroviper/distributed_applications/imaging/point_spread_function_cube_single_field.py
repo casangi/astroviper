@@ -363,14 +363,16 @@ def point_spread_function_cube_single_field(
         processes_with_mpi,
         reduce,
     )
-    from graphviper.graph_tools.coordinate_utils import (
-        interpolate_data_coords_onto_parallel_coords,
-        make_parallel_coord,
-    )
+    from graphviper.graph_tools.coordinate_utils import make_parallel_coord
     from numcodecs import Blosc
     from xradio.image import make_empty_sky_image
     from xradio.measurement_set import open_processing_set
 
+    from astroviper.distributed_applications.imaging.driver_steps import (
+        get_data_group_of_tasks,
+        map_tasks_to_input,
+        select_correlations,
+    )
     from astroviper.distributed_applications.imaging.image_cube_single_field import (
         calculate_mapping_parallelism_for_cube_imaging,
         validate_n_mapping_parallelism,
@@ -456,62 +458,41 @@ def point_spread_function_cube_single_field(
         + str(len(parallel_coords["frequency"]["data_chunks"]))
     )
 
-    # The input is opened and checked before the output is created, so that
-    # an invalid input leaves no output and an existing one untouched.
+    # The input is opened and its metadata checked before the output is
+    # created: an input that a check refuses leaves no output and an existing
+    # one untouched.
     ps_xdt = open_processing_set(ps_store, scan_intents=scan_intents)
     if len(ps_xdt) == 0:
         raise ValueError("The Processing Set is empty after the requested selection.")
-    first_ms_name, first_ms_xdt = next(iter(ps_xdt.items()))
-    ms_data_group = first_ms_xdt.dataset.attrs["data_groups"][
-        processing_set_data_group_name
-    ]
     # The roles the node tasks read; the xradio engine's loader also names
     # the correlated data it leaves out.
     roles = ("weight", "flag", "uvw")
     if io_engine == "xradio":
         roles += ("correlated_data",)
-    for role in roles:
-        if role not in ms_data_group:
-            raise KeyError(
-                f"{first_ms_name}: data group "
-                f"{processing_set_data_group_name!r} lacks {role!r}."
-            )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        calculate_observation_frequency_boundaries,
+    from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
+        check_point_spread_function_input,
     )
 
-    observation_frequency_boundaries = calculate_observation_frequency_boundaries(
-        img_xds.frequency.values, ps_xdt
+    check_point_spread_function_input(
+        ps_xdt,
+        img_xds.frequency.values,
+        group_name=processing_set_data_group_name,
+        roles=roles,
     )
-    node_task_data_mapping = interpolate_data_coords_onto_parallel_coords(
-        parallel_coords, ps_xdt
+    node_task_data_mapping = map_tasks_to_input(
+        parallel_coords, ps_xdt, img_xds, frequency_boundaries, timing={}
     )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        select_frequency_boundaries,
-    )
-
-    for task in node_task_data_mapping.values():
-        coordinate = task["task_coords"]["frequency"]
-        coordinate["frequency_boundaries"] = select_frequency_boundaries(
-            frequency_boundaries, coordinate["data"]
-        )
-        if observation_frequency_boundaries:
-            coordinate["observation_frequency_boundaries"] = {
-                name: observation_frequency_boundaries[name]
-                for name, selection in task["data_selection"].items()
-                if selection is not None
-            }
 
     # Load only the correlations that are needed (as in the imager).
-    for ms_name, ms_xdt in ps_xdt.items():
-        selection = correlation_selection(
-            ms_xdt.polarization.values, correlation_coords, ms_name
-        )
-        if selection is None:
-            continue
-        for task in node_task_data_mapping.values():
-            if task["data_selection"].get(ms_name) is not None:
-                task["data_selection"][ms_name]["polarization"] = selection
+    select_correlations(
+        node_task_data_mapping,
+        {
+            ms_name: correlation_selection(
+                ms_xdt.polarization.values, correlation_coords, ms_name
+            )
+            for ms_name, ms_xdt in ps_xdt.items()
+        },
+    )
 
     # The point spread function cube is written like the imager's image store:
     # an empty store with the kept variables' data groups, filled by the node
@@ -590,7 +571,9 @@ def point_spread_function_cube_single_field(
     input_params["io_engine"] = io_engine
     input_params["kernels"] = kernels
     input_params["output_image_format"] = output_image_format
-    input_params["data_group"] = ms_data_group
+    input_params["data_group"] = get_data_group_of_tasks(
+        node_task_data_mapping, ps_xdt, processing_set_data_group_name
+    )
     input_params["input_checked"] = True
 
     viper_graph = map(

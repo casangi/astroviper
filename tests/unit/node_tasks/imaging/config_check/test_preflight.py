@@ -230,6 +230,31 @@ def test_repeated_measurement_sets_preserve_rank_decision_and_threshold():
     assert repeated["distinct_frequency_count"] == first["distinct_frequency_count"]
 
 
+@pytest.mark.parametrize("mode", [CUBE_SINGLE_FIELD, CONTINUUM_SINGLE_FIELD])
+@pytest.mark.parametrize("role", ["correlated_data", "weight", "flag", "uvw"])
+def test_selected_measurement_sets_must_name_the_same_variables(mode, role):
+    """Only the imaging roles of the sets with selected channels are compared."""
+    processing_set, config = inputs()
+    if mode == CUBE_SINGLE_FIELD:
+        config["deconvolver"] = "hogbom"
+        config["image_params"]["n_taylor_terms"] = 1
+    other = processing_set["ms"].copy(deep=True)
+    group = other.attrs["data_groups"]["base"]
+    group.update(description="other", date="other", sky_model="OTHER")
+    processing_set["other"] = other
+    preflight_imaging_inputs(processing_set, config, mode=mode)
+
+    name = group[role]
+    group[role] = f"{name}_2"
+    renamed = other.rename({name: f"{name}_2"})
+    processing_set["other"] = renamed
+    with pytest.raises(ValueError, match=f"other: .*'{name}_2' as '{role}'.* ms "):
+        preflight_imaging_inputs(processing_set, config, mode=mode)
+
+    processing_set["other"] = renamed.assign_coords(frequency=[9e9, 9.2e9])
+    preflight_imaging_inputs(processing_set, config, mode=mode)
+
+
 def test_insufficient_nominal_frequency_coverage_is_rejected():
     processing_set, config = inputs()
     config["image_params"]["n_taylor_terms"] = 3

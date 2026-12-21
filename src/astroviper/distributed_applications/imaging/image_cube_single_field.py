@@ -1110,6 +1110,7 @@ def image_cube_single_field(
 
     from astroviper.distributed_applications.imaging.driver_steps import (
         check_task_inputs,
+        get_data_group_of_tasks,
         log_driver_timing,
         make_empty_image_xds,
         make_frequency_parallel_coords,
@@ -1285,17 +1286,6 @@ def image_cube_single_field(
     if len(ps_xdt) == 0:
         raise ValueError("The Processing Set is empty after the requested selection.")
 
-    # The chunk engine's node-task loader reconstructs the processing set from the
-    # data group's variables only, so it needs the resolved role->variable
-    # mapping. Read it once here (from the first MS) and forward it to every
-    # node task rather than re-reading it per task. (The lazy inputs of a
-    # Measurement Set v2 carry each MSv4's own data group instead.)
-    if io_engine == "chunk" and not input_is_msv2:
-        first_ms = next(iter(ps_xdt.values()))
-        input_params["data_group"] = first_ms.dataset.attrs["data_groups"][
-            processing_set_data_group_name
-        ]
-
     node_task_data_mapping = map_tasks_to_input(
         parallel_coords,
         ps_xdt,
@@ -1343,6 +1333,16 @@ def image_cube_single_field(
         timing=timing_distributed_application,
     )
     img_xds.attrs["input_validation"] = spectral_diagnostics
+
+    # The chunk engine's node-task loader reconstructs the processing set from the
+    # data group's variables only, so it needs the resolved role->variable
+    # mapping. Read it once here and forward it to every node task rather than
+    # re-reading it per task. (The lazy inputs of a Measurement Set v2 carry
+    # each MSv4's own data group instead.)
+    if io_engine == "chunk" and not input_is_msv2:
+        input_params["data_group"] = get_data_group_of_tasks(
+            node_task_data_mapping, ps_xdt, processing_set_data_group_name
+        )
 
     start = time.time()
     if output_image_format == "zarr":

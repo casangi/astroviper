@@ -180,6 +180,34 @@ def select_correlations(node_task_data_mapping, correlation_selections):
                 task["data_selection"][ms_name]["polarization"] = selection
 
 
+def get_data_group_of_tasks(node_task_data_mapping, ps_xdt, data_group_name):
+    """The role->variable mapping that the loaders of all node tasks get.
+
+    It is that of the first measurement set that a task reads: the input checks
+    require those that are read, and only those, to name the same variables.
+
+    Parameters
+    ----------
+    node_task_data_mapping : dict
+        The node-task data mapping.
+    ps_xdt : xarray.DataTree
+        The input processing set.
+    data_group_name : str
+        The data group to image.
+
+    Returns
+    -------
+    dict
+    """
+    read = {
+        ms_name
+        for task in node_task_data_mapping.values()
+        for ms_name in task["data_selection"]
+    }
+    first_ms = next(ms_xdt for ms_name, ms_xdt in ps_xdt.items() if ms_name in read)
+    return first_ms.dataset.attrs["data_groups"][data_group_name]
+
+
 def check_task_inputs(
     node_task_data_mapping, ps_xdt, config, *, image_params, mode, timing
 ):

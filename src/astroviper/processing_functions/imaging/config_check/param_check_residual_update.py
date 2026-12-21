@@ -14,6 +14,9 @@ from astroviper.processing_functions.imaging.config_check._predicates import (
 )
 from astroviper.utils.param_docs import shares_param_docs
 
+# The data group roles whose variables the cube and continuum imagers load.
+IMAGING_DATA_GROUP_ROLES = ("correlated_data", "weight", "flag", "uvw")
+
 # ========================================================================
 # Configuration checks
 # ========================================================================
@@ -477,7 +480,6 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     """
     mode.require_supported()
     group_name = config.get("processing_set_data_group_name", "corrected")
-    group = source.attrs.get("data_groups", {}).get(group_name)
 
     # --- Spectral units ---
     # Metadata are compared in Hz; never interpret another unit as Hz.
@@ -488,14 +490,12 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
         )
 
     # --- Role targets ---
-    # A registered role is insufficient if its variable is absent on disk.
-    if group is None:
-        raise KeyError(f"{measurement_set}: data group {group_name!r} is missing.")
-    for role in ("correlated_data", "weight", "flag", "uvw"):
-        if role not in group or group[role] not in source:
-            raise KeyError(
-                f"{measurement_set}: data group {group_name!r} lacks {role!r} or its variable."
-            )
+    group = check_data_group_roles(
+        source,
+        IMAGING_DATA_GROUP_ROLES,
+        group_name=group_name,
+        measurement_set=measurement_set,
+    )
 
     # --- Sample axes ---
     # These shapes are metadata, so mismatches need no visibility I/O to find.
@@ -568,6 +568,125 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
                 image["frequency_coords"],
                 frequency_boundaries=boundaries,
             )
+
+
+def check_data_group_roles(
+    source, roles, *, group_name, measurement_set, not_loaded=()
+):
+    """Require a data group to name the variables of ``roles`` and the source to hold them.
+
+    Parameters
+    ----------
+    source : xarray.Dataset
+        Lazy Measurement Set dataset; only its attributes and variable names
+        are read.
+    roles : sequence of str
+        The data group roles to check.
+    group_name : str
+        The data group.
+    measurement_set : str
+        Dataset name included in failures.
+    not_loaded : sequence of str, optional
+        Those of ``roles`` whose variable is named but not loaded: the source
+        need not hold it.
+
+    Returns
+    -------
+    dict
+        The data group, as the source registers it.
+    """
+    group = source.attrs.get("data_groups", {}).get(group_name)
+    if group is None:
+        raise KeyError(f"{measurement_set}: data group {group_name!r} is missing.")
+    # A registered role is insufficient if its variable is absent on disk.
+    for role in roles:
+        if role not in group or (role not in not_loaded and group[role] not in source):
+            raise KeyError(
+                f"{measurement_set}: data group {group_name!r} lacks {role!r} or its variable."
+            )
+    return group
+
+
+def check_data_groups_agree(data_groups, roles, *, group_name):
+    """Require the measurement sets of a run to name the same variables.
+
+    The node tasks get one role->variable mapping for all the measurement sets
+    they read.
+
+    Parameters
+    ----------
+    data_groups : mapping
+        ``{measurement set name: data group}`` of the measurement sets that a
+        task reads.
+    roles : sequence of str
+        The data group roles to compare; every other entry, such as the
+        description and the date, may differ.
+    group_name : str
+        The data group, for the message.
+    """
+    for name, group in data_groups.items():
+        first_name, first_group = next(iter(data_groups.items()))
+        for role in roles:
+            if group[role] != first_group[role]:
+                raise ValueError(
+                    f"{name}: data group {group_name!r} names {group[role]!r} as "
+                    f"{role!r}, but that of {first_name} names {first_group[role]!r}. "
+                    "Measurement sets imaged together must name the same variables."
+                )
+
+
+def check_point_spread_function_input(
+    processing_set, image_frequencies, *, group_name, roles
+):
+    """Check the input of a point spread function run before its output is created.
+
+    Every measurement set that a task reads must have ``roles`` in its data
+    group, all of them naming the same variables, and every image channel must
+    have data. A measurement set without a channel in the image is not read,
+    and not checked. The correlated data are not loaded, so only their role is
+    checked.
+
+    Parameters
+    ----------
+    processing_set : xarray.DataTree or mapping
+        Lazy input measurement sets; only coordinates, attributes and variable
+        names are read.
+    image_frequencies : array-like
+        Frequencies of all image channels in Hz.
+    group_name : str
+        The data group.
+    roles : sequence of str
+        The data group roles that the node tasks use.
+    """
+    from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
+
+    image_frequencies = np.asarray(image_frequencies)
+    has_data = np.zeros(image_frequencies.size, dtype=bool)
+    data_groups = {}
+    for name, child in processing_set.items():
+        # The mapping by which the graph selects each task's data.
+        image_channels = map_to_nearest_coordinate(
+            child.frequency.values, image_frequencies
+        )
+        image_channels = image_channels[image_channels >= 0]
+        if not image_channels.size:
+            continue
+        has_data[image_channels] = True
+        data_groups[name] = check_data_group_roles(
+            child.dataset,
+            roles,
+            group_name=group_name,
+            measurement_set=name,
+            not_loaded=("correlated_data",),
+        )
+    check_selected_samples(data_groups)
+    check_data_groups_agree(data_groups, roles, group_name=group_name)
+    if not np.all(has_data):
+        channels = np.flatnonzero(~has_data)
+        raise ValueError(
+            "No measurement set has data for the image channels "
+            f"{channels.tolist()}, at {image_frequencies[channels].tolist()} Hz."
+        )
 
 
 # ========================================================================

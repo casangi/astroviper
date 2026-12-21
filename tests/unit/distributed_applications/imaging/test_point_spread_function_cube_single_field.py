@@ -4,6 +4,7 @@ the refusal of a Measurement Set v2, and the input checks that leave the
 output untouched."""
 
 import importlib
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -231,10 +232,10 @@ def linear_ps_store(tmp_path_factory):
     return simulated["ps_store"]
 
 
-def _linear_psf(ps_store, output_image_format, **options):
+def _linear_psf(ps_store, output_image_format, frequency_coords=(3e9,), **options):
     return psf_module.point_spread_function_cube_single_field(
         ps_store,
-        {**_image_params([3e9]), "polarization_coords": ["I", "Q"]},
+        {**_image_params(frequency_coords), "polarization_coords": ["I", "Q"]},
         {"weighting": "natural"},
         instrument_polarization_basis="linear",
         output_image_format=output_image_format,
@@ -252,8 +253,6 @@ def _files(directory):
 
 def _without_role(ps_store, directory, role):
     """A copy of ``ps_store`` whose data group ``base`` lacks ``role``."""
-    import shutil
-
     import zarr
 
     copy = directory / f"no_{role}.ps.zarr"
@@ -340,6 +339,148 @@ def test_an_unknown_data_group_leaves_an_existing_output_untouched(
             overwrite=True,
         )
     assert _files(tmp_path) == before
+
+
+def two_measurement_sets(ps_store, path, *, first=None, second=None, offsets=(0, 0)):
+    """A processing set of two copies, ``ms_0`` and ``ms_1``, of the one
+    measurement set of ``ps_store``.
+
+    ``first`` and ``second`` are ``{role: variable}`` for the data group
+    ``base`` of each copy, which stores the role's variable under that name
+    (``"MISSING"``: holds no such variable); ``offsets`` (Hz) shift their
+    frequencies.
+    """
+    import zarr
+
+    shutil.copytree(ps_store, path)
+    (ms_path,) = (child for child in path.iterdir() if child.is_dir())
+    ms_path.rename(path / "ms_0")
+    shutil.copytree(path / "ms_0", path / "ms_1")
+    for name, roles, offset in zip(
+        ("ms_0", "ms_1"), (first or {}, second or {}), offsets, strict=True
+    ):
+        ms_group = zarr.open_group(str(path / name), mode="r+")
+        ms_group["frequency"][:] = ms_group["frequency"][:] + offset
+        data_groups = dict(ms_group.attrs["data_groups"])
+        for role, variable in roles.items():
+            stored = path / name / data_groups["base"][role]
+            if variable == "MISSING":
+                shutil.rmtree(stored)
+            else:
+                stored.rename(path / name / variable)
+        data_groups["base"] = {**data_groups["base"], **roles}
+        ms_group.attrs["data_groups"] = data_groups
+    zarr.consolidate_metadata(str(path))
+    return str(path)
+
+
+@pytest.fixture(scope="module")
+def written_psf(linear_ps_store, tmp_path_factory):
+    """The directory of a written point spread function, per output format."""
+    directories = {}
+    for output_image_format in ("zarr", "fits"):
+        directory = tmp_path_factory.mktemp(f"written_{output_image_format}")
+        _linear_psf(
+            linear_ps_store,
+            output_image_format,
+            image_store=str(directory / "psf"),
+            processing_set_data_group_name="base",
+        )
+        directories[output_image_format] = directory
+    return directories
+
+
+@pytest.mark.parametrize("output_image_format", ["zarr", "fits"])
+@pytest.mark.parametrize(
+    "changes, frequency_coords, n_tasks, error, match",
+    [
+        ({}, [9e9], 1, ValueError, "no source channels match"),
+        ({}, [3e9, 3.2e9, 3.4e9, 3.6e9], 4, ValueError, r"image channels \[3\]"),
+        ({}, [3e9, 3.1e9, 3.2e9], 1, ValueError, r"image channels \[1\]"),
+        # The task's one visibility channel would be used for both channels.
+        ({}, [3.4e9, 3.6e9], 1, ValueError, r"image channels \[1\]"),
+        ({"first": {"uvw": "MISSING"}}, [3e9], 1, KeyError, "ms_0.*lacks 'uvw'"),
+        ({"second": {"uvw": "MISSING"}}, [3e9], 1, KeyError, "ms_1.*lacks 'uvw'"),
+        ({"second": {"uvw": "UVW_2"}}, [3e9], 1, ValueError, "ms_1.*'UVW_2' as 'uvw'"),
+    ],
+    ids=[
+        "no channel has data",
+        "one task of several has no data",
+        "one channel of a task has no data",
+        "one channel of a task with one visibility channel has no data",
+        "the first set lacks a variable",
+        "the second set lacks a variable",
+        "the second set names another variable",
+    ],
+)
+def test_a_refused_input_touches_no_output(
+    linear_ps_store,
+    written_psf,
+    tmp_path,
+    output_image_format,
+    changes,
+    frequency_coords,
+    n_tasks,
+    error,
+    match,
+):
+    """An empty destination stays empty and an existing output, which
+    overwrite=True would replace, keeps every byte."""
+    ps_store = two_measurement_sets(linear_ps_store, tmp_path / "ps.zarr", **changes)
+    empty, existing = tmp_path / "empty", tmp_path / "existing"
+    empty.mkdir()
+    shutil.copytree(written_psf[output_image_format], existing)
+    before = _files(existing)
+    assert any("POINT_SPREAD_FUNCTION" in name for name in before)
+    for directory in (empty, existing):
+        with pytest.raises(error, match=match):
+            _linear_psf(
+                ps_store,
+                output_image_format,
+                frequency_coords,
+                image_store=str(directory / "psf"),
+                processing_set_data_group_name="base",
+                n_mapping_parallelism={"frequency": n_tasks},
+                # FITS output needs the chunk engine.
+                io_engine="xradio" if output_image_format == "zarr" else "chunk",
+                overwrite=True,
+            )
+    assert _files(empty) == {}
+    assert _files(existing) == before
+
+
+@pytest.mark.parametrize("io_engine", ["chunk", "xradio"])
+@pytest.mark.parametrize(
+    "changes, n_read",
+    [
+        ({}, 2),
+        # The correlated data are not loaded.
+        ({name: {"correlated_data": "MISSING"} for name in ("first", "second")}, 2),
+        # A measurement set outside the image's frequencies is not read.
+        ({"first": {"uvw": "UVW_2"}, "offsets": (5e9, 0)}, 1),
+        ({"second": {"uvw": "MISSING"}, "offsets": (0, 5e9)}, 1),
+    ],
+    ids=["two sets", "no correlated data", "first set not read", "second set not read"],
+)
+def test_two_measurement_sets(linear_ps_store, tmp_path, io_engine, changes, n_read):
+    """Every measurement set that is read adds its weights, and the data groups
+    of the others do not matter."""
+    ps_store = two_measurement_sets(linear_ps_store, tmp_path / "ps.zarr", **changes)
+    options = dict(
+        frequency_coords=[3e9, 3.2e9, 3.4e9],
+        processing_set_data_group_name="base",
+        io_engine=io_engine,
+        # XRADIO's selection by scan intent reads the correlated data.
+        scan_intents=None,
+    )
+    one = _linear_psf(linear_ps_store, "zarr", **options)
+    properties = _linear_psf(
+        ps_store, "zarr", image_store=str(tmp_path / "psf"), **options
+    )
+    np.testing.assert_allclose(
+        properties.SUM_OF_WEIGHTS, n_read * one.SUM_OF_WEIGHTS, rtol=1e-6
+    )
+    xr.testing.assert_identical(properties.UV_DISTANCE_MAX, one.UV_DISTANCE_MAX)
 
 
 def test_both_io_engines_and_fits_write_the_same_cube(tmp_path):

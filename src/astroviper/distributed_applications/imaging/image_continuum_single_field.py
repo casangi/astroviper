@@ -3240,6 +3240,7 @@ def image_continuum_single_field(
 
     from astroviper.distributed_applications.imaging.driver_steps import (
         check_task_inputs,
+        get_data_group_of_tasks,
         log_driver_timing,
         make_empty_image_xds,
         make_frequency_parallel_coords,
@@ -3477,10 +3478,9 @@ def image_continuum_single_field(
     # Node-task loaders need the resolved role->variable mapping. In addition to
     # supporting the direct-Zarr path, this lets cached-grid MFS cycles omit the
     # observed correlated-data variable from ordinary eager loads.
-    first_ms = next(iter(ps_xdt.values()))
-    input_params["data_group"] = first_ms.dataset.attrs["data_groups"][
-        processing_set_data_group_name
-    ]
+    input_params["data_group"] = get_data_group_of_tasks(
+        node_task_data_mapping, ps_xdt, processing_set_data_group_name
+    )
 
     # Load only the correlations that are needed: their index positions are
     # added to the selection of every measurement set that holds more (or

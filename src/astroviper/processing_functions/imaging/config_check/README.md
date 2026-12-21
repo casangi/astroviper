@@ -177,6 +177,13 @@ common Taylor basis. The node-layer metadata helper inspects coordinates,
 attributes, shapes, and dtypes. It does not load visibility, statistical-weight,
 flag, time-centroid, or UVW arrays, calculate imaging weights, or construct PSFs.
 
+The node tasks get one role-to-variable mapping for all Measurement Sets, so
+`check_data_groups_agree` requires the data groups of the sets with selected
+channels to name the same variables for the roles imaging reads. Other entries of
+a data group may differ. `point_spread_function_cube_single_field` runs
+`check_point_spread_function_input` instead of the full preflight: the roles its
+node tasks read, the same agreement, and data for every image channel.
+
 Preflight approximates every selected frequency sample with `q_nu = 1`. For
 `x_nu = (frequency_nu - reference_frequency) / reference_frequency`, the Taylor
 design is `A_nu,k = x_nu**k`. Its support is nominal: an available coordinate is

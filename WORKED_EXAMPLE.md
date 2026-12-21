@@ -82,7 +82,9 @@ so a configuration or an input that a check refuses leaves no image behind.
    the tasks (`check_channel_partitions`), then runs `preflight_imaging_inputs`
    (`node_tasks/imaging/config_check.py`) on the metadata of the lazy input,
    timed as `T_input_preflight`; its spectral diagnostics are kept in
-   `img_xds.attrs["input_validation"]` and in the returned dict.
+   `img_xds.attrs["input_validation"]` and in the returned dict. The
+   measurement sets that are read must name the same variables: the node tasks'
+   chunk reader gets one data group for all of them (`get_data_group_of_tasks`).
 4. **Output creation**, the first write.
    `astroviper.utils.io.write_zarr_image_store(...)` (XRADIO's
    `write_image(..., out_format="zarr")`: creates the image store with
