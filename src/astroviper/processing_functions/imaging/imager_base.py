@@ -179,7 +179,7 @@ class Imager(metaclass=Interface):
         ----------
         ps_xdt, img_xds, image_params, model_exists, processing_set_data_group_name, instrument_polarization_basis, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_in_name, image_data_group_out_name, last_residual_update, gridding_kernel_params, input_checked, gridder
             As for
-            :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_cube_single_field`.
+            :meth:`~astroviper.processing_functions.imaging.imager_cube_single_field.ImagerCubeSingleField.residual_update`.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.

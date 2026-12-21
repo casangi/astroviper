@@ -9,6 +9,9 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging import config_check
+from astroviper.processing_functions.imaging.imager_cube_single_field import (
+    ImagerCubeSingleField,
+)
 
 
 @pytest.mark.parametrize("kind", ["cube", "continuum"])
@@ -46,8 +49,7 @@ def test_public_driver_rejects_numerics_before_opening_or_writing(
 @pytest.mark.parametrize("kind", ["cube", "continuum"])
 def test_direct_residual_entries_validate_before_reading_data(layer, kind):
     if kind == "cube" and layer == "processing_functions":
-        path = "astroviper.processing_functions.imaging.residual_update.residual_update"
-        name = "residual_update_cube_single_field"
+        function = ImagerCubeSingleField.residual_update
     else:
         path = (
             "astroviper.processing_functions.imaging.imager_continuum_base"
@@ -59,7 +61,7 @@ def test_direct_residual_entries_validate_before_reading_data(layer, kind):
             if kind == "cube"
             else "residual_update_continuum_single_field"
         )
-    function = getattr(importlib.import_module(path), name)
+        function = getattr(importlib.import_module(path), name)
     # Supply inert values for required data arguments: validation must run first.
     arguments = {
         n: None

@@ -159,7 +159,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 | Stage | When | Imager method | Stage function |
 | --- | --- | --- | --- |
 | Setup | once, before the loop | `imaging_setup` | `imaging_setup/imaging_setup.py::imaging_setup_single_field` |
-| Residual update | every cycle | `residual_update` | `residual_update/residual_update.py::residual_update_cube_single_field` |
+| Residual update | every cycle | `residual_update` | none: the method runs the operations of `residual_update/` and the gridder |
 | Combine | every cycle | `combine` | none: one task makes the whole cube |
 | Masks and checks | every cycle | `auto_mask`, with `auto_mask_params` | `image_analysis/make_auto_mask.py::make_auto_mask` |
 | Stop test | every cycle | `residual_imaging_dict` | `utils/cycle_control.py::build_residual_imaging_dict` |
@@ -177,9 +177,11 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   update receives in its `deconvolve_params`. Before the loop
   `imaging_cycle` also makes `cycle_control_state`
   (`make_cycle_control_state_from_params`).
-- **Residual update** — `residual_update_cube_single_field`: once a model
-  exists, degrid it (the gridder's `image_to_uv`, then
-  `make_visibility_model_single_field`) and form the residual visibilities
+- **Residual update** — the imager's `residual_update` is the sequence
+  itself: the gridding kernel (`make_gridding_kernel`); once a model
+  exists, its visibilities (`predict_model_visibilities_single_field`:
+  the gridder's `image_to_uv`, the turn to the correlation basis, then
+  `make_visibility_model_single_field`) and the residual visibilities
   (`calculate_residual_visibilities`); then grid the visibilities
   (`make_undeconvolved_image_single_field`) and transform the grid to the
   residual image (the gridder's `uv_to_image`), in the correlation basis,
@@ -228,14 +230,16 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   in `imager_base.py`: static methods of an interface class, without state
   (AGENTS.md §8). Each calls the stage function of its mode and holds the
   glue of its mode; for the cube, `imaging_setup` adds the PSF of twice the
-  image size, `combine` returns the image as it is, and `imaging_conclude`
-  makes the zero model and calls the restore.
+  image size, `residual_update` sequences the stage itself, `combine`
+  returns the image as it is, and `imaging_conclude` makes the zero model
+  and calls the restore.
 - **Stage functions** — in the stage directories `imaging_setup/`,
   `residual_update/`, `model_update/` and `imaging_conclude/`: the science
-  of each stage. Those of the setup, the residual
-  update, the model update and the restore are public and callable alone
+  of each stage. Those of the setup, the model update and the restore, and
+  the cube imager's `residual_update`, are public and callable alone
   (they check their configuration unless `input_checked`) and share their
-  parameter descriptions (`@shares_param_docs`, 12.6).
+  parameter descriptions (`@shares_param_docs`, 12.6). The operations of
+  `residual_update/` that it calls know nothing of the imaging mode.
 - **Free helpers in the imager modules** — `imager_cube_single_field.py`
   holds only its class. `imager_continuum_base.py` holds the continuum
   functions that MFS and MVC share and their base class `ImagerContinuum`
@@ -290,6 +294,8 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
     `simulation/antenna_beams.py::symmetric_beam_response`).
   - PSF fit: `image_analysis/point_spread_function_gaussian_fit.py`.
 - **Residual update**:
+  - Prediction (model image → vis): `residual_update/make_visibility_model.py`
+    (`predict_model_visibilities_single_field`).
   - Degridding (model uv grid → vis): `residual_update/make_visibility_model.py`
     (`make_visibility_model_single_field`) →
     `residual_update/make_visibility_grid.py` (`get_visibility_grid_single_field`).
@@ -369,8 +375,8 @@ derives `complex_dtype`/`float_dtype` from it and forwards `complex_dtype` to
 the PSF builder (`make_point_spread_function_single_field`:
 `add_uv_sampling_grid_single_field` and the gridder's `uv_to_image`) and
 `float_dtype` to the primary beam; every residual update
-(`residual_update_cube_single_field`) derives `complex_dtype` and forwards it
-to the gridder's `image_to_uv`, to `make_undeconvolved_image_single_field`
+(`ImagerCubeSingleField.residual_update`) derives `complex_dtype` and
+forwards it to the gridder's `image_to_uv`, to `make_undeconvolved_image_single_field`
 (`add_visibility_grid_single_field`) and to the gridder's
 `uv_to_image`; for the anti-alias gridder these are `fft_norm_img_xds` and
 `ifft_norm_img_xds`. The cube imager's `imaging_setup` derives it for the

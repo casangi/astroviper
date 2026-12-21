@@ -167,10 +167,6 @@ CHAIN = {
     ): KEYWORD,
     (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_single_field"): KEYWORD,
     (
-        f"{IM}/residual_update/residual_update.py",
-        "residual_update_cube_single_field",
-    ): KEYWORD,
-    (
         f"{IM}/imaging_setup/make_point_spread_function.py",
         "make_point_spread_function_single_field",
     ): KEYWORD,
@@ -350,6 +346,10 @@ CHAIN = {
     (
         f"{IM}/imager_continuum_mvc_single_field.py",
         "make_undeconvolved_image_mvc_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_update/make_visibility_model.py",
+        "predict_model_visibilities_single_field",
     ): KEYWORD,
     (
         f"{IM}/residual_update/make_visibility_model.py",

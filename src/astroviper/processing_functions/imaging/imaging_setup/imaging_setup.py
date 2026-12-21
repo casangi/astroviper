@@ -1006,7 +1006,7 @@ def imaging_setup_single_field(
 
     The dirty image and the residual visibilities are NOT made here -- they are
     per-cycle work done by
-    :func:`~astroviper.processing_functions.imaging.residual_update.residual_update.residual_update_cube_single_field`.
+    :meth:`~astroviper.processing_functions.imaging.imager_cube_single_field.ImagerCubeSingleField.residual_update`.
     The image dataset is returned in the Stokes basis (the state the first
     residual update expects), with the residual data group created and
     populated with the PSF and primary beam.

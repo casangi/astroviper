@@ -1,4 +1,4 @@
-"""Unit tests for :mod:`astroviper.processing_functions.imaging.residual_update.residual_update`.
+"""Unit tests for the residual update of the cube imager.
 
 The residual update must work for whichever measurement-set data group is
 imaged (``processing_set_data_group_name``), not only ``"base"``: the loaders
@@ -26,14 +26,14 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_
 from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_lookup import (
     stencil_values,
 )
+from astroviper.processing_functions.imaging.imager_cube_single_field import (
+    ImagerCubeSingleField,
+)
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     imaging_setup_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_single_field,
-)
-from astroviper.processing_functions.imaging.residual_update.residual_update import (
-    residual_update_cube_single_field,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -184,7 +184,7 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
     img_xds, _ = imaging_setup_single_field(
         ps_xdt, _empty_image(), image_params, {"weighting": "natural"}, **common
     )
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     dirty_peak = float(np.abs(img_xds["SKY_RESIDUAL"].sel(polarization="I")).max())
@@ -192,7 +192,7 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
 
     # One model update's worth of model: the true source.
     img_xds = _add_point_source_model(img_xds)
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
 
@@ -256,7 +256,7 @@ def test_residual_update_leaves_the_model_unchanged(
         **common,
     )
     common["instrument_polarization_basis"] = basis
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     img_xds = _add_point_source_model(img_xds)
@@ -264,7 +264,7 @@ def test_residual_update_leaves_the_model_unchanged(
     model.values[...] = np.random.default_rng(1).standard_normal(model.shape)
     before = model.copy(deep=True)
 
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
 
@@ -321,12 +321,12 @@ def test_residual_update_gives_the_basis_only_to_a_gridder_that_makes_model_grid
         **common,
     )
     common["instrument_polarization_basis"] = "circular"
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     dirty_peak = float(np.abs(img_xds["SKY_RESIDUAL"].sel(polarization="I")).max())
     img_xds = _add_point_source_model(img_xds)
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
 
@@ -546,12 +546,12 @@ def test_residual_of_the_true_model_is_the_degrid_error(gridding_kernel_params, 
     img_xds, _ = imaging_setup_single_field(
         ps_xdt, img_xds, image_params, {"weighting": "natural"}, **common
     )
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     img_xds = _add_point_source_model(img_xds, flux=0.0)
     img_xds["SKY_MODEL"].values[0, 0, 0, i, j] = 1.0
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
     residual = ps_xdt["ms_0"]["VISIBILITY_RESIDUAL"].values[0, :, 0, 0]

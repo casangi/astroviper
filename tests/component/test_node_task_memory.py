@@ -138,6 +138,7 @@ import astroviper.distributed_applications as distributed_applications
 import astroviper.node_tasks.imaging as node_tasks_imaging
 from astroviper.distributed_applications.imaging import image_cube_single_field
 from astroviper.processing_functions.image_analysis import correcting_beam
+from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.data_tree import release_data_tree
 from astroviper.utils.telescope_layout import read_telescope_layout
@@ -191,7 +192,8 @@ CYCLE_CONTROL_PARAMS = {
 RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 
 # --- the phases and their budgets --------------------------------------------
-# Every entry names a function the node task calls (module, attribute) and
+# Every entry names a function the node task calls (module, attribute, or
+# module, imager.method) and
 # the memory, in image planes, the phase may add at its own peak above the
 # traced memory at its start. Measured on Linux x86-64 with the versions CI
 # installs (Python 3.11, 3.12 and 3.13; NumPy 2, scipy FFT backend; zarr
@@ -242,8 +244,8 @@ PHASES = [
         10.5,
     ),
     (
-        "astroviper.processing_functions.imaging.residual_update.residual_update",
-        "residual_update_cube_single_field",
+        "astroviper.processing_functions.imaging.imager_cube_single_field",
+        "ImagerCubeSingleField.residual_update",
         8.3,
     ),
     (
@@ -833,10 +835,13 @@ class MemoryMonitor:
 
     def watch_phase(self, monkeypatch, module_name, attribute):
         """Wrap one function the node task looks up in ``module_name`` when it
-        runs. The peak is measured from a reset at the start of the call, so
-        the phases must not nest."""
+        runs, or one method of an imager, which it looks up in ``IMAGERS``.
+        The peak is measured from a reset at the start of the call, so the
+        phases must not nest."""
         module = importlib.import_module(module_name)
-        original = getattr(module, attribute)
+        owner, _, name = attribute.rpartition(".")
+        imager = getattr(module, owner) if owner else None
+        original = getattr(imager or module, name)
         monitor = self
 
         @functools.wraps(original)
@@ -898,7 +903,13 @@ class MemoryMonitor:
                             continue
                         phase[key] = max(phase.get(key, value), value)
 
-        monkeypatch.setattr(module, attribute, watched)
+        if imager is None:
+            monkeypatch.setattr(module, attribute, watched)
+        else:
+            watched_imager = type(imager)(
+                owner, (imager,), {name: staticmethod(watched)}
+            )
+            monkeypatch.setitem(IMAGERS, imager.name, watched_imager)
 
 
 class ImportMemory:

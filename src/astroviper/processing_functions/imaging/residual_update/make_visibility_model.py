@@ -90,6 +90,167 @@ def make_visibility_model_single_field(
         )
 
 
+def predict_model_visibilities_single_field(
+    ps_xdt,
+    img_xds,
+    image_params,
+    gcf_xds,
+    ms_data_group_in_name,
+    image_data_group_in_name,
+    instrument_polarization_basis,
+    processing_function_threads,
+    fft_backend,
+    fft_padding,
+    complex_dtype,
+    gridder,
+    *,
+    kernels: str | dict | None = None,
+):
+    """Predict the visibilities of the sky model of an image in the Stokes basis.
+
+    Makes the uv grid of the model, turns the image dataset to the correlation
+    basis, degrids the grid (:func:`make_visibility_model_single_field`) into
+    the ``model`` data group of every measurement set and frees it.
+
+    The model is taken out of the dataset before that turn and returned as it
+    is: the round trip to the correlations and back rounds with Q, U or V in it.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        Processing set; ``VISIBILITY_MODEL`` is written into each measurement
+        set in place.
+    img_xds : xarray.Dataset
+        Image dataset in the Stokes basis holding the model, modified in place.
+    image_params : dict
+        Image geometry and output coordinates, for the gridder's ``image_to_uv``.
+    gcf_xds : xarray.Dataset or None
+        The ``gcf_xds`` of the gridding kernel; ``None`` for a gridder without one.
+    ms_data_group_in_name : str
+        Measurement-set data group being imaged.
+    image_data_group_in_name : str
+        Image data group whose ``"sky"`` is the model.
+    instrument_polarization_basis : str
+        Correlation basis of the visibilities: ``"linear"`` or ``"circular"``.
+    processing_function_threads : int
+        Threads handed to the FFT and the degridder.
+    fft_backend : str
+        FFT library (see :mod:`astroviper.processing_functions.fft`).
+    fft_padding : float or None
+        Padding factor of the uv grid; ``None`` for a gridder without one.
+    complex_dtype : numpy.dtype
+        Complex precision of the uv grid of the model.
+    gridder : str
+        Registry name of the gridder.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    img_xds : xarray.Dataset
+        The image dataset in the correlation basis, without the model.
+    model : xarray.DataArray
+        The model in the Stokes basis, under the name it had in ``img_xds``.
+    T_fft_degrid, T_transform_pol, T_degrid : float
+        Seconds of the gridder's ``image_to_uv``, of the basis changes and of
+        the degridding.
+    """
+    import time
+
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        transform_polarization_basis,
+    )
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+
+    # The uv grid is made from the model's Stokes planes, combined into the
+    # correlations as they are padded, before the dataset turns to that basis
+    # (which relabels the grid). A gridder that degrids from the model image
+    # takes no basis: a copy of the model is converted below.
+    start = time.time()
+    img_xds = GRIDDERS[gridder].image_to_uv(
+        img_xds,
+        image_params=image_params,
+        plane_dim="frequency",
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_in_name,
+        image_data_group_out_modified={
+            "visibility": "VISIBILITY_MODEL",
+        },
+        overwrite=True,
+        image_data_variables_keep=["sky"],
+        processing_function_threads=processing_function_threads,
+        fft_backend=fft_backend,
+        data_variables_to_process=None,
+        complex_dtype=complex_dtype,
+        gcf_xds=gcf_xds,
+        new_polarization_basis=(
+            None
+            if GRIDDERS[gridder].degrid_role == "sky"
+            else instrument_polarization_basis
+        ),
+        kernels=kernels,
+    )
+    T_fft_degrid = time.time() - start
+    model_name = img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
+    model = img_xds[model_name]
+    del img_xds[model_name]
+
+    start = time.time()
+    img_xds = transform_polarization_basis(
+        img_xds,
+        new_polarization_basis=instrument_polarization_basis,
+        overwrite=True,
+    )
+    T_transform_pol = time.time() - start
+
+    if GRIDDERS[gridder].degrid_role == "sky":
+        # A gridder that degrids from the model image reads a copy of the
+        # model in the correlation basis.
+        start = time.time()
+        img_xds[model_name] = transform_polarization_basis(
+            model.to_dataset().copy(deep=True),
+            new_polarization_basis=instrument_polarization_basis,
+            overwrite=True,
+        )[model_name]
+        T_transform_pol += time.time() - start
+
+    start = time.time()
+    make_visibility_model_single_field(
+        ps_xdt,
+        img_xds,
+        gcf_xds,
+        ms_data_group_in_name=ms_data_group_in_name,
+        ms_data_group_out_name="model",
+        ms_data_group_out_modified={
+            "correlated_data": "VISIBILITY_MODEL",
+        },
+        image_data_group_in_name=image_data_group_in_name,
+        processing_function_threads=processing_function_threads,
+        fft_padding=fft_padding,
+        gridder=gridder,
+        kernels=kernels,
+    )
+    T_degrid = time.time() - start
+
+    if GRIDDERS[gridder].degrid_role == "sky":
+        del img_xds[model_name]
+    else:
+        # The model uv grid is fully consumed by the degridder above and is
+        # rebuilt from the sky model by fft_norm_img_xds next cycle, so free
+        # its ~2.9 GB (13 500² x 2 pol complex64) now. Otherwise it sits
+        # resident through the gridding phase that follows, coexisting with the
+        # equally sized VISIBILITY grid -- at 14 workers per node that
+        # doubled grid residency was part of the 2026-08-16 multi-cycle OOM.
+        model_uv_grid_name = img_xds.attrs["data_groups"][image_data_group_in_name][
+            GRIDDERS[gridder].degrid_role
+        ]
+        img_xds.xr_img.delete_data_variables(variables=[model_uv_grid_name])
+    return img_xds, model, T_fft_degrid, T_transform_pol, T_degrid
+
+
 def make_visibility_model_continuum_single_field(
     ps_xdt,
     model_xds,

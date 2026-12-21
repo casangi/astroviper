@@ -984,11 +984,11 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
     """
     import astroviper.processing_functions.imaging as pf_imaging
     from astroviper.processing_functions.image_analysis.make_mask import make_mask
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
+    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
-    )
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        residual_update_cube_single_field,
     )
     from astroviper.processing_functions.imaging.utils import (
         build_residual_imaging_dict,
@@ -1013,7 +1013,7 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
         img_xds, _ = imaging_setup_single_field(
             ps_xdt, img_xds, image_params, weights, **prep
         )
-        img_xds, _ = residual_update_cube_single_field(
+        img_xds, _ = ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, False, **update
         )
         make_mask(img_xds, primary_beam_limit=controls["primary_beam_limit"],
@@ -1038,7 +1038,7 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
             data=truth[:, :, stokes_index] * primary_beam
         )
         modify_data_groups_xds(img_xds, "model", model_group, description="True model.")
-        img_xds, _ = residual_update_cube_single_field(
+        img_xds, _ = ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, True, **update
         )
         captured.update(

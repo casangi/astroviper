@@ -515,6 +515,13 @@ def test_every_deconvolver_returns_the_structures_of_its_family(name):
 NOT_FORWARDED = {
     "cube_single_field": {
         "imaging_setup": {"cycle_control_params": "read"},
+        "residual_update": {
+            "model_exists": "read",
+            "processing_set_data_group_name": "as ms_data_group_in_name",
+            "single_precision_image": "read",
+            "last_residual_update": "unused",
+            "input_checked": "read",
+        },
         "combine": {"img_xds": "read"},
         "imaging_conclude": {
             "cycle_control_params": "read",
@@ -685,7 +692,6 @@ DISTINCT = {
 IMAGING = "astroviper.processing_functions.imaging"
 SETUP = f"{IMAGING}.imaging_setup.imaging_setup"
 PSF = f"{IMAGING}.imaging_setup.make_point_spread_function"
-RESIDUAL_UPDATE = f"{IMAGING}.residual_update.residual_update"
 VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
 RESIDUAL_VISIBILITIES = f"{IMAGING}.residual_update.calculate_residual_visibilities"
 UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
@@ -700,6 +706,9 @@ CONTINUUM_PRIMARY_BEAM = f"{IMAGING}.primary_beam.continuum_primary_beam"
 KERNEL = f"{IMAGING}.gridding_convolution_functions.anti_alias_term"
 ANTI_ALIAS = f"{IMAGING}.gridders.anti_alias.gridder_anti_alias"
 AUTO_MASK = "astroviper.processing_functions.image_analysis.make_auto_mask"
+POLARIZATION = (
+    "astroviper.processing_functions.image_analysis.transform_polarization_basis"
+)
 TAYLOR_DIMS = ("time", "taylor_term", "polarization", "l", "m")
 
 # What a builder gives the test: the check of the return value, the values of
@@ -812,6 +821,61 @@ def _cube_imaging_setup(stages):
         "cycle_control_params": {"exact_psf_subtraction": True, "max_iter": 5},
     }
     return Case(check, overrides, {})
+
+
+def _cube_residual_update(stages):
+    """A later cycle: the operations of the stage, in the order of the method."""
+    img_xds = xr.Dataset(
+        {"SKY_RESIDUAL": (TAYLOR_DIMS, np.zeros((1, 1, 1, 2, 2)))},
+        attrs={
+            "type": "image_dataset",
+            "data_groups": {
+                DISTINCT["image_data_group_out_name"]: {"sky": "SKY_RESIDUAL"}
+            },
+        },
+    )
+    predicted = xr.Dataset()
+    model = _taylor_plane().rename("SKY_MODEL")
+    grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
+    gridder = SimpleNamespace(
+        gcf_terms=("anti_alias",),
+        uv_to_image=stages.recorder(Gridder.uv_to_image, lambda img_xds: img_xds),
+    )
+    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
+    stages.replace(KERNEL, "make_gridding_kernel", _Token("gcf_xds"))
+    stages.replace(
+        VISIBILITY_MODEL,
+        "predict_model_visibilities_single_field",
+        (predicted, model, 0.1, 0.2, 0.3),
+    )
+    stages.replace(RESIDUAL_VISIBILITIES, "calculate_residual_visibilities", None)
+    stages.replace(
+        UNDECONVOLVED, "make_undeconvolved_image_single_field", (predicted, grid_df)
+    )
+    stages.replace(
+        POLARIZATION, "transform_polarization_basis", lambda img_xds: img_xds
+    )
+
+    def check(result):
+        returned, timing_df = _tuple(result, 2)
+        assert "SKY_RESIDUAL" not in img_xds
+        assert returned is predicted
+        assert returned.SKY_MODEL.identical(model)
+        assert list(timing_df) == [
+            "T_gcf",
+            "T_degrid",
+            "T_fft_degrid",
+            "T_residual_vis",
+            "T_grid",
+            "T_fft_grid",
+            "T_transform_pol",
+            "T_vis_grid",
+        ]
+        assert timing_df.T_fft_degrid[0] == 0.1 and timing_df.T_degrid[0] == 0.3
+        assert timing_df.T_transform_pol[0] >= 0.2 and len(timing_df) == 1
+
+    overrides = {"img_xds": img_xds, "image_params": {"fft_padding": 1.3}}
+    return Case(check, overrides, {"image_params": ("fft_padding",)})
 
 
 def _cube_combine(stages):
@@ -1146,9 +1210,7 @@ def _mvc_imaging_conclude(stages):
 
 BUILDERS = {
     ("cube_single_field", "imaging_setup"): _cube_imaging_setup,
-    ("cube_single_field", "residual_update"): _passes_on(
-        RESIDUAL_UPDATE, "residual_update_cube_single_field"
-    ),
+    ("cube_single_field", "residual_update"): _cube_residual_update,
     ("cube_single_field", "combine"): _cube_combine,
     ("cube_single_field", "auto_mask"): _passes_on(AUTO_MASK, "make_auto_mask"),
     ("cube_single_field", "residual_imaging_dict"): _passes_on(

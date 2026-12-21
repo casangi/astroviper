@@ -742,10 +742,10 @@ per-variable nodes.
     replaced (e.g. by another deconvolver).
   - **CLEAN terminology**: an **imaging cycle** (or simply *cycle*) is one
     **residual update** followed by one **model update**; use exactly these
-    three terms in code, docstrings, docs and notebooks, matching
-    `residual_update_cube_single_field` / `model_update_cube_single_field`
-    and the `max_cycles` / `max_iter_per_cycle` / `threshold_per_cycle`
-    parameters. Never call anything a major or minor cycle (major/minor axis
+    three terms in code, docstrings, docs and notebooks, matching the
+    imagers' `residual_update` / `model_update` and the `max_cycles` /
+    `max_iter_per_cycle` / `threshold_per_cycle` parameters. Never call
+    anything a major or minor cycle (major/minor axis
     of a Gaussian beam is fine). CASA parameter names may be cited in brackets
     for orientation, e.g. `max_cycles` [CASA `nmajor`]. **Cycle control** is
     the stop test between the residual update and the model update (the

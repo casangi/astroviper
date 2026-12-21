@@ -31,6 +31,9 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     make_gridding_kernel,
     map_error,
 )
+from astroviper.processing_functions.imaging.imager_cube_single_field import (
+    ImagerCubeSingleField,
+)
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     imaging_setup_single_field,
 )
@@ -52,9 +55,6 @@ from astroviper.processing_functions.imaging.residual_update.make_visibility_gri
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
     make_visibility_model_single_field,
-)
-from astroviper.processing_functions.imaging.residual_update.residual_update import (
-    residual_update_cube_single_field,
 )
 from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid_size
 from astroviper.utils.beam_models import airy_disk_model
@@ -211,7 +211,7 @@ def _image(
     img_xds, _ = imaging_setup_single_field(
         ps_xdt, _empty_image(field), image_params, {"weighting": "natural"}, **common
     )
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     out = {
@@ -223,7 +223,7 @@ def _image(
     if pixel is not None:
         apparent = STOKES * out["primary_beam"][pixel]
         img_xds = _add_model(img_xds, pixel, apparent)
-        img_xds, _ = residual_update_cube_single_field(
+        img_xds, _ = ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, model_exists=True, **common
         )
         out["residual"] = img_xds["SKY_RESIDUAL"].values[0, 0].copy()
@@ -357,7 +357,7 @@ def test_flagged_samples_and_the_normalization(simulated):
         {"weighting": "natural"},
         **common,
     )
-    img_xds, _ = residual_update_cube_single_field(
+    img_xds, _ = ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     assert img_xds.attrs["data_groups"]["residual"]["sky"] == "SKY_RESIDUAL"

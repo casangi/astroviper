@@ -912,32 +912,32 @@ class TestImagingCycleLoop:
 
 
 def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
-    """Spy on the functions the imaging cycle loop calls, through the module
-    attributes it imports them from. ``events`` lists the calls; the residual
-    of every residual update, the record of every stop test, the model after
-    every model update and the residual the restore gets are kept.
-    ``on_record(record, n)`` and ``on_model_update(record)`` may change a
-    record before the loop sees it."""
+    """Spy on the functions the imaging cycle loop calls, through the registry
+    of the imagers and the module attributes the imager imports them from.
+    ``events`` lists the calls; the residual of every residual update, the
+    record of every stop test, the model after every model update and the
+    residual the restore gets are kept. ``on_record(record, n)`` and
+    ``on_model_update(record)`` may change a record before the loop sees it."""
     import importlib
 
     imaging = "astroviper.processing_functions.imaging"
-    residual_update = importlib.import_module(
-        f"{imaging}.residual_update.residual_update"
-    )
+    registry = importlib.import_module(f"{imaging}.imager_registry")
     model_update = importlib.import_module(f"{imaging}.model_update.model_update")
     utils = importlib.import_module(f"{imaging}.utils")
     restore = importlib.import_module(f"{imaging}.imaging_conclude.restore")
-    original_ru = residual_update.residual_update_cube_single_field
+    imager = registry.IMAGERS["cube_single_field"]
     original_record = utils.build_residual_imaging_dict
     original_mu = model_update.model_update_cube_single_field
     original_restore = restore.restore_image
     seen = {key: [] for key in ("events", "residuals", "records", "models", "restored")}
 
-    def ru(*args, **kwargs):
-        out = original_ru(*args, **kwargs)
-        seen["events"].append("RU")
-        seen["residuals"].append(out[0]["SKY_RESIDUAL"].values.copy())
-        return out
+    class SpyImager(imager):
+        @staticmethod
+        def residual_update(*args, **kwargs):
+            out = imager.residual_update(*args, **kwargs)
+            seen["events"].append("RU")
+            seen["residuals"].append(out[0]["SKY_RESIDUAL"].values.copy())
+            return out
 
     def record(img_xds, image_data_group_in_name, cycle_control_params):
         rd = original_record(img_xds, image_data_group_in_name, cycle_control_params)
@@ -960,7 +960,7 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
         seen["restored"].append(img_xds["SKY_RESIDUAL"].values.copy())
         return original_restore(img_xds, *args, **kwargs)
 
-    monkeypatch.setattr(residual_update, "residual_update_cube_single_field", ru)
+    monkeypatch.setitem(registry.IMAGERS, "cube_single_field", SpyImager)
     monkeypatch.setattr(utils, "build_residual_imaging_dict", record)
     monkeypatch.setattr(model_update, "model_update_cube_single_field", mu)
     monkeypatch.setattr(restore, "restore_image", restore_image)

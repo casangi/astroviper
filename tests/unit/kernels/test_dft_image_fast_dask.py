@@ -19,7 +19,7 @@ starts under one and no worker's entry is rebound
   two Taylor terms (``residual_update_continuum_single_field`` with the DFT:
   the Taylor PSFs by ``dft_image_uv_sampling``, the Taylor residuals by
   ``dft_image``, double precision) and of a 2-channel cube
-  (``imaging_setup_single_field`` and ``residual_update_cube_single_field``
+  (``imaging_setup_single_field`` and ``ImagerCubeSingleField.residual_update``
   with the DFT, single precision), on the true w and with w zeroed;
 * :func:`shipped_call`: a ``dft_image`` and a ``dft_image_uv_sampling`` call
   of the shared corpus, whose arrays reach the task pickled (Dask's frames)
@@ -316,11 +316,11 @@ def image_products(product, store, w_zeroed, kernels):
     from astroviper.processing_functions.imaging.imager_continuum_base import (
         residual_update_continuum_single_field,
     )
+    from astroviper.processing_functions.imaging.imager_cube_single_field import (
+        ImagerCubeSingleField,
+    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         imaging_setup_single_field,
-    )
-    from astroviper.processing_functions.imaging.residual_update.residual_update import (
-        residual_update_cube_single_field,
     )
 
     ps_xdt = load_processing_set(store)
@@ -371,7 +371,7 @@ def image_products(product, store, w_zeroed, kernels):
             {"weighting": "natural"},
             **common,
         )
-        img_xds, _ = residual_update_cube_single_field(
+        img_xds, _ = ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, model_exists=False, **common
         )
     names = [
