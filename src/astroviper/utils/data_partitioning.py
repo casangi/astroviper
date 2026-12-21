@@ -104,16 +104,19 @@ COMPUTE_RESOURCES_SCHEDULERS = (
 
 
 def _host_compute_resources():
-    """The hostname, logical CPUs and memory of the host this runs on."""
+    """The hostname, logical CPUs and memory of the host this runs on, and
+    ``dask.system.cpu_count()`` as ``n_available_cpus``."""
     import os
     import socket
 
     import psutil
+    from dask.system import cpu_count
 
     return {
         "hostname": socket.gethostname(),
         "n_logical_cpus": os.cpu_count(),
         "memory_total_bytes": int(psutil.virtual_memory().total),
+        "n_available_cpus": cpu_count(),
     }
 
 
@@ -213,6 +216,38 @@ def get_compute_resources(compute_backend, processing_function_threads):
         raise ValueError(
             f"Unknown compute_backend {compute_backend!r}; expected 'dask' or 'mpi'."
         )
+    scheduler, hosts = _dask_hosts()
+    if hosts:
+        hosts = {
+            hostname: {key: host[key] for key in COMPUTE_RESOURCES_HOST_KEYS}
+            for hostname, host in hosts.items()
+        }
+    values = list(hosts.values()) if hosts else []
+    return {
+        "compute_backend": "dask",
+        "scheduler": scheduler,
+        "processing_function_threads": processing_function_threads,
+        "mpi_world_size": None,
+        "n_hosts": len(hosts) if hosts else None,
+        **{key: _total(h[key] for h in values) for key in COMPUTE_RESOURCES_HOST_KEYS},
+        "hosts": hosts,
+    }
+
+
+def _dask_hosts():
+    """The Dask scheduler and its hosts, from one query of the workers.
+
+    Returns
+    -------
+    scheduler : str or None
+        As in :func:`get_compute_resources`.
+    hosts : dict or None
+        As in :func:`get_compute_resources`, each host with one key more:
+        ``n_available_cpus``, the CPUs that CPU affinity and cgroup quotas
+        allow its tasks: the smallest ``dask.system.cpu_count()`` of the
+        distributed workers of the host, ``dask.system.CPU_COUNT`` for the
+        local schedulers.
+    """
     import threading
 
     import dask
@@ -248,6 +283,7 @@ def get_compute_resources(compute_backend, processing_function_threads):
                 ),
                 "n_logical_cpus": records[0][1]["n_logical_cpus"],
                 "memory_total_bytes": records[0][1]["memory_total_bytes"],
+                "n_available_cpus": min(h["n_available_cpus"] for _, h in records),
             }
             for hostname, records in by_host.items()
         } or None
@@ -279,27 +315,10 @@ def get_compute_resources(compute_backend, processing_function_threads):
                     "n_worker_slots": n_worker_slots,
                     "worker_memory_limit_bytes": None,
                     **host,
+                    "n_available_cpus": CPU_COUNT,
                 }
             }
-    values = list(hosts.values()) if hosts else []
-    return {
-        "compute_backend": "dask",
-        "scheduler": scheduler,
-        "processing_function_threads": processing_function_threads,
-        "mpi_world_size": None,
-        "n_hosts": len(hosts) if hosts else None,
-        **{key: _total(h[key] for h in values) for key in COMPUTE_RESOURCES_HOST_KEYS},
-        "hosts": hosts,
-    }
-
-
-def _host_cpu_count():
-    """The hostname and ``dask.system.cpu_count()`` of the host this runs on."""
-    import socket
-
-    from dask.system import cpu_count
-
-    return socket.gethostname(), cpu_count()
+    return scheduler, hosts
 
 
 def resolve_processing_function_threads(processing_function_threads, compute_backend):
@@ -333,8 +352,8 @@ def resolve_processing_function_threads(processing_function_threads, compute_bac
     -----
     Logs the count it resolves for ``0``, and one warning that lists every
     host whose worker threads times the returned count exceed its CPUs; it
-    never refuses a count. With a distributed client it calls
-    :func:`get_compute_resources` and runs one function on every worker.
+    never refuses a count. With a distributed client it reads
+    ``Client.scheduler_info`` and runs one function on every worker, once.
     """
     import numbers
 
@@ -342,30 +361,11 @@ def resolve_processing_function_threads(processing_function_threads, compute_bac
         processing_function_threads, numbers.Integral
     ):
         return processing_function_threads
-    hosts = {}
-    if compute_backend == "dask":
-        resources = get_compute_resources("dask", processing_function_threads)
-        slots = {
-            hostname: host["n_worker_slots"]
-            for hostname, host in (resources["hosts"] or {}).items()
-        }
-        if resources["scheduler"] == "distributed":
-            from dask.base import get_scheduler
-
-            cpus = {}
-            for hostname, n_cpus in (
-                get_scheduler().__self__.run(_host_cpu_count).values()
-            ):
-                cpus[hostname] = min(n_cpus, cpus.get(hostname, n_cpus))
-        else:
-            from dask.system import CPU_COUNT
-
-            cpus = dict.fromkeys(slots, CPU_COUNT)
-        hosts = {hostname: (slots[hostname], cpus.get(hostname)) for hostname in slots}
+    hosts = (_dask_hosts()[1] or {}) if compute_backend == "dask" else {}
     known = {
-        hostname: (n_slots, n_cpus)
-        for hostname, (n_slots, n_cpus) in hosts.items()
-        if n_slots is not None and n_cpus is not None
+        hostname: (host["n_worker_slots"], host["n_available_cpus"])
+        for hostname, host in hosts.items()
+        if host["n_worker_slots"] is not None
     }
     count = processing_function_threads
     if count == 0:
