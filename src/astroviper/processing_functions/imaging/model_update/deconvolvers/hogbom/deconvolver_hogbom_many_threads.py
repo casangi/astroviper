@@ -1,15 +1,14 @@
 """Hogbom CLEAN, with threads across and within the image planes."""
 
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
-    Deconvolver,
+    DeconvolverPixels,
 )
 
 
-class DeconvolverHogbomManyThreads(Deconvolver):
-    """Hogbom CLEAN with threads within the planes; its methods follow the contracts of :class:`Deconvolver`."""
+class DeconvolverHogbomManyThreads(DeconvolverPixels):
+    """Hogbom CLEAN with threads within the planes; its methods follow the contracts of :class:`DeconvolverPixels`."""
 
     name = "hogbom_many_threads"
-    model_basis = "pixels"
     imaging_kinds = ("cube",)
 
     @staticmethod
@@ -24,7 +23,7 @@ class DeconvolverHogbomManyThreads(Deconvolver):
         kernels: str | dict | None = None,
         input_checked=False,
     ):
-        """:meth:`Deconvolver.deconvolve` by :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.hogbom_clean_many_threads`."""
+        """:meth:`DeconvolverPixels.deconvolve` by :func:`~astroviper.processing_functions.imaging.model_update.deconvolve.hogbom_clean_many_threads`."""
         from astroviper.processing_functions.imaging.model_update import deconvolve
 
         return deconvolve.hogbom_clean_many_threads(
@@ -40,5 +39,5 @@ class DeconvolverHogbomManyThreads(Deconvolver):
 
     @staticmethod
     def prepare_restoration(residual_da, psf_da):
-        """:meth:`Deconvolver.prepare_restoration`: the residual itself."""
+        """:meth:`DeconvolverPixels.prepare_restoration`: the residual itself."""
         return residual_da

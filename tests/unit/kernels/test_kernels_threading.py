@@ -199,8 +199,9 @@ CHAIN = {
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
-    # the deconvolvers (hogbom, asp): the interface and its implementations
-    (f"{DC}/deconvolver_base.py", "Deconvolver.deconvolve"): KEYWORD,
+    # the deconvolvers (hogbom, asp): the interfaces and their implementations
+    (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"): KEYWORD,
+    (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"): KEYWORD,
     (f"{DC}/hogbom/deconvolver_hogbom.py", "DeconvolverHogbom.deconvolve"): KEYWORD,
     (
         f"{DC}/hogbom/deconvolver_hogbom_many_threads.py",
@@ -414,7 +415,8 @@ INTERFACE_METHODS = {
     (f"{GR}/gridder_base.py", "Gridder.degrid"),
     (f"{GR}/gridder_base.py", "Gridder.uv_to_image"),
     (f"{GR}/gridder_base.py", "Gridder.image_to_uv"),
-    (f"{DC}/deconvolver_base.py", "Deconvolver.deconvolve"),
+    (f"{DC}/deconvolver_base.py", "DeconvolverPixels.deconvolve"),
+    (f"{DC}/deconvolver_base.py", "DeconvolverTaylorTerms.deconvolve"),
     # Imager's methods that every imager implements
     (f"{IM}/imager_base.py", "Imager.imaging_setup"),
     (f"{IM}/imager_base.py", "Imager.residual_update"),

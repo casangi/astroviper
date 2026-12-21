@@ -755,9 +755,11 @@ per-variable nodes.
     model update (the deconvolver kernels). A quantity keeps one name from
     cycle control down to the kernel arguments.
 - **Interface classes**: a class exists only where several implementations
-  share an interface (imagers, gridders, deconvolvers, solvers). It has the
-  metaclass `astroviper.utils.interface.Interface`, which enforces the first
-  two rules:
+  share an interface (imagers, gridders, deconvolvers, solvers). Where the
+  implementations of an interface form families whose methods take different
+  arguments, each family has its own base class that declares its signatures,
+  also while it has one member. An interface class has the metaclass
+  `astroviper.utils.interface.Interface`, which enforces the first two rules:
   - static methods only: no `__init__`, instances, class methods or
     properties;
   - class attributes are constants that declare the implementation (its

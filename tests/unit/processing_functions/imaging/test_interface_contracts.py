@@ -2,14 +2,17 @@
 
 An imager's family is its ``imaging_kind``: ``"cube"``, or ``"continuum"``,
 the subclasses of ``ImagerContinuum``. A deconvolver's is its ``model_basis``:
-``"pixels"`` or ``"taylor_terms"``. The gridders form one family. For every
-registered class the tests check that it implements the methods of its family
-with the signatures of the family's reference below (parameter names, order,
-kinds and defaults) and returns the family's structures: the gridders and
-deconvolvers on tiny inputs, the imagers with the stage functions they call
-replaced by recorders. Called with distinct values that are not the defaults,
-every argument of an imager method reaches a stage function under its own
-name, except those that ``NOT_FORWARDED`` lists.
+``"pixels"``, the subclasses of ``DeconvolverPixels``, or ``"taylor_terms"``,
+those of ``DeconvolverTaylorTerms``. The gridders form one family, the
+subclasses of ``Gridder``. For every registered class the tests check that it
+implements the methods of its family with the signatures (parameter names,
+order, kinds and defaults) that the family's base class declares, for an
+imager those of the family's reference below, and returns the family's
+structures: the gridders and deconvolvers on tiny inputs, the imagers with
+the stage functions they call replaced by recorders. Called with distinct
+values that are not the defaults, every argument of an imager method reaches
+a stage function under its own name, except those that ``NOT_FORWARDED``
+lists.
 """
 
 import collections
@@ -40,7 +43,8 @@ from astroviper.processing_functions.imaging.imager_continuum_base import (
 )
 from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
-    Deconvolver,
+    DeconvolverPixels,
+    DeconvolverTaylorTerms,
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
@@ -167,25 +171,6 @@ CONTINUUM = {
     ),
 }
 
-PIXELS = {
-    "deconvolve": (
-        "(residual_cube, psf_cube, model_cube, deconvolve_params=None,"
-        " processing_function_threads=1, mask_cube=None, *, kernels=None,"
-        " input_checked=False)"
-    ),
-    "prepare_restoration": "(residual_da, psf_da)",
-}
-
-TAYLOR_TERMS = {
-    "deconvolve": (
-        "(img_xds, deconvolve_params, residual_name, psf_name,"
-        " max_sidelobe_name, image_data_group_in_name,"
-        " image_data_group_out_name, processing_function_threads=1, *,"
-        " kernels=None, input_checked=False)"
-    ),
-    "prepare_restoration": "(residual_da, psf_da)",
-}
-
 GRIDDER = {
     "new_grid": "(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype)",
     "grid": (
@@ -220,7 +205,10 @@ GRIDDER = {
 }
 
 IMAGER_FAMILIES = {"cube": CUBE, "continuum": CONTINUUM}
-DECONVOLVER_FAMILIES = {"pixels": PIXELS, "taylor_terms": TAYLOR_TERMS}
+DECONVOLVER_FAMILIES = {
+    "pixels": DeconvolverPixels,
+    "taylor_terms": DeconvolverTaylorTerms,
+}
 
 
 def _signature(function):
@@ -237,21 +225,28 @@ def _signature(function):
     )
 
 
-def _methods(base):
+def _methods(cls):
+    """The names of the static methods of ``cls``, inherited ones included."""
     return {
-        name for name, value in vars(base).items() if isinstance(value, staticmethod)
+        name
+        for name in dir(cls)
+        if isinstance(inspect.getattr_static(cls, name), staticmethod)
     }
 
 
-def _check_family(cls, base, reference):
-    """``cls`` implements the methods of ``reference`` with its signatures
-    and leaves the other methods of ``base`` to it."""
+def _is_declaration(function):
+    """Whether ``function`` only raises ``NotImplementedError``."""
+    return function.__code__.co_names == ("NotImplementedError",)
+
+
+def _check_family(cls, base):
+    """``cls`` derives from ``base``, the base class of its family, and has an
+    implementation of every method of ``base`` with the signature there."""
+    assert issubclass(cls, base)
     for method in _methods(base):
-        if method in reference:
-            assert getattr(cls, method) is not getattr(base, method), method
-            assert _signature(getattr(cls, method)) == reference[method], method
-        else:
-            assert getattr(cls, method) is getattr(base, method), method
+        function = getattr(cls, method)
+        assert not _is_declaration(function), method
+        assert _signature(function) == _signature(getattr(base, method)), method
 
 
 def test_the_base_classes_declare_the_references():
@@ -259,12 +254,8 @@ def test_the_base_classes_declare_the_references():
     for method in _methods(Imager):
         reference = CUBE if method in CUBE else CONTINUUM
         assert _signature(getattr(Imager, method)) == reference[method], method
-    assert _methods(ImagerContinuum) <= set(CONTINUUM)
-    for method in _methods(ImagerContinuum):
+    for method in _methods(ImagerContinuum) & set(vars(ImagerContinuum)):
         assert _signature(getattr(ImagerContinuum, method)) == CONTINUUM[method]
-    assert _methods(Deconvolver) == set(PIXELS) == set(TAYLOR_TERMS)
-    for method in PIXELS:
-        assert _signature(getattr(Deconvolver, method)) == PIXELS[method]
     assert _methods(Gridder) == set(GRIDDER)
     for method in GRIDDER:
         assert _signature(getattr(Gridder, method)) == GRIDDER[method]
@@ -275,21 +266,23 @@ def test_every_imager_implements_its_family(name):
     imager = IMAGERS[name]
     assert imager.imaging_kind in IMAGER_FAMILIES
     assert issubclass(imager, ImagerContinuum) == (imager.imaging_kind == "continuum")
-    _check_family(imager, Imager, IMAGER_FAMILIES[imager.imaging_kind])
+    reference = IMAGER_FAMILIES[imager.imaging_kind]
+    for method in _methods(Imager):
+        function = getattr(imager, method)
+        assert _is_declaration(function) == (method not in reference), method
+        if method in reference:
+            assert _signature(function) == reference[method], method
 
 
 @pytest.mark.parametrize("name", list(DECONVOLVERS))
 def test_every_deconvolver_implements_its_family(name):
     deconvolver = DECONVOLVERS[name]
-    assert deconvolver.model_basis in DECONVOLVER_FAMILIES
-    _check_family(
-        deconvolver, Deconvolver, DECONVOLVER_FAMILIES[deconvolver.model_basis]
-    )
+    _check_family(deconvolver, DECONVOLVER_FAMILIES[deconvolver.model_basis])
 
 
 @pytest.mark.parametrize("name", list(GRIDDERS))
 def test_every_gridder_implements_the_gridder_family(name):
-    _check_family(GRIDDERS[name], Gridder, GRIDDER)
+    _check_family(GRIDDERS[name], Gridder)
 
 
 # --------------------------------------------------------------------------

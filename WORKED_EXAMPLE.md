@@ -247,7 +247,9 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   (`gridders/gridder_registry.py`; the interface `Gridder` in
   `gridders/gridder_base.py`) and `DECONVOLVERS[deconvolver]`
   (`model_update/deconvolvers/deconvolver_registry.py`; the interface
-  `Deconvolver` in `model_update/deconvolvers/deconvolver_base.py`).
+  `Deconvolver` and its two family bases, which declare `deconvolve`, in
+  `model_update/deconvolvers/deconvolver_base.py`: `DeconvolverPixels` takes
+  NumPy cubes, `DeconvolverTaylorTerms` the continuum image dataset).
 - **Cycle control and bookkeeping helpers** (not science kernels) — the
   `utils/` subpackage: `cycle_control.py` (the cycle control functions, stop
   codes, `merge_imaging_dicts`, `get_per_cycle_limits`, the

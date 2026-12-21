@@ -1,4 +1,4 @@
-"""The interface class Deconvolver declares no deconvolver and implements nothing."""
+"""The interface classes of the deconvolvers declare no deconvolver and implement nothing."""
 
 import inspect
 
@@ -6,19 +6,36 @@ import pytest
 
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     Deconvolver,
+    DeconvolverPixels,
+    DeconvolverTaylorTerms,
 )
 
 
-def test_deconvolver_declares_no_deconvolver():
-    assert Deconvolver.name is None
-    assert Deconvolver.model_basis is None
-    assert Deconvolver.imaging_kinds == ()
+@pytest.mark.parametrize(
+    "base, model_basis",
+    [
+        (Deconvolver, None),
+        (DeconvolverPixels, "pixels"),
+        (DeconvolverTaylorTerms, "taylor_terms"),
+    ],
+)
+def test_the_bases_declare_no_deconvolver(base, model_basis):
+    assert base.name is None
+    assert base.model_basis == model_basis
+    assert base.imaging_kinds == ()
 
 
-@pytest.mark.parametrize("method", ["deconvolve", "prepare_restoration"])
-def test_deconvolver_methods_are_static_and_not_implemented(method):
-    assert isinstance(Deconvolver.__dict__[method], staticmethod)
-    function = getattr(Deconvolver, method)
+@pytest.mark.parametrize(
+    "base, method",
+    [
+        (Deconvolver, "prepare_restoration"),
+        (DeconvolverPixels, "deconvolve"),
+        (DeconvolverTaylorTerms, "deconvolve"),
+    ],
+)
+def test_the_methods_of_the_bases_are_static_and_not_implemented(base, method):
+    assert isinstance(base.__dict__[method], staticmethod)
+    function = getattr(base, method)
     n_positional = sum(
         parameter.kind is parameter.POSITIONAL_OR_KEYWORD
         for parameter in inspect.signature(function).parameters.values()
