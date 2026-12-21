@@ -2326,7 +2326,10 @@ def test_prepare_mfs_model_transforms_and_fourier_converts_all_terms(
         image_data_group_out_name="model_uv",
         gridding_kernel_params=gridding_kernel_params,
     )
-    assert fft_options["gcf_xds"] is make_gridding_kernel(gridding_kernel_params, 1.2)
+    assert np.shares_memory(
+        fft_options["gcf_xds"]["ANTI_ALIAS"].values,
+        make_gridding_kernel(gridding_kernel_params, 1.2)["ANTI_ALIAS"].values,
+    )
     assert result.VISIBILITY_MODEL.sizes["taylor_term"] == 2
     assert result.VISIBILITY_MODEL.attrs["n_taylor_terms"] == 2
     assert fft_options["image_data_variables_keep"] == []
@@ -2410,7 +2413,10 @@ def test_prepare_mvc_model_evaluates_taylor_terms_and_channel_beams(
         image_data_group_out_name="model_uv",
         gridding_kernel_params=gridding_kernel_params,
     )
-    assert fft_options["gcf_xds"] is make_gridding_kernel(gridding_kernel_params, 1.2)
+    assert np.shares_memory(
+        fft_options["gcf_xds"]["ANTI_ALIAS"].values,
+        make_gridding_kernel(gridding_kernel_params, 1.2)["ANTI_ALIAS"].values,
+    )
     repeated = prepare_model_uv_mvc_single_field(
         model,
         channel_pb,
@@ -2522,9 +2528,10 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
     assert timing.iloc[0].n_taylor_terms == 2
     assert received["setup"] == received["cycle"] == [kernel_params]
     kernel = make_gridding_kernel(kernel_params, 1.2)
-    assert [gcf_xds is kernel for gcf_xds in received["ifft"]] == (
-        [True, True] if continuum_mode == "mvc" else []
-    )
+    assert [
+        np.shares_memory(gcf_xds["ANTI_ALIAS"].values, kernel["ANTI_ALIAS"].values)
+        for gcf_xds in received["ifft"]
+    ] == ([True, True] if continuum_mode == "mvc" else [])
     if continuum_mode == "mvc":
         assert "SKY_RESIDUAL_MVC_CUBE" in result
         assert "POINT_SPREAD_FUNCTION_MVC_CUBE" in result

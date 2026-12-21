@@ -112,7 +112,9 @@ class TestParams:
             }
         # the kernel of the full dict, Schwab's analytic correction included
         kernel = make_gridding_kernel(casa)
-        assert kernel is make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS)
+        xr.testing.assert_identical(
+            kernel, make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS)
+        )
         assert _params(kernel) == CASA_GRIDDING_KERNEL_PARAMS
         assert resolve_gridding_kernel_params({"type": "prolate_spheroidal"}) == {
             **DEFAULT_GRIDDING_KERNEL_PARAMS,
@@ -740,7 +742,9 @@ class TestCasaAndTableCorrections:
         kernel, with its analytic correction bit for bit."""
         n = 3750
         casa = make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS)
-        assert make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS, 1.05) is casa
+        padded = make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS, 1.05)
+        xr.testing.assert_identical(padded, casa)
+        assert np.shares_memory(padded["ANTI_ALIAS"].values, casa["ANTI_ALIAS"].values)
         np.testing.assert_array_equal(
             casa["ANTI_ALIAS"].values, create_prolate_spheroidal_kernel_1D(100, 7)
         )
@@ -748,6 +752,26 @@ class TestCasaAndTableCorrections:
             correction_1D(casa, n),
             create_prolate_spheroidal_correcting_image_1D([n, n])[0],
         )
+
+
+@pytest.mark.parametrize(
+    "params", [DEFAULT_GRIDDING_KERNEL_PARAMS, CASA_GRIDDING_KERNEL_PARAMS]
+)
+def test_every_call_returns_its_own_metadata_over_one_read_only_table(params):
+    """What a caller writes to its dataset does not reach a later call."""
+    first = make_gridding_kernel(params, 1.2)
+    expected = first.copy(deep=True)
+    table = first["ANTI_ALIAS"].values
+    with pytest.raises(ValueError, match="read-only"):
+        table[0] = 0.0
+    first.attrs["note"] = "changed"
+    first["anti_alias_sample"].attrs["note"] = "changed"
+    first["ANTI_ALIAS"].attrs["shape"]["fft_padding"] = 9.0
+    first["ANTI_ALIAS"].attrs.update(support=3, interpolation="other")
+    first["OTHER"] = ("anti_alias_sample", np.zeros(table.size))
+    second = make_gridding_kernel(params, 1.2)
+    xr.testing.assert_identical(second, expected)
+    assert np.shares_memory(second["ANTI_ALIAS"].values, table)
 
 
 def test_least_misfit_table_is_the_same_in_another_process():

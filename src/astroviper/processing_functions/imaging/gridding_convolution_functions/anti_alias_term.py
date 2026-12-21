@@ -88,6 +88,7 @@ kernel at ``k / oversampling`` uv cells from its centre, out to
 
 from __future__ import annotations
 
+import copy
 import functools
 
 import numpy as np
@@ -482,11 +483,10 @@ def _table_correction(table, oversampling, interpolation):
 def make_gridding_kernel(gridding_kernel_params=None, fft_padding=None):
     """Make the ``gcf_xds`` of the kernel the parameters select.
 
-    The ``gcf_xds`` of a parameter set and padding is made once per process
-    and returned again on every later call (the imaging functions ask for it
-    at every residual update). The returned dataset is shared: do not modify
-    it. Its table and the corrections :func:`correction_1D` keeps per image
-    axis are read only.
+    The table of a parameter set and padding is made once per process (the
+    imaging functions ask for it at every residual update); every call
+    returns a new dataset over it, with attributes of its own. The table and
+    the corrections :func:`correction_1D` keeps per image axis are read only.
 
     Parameters
     ----------
@@ -517,13 +517,17 @@ def make_gridding_kernel(gridding_kernel_params=None, fft_padding=None):
         fft_padding = None  # the kernel does not depend on it
     elif fft_padding is not None:
         fft_padding = float(fft_padding)
-    return _make_gridding_kernel(
+    gcf_xds = _make_gridding_kernel(
         params["type"],
         params["support"],
         params["oversampling"],
         params["interpolation"],
         fft_padding,
-    )
+    ).copy(deep=False)
+    # A shallow copy shares the values of the attributes, such as ``shape``.
+    term = gcf_xds["ANTI_ALIAS"]
+    term.attrs = copy.deepcopy(term.attrs)
+    return gcf_xds
 
 
 @functools.cache
