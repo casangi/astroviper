@@ -23,7 +23,8 @@ def make_undeconvolved_image_single_field(
     """Grid the (residual) visibilities of every measurement set onto the uv grid.
 
     Drops auto-correlations and grids the visibilities (``VISIBILITY`` /
-    ``VISIBILITY_NORMALIZATION``).  Together with the inverse FFT
+    ``VISIBILITY_NORMALIZATION``), after deleting a uv grid that ``img_xds``
+    already holds.  Together with the inverse FFT
     (:func:`~astroviper.processing_functions.imaging.normalization.normalize_image.ifft_norm_img_xds`)
     this produces the undeconvolved (dirty/residual) image.  A gridder that
     accumulates into the image itself (``"direct_fourier_transform"``) makes
@@ -145,12 +146,14 @@ def make_undeconvolved_image_single_field(
     if complex_dtype is None:
         complex_dtype = np.complex128
 
-    if "sky" in GRIDDERS[gridder].grid_roles:
-        # The gridder accumulates into the residual image itself.
-        data_group = img_xds.attrs["data_groups"].get(image_data_group_out_name, {})
-        image_name = data_group.get("sky", GRIDDERS[gridder].grid_roles["sky"])
-        if image_name in img_xds:
-            img_xds.xr_img.delete_data_variables(variables=[image_name])
+    # The gridder adds to an array that is in img_xds: delete the residual image,
+    # or the uv grid that image_data_variables_keep left, of an earlier call.
+    roles = GRIDDERS[gridder].grid_roles
+    (grid_role,) = roles.keys() - {"visibility_normalization"}
+    data_group = img_xds.attrs["data_groups"].get(image_data_group_out_name, {})
+    grid_name = data_group.get(grid_role, roles[grid_role])
+    if grid_name in img_xds:
+        img_xds.xr_img.delete_data_variables(variables=[grid_name])
 
     T_vis_mask = 0.0
     T_uv_sampling_grid = 0.0

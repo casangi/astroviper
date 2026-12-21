@@ -217,6 +217,49 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
 
 
 @pytest.mark.parametrize(
+    "polarization,stokes",
+    [(["XX", "YY"], ["I", "Q"]), (["XX", "XY", "YX", "YY"], ["I", "Q", "U", "V"])],
+)
+def test_a_kept_uv_grid_is_not_added_to(polarization, stokes):
+    """Every residual update makes its own uv grid: with the grid kept in the
+    image dataset the residuals are those without it, bit for bit."""
+    image_params = {
+        "image_size": IMAGE_SIZE,
+        "cell_size": CELL_SIZE,
+        "phase_direction": np.array([1.0, 0.5]),
+        "time_coords": [0],
+        "polarization_coords": stokes,
+        "fft_padding": 1.2,
+    }
+    common = dict(processing_set_data_group_name="base", fft_backend="scipy")
+    residuals = {}
+    for keep in ((), ("visibility",)):
+        ps_xdt = _point_source_processing_set("base", polarization=polarization)
+        img_xds, _ = imaging_setup_single_field(
+            ps_xdt,
+            _empty_image(polarization),
+            image_params,
+            {"weighting": "natural"},
+            **common,
+        )
+        residuals[keep] = []
+        for cycle in range(3):
+            img_xds, _ = ImagerCubeSingleField.residual_update(
+                ps_xdt,
+                img_xds,
+                image_params,
+                model_exists=cycle > 0,
+                image_data_variables_keep=list(keep),
+                **common,
+            )
+            assert ("VISIBILITY" in img_xds) == bool(keep)
+            residuals[keep].append(img_xds["SKY_RESIDUAL"].values.copy())
+            if cycle == 0:
+                img_xds = _add_point_source_model(img_xds)
+    np.testing.assert_array_equal(residuals[()], residuals["visibility",])
+
+
+@pytest.mark.parametrize(
     "polarization,basis,stokes",
     [
         (["XX", "YY"], "linear", ["I", "Q"]),
