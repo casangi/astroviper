@@ -4,6 +4,7 @@ import functools
 import inspect
 import json
 import os
+import types
 from typing import Any
 
 import toolviper.utils.parameter
@@ -97,17 +98,42 @@ def read_parameters_file(parameters_file):
     return arguments
 
 
+def _read_only_mappings_as_dicts(value):
+    """``value`` with every ``types.MappingProxyType`` in it, through dicts,
+    lists and tuples, as a dict. A container that holds none is returned itself."""
+    if isinstance(value, (dict, types.MappingProxyType)):
+        converted = {
+            key: _read_only_mappings_as_dicts(item) for key, item in value.items()
+        }
+        unchanged = isinstance(value, dict) and all(
+            converted[key] is item for key, item in value.items()
+        )
+    elif isinstance(value, (list, tuple)):
+        converted = [_read_only_mappings_as_dicts(item) for item in value]
+        unchanged = all(new is item for new, item in zip(converted, value, strict=True))
+        if isinstance(value, tuple):
+            converted = tuple(converted)
+    else:
+        return value
+    return value if unchanged else converted
+
+
 def _apply_parameters_file(function):
     """Fill the arguments of ``function`` that the caller leaves out from its ``parameters_file``.
 
     The arguments the caller passes (by position or keyword) are found by
     binding the call to the signature and win over the file; without a
-    ``parameters_file`` the call is forwarded unchanged.
+    ``parameters_file`` the call is forwarded as it is. Read-only mappings in
+    the caller's arguments become dicts (:func:`_read_only_mappings_as_dicts`).
     """
     signature = inspect.signature(function)
 
     @functools.wraps(function)
     def wrapper(*args, **kwargs):
+        args = [_read_only_mappings_as_dicts(value) for value in args]
+        kwargs = {
+            name: _read_only_mappings_as_dicts(value) for name, value in kwargs.items()
+        }
         arguments = signature.bind_partial(*args, **kwargs).arguments
         if arguments.get("parameters_file") is None:
             return function(*args, **kwargs)
@@ -1049,9 +1075,10 @@ def image_cube_single_field(
     fit holding the beam ``tclean`` gives them, the first beam of largest area
     of the planes with one (a circle of 1e-6 arcsec when no plane has one).
 
-    The call's arguments are deep-copied for ``"report_arguments"`` before
-    any work: an argument that :func:`copy.deepcopy` cannot copy, such as a
-    :class:`types.MappingProxyType`, raises ``TypeError``.
+    A :class:`types.MappingProxyType` (a read-only mapping) in the arguments,
+    also inside a dict, list or tuple, is taken as a dict. The arguments are
+    then deep-copied for ``"report_arguments"`` before any work: one that
+    :func:`copy.deepcopy` cannot copy raises ``TypeError``.
 
     The Zarr image store is created with :func:`xradio.image.write_image`.
     XRADIO versions that give image Zarr stores the ``.img.zarr`` extension

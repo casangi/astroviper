@@ -448,6 +448,61 @@ def test_execution_blocks_with_offset_frequencies_are_all_imaged(
         )
 
 
+def test_read_only_mappings_image_as_dicts(tmp_path):
+    """Read-only mappings, nested ones included, give the image of the dicts
+    they hold, a Dataset beam model reaches the run as a Dataset, and the
+    recorded arguments do not follow the caller's dicts."""
+    from types import MappingProxyType
+
+    from astroviper.utils.beam_models import read_beam_polynomial_coefficients
+
+    ps_store = _simulate_point_source(tmp_path)
+    parallelism = {"frequency": 2}
+    analytic = {
+        "func": "airy",
+        "dish_diameter": 24.5,
+        "blockage_diameter": 0.0,
+        "max_rad_1GHz": 0.02,
+    }
+    dataset = read_beam_polynomial_coefficients("EVLA_")
+    image_params = {
+        "image_size": [32, 32],
+        "cell_size": np.array([-5.0, 5.0]) * np.pi / (180 * 3600),
+        "phase_direction": PC,
+        "frequency_coords": [3e9, 3.4e9],
+        "polarization_coords": ["I", "V"],
+        "time_coords": [0],
+        "fft_padding": 1.2,
+    }
+
+    def image(name, read_only, beam_model):
+        return _image_cube(
+            ps_store,
+            str(tmp_path / name),
+            image_params["frequency_coords"],
+            image_params=read_only(image_params),
+            instrument_polarization_basis="circular",
+            scan_intents=["OBSERVE_TARGET#ON_SOURCE"],
+            n_mapping_parallelism=read_only(parallelism),
+            primary_beam_params=read_only({"beam_model": beam_model}),
+        )
+
+    image("dicts.img.zarr", dict, analytic)
+    result = image("read_only.img.zarr", MappingProxyType, MappingProxyType(analytic))
+    _assert_images_equal(
+        str(tmp_path / "read_only.img.zarr"), str(tmp_path / "dicts.img.zarr")
+    )
+    parallelism["frequency"] = 1
+    analytic["dish_diameter"] = 12.0
+    recorded = result["report_arguments"]["parameters"]
+    assert recorded["n_mapping_parallelism"] == {"frequency": 2}
+    assert recorded["primary_beam_params"]["beam_model"]["dish_diameter"] == 24.5
+
+    result = image("dataset.img.zarr", MappingProxyType, dataset)
+    recorded = result["report_arguments"]["parameters"]
+    xr.testing.assert_identical(recorded["primary_beam_params"]["beam_model"], dataset)
+
+
 # --------------------------------------------------------------------------- #
 # Measurement Set v2 ps_store
 # --------------------------------------------------------------------------- #

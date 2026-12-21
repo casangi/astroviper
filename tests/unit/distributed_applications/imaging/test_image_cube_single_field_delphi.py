@@ -175,6 +175,29 @@ def test_parameters_file_absent_forwards_the_call_unchanged():
         _apply_parameters_file(_target)("p")
 
 
+def test_read_only_mappings_become_dicts():
+    """MappingProxyType alone is converted, through dicts, lists and tuples;
+    other values, a Dataset (a Mapping too) included, and containers without
+    one are passed on as they are, and the caller's containers are not changed."""
+    beam_model, plain = xr.Dataset({"BPC": ("frequency", [1.0])}), {"a": [1, (2,)]}
+    nested = {"list": [types.MappingProxyType({"b": 1})], "plain": plain}
+    called = _apply_parameters_file(_target)(
+        types.MappingProxyType(
+            {"tuple": (types.MappingProxyType({"c": plain}), beam_model)}
+        ),
+        beam_model,
+        image_params=nested,
+        gridder=plain,
+    )
+    assert called["ps_store"] == {"tuple": ({"c": plain}, beam_model)}
+    assert type(called["ps_store"]) is type(called["ps_store"]["tuple"][0]) is dict
+    assert called["ps_store"]["tuple"][1] is called["image_store"] is beam_model
+    assert called["image_params"] == {"list": [{"b": 1}], "plain": plain}
+    assert type(called["image_params"]["list"][0]) is dict
+    assert called["image_params"]["plain"] is called["gridder"] is plain
+    assert type(nested["list"][0]) is types.MappingProxyType
+
+
 def test_image_cube_single_field_signature_keeps_required_arguments():
     """The signature seen by callers and tools is the imager's, plus parameters_file."""
     parameters = inspect.signature(image_cube_single_field).parameters
