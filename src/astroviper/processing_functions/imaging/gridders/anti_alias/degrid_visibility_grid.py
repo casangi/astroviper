@@ -5,6 +5,9 @@ import copy
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    checked_frequency_map,
+)
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -119,10 +122,10 @@ def degrid_visibility_grid_single_field(
     Raises
     ------
     ValueError
-        If ``frequency_map`` does not hold one index per visibility channel,
-        if ``grid`` is not five-dimensional, if a ``frequency_map`` entry
-        does not name a grid plane, or if the polarization axes of ``grid``
-        and ``ms_xds`` differ in length.
+        If ``grid`` is not five-dimensional, if ``frequency_map`` does not
+        have an integer dtype or does not give every visibility channel a
+        grid plane, or if the polarization axes of ``grid`` and ``ms_xds``
+        differ in length.
     AssertionError
         If the output data group exists and ``overwrite`` is ``False`` (raised
         by :func:`~astroviper.utils.data_group_tools.create_data_groups_in_and_out`).
@@ -144,14 +147,6 @@ def degrid_visibility_grid_single_field(
         overwrite=overwrite,
     )
 
-    frequency_map = np.ascontiguousarray(frequency_map, dtype=np.int64)
-    n_chan = ms_xds.sizes["frequency"]
-    if frequency_map.shape != (n_chan,):
-        raise ValueError(
-            "frequency_map must contain one grid-plane index per visibility "
-            f"channel; received shape {frequency_map.shape} for {n_chan} channels."
-        )
-
     # The C++ binding rejects a non-contiguous grid; make it contiguous here
     # (a no-op, no copy, for the contiguous grids the imaging loop produces).
     grid = np.ascontiguousarray(grid)
@@ -159,8 +154,9 @@ def degrid_visibility_grid_single_field(
         raise ValueError(
             "grid must have dimensions (time, spectral_plane, polarization, u, v)."
         )
-    if np.any(frequency_map < 0) or np.any(frequency_map >= grid.shape[1]):
-        raise ValueError("frequency_map contains an index outside the UV grid.")
+    frequency_map = checked_frequency_map(
+        frequency_map, ms_xds.sizes["frequency"], grid.shape[1]
+    )
 
     # The C++ kernel does not bounds-check the polarization map, so enforce
     # the identity-map assumption (visibility and grid polarization axes agree)

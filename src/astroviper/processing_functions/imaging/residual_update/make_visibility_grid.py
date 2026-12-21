@@ -474,11 +474,15 @@ def add_grid_single_field(
     Raises
     ------
     ValueError
-        If ``frequency_map`` does not give every channel of ``ms_xds`` a
-        frequency plane of the grid.
+        If ``frequency_map`` does not have an integer dtype or does not give
+        every channel of ``ms_xds`` a frequency plane of the grid; ``img_xds``
+        is then unchanged.
     """
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        checked_frequency_map,
     )
 
     roles = (
@@ -515,9 +519,17 @@ def add_grid_single_field(
         complex_dtype = np.complex128
 
     grid_role, normalization_role = roles
+    grid_exists = image_data_group_out[grid_role] in img_xds
+    frequency_map = checked_frequency_map(
+        frequency_map,
+        n_chan,
+        img_xds[image_data_group_out[grid_role]].shape[1]
+        if grid_exists
+        else n_frequency_planes,
+    )
 
     # Initialise output arrays on the first call; subsequent calls accumulate.
-    if image_data_group_out[grid_role] not in img_xds:
+    if not grid_exists:
         grid_values, grid_dims, grid_type = GRIDDERS[gridder].new_grid(
             img_xds,
             (n_imag_time, n_frequency_planes, n_imag_pol),
@@ -551,14 +563,6 @@ def add_grid_single_field(
 
     grid = img_xds[image_data_group_out[grid_role]].values
     normalization = img_xds[image_data_group_out[normalization_role]].values
-
-    # The C++ gridders do not bounds-check the frequency map.
-    planes = np.asarray(frequency_map)
-    if planes.shape != (n_chan,) or np.any((planes < 0) | (planes >= grid.shape[1])):
-        raise ValueError(
-            f"frequency_map must give each of the {n_chan} visibility channels "
-            f"a frequency plane of the grid (0 to {grid.shape[1] - 1})."
-        )
 
     grid_method = (
         GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
@@ -1055,13 +1059,9 @@ def get_visibility_grid_single_field(
     Raises
     ------
     ValueError
-        If the grid's polarization axis does not match ``ms_xds``, or, with
-        ``gridder="anti_alias"``, if ``frequency_map`` does not give every
-        channel of ``ms_xds`` an image channel of the model.
-    RuntimeError
-        With ``gridder="direct_fourier_transform"``, from the kernel, if
-        ``frequency_map`` does not give every channel of ``ms_xds`` an image
-        channel of the model.
+        If the grid's polarization axis does not match ``ms_xds``, or if
+        ``frequency_map`` does not have an integer dtype or does not give
+        every channel of ``ms_xds`` an image channel of the model.
 
     Notes
     -----

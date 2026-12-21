@@ -231,7 +231,8 @@ class GridderDirectFourierTransform(Gridder):
 
         It allocates a missing output variable as complex128 zeros, registers
         the output data group at every call and refuses an image whose
-        polarization axis differs from the measurement set's.
+        polarization axis differs from the measurement set's and a frequency
+        map that does not fit the model and the measurement set.
         """
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             image_direction_cosines,
@@ -240,6 +241,9 @@ class GridderDirectFourierTransform(Gridder):
         )
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
             dft_predict,
+        )
+        from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+            checked_frequency_map,
         )
         from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
@@ -255,6 +259,9 @@ class GridderDirectFourierTransform(Gridder):
             data_group_out_name=ms_data_group_out_name,
             data_group_out_modified=dict(ms_data_group_out_modified),
             overwrite=overwrite,
+        )
+        frequency_map = checked_frequency_map(
+            frequency_map, ms_xds.sizes["frequency"], grid.shape[1]
         )
         time_map, pol_map = maps(ms_xds, img_xds)
         output_visibilities = model_visibilities(
@@ -272,7 +279,7 @@ class GridderDirectFourierTransform(Gridder):
                 ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64
             ),
             np.ascontiguousarray(ms_xds.frequency.values, dtype=np.float64),
-            np.ascontiguousarray(frequency_map, dtype=np.int64),
+            frequency_map,
             time_map,
             pol_map,
             l,

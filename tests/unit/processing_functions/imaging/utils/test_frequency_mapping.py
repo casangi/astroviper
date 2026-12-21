@@ -14,6 +14,7 @@ import unittest
 
 import numpy as np
 import pytest
+import xarray as xr
 
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
@@ -473,27 +474,115 @@ def test_an_all_zero_map_collapses_the_channels_onto_one_plane(
     )
 
 
-@pytest.mark.parametrize("frequency_map", [[0, 1, 1], [0, 0]])
-def test_a_map_without_a_plane_of_the_grid_for_every_channel_is_refused(
-    frequency_map,
-):
-    """The C++ gridders do not bounds-check the map: one that names a plane the
-    grid lacks, or has another number of channels, is refused before gridding."""
-    ms, image, _ = build_datasets(
-        visibility_frequencies=[1.0e9, 1.05e9, 1.1e9], image_frequencies=[1.05e9]
-    )
-    ms["VISIBILITY"].values[...] = 1.0
-    image.attrs["data_groups"]["residual"] = {}
-    cgk = as_gridding_kernel(create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT))
-    with pytest.raises(ValueError, match="each of the 3 visibility channels"):
-        add_visibility_grid_single_field(
-            ms,
-            cgk,
-            image,
-            frequency_map=np.array(frequency_map),
-            n_frequency_planes=1,
+GRIDDER_FUNCTIONS = pytest.mark.parametrize(
+    "function",
+    [
+        add_visibility_grid_single_field,
+        add_uv_sampling_grid_single_field,
+        get_visibility_grid_single_field,
+    ],
+)
+GRIDDER_NAMES = pytest.mark.parametrize(
+    "gridder", ["anti_alias", "direct_fourier_transform"]
+)
+
+
+def _three_channel_datasets(gridder):
+    """A measurement set, an image of the same three channels with the model that
+    ``gridder`` degrids, and the ``gcf_xds``."""
+    ms, image, _ = build_datasets(n_l=20, n_m=20, n_baseline=4, n_chan=3)
+    rng = np.random.default_rng(3)
+    shape = ms["VISIBILITY"].shape
+    ms["VISIBILITY"].values[...] = rng.standard_normal(shape)
+    image = image.assign_coords(time=[0.0], polarization=["XX", "YY"])
+    if gridder == "anti_alias":
+        shape = image["SKY_MODEL"].shape
+        image["SKY_MODEL"].values[...] = rng.standard_normal(shape)
+    else:
+        image["SKY_MODEL"] = (
+            ("time", "frequency", "polarization", "l", "m"),
+            rng.standard_normal((1, 3, 2, 20, 20)),
         )
-    assert not np.any(image["VISIBILITY"].values)
+        image.attrs["data_groups"]["model"] = {"sky": "SKY_MODEL"}
+    image.attrs["data_groups"]["residual"] = {}
+    kernel = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
+    return ms, image, as_gridding_kernel(kernel)
+
+
+def _call(function, gridder, ms, gcf_xds, image, frequency_map, n_frequency_planes=3):
+    planes = (
+        {}
+        if function is get_visibility_grid_single_field
+        else {"n_frequency_planes": n_frequency_planes}
+    )
+    function(ms, gcf_xds, image, gridder=gridder, frequency_map=frequency_map, **planes)
+
+
+@pytest.mark.parametrize(
+    "frequency_map, message",
+    [
+        ([0.5, 0, 0], "integer dtype"),
+        ([0.0, 1.0, 2.0], "integer dtype"),
+        ([np.nan, 1, 2], "integer dtype"),
+        ([True, False, True], "integer dtype"),
+        ([0, 1], "each of the 3 visibility channels"),
+        ([[0, 1, 2]], "each of the 3 visibility channels"),
+        ([0, 1, 3], "each of the 3 visibility channels"),
+        ([-1, 1, 2], "each of the 3 visibility channels"),
+        (np.array([0, 1, 2**63], np.uint64), "each of the 3 visibility channels"),
+    ],
+)
+@GRIDDER_FUNCTIONS
+@GRIDDER_NAMES
+def test_an_invalid_map_is_refused_before_anything_is_added(
+    gridder, function, frequency_map, message
+):
+    """A map without an integer plane of the grid for every channel leaves the
+    image and the measurement set as they were."""
+    ms, image, gcf_xds = _three_channel_datasets(gridder)
+    ms_before, image_before = ms.copy(deep=True), image.copy(deep=True)
+    with pytest.raises(ValueError, match=message):
+        _call(function, gridder, ms, gcf_xds, image, frequency_map)
+    xr.testing.assert_identical(ms, ms_before)
+    xr.testing.assert_identical(image, image_before)
+
+
+@GRIDDER_NAMES
+def test_a_map_is_checked_against_the_planes_of_an_existing_grid(gridder):
+    ms, image, gcf_xds = _three_channel_datasets(gridder)
+    image = image.isel(frequency=slice(0, 1))
+    function = add_visibility_grid_single_field
+    _call(function, gridder, ms, gcf_xds, image, np.zeros(3, np.int64), 1)
+    before = image.copy(deep=True)
+    with pytest.raises(ValueError, match=r"plane of the grid \(0 to 0\)"):
+        _call(function, gridder, ms, gcf_xds, image, [0, 1, 2])
+    xr.testing.assert_identical(image, before)
+
+
+@GRIDDER_FUNCTIONS
+@GRIDDER_NAMES
+def test_every_integer_map_gives_the_results_of_an_int64_map(gridder, function):
+    """int32, uint64, a list and a strided array: the same bits as int64."""
+
+    def results(frequency_map):
+        ms, image, gcf_xds = _three_channel_datasets(gridder)
+        _call(function, gridder, ms, gcf_xds, image, frequency_map)
+        if function is get_visibility_grid_single_field:
+            return {"VISIBILITY_MODEL": ms["VISIBILITY_MODEL"].values}
+        return {name: image[name].values for name in image if name != "SKY_MODEL"}
+
+    expected = results(np.array([2, 0, 1], np.int64))
+    assert all(values.any() for values in expected.values())
+    for frequency_map in (
+        np.array([2, 0, 1], np.int32),
+        np.array([2, 0, 1], np.uint64),
+        [2, 0, 1],
+        np.array([2, 9, 0, 9, 1], np.int64)[::2],
+    ):
+        actual = results(frequency_map)
+        assert actual.keys() == expected.keys()
+        for name, values in expected.items():
+            assert actual[name].tobytes() == values.tobytes(), name
 
 
 if __name__ == "__main__":

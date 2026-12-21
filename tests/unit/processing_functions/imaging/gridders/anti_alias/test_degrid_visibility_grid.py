@@ -47,7 +47,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         """The frequency map must contain one entry per visibility channel."""
         ms_xds, img_xds, _ = build_datasets(n_chan=2)
 
-        with self.assertRaisesRegex(ValueError, "one grid-plane index"):
+        with self.assertRaisesRegex(ValueError, "each of the 2 visibility channels"):
             degrid_visibility_grid_single_field(
                 ms_xds,
                 self.cgk,
@@ -75,7 +75,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
 
         for bad_map in ([0, 2], [-1, 1]):
             with self.subTest(frequency_map=bad_map):
-                with self.assertRaisesRegex(ValueError, "outside the UV grid"):
+                with self.assertRaisesRegex(ValueError, "each of the 2 visibility"):
                     degrid_visibility_grid_single_field(
                         ms_xds,
                         self.cgk,
