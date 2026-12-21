@@ -8,6 +8,7 @@ import pytest
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
+    check_driver_workflow,
     check_residual_update,
 )
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
@@ -49,15 +50,28 @@ def test_a_gridder_that_is_not_a_registry_name_is_refused(mode, gridder):
         check_residual_update({"gridder": gridder}, mode=mode)
 
 
-def test_mvc_with_a_gridder_without_uv_grids_is_refused():
-    """The continuum stage functions run only this check; MVC is made of uv grids."""
+@pytest.mark.parametrize("check", [check_residual_update, check_driver_workflow])
+@pytest.mark.parametrize("gridder", ["direct_fourier_transform", "other_uv_gridder"])
+def test_mvc_with_a_gridder_other_than_anti_alias_is_refused(
+    monkeypatch, check, gridder
+):
+    """MVC calls the anti-alias gridder by its class, so it takes no other, not
+    even one that makes the same uv grids; MFS takes them all. The continuum
+    stage functions run only check_residual_update."""
+
+    class OtherUvGridder(GRIDDERS["anti_alias"]):
+        name = "other_uv_gridder"
+
+    monkeypatch.setitem(GRIDDERS, OtherUvGridder.name, OtherUvGridder)
+    config = {"gridder": gridder, "continuum_mode": "mvc"}
     with pytest.raises(
-        ValueError, match=r"DFT continuum imaging requires continuum_mode='mfs'\."
+        ValueError,
+        match=r"continuum_mode='mvc' requires a gridder of \('anti_alias',\); "
+        f"received '{gridder}'",
     ):
-        check_residual_update(
-            {"gridder": "direct_fourier_transform", "continuum_mode": "mvc"},
-            mode=CONTINUUM_SINGLE_FIELD,
-        )
+        check(config, mode=CONTINUUM_SINGLE_FIELD)
+    check({**config, "gridder": "anti_alias"}, mode=CONTINUUM_SINGLE_FIELD)
+    check({**config, "continuum_mode": "mfs"}, mode=CONTINUUM_SINGLE_FIELD)
 
 
 def test_missing_optional_fft_backend_fails_early(monkeypatch):

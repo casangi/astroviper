@@ -216,12 +216,12 @@ def check_driver_workflow(config, *, mode, require_complete=False):
 
     gridder = config.get("gridder", "anti_alias")
     gridder_class = check_gridder(gridder)
-    if (
-        mode.imaging_kind == "continuum"
-        and "visibility" not in gridder_class.grid_roles
-    ):
+    if mode.imaging_kind == "continuum":
         check_gridder_continuum_mode(gridder, config.get("continuum_mode", "mfs"))
-        if config.get("visibility_memory_mode", "recompute") != "recompute":
+        if (
+            "visibility" not in gridder_class.grid_roles
+            and config.get("visibility_memory_mode", "recompute") != "recompute"
+        ):
             raise ValueError(
                 "DFT continuum imaging requires visibility_memory_mode='recompute'."
             )

@@ -32,9 +32,10 @@ class Gridder(metaclass=Interface):
     grid_roles : mapping of str to str
         The image data-group roles that :meth:`grid` writes, each with its
         default data-variable name: the accumulated array, then its
-        normalization. Read-only.
+        normalization, ``"visibility_normalization"``. Read-only.
     grid_uv_sampling_roles : mapping of str to str
-        The same for :meth:`grid_uv_sampling`. Read-only.
+        The same for :meth:`grid_uv_sampling`, with the normalization
+        ``"uv_sampling_normalization"``. Read-only.
     degrid_role : str or None
         The image data-group role of the model that :meth:`degrid` reads.
 

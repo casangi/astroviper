@@ -1088,7 +1088,10 @@ def add_uv_sampling_grid_continuum_single_field(
         padded_grid_size,
     )
 
-    grid_role, normalization_role = GRIDDERS[gridder].grid_uv_sampling_roles
+    normalization_role = "uv_sampling_normalization"
+    (grid_role,) = GRIDDERS[gridder].grid_uv_sampling_roles.keys() - {
+        normalization_role
+    }
     # The gridder accumulates into a uv grid or into the point spread function.
     into_image = grid_role == "point_spread_function"
 

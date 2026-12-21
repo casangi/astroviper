@@ -518,7 +518,10 @@ def add_grid_single_field(
     if complex_dtype is None:
         complex_dtype = np.complex128
 
-    grid_role, normalization_role = roles
+    normalization_role = (
+        "uv_sampling_normalization" if uv_sampling else "visibility_normalization"
+    )
+    (grid_role,) = roles.keys() - {normalization_role}
     grid_exists = image_data_group_out[grid_role] in img_xds
     frequency_map = checked_frequency_map(
         frequency_map,
@@ -744,7 +747,8 @@ def add_visibility_grid_continuum_single_field(
     # Each gridder invocation writes all input channels into one output plane.
     frequency_map = np.zeros(n_chan, dtype=int)
 
-    grid_role, normalization_role = GRIDDERS[gridder].grid_roles
+    normalization_role = "visibility_normalization"
+    (grid_role,) = GRIDDERS[gridder].grid_roles.keys() - {normalization_role}
     # The gridder accumulates into a uv grid or into the residual image.
     into_image = grid_role == "sky"
 

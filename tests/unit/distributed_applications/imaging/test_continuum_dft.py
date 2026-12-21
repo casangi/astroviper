@@ -315,7 +315,7 @@ def test_the_gridder_reaches_the_map_tasks_and_the_append_node(
     [
         (
             {"continuum_mode": "mvc"},
-            "DFT continuum imaging requires continuum_mode='mfs'",
+            "continuum_mode='mvc' requires a gridder of .*'anti_alias'",
         ),
         (
             {"visibility_memory_mode": "in_memory"},

@@ -175,7 +175,7 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Continuum construction ---
     # Continuum residuals can be formed by either the MFS or MVC path; MVC
-    # needs a gridder that makes uv grids.
+    # takes the gridders of MVC_GRIDDERS only.
     continuum_mode = config.get("continuum_mode", "mfs")
     if mode.imaging_kind == "continuum":
         from astroviper.processing_functions.imaging.config_check._common import (

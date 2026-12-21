@@ -6,6 +6,10 @@ from astroviper.processing_functions.imaging.config_check._common import (
     require_mapping,
 )
 
+# The gridders of MVC continuum imaging: imager_continuum_mvc_single_field.py and
+# make_point_spread_function.py call the anti-alias gridder by its class.
+MVC_GRIDDERS = ("anti_alias",)
+
 
 def check_gridder(gridder):
     """Require a name of the gridder registry.
@@ -67,7 +71,7 @@ def check_gridder_kernel(gridder, params):
 
 
 def check_gridder_continuum_mode(gridder, continuum_mode):
-    """Require MFS for a gridder that makes no visibility grid.
+    """Require MFS for a gridder that MVC does not support.
 
     Parameters
     ----------
@@ -80,14 +84,15 @@ def check_gridder_continuum_mode(gridder, continuum_mode):
     Raises
     ------
     ValueError
-        For a gridder :func:`check_gridder` refuses, or MVC, which is made of
-        uv grids, with a gridder without the ``"visibility"`` role.
+        For a gridder :func:`check_gridder` refuses, or MVC with a gridder
+        that is not one of :data:`MVC_GRIDDERS`.
     """
-    if (
-        "visibility" not in check_gridder(gridder).grid_roles
-        and continuum_mode != "mfs"
-    ):
-        raise ValueError("DFT continuum imaging requires continuum_mode='mfs'.")
+    check_gridder(gridder)
+    if continuum_mode != "mfs" and gridder not in MVC_GRIDDERS:
+        raise ValueError(
+            f"continuum_mode='mvc' requires a gridder of {MVC_GRIDDERS}; "
+            f"received {gridder!r}."
+        )
 
 
 def check_gridding_kernel_parameters(params):

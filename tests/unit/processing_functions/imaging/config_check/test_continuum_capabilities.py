@@ -142,7 +142,7 @@ def test_dft_needs_no_kernel_table_or_fft_design_padding():
 @pytest.mark.parametrize(
     "options,message",
     [
-        ({"continuum_mode": "mvc"}, "continuum_mode='mfs'"),
+        ({"continuum_mode": "mvc"}, "requires a gridder of .*'anti_alias'"),
         ({"visibility_memory_mode": "in_memory"}, "visibility_memory_mode='recompute'"),
         ({"visibility_memory_mode": "in_place"}, "visibility_memory_mode='recompute'"),
         ({"image_data_variables_keep": ["visibility"]}, "uv grids"),
