@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <thread>
 #include <vector>
 
@@ -18,18 +19,37 @@ inline int thread_count(int processing_function_threads, std::int64_t n_items) {
 }
 
 // worker(t) for t in [0, max(n_threads, 1)): t = 0 on the calling thread,
-// the others on new threads, all joined before it returns.
+// the others on new threads, all joined before it returns or throws. It
+// throws the exception of the lowest t whose worker threw, once every worker
+// has ended, or that of a thread that could not be started, once the started
+// ones have ended; worker 0 does not run then.
 template <typename Worker>
 void run_threads(int n_threads, Worker worker) {
     if (n_threads <= 1) {
         worker(0);
         return;
     }
-    std::vector<std::thread> threads;
-    threads.reserve(n_threads - 1);
-    for (int t = 1; t < n_threads; ++t) threads.emplace_back(worker, t);
-    worker(0);
-    for (auto& th : threads) th.join();
+    std::vector<std::exception_ptr> errors(n_threads);
+    const auto guarded = [&](int t) noexcept {
+        try {
+            worker(t);
+        } catch (...) {
+            errors[t] = std::current_exception();
+        }
+    };
+    {
+        struct Joined {
+            std::vector<std::thread> threads;
+            ~Joined() {
+                for (auto& th : threads) th.join();
+            }
+        } joined;
+        joined.threads.reserve(n_threads - 1);
+        for (int t = 1; t < n_threads; ++t) joined.threads.emplace_back(guarded, t);
+        guarded(0);
+    }
+    for (const auto& error : errors)
+        if (error) std::rethrow_exception(error);
 }
 
 // body(begin, end) on the chunks [t c, min(n_items, (t + 1) c)) of

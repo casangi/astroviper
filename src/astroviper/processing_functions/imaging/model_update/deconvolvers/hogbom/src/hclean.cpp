@@ -36,6 +36,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <limits>
 #include <functional>
 #include <memory>
@@ -369,7 +370,8 @@ void clean_cube(T* residual_cube, T* model_cube, const T* psf_cube,
  * subtraction, so clean_cube_many_threads pays the std::thread creation cost
  * only once instead of twice per model update. Each run(body) call dispatches
  * the same contiguous row chunk to each worker and blocks until all finish
- * (a generation counter + two condition variables form the barrier).
+ * (a generation counter + two condition variables form the barrier). An
+ * exception of body is rethrown by run() once all have finished.
  */
 namespace {
 
@@ -384,22 +386,17 @@ public:
             chunks_.emplace_back(a, b);
         }
         workers_.reserve(nthreads);
-        for (int t = 0; t < nthreads; ++t) {
-            workers_.emplace_back([this, t]() { worker(t); });
+        try {
+            for (int t = 0; t < nthreads; ++t) {
+                workers_.emplace_back([this, t]() { worker(t); });
+            }
+        } catch (...) {
+            stop();
+            throw;
         }
     }
 
-    ~RowThreadPool() {
-        {
-            std::unique_lock<std::mutex> lk(mtx_);
-            stop_ = true;
-            ++generation_;
-        }
-        cv_go_.notify_all();
-        for (auto& w : workers_) {
-            if (w.joinable()) w.join();
-        }
-    }
+    ~RowThreadPool() { stop(); }
 
     // Run body over every worker's chunk; blocks until all workers finish.
     void run(const std::function<void(long, long)>& body) {
@@ -412,9 +409,22 @@ public:
         cv_go_.notify_all();
         std::unique_lock<std::mutex> lk(mtx_);
         cv_done_.wait(lk, [this]() { return done_ == nthreads_; });
+        if (error_) std::rethrow_exception(std::exchange(error_, nullptr));
     }
 
 private:
+    void stop() {
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            stop_ = true;
+            ++generation_;
+        }
+        cv_go_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) w.join();
+        }
+    }
+
     void worker(int id) {
         long last_gen = 0;
         while (true) {
@@ -431,9 +441,15 @@ private:
                 r0 = chunks_[id].first;
                 r1 = chunks_[id].second;
             }
-            if (fn && r0 < r1) (*fn)(r0, r1);
+            std::exception_ptr error;
+            try {
+                if (fn && r0 < r1) (*fn)(r0, r1);
+            } catch (...) {
+                error = std::current_exception();
+            }
             {
                 std::unique_lock<std::mutex> lk(mtx_);
+                if (error && !error_) error_ = std::move(error);
                 if (++done_ == nthreads_) {
                     lk.unlock();
                     cv_done_.notify_one();
@@ -449,6 +465,7 @@ private:
     std::condition_variable cv_go_;
     std::condition_variable cv_done_;
     const std::function<void(long, long)>* body_ = nullptr;
+    std::exception_ptr error_;  // the first of the round
     long generation_ = 0;
     int done_ = 0;
     bool stop_ = false;
