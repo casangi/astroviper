@@ -35,7 +35,6 @@ def test_the_constants_of_the_continuum_family():
     [
         (ImagerCube, "imaging_setup"),
         (ImagerCube, "residual_update"),
-        (ImagerCube, "combine"),
         (ImagerCube, "auto_mask"),
         (ImagerCube, "residual_imaging_dict"),
         (ImagerCube, "model_update"),

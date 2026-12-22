@@ -67,7 +67,6 @@ def continuum_residual_update_timing(
     T_grid,
     n_taylor_terms,
     is_first_cycle,
-    last_residual_update,
     make_undeconvolved_image_return_df,
 ):
     """Make the one-row timing frame of a continuum residual update.
@@ -86,8 +85,6 @@ def continuum_residual_update_timing(
         Number of Taylor terms of the residual.
     is_first_cycle : bool
         Whether the residual update is that of the first imaging cycle.
-    last_residual_update : bool
-        As the residual update received it.
     make_undeconvolved_image_return_df : pandas.DataFrame
         One-row timing frame of the gridding.
 
@@ -106,7 +103,6 @@ def continuum_residual_update_timing(
             "T_grid": [T_grid],
             "n_taylor_terms": [n_taylor_terms],
             "is_first_cycle": [bool(is_first_cycle)],
-            "last_residual_update": [bool(last_residual_update)],
         }
     )
 

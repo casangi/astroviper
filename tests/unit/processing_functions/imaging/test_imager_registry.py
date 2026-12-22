@@ -79,7 +79,6 @@ DEFINED = {
     "cube_single_field": (
         "imaging_setup",
         "residual_update",
-        "combine",
         "auto_mask",
         "residual_imaging_dict",
         "model_update",

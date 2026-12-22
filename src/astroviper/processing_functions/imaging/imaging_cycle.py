@@ -738,7 +738,6 @@ def imaging_cycle(
         t_residual_update = time.time() - start
         timing["T_residual_update"] += t_residual_update
         accumulate_timing(timing, residual_return_df)
-        IMAGERS[imager].combine(img_xds)
         if not model_exists:
             install_clean_mask(img_xds, clean_mask)
         if auto_mask_params is not None:

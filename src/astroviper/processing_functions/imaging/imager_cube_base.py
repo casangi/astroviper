@@ -84,7 +84,6 @@ class ImagerCube(Imager):
         image_data_variables_keep=None,
         image_data_group_in_name="model",
         image_data_group_out_name="residual",
-        last_residual_update=False,
         gridding_kernel_params=None,
         *,
         kernels: str | dict | None = None,
@@ -182,8 +181,6 @@ class ImagerCube(Imager):
         image_data_group_out_name : str, optional
             Image data group that the residual image is written into.  Default
             ``"residual"``.
-        last_residual_update : bool, optional
-            Unused placeholder retained for call-site compatibility.
         gridding_kernel_params : dict, optional
             The gridding convolution kernel the gridder and degridder use:
             ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
@@ -283,22 +280,6 @@ class ImagerCube(Imager):
             ``T_degrid`` and ``T_grid`` time the two transforms, ``T_fft_grid``
             the normalization of the image and ``T_fft_degrid`` the gridder's
             ``image_to_uv``, which transforms nothing.
-        """
-
-    @staticmethod
-    @abstractmethod
-    def combine(img_xds):
-        """Make the image from the products of the residual update.
-
-        Parameters
-        ----------
-        img_xds : xarray.Dataset
-            The image dataset of one residual update; a cube has nothing to
-            combine, so it is left as it is.
-
-        Returns
-        -------
-        None
         """
 
     @staticmethod

@@ -2,9 +2,8 @@
 
 A recording imager registered for the test calls the cube imager's methods on
 the 48 x 48 imaging cycle loop of ``test_max_cycles_auto``: one setup, then
-every residual update followed by ``combine`` and the record of the stop test,
-a model update after each but the last, and the conclusion last. The
-cycle takes the imaging mode from the imager, so that the recording imager
+every residual update followed by the record of the stop test, a model update
+after each but the last, and the conclusion last. The cycle takes the imaging mode from the imager, so that the recording imager
 declares another field layout. An imager of another imaging kind, or a name
 that is not registered, is refused before any imaging.
 """
@@ -47,11 +46,6 @@ class _RecordingImager(ImagerCube):
         return ImagerCubeSingleField.residual_update(*args, **kwargs)
 
     @staticmethod
-    def combine(img_xds):
-        CALLS.append("combine")
-        return ImagerCubeSingleField.combine(img_xds)
-
-    @staticmethod
     def residual_imaging_dict(*args, **kwargs):
         CALLS.append("residual_imaging_dict")
         return ImagerCubeSingleField.residual_imaging_dict(*args, **kwargs)
@@ -91,9 +85,8 @@ def test_the_stages_run_through_the_imager_in_order(monkeypatch):
     assert n_cycles > 0
     assert CALLS == (
         ["imaging_setup"]
-        + ["residual_update", "combine", "residual_imaging_dict", "model_update"]
-        * n_cycles
-        + ["residual_update", "combine", "residual_imaging_dict", "imaging_conclude"]
+        + ["residual_update", "residual_imaging_dict", "model_update"] * n_cycles
+        + ["residual_update", "residual_imaging_dict", "imaging_conclude"]
     )
 
 

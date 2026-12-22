@@ -401,10 +401,8 @@ NOT_FORWARDED = {
             "model_exists": "read",
             "processing_set_data_group_name": "as ms_data_group_in_name",
             "single_precision_image": "read",
-            "last_residual_update": "unused",
             "input_checked": "read",
         },
-        "combine": {"img_xds": "read"},
         "imaging_conclude": {
             "cycle_control_params": "read",
             "model_exists": "read",
@@ -529,7 +527,6 @@ DISTINCT = {
     "primary_beam_limit": 0.35,
     "model_exists": True,
     "is_first_cycle": False,
-    "last_residual_update": True,
     "restore": True,
 }
 
@@ -726,16 +723,6 @@ def _cube_residual_update(stages):
     return Case(check, overrides, {"image_params": ("fft_padding",)})
 
 
-def _cube_combine(stages):
-    img_xds = xr.Dataset()
-
-    def check(result):
-        assert result is None
-        assert img_xds.identical(xr.Dataset())
-
-    return Case(check, {"img_xds": img_xds}, {})
-
-
 def _cube_imaging_conclude(stages):
     restore_df = pd.DataFrame()
     stages.replace(RESTORE, "restore_image", restore_df)
@@ -784,7 +771,7 @@ def _continuum_residual_update(stages):
 
 def _continuum_residual_update_check(grid_df):
     def check(timing):
-        T_gcf, T_degrid, T_residual_vis, T_grid, n_terms, _, _, df = timing
+        T_gcf, T_degrid, T_residual_vis, T_grid, n_terms, _, df = timing
         assert df is grid_df
         assert (T_gcf, T_residual_vis, n_terms) == (0.25, 0.5, 2)
         assert isinstance(T_degrid, float) and isinstance(T_grid, float)
@@ -1084,7 +1071,6 @@ def _mvc_imaging_conclude(stages):
 BUILDERS = {
     ("cube_single_field", "imaging_setup"): _cube_imaging_setup,
     ("cube_single_field", "residual_update"): _cube_residual_update,
-    ("cube_single_field", "combine"): _cube_combine,
     ("cube_single_field", "auto_mask"): _passes_on(AUTO_MASK, "make_auto_mask"),
     ("cube_single_field", "residual_imaging_dict"): _passes_on(
         UTILS, "build_residual_imaging_dict"

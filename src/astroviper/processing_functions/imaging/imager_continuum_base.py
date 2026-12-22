@@ -292,7 +292,6 @@ class ImagerContinuum(Imager):
         observed_visibility_grid_xds=None,
         image_data_group_in_name="model",
         image_data_group_out_name="residual",
-        last_residual_update=False,
         gridding_kernel_params=None,
         *,
         kernels: str | dict | None = None,
@@ -426,9 +425,6 @@ class ImagerContinuum(Imager):
             data groups fall back to the conventional ``"SKY"`` variable.
         image_data_group_out_name : str, optional
             Image data group receiving the residual Taylor products.
-        last_residual_update : bool, optional
-            Indicates whether this is the final residual calculation after the last
-            model update.
         gridding_kernel_params : dict, optional
             The gridding convolution kernel the gridder and degridder use:
             ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational

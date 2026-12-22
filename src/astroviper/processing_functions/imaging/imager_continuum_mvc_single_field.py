@@ -189,7 +189,6 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         observed_visibility_grid_xds=None,
         image_data_group_in_name="model",
         image_data_group_out_name="residual",
-        last_residual_update=False,
         gridding_kernel_params=None,
         *,
         kernels: str | dict | None = None,
@@ -340,7 +339,6 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             T_grid,
             n_taylor_terms,
             is_first_cycle,
-            last_residual_update,
             make_undeconvolved_image_return_df,
         )
 

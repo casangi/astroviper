@@ -109,7 +109,6 @@ class ImagerCubeSingleField(ImagerCube):
         image_data_variables_keep=None,
         image_data_group_in_name="model",
         image_data_group_out_name="residual",
-        last_residual_update=False,
         gridding_kernel_params=None,
         *,
         kernels: str | dict | None = None,
@@ -282,10 +281,6 @@ class ImagerCubeSingleField(ImagerCube):
         # as the setup makes that grid, and T_vis_grid).
         return_df = pd.concat([return_df, make_undeconvolved_image_return_df], axis=1)
         return return_df
-
-    @staticmethod
-    def combine(img_xds):
-        """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.combine`: one task makes the whole cube."""
 
     @staticmethod
     def auto_mask(
