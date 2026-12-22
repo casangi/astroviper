@@ -182,3 +182,17 @@ def test_the_value_reaches_the_transform(search, fft_backend, monkeypatch):
     monkeypatch.setattr(fft, "fft2", spy)
     _solve(search, fft_backend)
     assert seen == [(fft_backend, 1)]
+
+
+def test_apply_cal_leaves_the_input_data_groups(search):
+    """The corrected partition gets the "calibrated" data group; the processing
+    set it was made from keeps its own data groups."""
+    tree = fringefit.fringefit_ps(
+        search["ps"], search["reference"], search["start"], search["interval"]
+    )
+    corrected = fringefit.apply_cal_ps(
+        search["ps"], tree, search["start"], search["interval"]
+    )
+    name = search["name"]
+    assert "calibrated" in corrected[name].attrs["data_groups"]
+    assert "calibrated" not in search["ps"][name].attrs["data_groups"]

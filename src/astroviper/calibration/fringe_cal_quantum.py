@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 import xarray as xa
 from xradio.measurement_set.measurement_set_xdt import MeasurementSetXdt
@@ -144,8 +146,10 @@ class SingleFringeJones:
         }
         da = xa.DataArray(coords=coords, data=v2)
         new_xds = xds.assign({"VISIBILITY_CORRECTED": da})
-        # Now we add the new data group:
-        xds.attrs["data_groups"]["calibrated"] = {
+        # Now we add the new data group, to a copy of the data groups: the
+        # assign shares that dict with xds, which must not change.
+        new_xds.attrs["data_groups"] = copy.deepcopy(xds.attrs["data_groups"])
+        new_xds.attrs["data_groups"]["calibrated"] = {
             "correlated_data": "VISIBILITY_CORRECTED",
             "flag": "FLAG",
             "weight": "WEIGHT",
