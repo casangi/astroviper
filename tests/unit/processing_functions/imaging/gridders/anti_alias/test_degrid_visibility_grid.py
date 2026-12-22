@@ -27,11 +27,28 @@ from astroviper.processing_functions.imaging.residual_update.make_visibility_gri
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
+from astroviper.processing_functions.imaging.utils.plane_mapping import (
+    get_polarization_map,
+    get_time_map,
+)
 from tests.unit.processing_functions.imaging.degrid_test_datasets import (
     OVERSAMPLING,
     SUPPORT,
     build_datasets,
 )
+
+
+def _degrid(ms_xds, gcf_xds, img_xds, grid, frequency_map, **settings):
+    degrid_visibility_grid_single_field(
+        ms_xds,
+        gcf_xds,
+        img_xds,
+        grid,
+        get_time_map(img_xds, ms_xds),
+        frequency_map,
+        get_polarization_map(img_xds, ms_xds),
+        **settings,
+    )
 
 
 class TestDegridVisibilityGridSingleField(unittest.TestCase):
@@ -48,7 +65,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         ms_xds, img_xds, _ = build_datasets(n_chan=2)
 
         with self.assertRaisesRegex(ValueError, "each of the 2 visibility channels"):
-            degrid_visibility_grid_single_field(
+            _degrid(
                 ms_xds,
                 self.cgk,
                 img_xds,
@@ -61,7 +78,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         ms_xds, img_xds, _ = build_datasets(n_chan=2)
 
         with self.assertRaisesRegex(ValueError, "grid must have dimensions"):
-            degrid_visibility_grid_single_field(
+            _degrid(
                 ms_xds,
                 self.cgk,
                 img_xds,
@@ -76,7 +93,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         for bad_map in ([0, 2], [-1, 1]):
             with self.subTest(frequency_map=bad_map):
                 with self.assertRaisesRegex(ValueError, "each of the 2 visibility"):
-                    degrid_visibility_grid_single_field(
+                    _degrid(
                         ms_xds,
                         self.cgk,
                         img_xds,
@@ -85,12 +102,14 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
                     )
 
     def test_rejects_polarization_axis_mismatch(self):
-        """The C++ kernel does not bounds-check the (identity) polarization map,
+        """The C++ kernel does not bounds-check the polarization map,
         so a grid with fewer polarization planes than the MS is rejected."""
         ms_xds, img_xds, _ = build_datasets(n_chan=2, n_pol=2)
 
-        with self.assertRaisesRegex(ValueError, "polarization axis must match"):
-            degrid_visibility_grid_single_field(
+        with self.assertRaisesRegex(
+            ValueError, "each of the 2 visibility correlations"
+        ):
+            _degrid(
                 ms_xds,
                 self.cgk,
                 img_xds,
@@ -118,7 +137,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
             img_xds,
             frequency_map=get_frequency_map(img_xds, ms_wrapper),
         )
-        degrid_visibility_grid_single_field(
+        _degrid(
             ms_direct,
             self.cgk,
             img_xds,
@@ -142,7 +161,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         ms_xds, img_xds, _ = build_datasets(n_chan=2)
         grid = img_xds["SKY_MODEL"].values.astype(np.complex64)
 
-        degrid_visibility_grid_single_field(
+        _degrid(
             ms_xds,
             self.cgk,
             img_xds,
@@ -167,13 +186,13 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         ms = ms.drop_vars("VISIBILITY")
         grid = image["SKY_MODEL"].values.astype(np.complex64)
         mapping = np.arange(2, dtype=np.int64)
-        degrid_visibility_grid_single_field(ms, self.cgk, image, grid, mapping)
+        _degrid(ms, self.cgk, image, grid, mapping)
         output = ms["VISIBILITY_MODEL"].values
         self.assertEqual(output.dtype, np.complex128)
         self.assertEqual(ms["VISIBILITY_MODEL"].dims, ms["WEIGHT_IMAGING"].dims)
         np.testing.assert_allclose(output, 2.0, atol=1e-5)
         grid *= 2
-        degrid_visibility_grid_single_field(ms, self.cgk, image, grid, mapping)
+        _degrid(ms, self.cgk, image, grid, mapping)
         self.assertIs(ms["VISIBILITY_MODEL"].values, output)
         np.testing.assert_allclose(output, 4.0, atol=1e-5)
 
@@ -186,8 +205,8 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         strided = np.asfortranarray(grid)
         self.assertFalse(strided.flags.c_contiguous)
         mapping = np.arange(2, dtype=np.int64)
-        degrid_visibility_grid_single_field(ms, self.cgk, image, grid, mapping)
-        degrid_visibility_grid_single_field(other, self.cgk, image, strided, mapping)
+        _degrid(ms, self.cgk, image, grid, mapping)
+        _degrid(other, self.cgk, image, strided, mapping)
         np.testing.assert_array_equal(ms["VISIBILITY_MODEL"], other["VISIBILITY_MODEL"])
 
     def test_missing_allocation_template_reports_error(self):
@@ -195,7 +214,7 @@ class TestDegridVisibilityGridSingleField(unittest.TestCase):
         ms = ms.assign_coords(polarization=np.arange(ms.sizes["polarization"]))
         ms = ms.drop_vars(["VISIBILITY", "WEIGHT_IMAGING"])
         with self.assertRaisesRegex(KeyError, "imaging-weight template"):
-            degrid_visibility_grid_single_field(
+            _degrid(
                 ms,
                 self.cgk,
                 image,

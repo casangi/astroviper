@@ -40,6 +40,10 @@ from astroviper.processing_functions.imaging.utils.fft_sizing import padded_grid
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     map_visibility_frequencies_to_image,
 )
+from astroviper.processing_functions.imaging.utils.plane_mapping import (
+    get_polarization_map,
+    get_time_map,
+)
 
 METHODS = (
     "resolve_gridding_kernel_params",
@@ -348,7 +352,9 @@ def test_grid_methods_are_the_kernel_calls_of_main(
             image,
             gcf_xds,
             weights,
+            get_time_map(image, ms_xds),
             frequency_map,
+            get_polarization_map(image, ms_xds),
             grid,
             normalization,
             "corrected",
@@ -394,7 +400,9 @@ def test_grid_methods_accumulate_into_one_plane_of_a_grid(method, kernel_functio
         image,
         gcf_xds,
         weights,
+        get_time_map(image, ms_xds),
         frequency_map,
+        get_polarization_map(image, ms_xds),
         grid[:, 1:2],
         normalization,
         "corrected",
@@ -429,8 +437,12 @@ def test_degrid_is_degrid_visibility_grid_single_field(
     shape = (1, IMAGE_FREQUENCIES.size, n_pol, n_uv[0], n_uv[1])
     ms_xds = _measurement_set(n_pol, 0)
     expected = copy.deepcopy(ms_xds)
-    frequency_map = map_visibility_frequencies_to_image(
-        ms_xds.frequency.values, image.frequency.values
+    plane_maps = (
+        get_time_map(image, ms_xds),
+        map_visibility_frequencies_to_image(
+            ms_xds.frequency.values, image.frequency.values
+        ),
+        get_polarization_map(image, ms_xds),
     )
     arguments = {
         "ms_data_group_in_name": "corrected",
@@ -445,11 +457,11 @@ def test_degrid_is_degrid_visibility_grid_single_field(
         model = rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
         model = model.astype(complex_dtype)
         returned = GridderAntiAlias.degrid(
-            ms_xds, image, gcf_xds, model, frequency_map, **arguments
+            ms_xds, image, gcf_xds, model, *plane_maps, **arguments
         )
         assert returned is None
         degrid_visibility_grid_single_field(
-            expected, gcf_xds, image, model, frequency_map, **arguments
+            expected, gcf_xds, image, model, *plane_maps, **arguments
         )
     assert np.count_nonzero(ms_xds.VISIBILITY_PREDICTED.values) > 0
     _assert_same_dataset(ms_xds, expected)

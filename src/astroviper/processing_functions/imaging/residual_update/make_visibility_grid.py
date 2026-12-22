@@ -293,22 +293,25 @@ def add_grid_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        checked_frequency_map,
+    from astroviper.processing_functions.imaging.utils.plane_mapping import (
+        checked_plane_map,
+        get_polarization_map,
+        get_time_map,
     )
 
     ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
     weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]].values
-    frequency_map = checked_frequency_map(
-        frequency_map, ms_xds.sizes["frequency"], n_frequency_planes
+    time_map = get_time_map(img_xds, ms_xds)
+    frequency_map = checked_plane_map(
+        "frequency", frequency_map, ms_xds.sizes["frequency"], n_frequency_planes
     )
+    polarization_map = get_polarization_map(img_xds, ms_xds)
     grid, normalization = accumulation_arrays(
         img_xds,
         gridder,
         uv_sampling=uv_sampling,
         plane_dim="frequency",
         n_planes=n_frequency_planes,
-        n_polarizations=ms_xds.sizes["polarization"],
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified=image_data_group_out_modified,
@@ -326,7 +329,9 @@ def add_grid_single_field(
         img_xds,
         gcf_xds,
         weights=weight_imaging,
+        time_map=time_map,
         frequency_map=frequency_map,
+        polarization_map=polarization_map,
         grid=grid,
         normalization=normalization,
         ms_data_group_in_name=ms_data_group_in_name,
@@ -406,7 +411,6 @@ def accumulation_arrays(
     uv_sampling,
     plane_dim,
     n_planes,
-    n_polarizations,
     image_data_group_in_name,
     image_data_group_out_name,
     image_data_group_out_modified,
@@ -436,8 +440,6 @@ def accumulation_arrays(
         ``"psf_taylor_order"``.
     n_planes : int
         Number of planes.
-    n_polarizations : int
-        Number of polarizations.
     image_data_group_in_name, image_data_group_out_name : str
         The image data groups, as for :func:`add_grid_single_field`.
     image_data_group_out_modified : dict or None
@@ -488,8 +490,7 @@ def accumulation_arrays(
     grid_name = image_data_group_out[grid_role]
     normalization_name = image_data_group_out[normalization_role]
 
-    # Every visibility time is gridded onto one image time.
-    leading_shape = (1, n_planes, n_polarizations)
+    leading_shape = (img_xds.sizes["time"], n_planes, img_xds.sizes["polarization"])
     leading_dims = ("time", plane_dim, "polarization")
     shape, dtype, spatial_dims, variable_type = GRIDDERS[gridder].grid_layout(
         img_xds,
@@ -589,6 +590,10 @@ def add_taylor_grid_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
+    from astroviper.processing_functions.imaging.utils.plane_mapping import (
+        get_polarization_map,
+        get_time_map,
+    )
 
     ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
     weight_imaging = np.ascontiguousarray(
@@ -607,7 +612,6 @@ def add_taylor_grid_single_field(
         uv_sampling=uv_sampling,
         plane_dim=plane_dim,
         n_planes=n_planes,
-        n_polarizations=weight_imaging.shape[3],
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
         image_data_group_out_modified=image_data_group_out_modified,
@@ -621,6 +625,8 @@ def add_taylor_grid_single_field(
         GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
     )
     offset = (frequency - reference_frequency) / reference_frequency
+    time_map = get_time_map(img_xds, ms_xds)
+    polarization_map = get_polarization_map(img_xds, ms_xds)
     # Every channel goes to the one plane of the view of its Taylor term.
     frequency_map = np.zeros(frequency.size, dtype=np.int64)
     taylor_weight = np.empty_like(weight_imaging) if n_planes > 1 else None
@@ -637,7 +643,9 @@ def add_taylor_grid_single_field(
             img_xds,
             gcf_xds,
             weights=weights,
+            time_map=time_map,
             frequency_map=frequency_map,
+            polarization_map=polarization_map,
             grid=grid[:, taylor_term : taylor_term + 1],
             normalization=plane_normalization,
             ms_data_group_in_name=ms_data_group_in_name,
@@ -917,6 +925,10 @@ def get_visibility_grid_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
+    from astroviper.processing_functions.imaging.utils.plane_mapping import (
+        get_polarization_map,
+        get_time_map,
+    )
 
     if ms_data_group_out_modified is None:
         ms_data_group_out_modified = {
@@ -934,7 +946,9 @@ def get_visibility_grid_single_field(
         img_xds,
         gcf_xds,
         model.values,
+        get_time_map(img_xds, ms_xds),
         frequency_map,
+        get_polarization_map(img_xds, ms_xds),
         ms_data_group_in_name=ms_data_group_in_name,
         ms_data_group_out_name=ms_data_group_out_name,
         ms_data_group_out_modified=ms_data_group_out_modified,

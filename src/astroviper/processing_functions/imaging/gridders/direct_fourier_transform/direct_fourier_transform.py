@@ -81,66 +81,6 @@ def image_direction_cosines(img_xds):
     )
 
 
-def maps(ms_xds, img_xds):
-    """Time and polarization maps of a measurement set onto the image.
-
-    Parameters
-    ----------
-    ms_xds : xarray.Dataset
-        Measurement set with ``time`` and ``polarization`` dimensions.
-    img_xds : xarray.Dataset
-        Image dataset with a ``polarization`` dimension.
-
-    Returns
-    -------
-    time_map : numpy.ndarray
-        int64 zeros, one per time of ``ms_xds``: time mapping is not
-        implemented, every visibility time maps onto image time plane 0.
-    pol_map : numpy.ndarray
-        int64 ``0, 1, ..., n_pol - 1`` for the ``n_pol`` polarizations of
-        ``ms_xds``: polarization ``p`` maps onto image polarization ``p``.
-
-    Raises
-    ------
-    ValueError
-        If the image and the measurement set have different numbers of
-        polarizations (:func:`check_polarizations`).
-    """
-    n_pol = ms_xds.sizes["polarization"]
-    check_polarizations(img_xds, n_pol)
-    # Time mapping is not implemented: every visibility time maps onto plane 0.
-    time_map = np.zeros(ms_xds.sizes["time"], dtype=np.int64)
-    pol_map = np.arange(n_pol, dtype=np.int64)
-    return time_map, pol_map
-
-
-def check_polarizations(img_xds, n_pol):
-    """Refuse an image whose polarization axis differs from the measurement set's.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        Image dataset with a ``polarization`` dimension.
-    n_pol : int
-        Number of polarizations of the measurement set.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    ValueError
-        If ``img_xds.sizes["polarization"]`` differs from ``n_pol``.
-    """
-    if img_xds.sizes["polarization"] != n_pol:
-        raise ValueError(
-            "the image polarization axis must match the measurement set: "
-            f"{img_xds.sizes['polarization']} image polarizations for {n_pol} "
-            "visibility polarizations."
-        )
-
-
 def model_visibilities(
     ms_xds, ms_data_group_in, ms_data_group_out, ms_data_group_out_name, description
 ):

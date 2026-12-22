@@ -47,6 +47,10 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
 )
+from astroviper.processing_functions.imaging.utils.plane_mapping import (
+    get_polarization_map,
+    get_time_map,
+)
 from tests.utils.continuum_images import make_runaway_taylor_image
 
 # --------------------------------------------------------------------------
@@ -58,17 +62,18 @@ GRIDDER = {
     "make_gcf_xds": "(gridding_kernel_params, fft_padding)",
     "grid_layout": "(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype)",
     "grid": (
-        "(ms_xds, img_xds, gcf_xds, weights, frequency_map, grid,"
-        " normalization, ms_data_group_in_name, fft_padding,"
+        "(ms_xds, img_xds, gcf_xds, weights, time_map, frequency_map,"
+        " polarization_map, grid, normalization, ms_data_group_in_name, fft_padding,"
         " processing_function_threads, *, kernels=None)"
     ),
     "grid_uv_sampling": (
-        "(ms_xds, img_xds, gcf_xds, weights, frequency_map, grid,"
-        " normalization, ms_data_group_in_name, fft_padding,"
+        "(ms_xds, img_xds, gcf_xds, weights, time_map, frequency_map,"
+        " polarization_map, grid, normalization, ms_data_group_in_name, fft_padding,"
         " processing_function_threads, *, kernels=None)"
     ),
     "degrid": (
-        "(ms_xds, img_xds, gcf_xds, grid, frequency_map, ms_data_group_in_name,"
+        "(ms_xds, img_xds, gcf_xds, grid, time_map, frequency_map,"
+        " polarization_map, ms_data_group_in_name,"
         " ms_data_group_out_name, ms_data_group_out_modified, overwrite,"
         " fft_padding, processing_function_threads, description, *,"
         " kernels=None)"
@@ -217,7 +222,9 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
     gcf_xds = gridder.make_gcf_xds(None, FFT_PADDING)
     assert (gcf_xds is None) == (not gridder.gcf_terms)
     assert (gridder.resolve_gridding_kernel_params(None) is None) == (gcf_xds is None)
+    time_map = get_time_map(img_xds, ms_xds)
     frequency_map = np.arange(FREQUENCIES.size)
+    polarization_map = get_polarization_map(img_xds, ms_xds)
     image_params = {"image_size": [N_PIXELS, N_PIXELS], "fft_padding": FFT_PADDING}
     for method, uv_sampling, roles in (
         ("grid", False, gridder.grid_roles),
@@ -239,7 +246,9 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
             img_xds,
             gcf_xds,
             ms_xds.WEIGHT_IMAGING.values,
+            time_map,
             frequency_map,
+            polarization_map,
             values,
             normalization,
             "corrected",
@@ -302,7 +311,9 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
         model_xds,
         gcf_xds,
         model.values,
+        time_map,
         frequency_map,
+        polarization_map,
         "corrected",
         "model",
         {"correlated_data": "VISIBILITY_MODEL"},

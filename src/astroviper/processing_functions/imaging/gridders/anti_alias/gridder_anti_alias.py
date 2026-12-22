@@ -81,7 +81,9 @@ class GridderAntiAlias(Gridder):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -110,7 +112,9 @@ class GridderAntiAlias(Gridder):
             img_xds,
             gcf_xds,
             weights,
+            time_map,
             frequency_map,
+            polarization_map,
             grid,
             normalization,
             ms_data_group_in_name,
@@ -124,7 +128,9 @@ class GridderAntiAlias(Gridder):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -155,7 +161,9 @@ class GridderAntiAlias(Gridder):
             img_xds,
             gcf_xds,
             weights,
+            time_map,
             frequency_map,
+            polarization_map,
             grid,
             normalization,
             ms_data_group_in_name,
@@ -171,7 +179,9 @@ class GridderAntiAlias(Gridder):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -191,17 +201,14 @@ class GridderAntiAlias(Gridder):
         from astroviper.processing_functions.imaging.utils.fft_sizing import (
             padded_grid_size,
         )
+        from astroviper.processing_functions.imaging.utils.plane_mapping import (
+            checked_plane_maps,
+        )
 
-        # The C++ kernel does not bounds-check the polarization map.
-        if grid.shape[2] != weights.shape[3]:
-            raise ValueError(
-                "the grid polarization axis must match the measurement set: "
-                f"{grid.shape[2]} grid polarizations for {weights.shape[3]} "
-                "visibility polarizations."
-            )
+        time_map, frequency_map, polarization_map = checked_plane_maps(
+            ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
+        )
         ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-        time_map = (np.zeros(ms_xds.sizes["time"])).astype(int)
-        pol_map = (np.arange(0, weights.shape[3])).astype(int)
         n_uv = padded_grid_size([img_xds.sizes["l"], img_xds.sizes["m"]], fft_padding)
         delta_lm = img_xds.xr_img.get_lm_cell_size()
         correlated_data = (
@@ -221,7 +228,7 @@ class GridderAntiAlias(Gridder):
             ms_xds.frequency.values,
             frequency_map,
             time_map,
-            pol_map,
+            polarization_map,
             weights,
             table,
             n_uv,
@@ -238,7 +245,9 @@ class GridderAntiAlias(Gridder):
         img_xds,
         gcf_xds,
         grid,
+        time_map,
         frequency_map,
+        polarization_map,
         ms_data_group_in_name,
         ms_data_group_out_name,
         ms_data_group_out_modified,
@@ -263,7 +272,9 @@ class GridderAntiAlias(Gridder):
             gcf_xds,
             img_xds,
             grid,
+            time_map,
             frequency_map,
+            polarization_map,
             ms_data_group_in_name=ms_data_group_in_name,
             ms_data_group_out_name=ms_data_group_out_name,
             ms_data_group_out_modified=ms_data_group_out_modified,

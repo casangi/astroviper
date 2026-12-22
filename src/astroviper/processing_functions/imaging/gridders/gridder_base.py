@@ -3,7 +3,7 @@
 A gridder grids the visibilities of one measurement set, degrids model
 visibilities from a model and transforms between the uv grid and the image.
 The imaging modes stay with the callers: they choose the weights and the
-frequency map, and own the arrays the gridder accumulates into.
+plane maps, and own the arrays the gridder accumulates into.
 """
 
 from types import MappingProxyType
@@ -155,7 +155,9 @@ class Gridder(metaclass=Interface):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -169,7 +171,7 @@ class Gridder(metaclass=Interface):
         Adds the visibilities, weighted by ``weights``, to ``grid`` and the
         sums that normalize the image to ``normalization``, both in place.
         The caller owns the two arrays (see :meth:`grid_layout`; views of larger
-        arrays are allowed), and the weights and the frequency map, which are only read.
+        arrays are allowed), and the weights and the plane maps, which are only read.
         Repeated calls accumulate.
 
         Parameters
@@ -190,8 +192,10 @@ class Gridder(metaclass=Interface):
         weights : numpy.ndarray
             float64, C-contiguous, shaped like the visibilities
             ``(time, baseline, frequency, polarization)``.
-        frequency_map : numpy.ndarray
-            Integer plane of ``grid`` of every visibility channel.
+        time_map, frequency_map, polarization_map : numpy.ndarray
+            Integer plane of the grid of every visibility time, channel and
+            correlation (see
+            :mod:`~astroviper.processing_functions.imaging.utils.plane_mapping`).
         grid : numpy.ndarray
             C-contiguous accumulation array ``(time, plane, polarization)``
             followed by the spatial dimensions of :meth:`grid_layout`.
@@ -255,7 +259,9 @@ class Gridder(metaclass=Interface):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -280,7 +286,9 @@ class Gridder(metaclass=Interface):
         img_xds,
         gcf_xds,
         grid,
+        time_map,
         frequency_map,
+        polarization_map,
         ms_data_group_in_name,
         ms_data_group_out_name,
         ms_data_group_out_modified,
@@ -297,7 +305,7 @@ class Gridder(metaclass=Interface):
         role of the output data group names. When that variable is not in
         ``ms_xds`` it is allocated and the output data group registered;
         otherwise its samples that are not predicted keep their values. The
-        caller owns ``grid`` and the frequency map, which are only read.
+        caller owns ``grid`` and the plane maps, which are only read.
 
         Parameters
         ----------
@@ -317,8 +325,10 @@ class Gridder(metaclass=Interface):
         grid : numpy.ndarray
             The model, ``(time, plane, polarization)`` followed by two
             spatial dimensions: the array of the role :attr:`degrid_role`.
-        frequency_map : numpy.ndarray
-            Integer plane of ``grid`` of every visibility channel.
+        time_map, frequency_map, polarization_map : numpy.ndarray
+            Integer plane of the grid of every visibility time, channel and
+            correlation (see
+            :mod:`~astroviper.processing_functions.imaging.utils.plane_mapping`).
         ms_data_group_in_name : str
             Measurement-set data group whose roles are read.
         ms_data_group_out_name : str

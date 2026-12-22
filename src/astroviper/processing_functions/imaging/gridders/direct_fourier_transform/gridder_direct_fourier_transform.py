@@ -63,17 +63,12 @@ class GridderDirectFourierTransform(Gridder):
         """:meth:`Gridder.grid_layout`: the image size, typed ``"sky"`` or ``"point_spread_function"``.
 
         The sky is ``complex_dtype`` in a four-correlation basis; otherwise the
-        array is float32 for ``complex64`` and float64 for ``complex128``. A
-        polarization size other than the image's is refused.
+        array is float32 for ``complex64`` and float64 for ``complex128``.
         """
-        from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
-            check_polarizations,
-        )
         from astroviper.processing_functions.imaging.utils.imaging_polarization import (
             is_four_correlation_basis,
         )
 
-        check_polarizations(img_xds, leading_shape[2])
         # The sky in a four-correlation basis is complex (a cross hand is not
         # conjugate symmetric on its own), as the anti-alias gridder makes it.
         float_dtype = (
@@ -98,7 +93,9 @@ class GridderDirectFourierTransform(Gridder):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -123,7 +120,9 @@ class GridderDirectFourierTransform(Gridder):
             ms_xds,
             img_xds,
             weights,
+            time_map,
             frequency_map,
+            polarization_map,
             grid,
             normalization,
             ms_data_group_in_name,
@@ -136,7 +135,9 @@ class GridderDirectFourierTransform(Gridder):
         img_xds,
         gcf_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -163,7 +164,9 @@ class GridderDirectFourierTransform(Gridder):
             ms_xds,
             img_xds,
             weights,
+            time_map,
             frequency_map,
+            polarization_map,
             grid,
             normalization,
             ms_data_group_in_name,
@@ -177,7 +180,9 @@ class GridderDirectFourierTransform(Gridder):
         ms_xds,
         img_xds,
         weights,
+        time_map,
         frequency_map,
+        polarization_map,
         grid,
         normalization,
         ms_data_group_in_name,
@@ -186,11 +191,15 @@ class GridderDirectFourierTransform(Gridder):
         """Call ``kernel``, the C++ transform of the visibilities or of the weights."""
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             image_direction_cosines,
-            maps,
+        )
+        from astroviper.processing_functions.imaging.utils.plane_mapping import (
+            checked_plane_maps,
         )
 
         ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-        time_map, pol_map = maps(ms_xds, img_xds)
+        time_map, frequency_map, polarization_map = checked_plane_maps(
+            ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
+        )
         # The bindings take the visibilities, uvw and weights without conversion.
         uvw = np.ascontiguousarray(
             ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64
@@ -216,9 +225,9 @@ class GridderDirectFourierTransform(Gridder):
             *correlated_data,
             uvw,
             frequency_coord,
-            np.ascontiguousarray(frequency_map, dtype=np.int64),
+            frequency_map,
             time_map,
-            pol_map,
+            polarization_map,
             weight,
             l,
             m,
@@ -231,7 +240,9 @@ class GridderDirectFourierTransform(Gridder):
         img_xds,
         gcf_xds,
         grid,
+        time_map,
         frequency_map,
+        polarization_map,
         ms_data_group_in_name,
         ms_data_group_out_name,
         ms_data_group_out_modified,
@@ -251,14 +262,13 @@ class GridderDirectFourierTransform(Gridder):
         """
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
             image_direction_cosines,
-            maps,
             model_visibilities,
         )
         from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform_cpp import (
             dft_predict,
         )
-        from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-            checked_frequency_map,
+        from astroviper.processing_functions.imaging.utils.plane_mapping import (
+            checked_plane_maps,
         )
         from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
@@ -275,10 +285,9 @@ class GridderDirectFourierTransform(Gridder):
             data_group_out_modified=dict(ms_data_group_out_modified),
             overwrite=overwrite,
         )
-        frequency_map = checked_frequency_map(
-            frequency_map, ms_xds.sizes["frequency"], grid.shape[1]
+        time_map, frequency_map, polarization_map = checked_plane_maps(
+            ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
         )
-        time_map, pol_map = maps(ms_xds, img_xds)
         output_visibilities = model_visibilities(
             ms_xds,
             ms_data_group_in,
@@ -296,7 +305,7 @@ class GridderDirectFourierTransform(Gridder):
             np.ascontiguousarray(ms_xds.frequency.values, dtype=np.float64),
             frequency_map,
             time_map,
-            pol_map,
+            polarization_map,
             l,
             m,
             processing_function_threads=processing_function_threads,

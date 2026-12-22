@@ -94,7 +94,12 @@ def test_psf_taylor_gridding_uses_output_views_and_reuses_order_zero_weights(
         },
     )
     image = xr.Dataset(
-        coords={"l": np.arange(4) * -1.0e-5, "m": np.arange(4) * 1.0e-5},
+        coords={
+            "time": [0.0],
+            "polarization": ["I"],
+            "l": np.arange(4) * -1.0e-5,
+            "m": np.arange(4) * 1.0e-5,
+        },
         attrs={"type": "image_dataset", "data_groups": {"residual": {}}},
     )
     calls = []
@@ -301,8 +306,9 @@ def test_accumulate_continuum_model_adds_later_increment_positionally():
 
 def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypatch):
     """Taylor planes are degridded separately and combined in visibility space."""
-    frequencies = np.array([0.9e9, 1.1e9])
-    ms_xds = xr.Dataset(coords={"frequency": frequencies})
+    ms_xds = xr.Dataset(
+        coords={"time": [0.0], "frequency": [0.9e9, 1.1e9], "polarization": ["XX"]}
+    )
     model_grid = np.empty((1, 2, 1, 2, 2), dtype=np.complex128)
     model_grid[:, 0, ...] = 2.0
     model_grid[:, 1, ...] = 3.0
@@ -318,7 +324,16 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
     )
     captured = []
 
-    def fake_degrid(ms_arg, kernel, geometry, grid, frequency_map, **kwargs):
+    def fake_degrid(
+        ms_arg,
+        kernel,
+        geometry,
+        grid,
+        time_map,
+        frequency_map,
+        polarization_map,
+        **kwargs,
+    ):
         captured.append(
             {
                 "ms_xds": ms_arg,
@@ -2718,7 +2733,9 @@ def test_shared_degridder_registers_output_and_calls_cpp_kernel(monkeypatch):
         ),
         geometry,
         np.ones((1, 2, 1, 2, 2), dtype=np.complex64),
-        [0, 1],
+        time_map=[0],
+        frequency_map=[0, 1],
+        polarization_map=[0],
         fft_padding=1.0,
     )
     assert called["shape"] == (1, 2, 1, 2, 2)
@@ -2766,7 +2783,9 @@ def test_shared_degridder_allocates_model_from_weights_without_observed_data(
         ),
         geometry,
         np.ones((1, 2, 1, 2, 2), dtype=np.complex64),
-        [0, 1],
+        time_map=[0],
+        frequency_map=[0, 1],
+        polarization_map=[0],
         fft_padding=1.0,
     )
 

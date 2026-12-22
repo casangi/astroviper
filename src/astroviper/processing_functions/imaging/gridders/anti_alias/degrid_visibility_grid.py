@@ -5,8 +5,8 @@ import copy
 import numpy as np
 import xarray as xr
 
-from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-    checked_frequency_map,
+from astroviper.processing_functions.imaging.utils.plane_mapping import (
+    checked_plane_maps,
 )
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
@@ -21,7 +21,9 @@ def degrid_visibility_grid_single_field(
     gcf_xds: xr.Dataset,
     img_xds: xr.Dataset,
     grid: np.ndarray,
+    time_map: np.ndarray,
     frequency_map: np.ndarray,
+    polarization_map: np.ndarray,
     ms_data_group_in_name: str = "base",
     ms_data_group_out_name: str = "model",
     ms_data_group_out_modified: dict | None = None,
@@ -57,11 +59,10 @@ def degrid_visibility_grid_single_field(
         Image geometry supplying direction-cell sizes and unpadded image shape.
     grid : numpy.ndarray
         C-contiguous ``complex64`` or ``complex128`` UV grid with dimensions
-        ``(time, spectral_plane, polarization, u, v)``. The polarization axis
-        must match ``ms_xds`` (an identity polarization map is used) and only
-        time plane ``0`` is sampled (time mapping is not implemented).
-    frequency_map : numpy.ndarray
-        Integer grid-plane index for every visibility frequency channel.
+        ``(time, spectral_plane, polarization, u, v)``.
+    time_map, frequency_map, polarization_map : numpy.ndarray
+        Integer plane of ``grid`` of every visibility time, channel and
+        correlation.
     ms_data_group_in_name, ms_data_group_out_name : str
         Input and output measurement-set data-group names.
     ms_data_group_out_modified : dict, optional
@@ -154,20 +155,9 @@ def degrid_visibility_grid_single_field(
         raise ValueError(
             "grid must have dimensions (time, spectral_plane, polarization, u, v)."
         )
-    frequency_map = checked_frequency_map(
-        frequency_map, ms_xds.sizes["frequency"], grid.shape[1]
+    time_map, frequency_map, polarization_map = checked_plane_maps(
+        ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
     )
-
-    # The C++ kernel does not bounds-check the polarization map, so enforce
-    # the identity-map assumption (visibility and grid polarization axes agree)
-    # before handing over raw pointers.
-    n_pol = ms_xds.sizes["polarization"]
-    if grid.shape[2] != n_pol:
-        raise ValueError(
-            "grid polarization axis must match the measurement set; received "
-            f"{grid.shape[2]} grid polarizations for {n_pol} visibility "
-            "polarizations."
-        )
 
     # Initialise the output visibility array on the first call; subsequent
     # calls reuse (and overwrite) the existing data variable in place.
@@ -208,9 +198,6 @@ def degrid_visibility_grid_single_field(
     vis_data = ms_xds[output_name].values
     uvw = np.ascontiguousarray(ms_xds[ms_data_group_in["uvw"]].values)
     frequency_coord = np.ascontiguousarray(ms_xds.frequency.values, dtype=np.float64)
-    # Time mapping is not implemented: every visibility time samples plane 0.
-    time_map = np.zeros(ms_xds.sizes["time"], dtype=np.int64)
-    pol_map = np.arange(n_pol, dtype=np.int64)
 
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,
@@ -240,7 +227,7 @@ def degrid_visibility_grid_single_field(
         frequency_coord,
         frequency_map,
         time_map,
-        pol_map,
+        polarization_map,
         table,
         n_uv,
         delta_lm,

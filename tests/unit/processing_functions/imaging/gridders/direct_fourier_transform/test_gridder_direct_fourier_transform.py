@@ -34,6 +34,10 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
 from astroviper.processing_functions.imaging.utils.imaging_polarization import (
     is_four_correlation_basis,
 )
+from astroviper.processing_functions.imaging.utils.plane_mapping import (
+    get_polarization_map,
+    get_time_map,
+)
 from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
 METHODS = (
@@ -339,7 +343,9 @@ def test_grid_methods_are_the_kernel_calls_of_main(
             image,
             None,
             weights,
+            get_time_map(image, ms_xds),
             frequency_map,
+            get_polarization_map(image, ms_xds),
             grid,
             normalization,
             "corrected",
@@ -380,7 +386,9 @@ def test_grid_methods_accumulate_into_one_plane_of_an_image(method, kernel_funct
         image,
         None,
         weights,
+        get_time_map(image, ms_xds),
         frequency_map,
+        get_polarization_map(image, ms_xds),
         grid[:, 1:2],
         normalization,
         "corrected",
@@ -400,34 +408,6 @@ def test_grid_methods_accumulate_into_one_plane_of_an_image(method, kernel_funct
     assert not np.any(grid[:, [0, 2]])
     _assert_same_bits(grid, expected_grid)
     _assert_same_bits(normalization, expected_normalization)
-
-
-@pytest.mark.parametrize("method", ["grid_layout", "grid"])
-def test_an_image_of_other_polarizations_is_refused_as_on_main(method):
-    image = _image(CORRELATIONS[4])
-    ms_xds = _measurement_set(2, 0)
-    message = (
-        "the image polarization axis must match the measurement set: 4 image "
-        "polarizations for 2 visibility polarizations."
-    )
-    with pytest.raises(ValueError, match=message):
-        if method == "grid_layout":
-            GridderDirectFourierTransform.grid_layout(
-                image, (1, IMAGE_FREQUENCIES.size, 2), False, None, np.complex128
-            )
-        else:
-            GridderDirectFourierTransform.grid(
-                ms_xds,
-                image,
-                None,
-                ms_xds.WEIGHT_IMAGING.values,
-                np.zeros(MS_FREQUENCIES.size, dtype=np.int64),
-                np.zeros((1, 3, 4, N_PIXELS, N_PIXELS), dtype=np.complex128),
-                np.zeros((1, 3, 4)),
-                "corrected",
-                None,
-                1,
-            )
 
 
 @CASES
@@ -460,7 +440,9 @@ def test_degrid_is_the_prediction_of_main(n_pol, complex_dtype):
             image,
             None,
             model,
+            get_time_map(image, ms_xds),
             frequency_map,
+            get_polarization_map(image, ms_xds),
             fft_padding=None,
             processing_function_threads=1,
             **arguments,

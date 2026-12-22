@@ -104,7 +104,7 @@ def test_a_later_measurement_set_with_other_polarizations_is_refused(
     tails = _guard(img_xds)
     before = {name: img_xds[name].values.copy() for name in tails}
 
-    with pytest.raises(ValueError, match="img_xds holds .* needs"):
+    with pytest.raises(ValueError, match="image polarization axis must match"):
         function(_ms(later_n_pol), gcf_xds, img_xds, **CUBE)
 
     for name, tail in tails.items():
@@ -116,7 +116,6 @@ def test_a_later_measurement_set_with_other_polarizations_is_refused(
 def test_a_first_measurement_set_with_other_polarizations_than_the_image_is_refused(
     function,
 ):
-    """xarray refuses the new grid when it is added to the image."""
     with pytest.raises(ValueError, match="polarization"):
         function(_ms(4), make_gridding_kernel(None, 1.2), _image(2), **CUBE)
 
@@ -133,13 +132,15 @@ def test_grid_methods_refuse_a_grid_of_other_polarizations_before_the_kernel(
 
     monkeypatch.setattr(anti_alias_grid_cpp, kernel_name, kernel)
     ms_xds = _ms(4)
-    with pytest.raises(ValueError, match="2 grid polarizations for 4 visibility"):
+    with pytest.raises(ValueError, match="each of the 4 visibility correlations"):
         getattr(GridderAntiAlias, method)(
             ms_xds,
             _image(2),
             make_gridding_kernel(None, 1.2),
             weights=ms_xds["WEIGHT_IMAGING"].values,
+            time_map=np.zeros(2, dtype=int),
             frequency_map=np.zeros(FREQUENCIES.size, dtype=int),
+            polarization_map=np.arange(4),
             grid=np.zeros((1, 1, 2, 30, 30), dtype=np.complex128),
             normalization=np.zeros((1, 1, 2)),
             ms_data_group_in_name="base",

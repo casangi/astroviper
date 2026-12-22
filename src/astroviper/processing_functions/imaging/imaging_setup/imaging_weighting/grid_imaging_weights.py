@@ -5,17 +5,17 @@ def _resolve_frequency_map(frequency_map, n_vis_chan, grid):
     """Return the checked ``int64`` channel map for the weight kernels.
 
     ``None`` yields the identity map. The map, the identity too, must pass
-    :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.checked_frequency_map`
+    :func:`~astroviper.processing_functions.imaging.utils.plane_mapping.checked_plane_map`
     for the planes of ``grid`` (first axis), because the C++ kernels index the
     grid with these values unchecked.
     """
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        checked_frequency_map,
+    from astroviper.processing_functions.imaging.utils.plane_mapping import (
+        checked_plane_map,
     )
 
     if frequency_map is None:
         frequency_map = np.arange(n_vis_chan, dtype=np.int64)
-    return checked_frequency_map(frequency_map, n_vis_chan, grid.shape[0])
+    return checked_plane_map("frequency", frequency_map, n_vis_chan, grid.shape[0])
 
 
 def grid_imaging_weights(

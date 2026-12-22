@@ -355,6 +355,10 @@ def make_visibility_model_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
+    from astroviper.processing_functions.imaging.utils.plane_mapping import (
+        get_polarization_map,
+        get_time_map,
+    )
 
     # ------------------------------------------------------------
     # Load grids from memory and perform sanity checks
@@ -401,8 +405,10 @@ def make_visibility_model_continuum_single_field(
             model_xds,
             gcf_xds,
             model.isel(taylor_term=slice(taylor_term, taylor_term + 1)).values,
+            get_time_map(model_xds, ms_xdt),
             # Every channel is predicted from the one plane of the term.
             np.zeros(ms_xdt.sizes["frequency"], dtype=np.int64),
+            get_polarization_map(model_xds, ms_xdt),
             ms_data_group_in_name=ms_data_group_in_name,
             ms_data_group_out_name=ms_data_group_out_name,
             ms_data_group_out_modified=ms_data_group_out_modified,

@@ -459,48 +459,6 @@ def get_frequency_map(img_xds, ms_xds):
     )
 
 
-def checked_frequency_map(frequency_map, n_channels, n_frequency_planes):
-    """Check a map of the visibility channels onto the frequency planes of a grid.
-
-    The C++ kernels of the anti-alias gridder index the grid with the map
-    unchecked.
-
-    Parameters
-    ----------
-    frequency_map : array-like of int
-        Frequency plane of every visibility channel.
-    n_channels : int
-        Number of visibility channels.
-    n_frequency_planes : int
-        Number of frequency planes of the grid.
-
-    Returns
-    -------
-    numpy.ndarray
-        The map as a C-contiguous ``int64`` array.
-
-    Raises
-    ------
-    ValueError
-        If ``frequency_map`` does not have an integer dtype (bool is not one)
-        or does not give each of the ``n_channels`` channels a plane in
-        ``[0, n_frequency_planes)``.
-    """
-    planes = np.asarray(frequency_map)
-    if not np.issubdtype(planes.dtype, np.integer):
-        raise ValueError(
-            f"frequency_map must have an integer dtype; received {planes.dtype}."
-        )
-    if planes.shape != (n_channels,) or np.any(
-        (planes < 0) | (planes >= n_frequency_planes)
-    ):
-        raise ValueError(
-            f"frequency_map must give each of the {n_channels} visibility channels "
-            f"a frequency plane of the grid (0 to {n_frequency_planes - 1})."
-        )
-    return np.ascontiguousarray(planes, dtype=np.int64)
-
-
 def without_frequency_mapping_metadata(img_xds):
     """Remove execution-only frequency metadata from a finished image.
 
