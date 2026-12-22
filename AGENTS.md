@@ -778,8 +778,12 @@ per-variable nodes.
   shares with the argument is copied before it is changed. Never add an
   image-sized copy to avoid a change in place (the memory budgets of the tests
   do not grow). Two kinds are exempt: decorators, which return the function
-  they decorate, and functions given an `out=` buffer, which fill and return
-  it (NumPy style).
+  they decorate, and functions given an output buffer, which fill and return
+  it: an `out=` argument (NumPy style), or SciPy's `overwrite_x`, which lets
+  a transform put its result in the memory of its input (the transforms of
+  `processing_functions/fft.py`, and the `overwrite_input` of the
+  normalization's transforms, built on them); callers use the returned
+  array, not the input.
 - **Interface classes**: a class exists only where several implementations
   share an interface (imagers, gridders, deconvolvers, solvers). Where the
   implementations of an interface form families whose methods take different
