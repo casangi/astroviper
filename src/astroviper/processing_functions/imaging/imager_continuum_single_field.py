@@ -1081,7 +1081,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         visibility_memory_mode,
         is_first_cycle,
         primary_beam_limit,
-        mvc_model_update_approximation,
+        imager_params,
         gridding_kernel_params,
         gridder,
         *,
@@ -1182,20 +1182,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         return timing_df
 
     @staticmethod
-    def combine(
-        img_xds,
-        input_params,
-        config,
-        image_params,
-        n_taylor_terms,
-        reference_frequency,
-        image_data_group_name,
-        mvc_model_update_approximation,
-        residual_output_name,
-        gridder,
-        *,
-        initialize_static_products,
-    ):
+    def combine(img_xds, config, static_xds, *, initialize_static_products):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.combine`: the residual Taylor images of the reduced products, and in the first cycle the Taylor PSFs."""
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
@@ -1204,16 +1191,19 @@ class ImagerContinuumSingleField(ImagerContinuum):
             check_continuum_taylor_layout,
         )
 
-        gcf_xds = GRIDDERS[gridder].make_gcf_xds(
+        gridder = GRIDDERS[config["gridder"]]
+        image_params = config["image_params"]
+        image_data_group_name = config["image_data_group_in_name"]
+        gcf_xds = gridder.make_gcf_xds(
             config["gridding_kernel_params"], image_params.get("fft_padding")
         )
-        GRIDDERS[gridder].uv_to_image(
+        gridder.uv_to_image(
             img_xds,
             image_params=image_params,
             image_data_group_in_name=image_data_group_name,
             image_data_group_out_name=image_data_group_name,
             image_data_group_out_modified={
-                "sky": residual_output_name,
+                "sky": "SKY_RESIDUAL",
             },
             overwrite=True,
             image_data_variables_keep=config["image_data_variables_keep"],
@@ -1223,11 +1213,6 @@ class ImagerContinuumSingleField(ImagerContinuum):
             gcf_xds=gcf_xds,
             kernels=config["kernels"],
         )
-
-        if residual_output_name not in img_xds:
-            raise RuntimeError(
-                f"The global residual inverse FFT did not create {residual_output_name!r}."
-            )
 
         # ------------------------------------------------------------------
         # Direct MFS: the inverse-FFT result is already a Taylor stack.
@@ -1239,21 +1224,21 @@ class ImagerContinuumSingleField(ImagerContinuum):
             residual,
             name="SKY_RESIDUAL",
             term_dimension="taylor_term",
-            expected_count=n_taylor_terms,
+            expected_count=config["n_taylor_terms"],
         )
 
         residual.attrs.update(
             {
                 "description": "Continuum residual Taylor products.",
                 "continuum_mode": "mfs",
-                "n_taylor_terms": int(n_taylor_terms),
-                "reference_frequency": float(reference_frequency),
+                "n_taylor_terms": int(config["n_taylor_terms"]),
+                "reference_frequency": float(config["reference_frequency"]),
                 "placeholder": False,
             }
         )
 
         if initialize_static_products:
-            GRIDDERS[gridder].uv_to_image(
+            gridder.uv_to_image(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name=image_data_group_name,
@@ -1271,22 +1256,15 @@ class ImagerContinuumSingleField(ImagerContinuum):
             )
 
     @staticmethod
-    def static_products(
-        img_xds,
-        input_params,
-        reference_frequency,
-        image_data_group_name,
-        mvc_model_update_approximation,
-        static_image_variable_names,
-    ):
+    def static_products(img_xds, config, static_image_variable_names):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.static_products`: the primary beam at the reference frequency, and the UV sampling when kept."""
         # Install the static PB evaluated at the Taylor reference frequency.
         _finalize_reference_primary_beam(
             img_xds,
-            reference_frequency=reference_frequency,
-            image_data_group_name=image_data_group_name,
+            reference_frequency=config["reference_frequency"],
+            image_data_group_name=config["image_data_group_in_name"],
         )
-        if "uv_sampling" in input_params.get("image_data_variables_keep", ()):
+        if "uv_sampling" in config["image_data_variables_keep"]:
             static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
         static_variable_names = static_image_variable_names
         return static_image_variable_names, static_variable_names
@@ -1329,9 +1307,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         return model_uv_xds
 
     @staticmethod
-    def additive_variables(
-        gridder, is_first_cycle, restore, mvc_model_update_approximation
-    ):
+    def additive_variables(gridder, is_first_cycle, restore, imager_params):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.additive_variables`: what the gridder accumulates, in the first cycle with its sampling and with ``restore`` the primary-beam fit sums."""
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,

@@ -605,7 +605,7 @@ def residual_update_continuum_single_field(
     model_uv_xds=None,
     task_id=0,
     primary_beam_limit=0.2,
-    mvc_model_update_approximation="local_beam_moments",
+    imager_params=None,
     gridding_kernel_params=None,
     *,
     kernels: str | dict | None = None,
@@ -784,19 +784,11 @@ def residual_update_continuum_single_field(
     primary_beam_limit : float, optional
         Channel primary-beam cutoff used by MVC map-local Taylor construction.
 
-    mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
-        MVC approximation used to construct the Taylor residuals and PSFs.
-        The default ``"local_beam_moments"`` is the least-squares-consistent
-        operator used by the main MVC path.
-        ``"channel_psf"`` retains the frequency-dependent channel PSFs while
-        approximating the channel-to-common-beam ratio as one and is retained
-        as the CASA-comparison option. On wide bands at low effective primary-
-        beam response it can satisfy the Taylor-zero stopping threshold while
-        silently biasing compact-source flux and spectral index.
-        ``"local_beam_moments"`` retains local frequency-dependent primary-beam
-        moments while approximating the channel PSFs by a common response. The
-        setting is ignored by MFS.
-
+    imager_params : dict or None, optional
+        Options that only the selected imager reads, keyed by name (its
+        ``own_params``). ``continuum_mvc_single_field`` has
+        ``mvc_model_update_approximation``, ``"local_beam_moments"`` when
+        left out. ``None`` takes every default.
     gridding_kernel_params : dict, optional
         The gridding convolution kernel the gridder and degridder use:
         ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
@@ -1018,7 +1010,7 @@ def residual_update_continuum_single_field(
         visibility_memory_mode=visibility_memory_mode,
         is_first_cycle=is_first_cycle,
         primary_beam_limit=primary_beam_limit,
-        mvc_model_update_approximation=mvc_model_update_approximation,
+        imager_params=imager_params,
         gridding_kernel_params=gridding_kernel_params,
         gridder=gridder,
         kernels=kernels,
@@ -2646,7 +2638,7 @@ class ImagerContinuum(Imager):
         visibility_memory_mode,
         is_first_cycle,
         primary_beam_limit,
-        mvc_model_update_approximation,
+        imager_params,
         gridding_kernel_params,
         gridder,
         *,
@@ -2659,7 +2651,7 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, mvc_model_update_approximation, gridding_kernel_params, gridder
+        img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, imager_params, gridding_kernel_params, gridder
             As for
             :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`.
             ``img_xds`` is changed in place: the products the reduction
@@ -2676,9 +2668,7 @@ class ImagerContinuum(Imager):
         raise NotImplementedError
 
     @staticmethod
-    def additive_variables(
-        gridder, is_first_cycle, restore, mvc_model_update_approximation
-    ):
+    def additive_variables(gridder, is_first_cycle, restore, imager_params):
         """Name the variables of the continuum map tasks that their reduction sums.
 
         :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`
@@ -2688,11 +2678,13 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        gridder, restore, mvc_model_update_approximation
+        gridder, restore
             As for
             :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
         is_first_cycle : bool
             Whether the map tasks are those of the first imaging cycle.
+        imager_params : dict or None
+            The options of :attr:`own_params`.
 
         Returns
         -------
@@ -2702,20 +2694,7 @@ class ImagerContinuum(Imager):
         raise NotImplementedError
 
     @staticmethod
-    def combine(
-        img_xds,
-        input_params,
-        config,
-        image_params,
-        n_taylor_terms,
-        reference_frequency,
-        image_data_group_name,
-        mvc_model_update_approximation,
-        residual_output_name,
-        gridder,
-        *,
-        initialize_static_products,
-    ):
+    def combine(img_xds, config, static_xds, *, initialize_static_products):
         """Make the residual Taylor images from the reduced products.
 
         :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
@@ -2723,41 +2702,24 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, input_params, initialize_static_products
-            As for
-            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
-            ``img_xds`` is changed in place: the residual Taylor images and,
-            with ``initialize_static_products``, the Taylor PSFs are added.
+        img_xds : xarray.Dataset
+            The reduced products. Changed in place: the residual Taylor images
+            ``SKY_RESIDUAL`` and, with ``initialize_static_products``, the
+            Taylor PSFs are added.
         config : dict
             The configuration of the append node
             (:func:`~astroviper.node_tasks.imaging.image_continuum_single_field._resolve_continuum_append_configuration`).
-        image_params, mvc_model_update_approximation, gridder
-            As for
-            :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.image_continuum_single_field`.
-        n_taylor_terms : int
-            Number of Taylor terms of the residual.
-        reference_frequency : float
-            Reference frequency of the Taylor terms in Hz.
-        image_data_group_name : str
-            Image data group of the reduced products.
-        residual_output_name : str
-            Name of the residual image, ``"SKY_RESIDUAL"``.
-
-        Returns
-        -------
-        None
+        static_xds : xarray.Dataset or None
+            The static products of the first imaging cycle; not used with
+            ``initialize_static_products``.
+        initialize_static_products : bool
+            Whether this is the first imaging cycle, which makes the static
+            products.
         """
         raise NotImplementedError
 
     @staticmethod
-    def static_products(
-        img_xds,
-        input_params,
-        reference_frequency,
-        image_data_group_name,
-        mvc_model_update_approximation,
-        static_image_variable_names,
-    ):
+    def static_products(img_xds, config, static_image_variable_names):
         """Make or check the primary beam of the static products and name them.
 
         :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`
@@ -2765,11 +2727,11 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, input_params, reference_frequency, image_data_group_name, mvc_model_update_approximation
-            As in
-            :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
-            ``img_xds`` is changed in place: the primary beam of the static
-            products is added.
+        img_xds : xarray.Dataset
+            The continuum image. Changed in place: the primary beam of the
+            static products is added.
+        config : dict
+            As for :meth:`combine`.
         static_image_variable_names : tuple of str
             The image variables of the static products common to the imagers.
 

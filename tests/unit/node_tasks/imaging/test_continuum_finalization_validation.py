@@ -138,7 +138,7 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
         params["static_xds"]["PRIMARY_BEAM"] = params[
             "static_xds"
         ].PRIMARY_BEAM.expand_dims(frequency=[100.0])
-        params["mvc_model_update_approximation"] = "channel_psf"
+        params["imager_params"] = {"mvc_model_update_approximation": "channel_psf"}
         runtime_name = "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field.finalize_mvc_taylor_normal_equations"
     before = dict(params)
     runtime = Mock(side_effect=RuntimeReached)

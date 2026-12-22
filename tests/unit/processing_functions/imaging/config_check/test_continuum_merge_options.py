@@ -46,6 +46,21 @@ def test_mvc_approximation_rejected_before_accessing_arrays(value):
         )
 
 
+@pytest.mark.parametrize(
+    "imager_params, message",
+    [
+        ({"mvc_model_update_approximation": "invalid"}, "must be 'channel_psf'"),
+        ({"model_update_approximation": "channel_psf"}, "Unknown imager_params"),
+    ],
+)
+def test_imager_params_refuse_wrong_names_and_values(imager_params, message):
+    check_residual_update({"imager_params": None}, mode=CONTINUUM_SINGLE_FIELD)
+    with pytest.raises(ValueError, match=message):
+        check_residual_update(
+            {"imager_params": imager_params}, mode=CONTINUUM_SINGLE_FIELD
+        )
+
+
 @pytest.mark.parametrize("value", ["False", 0, None])
 def test_static_moment_switch_requires_boolean(value):
     with pytest.raises(TypeError, match="include_local_beam_static"):

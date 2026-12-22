@@ -31,6 +31,9 @@ class Imager(metaclass=Interface):
         Whether the imager forms one image per channel (a cube and an MVC
         continuum image, whose map tasks drop the channel-sized variables
         before the reduction) or grids all channels together (MFS).
+    own_params : tuple of str
+        The keys of ``imager_params`` that the imager reads: options that the
+        other imagers do not have.
 
     Notes
     -----
@@ -55,3 +58,4 @@ class Imager(metaclass=Interface):
     field_layout = None
     continuum_mode = None
     images_channels = None
+    own_params = ()

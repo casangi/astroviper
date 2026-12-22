@@ -722,6 +722,7 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
         ),
         "gridding_kernel_params": input_params.get("gridding_kernel_params"),
         "gridder": input_params.get("gridder", "anti_alias"),
+        "imager_params": input_params.get("imager_params"),
     }
 
 
@@ -1008,7 +1009,7 @@ def residual_update_continuum_single_field(
     model_uv_xds=None,
     task_id=0,
     primary_beam_limit=0.2,
-    mvc_model_update_approximation="local_beam_moments",
+    imager_params=None,
     input_data=None,
     task_time_kill_switch_seconds=None,
     weight_cache_mapping=None,
@@ -1250,18 +1251,11 @@ def residual_update_continuum_single_field(
     primary_beam_limit : float, optional
         Channel primary-beam cutoff used for MVC map-local Taylor products.
 
-    mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
-        MVC approximation used to construct the Taylor residuals and PSFs.
-        The default ``"local_beam_moments"`` is the least-squares-consistent
-        operator used by the main MVC path.
-        ``"channel_psf"`` retains the frequency-dependent channel PSFs while
-        approximating the channel-to-common-beam ratio as one and is retained
-        as the CASA-comparison option. On wide bands at low effective primary-
-        beam response it can satisfy the Taylor-zero stopping threshold while
-        silently biasing compact-source flux and spectral index.
-        ``"local_beam_moments"`` retains local frequency-dependent primary-beam
-        moments while approximating the channel PSFs by a common response. The
-        setting is ignored by MFS.
+    imager_params : dict or None, optional
+        Options that only the selected imager reads, keyed by name (its
+        ``own_params``). ``continuum_mvc_single_field`` has
+        ``mvc_model_update_approximation``, ``"local_beam_moments"`` when
+        left out. ``None`` takes every default.
 
     input_data : dict, optional
         Preloaded visibility data for this chunk.
@@ -1655,7 +1649,7 @@ def residual_update_continuum_single_field(
         imager=imager,
         task_id=task_id,
         primary_beam_limit=primary_beam_limit,
-        mvc_model_update_approximation=mvc_model_update_approximation,
+        imager_params=imager_params,
         gridding_kernel_params=gridding_kernel_params,
         kernels=kernels,
         input_checked=input_checked,
@@ -2682,7 +2676,6 @@ def _prepare_continuum_image(
         input_params, input_checked=input_checked
     )
 
-    image_params = config["image_params"]
     n_taylor_terms = config["n_taylor_terms"]
     n_psf_taylor_terms = config["n_psf_taylor_terms"]
     reference_frequency = config["reference_frequency"]
@@ -2691,29 +2684,21 @@ def _prepare_continuum_image(
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
     imager = IMAGERS[_continuum_imager_name(input_params)]
-    mvc_model_update_approximation = input_params.get(
-        "mvc_model_update_approximation",
-        "local_beam_moments",
-    )
 
-    # MFS still reduces Taylor-weighted UV grids and therefore performs its
-    # inverse FFT globally. MVC map tasks already returned Taylor products.
-    # With the direct Fourier transform the MFS map tasks returned the sums of
-    # the Taylor images themselves, which are only normalised here.
-    residual_output_name = "SKY_RESIDUAL"
-    gridder = config["gridder"]
+    if not initialize_static_products and "static_xds" not in input_params:
+        raise KeyError(
+            "static_xds must be supplied when static products are "
+            "not initialized in this node."
+        )
+    static_xds = None if initialize_static_products else input_params["static_xds"]
 
+    # The MFS map tasks return Taylor-weighted uv grids (or, with the direct
+    # Fourier transform, sums of Taylor images) and the MVC map tasks return
+    # Taylor images: the imager makes the residual Taylor images from either.
     imager.combine(
         img_xds,
-        input_params=input_params,
-        config=config,
-        image_params=image_params,
-        n_taylor_terms=n_taylor_terms,
-        reference_frequency=reference_frequency,
-        image_data_group_name=image_data_group_name,
-        mvc_model_update_approximation=mvc_model_update_approximation,
-        residual_output_name=residual_output_name,
-        gridder=gridder,
+        config,
+        static_xds,
         initialize_static_products=initialize_static_products,
     )
 
@@ -2798,12 +2783,7 @@ def _prepare_continuum_image(
             "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
         static_image_variable_names, static_variable_names = imager.static_products(
-            img_xds,
-            input_params=input_params,
-            reference_frequency=reference_frequency,
-            image_data_group_name=image_data_group_name,
-            mvc_model_update_approximation=mvc_model_update_approximation,
-            static_image_variable_names=static_image_variable_names,
+            img_xds, config, static_image_variable_names
         )
 
         missing = [name for name in static_variable_names if name not in img_xds]
@@ -2839,15 +2819,6 @@ def _prepare_continuum_image(
     # ------------------------------------------------------------------
 
     else:
-        # At later iterations, static_xds needs to be present already
-        if "static_xds" not in input_params:
-            raise KeyError(
-                "static_xds must be supplied when static products are "
-                "not initialized in this node."
-            )
-
-        static_xds = input_params["static_xds"]
-
         # Write static variables into img_xds
         _install_static_continuum_products(
             img_xds,

@@ -873,7 +873,7 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
         weight_memory_mode="in_place",
         weight_cache_is_active=True,
         imager="continuum_single_field",
-        mvc_model_update_approximation="local_beam_moments",
+        imager_params={"mvc_model_update_approximation": "local_beam_moments"},
         data_group={"correlated_data": "VISIBILITY"},
         input_data=processing_set,
     )
@@ -881,7 +881,9 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
     result = continuum_node.residual_update_continuum_single_field(**params)
 
     assert calls == {"load": 1, "write": 0}
-    assert processing_kwargs["mvc_model_update_approximation"] == "local_beam_moments"
+    assert processing_kwargs["imager_params"] == {
+        "mvc_model_update_approximation": "local_beam_moments"
+    }
     assert "weight_datasets" not in result
 
 
@@ -1549,7 +1551,9 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
     monkeypatch.setattr("toolviper.utils.logger.warning", warnings.append)
     common = {
         "imager": "continuum_mvc_single_field",
-        "mvc_model_update_approximation": mvc_model_update_approximation,
+        "imager_params": {
+            "mvc_model_update_approximation": mvc_model_update_approximation
+        },
         "cycle_control_state": controller,
         "deconvolver": "mtmfs",
         "cycle_control_params": params,

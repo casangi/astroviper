@@ -1291,6 +1291,13 @@ def _restore_mvc_primary_beam_corrected(
     return products, array_timing, spectral_residual_da, common_primary_beam_taylor
 
 
+def _model_update_approximation(imager_params):
+    """The approximation of the MVC model update that ``imager_params`` asks for."""
+    return (imager_params or {}).get(
+        "mvc_model_update_approximation", "local_beam_moments"
+    )
+
+
 class ImagerContinuumMvcSingleField(ImagerContinuum):
     """Single-field continuum imaging by MVC; its methods follow the contracts of :class:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum`."""
 
@@ -1301,6 +1308,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
     images_channels = True
     static_variables = ()
     model_state_variables = ("SKY_MODEL", "PRIMARY_BEAM")
+    own_params = ("mvc_model_update_approximation",)
     approximate_hessian = True
     caches = (
         ("wideband_primary_beam", "wideband_primary_beam_memory_mode"),
@@ -1610,7 +1618,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         visibility_memory_mode,
         is_first_cycle,
         primary_beam_limit,
-        mvc_model_update_approximation,
+        imager_params,
         gridding_kernel_params,
         gridder,
         *,
@@ -1685,7 +1693,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             n_taylor_terms=image_params.get("n_taylor_terms", 2),
             reference_frequency=image_params["reference_frequency"],
             primary_beam_limit=primary_beam_limit,
-            mvc_model_update_approximation=mvc_model_update_approximation,
+            mvc_model_update_approximation=_model_update_approximation(imager_params),
             include_local_beam_static=is_first_cycle,
             input_checked=True,
         )
@@ -1800,25 +1808,14 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         return timing_df
 
     @staticmethod
-    def combine(
-        img_xds,
-        input_params,
-        config,
-        image_params,
-        n_taylor_terms,
-        reference_frequency,
-        image_data_group_name,
-        mvc_model_update_approximation,
-        residual_output_name,
-        gridder,
-        *,
-        initialize_static_products,
-    ):
+    def combine(img_xds, config, static_xds, *, initialize_static_products):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.combine`: the global normalization of the reduced Taylor contributions, and the effective primary beam."""
-        if (
-            initialize_static_products
-            and mvc_model_update_approximation == "local_beam_moments"
-        ):
+        n_taylor_terms = config["n_taylor_terms"]
+        image_data_group_name = config["image_data_group_in_name"]
+        local_beam_moments = (
+            _model_update_approximation(config["imager_params"]) == "local_beam_moments"
+        )
+        if initialize_static_products and local_beam_moments:
             # Counts must remain additive through every reduce level. Once the
             # global reduction is complete, later cycles only need count >= N.
             img_xds["MVC_RESIDUAL_BEAM_SUPPORTED"] = (
@@ -1831,19 +1828,13 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             del img_xds["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"]
         effective_primary_beam = None
         if not initialize_static_products:
-            if "static_xds" not in input_params:
-                raise KeyError(
-                    "static_xds must be supplied when static products are "
-                    "not initialized in this node."
-                )
-            static_xds = input_params["static_xds"]
             static_primary_beam = static_xds["PRIMARY_BEAM"]
             effective_primary_beam = static_primary_beam.isel(
                 frequency=0,
                 drop=True,
             ).transpose("time", "polarization", "l", "m")
 
-            if mvc_model_update_approximation == "local_beam_moments":
+            if local_beam_moments:
                 missing = [
                     name
                     for name in MVC_LOCAL_BEAM_STATIC_VARIABLES
@@ -1908,7 +1899,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
 
         effective_primary_beam = effective_primary_beam.expand_dims(
             frequency=np.asarray(
-                [reference_frequency],
+                [config["reference_frequency"]],
                 dtype=np.float64,
             ),
             axis=frequency_axis,
@@ -1953,14 +1944,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         residual_group["primary_beam"] = "PRIMARY_BEAM"
 
     @staticmethod
-    def static_products(
-        img_xds,
-        input_params,
-        reference_frequency,
-        image_data_group_name,
-        mvc_model_update_approximation,
-        static_image_variable_names,
-    ):
+    def static_products(img_xds, config, static_image_variable_names):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.static_products`: the checks of the effective primary beam, and the local-beam moments when kept."""
         # MVC already constructed PRIMARY_BEAM immediately after the
         # frequency-cube-to-Taylor conversion.
@@ -1989,7 +1973,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             )
 
         static_variable_names = static_image_variable_names
-        if mvc_model_update_approximation == "local_beam_moments":
+        if _model_update_approximation(config["imager_params"]) == "local_beam_moments":
             static_variable_names += MVC_LOCAL_BEAM_STATIC_VARIABLES
         return static_image_variable_names, static_variable_names
 
@@ -2006,15 +1990,16 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         return model_uv_xds
 
     @staticmethod
-    def additive_variables(
-        gridder, is_first_cycle, restore, mvc_model_update_approximation
-    ):
+    def additive_variables(gridder, is_first_cycle, restore, imager_params):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.additive_variables`: the residual Taylor sums, in the first cycle with the local-beam moments of ``"local_beam_moments"`` and the PSF and primary-beam sums."""
         mvc_residual_additive_variables = (
             "MVC_RESIDUAL_TAYLOR_NUMERATOR",
             "MVC_RESIDUAL_WEIGHT_SUM",
         )
-        if is_first_cycle and mvc_model_update_approximation == "local_beam_moments":
+        if (
+            is_first_cycle
+            and _model_update_approximation(imager_params) == "local_beam_moments"
+        ):
             mvc_residual_additive_variables += MVC_LOCAL_BEAM_ADDITIVE_VARIABLES
         if is_first_cycle:
             return mvc_residual_additive_variables + (

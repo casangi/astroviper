@@ -1142,6 +1142,12 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "the driver but passes each map only its local beam. The setting is ignored\n"
         "for MFS."
     ),
+    "imager_params": (
+        "Options that only the selected imager reads, keyed by name (its\n"
+        "``own_params``). ``continuum_mvc_single_field`` has\n"
+        '``mvc_model_update_approximation``, ``"local_beam_moments"`` when\n'
+        "left out. ``None`` takes every default."
+    ),
     "mvc_model_update_approximation": (
         "MVC approximation used to construct the Taylor residuals and PSFs.\n"
         'The default ``"local_beam_moments"`` is the least-squares-consistent\n'

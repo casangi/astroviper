@@ -89,16 +89,27 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- MVC model-update approximation ---
     # Each approximation needs its own static products; reject unknown names
     # before creating them rather than silently changing the selected model.
-    if "mvc_model_update_approximation" in config:
-        approximation = config["mvc_model_update_approximation"]
-        if not isinstance(approximation, str) or approximation not in (
-            "channel_psf",
-            "local_beam_moments",
-        ):
+    imager_params = config.get("imager_params") or {}
+    require_mapping("imager_params", imager_params)
+    for options in (config, imager_params):
+        if "mvc_model_update_approximation" in options and options[
+            "mvc_model_update_approximation"
+        ] not in ("channel_psf", "local_beam_moments"):
             raise ValueError(
                 "mvc_model_update_approximation must be 'channel_psf' or "
                 "'local_beam_moments'."
             )
+
+    # --- Options of one imager ---
+    # A misspelled option must not leave the imager's default in place.
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    known = {name for imager in IMAGERS.values() for name in imager.own_params}
+    unknown = set(imager_params) - known
+    if unknown:
+        raise ValueError(
+            f"Unknown imager_params: {sorted(unknown)}; known: {sorted(known)}."
+        )
 
     # --- Reusable MVC moments ---
     # This switch determines whether static moments are computed this cycle.

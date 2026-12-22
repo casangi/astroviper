@@ -3441,8 +3441,16 @@ def image_continuum_single_field(
         None if restoring_beam is None else [float(value) for value in restoring_beam]
     )
     input_params["primary_beam_limit"] = float(primary_beam_limit)
+    # The options that only this imager reads.
+    imager_params = {
+        name: value
+        for name, value in (
+            ("mvc_model_update_approximation", mvc_model_update_approximation),
+        )
+        if name in imager.own_params
+    }
     input_params["imager"] = imager.name
-    input_params["mvc_model_update_approximation"] = mvc_model_update_approximation
+    input_params["imager_params"] = imager_params
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
     input_params["fft_backend"] = fft_backend
@@ -3686,7 +3694,7 @@ def image_continuum_single_field(
             reduce_input_params = {
                 "imager": imager.name,
                 "additive_variables": imager.additive_variables(
-                    gridder, is_first_cycle, restore, mvc_model_update_approximation
+                    gridder, is_first_cycle, restore, imager_params
                 ),
             }
 
@@ -3710,7 +3718,7 @@ def image_continuum_single_field(
                 "single_precision_image": single_precision_image,
                 "instrument_polarization_basis": instrument_polarization_basis,
                 "imager": imager.name,
-                "mvc_model_update_approximation": mvc_model_update_approximation,
+                "imager_params": imager_params,
                 "visibility_memory_mode": visibility_memory_mode,
                 "image_store": image_store,
                 "primary_beam_limit": primary_beam_limit,

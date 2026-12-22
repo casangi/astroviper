@@ -434,7 +434,7 @@ NOT_FORWARDED = {
             "visibility_memory_mode": "unused",
             "is_first_cycle": "unused",
             "primary_beam_limit": "unused",
-            "mvc_model_update_approximation": "unused",
+            "imager_params": "unused",
             "gridder": "unused",
             "gridding_kernel_params": "unused",
             "kernels": "unused",
@@ -443,22 +443,15 @@ NOT_FORWARDED = {
             "gridder": "read",
             "is_first_cycle": "read",
             "restore": "read",
-            "mvc_model_update_approximation": "unused",
+            "imager_params": "unused",
         },
         "combine": {
-            "input_params": "unused",
             "config": "read",
-            "n_taylor_terms": "as expected_count",
-            "reference_frequency": "read",
-            "image_data_group_name": "as image_data_group_in_name",
-            "mvc_model_update_approximation": "unused",
-            "residual_output_name": "read",
-            "gridder": "read",
+            "static_xds": "unused",
             "initialize_static_products": "read",
         },
         "static_products": {
-            "input_params": "read",
-            "mvc_model_update_approximation": "unused",
+            "config": "read",
             "static_image_variable_names": "read",
         },
         "fit_primary_beam_taylor": {"input_data": "read", "input_params": "read"},
@@ -485,32 +478,23 @@ NOT_FORWARDED = {
             "single_precision_image": "read",
             "visibility_memory_mode": "read",
             "is_first_cycle": "read",
+            "imager_params": "read",
         },
         "additive_variables": {
             "gridder": "unused",
             "is_first_cycle": "read",
             "restore": "unused",
-            "mvc_model_update_approximation": "read",
+            "imager_params": "read",
         },
         "combine": {
             "img_xds": "as contributions",
-            "input_params": "read",
-            "config": "unused",
-            "image_params": "unused",
-            "n_taylor_terms": "read",
-            "reference_frequency": "read",
-            "image_data_group_name": "read",
-            "mvc_model_update_approximation": "read",
-            "residual_output_name": "unused",
-            "gridder": "unused",
+            "config": "read",
+            "static_xds": "unused",
             "initialize_static_products": "read",
         },
         "static_products": {
             "img_xds": "read",
-            "input_params": "unused",
-            "reference_frequency": "unused",
-            "image_data_group_name": "unused",
-            "mvc_model_update_approximation": "read",
+            "config": "read",
             "static_image_variable_names": "read",
         },
         "fit_primary_beam_taylor": {"input_data": "read", "input_params": "unused"},
@@ -541,7 +525,7 @@ DISTINCT = {
     "image_data_group_in_residual_name": "residual_in",
     "restoration_output": "both",
     "visibility_memory_mode": "in_memory",
-    "mvc_model_update_approximation": "channel_psf",
+    "imager_params": {"mvc_model_update_approximation": "channel_psf"},
     "primary_beam_limit": 0.35,
     "model_exists": True,
     "is_first_cycle": False,
@@ -853,16 +837,20 @@ def _mfs_combine(stages):
         "complex_dtype": _Token("complex_dtype"),
         "kernels": DISTINCT["kernels"],
     }
+    passed_on = tuple(config)
+    config.update(
+        gridder=DISTINCT["gridder"],
+        image_params={"fft_padding": 1.3},
+        n_taylor_terms=2,
+        reference_frequency=1.4e9,
+        image_data_group_in_name=DISTINCT["image_data_group_name"],
+    )
     overrides = {
         "img_xds": img_xds,
         "config": config,
-        "image_params": {"fft_padding": 1.3},
-        "n_taylor_terms": 2,
-        "reference_frequency": 1.4e9,
-        "residual_output_name": "SKY_RESIDUAL",
         "initialize_static_products": True,
     }
-    return Case(_is(None), overrides, {"config": tuple(config)})
+    return Case(_is(None), overrides, {"config": passed_on})
 
 
 def _mfs_static_products(stages):
@@ -875,7 +863,11 @@ def _mfs_static_products(stages):
         )
 
     overrides = {
-        "input_params": {"image_data_variables_keep": ["uv_sampling"]},
+        "config": {
+            "image_data_variables_keep": ["uv_sampling"],
+            "reference_frequency": 1.4e9,
+            "image_data_group_in_name": DISTINCT["image_data_group_name"],
+        },
         "static_image_variable_names": ("SKY",),
     }
     return Case(check, overrides, {})
@@ -1049,8 +1041,12 @@ def _mvc_combine(stages):
 
     overrides = {
         "img_xds": img_xds,
-        "n_taylor_terms": 2,
-        "reference_frequency": 1.4e9,
+        "config": {
+            "n_taylor_terms": 2,
+            "reference_frequency": 1.4e9,
+            "image_data_group_in_name": group,
+            "imager_params": DISTINCT["imager_params"],
+        },
         "initialize_static_products": True,
     }
     return Case(check, overrides, {})
@@ -1067,7 +1063,11 @@ def _mvc_static_products(stages):
         image_names, static_names = _tuple(result, 2)
         assert image_names is names and static_names is names
 
-    overrides = {"img_xds": img_xds, "static_image_variable_names": names}
+    overrides = {
+        "img_xds": img_xds,
+        "config": {"imager_params": DISTINCT["imager_params"]},
+        "static_image_variable_names": names,
+    }
     return Case(check, overrides, {})
 
 
