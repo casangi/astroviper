@@ -10,6 +10,9 @@ class DeconvolverHogbom(DeconvolverPixels):
 
     name = "hogbom"
     imaging_kinds = ("cube", "continuum")
+    label = "Högbom"
+    records_iteration_history = True
+    subtracts_double_size_psf = True
 
     @staticmethod
     def deconvolve(

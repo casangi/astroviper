@@ -10,6 +10,10 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
 
     name = "mtmfs"
     imaging_kinds = ("continuum",)
+    label = "MT-MFS"
+    n_taylor_terms_range = (2, 4)
+    own_controls = ("scales", "small_scale_bias", "mask_threshold")
+    records_iteration_history = True
 
     @staticmethod
     def deconvolve(

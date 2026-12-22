@@ -73,6 +73,10 @@ DIRECT_STAGE_IMPORTS = {
         "astroviper.processing_functions.imaging.model_update.cycle_acceleration",
     ): "the continuum's cycle acceleration, which its append node runs between model updates",
     (
+        "node_tasks/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry",
+    ): "the constants that the deconvolver classes declare",
+    (
         "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
         "astroviper.processing_functions.imaging.imaging_conclude.restore",
     ): "the report's convolution of its figures with the clean beam",

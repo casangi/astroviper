@@ -18,7 +18,7 @@ from astroviper.processing_functions.imaging.model_update.model_update import (
 )
 from tests.utils.continuum_images import make_runaway_taylor_image
 
-GUIDANCE = "Use deconvolver='mtmfs' for 2 to 4 Taylor terms"
+GUIDANCE = "Use deconvolver='mtmfs' for [234] Taylor terms"
 
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])

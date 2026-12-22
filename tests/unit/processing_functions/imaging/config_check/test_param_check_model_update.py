@@ -73,14 +73,14 @@ def test_fitting_and_direct_helper_controls(options):
         ({"cycle_control_params": {"mask_threshold": 1.1}}, "mask_threshold"),
         (
             {"deconvolver": "hogbom", "cycle_control_params": {"scales": [0.0]}},
-            "scales.*mtmfs",
+            "hogbom.*scales",
         ),
         (
             {
                 "deconvolver": "hogbom",
                 "cycle_control_params": {"small_scale_bias": 0.5},
             },
-            "MT-MFS controls",
+            "hogbom.*small_scale_bias",
         ),
         (
             {

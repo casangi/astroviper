@@ -105,7 +105,7 @@ def test_obsolete_asp_control_names_are_not_silently_rewritten(name):
 
 @pytest.mark.parametrize("deconvolver", ["hogbom", "mtmfs"])
 def test_asp_options_are_not_ignored_by_other_deconvolvers(deconvolver):
-    with pytest.raises(ValueError, match="Asp controls require"):
+    with pytest.raises(ValueError, match="does not use the controls"):
         check_model_update(
             {
                 "deconvolver": deconvolver,

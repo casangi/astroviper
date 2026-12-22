@@ -511,7 +511,7 @@ def model_update_mtmfs_single_field(
         )
 
     # Högbom and Asp share this path; only the labels below name the backend.
-    backend_label = "Asp" if deconvolver == "asp" else "Högbom"
+    backend_label = DECONVOLVERS[deconvolver].label
 
     # ------------------------------------------------------------------
     # Build a temporary cube-like image dataset.

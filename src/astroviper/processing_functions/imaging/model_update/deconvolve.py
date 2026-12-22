@@ -18,9 +18,6 @@ from astroviper.utils.data_group_tools import (
 )
 from astroviper.utils.param_docs import shares_param_docs
 
-# lg = logger.get_logger()
-# lg.setLevel(logging.DEBUG)
-
 # Divergence test of a model update, shared by the deconvolvers
 # (deconvolvers/include/plane_stop_test.hpp). A healthy clean does not lower its
 # residual monotonically: every subtraction changes all other pixels by
@@ -33,21 +30,6 @@ from astroviper.utils.param_docs import shares_param_docs
 # See ``hogbom_clean``.
 DIVERGENCE_RMS_GAIN_FRACTION = 0.1  # soft limit: (1 + gain / 10) x lowest RMS
 DIVERGENCE_PEAK_GAIN_FRACTION = 1.0  # hard limit: (1 + gain) x starting peak
-
-# The deconvolvers that record the history of every iteration of a model
-# update (``record_iteration_history``).
-ITERATION_HISTORY_ALGORITHMS = (
-    "hogbom",
-    "hogbom_many_threads",
-    "asp",
-    "mtmfs",
-)
-
-# The deconvolvers that subtract a PSF of twice the image size
-# (``exact_psf_subtraction``).
-EXACT_PSF_SUBTRACTION_ALGORITHMS = ("hogbom", "hogbom_many_threads")
-
-# XXX : TODO: As of 2025-10-07 there is no way to supply an initial model image to the deconvolver
 
 
 def progress_callback(
@@ -199,72 +181,6 @@ def validate_deconvolve_params(deconvolve_params, *, input_checked=False):
 
     # Defaults are effective kernel inputs, not additions to the caller's config.
     return {**default_params, **deconvolve_params}
-
-
-def validate_record_iteration_history(deconvolver, record_iteration_history):
-    """Refuse ``record_iteration_history`` for a deconvolver that cannot record it.
-
-    Every deconvolver records, for every component it subtracts, the signed
-    peak of the masked residual before it (for a residual-shaped component of
-    Asp with ``asp_residual_component_positive_only``, the default, the
-    largest positive residual), the RMS of the masked residual after it and
-    the component (:data:`ITERATION_HISTORY_ALGORITHMS`).
-
-    Parameters
-    ----------
-    deconvolver : str
-        Deconvolution algorithm.
-    record_iteration_history : bool
-        Whether the iteration history is requested.
-
-    Raises
-    ------
-    ValueError
-        If ``record_iteration_history`` is not a bool, or if the history is
-        requested from a deconvolver not in :data:`ITERATION_HISTORY_ALGORITHMS`.
-    """
-    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-        check_hogbom_option,
-    )
-
-    try:
-        check_hogbom_option(
-            deconvolver, "record_iteration_history", record_iteration_history
-        )
-    except TypeError as error:
-        raise ValueError(str(error)) from error
-
-
-def validate_exact_psf_subtraction(deconvolver, exact_psf_subtraction):
-    """Refuse ``exact_psf_subtraction`` for a deconvolver that cannot do it.
-
-    A Hogbom kernel subtracts every component over the PSF offsets it is
-    given, so a PSF of twice the image size reaches every pixel. Asp convolves
-    by FFT on the image grid, where the PSF outside the image wraps around
-    instead.
-
-    Parameters
-    ----------
-    deconvolver : str
-        Deconvolution algorithm.
-    exact_psf_subtraction : bool
-        Whether the subtraction with the PSF of twice the image size is
-        requested.
-
-    Raises
-    ------
-    ValueError
-        If ``exact_psf_subtraction`` is not a bool, or if it is requested from
-        a deconvolver other than ``"hogbom"`` or ``"hogbom_many_threads"``.
-    """
-    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-        check_hogbom_option,
-    )
-
-    try:
-        check_hogbom_option(deconvolver, "exact_psf_subtraction", exact_psf_subtraction)
-    except TypeError as error:
-        raise ValueError(str(error)) from error
 
 
 def divergence_factors(gain):
@@ -775,7 +691,7 @@ def deconvolve(
         If ``algorithm`` is not recognized, if the PSF polarization
         dimension is incompatible with the image polarization dimension,
         if ``exact_psf_subtraction`` is requested from the Asp algorithm
-        (see :func:`validate_exact_psf_subtraction`), or if
+        (see :func:`~astroviper.processing_functions.imaging.config_check.param_check_model_update.check_deconvolver_capability`), or if
         ``exact_psf_subtraction`` is set without a ``subtraction_psf_cube``
         of the PSF's ``(time, frequency, polarization)`` shape and twice the
         image size.
@@ -1194,16 +1110,11 @@ def _hogbom_clean(
     _check_cubes(residual_cube, psf_cube, model_cube, mask_cube, allow_twice_psf=True)
     nt, nf, npol_img = residual_cube.shape[:3]
 
-    if deconvolver == "hogbom":
-        logger.debug(f"Residual cube shape: {residual_cube.shape}")
-        logger.debug(f"PSF cube shape: {psf_cube.shape}")
-        logger.debug(
-            f"Running Hogbom CLEAN on cube with processing_function_threads={processing_function_threads}"
-        )
-    else:
-        logger.debug(
-            f"Running many-threads Hogbom CLEAN on cube with processing_function_threads={processing_function_threads}"
-        )
+    logger.debug(
+        f"Running {deconvolver} on a residual cube of shape {residual_cube.shape} "
+        f"with a PSF cube of shape {psf_cube.shape} and "
+        f"processing_function_threads={processing_function_threads}"
+    )
 
     clean_box = deconvolve_params["clean_box"]
     if clean_box is None:
@@ -1647,7 +1558,7 @@ def asp_clean(
     ValueError
         If the input arrays are not 5-D, do not share a floating-point
         dtype, or have incompatible shapes, or if ``exact_psf_subtraction``
-        is requested (see :func:`validate_exact_psf_subtraction`).
+        is requested (see :func:`~astroviper.processing_functions.imaging.config_check.param_check_model_update.check_deconvolver_capability`).
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (

@@ -57,6 +57,10 @@ def check_model_update(config, *, mode, require_complete=False):
     mode.require_supported()
     require_mapping("config", config)
 
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
     deconvolver = config.get("deconvolver")
     image_params = require_mapping("image_params", config.get("image_params", {}))
 
@@ -127,11 +131,11 @@ def check_model_update(config, *, mode, require_complete=False):
             raise ValueError("Cube imaging supports only n_taylor_terms=1.")
 
     # --- Required Taylor order ---
-    # An explicit Asp/MT-MFS image configuration must specify its number of terms.
-    # Leaf model-update calls take image products instead of image_params.
+    # No stage has a default for the number of terms. Leaf model-update calls
+    # take image products instead of image_params.
     if (
         mode.imaging_kind == "continuum"
-        and deconvolver in ("asp", "mtmfs")
+        and deconvolver is not None
         and "image_params" in config
         and "n_taylor_terms" not in image_params
     ):
@@ -140,31 +144,11 @@ def check_model_update(config, *, mode, require_complete=False):
         )
 
     if mode.imaging_kind == "continuum" and "n_taylor_terms" in image_params:
-        n_taylor_terms = image_params["n_taylor_terms"]
-
         # --- Positive integer Taylor order ---
         # Booleans and fractional counts cannot define a Taylor basis.
-        check_taylor_count(n_taylor_terms)
-
-        # --- Single-term deconvolver compatibility ---
-        # Högbom and Asp update only the constant term of a continuum model.
-        model_basis = None
+        check_taylor_count(image_params["n_taylor_terms"])
         if deconvolver is not None:
-            from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
-                DECONVOLVERS,
-            )
-
-            model_basis = DECONVOLVERS[deconvolver].model_basis
-        if model_basis == "pixels" and n_taylor_terms != 1:
-            raise ValueError(
-                f"Continuum {deconvolver} requires n_taylor_terms=1. "
-                "Use deconvolver='mtmfs' for 2 to 4 Taylor terms."
-            )
-
-        # --- MT-MFS compatibility ---
-        # The current continuum MT-MFS path supports two to four terms.
-        if model_basis == "taylor_terms" and not 2 <= n_taylor_terms <= 4:
-            raise ValueError("Continuum mtmfs requires n_taylor_terms between 2 and 4.")
+            check_deconvolver_taylor_terms(deconvolver, image_params["n_taylor_terms"])
 
     # ========================================================================
     # 4. Stopping controls and iteration budgets
@@ -225,7 +209,7 @@ def check_model_update(config, *, mode, require_complete=False):
 
     # --- Recognized control names ---
     # Misspellings must fail here rather than leave a requested control unused.
-    allowed_controls = {
+    common_controls = {
         "gain",
         "max_iter",
         "max_cycles",
@@ -245,35 +229,30 @@ def check_model_update(config, *, mode, require_complete=False):
         "record_iteration_history",
         "exact_psf_subtraction",
         "subtraction_psf_cube",
-        "scales",
-        "small_scale_bias",
-        "mask_threshold",
         "entropy_stop",
         "entropy_max_snr",
         "entropy_spatial_bins",
         "entropy_flux_bins",
-        "asp_stop_after_hogbom_run",
-        "asp_residual_components",
-        "asp_scale_significance",
-        "asp_residual_component_max_epsilon_fraction",
-        "asp_residual_component_floor_at_threshold",
-        "asp_residual_component_min_fraction",
-        "asp_residual_component_noise_floor",
-        "asp_residual_component_switch_factor",
-        "asp_residual_component_positive_only",
-        "asp_no_change_tolerance",
-        "asp_min_mask_coverage",
-        "asp_significance",
-        "asp_significance_gain",
-        "asp_fused_threshold",
-        "asp_largest_scale",
-        "asp_scale_normalization_method",
-        "asp_psf_width",
-        "asp_stop_point_mode",
     }
-    unknown = set(controls) - allowed_controls
+    own_controls = {
+        name for candidate in DECONVOLVERS.values() for name in candidate.own_controls
+    }
+    unknown = set(controls) - common_controls - own_controls
     if unknown:
         raise ValueError(f"Unknown cycle/deconvolution controls: {sorted(unknown)}.")
+
+    # --- Controls of another deconvolver ---
+    # A deconvolver must not silently ignore a control that it does not read.
+    if deconvolver is not None:
+        unused = (
+            set(controls)
+            - common_controls
+            - set(DECONVOLVERS[deconvolver].own_controls)
+        )
+        if unused:
+            raise ValueError(
+                f"deconvolver={deconvolver!r} does not use the controls {sorted(unused)}."
+            )
 
     # --- Fixed gain ---
     # High-level imaging supports fixed gain only. Adaptive gain remains an
@@ -369,25 +348,14 @@ def check_model_update(config, *, mode, require_complete=False):
     # Validate the exact list before the kernel can sort or discard any scale.
     if "scales" in controls:
         check_scales(controls["scales"], image_size=image_params.get("image_size"))
-        if deconvolver not in (None, "mtmfs"):
-            raise ValueError("scales is supported only by the mtmfs deconvolver.")
-
-    # --- MT-MFS-only controls ---
-    # Högbom and Asp must not silently ignore a requested multi-scale MT-MFS option.
-    if deconvolver is not None and deconvolver != "mtmfs":
-        unused = set(controls) & {"small_scale_bias", "mask_threshold"}
-        if unused:
-            raise ValueError(
-                f"MT-MFS controls require deconvolver='mtmfs': {sorted(unused)}."
-            )
 
     # ========================================================================
     # 6. Algorithm options and entropy stopping
     # ========================================================================
 
     # --- Algorithm-specific Boolean controls ---
-    # History is available for each current deconvolver; exact subtraction is
-    # restricted to cube Högbom, whose graph supplies the larger subtraction PSF.
+    # The deconvolver classes declare who records the history and who subtracts
+    # a PSF of twice the image size.
     boolean_controls = (
         "asp_stop_after_hogbom_run",
         "asp_residual_components",
@@ -400,11 +368,7 @@ def check_model_update(config, *, mode, require_complete=False):
             require_boolean(name, controls[name])
     for name in ("record_iteration_history", "exact_psf_subtraction"):
         if name in controls:
-            check_hogbom_option(deconvolver, name, controls[name], mode=mode)
-    if deconvolver in ("hogbom", "hogbom_many_threads", "mtmfs"):
-        unsupported = [name for name in controls if name.startswith("asp_")]
-        if unsupported:
-            raise ValueError(f"Asp controls require an Asp deconvolver: {unsupported}.")
+            check_deconvolver_capability(deconvolver, name, controls[name], mode=mode)
 
     # --- Asp scale and normalization controls ---
     # Preserve documented -1 sentinels, but reject unsupported normalization modes.
@@ -1085,6 +1049,12 @@ def check_model_products(
             ):
                 raise ValueError(f"{name} contains invalid per-plane limits.")
 
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    taylor_basis = DECONVOLVERS[deconvolver].model_basis == "taylor_terms"
+
     # --- Validated effective scales ---
     # Record exactly the native scale values and geometry that were checked.
     scales = (
@@ -1092,7 +1062,7 @@ def check_model_products(
             controls.get("scales", [0.0]),
             image_size=[residual.sizes["l"], residual.sizes["m"]],
         )
-        if deconvolver == "mtmfs"
+        if taylor_basis
         else []
     )
     reference_frequency = config.get("image_params", {}).get(
@@ -1122,7 +1092,7 @@ def check_model_products(
         "taylor_hessian_order_zero_noise_amplification": [],
         "taylor_hessian_spatial_blocks": [],
     }
-    if deconvolver != "mtmfs":
+    if not taylor_basis:
         return diagnostics
 
     # ========================================================================
@@ -1357,26 +1327,31 @@ def check_max_cycles(value, max_psf_fraction=None, *, allow_integral_float=False
         raise
 
 
-def check_hogbom_option(deconvolver, name, value, *, mode=None):
-    """Check history/subtraction capabilities, retaining the existing helper API.
+def check_deconvolver_capability(deconvolver, name, value, *, mode=None):
+    """Check an option that only some deconvolvers support.
 
     Parameters
     ----------
     deconvolver : str or None
-        Selected algorithm, or None when the helper has no algorithm context.
-    name : str
-        Capability switch: record_iteration_history or exact_psf_subtraction.
+        Selected algorithm, or None when the caller has no algorithm context.
+    name : {"record_iteration_history", "exact_psf_subtraction"}
+        The option.
     value : bool
-        Whether the capability is enabled.
+        Whether the option is requested.
     mode : ImagingMode or None, optional
         Workflow context; continuum does not provide a double-sized subtraction
         PSF.
     """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
     require_boolean(name, value)
+    if not value:
+        return
     # Continuum graphs never provide the double-sized subtraction PSF.
     if (
-        value
-        and name == "exact_psf_subtraction"
+        name == "exact_psf_subtraction"
         and mode is not None
         and mode.imaging_kind == "continuum"
     ):
@@ -1385,18 +1360,54 @@ def check_hogbom_option(deconvolver, name, value, *, mode=None):
             f"(deconvolver={deconvolver!r}): the continuum graph makes no PSF "
             "of twice the image size."
         )
-    supported = (None, "hogbom", "hogbom_many_threads")
-    if name == "record_iteration_history":
-        supported = (*supported, "asp", "mtmfs")
-    if value and deconvolver not in supported:
-        implementations = (
-            "Hogbom, Asp, and MT-MFS"
-            if name == "record_iteration_history"
-            else "Hogbom"
-        )
+    capability = {
+        "record_iteration_history": "records_iteration_history",
+        "exact_psf_subtraction": "subtracts_double_size_psf",
+    }[name]
+    supported = [
+        key for key, candidate in DECONVOLVERS.items() if getattr(candidate, capability)
+    ]
+    if deconvolver is not None and deconvolver not in supported:
         raise ValueError(
-            f"{name} is supported only by {implementations} deconvolvers; received {deconvolver!r}."
+            f"{name} is supported only by the deconvolvers {supported}; "
+            f"received {deconvolver!r}."
         )
+
+
+def check_deconvolver_taylor_terms(deconvolver, n_taylor_terms):
+    """Require a number of Taylor terms that the deconvolver can update.
+
+    Parameters
+    ----------
+    deconvolver : str
+        Registry name of the deconvolver.
+    n_taylor_terms : int
+        Number of Taylor terms of the continuum model.
+    """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    lowest, highest = DECONVOLVERS[deconvolver].n_taylor_terms_range
+    if lowest <= n_taylor_terms <= highest:
+        return
+    allowed = f"={lowest}" if lowest == highest else f" between {lowest} and {highest}"
+    alternatives = [
+        name
+        for name, candidate in DECONVOLVERS.items()
+        if "continuum" in candidate.imaging_kinds
+        and candidate.n_taylor_terms_range[0]
+        <= n_taylor_terms
+        <= candidate.n_taylor_terms_range[1]
+    ]
+    message = (
+        f"Continuum {deconvolver} requires n_taylor_terms{allowed}; "
+        f"received {n_taylor_terms}."
+    )
+    if alternatives:
+        names = " or ".join(map(repr, alternatives))
+        message += f" Use deconvolver={names} for {n_taylor_terms} Taylor terms."
+    raise ValueError(message)
 
 
 def check_entropy_controls(controls):

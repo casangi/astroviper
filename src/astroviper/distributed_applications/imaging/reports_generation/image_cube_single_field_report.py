@@ -2164,7 +2164,5 @@ def _add_deconvolution(document, return_dict, parameters=None):
         )
         _guarded(document, "The first residual table", _add_first_residual, record)
         _guarded(document, "The deconvolution record", _add_record, return_dict, record)
-        if (parameters or {}).get("deconvolver") == "asp" or (
-            "n_residual_components" in record
-        ):
+        if "n_residual_components" in record:
             _guarded(document, "The Asp section", _add_asp, parameters, record)

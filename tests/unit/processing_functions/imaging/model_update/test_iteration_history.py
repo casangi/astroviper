@@ -24,11 +24,13 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+    check_deconvolver_capability,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
     asp_clean,
     deconvolve,
     validate_deconvolve_params,
-    validate_record_iteration_history,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     build_residual_imaging_dict,
@@ -485,14 +487,15 @@ class TestDeconvolve:
         for field in KERNEL_FIELDS:
             assert len(result[field][0][0][0]) > 0
 
-    def test_validate_record_iteration_history(self):
+    def test_every_deconvolver_records_the_history(self):
+        name = "record_iteration_history"
         for deconvolver in ("hogbom", "hogbom_many_threads", "asp", "mtmfs"):
-            validate_record_iteration_history(deconvolver, True)
-        validate_record_iteration_history("multiscale", False)
+            check_deconvolver_capability(deconvolver, name, True)
+        check_deconvolver_capability("multiscale", name, False)
         with pytest.raises(ValueError, match="'multiscale'"):
-            validate_record_iteration_history("multiscale", True)
+            check_deconvolver_capability("multiscale", name, True)
         with pytest.raises(ValueError, match="'HOGBOM'"):
-            validate_record_iteration_history("HOGBOM", True)
+            check_deconvolver_capability("HOGBOM", name, True)
 
     def test_parameter_defaults_to_false(self):
         assert validate_deconvolve_params({})["record_iteration_history"] is False

@@ -25,6 +25,21 @@ class Deconvolver(metaclass=Interface):
     imaging_kinds : tuple of str
         The imaging kinds that use the deconvolver: ``"cube"``,
         ``"continuum"`` or both.
+    label : str or None
+        Name of the deconvolver in log messages and descriptions.
+    n_taylor_terms_range : tuple of int
+        The smallest and the largest number of Taylor terms of a continuum
+        image that the deconvolver updates.
+    own_controls : tuple of str
+        The keys of ``cycle_control_params`` that this deconvolver reads and
+        that are not common to all deconvolvers.
+    records_iteration_history : bool
+        Whether it supports ``record_iteration_history``.
+    subtracts_double_size_psf : bool
+        Whether it supports ``exact_psf_subtraction``.
+    peak_residual_can_rise : bool
+        Whether a healthy model update can raise the peak residual, so that a
+        higher peak after a residual update is no sign of divergence.
 
     Notes
     -----
@@ -39,6 +54,12 @@ class Deconvolver(metaclass=Interface):
     name = None
     model_basis = None
     imaging_kinds = ()
+    label = None
+    n_taylor_terms_range = (1, 1)
+    own_controls = ()
+    records_iteration_history = False
+    subtracts_double_size_psf = False
+    peak_residual_can_rise = False
 
     @staticmethod
     def prepare_restoration(residual_da, psf_da):

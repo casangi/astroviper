@@ -413,7 +413,16 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # reference.
     # This is a diagnostic, not a prohibition of MVC Asp. Type-check the flag
     # before using it, including when this checker is called independently.
-    if mode.imaging_kind == "continuum" and config.get("deconvolver") == "asp":
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    deconvolver = DECONVOLVERS.get(config.get("deconvolver"))
+    if (
+        mode.imaging_kind == "continuum"
+        and deconvolver is not None
+        and "asp_scale_significance" in deconvolver.own_controls
+    ):
         controls = config.get(
             "cycle_control_params", config.get("deconvolve_params", {})
         )

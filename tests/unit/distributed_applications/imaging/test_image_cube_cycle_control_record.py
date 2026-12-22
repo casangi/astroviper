@@ -144,7 +144,7 @@ def test_iteration_history_and_auto_max_cycles_reach_the_result(
         (
             {"record_iteration_history": False, "exact_psf_subtraction": True},
             "asp",
-            "exact_psf_subtraction is supported only by Hogbom",
+            "exact_psf_subtraction is supported only by the deconvolvers",
         ),
         ({"exact_psf_subtraction": 1}, "hogbom", "must be a bool"),
     ],

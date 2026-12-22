@@ -10,6 +10,30 @@ class DeconvolverAsp(DeconvolverPixels):
 
     name = "asp"
     imaging_kinds = ("cube", "continuum")
+    label = "Asp"
+    own_controls = (
+        "asp_stop_after_hogbom_run",
+        "asp_residual_components",
+        "asp_scale_significance",
+        "asp_residual_component_max_epsilon_fraction",
+        "asp_residual_component_floor_at_threshold",
+        "asp_residual_component_min_fraction",
+        "asp_residual_component_noise_floor",
+        "asp_residual_component_switch_factor",
+        "asp_residual_component_positive_only",
+        "asp_no_change_tolerance",
+        "asp_min_mask_coverage",
+        "asp_significance",
+        "asp_significance_gain",
+        "asp_fused_threshold",
+        "asp_largest_scale",
+        "asp_scale_normalization_method",
+        "asp_psf_width",
+        "asp_stop_point_mode",
+    )
+    records_iteration_history = True
+    # A least-squares fit of a component can raise the peak elsewhere.
+    peak_residual_can_rise = True
 
     @staticmethod
     def deconvolve(

@@ -10,6 +10,9 @@ class DeconvolverHogbomManyThreads(DeconvolverPixels):
 
     name = "hogbom_many_threads"
     imaging_kinds = ("cube",)
+    label = "Högbom (many threads)"
+    records_iteration_history = True
+    subtracts_double_size_psf = True
 
     @staticmethod
     def deconvolve(

@@ -125,10 +125,13 @@ def test_public_api_rejects_deconvolvers_the_continuum_model_update_lacks(
         )
 
 
-def test_non_mtmfs_deconvolver_does_not_require_nterms():
-    check_model_update(
-        {"deconvolver": "hogbom", "image_params": {}}, mode=CONTINUUM_SINGLE_FIELD
-    )
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp", "mtmfs"])
+def test_every_continuum_deconvolver_requires_nterms(deconvolver):
+    with pytest.raises(KeyError, match="must contain 'n_taylor_terms'"):
+        check_model_update(
+            {"deconvolver": deconvolver, "image_params": {}},
+            mode=CONTINUUM_SINGLE_FIELD,
+        )
 
 
 def test_public_api_resolves_asp_with_one_taylor_term():

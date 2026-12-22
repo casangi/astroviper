@@ -42,6 +42,28 @@ CONSTANTS = {
 }
 
 
+# (label, n_taylor_terms_range, records_iteration_history,
+# subtracts_double_size_psf, peak_residual_can_rise) of each deconvolver.
+CAPABILITIES = {
+    "hogbom": ("Högbom", (1, 1), True, True, False),
+    "hogbom_many_threads": ("Högbom (many threads)", (1, 1), True, True, False),
+    "asp": ("Asp", (1, 1), True, False, True),
+    "mtmfs": ("MT-MFS", (2, 4), True, False, False),
+}
+
+
+@pytest.mark.parametrize("name", list(DECONVOLVERS))
+def test_every_registered_deconvolver_declares_its_capabilities(name):
+    deconvolver = DECONVOLVERS[name]
+    assert (
+        deconvolver.label,
+        deconvolver.n_taylor_terms_range,
+        deconvolver.records_iteration_history,
+        deconvolver.subtracts_double_size_psf,
+        deconvolver.peak_residual_can_rise,
+    ) == CAPABILITIES[name]
+
+
 def test_registry_maps_the_names_to_the_deconvolvers():
     assert list(DECONVOLVERS.items()) == [
         ("hogbom", DeconvolverHogbom),

@@ -6,8 +6,15 @@ from unittest.mock import Mock
 import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
+    CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     check_model_update,
+)
+from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+    check_deconvolver_capability,
+)
+from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+    DECONVOLVERS,
 )
 
 
@@ -17,28 +24,34 @@ def test_cube_rejects_noncanonical_deconvolver_names(algorithm):
         check_model_update({"deconvolver": algorithm}, mode=CUBE_SINGLE_FIELD)
 
 
-@pytest.mark.parametrize("algorithm", ["hogbom", "hogbom_many_threads", "asp", "mtmfs"])
-def test_history_wrapper_accepts_implemented_algorithms(algorithm):
-    module = importlib.import_module(
-        "astroviper.processing_functions.imaging.model_update.deconvolve"
-    )
-    module.validate_record_iteration_history(algorithm, True)
-
-
 @pytest.mark.parametrize(
-    "wrapper, algorithm",
+    "name, algorithm",
     [
-        ("validate_record_iteration_history", "ASP"),
-        ("validate_exact_psf_subtraction", "HOGBOM"),
-        ("validate_exact_psf_subtraction", "asp"),
+        ("record_iteration_history", "ASP"),
+        ("exact_psf_subtraction", "HOGBOM"),
+        ("exact_psf_subtraction", "asp"),
     ],
 )
-def test_capability_wrappers_reject_unsupported_names(wrapper, algorithm):
-    module = importlib.import_module(
-        "astroviper.processing_functions.imaging.model_update.deconvolve"
-    )
+def test_a_capability_is_refused_for_other_deconvolvers(name, algorithm):
     with pytest.raises(ValueError, match="supported only"):
-        getattr(module, wrapper)(algorithm, True)
+        check_deconvolver_capability(algorithm, name, True)
+
+
+@pytest.mark.parametrize("name", list(DECONVOLVERS))
+def test_a_deconvolver_refuses_the_controls_of_the_others(name):
+    own = set(DECONVOLVERS[name].own_controls)
+    for other in DECONVOLVERS.values():
+        for control in set(other.own_controls) - own:
+            mode = (
+                CUBE_SINGLE_FIELD
+                if "cube" in DECONVOLVERS[name].imaging_kinds
+                else CONTINUUM_SINGLE_FIELD
+            )
+            with pytest.raises(ValueError, match=f"does not use .*{control}"):
+                check_model_update(
+                    {"deconvolver": name, "cycle_control_params": {control: 0}},
+                    mode=mode,
+                )
 
 
 @pytest.mark.parametrize("algorithm", ["ASP"])

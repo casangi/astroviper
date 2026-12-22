@@ -21,6 +21,9 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+    check_deconvolver_capability,
+)
 from astroviper.processing_functions.imaging.model_update.deconvolve import (
     _plane_peak_abs_signed,
     asp_clean,
@@ -29,7 +32,6 @@ from astroviper.processing_functions.imaging.model_update.deconvolve import (
     hogbom_clean,
     hogbom_clean_many_threads,
     validate_deconvolve_params,
-    validate_exact_psf_subtraction,
 )
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_CONTINUE,
@@ -556,26 +558,13 @@ class TestHogbomCleanCube:
             hogbom_clean(resid, psf, model, mask_cube=bad_mask)
 
     @pytest.mark.parametrize(
-        ("clean", "lines"),
+        ("clean", "name"),
         [
-            (
-                hogbom_clean,
-                [
-                    "Residual cube shape: (1, 1, 1, 8, 8)",
-                    "PSF cube shape: (1, 1, 1, 8, 8)",
-                    "Running Hogbom CLEAN on cube with processing_function_threads=2",
-                ],
-            ),
-            (
-                hogbom_clean_many_threads,
-                [
-                    "Running many-threads Hogbom CLEAN on cube with "
-                    "processing_function_threads=2"
-                ],
-            ),
+            (hogbom_clean, "hogbom"),
+            (hogbom_clean_many_threads, "hogbom_many_threads"),
         ],
     )
-    def test_each_function_logs_its_own_debug_lines(self, monkeypatch, clean, lines):
+    def test_each_function_logs_its_deconvolver(self, monkeypatch, clean, name):
         logged = []
         monkeypatch.setattr(
             "astroviper.processing_functions.imaging.model_update.deconvolve.logger.debug",
@@ -584,7 +573,10 @@ class TestHogbomCleanCube:
         resid = np.zeros((1, 1, 1, 8, 8), dtype=np.float32)
         psf = _delta_psf_cube(1, 1, 1, 8, 8)
         clean(resid, psf, np.zeros_like(resid), {"max_iter": 1}, 2, input_checked=True)
-        assert logged == lines
+        assert logged == [
+            f"Running {name} on a residual cube of shape (1, 1, 1, 8, 8) with a PSF "
+            "cube of shape (1, 1, 1, 8, 8) and processing_function_threads=2"
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -1515,7 +1507,7 @@ class TestExactPsfSubtraction:
     @pytest.mark.parametrize("value", [False, True, np.bool_(True), np.bool_(False)])
     @pytest.mark.parametrize("deconvolver", ["hogbom", "hogbom_many_threads"])
     def test_accepted(self, value, deconvolver):
-        validate_exact_psf_subtraction(deconvolver, value)
+        check_deconvolver_capability(deconvolver, "exact_psf_subtraction", value)
         assert (
             validate_deconvolve_params({"exact_psf_subtraction": value})[
                 "exact_psf_subtraction"
@@ -1528,16 +1520,16 @@ class TestExactPsfSubtraction:
         with pytest.raises(
             (ValueError, TypeError), match="exact_psf_subtraction must be a bool"
         ):
-            validate_exact_psf_subtraction("hogbom", value)
+            check_deconvolver_capability("hogbom", "exact_psf_subtraction", value)
         with pytest.raises(
             (ValueError, TypeError), match="exact_psf_subtraction must be a bool"
         ):
             validate_deconvolve_params({"exact_psf_subtraction": value})
 
     def test_asp_is_refused(self):
-        validate_exact_psf_subtraction("asp", False)
-        with pytest.raises(ValueError, match="Hogbom deconvolvers"):
-            validate_exact_psf_subtraction("asp", True)
+        check_deconvolver_capability("asp", "exact_psf_subtraction", False)
+        with pytest.raises(ValueError, match="only by the deconvolvers"):
+            check_deconvolver_capability("asp", "exact_psf_subtraction", True)
 
     @requires_asp
     def test_deconvolve_refuses_asp_before_the_model_is_made(self):

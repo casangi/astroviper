@@ -3824,6 +3824,9 @@ def model_update_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
     from astroviper.processing_functions.imaging.utils import (
         check_convergence,
         check_refreshed_residual_divergence,
@@ -3951,9 +3954,12 @@ def model_update_continuum_single_field(
         )
     # MVC's minor-cycle Hessian is approximate. Compare successive exact,
     # visibility-refreshed Taylor-zero residuals and stop a runaway before
-    # another model update. Asp is excluded because a healthy scale change can
-    # transiently raise its peak; its own scale-aware safeguards remain active.
-    if imager.approximate_hessian and deconvolver != "asp":
+    # another model update, unless the deconvolver can raise the peak of a
+    # healthy residual.
+    if (
+        imager.approximate_hessian
+        and not DECONVOLVERS[deconvolver].peak_residual_can_rise
+    ):
         diverged = check_refreshed_residual_divergence(
             cycle_control_state, residual_imaging_dict
         )

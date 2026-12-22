@@ -1448,6 +1448,10 @@ def check_continuum_model_products(residual, psf, *, deconvolver, model=None):
     """
     import numpy as np
 
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_deconvolver_taylor_terms,
+    )
+
     # --- Taylor stacks and backend capacity ---
     # The actual residual fixes every PSF order even for prechecked configuration.
     nterms = residual.sizes.get("taylor_term")
@@ -1463,13 +1467,7 @@ def check_continuum_model_products(residual, psf, *, deconvolver, model=None):
         term_dimension="psf_taylor_order",
         expected_count=2 * nterms - 1,
     )
-    if deconvolver in ("hogbom", "asp") and nterms != 1:
-        raise ValueError(
-            f"Continuum {deconvolver} requires n_taylor_terms=1. "
-            "Use deconvolver='mtmfs' for 2 to 4 Taylor terms."
-        )
-    if deconvolver == "mtmfs" and not 2 <= nterms <= 4:
-        raise ValueError("Continuum mtmfs requires n_taylor_terms between 2 and 4.")
+    check_deconvolver_taylor_terms(deconvolver, nterms)
 
     # --- Working precision ---
     # Native residual updates require real floating storage. Matching precision
