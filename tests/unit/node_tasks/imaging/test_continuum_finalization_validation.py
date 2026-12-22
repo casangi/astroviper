@@ -26,7 +26,6 @@ processing = importlib.import_module(
 @pytest.mark.parametrize(
     "invalid,match",
     [
-        ({"deconvolver": "bogus"}, "deconvolver"),
         ({"primary_beam_limit": 1.1}, "primary_beam_limit"),
         ({"restoration_output": "bogus"}, "restoration_output"),
         ({"prepared_continuum_image": "False"}, "prepared_continuum_image"),
@@ -68,6 +67,40 @@ def test_unchecked_finalization_rejects_configuration_before_runtime(
     assert "input_checked" not in params
 
 
+@pytest.mark.parametrize("mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("checked", [False, True])
+def test_finalization_leaves_the_restore_settings_to_imaging_conclude(
+    monkeypatch, mode, checked
+):
+    """The node checks its workflow and I/O settings; the restore's own, such as
+    the deconvolver, are checked by the imager's imaging_conclude, which the
+    node hands its input_checked."""
+    image = make_continuum_image(continuum_mode=mode)
+    received = {}
+    record_imager_method(
+        monkeypatch,
+        imager_name(CONTINUUM_SINGLE_FIELD, mode),
+        "imaging_conclude",
+        lambda image, **kwargs: received.update(kwargs),
+    )
+    params = {
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
+        "deconvolver": "bogus",
+        "prepared_continuum_image": True,
+        "restore": True,
+        "static_xds": xr.Dataset(),
+        "model_xds": image[["SKY_MODEL"]].copy(deep=True),
+    }
+    if checked:
+        with pytest.raises(KeyError, match="bogus"):
+            node.continuum_finalize_node({"image": image}, params, input_checked=True)
+    else:
+        with pytest.raises(ValueError, match="deconvolver"):
+            node.continuum_finalize_node({"image": image}, params)
+    assert received["input_checked"] is checked
+    assert received["deconvolver"] == "bogus"
+
+
 class RuntimeReached(Exception):
     pass
 
@@ -87,6 +120,8 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
     ):
         checks[name] = Mock(wraps=getattr(config_check, name))
         monkeypatch.setattr(config_check, name, checks[name])
+    # The node leaves the model-update settings to the imager methods it calls.
+    model_update_check = checks.pop("check_model_update")
     params = {
         "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
@@ -114,6 +149,7 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
         )
     for check in checks.values():
         assert check.call_count == int(not (keyword or dictionary))
+    model_update_check.assert_not_called()
     runtime.assert_called_once()
     assert params.keys() == before.keys()
     for name in params:

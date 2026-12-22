@@ -1484,12 +1484,14 @@ def image_cube_single_field(
           first round could not be made.
     """
     if not input_checked:
+        # The node checks its workflow and I/O settings; the imaging settings
+        # are checked by image_cube_single_field, which it hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
-            check_config,
+            check_driver_workflow,
         )
 
-        check_config(locals(), mode=CUBE_SINGLE_FIELD)
+        check_driver_workflow(locals(), mode=CUBE_SINGLE_FIELD)
 
     import time
 
@@ -1765,7 +1767,9 @@ def image_cube_single_field(
             auto_mask_params=auto_mask_params,
             task_id=task_id,
             kernels=kernels,
-            input_checked=True,
+            # The first channel checks the imaging settings of an unchecked
+            # call; the others have the same settings.
+            input_checked=input_checked or chan_index > 0,
             gridder=gridder,
         )
 

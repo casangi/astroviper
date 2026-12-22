@@ -1379,13 +1379,14 @@ def residual_update_continuum_single_field(
             One-row dataframe summarizing task timing information."""
 
     if not input_checked:
+        # The node checks its workflow and I/O settings; the imaging settings
+        # are checked by the processing function
+        # residual_update_continuum_single_field, which it hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
             check_driver_workflow,
-            check_residual_update,
         )
 
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
         check_driver_workflow(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
     import time
@@ -1660,7 +1661,7 @@ def residual_update_continuum_single_field(
         mvc_model_update_approximation=mvc_model_update_approximation,
         gridding_kernel_params=gridding_kernel_params,
         kernels=kernels,
-        input_checked=True,
+        input_checked=input_checked,
         gridder=gridder,
     )
 
@@ -3586,13 +3587,14 @@ def continuum_finalize_node(
 
     checked = input_checked or input_params.get("input_checked", False)
     if not checked:
+        # The node checks its workflow and I/O settings; the restore's
+        # settings are checked by the imager's imaging_conclude, which it
+        # hands input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
             check_driver_workflow,
-            check_model_update,
         )
 
-        check_model_update(input_params, mode=CONTINUUM_SINGLE_FIELD)
         check_driver_workflow(input_params, mode=CONTINUUM_SINGLE_FIELD)
 
     import time
@@ -3680,7 +3682,7 @@ def continuum_finalize_node(
             deconvolver=input_params.get("deconvolver", "hogbom"),
             restoration_output=restoration_output,
             restoring_beam=input_params.get("restoring_beam"),
-            input_checked=True,
+            input_checked=checked,
             fft_backend=input_params.get("fft_backend", "pyfftw"),
         )
 

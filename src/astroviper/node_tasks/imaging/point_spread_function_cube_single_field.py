@@ -279,12 +279,15 @@ def point_spread_function_cube_single_field(
           :func:`~astroviper.processing_functions.imaging.weight_statistics.calculate_weight_statistics_single_field`.
     """
     if not input_checked:
+        # The node checks its workflow and I/O settings; the imaging settings
+        # are checked by the imager's imaging_setup, which it hands
+        # input_checked.
         from astroviper.processing_functions.imaging.config_check import (
             CUBE_SINGLE_FIELD,
-            check_config,
+            check_driver_workflow,
         )
 
-        check_config(locals(), mode=CUBE_SINGLE_FIELD)
+        check_driver_workflow(locals(), mode=CUBE_SINGLE_FIELD)
 
     import time
 
@@ -407,7 +410,7 @@ def point_spread_function_cube_single_field(
             gridding_kernel_params=gridding_kernel_params,
             primary_beam_params=primary_beam_params,
             kernels=kernels,
-            input_checked=True,
+            input_checked=input_checked or chan_index > 0,
             gridder=gridder,
         )
         timing_frames.append(timing_chan)

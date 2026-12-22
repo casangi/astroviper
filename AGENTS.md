@@ -862,9 +862,21 @@ per-variable nodes.
   `processing_functions/imaging/config_check/` can also run below it (next
   bullet), so an allowed-value list may be in both: change both together (the
   report formats also in `utils.report.REPORT_FORMATS`).
-  - **Validate at every callable layer:** distributed applications, node tasks,
-    and processing functions validate direct calls by default. Imaging entry
-    points use keyword-only `input_checked=False`. Import and call the applicable
+  - **Validate where the settings are used:** distributed applications and
+    processing functions validate direct calls by default. The imagers are the
+    entry to the stage packages (`imaging_setup/`, `residual_update/`,
+    `model_update/`, `imaging_conclude/`): an imager method checks its stage's
+    settings, itself or through the stage function it hands its
+    `input_checked`, and the stage functions it calls after its own check take
+    `input_checked=True`. A node task checks its workflow and I/O settings
+    (`check_driver_workflow`) and the settings it uses itself (the continuum's
+    cycle control in its append and model-update nodes), and hands its
+    `input_checked` to the imager method or processing-function entry that
+    checks the rest. Node tasks and distributed applications import from the
+    stage packages only the operations that are no stage of an imager, and the
+    public API exports from them only functions meant for direct calls, which
+    keep their checks (`test_layer_rule.py` lists both). Imaging entry points
+    use keyword-only `input_checked=False`. Import and call the applicable
     configuration validators inside `if not input_checked`.
   - **Skip repeated configuration validation:** after successful validation, an
     upper layer passes `input_checked=True` down the stack; graph nodes also

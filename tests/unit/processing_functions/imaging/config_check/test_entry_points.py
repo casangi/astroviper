@@ -45,23 +45,14 @@ def test_public_driver_rejects_numerics_before_opening_or_writing(
     assert not output.exists()
 
 
-@pytest.mark.parametrize("layer", ["node_tasks", "processing_functions"])
 @pytest.mark.parametrize("kind", ["cube", "continuum"])
-def test_direct_residual_entries_validate_before_reading_data(layer, kind):
-    if kind == "cube" and layer == "processing_functions":
+def test_direct_residual_entries_validate_before_reading_data(kind):
+    if kind == "cube":
         function = ImagerCubeSingleField.residual_update
     else:
-        path = (
+        function = importlib.import_module(
             "astroviper.processing_functions.imaging.imager_continuum_base"
-            if layer == "processing_functions"
-            else f"astroviper.{layer}.imaging.image_{kind}_single_field"
-        )
-        name = (
-            f"image_{kind}_single_field"
-            if kind == "cube"
-            else "residual_update_continuum_single_field"
-        )
-        function = getattr(importlib.import_module(path), name)
+        ).residual_update_continuum_single_field
     # Supply inert values for required data arguments: validation must run first.
     arguments = {
         n: None
@@ -74,6 +65,28 @@ def test_direct_residual_entries_validate_before_reading_data(layer, kind):
     if "cycle_control_params" in arguments:
         arguments["cycle_control_params"] = {}
     with pytest.raises(ValueError, match="frequency_coords"):
+        function(**arguments)
+
+
+@pytest.mark.parametrize("kind", ["cube", "continuum"])
+def test_node_tasks_check_their_workflow_settings_before_reading_data(kind):
+    """A node task checks its workflow and I/O settings before it reads data;
+    its imaging settings are checked by the entry it hands input_checked."""
+    function = getattr(
+        importlib.import_module(
+            f"astroviper.node_tasks.imaging.image_{kind}_single_field"
+        ),
+        f"image_{kind}_single_field"
+        if kind == "cube"
+        else "residual_update_continuum_single_field",
+    )
+    arguments = {
+        n: None
+        for n, p in inspect.signature(function).parameters.items()
+        if p.default is inspect.Parameter.empty
+    }
+    arguments["io_engine"] = "bogus"
+    with pytest.raises(ValueError, match="io_engine"):
         function(**arguments)
 
 

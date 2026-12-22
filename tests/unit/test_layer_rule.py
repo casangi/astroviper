@@ -7,6 +7,11 @@ one, in the order distributed_applications, node_tasks, processing_functions,
 utils, and no module outside parked/ imports from parked/. The other top-level
 packages, calibration, data, parked and _kernels, are not layers: the order
 does not apply to imports from or into them.
+
+The imagers are the entry to the stage packages of imaging (AGENTS.md, section
+8): node tasks and distributed applications import from them only the listed
+operations that are no stage of an imager, and the public API exports from
+them only the functions meant for direct calls, which keep their checks.
 """
 
 import ast
@@ -34,6 +39,60 @@ UPWARD_IMPORTS = [
         "astroviper.processing_functions.imaging.utils.frequency_mapping",
     ),
 ]
+
+
+#: The stage packages of the imaging stack, whose entry is an imager's method.
+STAGE_PACKAGES = tuple(
+    f"astroviper.processing_functions.imaging.{stage}"
+    for stage in (
+        "imaging_setup",
+        "residual_update",
+        "model_update",
+        "imaging_conclude",
+    )
+)
+
+#: Imports from a stage package by node tasks and distributed applications,
+#: each an operation that is no stage of an imager: (importing file, module
+#: imported from) -> the reason. The test fails when one is gone, so that this
+#: list stays exact.
+DIRECT_STAGE_IMPORTS = {
+    (
+        "distributed_applications/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting",
+    ): "the continuum's global imaging weights, formed by the application over all tasks",
+    (
+        "distributed_applications/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",
+    ): "the continuum's global imaging weights, formed by the application over all tasks",
+    (
+        "node_tasks/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights",
+    ): "the graph nodes of the continuum's global imaging weights",
+    (
+        "node_tasks/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.model_update.cycle_acceleration",
+    ): "the continuum's cycle acceleration, which its append node runs between model updates",
+    (
+        "distributed_applications/imaging/reports_generation/image_cube_single_field_report.py",
+        "astroviper.processing_functions.imaging.imaging_conclude.restore",
+    ): "the report's convolution of its figures with the clean beam",
+}
+
+#: The functions of the stage packages that the public API exports, meant for
+#: direct calls, which keep their configuration checks.
+EXPORTED_STAGE_FUNCTIONS = {
+    "correct_sky_by_primary_beam",
+    "model_update_mtmfs_single_field",
+    "restore_image",
+}
+
+
+def _in_stage_package(module):
+    return any(
+        module == package or module.startswith(f"{package}.")
+        for package in STAGE_PACKAGES
+    )
 
 
 def _import_statements():
@@ -101,3 +160,31 @@ def test_nothing_outside_parked_imports_from_it():
         if target == "parked" and file.split("/")[0] != "parked"
     ]
     assert not imports, "Imports from parked/:\n" + "\n".join(imports)
+
+
+def test_node_tasks_and_applications_reach_the_stages_through_the_imagers():
+    found = {
+        (file, module)
+        for file, _, module, _, _ in _import_statements()
+        if file.split("/")[0] in ("node_tasks", "distributed_applications")
+        and _in_stage_package(module)
+    }
+    new = sorted(found - set(DIRECT_STAGE_IMPORTS))
+    assert not new, "Imports from a stage package outside an imager:\n" + "\n".join(
+        f"{file} imports from {module}" for file, module in new
+    )
+    gone = sorted(set(DIRECT_STAGE_IMPORTS) - found)
+    assert not gone, f"No longer in the tree: {gone}"
+
+
+def test_the_public_api_exports_only_the_stage_functions_meant_for_direct_calls():
+    init = SOURCE / "processing_functions" / "imaging" / "__init__.py"
+    exported = {
+        alias.asname or alias.name
+        for node in ast.walk(ast.parse(init.read_bytes()))
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and _in_stage_package(node.module)
+        for alias in node.names
+    }
+    assert exported == EXPORTED_STAGE_FUNCTIONS

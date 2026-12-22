@@ -148,19 +148,60 @@ def test_every_channel_runs_the_cube_imager_setup_without_cycle_controls(
     assert reached == [None, None]
 
 
-def test_psf_node_checks_configuration_before_loading():
+def test_psf_node_checks_its_workflow_settings_before_loading():
     from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
         point_spread_function_cube_single_field,
     )
 
-    with pytest.raises(ValueError, match="image_size"):
+    with pytest.raises(ValueError, match="io_engine"):
         point_spread_function_cube_single_field(
-            {"image_size": [0, 16]},
+            {"image_size": [16, 16]},
             {"weighting": "natural"},
             None,
             None,
             "missing.ps.zarr",
+            io_engine="bogus",
         )
+
+
+@pytest.mark.parametrize("checked", [False, True])
+def test_the_first_channel_setup_checks_an_unchecked_call(monkeypatch, checked):
+    """The node leaves the imaging settings to the imager's setup, which checks
+    them on the first channel of an unchecked call."""
+    import importlib
+
+    graph_map = importlib.import_module("graphviper.graph_tools.map")
+    imaging_setup = importlib.import_module(
+        "astroviper.processing_functions.imaging.imaging_setup.imaging_setup"
+    )
+    from astroviper.node_tasks.imaging.point_spread_function_cube_single_field import (
+        point_spread_function_cube_single_field,
+    )
+
+    class SetupReached(Exception):
+        pass
+
+    def setup(*args, **kwargs):
+        raise SetupReached(kwargs["input_checked"])
+
+    monkeypatch.setattr(imaging_setup, "imaging_setup_single_field", setup)
+    node_task = graph_map.make_graph_node_task(point_spread_function_cube_single_field)
+    with pytest.raises(SetupReached) as reached:
+        node_task(
+            {
+                "image_params": IMAGE_PARAMS,
+                "imaging_weights_params": {"weighting": "natural"},
+                "task_coords": {
+                    "frequency": {"data": np.array([FREQUENCY]), "slice": slice(0, 1)}
+                },
+                "data_selection": {"ms_0": {"frequency": slice(0, 1)}},
+                "input_data_store": "unused.ps.zarr",
+                "processing_set_data_group_name": "base",
+                "input_data": _processing_set(),
+                "input_checked": checked,
+            }
+        )
+    assert reached.value.args == (checked,)
 
 
 def test_the_gridder_reaches_the_setup(monkeypatch):
