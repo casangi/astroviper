@@ -112,8 +112,9 @@ def _task_inputs(tmp_path, n_chan=3, data_selection=None, **overrides):
 
 
 class _FakeScience:
-    """Stand-in for the science function: records what it is handed and
-    returns a filled one-channel image, a timing row and an imaging dict."""
+    """Stand-in for the science function: records what it is handed, fills
+    the one-channel image in place and returns a timing row and an imaging
+    dict."""
 
     def __init__(self, cycles_per_channel):
         self.cycles_per_channel = cycles_per_channel
@@ -150,7 +151,7 @@ class _FakeScience:
         chan = len(self.calls) - 1
         # the science function returns the Stokes planes of the two parallel hands
         shape = (img_xds.sizes["time"], 1, 2, 4, 4)
-        img_xds = img_xds.assign_coords(polarization=["I", "Q"])
+        img_xds.coords["polarization"] = ["I", "Q"]
         img_xds["SKY_RESIDUAL"] = (
             ("time", "frequency", "polarization", "l", "m"),
             np.full(shape, float(chan), dtype=np.float32),
@@ -178,7 +179,7 @@ class _FakeScience:
             pol=0,
             chan=0,
         )
-        return img_xds, timing, imaging_dict
+        return timing, imaging_dict
 
 
 @pytest.fixture
@@ -299,10 +300,10 @@ def test_no_model_statistics_when_no_model_update_can_run(
         image_cube_single_field,
     )
 
-    def science_with_model(*args, **kwargs):
-        img_xds, timing, imaging_dict = fake_science(*args, **kwargs)
+    def science_with_model(ps_xdt, img_xds, *args, **kwargs):
+        timing, imaging_dict = fake_science(ps_xdt, img_xds, *args, **kwargs)
         img_xds["SKY_MODEL"] = xr.zeros_like(img_xds["SKY_RESIDUAL"])
-        return img_xds, timing, imaging_dict
+        return timing, imaging_dict
 
     monkeypatch.setattr(pf_imaging, "image_cube_single_field", science_with_model)
     result = image_cube_single_field(

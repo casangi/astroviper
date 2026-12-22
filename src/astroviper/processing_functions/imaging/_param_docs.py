@@ -81,7 +81,8 @@ _CONTINUUM_PRIMARY_BEAM_MODE_DOC = (
 
 _PRIMARY_BEAM_IMAGE_DATASET_DOC = (
     "Image dataset with ``time``, ``frequency``, ``polarization``, ``l`` and\n"
-    "``m`` coordinates. Modified in place."
+    "``m`` coordinates. Changed in place: ``PRIMARY_BEAM`` is added, unless\n"
+    "it already exists."
 )
 
 _PRIMARY_BEAM_DATA_GROUP_IN_DOC = (

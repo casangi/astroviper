@@ -61,14 +61,15 @@ def _image():
 def test_restore_requires_or_infers_consistent_continuum_mode():
     """Restoration infers one mode and rejects absent or contradictory metadata."""
     image = make_continuum_image()
-    assert restore_continuum_image(image)[0].attrs["data_groups"]["restored"]
+    restore_continuum_image(image)
+    assert image.attrs["data_groups"]["restored"]
 
     mvc_image = make_continuum_image(continuum_mode="mvc")
-    restored_mvc, _ = restore_continuum_image(
+    restore_continuum_image(
         mvc_image,
         restoration_output="both",
     )
-    assert "SKY_RESTORED_FLAT_SKY" in restored_mvc
+    assert "SKY_RESTORED_FLAT_SKY" in mvc_image
 
     image = make_continuum_image()
     image["SKY_RESIDUAL"].attrs.pop("continuum_mode")

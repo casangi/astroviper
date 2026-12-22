@@ -255,15 +255,15 @@ def test_attach_imaging_weights_uses_each_cached_dataset_variable_name():
         )
     }
 
-    actual = continuum_node._attach_imaging_weights_continuum(
+    continuum_node._attach_imaging_weights_continuum(
         loaded,
         cached,
         processing_set_data_group_name="base",
     )
 
-    np.testing.assert_array_equal(actual["ms"].RETAINED_WEIGHT, 2.0)
+    np.testing.assert_array_equal(loaded["ms"].RETAINED_WEIGHT, 2.0)
     assert (
-        actual["ms"].attrs["data_groups"]["base"]["weight_imaging"] == "RETAINED_WEIGHT"
+        loaded["ms"].attrs["data_groups"]["base"]["weight_imaging"] == "RETAINED_WEIGHT"
     )
 
 
@@ -461,10 +461,8 @@ def test_install_static_products_replaces_unused_frequency_coordinate(
         },
         coords={"frequency": chunk_frequency},
     )
-    result = continuum_node._install_static_continuum_products(
-        image, _static_products()
-    )
-    np.testing.assert_array_equal(result.frequency, [1.5e9])
+    continuum_node._install_static_continuum_products(image, _static_products())
+    np.testing.assert_array_equal(image.frequency, [1.5e9])
 
 
 def test_finalize_reference_primary_beam_preserves_reference_frequency():
@@ -479,20 +477,21 @@ def test_finalize_reference_primary_beam_preserves_reference_frequency():
         coords={"frequency": [1.0e9]},
     )
 
-    result = imager_continuum_single_field._finalize_reference_primary_beam(
+    imager_continuum_single_field._finalize_reference_primary_beam(
         image,
         reference_frequency=1.5e9,
     )
 
-    np.testing.assert_array_equal(result.PRIMARY_BEAM.frequency, [1.5e9])
-    assert result.PRIMARY_BEAM.attrs["effective_frequency_hz"] == 1.5e9
+    np.testing.assert_array_equal(image.PRIMARY_BEAM.frequency, [1.5e9])
+    assert image.PRIMARY_BEAM.attrs["effective_frequency_hz"] == 1.5e9
 
 
 def test_install_static_products_does_not_alias_the_cache():
     """Per-cycle polarization conversion must not mutate cached static arrays."""
     static = _static_products()
-    result = continuum_node._install_static_continuum_products(
-        xr.Dataset(),
+    result = xr.Dataset()
+    continuum_node._install_static_continuum_products(
+        result,
         static,
     )
 
@@ -521,7 +520,8 @@ def test_requested_static_sampling_grid_is_complete_and_independent(missing):
             continuum_node._install_static_continuum_products(image, static)
         assert not image.data_vars
     else:
-        result = continuum_node._install_static_continuum_products(xr.Dataset(), static)
+        result = xr.Dataset()
+        continuum_node._install_static_continuum_products(result, static)
         assert result.attrs["data_groups"]["residual"]["uv_sampling"] == "UV_SAMPLING"
         result.UV_SAMPLING.values[:] = 0
         np.testing.assert_array_equal(static.UV_SAMPLING, 1)
@@ -553,7 +553,6 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
             beam_fit_params_point_spread_function="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
             max_sidelobe_point_spread_function="MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
-        return img_xds, None
 
     monkeypatch.setattr(
         imager_continuum_base,
@@ -563,7 +562,7 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
     reduced = _global_mvc_contributions().assign_coords(polarization=["XX", "YY"])
     reduced.attrs["data_groups"] = {"residual": {}}
     reduced.attrs["input_validation"] = {"spectral_design": {"spectral_design_rank": 2}}
-    image, static, _ = continuum_node._prepare_continuum_image(
+    static, _ = continuum_node._prepare_continuum_image(
         reduced,
         {
             "imager": "continuum_mvc_single_field",
@@ -573,11 +572,11 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
     )
     cached = copy.deepcopy(static.attrs)
 
-    install_clean_mask(image, np.ones((2, 2), dtype=bool))
-    image.attrs["input_validation"]["spectral_design"]["spectral_design_rank"] = 1
-    image.attrs["input_validation"]["model_products"] = {}
+    install_clean_mask(reduced, np.ones((2, 2), dtype=bool))
+    reduced.attrs["input_validation"]["spectral_design"]["spectral_design_rank"] = 1
+    reduced.attrs["input_validation"]["model_products"] = {}
 
-    assert static.attrs["data_groups"] is not image.attrs["data_groups"]
+    assert static.attrs["data_groups"] is not reduced.attrs["data_groups"]
     assert static.attrs == cached
 
 
@@ -588,7 +587,7 @@ def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):
     observed_grid = _mfs_uv_grid(5.0)
 
     def fake_prepare(image, input_params, **kwargs):
-        return image, xr.Dataset(), None
+        return xr.Dataset(), None
 
     monkeypatch.setattr(continuum_node, "_prepare_continuum_image", fake_prepare)
     monkeypatch.setattr(
@@ -635,7 +634,7 @@ def test_minor_append_preserves_history_when_reduce_result_is_empty(monkeypatch)
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
 
     def fake_model_update(input_data, input_params, *, input_checked=False):
@@ -680,7 +679,7 @@ def auto_mask_call(monkeypatch):
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node,
@@ -861,7 +860,7 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
         processing_kwargs.update(kwargs)
-        return img_xds, pd.DataFrame({"imaging_weights_calculated": [0.0]})
+        return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update_continuum_single_field",
@@ -896,13 +895,13 @@ def test_residual_update_node_passes_the_gridding_kernel_on(
     """The map node hands gridding_kernel_params to the processing function."""
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     monkeypatch.setattr(
-        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: ps
+        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: None
     )
     received = {}
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
         received.update(kwargs)
-        return img_xds, pd.DataFrame({"imaging_weights_calculated": [0.0]})
+        return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update_continuum_single_field",
@@ -933,13 +932,13 @@ def test_residual_update_node_passes_the_gridder_on(monkeypatch, gridder):
     graph_map = importlib.import_module("graphviper.graph_tools.map")
     monkeypatch.setattr("xradio.image.make_empty_sky_image", _empty_weight_image)
     monkeypatch.setattr(
-        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: ps
+        continuum_node, "_load_continuum_weights_in_place", lambda ps, *a, **k: None
     )
     received = {}
 
     def fake_residual_update(ps_xdt, img_xds, *args, **kwargs):
         received.update(kwargs)
-        return img_xds, pd.DataFrame({"imaging_weights_calculated": [0.0]})
+        return pd.DataFrame({"imaging_weights_calculated": [0.0]})
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update_continuum_single_field",
@@ -1021,9 +1020,10 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         "reference_frequency": FREQUENCY,
     }
     keep = ["visibility", "uv_sampling"]
-    img_xds, _ = imager_continuum_base.residual_update_continuum_single_field(
+    img_xds = _empty_image(polarization)
+    imager_continuum_base.residual_update_continuum_single_field(
         _point_source_processing_set("base", polarization=polarization),
-        _empty_image(polarization),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         processing_set_data_group_name="base",
@@ -1033,7 +1033,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
     )
     names = ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION")
     made = {name: img_xds[name].values.copy() for name in names}
-    img_xds, _, _ = continuum_node._prepare_continuum_image(
+    continuum_node._prepare_continuum_image(
         img_xds,
         {
             "image_params": image_params,
@@ -1125,7 +1125,7 @@ def test_weight_degrid_node_extracts_only_registered_weight_arrays(monkeypatch):
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights."
         "degrid_imaging_weights_continuum",
-        lambda *args, **kwargs: {"ms": child},
+        lambda ps, *args, **kwargs: ps.update({"ms": child}),
     )
     params = _weight_node_params()
     params["global_weighting_xds"] = xr.Dataset()
@@ -1164,7 +1164,7 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights."
         "degrid_imaging_weights_continuum",
-        lambda *args, **kwargs: {"ms": child},
+        lambda ps, *args, **kwargs: ps.update({"ms": child}),
     )
     written = {}
     monkeypatch.setattr(
@@ -1987,9 +1987,8 @@ def test_continuum_transfer_preserves_arrays_metadata_and_nested_datasets(legacy
     payload = {"image": image, "cache": [{0: (nested, image)}]}
     payload["alias"] = payload
 
-    result = continuum_node.prepare_continuum_result_for_transfer(payload)
+    assert continuum_node.prepare_continuum_result_for_transfer(payload) is None
 
-    assert result is payload
     assert image.SKY_MODEL.data is array
     assert not getattr(image, "_cache", None)
     assert not getattr(nested, "_cache", None)
@@ -1997,7 +1996,7 @@ def test_continuum_transfer_preserves_arrays_metadata_and_nested_datasets(legacy
     assert image.attrs["data_groups"] == original.attrs["data_groups"]
     assert image.attrs["nested_dataset"] is nested
     xr.testing.assert_identical(nested, original.attrs["nested_dataset"])
-    restored = pickle.loads(pickle.dumps(result))
+    restored = pickle.loads(pickle.dumps(payload))
     xr.testing.assert_equal(restored["image"], original)
     assert restored["image"].attrs["data_groups"] == original.attrs["data_groups"]
     xr.testing.assert_identical(
@@ -2163,7 +2162,7 @@ def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
 
     def fake_restore(image, **kwargs):
         image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
-        return image, pd.DataFrame({"T_restore": [0.0]})
+        return pd.DataFrame({"T_restore": [0.0]})
 
     record_imager_method(
         monkeypatch,
@@ -2195,7 +2194,7 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
 
     def fake_restore(image, **kwargs):
         image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
-        return image, pd.DataFrame({"T_restore": [0.0]})
+        return pd.DataFrame({"T_restore": [0.0]})
 
     record_imager_method(
         monkeypatch,
@@ -2283,7 +2282,7 @@ def _run_accelerated_append(
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node, "model_update_continuum_single_field", fake_model_update
@@ -2310,7 +2309,7 @@ def test_default_append_does_not_enter_cycle_acceleration(monkeypatch, params):
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node,
@@ -2644,7 +2643,7 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     monkeypatch.setattr(
         continuum_node,
@@ -2757,7 +2756,7 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
-        lambda image, input_params, **kwargs: (image, xr.Dataset(), None),
+        lambda image, input_params, **kwargs: (xr.Dataset(), None),
     )
     controls = {
         "max_iter": 100,
@@ -3028,7 +3027,6 @@ def test_weight_degrid_node_uses_loader_boundaries_without_stamping_image(monkey
         assert "frequency_boundaries" not in image.frequency.attrs
         np.testing.assert_array_equal(ps["ms"].frequency.values, observed)
         calls.append("degrid")
-        return ps
 
     monkeypatch.setattr("astroviper.utils.node_task_io.load_processing_set", load)
     monkeypatch.setattr(

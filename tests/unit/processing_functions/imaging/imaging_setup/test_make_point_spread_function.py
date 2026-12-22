@@ -69,7 +69,7 @@ def psf_result():
         do_sky_coords=False,
     )
     img_xds.attrs["type"] = "image_dataset"
-    img_xds = img_xds.xr_img.add_data_group(
+    img_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
@@ -95,7 +95,7 @@ def psf_result():
         "fft_padding": 1.2,
         "cpp_gridder": True,
     }
-    img_xds, return_df = make_point_spread_function_single_field(
+    return_df = make_point_spread_function_single_field(
         ps_xdt,
         img_xds,
         image_params,

@@ -43,6 +43,9 @@ def point_spread_function_gaussian_fit(
     ----------
     img_xds : xarray.Dataset
         The input data cube.
+        Changed in place: the beam-fit parameters and the maximum sidelobe are
+        added (named according to ``image_data_group_out_modified``), with the
+        ``beam_params_label`` coordinate.
     image_data_group_in_name : str
         The name of the image data group to fit. Default is 'image'.
     image_data_group_out_name : str
@@ -86,19 +89,7 @@ def point_spread_function_gaussian_fit(
 
     Returns
     -------
-    xds : xarray.Dataset
-        The input image with two data variables added (named according to
-        ``image_data_group_out_modified``):
-
-        - ``BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION`` with dims
-          ``(time, frequency, polarization, beam_params)`` holding the fitted
-          ``[major, minor, pa]`` for each slice.
-        - ``MAX_SIDELOBE_POINT_SPREAD_FUNCTION`` with dims
-          ``(time, frequency, polarization)`` holding the maximum sidelobe
-          magnitude after subtracting the fitted main beam for each slice.
-
-        The l and m coordinates of the input data are assumed to be in radians.
-        The units of beam size (major and minor) and position angle are in radians.
+    None
 
     Notes:
     -----
@@ -215,9 +206,7 @@ def point_spread_function_gaussian_fit(
     # ellipse_params[..., :2] = np.deg2rad(ellipse_params[..., :2] / 3600.0)
     # ellipse_params[..., 2] = np.deg2rad(ellipse_params[..., 2])
 
-    img_xds = img_xds.assign_coords(
-        beam_params_label=["major", "minor", "pa"],
-    )
+    img_xds.coords["beam_params_label"] = ["major", "minor", "pa"]
 
     img_xds[image_data_group_out["beam_fit_params_point_spread_function"]] = (
         xr.DataArray(
@@ -239,8 +228,6 @@ def point_spread_function_gaussian_fit(
         image_data_group_out,
         description="Added UV sampling grid to img_xds with add_uv_sampling_grid_single_field.",
     )
-
-    return img_xds
 
 
 def _max_sidelobe_after_gaussian_subtraction(

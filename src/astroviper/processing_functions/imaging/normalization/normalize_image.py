@@ -72,6 +72,11 @@ def ifft_norm_img_xds(
     ----------
     img_xds : xarray.Dataset
         Dataset containing gridded UV arrays and their normalisation scalars.
+        Changed in place: the sky, PSF and primary-beam arrays are added as
+        new data variables with dimensions ``(time, plane, polarization, l,
+        m)``, preserving the input plane dimension. They are real, except the
+        sky in a four-correlation basis (``XX, XY, YX, YY`` or ``RR, RL, LR,
+        LL``), which is complex until it is transformed to Stokes.
         Grid arrays must have dimensions
         ``(time, plane, polarization, u, v)``, where the plane dimension can
         be ``frequency`` or a continuum Taylor axis. Normalisation scalars
@@ -144,13 +149,7 @@ def ifft_norm_img_xds(
 
     Returns
     -------
-    xarray.Dataset
-        The input ``img_xds``, modified in place. Sky / PSF / primary-beam
-        arrays are added as new data variables with dimensions
-        ``(time, plane, polarization, l, m)``, preserving the input plane
-        dimension. They are real, except the
-        sky in a four-correlation basis (``XX, XY, YX, YY`` or
-        ``RR, RL, LR, LL``), which is complex until it is transformed to Stokes.
+    None
 
     Raises
     ------
@@ -362,8 +361,6 @@ def ifft_norm_img_xds(
             description="Transformed from aperture uv plane to sky lm plane.",
         )
 
-    return img_xds
-
 
 # @profile(precision=1)
 def fft_norm_img_xds(
@@ -411,8 +408,9 @@ def fft_norm_img_xds(
     ----------
     img_xds : xarray.Dataset
         Image dataset containing the sky model with dimensions
-        ``(time, frequency, polarization, l, m)``; the model UV grid is added
-        with dimensions ``(time, frequency, polarization, u, v)``.
+        ``(time, frequency, polarization, l, m)``. Changed in place: the model
+        UV grid is added with dimensions ``(time, frequency, polarization, u,
+        v)``.
     image_params : dict
         Imaging parameters. Must contain ``fft_padding``.
     image_data_group_in_name : str, optional
@@ -451,7 +449,7 @@ def fft_norm_img_xds(
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     _require_gridding_kernel(gcf_xds, "fft_norm_img_xds")
-    return _fft_norm_image_planes(
+    _fft_norm_image_planes(
         img_xds,
         image_params,
         plane_dim="frequency",
@@ -539,7 +537,8 @@ def fft_norm_continuum_img_xds(
     Parameters
     ----------
     img_xds : xarray.Dataset
-        Continuum image dataset containing the Taylor-term sky model.
+        Continuum image dataset containing the Taylor-term sky model. Changed
+        in place: the Taylor-term visibility grid is added.
     image_params : dict
         Imaging parameters. Must contain ``image_size`` and ``fft_padding``.
     image_data_group_in_name : str, optional
@@ -574,8 +573,7 @@ def fft_norm_continuum_img_xds(
 
     Returns
     -------
-    xarray.Dataset
-        Dataset containing the Taylor-term visibility grid.
+    None
 
     Raises
     ------
@@ -583,7 +581,7 @@ def fft_norm_continuum_img_xds(
         If ``gcf_xds`` is not given (before ``img_xds`` is changed).
     """
     _require_gridding_kernel(gcf_xds, "fft_norm_continuum_img_xds")
-    return _fft_norm_image_planes(
+    _fft_norm_image_planes(
         img_xds,
         image_params,
         plane_dim="taylor_term",
@@ -623,7 +621,7 @@ def _fft_norm_image_planes(
 
     Output buffers are reused only when dimensions, shape and dtype match.
     Each output plane doubles as its padded FFT workspace; input sky planes
-    remain unchanged until optionally removed from the returned dataset. The
+    remain unchanged until optionally removed from the dataset. The
     image is divided by the correction function of ``gcf_xds`` before
     the transform.
 
@@ -833,5 +831,3 @@ def _fft_norm_image_planes(
                 else "Transformed from lm plane to aperture uv plane."
             ),
         )
-
-    return img_xds

@@ -457,12 +457,11 @@ def test_uv_to_image_is_ifft_norm_img_xds(kernel_name, n_pol, complex_dtype):
         "fft_backend": "scipy",
         "complex_dtype": complex_dtype,
     }
-    result = GridderAntiAlias.uv_to_image(image, gcf_xds=gcf_xds, **arguments)
-    expected = ifft_norm_img_xds(expected, gcf_xds=gcf_xds, **arguments)
-    assert result is image
-    assert {"SKY_DIRTY", "PSF_DIRTY", "UV_SAMPLING"} <= set(result)
-    assert "VISIBILITY" not in result
-    _assert_same_dataset(result, expected)
+    assert GridderAntiAlias.uv_to_image(image, gcf_xds=gcf_xds, **arguments) is None
+    ifft_norm_img_xds(expected, gcf_xds=gcf_xds, **arguments)
+    assert {"SKY_DIRTY", "PSF_DIRTY", "UV_SAMPLING"} <= set(image)
+    assert "VISIBILITY" not in image
+    _assert_same_dataset(image, expected)
 
 
 IMAGE_TO_UV_CASES = {
@@ -501,7 +500,7 @@ def test_image_to_uv_is_the_forward_transform_of_main(case, kernel_name, complex
         "data_variables_to_process": None,
         "complex_dtype": complex_dtype,
     }
-    result = GridderAntiAlias.image_to_uv(
+    returned = GridderAntiAlias.image_to_uv(
         image,
         gcf_xds=gcf_xds,
         plane_dim=plane_dim,
@@ -510,10 +509,10 @@ def test_image_to_uv_is_the_forward_transform_of_main(case, kernel_name, complex
     )
     if function is fft_norm_img_xds:
         arguments["new_polarization_basis"] = new_polarization_basis
-    expected = function(expected, gcf_xds=gcf_xds, **arguments)
-    assert result is image
-    assert "VISIBILITY_MODEL_UV" in result
-    _assert_same_dataset(result, expected)
+    function(expected, gcf_xds=gcf_xds, **arguments)
+    assert returned is None
+    assert "VISIBILITY_MODEL_UV" in image
+    _assert_same_dataset(image, expected)
 
 
 @pytest.mark.parametrize(

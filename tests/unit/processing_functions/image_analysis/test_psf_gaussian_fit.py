@@ -63,21 +63,25 @@ def create_test_xds(shape=(1, 1, 1, 51, 51), rm_coord=None):
 def test_psf_gaussian_fit_output_structure():
     """test fit_psf_gaussian fit gives expected output structure and values"""
     test_dataset = create_test_xds()
-    result = psf_gaussian_fit(test_dataset)
-    print(result)
+    psf_gaussian_fit(test_dataset)
+    print(test_dataset)
     # sigma = 0.2 -> fwhm = 2* sigma*sqrt(2*ln(2)) = 0.2*2.35482
     truth_values = [0.47096, 0.47096, 0.0]
-    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in result
+    assert "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION" in test_dataset
     # The fit writes the parameters along a ``beam_params`` dimension and adds a
     # ``beam_params_label`` coordinate ("major", "minor", "pa") to the dataset.
-    assert "beam_params" in result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].dims
-    assert result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].sizes["beam_params"] == 3
-    params = result["beam_params_label"]
+    assert "beam_params" in test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].dims
+    assert (
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].sizes["beam_params"] == 3
+    )
+    params = test_dataset["beam_params_label"]
     assert params.shape[-1] == 3
     # Check that the fitted widths (major, minor) are positive
-    assert np.all(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0)
+    assert np.all(
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0
+    )
     assert np.allclose(
-        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
         truth_values,
         rtol=1e-3,
         atol=5,
@@ -89,12 +93,14 @@ def test_psf_gaussian_fit_custom_window():
     test_dataset = create_test_xds(shape=(1, 1, 1, 15, 15))
     truth_values = [0.47096, 0.47096, 0.0]
     # result = psf_gaussian_fit(test_dataset, npix_window=[7, 7], sampling=[7, 7])
-    result = psf_gaussian_fit(test_dataset, npix_window=[15, 15], sampling=[9, 9])
-    params = result["beam_params_label"]
+    psf_gaussian_fit(test_dataset, npix_window=[15, 15], sampling=[9, 9])
+    params = test_dataset["beam_params_label"]
     assert params.shape == (3,)
-    assert np.all(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0)
+    assert np.all(
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[..., :-1] > 0
+    )
     assert np.allclose(
-        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
+        test_dataset["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
         truth_values,
         rtol=1e-3,
         atol=5,
@@ -103,7 +109,8 @@ def test_psf_gaussian_fit_custom_window():
 
 def test_psf_gaussian_fit_returns_exact_fwhm():
     """The fitted axes are 2 sqrt(2 ln 2) sigma; 2.355 sigma is 7.6e-5 larger."""
-    result = psf_gaussian_fit(create_test_xds())
+    result = create_test_xds()
+    psf_gaussian_fit(result)
     np.testing.assert_allclose(
         result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, 0, 0, :2],
         0.2 * 2.0 * np.sqrt(2.0 * np.log(2.0)),
@@ -196,19 +203,19 @@ def test_all_nan_input():
     """test all NaN input data"""
     ds = create_test_xds()
     ds["POINT_SPREAD_FUNCTION"].data[:] = np.nan
-    result = psf_gaussian_fit(ds)
-    assert np.all(np.isnan(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values))
+    psf_gaussian_fit(ds)
+    assert np.all(np.isnan(ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values))
 
 
 def test_all_zero_input():
     """test all zero input data"""
     ds = create_test_xds()
     ds["POINT_SPREAD_FUNCTION"].data[:] = 0
-    result = psf_gaussian_fit(ds)
+    psf_gaussian_fit(ds)
     # Depending on implementation, may be all zeros or NaNs
     assert np.all(
-        (result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data == 0)
-        | np.isnan(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data)
+        (ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data == 0)
+        | np.isnan(ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data)
     )
 
 
@@ -229,10 +236,10 @@ def test_no_m_coordinate():
 def test_oversampling():
     """test oversampling case"""
     ds = create_test_xds(shape=(1, 1, 1, 100, 100))
-    result = psf_gaussian_fit(ds, npix_window=[41, 41], sampling=[51, 51])
+    psf_gaussian_fit(ds, npix_window=[41, 41], sampling=[51, 51])
     truth_values = [0.47096, 0.47096, 0.0]
     assert np.allclose(
-        result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
+        ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, :],
         truth_values,
         rtol=1e-3,
         atol=5,
@@ -289,9 +296,9 @@ def test_psf_gaussian_fit_orientation():
         plt.tight_layout()
         # plt.show(block=True)
         plt.show(block=False)
-        result = psf_gaussian_fit(ds, npix_window=(21, 21), sampling=(55, 55))
+        psf_gaussian_fit(ds, npix_window=(21, 21), sampling=(55, 55))
         measured_angle = -np.rad2deg(
-            float(result["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, 2])
+            float(ds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].data[0, 0, 0, 2])
         )
         # Allow for 180-degree ambiguity and some tolerance
         measured_angle -= 90
@@ -894,8 +901,8 @@ def test_rotated_beam_preserves_angular_geometry(pa, cell, sampling):
         {"point_spread_function": "POINT_SPREAD_FUNCTION"},
         description="Known angular Gaussian for beam geometry regression.",
     )
-    result = psf_gaussian_fit(ds, sampling=sampling)
-    beam = result.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.ravel()
+    psf_gaussian_fit(ds, sampling=sampling)
+    beam = ds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values.ravel()
     np.testing.assert_allclose(beam[:2] / scale, [major, minor], rtol=5e-3)
     angle_error = (beam[2] - pa + np.pi / 2) % np.pi - np.pi / 2
     assert abs(angle_error) < 5e-3
@@ -914,5 +921,6 @@ def test_failed_optimizer_preserves_nan_beam(monkeypatch, success, parameters):
             success=success, x=np.array(parameters)
         ),
     )
-    result = psf_gaussian_fit(create_test_xds())
+    result = create_test_xds()
+    psf_gaussian_fit(result)
     assert np.all(np.isnan(result.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION))

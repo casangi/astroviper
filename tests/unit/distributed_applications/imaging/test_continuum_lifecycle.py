@@ -43,7 +43,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     def prepare(data, params, **kwargs):
         calls.append("prepare")
         assert kwargs["initialize_static_products"] is False
-        return data, xr.Dataset(), None
+        return xr.Dataset(), None
 
     monkeypatch.setattr(node, "_prepare_continuum_image", prepare)
     record_imager_method(
@@ -67,8 +67,9 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     xr.testing.assert_identical(result["image"].SKY_MODEL, model.SKY_MODEL)
     assert not np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
     if restore:
-        expected, _ = processing.restore_continuum_image(
-            make_continuum_image(),
+        expected = make_continuum_image()
+        processing.restore_continuum_image(
+            expected,
             restoration_output=restoration_output,
         )
         expected_name = (

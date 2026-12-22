@@ -75,7 +75,7 @@ class _ContinuumImager(ImagerContinuum):
 def test_the_stages_run_through_the_imager_in_order(monkeypatch):
     monkeypatch.setitem(IMAGERS, "recording", _RecordingImager)
     CALLS.clear()
-    _, timing_df, _ = imaging_cycle(
+    timing_df, _ = imaging_cycle(
         "recording",
         _processing_set(),
         _empty_image(IMAGE_PARAMS["image_size"][0]),

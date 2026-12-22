@@ -20,12 +20,12 @@ from tests.utils.continuum_images import make_continuum_image
 def test_selector_alone_controls_restored_products(mode, output):
     image = make_continuum_image(continuum_mode=mode)
     residual = image.SKY_RESIDUAL.copy(deep=True)
-    restored, _ = restore_continuum_image(image, restoration_output=output)
-    assert ("SKY_RESTORED_FLAT_NOISE" in restored) is (output in {"apparent", "both"})
-    assert ("SKY_RESTORED_FLAT_SKY" in restored) is (
+    restore_continuum_image(image, restoration_output=output)
+    assert ("SKY_RESTORED_FLAT_NOISE" in image) is (output in {"apparent", "both"})
+    assert ("SKY_RESTORED_FLAT_SKY" in image) is (
         output in {"primary_beam_corrected", "both"}
     )
-    np.testing.assert_array_equal(restored.SKY_RESIDUAL, residual)
+    np.testing.assert_array_equal(image.SKY_RESIDUAL, residual)
 
 
 def test_continuum_interfaces_expose_only_the_output_selector():

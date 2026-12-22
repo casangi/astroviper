@@ -272,7 +272,7 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
         "numpy",
         np.complex128,
     )
-    assert returned is img_xds
+    assert returned is None
     assert {"SKY_RESIDUAL", "POINT_SPREAD_FUNCTION"} <= set(img_xds.data_vars)
 
     model_xds = _tiny_image()
@@ -297,7 +297,7 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
         np.complex128,
         None,
     )
-    assert returned is model_xds
+    assert returned is None
     model = model_xds[model_xds.attrs["data_groups"]["model_uv"][gridder.degrid_role]]
     returned = gridder.degrid(
         ms_xds,
@@ -651,10 +651,21 @@ def _passes_on(module, name):
     return build
 
 
+def _changes_in_place(module, name):
+    """A method that changes its image in place through the one stage function
+    it calls, and returns nothing."""
+
+    def build(stages):
+        stages.replace(module, name, None)
+        return Case(_is(None), {}, {})
+
+    return build
+
+
 def _cube_imaging_setup(stages):
-    setup = (xr.Dataset(), pd.DataFrame({"T_setup": [0.0]}))
+    setup_df = pd.DataFrame({"T_setup": [0.0]})
     subtraction_psf = _Token("subtraction PSF")
-    stages.replace(SETUP, "imaging_setup_single_field", setup)
+    stages.replace(SETUP, "imaging_setup_single_field", setup_df)
     stages.replace(
         PSF,
         "make_subtraction_point_spread_function_single_field",
@@ -662,8 +673,8 @@ def _cube_imaging_setup(stages):
     )
 
     def check(result):
-        img_xds, timing_df, setup_deconvolve_params = _tuple(result, 3)
-        assert img_xds is setup[0] and timing_df is setup[1]
+        timing_df, setup_deconvolve_params = _tuple(result, 2)
+        assert timing_df is setup_df
         assert list(timing_df) == ["T_setup", "T_subtraction_psf"]
         assert setup_deconvolve_params == {"subtraction_psf_cube": subtraction_psf}
 
@@ -685,33 +696,27 @@ def _cube_residual_update(stages):
             },
         },
     )
-    predicted = xr.Dataset()
     model = _taylor_plane().rename("SKY_MODEL")
     grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
     gridder = SimpleNamespace(
         gcf_terms=("anti_alias",),
-        uv_to_image=stages.recorder(Gridder.uv_to_image, lambda img_xds: img_xds),
+        uv_to_image=stages.recorder(Gridder.uv_to_image, None),
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
     stages.replace(KERNEL, "make_gridding_kernel", _Token("gcf_xds"))
     stages.replace(
         VISIBILITY_MODEL,
         "predict_model_visibilities_single_field",
-        (predicted, model, 0.1, 0.2, 0.3),
+        (model, 0.1, 0.2, 0.3),
     )
     stages.replace(RESIDUAL_VISIBILITIES, "calculate_residual_visibilities", None)
-    stages.replace(
-        UNDECONVOLVED, "make_undeconvolved_image_single_field", (predicted, grid_df)
-    )
-    stages.replace(
-        POLARIZATION, "transform_polarization_basis", lambda img_xds: img_xds
-    )
+    stages.replace(UNDECONVOLVED, "make_undeconvolved_image_single_field", grid_df)
+    stages.replace(POLARIZATION, "transform_polarization_basis", None)
 
-    def check(result):
-        returned, timing_df = _tuple(result, 2)
+    def check(timing_df):
+        assert isinstance(timing_df, pd.DataFrame)
         assert "SKY_RESIDUAL" not in img_xds
-        assert returned is predicted
-        assert returned.SKY_MODEL.identical(model)
+        assert img_xds.SKY_MODEL.identical(model)
         assert list(timing_df) == [
             "T_gcf",
             "T_degrid",
@@ -731,35 +736,33 @@ def _cube_residual_update(stages):
 
 def _cube_combine(stages):
     img_xds = xr.Dataset()
-    return Case(_is(img_xds), {"img_xds": img_xds}, {})
+
+    def check(result):
+        assert result is None
+        assert img_xds.identical(xr.Dataset())
+
+    return Case(check, {"img_xds": img_xds}, {})
 
 
 def _cube_imaging_conclude(stages):
-    restored = (xr.Dataset(), pd.DataFrame())
-    stages.replace(RESTORE, "restore_image", restored)
-
-    def check(result):
-        img_xds, timing_df = _tuple(result, 2)
-        assert img_xds is restored[0] and timing_df is restored[1]
-
+    restore_df = pd.DataFrame()
+    stages.replace(RESTORE, "restore_image", restore_df)
     overrides = {
         "cycle_control_params": {"primary_beam_limit": 0.3},
         "image_data_variables_keep": ["sky_model"],
     }
-    return Case(check, overrides, {})
+    return Case(_is(restore_df), overrides, {})
 
 
 def _continuum_setup(stages):
     """The preparation both continuum setups start with; their image_params."""
-    stages.replace(SETUP, "prepare_continuum_setup", (xr.Dataset(), 0.5, True))
+    stages.replace(SETUP, "prepare_continuum_setup", (0.5, True))
     stages.replace(SETUP, "continuum_setup_timing", lambda *args: args)
     return {"n_taylor_terms": 2, "reference_frequency": 1.4e9}
 
 
-def _continuum_setup_check(beam, psf_df):
-    def check(result):
-        img_xds, timing = _tuple(result, 2)
-        assert img_xds is beam
+def _continuum_setup_check(psf_df):
+    def check(timing):
         T_weights, T_psf, T_primary_beam, n_terms, frequency, calculated, df = timing
         assert (T_weights, n_terms, frequency, calculated) == (0.5, 2, 1.4e9, True)
         assert df is psf_df
@@ -770,13 +773,12 @@ def _continuum_setup_check(beam, psf_df):
 
 def _mfs_imaging_setup(stages):
     image_params = _continuum_setup(stages)
-    psf = (xr.Dataset(), pd.DataFrame({"T_psf": [0.0]}))
-    beam = xr.Dataset()
-    stages.replace(PSF, "make_point_spread_function_continuum_single_field", psf)
+    psf_df = pd.DataFrame({"T_psf": [0.0]})
+    stages.replace(PSF, "make_point_spread_function_continuum_single_field", psf_df)
     stages.replace(MFS, "mfs_channel_imaging_weight_sums", _Token("weight sums"))
-    stages.replace(SETUP, "convert_primary_beam_to_reference_frequency", beam)
+    stages.replace(SETUP, "convert_primary_beam_to_reference_frequency", None)
     overrides = {"make_primary_beam_taylor": True, "image_params": image_params}
-    return Case(_continuum_setup_check(beam, psf[1]), overrides, {})
+    return Case(_continuum_setup_check(psf_df), overrides, {})
 
 
 def _continuum_residual_update(stages):
@@ -788,11 +790,10 @@ def _continuum_residual_update(stages):
     )
 
 
-def _continuum_residual_update_check(grid, final):
-    def check(result):
-        img_xds, timing = _tuple(result, 2)
-        T_gcf, T_degrid, T_residual_vis, T_grid, n_terms, _, _, grid_df = timing
-        assert img_xds is final and grid_df is grid[1]
+def _continuum_residual_update_check(grid_df):
+    def check(timing):
+        T_gcf, T_degrid, T_residual_vis, T_grid, n_terms, _, _, df = timing
+        assert df is grid_df
         assert (T_gcf, T_residual_vis, n_terms) == (0.25, 0.5, 2)
         assert isinstance(T_degrid, float) and isinstance(T_grid, float)
 
@@ -801,26 +802,23 @@ def _continuum_residual_update_check(grid, final):
 
 def _mfs_residual_update(stages):
     _continuum_residual_update(stages)
-    grid = (xr.Dataset(), pd.DataFrame())
+    grid_df = pd.DataFrame()
     stages.replace(
         VISIBILITY_MODEL, "make_visibility_model_continuum_single_field", None
     )
     stages.replace(RESIDUAL_VISIBILITIES, "residual_visibilities_to_grid", ("ps", 0.5))
     stages.replace(
-        UNDECONVOLVED, "make_undeconvolved_image_continuum_single_field", grid
+        UNDECONVOLVED, "make_undeconvolved_image_continuum_single_field", grid_df
     )
-    check = _continuum_residual_update_check(grid, grid[0])
+    check = _continuum_residual_update_check(grid_df)
     return Case(check, {"img_xds": xr.Dataset()}, {})
 
 
 def _mfs_prepare_combine(stages):
-    img_xds = xr.Dataset()
+    def check(T_local_ifft):
+        assert T_local_ifft == 0.0
 
-    def check(result):
-        returned, T_local_ifft = _tuple(result, 2)
-        assert returned is img_xds and T_local_ifft == 0.0
-
-    return Case(check, {"img_xds": img_xds}, {})
+    return Case(check, {"img_xds": xr.Dataset()}, {})
 
 
 def _additive_variables(stages):
@@ -835,7 +833,7 @@ def _mfs_combine(stages):
     img_xds = xr.Dataset({"SKY_RESIDUAL": (TAYLOR_DIMS, np.zeros((1, 2, 1, 2, 2)))})
     gridder = SimpleNamespace(
         gcf_terms=("anti_alias",),
-        uv_to_image=stages.recorder(Gridder.uv_to_image, lambda img_xds: img_xds),
+        uv_to_image=stages.recorder(Gridder.uv_to_image, None),
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
     stages.replace(KERNEL, "make_gridding_kernel", _Token("gcf_xds"))
@@ -857,16 +855,14 @@ def _mfs_combine(stages):
         "residual_output_name": "SKY_RESIDUAL",
         "initialize_static_products": True,
     }
-    return Case(_is(img_xds), overrides, {"config": tuple(config)})
+    return Case(_is(None), overrides, {"config": tuple(config)})
 
 
 def _mfs_static_products(stages):
-    beam = xr.Dataset()
-    stages.replace(MFS, "_finalize_reference_primary_beam", beam)
+    stages.replace(MFS, "_finalize_reference_primary_beam", None)
 
     def check(result):
-        img_xds, image_names, names = _tuple(result, 3)
-        assert img_xds is beam
+        image_names, names = _tuple(result, 2)
         assert (
             image_names == names == ("SKY", "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
         )
@@ -931,12 +927,7 @@ def _continuum_imaging_conclude(stages, module, correction):
     stages.replace(RESTORE, "prepare_continuum_restoration", prepared)
     stages.replace(module, correction, ({}, {}, None, None))
     stages.replace(RESTORE, "write_continuum_restoration", timing_df)
-
-    def check(result):
-        restored, timing = _tuple(result, 2)
-        assert restored is img_xds and timing is timing_df
-
-    return Case(check, {"img_xds": img_xds, "restoration_output": "both"}, {})
+    return Case(_is(timing_df), {"img_xds": img_xds, "restoration_output": "both"}, {})
 
 
 def _mfs_imaging_conclude(stages):
@@ -947,8 +938,8 @@ def _mfs_imaging_conclude(stages):
 
 def _mvc_imaging_setup(stages):
     image_params = _continuum_setup(stages)
-    psf = (xr.Dataset(), pd.DataFrame({"T_psf": [0.0]}))
-    beam = xr.Dataset(
+    psf_df = pd.DataFrame({"T_psf": [0.0]})
+    img_xds = xr.Dataset(
         {"BEAM": xr.DataArray(np.ones(1))},
         attrs={
             "data_groups": {
@@ -956,34 +947,35 @@ def _mvc_imaging_setup(stages):
             }
         },
     )
-    stages.replace(MVC, "make_point_spread_function_mvc_single_field", psf)
+    stages.replace(MVC, "make_point_spread_function_mvc_single_field", psf_df)
     stages.replace(
         CONTINUUM_PRIMARY_BEAM,
         "make_continuum_primary_beam_single_field",
-        (beam, pd.DataFrame({"T_primary_beam": [0.25]})),
+        pd.DataFrame({"T_primary_beam": [0.25]}),
     )
 
-    setup_check = _continuum_setup_check(beam, psf[1])
+    setup_check = _continuum_setup_check(psf_df)
 
-    def check(result):
-        setup_check(result)
-        assert result[1][2] == 0.25
+    def check(timing):
+        setup_check(timing)
+        assert timing[2] == 0.25
+        assert img_xds.BEAM.attrs["continuum_mode"] == "mvc"
 
     keys = ("list_dish_diameters", "list_blockage_diameters")
     image_params.update({key: _Token(key) for key in keys})
-    return Case(check, {"image_params": image_params}, {"image_params": keys})
+    overrides = {"img_xds": img_xds, "image_params": image_params}
+    return Case(check, overrides, {"image_params": keys})
 
 
 def _mvc_residual_update(stages):
     _continuum_residual_update(stages)
-    grid = (xr.Dataset(), pd.DataFrame())
-    residual = xr.Dataset()
+    grid_df = pd.DataFrame()
     stages.replace(MVC, "prepare_model_uv_mvc_single_field", _Token("model uv"))
     stages.replace(VISIBILITY_MODEL, "make_visibility_model_single_field", None)
     stages.replace(RESIDUAL_VISIBILITIES, "residual_visibilities_to_grid", ("ps", 0.5))
-    stages.replace(MVC, "make_undeconvolved_image_mvc_single_field", grid)
-    stages.replace(RESIDUAL_GRID, "form_residual_grid_from_cache", residual)
-    check = _continuum_residual_update_check(grid, residual)
+    stages.replace(MVC, "make_undeconvolved_image_mvc_single_field", grid_df)
+    stages.replace(RESIDUAL_GRID, "form_residual_grid_from_cache", None)
+    check = _continuum_residual_update_check(grid_df)
     overrides = {
         "img_xds": xr.Dataset(coords={"frequency": FREQUENCIES}),
         "image_params": {"fft_padding": 1.3},
@@ -1003,9 +995,7 @@ def _mvc_prepare_combine(stages):
         },
         attrs={"data_groups": {"residual": {"primary_beam": "PRIMARY_BEAM"}}},
     )
-    gridder = SimpleNamespace(
-        uv_to_image=stages.recorder(Gridder.uv_to_image, lambda img_xds: img_xds)
-    )
+    gridder = SimpleNamespace(uv_to_image=stages.recorder(Gridder.uv_to_image, None))
     stages.monkeypatch.setattr(
         importlib.import_module(ANTI_ALIAS), "GridderAntiAlias", gridder
     )
@@ -1013,10 +1003,8 @@ def _mvc_prepare_combine(stages):
     contributions = xr.Dataset({"MVC_SUM": xr.DataArray(np.zeros(1), dims="x")})
     stages.replace(MVC, "make_mvc_taylor_normal_equation_contributions", contributions)
 
-    def check(result):
-        returned, T_local_ifft = _tuple(result, 2)
-        assert returned is img_xds and "MVC_SUM" in returned
-        assert isinstance(T_local_ifft, float)
+    def check(T_local_ifft):
+        assert isinstance(T_local_ifft, float) and "MVC_SUM" in img_xds
 
     keys = ("n_taylor_terms", "reference_frequency")
     image_params = {"fft_padding": 1.3, **{key: _Token(key) for key in keys}}
@@ -1037,8 +1025,8 @@ def _mvc_combine(stages):
     )
 
     def check(result):
-        assert isinstance(result, xr.Dataset)
-        assert set(result.data_vars) == {
+        assert result is None
+        assert set(img_xds.data_vars) == {
             "SKY_RESIDUAL",
             "POINT_SPREAD_FUNCTION",
             "PRIMARY_BEAM",
@@ -1061,8 +1049,8 @@ def _mvc_static_products(stages):
     names = ("SKY",)
 
     def check(result):
-        returned, image_names, static_names = _tuple(result, 3)
-        assert returned is img_xds and image_names is names and static_names is names
+        image_names, static_names = _tuple(result, 2)
+        assert image_names is names and static_names is names
 
     overrides = {"img_xds": img_xds, "static_image_variable_names": names}
     return Case(check, overrides, {})
@@ -1131,7 +1119,7 @@ for _name in ("continuum_single_field", "continuum_mvc_single_field"):
             (_name, "accumulate_model"): _passes_on(
                 CONTINUUM_BASE, "accumulate_continuum_model"
             ),
-            (_name, "install_model"): _passes_on(
+            (_name, "install_model"): _changes_in_place(
                 CONTINUUM_BASE, "install_continuum_model"
             ),
         }

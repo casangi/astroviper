@@ -20,7 +20,9 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
 def test_append_accepts_direct_or_single_wrapped_reduction(wrapper):
     result = {"image": xr.Dataset()}
     data = result if wrapper is None else wrapper([result])
-    assert _unwrap_continuum_reduce_result(data, "append") is result
+    unwrapped = _unwrap_continuum_reduce_result(data, "append")
+    assert unwrapped == result and unwrapped is not result
+    assert unwrapped["image"] is result["image"]
 
 
 @pytest.mark.parametrize(
@@ -164,11 +166,11 @@ def test_attach_cached_weights_checks_each_chunk_layout(fault):
         ):
             _attach_imaging_weights_continuum(inputs, weights, "base")
     else:
-        result = _attach_imaging_weights_continuum(inputs, weights, "base")
-        np.testing.assert_array_equal(result["child"].frequency, [100.0, 110.0])
-        np.testing.assert_array_equal(result["child"].WEIGHT_IMAGING, [3.0, 4.0])
+        assert _attach_imaging_weights_continuum(inputs, weights, "base") is None
+        np.testing.assert_array_equal(inputs["child"].frequency, [100.0, 110.0])
+        np.testing.assert_array_equal(inputs["child"].WEIGHT_IMAGING, [3.0, 4.0])
         assert (
-            result["child"].attrs["data_groups"]["base"]["weight_imaging"]
+            inputs["child"].attrs["data_groups"]["base"]["weight_imaging"]
             == "WEIGHT_IMAGING"
         )
 

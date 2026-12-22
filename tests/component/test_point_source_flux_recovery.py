@@ -1010,10 +1010,8 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
     def processing_function(ps_xdt, img_xds, image_params, weights, controls, **kwargs):
         prep = {key: kwargs[key] for key in prep_keys if key in kwargs}
         update = {key: kwargs[key] for key in update_keys if key in kwargs}
-        img_xds, _ = imaging_setup_single_field(
-            ps_xdt, img_xds, image_params, weights, **prep
-        )
-        img_xds, _ = ImagerCubeSingleField.residual_update(
+        imaging_setup_single_field(ps_xdt, img_xds, image_params, weights, **prep)
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, False, **update
         )
         make_mask(img_xds, primary_beam_limit=controls["primary_beam_limit"],
@@ -1038,7 +1036,7 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
             data=truth[:, :, stokes_index] * primary_beam
         )
         modify_data_groups_xds(img_xds, "model", model_group, description="True model.")
-        img_xds, _ = ImagerCubeSingleField.residual_update(
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, True, **update
         )
         captured.update(
@@ -1051,7 +1049,7 @@ def oracle_residual(work_dir, ps_store, truth_store, tag, size, gridding_kernel_
         timing = pd.DataFrame({"T_prep": [0.0], "T_residual_update": [0.0], "T_model_update": [0.0],
                                "T_restore": [0.0], "task_id": [kwargs.get("task_id", 0)],
                                "n_channels": [img_xds.sizes["frequency"]], "n_cycles": [1]})  # fmt: skip
-        return img_xds, timing, record
+        return timing, record
 
     image_size, cell_size = c8_geometry(size)
     controls = {"max_iter": 0, "max_cycles": 1, "threshold": 0.0, "primary_beam_limit": 0.2,

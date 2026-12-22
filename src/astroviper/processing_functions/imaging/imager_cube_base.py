@@ -44,6 +44,7 @@ class ImagerCube(Imager):
         ps_xdt, img_xds, image_params, imaging_weights_params, processing_set_data_group_name, single_precision_image, processing_function_threads, fft_backend, image_data_variables_keep, image_data_group_out_name, psf_fitting_method, gridding_kernel_params, primary_beam_params, input_checked, gridder
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_setup.imaging_setup.imaging_setup_single_field`.
+            ``img_xds`` is changed in place: the setup's products are added.
         cycle_control_params : dict or None
             The cycle controls of the imaging cycles; with
             ``exact_psf_subtraction`` and ``max_iter > 0`` the setup also
@@ -55,8 +56,6 @@ class ImagerCube(Imager):
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            The image dataset with the setup's products.
         timing_df : pandas.DataFrame
             One-row timing frame of the setup; its last column
             ``T_subtraction_psf`` when the PSF of twice the image size is made.
@@ -110,7 +109,8 @@ class ImagerCube(Imager):
             written into it in place on every non-first cycle.
         img_xds : xarray.Dataset
             Image dataset holding the sky model (input) and residual image (output).
-            Modified in place; the model is left as it is.
+            Changed in place: the residual image is updated (Stokes basis);
+            the model is left as it is.
         image_params : dict
             Image geometry and output coordinates: ``image_size``, ``cell_size``,
             ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -271,8 +271,6 @@ class ImagerCube(Imager):
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            Image dataset with the updated residual image (Stokes basis).
         return_df : pandas.DataFrame
             One-row timing frame for this cycle (``T_gcf``, ``T_degrid``,
             ``T_fft_degrid``, ``T_residual_vis``, ``T_grid``, ``T_fft_grid``,
@@ -291,12 +289,12 @@ class ImagerCube(Imager):
         Parameters
         ----------
         img_xds : xarray.Dataset
-            The image dataset of one residual update.
+            The image dataset of one residual update; a cube has nothing to
+            combine, so it is left as it is.
 
         Returns
         -------
-        xarray.Dataset
-            The image dataset; a cube has nothing to combine.
+        None
         """
         raise NotImplementedError
 
@@ -403,7 +401,8 @@ class ImagerCube(Imager):
         Parameters
         ----------
         img_xds : xarray.Dataset
-            The image dataset after the last residual update.
+            The image dataset after the last residual update. Changed in place:
+            the conclusion's products are added.
         cycle_control_params : dict
             The cycle controls of the imaging cycles.
         model_exists : bool
@@ -417,8 +416,6 @@ class ImagerCube(Imager):
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            The image dataset with the conclusion's products.
         timing_df : pandas.DataFrame or None
             One-row timing frame of the restore; ``None`` without it.
         """

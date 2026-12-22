@@ -464,8 +464,8 @@ SITES = {
         dft_inputs,
         peak("VISIBILITY_MODEL", "ms_xds"),
     ),
-    "ifft_norm_img_xds": (fft.ifft_norm_img_xds, ifft_inputs, peak("SKY_RESIDUAL")),
-    "fft_norm_img_xds": (fft.fft_norm_img_xds, fft_inputs, peak("VISIBILITY_MODEL")),
+    "ifft_norm_img_xds": (fft.ifft_norm_img_xds, ifft_inputs, peak("SKY_RESIDUAL", "img_xds")),
+    "fft_norm_img_xds": (fft.fft_norm_img_xds, fft_inputs, peak("VISIBILITY_MODEL", "img_xds")),
     "feather_core": (feather.feather_core, feather_inputs, peak("SKY")),
     "add_visibility_grid_single_field": (
         add_visibility_grid_single_field,

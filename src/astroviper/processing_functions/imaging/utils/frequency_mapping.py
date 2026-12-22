@@ -377,13 +377,14 @@ def attach_observation_frequency_boundaries(ps_xdt, boundaries):
     ----------
     ps_xdt : mapping or xarray.DataTree
         Selected observations whose frequency-coordinate attributes are updated.
+        Changed in place: with ``boundaries``, the interval metadata is
+        attached.
     boundaries : dict or None
         Driver-computed acceptance intervals keyed by observation name.
 
     Returns
     -------
-    mapping or xarray.DataTree
-        The input processing set, with interval metadata attached in place.
+    None
 
     Raises
     ------
@@ -391,7 +392,7 @@ def attach_observation_frequency_boundaries(ps_xdt, boundaries):
         A selected observation is missing its precomputed intervals.
     """
     if not boundaries:
-        return ps_xdt
+        return
     for name, child in ps_xdt.items():
         if name not in boundaries:
             raise ValueError(f"Missing frequency boundaries for observation {name!r}.")
@@ -399,7 +400,6 @@ def attach_observation_frequency_boundaries(ps_xdt, boundaries):
             **child.frequency.attrs,
             "image_frequency_boundaries": boundaries[name],
         }
-    return ps_xdt
 
 
 def get_frequency_boundaries(img_xds, ms_xds):

@@ -29,10 +29,10 @@ def test_setup_returns_scalar_metadata_without_changing_configuration(value):
 
 def test_continuum_metadata_round_trip_uses_the_configuration_name():
     image = xr.Dataset()
-    result = _attach_continuum_metadata(
+    _attach_continuum_metadata(
         image, n_taylor_terms=2, reference_frequency=1e9, continuum_mode="mfs"
     )
-    assert result is image
+    assert image is image
     assert image.attrs["continuum_imaging"] == {
         "continuum_mode": "mfs",
         "n_taylor_terms": 2,

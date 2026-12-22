@@ -1609,7 +1609,7 @@ def image_cube_single_field(
         without_frequency_mapping_metadata,
     )
 
-    ps_xdt = attach_observation_frequency_boundaries(
+    attach_observation_frequency_boundaries(
         ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
     )
     T_load = time.time() - start
@@ -1742,7 +1742,7 @@ def image_cube_single_field(
             )
         T_channel_bookkeeping += time.time() - start
 
-        img_chan, timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
+        timing_chan, imaging_dict_chan = pf.imaging.image_cube_single_field(
             ps_chan,
             img_chan,
             image_params,

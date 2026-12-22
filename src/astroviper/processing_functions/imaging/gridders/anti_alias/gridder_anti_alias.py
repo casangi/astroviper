@@ -275,7 +275,7 @@ class GridderAntiAlias(Gridder):
             ifft_norm_img_xds,
         )
 
-        return ifft_norm_img_xds(
+        ifft_norm_img_xds(
             img_xds,
             image_params=image_params,
             image_data_group_in_name=image_data_group_in_name,
@@ -328,7 +328,7 @@ class GridderAntiAlias(Gridder):
         )
 
         if plane_dim == "frequency":
-            return fft_norm_img_xds(
+            fft_norm_img_xds(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name=image_data_group_in_name,
@@ -344,8 +344,9 @@ class GridderAntiAlias(Gridder):
                 new_polarization_basis=new_polarization_basis,
                 kernels=kernels,
             )
+            return
         if plane_dim == "taylor_term" and new_polarization_basis is None:
-            return fft_norm_continuum_img_xds(
+            fft_norm_continuum_img_xds(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name=image_data_group_in_name,
@@ -360,6 +361,7 @@ class GridderAntiAlias(Gridder):
                 gcf_xds=gcf_xds,
                 kernels=kernels,
             )
+            return
         raise ValueError(
             "plane_dim must be 'frequency', or 'taylor_term' without "
             f"new_polarization_basis; received plane_dim={plane_dim!r} and "

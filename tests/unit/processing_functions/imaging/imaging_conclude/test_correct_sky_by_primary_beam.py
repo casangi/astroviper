@@ -38,7 +38,7 @@ def _make_restored_image(sky_value=1.0, dtype=np.float64):
     img_xds["PRIMARY_BEAM"] = xr.DataArray(
         primary_beam.astype(dtype), dims=("time", "frequency", "polarization", "l", "m")
     )
-    img_xds = img_xds.xr_img.add_data_group(
+    img_xds.xr_img.add_data_group(
         new_data_group_name="restored",
         new_data_group={
             "description": "test",
@@ -81,14 +81,14 @@ def test_exact_for_a_point_source():
 
     img_xds = _add_model_and_residual(_make_restored_image())
     primary_beam = img_xds["PRIMARY_BEAM"].values
-    img_xds, return_df = correct_sky_by_primary_beam(img_xds)
+    return_df = correct_sky_by_primary_beam(img_xds)
     corrected = img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
     inside = primary_beam >= 0.2
     # the true sky (flux / P at the source) convolved with the clean beam
     reference = _add_model_and_residual(
         _make_restored_image(), flux=2.0 / primary_beam[0, 0, 0, 20, 8]
     )
-    reference, _ = restore_image(reference)
+    restore_image(reference)
     expected = reference["SKY_RESTORED"].values
     np.testing.assert_allclose(
         corrected[inside], expected[inside], rtol=1e-9, atol=1e-12
@@ -107,7 +107,7 @@ def test_residual_is_divided_by_the_primary_beam():
     img_xds = _add_model_and_residual(_make_restored_image(), flux=0.0)
     img_xds["SKY_RESIDUAL"].values[...] = 0.5
     primary_beam = img_xds["PRIMARY_BEAM"].values
-    img_xds, _ = correct_sky_by_primary_beam(img_xds)
+    correct_sky_by_primary_beam(img_xds)
     corrected = img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
     inside = primary_beam >= 0.2
     np.testing.assert_array_equal(corrected[inside], 0.5 / primary_beam[inside])
@@ -116,7 +116,7 @@ def test_residual_is_divided_by_the_primary_beam():
 
 def test_limit_and_dtype():
     img_xds = _add_model_and_residual(_make_restored_image(dtype=np.float32))
-    img_xds, _ = correct_sky_by_primary_beam(img_xds, primary_beam_limit=0.5)
+    correct_sky_by_primary_beam(img_xds, primary_beam_limit=0.5)
     corrected = img_xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"]
     assert corrected.dtype == np.float32
     primary_beam = img_xds["PRIMARY_BEAM"].values

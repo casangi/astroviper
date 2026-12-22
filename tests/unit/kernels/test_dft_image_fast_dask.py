@@ -352,9 +352,10 @@ def image_products(product, store, w_zeroed, kernels):
             "n_taylor_terms": 2,
             "reference_frequency": float(np.mean(FREQUENCIES)),
         }
-        img_xds, _ = residual_update_continuum_single_field(
+        img_xds = _empty_image(FREQUENCIES)
+        residual_update_continuum_single_field(
             ps_xdt,
-            _empty_image(FREQUENCIES),
+            img_xds,
             image_params,
             {"weighting": "natural"},
             imager="continuum_single_field",
@@ -364,14 +365,15 @@ def image_products(product, store, w_zeroed, kernels):
         )
     else:
         common["single_precision_image"] = True
-        img_xds, _ = imaging_setup_single_field(
+        img_xds = _empty_image(FREQUENCIES)
+        imaging_setup_single_field(
             ps_xdt,
-            _empty_image(FREQUENCIES),
+            img_xds,
             image_params,
             {"weighting": "natural"},
             **common,
         )
-        img_xds, _ = ImagerCubeSingleField.residual_update(
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, model_exists=False, **common
         )
     names = [

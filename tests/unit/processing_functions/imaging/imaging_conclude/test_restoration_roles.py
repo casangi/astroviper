@@ -111,12 +111,8 @@ def test_primary_beam_role_is_required_only_for_correction(kind):
         image.attrs["data_groups"]["residual"]["primary_beam_taylor"] = (
             "MISSING_UNUSED_BEAM"
         )
-    restored, _ = (
-        restore(image, restoration_output="apparent")
-        if kind == "cube"
-        else restore(image, restoration_output="apparent")
-    )
-    restored_group = restored.attrs["data_groups"]["restored"]
-    assert np.all(np.isfinite(restored[restored_group["sky"]]))
+    restore(image, restoration_output="apparent")
+    restored_group = image.attrs["data_groups"]["restored"]
+    assert np.all(np.isfinite(image[restored_group["sky"]]))
     assert "sky_primary_beam_corrected" not in restored_group
     assert "sky_flat_sky" not in restored_group

@@ -107,7 +107,7 @@ def test_pipeline_fitting_method(tmp_path):
     img_xds["POINT_SPREAD_FUNCTION"] = xr.DataArray(
         psf[None, None, None], dims=("time", "frequency", "polarization", "l", "m")
     )
-    img_xds = img_xds.xr_img.add_data_group(
+    img_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={
             "description": "test",
@@ -117,8 +117,9 @@ def test_pipeline_fitting_method(tmp_path):
     )
     beams = {}
     for method in ("astroviper", "casa"):
-        fitted = point_spread_function_gaussian_fit(
-            img_xds.copy(deep=True),
+        fitted = img_xds.copy(deep=True)
+        point_spread_function_gaussian_fit(
+            fitted,
             image_data_group_in_name="residual",
             image_data_group_out_name="residual",
             image_data_group_out_modified={

@@ -323,7 +323,6 @@ class GridderDirectFourierTransform(Gridder):
                 image_data_group_out_name,
                 uv_sampling=role == "point_spread_function",
             )
-        return img_xds
 
     @staticmethod
     def image_to_uv(
@@ -385,4 +384,3 @@ class GridderDirectFourierTransform(Gridder):
                 },
                 description="Model images for the direct Fourier transform.",
             )
-        return img_xds

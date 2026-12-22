@@ -148,9 +148,10 @@ def _residual_update(
     ps_xdt, image_params, threads, model_uv_xds=None, single_precision=False
 ):
     """One map task's residual update, normalised as the append node does."""
-    img_xds, _ = residual_update_continuum_single_field(
+    img_xds = _empty_image(image_params["frequency_coords"])
+    residual_update_continuum_single_field(
         ps_xdt,
-        _empty_image(image_params["frequency_coords"]),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         imager="continuum_single_field",

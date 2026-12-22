@@ -159,6 +159,8 @@ def point_spread_function_gaussian_fit_continuum(
     ----------
     img_xds : xarray.Dataset
         Continuum image dataset containing the point-spread function.
+        Changed in place: the fitted restoring-beam parameters and the maximum
+        PSF sidelobe are added.
 
     image_data_group_in_name : str, optional
         Name of the data group containing the continuum point-spread function.
@@ -172,9 +174,7 @@ def point_spread_function_gaussian_fit_continuum(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Continuum dataset with the fitted restoring-beam parameters and maximum
-        PSF sidelobe added.
+    None
 
     return_df : pandas.DataFrame
         Timing information returned by the Gaussian-fitting backend.
@@ -281,7 +281,7 @@ def point_spread_function_gaussian_fit_continuum(
     # ------------------------------------------------------------------
     start = time.time()
 
-    cube_xds = point_spread_function_gaussian_fit(
+    point_spread_function_gaussian_fit(
         cube_xds,
         image_data_group_in_name=image_data_group_out_name,
         image_data_group_out_name=image_data_group_out_name,
@@ -346,9 +346,7 @@ def point_spread_function_gaussian_fit_continuum(
         )
 
     if "beam_params_label" in cube_xds.coords:
-        img_xds = img_xds.assign_coords(
-            beam_params_label=cube_xds.coords["beam_params_label"],
-        )
+        img_xds.coords["beam_params_label"] = cube_xds.coords["beam_params_label"]
 
     img_xds[beam_fit_name] = beam_fit_da
     img_xds[max_sidelobe_name] = max_sidelobe_da
@@ -362,7 +360,7 @@ def point_spread_function_gaussian_fit_continuum(
     output_group[beam_fit_key] = beam_fit_name
     output_group[max_sidelobe_key] = max_sidelobe_name
 
-    return img_xds, return_df
+    return return_df
 
 
 ###############################################################################
@@ -655,7 +653,8 @@ def residual_update_continuum_single_field(
 
     img_xds : xarray.Dataset
         Chunk-local continuum image dataset used to accumulate the UV-domain
-        products.
+        products. Changed in place: it gains the chunk-local MFS UV products
+        or MVC frequency images for subsequent map-local Taylor conversion.
 
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
@@ -889,9 +888,7 @@ def residual_update_continuum_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Chunk-local MFS UV products or MVC frequency images for subsequent
-        map-local Taylor conversion.
+    None
 
     timing_df : pandas.DataFrame
         Timing summary for the setup (when applicable) and residual-update
@@ -930,7 +927,7 @@ def residual_update_continuum_single_field(
         logger.debug("Processing continuum chunk " + str(task_id))
 
         start = time.time()
-        img_xds, setup_return_df = IMAGERS[imager].imaging_setup(
+        setup_return_df = IMAGERS[imager].imaging_setup(
             ps_xdt,
             img_xds,
             image_params,
@@ -966,7 +963,7 @@ def residual_update_continuum_single_field(
         data_groups = img_xds.attrs.setdefault("data_groups", {})
 
         if image_data_group_out_name not in data_groups:
-            img_xds = img_xds.xr_img.add_data_group(
+            img_xds.xr_img.add_data_group(
                 new_data_group_name=image_data_group_out_name,
                 new_data_group={
                     "description": "Continuum residual products.",
@@ -986,7 +983,7 @@ def residual_update_continuum_single_field(
     # -------------------------------------------------------------
     start = time.time()
 
-    img_xds, residual_return_df = IMAGERS[imager].residual_update(
+    residual_return_df = IMAGERS[imager].residual_update(
         ps_xdt,
         img_xds,
         model_uv_xds,
@@ -1018,7 +1015,7 @@ def residual_update_continuum_single_field(
     # spectral weights.
     timing["T_local_ifft"] = 0.0
 
-    img_xds, timing["T_local_ifft"] = IMAGERS[imager].prepare_combine(
+    timing["T_local_ifft"] = IMAGERS[imager].prepare_combine(
         img_xds,
         image_params,
         primary_beam_xds=primary_beam_xds,
@@ -1041,7 +1038,7 @@ def residual_update_continuum_single_field(
 
     timing_df = pd.DataFrame({key: [value] for key, value in timing.items()})
 
-    return img_xds, timing_df
+    return timing_df
 
 
 ###############################################################################
@@ -2122,7 +2119,8 @@ def install_continuum_model(img_xds, model_xds):
     if "SKY_MODEL" not in model_xds:
         raise KeyError("model_xds does not contain 'SKY_MODEL'.")
 
-    img_xds = img_xds.drop_vars("SKY_MODEL", errors="ignore")
+    if "SKY_MODEL" in img_xds:
+        del img_xds["SKY_MODEL"]
     img_xds["SKY_MODEL"] = model_xds["SKY_MODEL"].copy(deep=True)
     modify_data_groups_xds(
         img_xds,
@@ -2130,7 +2128,6 @@ def install_continuum_model(img_xds, model_xds):
         data_group_out={"sky": "SKY_MODEL"},
         description="Accumulated continuum model installed in the final image.",
     )
-    return img_xds
 
 
 # -----------------------------------------------------------------------------
@@ -2225,8 +2222,10 @@ class ImagerContinuum(Imager):
             Processing-set partition containing the visibility data and previously
             prepared imaging weights.
         img_xds : xarray.Dataset
-            Empty continuum image dataset. On return, the dataset contains the
-            partition-local static imaging products.
+            Empty continuum image dataset. Changed in place: the
+            partition-local static imaging products are added (MFS Taylor or
+            MVC frequency UV-sampling products, the primary beam, and continuum
+            metadata).
         image_params : dict
             Image geometry and output coordinates: ``image_size``, ``cell_size``,
             ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -2390,9 +2389,6 @@ class ImagerContinuum(Imager):
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            Dataset containing MFS Taylor or MVC frequency UV-sampling products,
-            the primary beam, and continuum metadata.
         return_df : pandas.DataFrame
             One-row timing dataframe summarizing the setup stage.
         """
@@ -2463,6 +2459,8 @@ class ImagerContinuum(Imager):
             visibilities together with previously prepared imaging weights.
         img_xds : xarray.Dataset
             Continuum image dataset containing the partition-local static products.
+            Changed in place: the partition-local residual Taylor products are
+            added.
         model_uv_xds : xarray.Dataset
             Globally prepared Fourier-domain Taylor model (with the direct Fourier
             transform, the Taylor model images in the correlation basis). This is
@@ -2644,9 +2642,6 @@ class ImagerContinuum(Imager):
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            Partition-local continuum image dataset containing the residual Taylor
-            products.
         return_df : pandas.DataFrame
             Timing summary for the residual-update stage.
         """
@@ -2678,14 +2673,14 @@ class ImagerContinuum(Imager):
         img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, mvc_model_update_approximation, gridding_kernel_params
             As for
             :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`.
+            ``img_xds`` is changed in place: the products the reduction
+            combines are added.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            The image dataset with the products the reduction combines.
         T_local_ifft : float
             Seconds of the preparation; ``0.0`` without one.
         """
@@ -2742,6 +2737,8 @@ class ImagerContinuum(Imager):
         img_xds, input_params, initialize_static_products
             As for
             :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
+            ``img_xds`` is changed in place: the residual Taylor images and,
+            with ``initialize_static_products``, the Taylor PSFs are added.
         config : dict
             The configuration of the append node
             (:func:`~astroviper.node_tasks.imaging.image_continuum_single_field._resolve_continuum_append_configuration`).
@@ -2759,9 +2756,7 @@ class ImagerContinuum(Imager):
 
         Returns
         -------
-        xarray.Dataset
-            The image dataset with the residual Taylor images and, with
-            ``initialize_static_products``, the Taylor PSFs.
+        None
         """
         raise NotImplementedError
 
@@ -2784,13 +2779,13 @@ class ImagerContinuum(Imager):
         img_xds, input_params, reference_frequency, image_data_group_name, mvc_model_update_approximation
             As in
             :func:`~astroviper.node_tasks.imaging.image_continuum_single_field._prepare_continuum_image`.
+            ``img_xds`` is changed in place: the primary beam of the static
+            products is added.
         static_image_variable_names : tuple of str
             The image variables of the static products common to the imagers.
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            The image dataset with the primary beam of the static products.
         static_image_variable_names : tuple of str
             The image variables of the static products.
         static_variable_names : tuple of str
@@ -3013,13 +3008,13 @@ class ImagerContinuum(Imager):
         img_xds, model_xds
             As for
             :func:`~astroviper.processing_functions.imaging.imager_continuum_base.install_continuum_model`.
+            ``img_xds`` is changed in place: the model is installed.
 
         Returns
         -------
-        xarray.Dataset
-            The image with the model.
+        None
         """
-        return install_continuum_model(img_xds, model_xds)
+        install_continuum_model(img_xds, model_xds)
 
     @staticmethod
     def imaging_conclude(
@@ -3057,11 +3052,10 @@ class ImagerContinuum(Imager):
         img_xds, image_data_group_in_residual_name, image_data_group_in_model_name, image_data_group_out_restore_name, processing_function_threads, primary_beam_limit, primary_beam_key, deconvolver, restoration_output, restoring_beam, input_checked, fft_backend
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`.
+            ``img_xds`` is changed in place: its restored products are added.
 
         Returns
         -------
-        img_xds : xarray.Dataset
-            The image, changed in place, with its restored products.
         timing_df : pandas.DataFrame
             ``T_restore`` and, with a primary-beam corrected product,
             ``T_correct_sky_by_primary_beam``.

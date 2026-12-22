@@ -25,8 +25,9 @@ N_TIME, N_BASELINE = 3, 4
 def _statistics(weight, weight_imaging, flag, correlations, stokes, channel_map=None):
     if channel_map is None:
         channel_map = np.zeros(weight.shape[2], dtype=int)
-    sums = accumulate_correlation_weight_sums(
-        weight, weight_imaging, flag, channel_map, int(channel_map.max()) + 1
+    sums = {}
+    accumulate_correlation_weight_sums(
+        weight, weight_imaging, flag, channel_map, int(channel_map.max()) + 1, sums
     )
     return sums, stokes_weight_statistics(sums, correlations, stokes)
 
@@ -155,7 +156,8 @@ def test_uv_extent_in_wavelengths():
     frequency = np.array([1.0e9, 2.0e9])
     valid = np.ones((1, 3, 2, 2), dtype=bool)
     valid[0, 2] = False
-    extent = accumulate_uv_extent(uvw, frequency, valid, np.array([0, 1]), 2)
+    extent = {}
+    accumulate_uv_extent(uvw, frequency, valid, np.array([0, 1]), 2, extent)
     per_metre = frequency / SPEED_OF_LIGHT
     np.testing.assert_allclose(extent["uv_distance_max"], 10.0 * per_metre)
     np.testing.assert_allclose(extent["uv_distance_min"], 5.0 * per_metre)

@@ -69,9 +69,10 @@ def _run(controls, single_precision_image=False, deconvolver="hogbom", **kwargs)
         image_cube_single_field,
     )
 
-    return image_cube_single_field(
+    img_xds = _empty_image(IMAGE_PARAMS["image_size"][0])
+    timing_df, imaging_dict = image_cube_single_field(
         _processing_set(),
-        _empty_image(IMAGE_PARAMS["image_size"][0]),
+        img_xds,
         IMAGE_PARAMS,
         {"weighting": "natural"},
         {**CONTROLS, **controls},
@@ -82,6 +83,7 @@ def _run(controls, single_precision_image=False, deconvolver="hogbom", **kwargs)
         image_data_variables_keep=["sky_residual", "sky_model"],
         **kwargs,
     )
+    return img_xds, timing_df, imaging_dict
 
 
 def _untimed(record):
@@ -129,9 +131,10 @@ def test_the_psf_of_twice_the_image_size(
 
     image_params = {**IMAGE_PARAMS, "image_size": [n, n]}
     ps_xdt = _processing_set()
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(n)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(n),
+        img_xds,
         image_params,
         imaging_weights_params,
         processing_set_data_group_name="base",
@@ -171,11 +174,11 @@ def test_the_psf_of_twice_the_image_size(
     # the PSF maker on a 2n image of the correlation basis gives the same bits
     reference = _empty_image(2 * n)
     reference.attrs["type"] = "image_dataset"
-    reference = reference.xr_img.add_data_group(
+    reference.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
-    reference, _ = original(
+    original(
         ps_xdt,
         reference,
         {**image_params, "image_size": [2 * n, 2 * n]},
@@ -237,9 +240,10 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
 
     n = IMAGE_PARAMS["image_size"][0]
     ps_xdt = _processing_set()
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(n)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(n),
+        img_xds,
         IMAGE_PARAMS,
         {"weighting": "natural"},
         processing_set_data_group_name="base",
@@ -274,11 +278,11 @@ def test_one_uv_grid_when_the_correlation_weights_are_equal(
     assert psf.flags.c_contiguous
     reference = _empty_image(2 * n)
     reference.attrs["type"] = "image_dataset"
-    reference = reference.xr_img.add_data_group(
+    reference.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
-    reference, _ = mpsf.make_point_spread_function_single_field(
+    mpsf.make_point_spread_function_single_field(
         ps_xdt,
         reference,
         {**IMAGE_PARAMS, "image_size": [2 * n, 2 * n]},
@@ -340,13 +344,11 @@ def test_equals_the_image_sized_kernel_on_an_embedded_image(
             do_sky_coords=False,
         )
         psf_xds.attrs["type"] = "image_dataset"
-        psf_xds = psf_xds.xr_img.add_data_group(
+        psf_xds.xr_img.add_data_group(
             new_data_group_name="residual",
             new_data_group={"description": "test", "date": "2026"},
         )
-        psf_xds, _ = original_psf(
-            ps_xdt, psf_xds, {**image_params, "image_size": size}, **kwargs
-        )
+        original_psf(ps_xdt, psf_xds, {**image_params, "image_size": size}, **kwargs)
         made.append(psf_xds["POINT_SPREAD_FUNCTION"].values)
         return out
 
@@ -462,17 +464,19 @@ def test_the_cube_imager_setup_without_cycle_controls_makes_no_psf(monkeypatch):
     )
     n = IMAGE_PARAMS["image_size"][0]
     options = {"processing_set_data_group_name": "base", "fft_backend": "scipy"}
-    img_xds, timing, setup_deconvolve_params = ImagerCubeSingleField.imaging_setup(
+    img_xds = _empty_image(n)
+    timing, setup_deconvolve_params = ImagerCubeSingleField.imaging_setup(
         _processing_set(),
-        _empty_image(n),
+        img_xds,
         IMAGE_PARAMS,
         {"weighting": "natural"},
         None,
         **options,
     )
-    expected, expected_timing = imaging_setup_single_field(
+    expected = _empty_image(n)
+    expected_timing = imaging_setup_single_field(
         _processing_set(),
-        _empty_image(n),
+        expected,
         IMAGE_PARAMS,
         {"weighting": "natural"},
         **options,

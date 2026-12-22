@@ -181,10 +181,11 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
         fft_backend="scipy",
     )
 
-    img_xds, _ = imaging_setup_single_field(
-        ps_xdt, _empty_image(), image_params, {"weighting": "natural"}, **common
+    img_xds = _empty_image()
+    imaging_setup_single_field(
+        ps_xdt, img_xds, image_params, {"weighting": "natural"}, **common
     )
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     dirty_peak = float(np.abs(img_xds["SKY_RESIDUAL"].sel(polarization="I")).max())
@@ -192,7 +193,7 @@ def test_residual_update_with_model_uses_the_imaged_data_group(data_group_name):
 
     # One model update's worth of model: the true source.
     img_xds = _add_point_source_model(img_xds)
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
 
@@ -235,16 +236,17 @@ def test_a_kept_uv_grid_is_not_added_to(polarization, stokes):
     residuals = {}
     for keep in ((), ("visibility",)):
         ps_xdt = _point_source_processing_set("base", polarization=polarization)
-        img_xds, _ = imaging_setup_single_field(
+        img_xds = _empty_image(polarization)
+        imaging_setup_single_field(
             ps_xdt,
-            _empty_image(polarization),
+            img_xds,
             image_params,
             {"weighting": "natural"},
             **common,
         )
         residuals[keep] = []
         for cycle in range(3):
-            img_xds, _ = ImagerCubeSingleField.residual_update(
+            ImagerCubeSingleField.residual_update(
                 ps_xdt,
                 img_xds,
                 image_params,
@@ -305,9 +307,10 @@ def test_kept_normalizations_stay_in_the_correlation_basis(
         fft_backend="scipy",
     )
     ps_xdt = _point_source_processing_set("base", polarization=polarization)
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(polarization)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(polarization),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         image_data_variables_keep=["uv_sampling"],
@@ -318,7 +321,7 @@ def test_kept_normalizations_stay_in_the_correlation_basis(
         img_xds["UV_SAMPLING_NORMALIZATION"], made["UV_SAMPLING_NORMALIZATION"]
     )
     for cycle in range(2):
-        img_xds, _ = ImagerCubeSingleField.residual_update(
+        ImagerCubeSingleField.residual_update(
             ps_xdt,
             img_xds,
             image_params,
@@ -366,15 +369,16 @@ def test_residual_update_leaves_the_model_unchanged(
         single_precision_image=single_precision_image,
         fft_backend="scipy",
     )
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(polarization)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(polarization),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         **common,
     )
     common["instrument_polarization_basis"] = basis
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     img_xds = _add_point_source_model(img_xds)
@@ -382,7 +386,7 @@ def test_residual_update_leaves_the_model_unchanged(
     model.values[...] = np.random.default_rng(1).standard_normal(model.shape)
     before = model.copy(deep=True)
 
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
 
@@ -431,20 +435,21 @@ def test_residual_update_gives_the_basis_only_to_a_gridder_that_makes_model_grid
         fft_backend="scipy",
         gridder=gridder,
     )
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image(polarization)
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image(polarization),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         **common,
     )
     common["instrument_polarization_basis"] = "circular"
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     dirty_peak = float(np.abs(img_xds["SKY_RESIDUAL"].sel(polarization="I")).max())
     img_xds = _add_point_source_model(img_xds)
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
 
@@ -483,9 +488,10 @@ def test_imaging_setup_uses_the_primary_beam_params():
     )
     beams = {}
     for name, params in (("default", None), ("vla", {"telescope": "vla"})):
-        img_xds, _ = imaging_setup_single_field(
+        img_xds = _empty_image()
+        imaging_setup_single_field(
             _point_source_processing_set("base"),
-            _empty_image(),
+            img_xds,
             image_params,
             {"weighting": "natural"},
             primary_beam_params=params,
@@ -505,9 +511,10 @@ def test_imaging_setup_uses_the_primary_beam_params():
         np.testing.assert_array_equal(plane, expected)
     assert not np.allclose(beams["vla"], beams["default"])
 
-    img_xds, _, _ = image_cube_single_field(
+    img_xds = _empty_image()
+    image_cube_single_field(
         _point_source_processing_set("base"),
-        _empty_image(),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         {
@@ -661,15 +668,15 @@ def test_residual_of_the_true_model_is_the_degrid_error(gridding_kernel_params, 
         fft_backend="scipy",
         gridding_kernel_params=gridding_kernel_params,
     )
-    img_xds, _ = imaging_setup_single_field(
+    imaging_setup_single_field(
         ps_xdt, img_xds, image_params, {"weighting": "natural"}, **common
     )
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     img_xds = _add_point_source_model(img_xds, flux=0.0)
     img_xds["SKY_MODEL"].values[0, 0, 0, i, j] = 1.0
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=True, **common
     )
     residual = ps_xdt["ms_0"]["VISIBILITY_RESIDUAL"].values[0, :, 0, 0]

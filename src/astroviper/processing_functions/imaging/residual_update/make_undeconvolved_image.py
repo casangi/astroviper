@@ -41,6 +41,7 @@ def make_undeconvolved_image_single_field(
         Processing set; auto-correlations are dropped in place before gridding.
     img_xds : xarray.Dataset
         Image dataset that the uv grid is written into.
+        Changed in place: the visibility uv grid is added.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -123,8 +124,6 @@ def make_undeconvolved_image_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The input dataset with the visibility uv grid added.
     return_df : pandas.DataFrame
         One-row timing frame with ``T_vis_mask``, ``T_uv_sampling_grid`` and
         ``T_vis_grid``.
@@ -196,7 +195,7 @@ def make_undeconvolved_image_single_field(
         }
     )
 
-    return img_xds, return_df
+    return return_df
 
 
 @shares_param_docs
@@ -242,6 +241,7 @@ def make_undeconvolved_image_continuum_single_field(
         Processing Set partition containing visibilities and imaging weights.
     img_xds : xarray.Dataset
         Continuum image dataset updated with residual Taylor UV grids.
+        Changed in place: the residual Taylor uv grids are accumulated in it.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -338,8 +338,6 @@ def make_undeconvolved_image_continuum_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image dataset containing the accumulated residual Taylor UV grids.
     return_df : pandas.DataFrame
         One-row timing dataframe for filtering and visibility gridding.
     """
@@ -424,4 +422,4 @@ def make_undeconvolved_image_continuum_single_field(
         }
     )
 
-    return img_xds, return_df
+    return return_df

@@ -258,9 +258,10 @@ def test_gridded_even_psf_passes_self_adjointness(
     )
 
     params = {**IMAGE_PARAMS, "image_size": [192, 192]}
-    image, _ = imaging_setup_single_field(
+    image = _empty_image(192)
+    imaging_setup_single_field(
         _processing_set(),
-        _empty_image(192),
+        image,
         params,
         {"weighting": "natural"},
         processing_set_data_group_name="base",

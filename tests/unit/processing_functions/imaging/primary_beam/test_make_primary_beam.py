@@ -46,7 +46,7 @@ def _make_empty_residual_image(
         do_sky_coords=False,
     )
     img_xds.attrs["type"] = "image_dataset"
-    img_xds = img_xds.xr_img.add_data_group(
+    img_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "test", "date": "2026"},
     )
@@ -58,7 +58,7 @@ def test_make_primary_beam_single_field_basic():
     """PRIMARY_BEAM is created with the right shape, dims, attrs and data group."""
     img_xds, image_params = _make_empty_residual_image()
 
-    img_xds, return_df = make_primary_beam_single_field(
+    return_df = make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -90,7 +90,7 @@ def test_make_primary_beam_single_field_basic():
 def test_make_primary_beam_single_field_dtype():
     """float_dtype controls the output precision."""
     img_xds, image_params = _make_empty_residual_image()
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -103,7 +103,7 @@ def test_make_primary_beam_single_field_dtype():
 def test_make_primary_beam_single_field_noop_when_present():
     """A second call is a no-op when the data group already has a primary beam."""
     img_xds, image_params = _make_empty_residual_image()
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -111,7 +111,7 @@ def test_make_primary_beam_single_field_noop_when_present():
     )
     first = img_xds["PRIMARY_BEAM"].values.copy()
 
-    img_xds, return_df = make_primary_beam_single_field(
+    return_df = make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -126,7 +126,7 @@ def test_make_primary_beam_single_field_symmetry():
     img_xds, image_params = _make_empty_residual_image(
         image_size=(65, 65), frequency_coords=(1.0e11,)
     )
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -147,7 +147,7 @@ def test_make_primary_beam_single_field_frequency_scaling():
     img_xds, image_params = _make_empty_residual_image(
         frequency_coords=(1.0e11, 1.2e11)
     )
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -172,7 +172,7 @@ def test_primary_beam_is_casa_power_pattern():
     assert simulation_casa_airy_disk_response is casa_airy_disk_response
 
     img_xds, image_params = _make_empty_residual_image()
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -208,7 +208,7 @@ def test_primary_beam_is_the_airy_disk_inside_max_rad_and_zero_beyond():
     img_xds, image_params = _make_empty_residual_image(
         frequency_coords=(1.0e11, 2.3e11, 9.5e11)
     )
-    img_xds, _ = make_primary_beam_single_field(img_xds, image_params, beam_model=casa)
+    make_primary_beam_single_field(img_xds, image_params, beam_model=casa)
     l_axis = img_xds.l.values[None, :, None]
     m_axis = img_xds.m.values[None, None, :]
     frequency = img_xds.frequency.values[:, None, None]
@@ -335,7 +335,7 @@ def _primary_beam(
     img_xds, image_params = _make_empty_residual_image(
         cell_arcsec=cell_arcsec, frequency_coords=frequency_coords
     )
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -350,7 +350,7 @@ def test_primary_beam_params_none_and_alma_are_the_default_beam():
     img_xds, image_params = _make_empty_residual_image(
         cell_arcsec=80.0, frequency_coords=(1.0e9, 1.5e9)
     )
-    img_xds, _ = make_primary_beam_single_field(
+    make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name="residual",

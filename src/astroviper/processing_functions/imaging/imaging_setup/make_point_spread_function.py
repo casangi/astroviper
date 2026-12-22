@@ -403,7 +403,8 @@ def make_point_spread_function_single_field(
         are dropped in place.
     img_xds : xarray.Dataset
         Image dataset to populate.  The data group ``image_data_group_out_name``
-        must already exist.  Modified in place.
+        must already exist. Changed in place: ``UV_SAMPLING`` and
+        ``POINT_SPREAD_FUNCTION`` are added.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -542,9 +543,6 @@ def make_point_spread_function_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The input dataset with ``UV_SAMPLING`` and ``POINT_SPREAD_FUNCTION``
-        added.
     return_df : pandas.DataFrame
         One-row timing frame with the ``T_gcf``, ``T_vis_mask``,
         ``T_uv_sampling_grid`` and ``T_fft_norm`` columns.
@@ -627,7 +625,7 @@ def make_point_spread_function_single_field(
         T_uv_sampling_grid += time.time() - T_start_uv
 
     T_start_fft_norm = time.time()
-    img_xds = GRIDDERS[gridder].uv_to_image(
+    GRIDDERS[gridder].uv_to_image(
         img_xds,
         image_params=image_params,
         image_data_group_in_name=image_data_group_in_name,
@@ -654,7 +652,7 @@ def make_point_spread_function_single_field(
         }
     )
 
-    return img_xds, return_df
+    return return_df
 
 
 @shares_param_docs
@@ -867,11 +865,11 @@ def make_subtraction_point_spread_function_single_field(
     )
     psf_xds.frequency.attrs.update(img_xds.frequency.attrs)
     psf_xds.attrs["type"] = "image_dataset"
-    psf_xds = psf_xds.xr_img.add_data_group(
+    psf_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={"description": "PSF of twice the image size."},
     )
-    psf_xds, return_df = make_point_spread_function_single_field(
+    return_df = make_point_spread_function_single_field(
         ps_xdt,
         psf_xds,
         {**image_params, "image_size": image_size},
@@ -1286,6 +1284,8 @@ def make_point_spread_function_continuum_single_field(
         Processing Set partition containing prepared imaging weights.
     img_xds : xarray.Dataset
         Continuum image dataset updated with Taylor UV-sampling grids.
+        Changed in place: ``UV_SAMPLING`` and ``UV_SAMPLING_NORMALIZATION``,
+        with a ``psf_taylor_order`` dimension, are added.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -1441,10 +1441,6 @@ def make_point_spread_function_continuum_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image dataset containing ``UV_SAMPLING``,
-        ``UV_SAMPLING_NORMALIZATION`` with a
-        ``psf_taylor_order`` dimension.
     return_df : pandas.DataFrame
         One-row timing frame with ``T_gcf``, ``T_vis_mask``,
         and ``T_uv_sampling_grid``.
@@ -1545,4 +1541,4 @@ def make_point_spread_function_continuum_single_field(
         }
     )
 
-    return img_xds, return_df
+    return return_df

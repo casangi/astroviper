@@ -1211,8 +1211,16 @@ def restore_image(
     img_xds : xarray.Dataset
         Image dataset with dims ``(time, frequency, polarization, l, m)``
         containing the residual and model data groups (and the residual group's
-        beam-fit parameters).  Modified in place: the restored sky variable is
-        added and ``attrs["data_groups"]`` gains the restored group.
+        beam-fit parameters).  Changed in place: the restored sky variable is
+        added and ``attrs["data_groups"]`` gains the restored group. It also
+        gains the restored beam, ``BEAM_FIT_PARAMS_SKY_RESTORED`` unless
+        ``image_data_group_out_modified`` names another variable (role
+        ``beam_fit_params_sky`` of the restored group): the beams the restore
+        applied, the target in every plane, or without one the PSF beam of
+        ``beam_polarization_index`` in every polarization. Without a target, a
+        plane without a fit, which no beam restores, holds the beam ``tclean``
+        gives it, the first beam of largest area of the planes with a fit, and
+        keeps its own when no plane has one.
     image_data_group_in_residual_name : str, optional
         Key of the residual input data group.  Supplies the residual sky
         (``"sky"`` role) and the clean-beam fit (``beam_fit_params_key`` role).
@@ -1320,16 +1328,6 @@ def restore_image(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The input dataset with the restored sky variable added and the restored
-        data group registered. It also holds the restored beam,
-        ``BEAM_FIT_PARAMS_SKY_RESTORED`` unless ``image_data_group_out_modified``
-        names another variable (role ``beam_fit_params_sky`` of the restored
-        group): the beams the restore applied, the target in every plane, or
-        without one the PSF beam of ``beam_polarization_index`` in every
-        polarization. Without a target, a plane without a fit, which no beam
-        restores, holds the beam ``tclean`` gives it, the first beam of largest
-        area of the planes with a fit, and keeps its own when no plane has one.
     return_df : pandas.DataFrame
         One-row timing frame with a ``T_restore`` column (wall-clock seconds of
         the clean-beam convolution), matching the other imaging processing
@@ -1528,7 +1526,7 @@ def restore_image(
         timing["T_correct_sky_by_primary_beam"] = [T_correct]
     return_df = pd.DataFrame(timing)
 
-    return img_xds, return_df
+    return return_df
 
 
 def _restored_spectral_products(
@@ -2263,7 +2261,16 @@ def restore_continuum_image(
     ----------
     img_xds : xarray.Dataset
         Continuum image dataset containing the residual image, sky model,
-        point-spread function, and fitted restoring-beam parameters.
+        point-spread function, and fitted restoring-beam parameters. Changed
+        in place: the requested restored Taylor product or products are added.
+        For at least two Taylor terms it also gains ``ALPHA`` and
+        ``ALPHA_ERROR``; for at least three terms ``BETA`` as well. It also
+        gains ``BEAM_FIT_PARAMS_SKY_RESTORED`` (role ``beam_fit_params_sky``),
+        the beam the restore applied: the target, or without one the
+        Taylor-zero PSF beam of the first polarization (Stokes I), in every
+        polarization. Without a target a plane without a fit holds the beam
+        ``tclean`` gives it, the first beam of largest area of the planes with
+        a fit, or a circle of 1e-6 arcsec when no plane has one.
 
     image_data_group_in_residual_name : str, optional
         Name of the residual image data group.
@@ -2354,17 +2361,7 @@ def restore_continuum_image(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Continuum dataset with the requested restored Taylor product or
-        products. For at least two Taylor terms it also contains ``ALPHA`` and
-        ``ALPHA_ERROR``; for at least three terms it additionally contains
-        ``BETA``. It also holds ``BEAM_FIT_PARAMS_SKY_RESTORED`` (role
-        ``beam_fit_params_sky``), the beam the restore applied: the target, or
-        without one the Taylor-zero PSF beam of the first polarization
-        (Stokes I), in every polarization. Without a target a plane without a
-        fit holds the beam ``tclean`` gives it, the first beam of largest area
-        of the planes with a fit, or a circle of 1e-6 arcsec when no plane has
-        one.
+    None
 
     timing_df : pandas.DataFrame
         Timing information returned by the shared restoration core.

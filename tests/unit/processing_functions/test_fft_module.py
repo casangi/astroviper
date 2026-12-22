@@ -130,9 +130,8 @@ def test_each_option_gives_its_library_bits(
         _assert_within_rounding(got, getattr(np.fft, name)(values.copy(), axes=axes))
         return
     if line_path:
-        expected = fft._fftw_unaligned_inplace(
-            _spilled(values), axes, 1, inverse=name == "ifft2"
-        )
+        expected = _spilled(values)
+        fft._fftw_unaligned_inplace(expected, axes, 1, inverse=name == "ifft2")
         interface = getattr(pyfftw.interfaces.scipy_fft, name)(values.copy(), axes=axes)
         bound = 8 * np.finfo(dtype).eps * np.abs(interface).max()
         assert np.abs(got - interface).max() <= bound

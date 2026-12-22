@@ -1736,7 +1736,8 @@ def combine_continuum_chunks(input_data, input_params):
             observed_visibility_grid_mapping
         )
 
-    return prepare_continuum_result_for_transfer(return_dict)
+    prepare_continuum_result_for_transfer(return_dict)
+    return return_dict
 
 
 def combine_continuum_weight_density_chunks(
@@ -2013,12 +2014,12 @@ def combine_continuum_weight_density_chunks(
         for dataset in density_inputs
     )
 
-    return prepare_continuum_result_for_transfer(
-        {
-            "weight_density": combined_xds,
-            "timing_node_tasks": combined_timing,
-        }
-    )
+    result = {
+        "weight_density": combined_xds,
+        "timing_node_tasks": combined_timing,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 def combine_continuum_imaging_weight_chunks(
@@ -2108,12 +2109,12 @@ def combine_continuum_imaging_weight_chunks(
                 ignore_index=True,
             )
 
-    return prepare_continuum_result_for_transfer(
-        {
-            "weight_cache_mapping": weight_cache_mapping,
-            "timing_node_tasks": combined_timing,
-        }
-    )
+    result = {
+        "weight_cache_mapping": weight_cache_mapping,
+        "timing_node_tasks": combined_timing,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 ###############################################################################
@@ -4355,9 +4356,7 @@ def _finalize_continuum_image(
         # Install the accumulated model locally and avoid transferring the
         # complete image and model through an otherwise one-node graph.
         start = time.time()
-        final_return_dict["image"] = imager.install_model(
-            final_return_dict["image"], model_xds
-        )
+        imager.install_model(final_return_dict["image"], model_xds)
         final_return_dict["model_xds"] = model_xds
         final_return_dict["timing_restore"] = None
         timing["T_install_final_model"] = time.time() - start

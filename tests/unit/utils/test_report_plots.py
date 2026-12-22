@@ -97,8 +97,8 @@ def test_cross_sections_follow_the_fitted_beam():
             "data_groups": {"image": {"point_spread_function": "POINT_SPREAD_FUNCTION"}}
         },
     )
-    fitted = point_spread_function_gaussian_fit(img_xds)
-    beam = fitted["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, 0, 0]
+    point_spread_function_gaussian_fit(img_xds)
+    beam = img_xds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, 0, 0]
     cuts = point_spread_function_cross_sections(plane, beam, CELL)
     for cut in cuts.values():
         valid = np.isfinite(cut["psf"])

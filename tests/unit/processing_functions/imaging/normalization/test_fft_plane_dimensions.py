@@ -35,7 +35,7 @@ def _image(axis, four):
 
 
 def _transform(image, dtype, overwrite=True, keep_grid=True):
-    return ifft_norm_img_xds(
+    ifft_norm_img_xds(
         image,
         {"image_size": [16, 16]},
         image_data_group_in_name="input",
@@ -55,14 +55,16 @@ def _transform(image, dtype, overwrite=True, keep_grid=True):
 def test_taylor_and_frequency_planes_agree_and_replace_wrong_dtype(
     dtype, four, plane_dim
 ):
-    cube = _transform(_image("frequency", four), dtype)
+    cube = _image("frequency", four)
+    _transform(cube, dtype)
     taylor = _image(plane_dim, four)
     # Existing output with correct geometry but incompatible precision/type.
     taylor["RESULT"] = (
         ("time", plane_dim, "polarization", "l", "m"),
         np.zeros((1, 2, 4 if four else 1, 16, 16), dtype=np.int32),
     )
-    result = _transform(taylor, dtype)["RESULT"]
+    _transform(taylor, dtype)
+    result = taylor["RESULT"]
     expected = dtype if four else (np.float32 if dtype == np.complex64 else np.float64)
     assert result.dtype == expected
     assert result.dims == ("time", plane_dim, "polarization", "l", "m")
@@ -84,16 +86,15 @@ def test_incompatible_output_dimensions_respect_overwrite(overwrite):
         ):
             _transform(image, np.complex128, overwrite=False)
     else:
-        result = _transform(image, np.complex128, keep_grid=False)
-        assert result is image
-        assert result.RESULT.dims == (
+        assert _transform(image, np.complex128, keep_grid=False) is None
+        assert image.RESULT.dims == (
             "time",
             "taylor_term",
             "polarization",
             "l",
             "m",
         )
-        assert result.RESULT.shape == (1, 2, 1, 16, 16)
+        assert image.RESULT.shape == (1, 2, 1, 16, 16)
         assert "GRID" not in image
         assert image.attrs["data_groups"]["output"]["sky"] == "RESULT"
 
@@ -120,7 +121,7 @@ def _forward(image, axis, dtype, **kwargs):
     )
 
     transform = fft_norm_img_xds if axis == "frequency" else fft_norm_continuum_img_xds
-    return transform(
+    transform(
         image,
         {"fft_padding": 1.25},
         image_data_group_out_name="uv_model",
@@ -147,13 +148,13 @@ def test_forward_frequency_and_taylor_match_independent_fft(dtype, backend):
         original = image.MODEL.values.copy()
         # Both wrappers must honor named dimensions, not positional assumptions.
         image["MODEL"] = image.MODEL.transpose("polarization", "m", axis, "time", "l")
-        result = _forward(
+        _forward(
             image, axis, dtype, fft_backend=backend, image_data_variables_keep=["sky"]
         )
         np.testing.assert_array_equal(
-            result.MODEL.transpose("time", axis, "polarization", "l", "m"), original
+            image.MODEL.transpose("time", axis, "polarization", "l", "m"), original
         )
-        uv = result.OUTPUT
+        uv = image.OUTPUT
         assert uv.dims == ("time", axis, "polarization", "u", "v")
         assert uv.dtype == dtype
         np.testing.assert_array_equal(uv[axis], [10, 20])
@@ -204,10 +205,12 @@ def test_forward_combines_stokes_planes_into_correlations(stokes, basis, dtype):
         attrs={"type": "image_dataset", "data_groups": {"model": {"sky": "MODEL"}}},
     ).astype(real_dtype)
     original = image.MODEL.copy(deep=True)
-    turned = transform_polarization_basis(image.copy(deep=True), basis)
-    expected = _forward(turned, "frequency", dtype, fft_backend="scipy").OUTPUT
+    turned = image.copy(deep=True)
+    transform_polarization_basis(turned, basis)
+    _forward(turned, "frequency", dtype, fft_backend="scipy")
+    expected = turned.OUTPUT
 
-    result = _forward(
+    _forward(
         image,
         "frequency",
         dtype,
@@ -216,8 +219,8 @@ def test_forward_combines_stokes_planes_into_correlations(stokes, basis, dtype):
         new_polarization_basis=basis,
     )
 
-    np.testing.assert_array_equal(result.OUTPUT.values, expected.values)
-    xr.testing.assert_identical(result.MODEL, original)
+    np.testing.assert_array_equal(image.OUTPUT.values, expected.values)
+    xr.testing.assert_identical(image.MODEL, original)
 
 
 def test_forward_refuses_correlations_to_stokes():
@@ -249,8 +252,9 @@ def test_forward_refuses_correlations_to_stokes():
 @pytest.mark.parametrize("existing", ["compatible", "dtype", "shape", "dimensions"])
 def test_forward_output_buffer_reuse_and_replacement(axis, dtype, existing):
     image = _sky_image(axis)
-    reference = _forward(
-        image.copy(deep=True),
+    reference = image.copy(deep=True)
+    _forward(
+        reference,
         axis,
         dtype,
         fft_backend="scipy",
@@ -267,13 +271,15 @@ def test_forward_output_buffer_reuse_and_replacement(axis, dtype, existing):
         dims[1] = "old_plane"
     buffer = np.full(shape, np.nan, dtype=old_dtype)
     image["OUTPUT"] = (dims, buffer)
-    result = _forward(
-        image, axis, dtype, fft_backend="scipy", image_data_variables_keep=["sky"]
+    assert (
+        _forward(
+            image, axis, dtype, fft_backend="scipy", image_data_variables_keep=["sky"]
+        )
+        is None
     )
-    assert result is image
-    assert np.shares_memory(result.OUTPUT.values, buffer) == (existing == "compatible")
-    np.testing.assert_array_equal(result.OUTPUT.values, reference.OUTPUT.values)
-    assert result.OUTPUT.dtype == dtype
+    assert np.shares_memory(image.OUTPUT.values, buffer) == (existing == "compatible")
+    np.testing.assert_array_equal(image.OUTPUT.values, reference.OUTPUT.values)
+    assert image.OUTPUT.dtype == dtype
 
 
 @pytest.mark.parametrize("axis", ["frequency", "taylor_term"])
@@ -310,11 +316,11 @@ def test_forward_uses_output_as_workspace_and_drops_unkept_sky(axis, monkeypatch
         return original_fft(plane, **kwargs)
 
     monkeypatch.setattr(module, "fft_lm_to_uv", tracked_fft)
-    result = _forward(image, axis, np.complex64, fft_backend="scipy")
+    _forward(image, axis, np.complex64, fft_backend="scipy")
     assert len(calls) == 16
-    assert "MODEL" not in result
+    assert "MODEL" not in image
     np.testing.assert_array_equal(original_sky, saved_sky)
-    assert result.attrs["data_groups"]["uv_model"]["visibility"] == "OUTPUT"
+    assert image.attrs["data_groups"]["uv_model"]["visibility"] == "OUTPUT"
 
 
 @pytest.mark.parametrize(

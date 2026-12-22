@@ -5,7 +5,8 @@ def form_residual_grid_from_cache(
     image_data_group_in_model="residual",
     grid_kind="continuum",
 ):
-    """Form a residual UV grid from cached observed and model grids.
+    """Turn a model UV grid into the residual grid, in place, with a cached
+    observed grid.
 
     The inputs may be globally reduced MFS Taylor grids or task-local,
     frequency-resolved MVC grids. Their visibility grids are subtracted, while
@@ -21,7 +22,10 @@ def form_residual_grid_from_cache(
     observed_grid_xds : xarray.Dataset
         Cached observed-data UV grid.
     model_grid_xds : xarray.Dataset
-        Predicted-model UV grid for the current cycle.
+        Predicted-model UV grid for the current cycle. Changed in place: its
+        visibility grid becomes ``observed - model``, its normalization the
+        cached observed normalization, and its ``visibility_grid_source``
+        attribute ``"cached_observed_minus_model"``.
     image_data_group_in_observed : str, optional
         Observed-grid data group registering ``visibility`` and
         ``visibility_normalization``.
@@ -33,13 +37,8 @@ def form_residual_grid_from_cache(
 
     Returns
     -------
-    xarray.Dataset
-        A copy of ``model_grid_xds`` whose visibility grid is
-        ``observed - model`` and whose normalization is the cached observed
-        normalization.
+    None
     """
-    import copy
-
     import numpy as np
     import xarray as xr
 
@@ -109,13 +108,11 @@ def form_residual_grid_from_cache(
             "identical dimensions and shapes."
         )
 
-    residual_xds = model_grid_xds.copy(deep=False)
-    residual_xds.attrs = copy.deepcopy(model_grid_xds.attrs)
     residual_values = np.subtract(
         observed_grid.values,
         model_grid.values,
     )
-    residual_xds[model_names["visibility"]] = xr.DataArray(
+    model_grid_xds[model_names["visibility"]] = xr.DataArray(
         residual_values,
         dims=model_grid.dims,
         coords=model_grid.coords,
@@ -127,8 +124,7 @@ def form_residual_grid_from_cache(
             ),
         },
     )
-    residual_xds[model_names["visibility_normalization"]] = observed_normalization.copy(
-        deep=True
+    model_grid_xds[model_names["visibility_normalization"]] = (
+        observed_normalization.copy(deep=True)
     )
-    residual_xds.attrs["visibility_grid_source"] = "cached_observed_minus_model"
-    return residual_xds
+    model_grid_xds.attrs["visibility_grid_source"] = "cached_observed_minus_model"

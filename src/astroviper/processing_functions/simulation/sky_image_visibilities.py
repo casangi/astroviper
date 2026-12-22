@@ -132,7 +132,7 @@ def sky_image_visibilities(
         },
         attrs={"type": "image_dataset", "data_groups": {"model": {"sky": "SKY"}}},
     )
-    img_xds = transform_polarization_basis(img_xds, new_polarization_basis=basis)
+    transform_polarization_basis(img_xds, new_polarization_basis=basis)
     correlations = [str(p) for p in img_xds.polarization.values]
     if correlations != polarization:
         missing = sorted(set(polarization) - set(correlations))
@@ -209,7 +209,7 @@ def sky_image_visibilities(
             "cell_size": np.array([l[1] - l[0], m[1] - m[0]]),
             "fft_padding": fft_padding,
         }
-        img_xds = fft_norm_img_xds(
+        fft_norm_img_xds(
             img_xds,
             image_params=image_params,
             image_data_group_in_name="model",

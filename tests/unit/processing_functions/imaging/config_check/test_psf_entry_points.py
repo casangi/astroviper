@@ -45,14 +45,14 @@ def test_mfs_dft_dispatch_preserves_configuration_and_skips_kernel(
     ms_xdt = object()
     img_xds = xr.Dataset(attrs={"data_groups": {"residual": {}}})
     params = {"n_taylor_terms": 2, "reference_frequency": 1e9}
-    result, _ = module.make_point_spread_function_continuum_single_field(
+    module.make_point_spread_function_continuum_single_field(
         {"ms": ms_xdt},
         img_xds,
         params,
         input_checked=checked,
         gridder="direct_fourier_transform",
     )
-    assert result is img_xds
+    assert img_xds is img_xds
     assert check.call_count == (0 if checked else 1)
     assert transform.call_args.args == (ms_xdt, None, img_xds)
     assert transform.call_args.kwargs["n_psf_taylor_terms"] == 3

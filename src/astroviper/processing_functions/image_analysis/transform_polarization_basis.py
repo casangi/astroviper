@@ -231,7 +231,7 @@ def transform_polarization_basis(
     new_polarization_basis: str,
     transformation_matrix: np.ndarray | None = None,
     overwrite: bool = True,
-) -> xr.Dataset:
+) -> xr.Dataset | None:
     """Transform the polarization basis of every data variable in an image dataset.
 
     Output polarization labels are determined by :func:`select_transform_matrix`
@@ -261,15 +261,16 @@ def transform_polarization_basis(
         is only used for the output-label fallback lookup and is otherwise
         ignored.
     overwrite : bool, default True
-        If ``True`` the input dataset is modified in place.
-        If ``False`` a deep copy is returned with its data variables
-        transformed and the input left untouched.
+        If ``True`` the input dataset is changed in place (its data variables
+        transformed, its ``polarization`` coordinate updated) and nothing is
+        returned. If ``False`` a deep copy is transformed and returned, and the
+        input is left untouched.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with transformed data variables and an updated
-        ``polarization`` coordinate.
+    xr.Dataset or None
+        With ``overwrite=False``, the transformed copy; with ``overwrite=True``,
+        ``None``.
     """
     if overwrite:
         img_transformed_xds = img_xds
@@ -399,14 +400,14 @@ def transform_polarization_basis(
                 # F-contiguous.
                 img_transformed_xds[var_name].values[:] = transformed
 
-    # Update the polarization labels in place on the (possibly copied) dataset
-    # and return it. ``assign_coords`` would return a *new* object and leave the
-    # caller's coordinate stale; doing it in place keeps overwrite=True a true
-    # in-place operation -- the returned dataset is the input, now fully
-    # consistent (transformed data *and* the new labels).
+    # Update the polarization labels in place on the (possibly copied) dataset.
+    # ``assign_coords`` would return a *new* object and leave the caller's
+    # coordinate stale; doing it in place keeps overwrite=True a true in-place
+    # operation (transformed data *and* the new labels).
     img_transformed_xds.coords["polarization"] = new_pol_labels
 
-    return img_transformed_xds
+    if not overwrite:
+        return img_transformed_xds
 
 
 def correlation_variables_to_stokes(img_xds, correlations):

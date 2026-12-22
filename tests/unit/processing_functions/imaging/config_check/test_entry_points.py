@@ -230,7 +230,7 @@ def test_append_passes_checked_flag_to_model_update_node(monkeypatch, checked):
     monkeypatch.setattr(
         module,
         "_prepare_continuum_image",
-        lambda data, params, **kwargs: (data, xr.Dataset(), None),
+        lambda data, params, **kwargs: (xr.Dataset(), None),
     )
     params = {
         "input_checked": checked,

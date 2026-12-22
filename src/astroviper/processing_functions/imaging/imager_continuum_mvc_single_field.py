@@ -455,7 +455,7 @@ def prepare_model_uv_mvc_single_field(
         ),
     )
 
-    mvc_xds = transform_polarization_basis(
+    transform_polarization_basis(
         mvc_xds,
         new_polarization_basis=(instrument_polarization_basis),
         overwrite=True,
@@ -463,7 +463,7 @@ def prepare_model_uv_mvc_single_field(
 
     complex_dtype = np.complex64 if single_precision_image else np.complex128
 
-    mvc_xds = GridderAntiAlias.image_to_uv(
+    GridderAntiAlias.image_to_uv(
         mvc_xds,
         image_params=image_params,
         plane_dim="frequency",
@@ -1646,6 +1646,7 @@ def make_undeconvolved_image_mvc_single_field(
         Processing Set partition containing visibilities and imaging weights.
     img_xds : xarray.Dataset
         MVC image dataset updated with channelized residual UV grids.
+        Changed in place: the MVC residual uv cube is accumulated in it.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -1733,8 +1734,6 @@ def make_undeconvolved_image_mvc_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image dataset containing the accumulated MVC residual UV cube.
     return_df : pandas.DataFrame
         One-row timing dataframe for filtering and visibility gridding.
     """
@@ -1791,7 +1790,7 @@ def make_undeconvolved_image_mvc_single_field(
         }
     )
 
-    return img_xds, return_df
+    return return_df
 
 
 ###############################################################################
@@ -1826,6 +1825,8 @@ def make_point_spread_function_mvc_single_field(
         Processing Set partition containing prepared imaging weights.
     img_xds : xarray.Dataset
         Frequency-resolved MVC image dataset updated with UV-sampling grids.
+        Changed in place: the frequency-resolved ``UV_SAMPLING`` and
+        ``UV_SAMPLING_NORMALIZATION`` are added.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -1948,9 +1949,6 @@ def make_point_spread_function_mvc_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Dataset containing frequency-resolved ``UV_SAMPLING`` and
-        ``UV_SAMPLING_NORMALIZATION`` arrays.
     return_df : pandas.DataFrame
         One-row timing dataframe for kernel creation, visibility filtering, and
         UV-sampling gridding.
@@ -2024,7 +2022,7 @@ def make_point_spread_function_mvc_single_field(
         }
     )
 
-    return img_xds, return_df
+    return return_df
 
 
 def _restore_mvc_primary_beam_corrected(
@@ -2200,7 +2198,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         n_taylor_terms = image_params["n_taylor_terms"]
         reference_frequency = image_params["reference_frequency"]
 
-        img_xds, T_weights, weights_were_calculated = prepare_continuum_setup(
+        T_weights, weights_were_calculated = prepare_continuum_setup(
             ps_xdt,
             img_xds,
             imaging_weights_params,
@@ -2214,10 +2212,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         )
 
         start = time.time()
-        (
-            img_xds,
-            point_spread_function_return_df,
-        ) = make_point_spread_function_mvc_single_field(
+        point_spread_function_return_df = make_point_spread_function_mvc_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -2232,10 +2227,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         )
         T_make_point_spread_function = time.time() - start
 
-        (
-            img_xds,
-            primary_beam_return_df,
-        ) = make_continuum_primary_beam_single_field(
+        primary_beam_return_df = make_continuum_primary_beam_single_field(
             img_xds,
             image_params,
             image_data_group_in_name=image_data_group_out_name,
@@ -2259,7 +2251,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             }
         )
         T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
-        return img_xds, continuum_setup_timing(
+        return continuum_setup_timing(
             T_weights,
             T_make_point_spread_function,
             T_primary_beam,
@@ -2394,10 +2386,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
 
         start = time.time()
 
-        (
-            img_xds,
-            make_undeconvolved_image_return_df,
-        ) = make_undeconvolved_image_mvc_single_field(
+        make_undeconvolved_image_return_df = make_undeconvolved_image_mvc_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -2420,7 +2409,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 form_residual_grid_from_cache,
             )
 
-            img_xds = form_residual_grid_from_cache(
+            form_residual_grid_from_cache(
                 observed_visibility_grid_xds,
                 img_xds,
                 image_data_group_in_observed=image_data_group_out_name,
@@ -2430,7 +2419,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             img_xds.attrs["continuum_mode"] = "mvc"
 
         T_grid = time.time() - start
-        return img_xds, continuum_residual_update_timing(
+        return continuum_residual_update_timing(
             T_gcf,
             T_degrid,
             T_residual_vis,
@@ -2481,7 +2470,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             gridding_kernel_params, image_params["fft_padding"]
         )
 
-        img_xds = GridderAntiAlias.uv_to_image(
+        GridderAntiAlias.uv_to_image(
             img_xds,
             image_params=image_params,
             image_data_group_in_name="residual",
@@ -2504,7 +2493,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             )
 
         if is_first_cycle:
-            img_xds = GridderAntiAlias.uv_to_image(
+            GridderAntiAlias.uv_to_image(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name="residual",
@@ -2570,7 +2559,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             ]
 
         T_local_ifft = time.time() - start
-        return img_xds, T_local_ifft
+        return T_local_ifft
 
     @staticmethod
     def imaging_conclude(
@@ -2664,7 +2653,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             restoration_output,
             restoring_beam,
         )
-        return img_xds, timing_df
+        return timing_df
 
     @staticmethod
     def combine(
@@ -2695,7 +2684,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 "n_taylor_terms": n_taylor_terms,
                 "description": "At least n_taylor_terms positive-weight channels above the PB cutoff.",
             }
-            img_xds = img_xds.drop_vars("MVC_RESIDUAL_BEAM_CHANNEL_COUNT")
+            del img_xds["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"]
         effective_primary_beam = None
         if not initialize_static_products:
             if "static_xds" not in input_params:
@@ -2760,7 +2749,9 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 for name in contribution_variables
                 if name not in MVC_LOCAL_BEAM_STATIC_VARIABLES
             ]
-        img_xds = img_xds.drop_vars(contribution_variables, errors="ignore")
+        for name in contribution_variables:
+            if name in img_xds:
+                del img_xds[name]
 
         # ----------------------------------------------------------
         # Recreate the weighted common PB as a singleton-frequency image.
@@ -2800,7 +2791,10 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                     "Cannot install the effective MVC primary beam while "
                     f"variables still use the chunk frequency: {frequency_users}."
                 )
-            img_xds = img_xds.drop_dims("frequency")
+            for name in [
+                n for n, v in img_xds.variables.items() if "frequency" in v.dims
+            ]:
+                del img_xds[name]
 
         img_xds["PRIMARY_BEAM"] = effective_primary_beam
 
@@ -2813,8 +2807,6 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         )
 
         residual_group["primary_beam"] = "PRIMARY_BEAM"
-
-        return img_xds
 
     @staticmethod
     def static_products(
@@ -2855,7 +2847,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         static_variable_names = static_image_variable_names
         if mvc_model_update_approximation == "local_beam_moments":
             static_variable_names += MVC_LOCAL_BEAM_STATIC_VARIABLES
-        return img_xds, static_image_variable_names, static_variable_names
+        return static_image_variable_names, static_variable_names
 
     @staticmethod
     def fit_primary_beam_taylor(input_data, input_params):

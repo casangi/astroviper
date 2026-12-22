@@ -151,18 +151,17 @@ def load_processing_set(
         attach_observation_frequency_boundaries,
     )
 
-    def with_boundaries(ps_xdt):
-        return attach_observation_frequency_boundaries(
-            ps_xdt, observation_frequency_boundaries
-        )
-
     check_io_engine(io_engine)
     if lazy_input_data is not None:
         from astroviper.utils.measurement_set_v2_input import (
             load_processing_set_msv2,
         )
 
-        return with_boundaries(load_processing_set_msv2(lazy_input_data))
+        ps_xdt = load_processing_set_msv2(lazy_input_data)
+        attach_observation_frequency_boundaries(
+            ps_xdt, observation_frequency_boundaries
+        )
+        return ps_xdt
 
     if data_group is None and (io_engine == "chunk" or not load_correlated_data):
         data_group = stored_data_group(
@@ -177,38 +176,40 @@ def load_processing_set(
         )
         from astroviper.utils import chunk_io
 
-        return with_boundaries(
-            chunk_io.load_processing_set(
-                input_data_store,
-                sel_parms=data_selection,
-                data_group=data_group,
-                processing_set_data_group_name=processing_set_data_group_name,
-                frequency_coords=frequency_coords,
-                full_image_frequencies=full_image_frequencies,
-                frequency_boundaries=frequency_boundaries,
-                observation_frequency_boundaries=observation_frequency_boundaries,
-                instrument_polarization_basis=instrument_polarization_basis,
-                processing_function_threads=processing_function_threads,
-                load_correlated_data=load_correlated_data,
-                map_frequencies=map_visibility_frequencies_to_image,
-            )
+        ps_xdt = chunk_io.load_processing_set(
+            input_data_store,
+            sel_parms=data_selection,
+            data_group=data_group,
+            processing_set_data_group_name=processing_set_data_group_name,
+            frequency_coords=frequency_coords,
+            full_image_frequencies=full_image_frequencies,
+            frequency_boundaries=frequency_boundaries,
+            observation_frequency_boundaries=observation_frequency_boundaries,
+            instrument_polarization_basis=instrument_polarization_basis,
+            processing_function_threads=processing_function_threads,
+            load_correlated_data=load_correlated_data,
+            map_frequencies=map_visibility_frequencies_to_image,
         )
+        attach_observation_frequency_boundaries(
+            ps_xdt, observation_frequency_boundaries
+        )
+        return ps_xdt
 
     from xradio.measurement_set.load_processing_set import (
         load_processing_set as xradio_load_processing_set,
     )
 
-    return with_boundaries(
-        xradio_load_processing_set(
-            input_data_store,
-            sel_parms=data_selection,
-            data_group_name=processing_set_data_group_name,
-            drop_variables=(
-                None if load_correlated_data else [data_group["correlated_data"]]
-            ),
-            load_sub_datasets=False,
-        )
+    ps_xdt = xradio_load_processing_set(
+        input_data_store,
+        sel_parms=data_selection,
+        data_group_name=processing_set_data_group_name,
+        drop_variables=(
+            None if load_correlated_data else [data_group["correlated_data"]]
+        ),
+        load_sub_datasets=False,
     )
+    attach_observation_frequency_boundaries(ps_xdt, observation_frequency_boundaries)
+    return ps_xdt
 
 
 def open_image(io_engine, image_store):

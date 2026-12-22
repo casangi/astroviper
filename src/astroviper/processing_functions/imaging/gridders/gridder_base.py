@@ -443,8 +443,7 @@ class Gridder(metaclass=Interface):
 
         Returns
         -------
-        xarray.Dataset
-            ``img_xds``.
+        None
         """
         raise NotImplementedError
 
@@ -577,8 +576,7 @@ class Gridder(metaclass=Interface):
 
         Returns
         -------
-        xarray.Dataset
-            ``img_xds``.
+        None
 
         Raises
         ------

@@ -69,10 +69,10 @@ def valid_sample_mask(weight, weight_imaging, flag):
 
 
 def accumulate_correlation_weight_sums(
-    weight, weight_imaging, flag, image_channel_map, n_image_channels, sums=None
+    weight, weight_imaging, flag, image_channel_map, n_image_channels, sums
 ):
     """Add the per image channel and correlation weight sums of one measurement
-    set, or of a block of its integrations, to ``sums``.
+    set, or of a block of its integrations, to ``sums``, in place.
 
     Parameters
     ----------
@@ -87,28 +87,30 @@ def accumulate_correlation_weight_sums(
         Image channel of every visibility channel.
     n_image_channels : int
         Number of image channels.
-    sums : dict, optional
-        Sums of earlier calls to add to (updated in place); ``None`` starts
-        from zero.
-
-    Returns
-    -------
-    dict
+    sums : dict
+        Sums of earlier calls, changed in place: the sums of this call are added
+        to them. An empty dict starts from zero. Its entries are
         ``{name: numpy.ndarray of shape (n_image_channels, polarization)}`` for
         the names in :data:`CORRELATION_WEIGHT_SUM_NAMES`, plus ``n_samples``
         and ``n_flagged`` of shape ``(n_image_channels,)``: every sample
         (time, baseline, visibility channel, correlation) and those excluded
         from the image (flagged, or a non-finite or non-positive natural
         weight).
+
+    Returns
+    -------
+    None
     """
     weight = np.asarray(weight, dtype=np.float64)
     weight_imaging = np.asarray(weight_imaging, dtype=np.float64)
     n_pol = weight.shape[-1]
-    if sums is None:
-        sums = {
-            name: np.zeros((n_image_channels, n_pol))
-            for name in CORRELATION_WEIGHT_SUM_NAMES
-        }
+    if not sums:
+        sums.update(
+            {
+                name: np.zeros((n_image_channels, n_pol))
+                for name in CORRELATION_WEIGHT_SUM_NAMES
+            }
+        )
         sums["n_samples"] = np.zeros(n_image_channels)
         sums["n_flagged"] = np.zeros(n_image_channels)
 
@@ -139,14 +141,14 @@ def accumulate_correlation_weight_sums(
         np.full(weight.shape[2], weight.shape[0] * weight.shape[1] * n_pol),
     )
     np.add.at(sums["n_flagged"], image_channel_map, excluded.sum(axis=(0, 1, 3)))
-    return sums
 
 
 def accumulate_uv_extent(
-    uvw, frequency, valid, image_channel_map, n_image_channels, extent=None
+    uvw, frequency, valid, image_channel_map, n_image_channels, extent
 ):
     """Add the uv extent (in wavelengths) of the valid samples of one
-    measurement set, or of a block of its integrations, to ``extent``.
+    measurement set, or of a block of its integrations, to ``extent``, in
+    place.
 
     Parameters
     ----------
@@ -161,22 +163,25 @@ def accumulate_uv_extent(
         Image channel of every visibility channel.
     n_image_channels : int
         Number of image channels.
-    extent : dict, optional
-        Extent of earlier calls (updated in place); ``None`` starts empty.
+    extent : dict
+        Extent of earlier calls, changed in place: the extent of this call is
+        merged in. An empty dict starts empty. Its entries are
+        ``uv_distance_max``, ``uv_distance_min`` and ``abs_w_max``, each of
+        shape ``(n_image_channels,)``; ``-inf`` or ``inf`` for a channel
+        without valid samples.
 
     Returns
     -------
-    dict
-        ``uv_distance_max``, ``uv_distance_min`` and ``abs_w_max``, each of
-        shape ``(n_image_channels,)``; ``NaN`` for a channel without valid
-        samples.
+    None
     """
-    if extent is None:
-        extent = {
-            "uv_distance_max": np.full(n_image_channels, -np.inf),
-            "uv_distance_min": np.full(n_image_channels, np.inf),
-            "abs_w_max": np.full(n_image_channels, -np.inf),
-        }
+    if not extent:
+        extent.update(
+            {
+                "uv_distance_max": np.full(n_image_channels, -np.inf),
+                "uv_distance_min": np.full(n_image_channels, np.inf),
+                "abs_w_max": np.full(n_image_channels, -np.inf),
+            }
+        )
     uvw = np.asarray(uvw, dtype=np.float64)
     valid_any = np.asarray(valid).any(axis=-1)  # (time, baseline, frequency)
     uv_distance = np.hypot(uvw[..., 0], uvw[..., 1])[..., np.newaxis]
@@ -191,7 +196,6 @@ def accumulate_uv_extent(
     np.maximum.at(extent["uv_distance_max"], channel, uv_max[has_valid] * scale)
     np.minimum.at(extent["uv_distance_min"], channel, uv_min[has_valid] * scale)
     np.maximum.at(extent["abs_w_max"], channel, w_max[has_valid] * scale)
-    return extent
 
 
 def stokes_weight_statistics(sums, correlation_labels, stokes_labels):
@@ -297,7 +301,7 @@ def continuum_correlation_weight_sums(
     import xarray as xr
 
     labels = None
-    sums = None
+    sums = {}
     for ms in ps_xdt.values():
         group = ms.attrs["data_groups"][processing_set_data_group_name]
         current = [str(label) for label in ms.polarization.values]
@@ -316,7 +320,7 @@ def continuum_correlation_weight_sums(
                 )
                 for role in ("weight", "weight_imaging", "flag")
             )
-            sums = accumulate_correlation_weight_sums(
+            accumulate_correlation_weight_sums(
                 weight,
                 imaging,
                 flag,
@@ -415,8 +419,8 @@ def calculate_weight_statistics_single_field(
     image_frequencies = img_xds.frequency.values
     n_image_channels = image_frequencies.size
     correlation_labels = None
-    sums = None
-    extent = None
+    sums = {}
+    extent = {}
     for ms_xdt in ps_xdt.values():
         data_group = ms_xdt.attrs["data_groups"][processing_set_data_group_name]
         cross = (
@@ -450,10 +454,10 @@ def calculate_weight_statistics_single_field(
                 )
                 for variable in variables
             )
-            sums = accumulate_correlation_weight_sums(
+            accumulate_correlation_weight_sums(
                 weight, weight_imaging, flag, image_channel_map, n_image_channels, sums
             )
-            extent = accumulate_uv_extent(
+            accumulate_uv_extent(
                 uvw,
                 ms_xdt.frequency.values,
                 valid_sample_mask(weight, weight_imaging, flag),

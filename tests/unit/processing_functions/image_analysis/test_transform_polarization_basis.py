@@ -79,21 +79,20 @@ def test_psf_sidelobe_metadata_is_not_mixed_into_stokes(basis):
         attrs={"unit": "", "type": "point_spread_function_metadata"},
     )
 
-    out = transform_polarization_basis(xds, "stokes")
+    transform_polarization_basis(xds, "stokes")
 
-    assert list(out.polarization.values) == ["I", "Q", "U", "V"]
+    assert list(xds.polarization.values) == ["I", "Q", "U", "V"]
     np.testing.assert_allclose(
-        out["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"].values,
+        xds["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"].values,
         np.full(4, 0.248),
     )
 
 
 def test_overwrite_true_mutates_in_place():
     xds = _make_linear_image()
-    out = transform_polarization_basis(xds, "stokes", overwrite=True)
-    # True in-place: the same object is returned and the input is left fully
+    # True in-place: nothing is returned and the input is left fully
     # consistent -- both the data and the polarization labels are updated.
-    assert out is xds
+    assert transform_polarization_basis(xds, "stokes", overwrite=True) is None
     assert list(xds.polarization.values) == ["I", "Q"]
     np.testing.assert_allclose(xds["SKY"].isel(polarization=0).values, 10.0)
     np.testing.assert_allclose(xds["SKY"].isel(polarization=1).values, 2.0)
@@ -134,24 +133,22 @@ def test_four_correlations_to_stokes_and_back(basis, dtype):
     rtol = 1e-14 if dtype == np.complex128 else 1e-6
     xds = _make_four_correlation_image(_correlations(STOKES, basis), basis, dtype)
 
-    out = transform_polarization_basis(xds, "stokes")
-
-    assert out is xds  # in place: the dataset is the same object
-    assert list(out.polarization.values) == ["I", "Q", "U", "V"]
-    assert out["SKY"].dtype == real_dtype  # Stokes images are real
-    assert out["SKY"].values.flags["C_CONTIGUOUS"]
+    assert transform_polarization_basis(xds, "stokes") is None  # in place
+    assert list(xds.polarization.values) == ["I", "Q", "U", "V"]
+    assert xds["SKY"].dtype == real_dtype  # Stokes images are real
+    assert xds["SKY"].values.flags["C_CONTIGUOUS"]
     for plane, value in enumerate(STOKES):
-        np.testing.assert_allclose(out["SKY"].values[plane], value, rtol=rtol)
+        np.testing.assert_allclose(xds["SKY"].values[plane], value, rtol=rtol)
     # masks belong to their plane and are left alone
-    assert out["MASK"].dtype == bool and out["MASK"].values.all()
+    assert xds["MASK"].dtype == bool and xds["MASK"].values.all()
 
-    back = transform_polarization_basis(out, basis)
+    transform_polarization_basis(xds, basis)
 
-    assert list(back.polarization.values) == LABELS[basis]
-    assert back["SKY"].dtype == dtype  # the cross hands are complex again
+    assert list(xds.polarization.values) == LABELS[basis]
+    assert xds["SKY"].dtype == dtype  # the cross hands are complex again
     for plane, value in enumerate(_correlations(STOKES, basis)):
-        np.testing.assert_allclose(back["SKY"].values[plane], value, rtol=rtol)
-    assert back["MASK"].dtype == bool and back["MASK"].values.all()
+        np.testing.assert_allclose(xds["SKY"].values[plane], value, rtol=rtol)
+    assert xds["MASK"].dtype == bool and xds["MASK"].values.all()
 
 
 @pytest.mark.parametrize("basis", ["linear", "circular"])
@@ -169,11 +166,11 @@ def test_half_plane_images_give_the_stokes_parameters(basis):
     planes[2] = planes[2] - np.conj(junk)
     xds = _make_four_correlation_image(planes, basis)
 
-    out = transform_polarization_basis(xds, "stokes")
+    transform_polarization_basis(xds, "stokes")
 
-    assert out["SKY"].dtype == np.float64
+    assert xds["SKY"].dtype == np.float64
     for plane, value in enumerate(STOKES):
-        np.testing.assert_allclose(out["SKY"].values[plane], value, rtol=1e-14)
+        np.testing.assert_allclose(xds["SKY"].values[plane], value, rtol=1e-14)
 
 
 def test_two_hands_leave_every_mask_on_its_plane():
@@ -185,10 +182,10 @@ def test_two_hands_leave_every_mask_on_its_plane():
     mask[:, 2, 2] = True
     xds["MASK"] = (("polarization", "l", "m"), mask.copy())
 
-    out = transform_polarization_basis(xds, "stokes")
+    transform_polarization_basis(xds, "stokes")
 
-    assert out["MASK"].dtype == bool
-    np.testing.assert_array_equal(out["MASK"].values, mask)
+    assert xds["MASK"].dtype == bool
+    np.testing.assert_array_equal(xds["MASK"].values, mask)
 
 
 def test_two_hands_are_transformed_in_place_and_stay_real():
@@ -197,8 +194,8 @@ def test_two_hands_are_transformed_in_place_and_stay_real():
     xds["SKY"] = xds["SKY"].astype(np.float32)
     buffer = xds["SKY"].values
 
-    out = transform_polarization_basis(xds, "stokes")
+    transform_polarization_basis(xds, "stokes")
 
-    assert np.shares_memory(out["SKY"].values, buffer)
-    assert out["SKY"].dtype == np.float32
-    np.testing.assert_allclose(out["SKY"].values[:, 0, 0], [10.0, 2.0])
+    assert np.shares_memory(xds["SKY"].values, buffer)
+    assert xds["SKY"].dtype == np.float32
+    np.testing.assert_allclose(xds["SKY"].values[:, 0, 0], [10.0, 2.0])

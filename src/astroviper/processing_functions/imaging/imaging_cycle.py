@@ -56,7 +56,9 @@ def imaging_cycle(
     ps_xdt : xarray.DataTree
         Visibility data for this chunk.
     img_xds : xarray.Dataset
-        Empty image dataset for this chunk.
+        Empty image dataset for this chunk. Changed in place: it ends with the
+        final residual image, sky model, PSF and primary beam (in the Stokes
+        basis), and -- when ``restore`` is ``True`` -- the restored image.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -595,10 +597,6 @@ def imaging_cycle(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image dataset with the final residual image, sky model, PSF and primary
-        beam (in the Stokes basis), and -- when ``restore`` is ``True`` -- the
-        restored image.
     timing_df : pandas.DataFrame
         One-row frame with a ``T_*`` column per processing function plus
         ``task_id``, ``n_channels`` and ``n_cycles`` (the model updates).
@@ -673,7 +671,7 @@ def imaging_cycle(
     combined_imaging_dict = {}
 
     start = time.time()
-    img_xds, setup_return_df, setup_deconvolve_params = IMAGERS[imager].imaging_setup(
+    setup_return_df, setup_deconvolve_params = IMAGERS[imager].imaging_setup(
         ps_xdt,
         img_xds,
         image_params,
@@ -719,7 +717,7 @@ def imaging_cycle(
     while True:
         # ---- Residual-update phase ----
         start = time.time()
-        img_xds, residual_return_df = IMAGERS[imager].residual_update(
+        residual_return_df = IMAGERS[imager].residual_update(
             ps_xdt,
             img_xds,
             image_params,
@@ -738,7 +736,7 @@ def imaging_cycle(
         t_residual_update = time.time() - start
         timing["T_residual_update"] += t_residual_update
         accumulate_timing(timing, residual_return_df)
-        img_xds = IMAGERS[imager].combine(img_xds)
+        IMAGERS[imager].combine(img_xds)
         if not model_exists:
             install_clean_mask(img_xds, clean_mask)
         if auto_mask_params is not None:
@@ -903,7 +901,7 @@ def imaging_cycle(
     # restore may overwrite it. The deconvolver's primary_beam_limit is the
     # blanking cutoff when set, else the CASA pblimit default of 0.2.
     timing["T_correct_sky_by_primary_beam"] = 0.0
-    img_xds, restore_return_df = IMAGERS[imager].imaging_conclude(
+    restore_return_df = IMAGERS[imager].imaging_conclude(
         img_xds,
         cycle_control_params,
         model_exists,
@@ -923,4 +921,4 @@ def imaging_cycle(
 
     timing_df = pd.DataFrame({key: [value] for key, value in timing.items()})
 
-    return img_xds, timing_df, combined_imaging_dict
+    return timing_df, combined_imaging_dict

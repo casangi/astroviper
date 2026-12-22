@@ -69,14 +69,14 @@ def test_forward_image_fft_does_not_open_a_matplotlib_window(monkeypatch):
         },
     )
 
-    result = fft_norm_img_xds(
+    fft_norm_img_xds(
         image,
         {"image_size": [4, 4], "fft_padding": 1.0},
         fft_backend="scipy",
         gcf_xds=make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
     )
 
-    assert result["VISIBILITY_MODEL"].shape == (1, 1, 1, 4, 4)
+    assert image["VISIBILITY_MODEL"].shape == (1, 1, 1, 4, 4)
 
 
 class FFTDtypeAndOverwriteTest(unittest.TestCase):
@@ -165,8 +165,9 @@ class FourCorrelationSkyTest(unittest.TestCase):
             ifft_norm_img_xds,
         )
 
-        return ifft_norm_img_xds(
-            self._image(labels),
+        image = self._image(labels)
+        ifft_norm_img_xds(
+            image,
             image_params={"image_size": [16, 16]},
             image_data_group_in_name="residual",
             image_data_group_out_name="residual",
@@ -177,6 +178,7 @@ class FourCorrelationSkyTest(unittest.TestCase):
             fft_backend="scipy",
             gcf_xds=make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS),
         )
+        return image
 
     def test_sky_is_complex_for_four_correlations_only(self):
         four = self._transform(["XX", "XY", "YX", "YY"])
@@ -348,7 +350,7 @@ def test_rectangular_point_spread_function_and_dirty_image_are_positive(backend)
         },
     )
     kernel = make_gridding_kernel(CASA_GRIDDING_KERNEL_PARAMS)
-    result = ifft_norm_img_xds(
+    ifft_norm_img_xds(
         img_xds,
         image_params={"image_size": image_size},
         image_data_group_in_name="residual",
@@ -358,7 +360,7 @@ def test_rectangular_point_spread_function_and_dirty_image_are_positive(backend)
     )
     centre = correction_1D(kernel, n_u)[n_u // 2] * correction_1D(kernel, n_v)[n_v // 2]
     for name in ("POINT_SPREAD_FUNCTION", "SKY_RESIDUAL"):
-        image = result[name].values[0, 0]
+        image = img_xds[name].values[0, 0]
         assert image.shape == (2, 74, 100)
         np.testing.assert_allclose(image[:, 37, 50], 1.0 / centre, rtol=1e-12)
         assert (image[:, 37, 50] == image.max(axis=(-2, -1))).all()

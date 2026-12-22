@@ -476,7 +476,7 @@ def test_uv_to_image_is_normalize_dft_image(n_pol, complex_dtype):
     }
     expected = copy.deepcopy(image)
     unnormalized = expected["SKY_DIRTY"].values.copy()
-    result = GridderDirectFourierTransform.uv_to_image(
+    returned = GridderDirectFourierTransform.uv_to_image(
         image,
         image_params={},
         gcf_xds=None,
@@ -494,9 +494,9 @@ def test_uv_to_image_is_normalize_dft_image(n_pol, complex_dtype):
     )
     normalize_dft_image(expected, "dirty", uv_sampling=False)
     normalize_dft_image(expected, "dirty", uv_sampling=True)
-    assert result is image
-    assert not np.array_equal(result["SKY_DIRTY"].values, unnormalized)
-    _assert_same_dataset(result, expected)
+    assert returned is None
+    assert not np.array_equal(image["SKY_DIRTY"].values, unnormalized)
+    _assert_same_dataset(image, expected)
 
 
 def _model_image():
@@ -515,7 +515,7 @@ def _image_to_uv(
     plane_dim="taylor_term",
     new_polarization_basis=None,
 ):
-    return GridderDirectFourierTransform.image_to_uv(
+    GridderDirectFourierTransform.image_to_uv(
         image,
         image_params={},
         gcf_xds=None,
@@ -536,9 +536,8 @@ def _image_to_uv(
 def test_image_to_uv_leaves_the_model_images_as_they_are():
     image = _model_image()
     expected = copy.deepcopy(image)
-    result = _image_to_uv(image, "model_in")
-    assert result is image
-    xr.testing.assert_identical(result, expected)
+    assert _image_to_uv(image, "model_in") is None
+    xr.testing.assert_identical(image, expected)
 
 
 @pytest.mark.parametrize("plane_dim", ["frequency", "taylor_term"])
@@ -547,14 +546,13 @@ def test_image_to_uv_registers_another_output_group_as_main(plane_dim):
     the direct Fourier transform: the input group's sky image, nothing else."""
     image = _model_image()
     model = image["SKY_MODEL"].values
-    result = _image_to_uv(image, "model_out", plane_dim)
-    assert result is image
-    assert result["SKY_MODEL"].values is model
-    group = dict(result.attrs["data_groups"]["model_out"])
+    assert _image_to_uv(image, "model_out", plane_dim) is None
+    assert image["SKY_MODEL"].values is model
+    group = dict(image.attrs["data_groups"]["model_out"])
     assert group.pop("description") == "Model images for the direct Fourier transform."
     group.pop("date")
     assert group == {"sky": "SKY_MODEL"}
-    assert result.attrs["data_groups"]["model_in"] == {"sky": "SKY_MODEL"}
+    assert image.attrs["data_groups"]["model_in"] == {"sky": "SKY_MODEL"}
 
 
 @pytest.mark.parametrize(

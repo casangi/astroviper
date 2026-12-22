@@ -367,7 +367,8 @@ def make_continuum_primary_beam_single_field(
     ----------
     img_xds : xarray.Dataset
         Image dataset with ``time``, ``frequency``, ``polarization``, ``l`` and
-        ``m`` coordinates. Modified in place.
+        ``m`` coordinates. Changed in place: ``PRIMARY_BEAM`` is added, unless
+        it already exists.
     image_params : dict
         Image geometry. Must contain ``"image_size"`` (``(nx, ny)``) and
         ``"cell_size"`` (l, m cell sizes in radians). The image centre is derived
@@ -397,9 +398,6 @@ def make_continuum_primary_beam_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The input dataset with ``PRIMARY_BEAM`` added (or unchanged if it
-        already existed).
     return_df : pandas.DataFrame
         One-row timing frame with the ``T_primary_beam`` column.
 
@@ -447,7 +445,7 @@ def make_continuum_primary_beam_single_field(
 
     data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
     if data_group.get("primary_beam", None) is not None:
-        return img_xds, pd.DataFrame({"T_primary_beam": [0.0]})
+        return pd.DataFrame({"T_primary_beam": [0.0]})
 
     image_data_group_in, image_data_group_out = create_data_groups_in_and_out(
         img_xds,
@@ -486,4 +484,4 @@ def make_continuum_primary_beam_single_field(
         description="Added primary beam to data group.",
     )
 
-    return img_xds, pd.DataFrame({"T_primary_beam": [time.time() - start]})
+    return pd.DataFrame({"T_primary_beam": [time.time() - start]})

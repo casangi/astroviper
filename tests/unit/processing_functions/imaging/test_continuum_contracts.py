@@ -202,15 +202,14 @@ def _grid(axis, value):
 @pytest.mark.parametrize("axis", ["frequency", "taylor_term"])
 def test_cached_residual_owns_arrays_and_nested_metadata(axis):
     observed, model = _grid(axis, 4 + 3j), _grid(axis, 1 + 2j)
-    residual = form_residual_grid_from_cache(observed, model)
-    np.testing.assert_array_equal(residual.GRID, 3 + 1j)
-    residual.GRID.values[:] = 100
-    residual.SUM.values[:] = 100
-    residual.attrs["data_groups"]["residual"]["visibility"] = "OTHER"
+    assert form_residual_grid_from_cache(observed, model) is None
+    np.testing.assert_array_equal(model.GRID, 3 + 1j)
+    model.GRID.values[:] = 100
+    model.SUM.values[:] = 100
+    model.attrs["data_groups"]["residual"]["visibility"] = "OTHER"
     np.testing.assert_array_equal(observed.GRID, 4 + 3j)
-    np.testing.assert_array_equal(model.GRID, 1 + 2j)
     np.testing.assert_array_equal(observed.SUM, [2, 3])
-    assert model.attrs["data_groups"]["residual"]["visibility"] == "GRID"
+    assert observed.attrs["data_groups"]["residual"]["visibility"] == "GRID"
 
 
 @pytest.mark.parametrize("axis", ["frequency", "taylor_term"])

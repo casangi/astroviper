@@ -235,8 +235,9 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   calls the stage function of its mode and holds the glue of its mode; for
   the cube, `imaging_setup` adds the PSF of twice the
   image size, `residual_update` sequences the stage itself, `combine`
-  returns the image as it is, and `imaging_conclude` makes the zero model
-  and calls the restore.
+  leaves the image as it is, and `imaging_conclude` makes the zero model
+  and calls the restore. A method changes the image in place and returns
+  only its other results (AGENTS.md, one name per object).
 - **Stage functions** — in the stage directories `imaging_setup/`,
   `residual_update/`, `model_update/` and `imaging_conclude/`: the science
   of each stage. Those of the setup, the model update and the restore, and

@@ -52,7 +52,9 @@ def image_cube_single_field(
     ps_xdt : xarray.DataTree
         Visibility data for this chunk.
     img_xds : xarray.Dataset
-        Empty image dataset for this chunk.
+        Empty image dataset for this chunk. Changed in place: it ends with the
+        final residual image, sky model, PSF and primary beam (in the Stokes
+        basis), and -- when ``restore`` is ``True`` -- the restored image.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -591,10 +593,6 @@ def image_cube_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image dataset with the final residual image, sky model, PSF and primary
-        beam (in the Stokes basis), and -- when ``restore`` is ``True`` -- the
-        restored image.
     timing_df : pandas.DataFrame
         One-row frame with a ``T_*`` column per processing function plus
         ``task_id``, ``n_channels`` and ``n_cycles`` (the model updates).

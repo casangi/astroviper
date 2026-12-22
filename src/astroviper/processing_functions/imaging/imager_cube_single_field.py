@@ -50,7 +50,7 @@ class ImagerCubeSingleField(ImagerCube):
         # turns to Stokes on img_xds.
         correlation_coords = img_xds.polarization.values.copy()
 
-        img_xds, timing_df = imaging_setup_single_field(
+        timing_df = imaging_setup_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -93,7 +93,7 @@ class ImagerCubeSingleField(ImagerCube):
             )
             timing_df["T_subtraction_psf"] = time.time() - start
             setup_deconvolve_params["subtraction_psf_cube"] = subtraction_psf_cube
-        return img_xds, timing_df, setup_deconvolve_params
+        return timing_df, setup_deconvolve_params
 
     @staticmethod
     def residual_update(
@@ -189,7 +189,7 @@ class ImagerCubeSingleField(ImagerCube):
 
             # The model stays out of the dataset, in the Stokes basis, until the
             # dataset is back in that basis below.
-            img_xds, model, T_fft_degrid, T_transform_pol, T_degrid = (
+            model, T_fft_degrid, T_transform_pol, T_degrid = (
                 predict_model_visibilities_single_field(
                     ps_xdt,
                     img_xds,
@@ -220,7 +220,7 @@ class ImagerCubeSingleField(ImagerCube):
             # imaging_setup returns the dataset in the Stokes basis; the residual
             # is gridded in the correlation (instrument) basis.
             start = time.time()
-            img_xds = transform_polarization_basis(
+            transform_polarization_basis(
                 img_xds,
                 new_polarization_basis=instrument_polarization_basis,
                 overwrite=True,
@@ -229,25 +229,23 @@ class ImagerCubeSingleField(ImagerCube):
 
         # Only the visibility grid: the setup has made the PSF.
         start = time.time()
-        img_xds, make_undeconvolved_image_return_df = (
-            make_undeconvolved_image_single_field(
-                ps_xdt,
-                img_xds,
-                image_params,
-                gcf_xds,
-                False,
-                ms_data_group_in_name=ps_data_group_name,
-                image_data_group_out_name=image_data_group_out_name,
-                processing_function_threads=processing_function_threads,
-                complex_dtype=complex_dtype,
-                gridder=gridder,
-                kernels=kernels,
-            )
+        make_undeconvolved_image_return_df = make_undeconvolved_image_single_field(
+            ps_xdt,
+            img_xds,
+            image_params,
+            gcf_xds,
+            False,
+            ms_data_group_in_name=ps_data_group_name,
+            image_data_group_out_name=image_data_group_out_name,
+            processing_function_threads=processing_function_threads,
+            complex_dtype=complex_dtype,
+            gridder=gridder,
+            kernels=kernels,
         )
         T_grid = time.time() - start
 
         start = time.time()
-        img_xds = GRIDDERS[gridder].uv_to_image(
+        GRIDDERS[gridder].uv_to_image(
             img_xds,
             image_params=image_params,
             image_data_group_in_name=image_data_group_out_name,
@@ -267,7 +265,7 @@ class ImagerCubeSingleField(ImagerCube):
         logger.debug("Memory usage after residual update " + str(get_rss_gb()) + " GB")
 
         start = time.time()
-        img_xds = transform_polarization_basis(
+        transform_polarization_basis(
             img_xds, new_polarization_basis="stokes", overwrite=True
         )
         if model_exists:
@@ -291,12 +289,11 @@ class ImagerCubeSingleField(ImagerCube):
         # The fine-grained gridding timings (T_vis_mask, T_uv_sampling_grid, zero
         # as the setup makes that grid, and T_vis_grid).
         return_df = pd.concat([return_df, make_undeconvolved_image_return_df], axis=1)
-        return img_xds, return_df
+        return return_df
 
     @staticmethod
     def combine(img_xds):
         """:meth:`~astroviper.processing_functions.imaging.imager_cube_base.ImagerCube.combine`: one task makes the whole cube."""
-        return img_xds
 
     @staticmethod
     def auto_mask(
@@ -438,7 +435,7 @@ class ImagerCubeSingleField(ImagerCube):
                 restore_image,
             )
 
-            img_xds, restore_return_df = restore_image(
+            restore_return_df = restore_image(
                 img_xds,
                 image_data_group_in_residual_name="residual",
                 image_data_group_in_model_name="model",
@@ -456,4 +453,4 @@ class ImagerCubeSingleField(ImagerCube):
                 ),
                 fft_backend=fft_backend,
             )
-        return img_xds, restore_return_df
+        return restore_return_df

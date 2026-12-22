@@ -138,8 +138,8 @@ class TestRestoreImage:
         # centred unit-peak clean beam.
         delta = 1.0e-3
         xds = _make_restore_xds(beams={(0, 0): (8.0 * delta, 4.0 * delta, 0.0)})
-        out, _ = restore_image(xds)
-        restored = out["SKY_RESTORED"].values
+        restore_image(xds)
+        restored = xds["SKY_RESTORED"].values
         expected = elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float32)
         for pp in range(restored.shape[2]):
             np.testing.assert_allclose(restored[0, 0, pp], expected, atol=1e-5)
@@ -155,8 +155,8 @@ class TestRestoreImage:
             residual=residual.copy(),
             model=model.copy(),
         )
-        out, _ = restore_image(xds)
-        restored = out["SKY_RESTORED"].values
+        restore_image(xds)
+        restored = xds["SKY_RESTORED"].values
         beam = elliptical_gaussian_kernel(64, 64, 8.0, 4.0, 0.0, np.float32)
         for pp in range(2):
             expected = 3.0 * beam + residual[0, 0, pp]
@@ -185,8 +185,8 @@ class TestRestoreImage:
             dtype=np.float64,
             delta=delta,
         )
-        out, _ = restore_image(xds)
-        beam_img = out["SKY_RESTORED"].values  # the centred clean beam
+        restore_image(xds)
+        beam_img = xds["SKY_RESTORED"].values  # the centred clean beam
 
         # Feed the restored beam back in as a PSF and fit it.
         psf_xds = xr.Dataset(
@@ -197,19 +197,19 @@ class TestRestoreImage:
                 )
             },
             coords={
-                k: out.coords[k]
+                k: xds.coords[k]
                 for k in ("time", "frequency", "polarization", "l", "m")
             },
         )
         psf_xds.attrs["data_groups"] = {
             "image": {"point_spread_function": "POINT_SPREAD_FUNCTION"}
         }
-        fitted = point_spread_function_gaussian_fit(
+        point_spread_function_gaussian_fit(
             psf_xds,
             image_data_group_in_name="image",
             image_data_group_out_name="image",
         )
-        params = fitted["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, 0, 0]
+        params = psf_xds["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].values[0, 0, 0]
         rec_major, rec_minor, rec_pa = params
         assert rec_major == pytest.approx(major_pix * delta, rel=0.05)
         assert rec_minor == pytest.approx(minor_pix * delta, rel=0.05)
@@ -219,24 +219,24 @@ class TestRestoreImage:
         # Self-times like the other imaging processing functions: a one-row
         # frame with a non-negative T_restore (seconds).
         xds = _make_restore_xds()
-        out, return_df = restore_image(xds)
+        return_df = restore_image(xds)
         assert list(return_df.columns) == ["T_restore"]
         assert len(return_df) == 1
         assert float(return_df["T_restore"].iloc[0]) >= 0.0
 
     def test_registers_restored_data_group_and_preserves_dtype(self):
         xds = _make_restore_xds(dtype=np.float32)
-        out, _ = restore_image(xds)
-        assert "restored" in out.attrs["data_groups"]
-        assert out.attrs["data_groups"]["restored"]["sky"] == "SKY_RESTORED"
+        restore_image(xds)
+        assert "restored" in xds.attrs["data_groups"]
+        assert xds.attrs["data_groups"]["restored"]["sky"] == "SKY_RESTORED"
         # Inherited the residual group's beam-fit role.
         assert (
-            out.attrs["data_groups"]["restored"][
+            xds.attrs["data_groups"]["restored"][
                 "beam_fit_params_point_spread_function"
             ]
             == "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
         )
-        assert out["SKY_RESTORED"].dtype == np.float32
+        assert xds["SKY_RESTORED"].dtype == np.float32
 
     def test_does_not_mutate_inputs(self):
         xds = _make_restore_xds()
@@ -259,20 +259,20 @@ class TestRestoreImage:
         xds_default = _make_restore_xds(
             beams=beams, residual=residual.copy(), model=model.copy()
         )
-        out_default, _ = restore_image(xds_default)
+        restore_image(xds_default)
 
         xds_consume = _make_restore_xds(
             beams=beams, residual=residual.copy(), model=model.copy()
         )
         model_buffer = xds_consume["SKY_MODEL"].values
-        out_consume, _ = restore_image(xds_consume, consume_model=True)
+        restore_image(xds_consume, consume_model=True)
 
         np.testing.assert_array_equal(
-            out_consume["SKY_RESTORED"].values, out_default["SKY_RESTORED"].values
+            xds_consume["SKY_RESTORED"].values, xds_default["SKY_RESTORED"].values
         )
-        assert np.shares_memory(out_consume["SKY_RESTORED"].values, model_buffer)
-        assert "SKY_MODEL" not in out_consume
-        np.testing.assert_array_equal(out_consume["SKY_RESIDUAL"].values, residual)
+        assert np.shares_memory(xds_consume["SKY_RESTORED"].values, model_buffer)
+        assert "SKY_MODEL" not in xds_consume
+        np.testing.assert_array_equal(xds_consume["SKY_RESIDUAL"].values, residual)
 
     def test_consume_model_dtype_mismatch_falls_back(self):
         # Model/residual dtype mismatch: the buffer cannot be reused, so the
@@ -292,7 +292,7 @@ class TestRestoreImage:
             residual=residual.copy(),
             model=model.copy(),
         )
-        out_default, _ = restore_image(xds_default)
+        restore_image(xds_default)
 
         xds_consume = _make_restore_xds(
             npol=1,
@@ -302,13 +302,13 @@ class TestRestoreImage:
             residual=residual.copy(),
             model=model.copy(),
         )
-        out_consume, _ = restore_image(xds_consume, consume_model=True)
+        restore_image(xds_consume, consume_model=True)
 
         np.testing.assert_array_equal(
-            out_consume["SKY_RESTORED"].values, out_default["SKY_RESTORED"].values
+            xds_consume["SKY_RESTORED"].values, xds_default["SKY_RESTORED"].values
         )
-        assert "SKY_MODEL" in out_consume
-        np.testing.assert_array_equal(out_consume["SKY_MODEL"].values, model)
+        assert "SKY_MODEL" in xds_consume
+        np.testing.assert_array_equal(xds_consume["SKY_MODEL"].values, model)
 
     def test_nan_beam_falls_back_to_residual(self):
         rng = np.random.default_rng(1)
@@ -319,9 +319,9 @@ class TestRestoreImage:
         xds = _make_restore_xds(
             ny=32, nx=32, beams={}, residual=residual.copy(), model=model.copy()
         )
-        out, _ = restore_image(xds)
+        restore_image(xds)
         # Undefined beam -> restored == residual (model not restored).
-        np.testing.assert_array_equal(out["SKY_RESTORED"].values, residual)
+        np.testing.assert_array_equal(xds["SKY_RESTORED"].values, residual)
 
     def test_empty_model_plane_gives_residual(self):
         delta = 1.0e-3
@@ -336,8 +336,8 @@ class TestRestoreImage:
             residual=residual.copy(),
             model=model.copy(),
         )
-        out, _ = restore_image(xds)
-        np.testing.assert_array_equal(out["SKY_RESTORED"].values, residual)
+        restore_image(xds)
+        np.testing.assert_array_equal(xds["SKY_RESTORED"].values, residual)
 
 
 class TestEllipticalGaussianUvTaper:
@@ -421,33 +421,33 @@ class TestPrimaryBeamCorrectionInRestore:
             _make_restore_xds(beams=self.beams, residual=residual, model=model)
         )
         primary_beam = xds["PRIMARY_BEAM"].values
-        out, return_df = restore_image(xds, restoration_output="both")
-        corrected = out["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
+        return_df = restore_image(xds, restoration_output="both")
+        corrected = xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
         inside = primary_beam >= 0.2
         # the true sky convolved with the beam: the restored image of the
         # model divided by the primary beam at the source, with no residual
         true_flux = model / np.where(inside, primary_beam, np.nan)
-        reference = restore_image(
-            _make_restore_xds(
-                beams=self.beams,
-                residual=np.zeros_like(residual),
-                model=np.nan_to_num(true_flux).astype(model.dtype),
-            )
-        )[0]["SKY_RESTORED"].values
+        reference_xds = _make_restore_xds(
+            beams=self.beams,
+            residual=np.zeros_like(residual),
+            model=np.nan_to_num(true_flux).astype(model.dtype),
+        )
+        restore_image(reference_xds)
+        reference = reference_xds["SKY_RESTORED"].values
         expected = reference + residual / primary_beam
         np.testing.assert_allclose(
             corrected[inside], expected[inside], rtol=1e-5, atol=1e-6
         )
         assert np.isnan(corrected[~inside]).all()
-        assert out.attrs["data_groups"]["restored"]["sky_primary_beam_corrected"] == (
+        assert xds.attrs["data_groups"]["restored"]["sky_primary_beam_corrected"] == (
             "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
         )
         assert list(return_df.columns) == ["T_restore", "T_correct_sky_by_primary_beam"]
         # the restored image itself is unchanged by the correction
-        plain = restore_image(
-            _make_restore_xds(beams=self.beams, residual=residual, model=model)
-        )[0]["SKY_RESTORED"].values
-        np.testing.assert_array_equal(out["SKY_RESTORED"].values, plain)
+        plain_xds = _make_restore_xds(beams=self.beams, residual=residual, model=model)
+        restore_image(plain_xds)
+        plain = plain_xds["SKY_RESTORED"].values
+        np.testing.assert_array_equal(xds["SKY_RESTORED"].values, plain)
 
     def test_differs_from_dividing_the_restored_image_beside_a_source(self):
         # Dividing the restored image (the CASA convention) carries the
@@ -459,9 +459,9 @@ class TestPrimaryBeamCorrectionInRestore:
             _make_restore_xds(beams=self.beams, residual=residual, model=model)
         )
         primary_beam = xds["PRIMARY_BEAM"].values
-        out, _ = restore_image(xds, restoration_output="both")
-        corrected = out["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
-        divided = out["SKY_RESTORED"].values / primary_beam
+        restore_image(xds, restoration_output="both")
+        corrected = xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values
+        divided = xds["SKY_RESTORED"].values / primary_beam
         np.testing.assert_allclose(
             corrected[0, 0, 0, 20, 44], divided[0, 0, 0, 20, 44], rtol=1e-6
         )
@@ -471,18 +471,18 @@ class TestPrimaryBeamCorrectionInRestore:
 
     def test_consume_model_gives_the_same_corrected_image(self):
         residual, model = self._inputs()
-        xds = _with_primary_beam(
+        reference = _with_primary_beam(
             _make_restore_xds(
                 beams=self.beams, residual=residual.copy(), model=model.copy()
             )
         )
-        reference = restore_image(xds, restoration_output="both")[0]
-        xds = _with_primary_beam(
+        restore_image(reference, restoration_output="both")
+        consumed = _with_primary_beam(
             _make_restore_xds(
                 beams=self.beams, residual=residual.copy(), model=model.copy()
             )
         )
-        consumed = restore_image(xds, consume_model=True, restoration_output="both")[0]
+        restore_image(consumed, consume_model=True, restoration_output="both")
         np.testing.assert_array_equal(
             consumed["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values,
             reference["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values,
@@ -495,7 +495,7 @@ class TestPrimaryBeamCorrectionInRestore:
         xds = _with_primary_beam(
             _make_restore_xds(beams=self.beams, residual=residual, model=model)
         )
-        reference = restore_image(xds, restoration_output="both")[0]
+        restore_image(xds, restoration_output="both")
 
         products, _ = restore_image_arrays(
             residual,
@@ -510,7 +510,7 @@ class TestPrimaryBeamCorrectionInRestore:
         assert set(products) == {"primary_beam_corrected"}
         np.testing.assert_array_equal(
             products["primary_beam_corrected"],
-            reference.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values,
+            xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values,
         )
 
     def test_zero_limit_excludes_zero_and_nonfinite_primary_beam_pixels(self):
@@ -522,12 +522,12 @@ class TestPrimaryBeamCorrectionInRestore:
         primary_beam = xds.PRIMARY_BEAM.values
         primary_beam[..., 0, 0] = np.nan
 
-        out, _ = restore_image(
+        restore_image(
             xds,
             restoration_output="both",
             primary_beam_limit=0.0,
         )
-        corrected = out.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values
+        corrected = xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values
         supported = np.isfinite(primary_beam) & (primary_beam > 0.0)
 
         assert np.isfinite(corrected[supported]).all()
@@ -540,8 +540,8 @@ class TestPrimaryBeamCorrectionInRestore:
                 beams=self.beams, residual=residual, model=model, dtype=np.float64
             )
         )
-        out, _ = restore_image(xds, restoration_output="both", primary_beam_limit=0.6)
-        corrected = out["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"]
+        restore_image(xds, restoration_output="both", primary_beam_limit=0.6)
+        corrected = xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"]
         assert corrected.dtype == np.float64
         assert np.isnan(corrected.values[xds["PRIMARY_BEAM"].values < 0.6]).all()
         # no clean beam: the model is not restored and not convolved
@@ -551,12 +551,12 @@ class TestPrimaryBeamCorrectionInRestore:
                 beams={(0, 0): (np.nan, np.nan, 0.0)}, residual=residual, model=model
             )
         )
-        out, _ = restore_image(xds, restoration_output="both")
+        restore_image(xds, restoration_output="both")
         primary_beam = xds["PRIMARY_BEAM"].values
         inside = primary_beam >= 0.2
         expected = (model + residual) / primary_beam
         np.testing.assert_allclose(
-            out["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values[inside],
+            xds["SKY_RESTORED_PRIMARY_BEAM_CORRECTED"].values[inside],
             expected[inside],
             rtol=1e-6,
         )
@@ -615,11 +615,10 @@ def test_cube_restoration_selector_matches_both_products(
     image["PRIMARY_BEAM"] = xr.full_like(image.SKY_RESIDUAL, 0.5)
     image.PRIMARY_BEAM.values[..., 0, :] = 0
     image.attrs["data_groups"]["residual"]["primary_beam"] = "PRIMARY_BEAM"
-    reference, _ = restore_image(
-        image.copy(deep=True), restoration_output="both", restoring_beam=restoring_beam
-    )
+    reference = image.copy(deep=True)
+    restore_image(reference, restoration_output="both", restoring_beam=restoring_beam)
     model = image.SKY_MODEL.copy(deep=True)
-    result, _ = restore_image(
+    restore_image(
         image,
         restoration_output=output,
         consume_model=consume_model,
@@ -627,24 +626,24 @@ def test_cube_restoration_selector_matches_both_products(
     )
     apparent = output in ("apparent", "both")
     corrected = output in ("primary_beam_corrected", "both")
-    assert ("SKY_RESTORED" in result) == apparent
-    assert ("SKY_RESTORED_PRIMARY_BEAM_CORRECTED" in result) == corrected
+    assert ("SKY_RESTORED" in image) == apparent
+    assert ("SKY_RESTORED_PRIMARY_BEAM_CORRECTED" in image) == corrected
     for name in ("SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"):
-        if name in result:
+        if name in image:
             if restoring_beam is not None and output == "apparent":
                 # One inverse transform of both terms; "both" has one per term.
                 atol = 10 * np.finfo(dtype).eps * float(np.abs(reference[name]).max())
                 np.testing.assert_allclose(
-                    result[name], reference[name], rtol=0, atol=atol
+                    image[name], reference[name], rtol=0, atol=atol
                 )
             else:
-                np.testing.assert_array_equal(result[name], reference[name])
-            assert result[name].dtype == dtype
-    assert result.attrs["data_groups"]["restored"]["sky"] == (
+                np.testing.assert_array_equal(image[name], reference[name])
+            assert image[name].dtype == dtype
+    assert image.attrs["data_groups"]["restored"]["sky"] == (
         "SKY_RESTORED" if apparent else "SKY_RESTORED_PRIMARY_BEAM_CORRECTED"
     )
     if not apparent or not consume_model:
-        xr.testing.assert_identical(result.SKY_MODEL, model)
+        xr.testing.assert_identical(image.SKY_MODEL, model)
 
 
 @pytest.mark.parametrize("output", [True, False, "unknown", None])
@@ -727,16 +726,16 @@ def _divided(plane, primary_beam_plane, outside, dtype=np.float64):
 
 
 def _restored(xds, output, consume_model, restoring_beam):
-    out, _ = restore_image(
+    restore_image(
         xds,
         restoration_output=output,
         consume_model=consume_model,
         restoring_beam=restoring_beam,
     )
     return {
-        name: out[name].values
+        name: xds[name].values
         for name in ("SKY_RESTORED", "SKY_RESTORED_PRIMARY_BEAM_CORRECTED")
-        if name in out
+        if name in xds
     }
 
 
@@ -961,14 +960,14 @@ def test_an_overflowing_quotient_is_the_only_nonfinite_pixel(output):
     expected = ~(xds.PRIMARY_BEAM.values > 0)
     expected[0, 0, 0, 30, 30] = True
     with np.errstate(over="ignore"):
-        out, _ = restore_image(
+        restore_image(
             xds,
             restoration_output=output,
             restoring_beam=TARGET,
             primary_beam_limit=0.0,
             input_checked=True,
         )
-    corrected = out.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values
+    corrected = xds.SKY_RESTORED_PRIMARY_BEAM_CORRECTED.values
     np.testing.assert_array_equal(np.isnan(corrected), expected)
     assert np.isfinite(corrected[~expected]).all()
 
@@ -1107,9 +1106,9 @@ def test_restored_beam_variable_holds_the_target_in_every_plane():
     }
     xds = _target_inputs(np.float32, nf=3, beams=beams)
     residual = xds.SKY_RESIDUAL.copy(deep=True)
-    out, _ = restore_image(xds, restoration_output="both", restoring_beam=TARGET)
-    restored_beam = out.BEAM_FIT_PARAMS_SKY_RESTORED
-    psf_beam = out.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION
+    restore_image(xds, restoration_output="both", restoring_beam=TARGET)
+    restored_beam = xds.BEAM_FIT_PARAMS_SKY_RESTORED
+    psf_beam = xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION
     assert restored_beam.dtype == np.float64
     # Labelled as xradio's BeamFitParamsArray, whose writers require it.
     assert restored_beam.dims == (*psf_beam.dims[:-1], "beam_params_label")
@@ -1119,10 +1118,10 @@ def test_restored_beam_variable_holds_the_target_in_every_plane():
         restored_beam.values, np.broadcast_to(TARGET, psf_beam.shape)
     )
     assert restored_beam.attrs == {"type": "beam_fit_params_sky", "units": "rad"}
-    restored_group = out.attrs["data_groups"]["restored"]
+    restored_group = xds.attrs["data_groups"]["restored"]
     assert restored_group["beam_fit_params_sky"] == "BEAM_FIT_PARAMS_SKY_RESTORED"
     assert "restoring beam" in restored_group["description"]
-    xr.testing.assert_identical(out.SKY_RESIDUAL, residual)
+    xr.testing.assert_identical(xds.SKY_RESIDUAL, residual)
 
 
 @pytest.mark.parametrize("beam_polarization_index", [0, 1])
@@ -1148,18 +1147,18 @@ def test_without_a_target_the_restored_beam_holds_the_beams_the_restore_applied(
     psf = xds.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION
     psf[:, :, 1, :2] *= 1.25  # another beam in polarization 1
     applied = psf.values[:, :, beam_polarization_index].copy()
-    out, _ = restore_image(
+    restore_image(
         xds,
         restoration_output="both",
         beam_polarization_index=beam_polarization_index,
     )
     applied[0, [1, 5]] = applied[0, 3]
-    restored_beam = out.BEAM_FIT_PARAMS_SKY_RESTORED
+    restored_beam = xds.BEAM_FIT_PARAMS_SKY_RESTORED
     assert restored_beam.dims == (*psf.dims[:-1], "beam_params_label")
     assert restored_beam.attrs == {"type": "beam_fit_params_sky", "units": "rad"}
     for polarization in range(2):
         np.testing.assert_array_equal(restored_beam.values[:, :, polarization], applied)
-    restored_group = out.attrs["data_groups"]["restored"]
+    restored_group = xds.attrs["data_groups"]["restored"]
     assert restored_group["beam_fit_params_sky"] == "BEAM_FIT_PARAMS_SKY_RESTORED"
 
 
@@ -1168,9 +1167,9 @@ def test_without_a_target_and_without_a_fit_the_restored_beam_keeps_the_fit():
     channel, keeps its null fit for the driver to fill once every channel is
     written; the image is the residual."""
     xds = _target_inputs(np.float32, beams={(0, 0): (0.0, 0.0, 0.0)})
-    out, _ = restore_image(xds)
-    np.testing.assert_array_equal(out.BEAM_FIT_PARAMS_SKY_RESTORED.values, 0.0)
-    np.testing.assert_array_equal(out.SKY_RESTORED.values, out.SKY_RESIDUAL.values)
+    restore_image(xds)
+    np.testing.assert_array_equal(xds.BEAM_FIT_PARAMS_SKY_RESTORED.values, 0.0)
+    np.testing.assert_array_equal(xds.SKY_RESTORED.values, xds.SKY_RESIDUAL.values)
 
 
 def test_planes_without_a_fit_take_the_tclean_beam():

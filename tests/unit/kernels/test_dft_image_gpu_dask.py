@@ -211,9 +211,10 @@ def cube_products(store, kernels=None):
         f"{_UNIT}.gridders.direct_fourier_transform.test_direct_fourier_transform"
     )
     ps_xdt = load_processing_set(store)
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = unit._empty_image(FIELD)
+    imaging_setup_single_field(
         ps_xdt,
-        unit._empty_image(FIELD),
+        img_xds,
         unit._image_params(FIELD),
         {"weighting": "natural"},
         processing_set_data_group_name="base",
@@ -223,7 +224,7 @@ def cube_products(store, kernels=None):
         kernels=kernels,
         gridder=unit.DFT,
     )
-    img_xds, _ = make_undeconvolved_image_single_field(
+    make_undeconvolved_image_single_field(
         ps_xdt,
         img_xds,
         unit._image_params(FIELD),
@@ -259,9 +260,10 @@ def continuum_products(store, kernels=None):
     ps_xdt = load_processing_set(store)
     frequencies = next(iter(ps_xdt.values())).frequency.values
     image_params = unit._image_params(frequencies)
-    img_xds, _ = residual_update_continuum_single_field(
+    img_xds = unit._empty_image(image_params["frequency_coords"])
+    residual_update_continuum_single_field(
         ps_xdt,
-        unit._empty_image(image_params["frequency_coords"]),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         imager="continuum_single_field",

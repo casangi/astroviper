@@ -107,7 +107,7 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         return result
 
     monkeypatch.setattr(beam, "evaluate_primary_beam", evaluate_one_channel)
-    result = convert_primary_beam_to_reference_frequency(
+    convert_primary_beam_to_reference_frequency(
         image,
         image_params=params,
         reference_frequency=reference,
@@ -116,8 +116,8 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         channel_imaging_weight_sums=weights,
     )
     assert len(calls) == len(frequencies) + 1
-    numerator = result.MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR
-    moments = result.MFS_PRIMARY_BEAM_FIT_MOMENTS
+    numerator = image.MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR
+    moments = image.MFS_PRIMARY_BEAM_FIT_MOMENTS
     assert numerator.dtype == moments.dtype == np.float64
     for time in range(image.sizes["time"]):
         np.testing.assert_allclose(
@@ -125,6 +125,6 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         )
         np.testing.assert_array_equal(moments.isel(time=time), expected_moments)
         np.testing.assert_array_equal(
-            result.PRIMARY_BEAM_REFERENCE.isel(time=time), reference_beam[0, 0]
+            image.PRIMARY_BEAM_REFERENCE.isel(time=time), reference_beam[0, 0]
         )
-    assert result.PRIMARY_BEAM_REFERENCE.dtype == dtype
+    assert image.PRIMARY_BEAM_REFERENCE.dtype == dtype

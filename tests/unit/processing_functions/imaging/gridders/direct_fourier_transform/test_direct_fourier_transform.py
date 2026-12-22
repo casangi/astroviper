@@ -208,10 +208,11 @@ def _image(
         gridder=gridder,
     )
     image_params = _image_params(field)
-    img_xds, _ = imaging_setup_single_field(
-        ps_xdt, _empty_image(field), image_params, {"weighting": "natural"}, **common
+    img_xds = _empty_image(field)
+    imaging_setup_single_field(
+        ps_xdt, img_xds, image_params, {"weighting": "natural"}, **common
     )
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     out = {
@@ -223,7 +224,7 @@ def _image(
     if pixel is not None:
         apparent = STOKES * out["primary_beam"][pixel]
         img_xds = _add_model(img_xds, pixel, apparent)
-        img_xds, _ = ImagerCubeSingleField.residual_update(
+        ImagerCubeSingleField.residual_update(
             ps_xdt, img_xds, image_params, model_exists=True, **common
         )
         out["residual"] = img_xds["SKY_RESIDUAL"].values[0, 0].copy()
@@ -350,14 +351,15 @@ def test_flagged_samples_and_the_normalization(simulated):
         gridder=DFT,
     )
     image_params = _image_params("small_100GHz")
-    img_xds, _ = imaging_setup_single_field(
+    img_xds = _empty_image("small_100GHz")
+    imaging_setup_single_field(
         ps_xdt,
-        _empty_image("small_100GHz"),
+        img_xds,
         image_params,
         {"weighting": "natural"},
         **common,
     )
-    img_xds, _ = ImagerCubeSingleField.residual_update(
+    ImagerCubeSingleField.residual_update(
         ps_xdt, img_xds, image_params, model_exists=False, **common
     )
     assert img_xds.attrs["data_groups"]["residual"]["sky"] == "SKY_RESIDUAL"

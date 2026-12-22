@@ -56,16 +56,15 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
             coords={"frequency": local_frequency, "polarization": ["XX", "YY"]},
             name="MFS_CHANNEL_IMAGING_WEIGHT_SUM",
         )
-        images.append(
-            convert_primary_beam_to_reference_frequency(
-                image,
-                image_params=params,
-                reference_frequency=1e9,
-                n_taylor_terms=nterms,
-                float_dtype=dtype,
-                channel_imaging_weight_sums=weights,
-            )
+        convert_primary_beam_to_reference_frequency(
+            image,
+            image_params=params,
+            reference_frequency=1e9,
+            n_taylor_terms=nterms,
+            float_dtype=dtype,
+            channel_imaging_weight_sums=weights,
         )
+        images.append(image)
     global_image = xr.Dataset(
         coords={
             "time": [0, 1],
@@ -81,7 +80,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         dims=("frequency", "polarization"),
         coords={"frequency": frequency, "polarization": ["XX", "YY"]},
     )
-    previous_deferred_projection = convert_primary_beam_to_reference_frequency(
+    convert_primary_beam_to_reference_frequency(
         global_image,
         image_params=params,
         reference_frequency=1e9,
@@ -91,7 +90,7 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         channel_lookup_frequency_max=lookup_frequency_max,
     )
     names = ["MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR", "MFS_PRIMARY_BEAM_FIT_MOMENTS"]
-    expected = fit_mfs_primary_beam_taylor(previous_deferred_projection[names])
+    expected = fit_mfs_primary_beam_taylor(global_image[names])
     actual = fit_mfs_primary_beam_taylor(
         images[1][names] + images[0][names], primary_beam_limit=0.2
     )
@@ -227,7 +226,6 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
             max_sidelobe_point_spread_function="MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
         fitted.append(True)
-        return img_xds, None
 
     def after_the_fit(*args, **kwargs):
         raise StopIteration

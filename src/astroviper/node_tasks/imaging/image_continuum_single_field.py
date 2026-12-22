@@ -55,13 +55,8 @@ def prepare_continuum_result_for_transfer(result):
     result : object
         Node-task or reduce result: an ``xarray.Dataset``, or a ``dict``,
         ``list`` or ``tuple`` holding datasets at any depth; other values are
-        left as they are.
-
-    Returns
-    -------
-    object
-        ``result`` itself, the cached accessors of its datasets cleared in
-        place.
+        left as they are. Changed in place: the cached accessors of its
+        datasets are cleared.
     """
     import xarray as xr
 
@@ -86,7 +81,6 @@ def prepare_continuum_result_for_transfer(result):
                 clear(child)
 
     clear(result)
-    return result
 
 
 def _add_task_execution_metadata(timing_df, task_start):
@@ -191,7 +185,8 @@ def _load_continuum_weights_in_place(
     image_store,
     processing_set_data_group_name,
 ):
-    """Load only this task's imaging-weight partition from the output cache."""
+    """Load only this task's imaging-weight partition from the output cache
+    and attach it to ``ps_xdt``, in place."""
     import numpy as np
     import xarray as xr
 
@@ -245,7 +240,7 @@ def _load_continuum_weights_in_place(
             },
         )
 
-    return _attach_imaging_weights_continuum(
+    _attach_imaging_weights_continuum(
         ps_xdt,
         weight_datasets,
         processing_set_data_group_name=processing_set_data_group_name,
@@ -603,13 +598,13 @@ def _recompute_wideband_primary_beam(
     pb_img_xds = img_xds.copy(deep=False)
     pb_img_xds.attrs = copy.deepcopy(img_xds.attrs)
     pb_img_xds.attrs["type"] = "image_dataset"
-    pb_img_xds = pb_img_xds.xr_img.add_data_group(
+    pb_img_xds.xr_img.add_data_group(
         new_data_group_name="residual",
         new_data_group={
             "description": "Task-local recomputed MVC primary beam.",
         },
     )
-    pb_img_xds, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         pb_img_xds,
         image_params,
         image_data_group_in_name="residual",
@@ -661,7 +656,12 @@ def _continuum_imager_name(input_params):
 
 
 def _unwrap_continuum_reduce_result(input_data, node_name):
-    """Return the dictionary produced by the continuum reduce stage."""
+    """Return a copy of the dictionary produced by the continuum reduce stage.
+
+    The copy is shallow (its datasets are the reduce stage's), so the node
+    tasks that fill it return a new dictionary instead of the one they were
+    given.
+    """
     if isinstance(input_data, list | tuple):
         if len(input_data) != 1:
             raise ValueError(
@@ -682,7 +682,7 @@ def _unwrap_continuum_reduce_result(input_data, node_name):
             "does not contain 'image'."
         )
 
-    return input_data
+    return dict(input_data)
 
 
 def _resolve_continuum_append_configuration(input_params, *, input_checked=False):
@@ -733,7 +733,8 @@ def _install_static_continuum_products(
     static_xds,
     image_data_group_name="residual",
 ):
-    """Install cached PSF, PB, and beam-fit products into a residual image."""
+    """Install cached PSF, PB, and beam-fit products into a residual image,
+    ``img_xds``, in place."""
     import xarray as xr
 
     static_variable_names = [
@@ -773,7 +774,12 @@ def _install_static_continuum_products(
                         f"variables still use it: {frequency_users}."
                     )
 
-                img_xds = img_xds.drop_dims("frequency")
+                for variable_name in [
+                    name
+                    for name, variable in img_xds.variables.items()
+                    if "frequency" in variable.dims
+                ]:
+                    del img_xds[variable_name]
 
             source_coords = {
                 dim: source.coords[dim]
@@ -782,7 +788,7 @@ def _install_static_continuum_products(
             }
 
             if source_coords:
-                img_xds = img_xds.assign_coords(source_coords)
+                img_xds.coords.update(source_coords)
 
             img_xds[name] = xr.Variable(
                 source.dims,
@@ -820,8 +826,6 @@ def _install_static_continuum_products(
             description="Reinstalled requested static MFS sampling grid.",
         )
 
-    return img_xds
-
 
 def _attach_imaging_weights_continuum(
     ps_xdt,
@@ -834,7 +838,8 @@ def _attach_imaging_weights_continuum(
     Parameters
     ----------
     ps_xdt : xarray.DataTree
-        Freshly loaded processing-set chunk.
+        Freshly loaded processing-set chunk. Changed in place: the cached
+        imaging weights are attached to its measurement sets.
 
     weight_datasets : dict
         Mapping from processing-set child name to an xarray Dataset containing
@@ -850,8 +855,7 @@ def _attach_imaging_weights_continuum(
 
     Returns
     -------
-    xarray.DataTree
-        Processing-set chunk with cached imaging weights attached.
+    None
     """
     attached = 0
 
@@ -925,8 +929,6 @@ def _attach_imaging_weights_continuum(
             "No imaging-weight datasets were attached to the processing-set chunk."
         )
 
-    return ps_xdt
-
 
 def _unregister_imaging_weights_continuum(
     ps_xdt,
@@ -942,7 +944,8 @@ def _unregister_imaging_weights_continuum(
     Parameters
     ----------
     ps_xdt : xarray.DataTree
-        Freshly loaded processing-set chunk.
+        Freshly loaded processing-set chunk. Changed in place: its data group
+        registers no imaging weights.
 
     processing_set_data_group_name : str, optional
         Processing-set data group whose ``"weight_imaging"`` registration is
@@ -950,8 +953,7 @@ def _unregister_imaging_weights_continuum(
 
     Returns
     -------
-    xarray.DataTree
-        Processing-set chunk whose data group registers no imaging weights.
+    None
     """
     import toolviper.utils.logger as logger
 
@@ -975,8 +977,6 @@ def _unregister_imaging_weights_continuum(
                 },
                 description="Imaging weights not prepared by this run unregistered.",
             )
-
-    return ps_xdt
 
 
 ###############################################################################
@@ -1488,7 +1488,7 @@ def residual_update_continuum_single_field(
         attach_observation_frequency_boundaries,
     )
 
-    ps_xdt = attach_observation_frequency_boundaries(
+    attach_observation_frequency_boundaries(
         ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
     )
     T_load = time.time() - start
@@ -1498,7 +1498,7 @@ def residual_update_continuum_single_field(
     # =============================================================
 
     if weight_datasets is not None:
-        ps_xdt = _attach_imaging_weights_continuum(
+        _attach_imaging_weights_continuum(
             ps_xdt,
             weight_datasets,
             processing_set_data_group_name=(processing_set_data_group_name),
@@ -1511,7 +1511,7 @@ def residual_update_continuum_single_field(
         if task_id not in weight_cache_mapping:
             raise KeyError(f"No cached imaging weights were found for task {task_id}.")
 
-        ps_xdt = _attach_imaging_weights_continuum(
+        _attach_imaging_weights_continuum(
             ps_xdt,
             weight_cache_mapping[task_id],
             processing_set_data_group_name=(processing_set_data_group_name),
@@ -1519,7 +1519,7 @@ def residual_update_continuum_single_field(
         )
 
     elif weight_cache_is_active:
-        ps_xdt = _load_continuum_weights_in_place(
+        _load_continuum_weights_in_place(
             ps_xdt,
             image_store,
             processing_set_data_group_name,
@@ -1527,7 +1527,7 @@ def residual_update_continuum_single_field(
 
     elif is_first_cycle and not weight_cache_is_active:
         # This run has not prepared imaging weights, so setup calculates them.
-        ps_xdt = _unregister_imaging_weights_continuum(
+        _unregister_imaging_weights_continuum(
             ps_xdt,
             processing_set_data_group_name=(processing_set_data_group_name),
         )
@@ -1637,7 +1637,7 @@ def residual_update_continuum_single_field(
     # =============================================================
 
     # Run the continuum processing function.
-    img_xds, timing_df = pf.imaging.residual_update_continuum_single_field(
+    timing_df = pf.imaging.residual_update_continuum_single_field(
         ps_xdt,
         img_xds,
         image_params,
@@ -1836,7 +1836,8 @@ def residual_update_continuum_single_field(
         return_dict["task_id"] = int(task_id)
         return_dict["observed_visibility_grid_xds"] = mvc_observed_visibility_grid_xds
 
-    return prepare_continuum_result_for_transfer(return_dict)
+    prepare_continuum_result_for_transfer(return_dict)
+    return return_dict
 
 
 @shares_param_docs
@@ -2069,7 +2070,7 @@ def grid_imaging_weight_density_continuum_node(
         attach_observation_frequency_boundaries,
     )
 
-    ps_xdt = attach_observation_frequency_boundaries(
+    attach_observation_frequency_boundaries(
         ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
     )
     T_load = time.time() - start
@@ -2185,13 +2186,13 @@ def grid_imaging_weight_density_continuum_node(
     ps_xdt = None
     img_xds = None
 
-    return prepare_continuum_result_for_transfer(
-        {
-            "task_id": task_id,
-            "weight_density": weight_density_xds,
-            "timing_node_tasks": timing_df,
-        }
-    )
+    result = {
+        "task_id": task_id,
+        "weight_density": weight_density_xds,
+        "timing_node_tasks": timing_df,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 @shares_param_docs
@@ -2436,7 +2437,7 @@ def degrid_imaging_weights_continuum_node(
         attach_observation_frequency_boundaries,
     )
 
-    ps_xdt = attach_observation_frequency_boundaries(
+    attach_observation_frequency_boundaries(
         ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
     )
     T_load = time.time() - start
@@ -2479,7 +2480,7 @@ def degrid_imaging_weights_continuum_node(
     # -------------------------------------------------------------
     start = time.time()
 
-    ps_xdt = degrid_imaging_weights_continuum(
+    degrid_imaging_weights_continuum(
         ps_xdt,
         img_xds,
         global_weighting_xds,
@@ -2589,13 +2590,13 @@ def degrid_imaging_weights_continuum_node(
     ps_xdt = None
     img_xds = None
 
-    return prepare_continuum_result_for_transfer(
-        {
-            "task_id": task_id,
-            "weight_datasets": weight_datasets,
-            "timing_node_tasks": timing_df,
-        }
-    )
+    result = {
+        "task_id": task_id,
+        "weight_datasets": weight_datasets,
+        "timing_node_tasks": timing_df,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result
 
 
 ###############################################################################
@@ -2633,6 +2634,8 @@ def _prepare_continuum_image(
     ----------
     img_xds : xarray.Dataset
         Globally reduced image dataset produced by the distributed reduce stage.
+        Changed in place: it becomes the image-domain dataset of Taylor
+        residuals and static products, in the Stokes basis.
 
     input_params : dict
         Parameters supplied to the append node. Must contain ``image_params``.
@@ -2654,8 +2657,7 @@ def _prepare_continuum_image(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image-domain dataset containing Taylor residuals and static products.
+    None
 
     static_xds : xarray.Dataset
         Cached PSF, primary beam, beam-fit parameters, and maximum sidelobe.
@@ -2704,7 +2706,7 @@ def _prepare_continuum_image(
     residual_output_name = "SKY_RESIDUAL"
     gridder = config["gridder"]
 
-    img_xds = imager.combine(
+    imager.combine(
         img_xds,
         input_params=input_params,
         config=config,
@@ -2755,10 +2757,7 @@ def _prepare_continuum_image(
         )
 
         # Fit point spread function
-        (
-            img_xds,
-            psf_fit_return_df,
-        ) = point_spread_function_gaussian_fit_continuum(
+        psf_fit_return_df = point_spread_function_gaussian_fit_continuum(
             img_xds,
             image_data_group_in_name=image_data_group_name,
             image_data_group_out_name=image_data_group_name,
@@ -2801,15 +2800,13 @@ def _prepare_continuum_image(
             "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
             "MAX_SIDELOBE_POINT_SPREAD_FUNCTION",
         )
-        img_xds, static_image_variable_names, static_variable_names = (
-            imager.static_products(
-                img_xds,
-                input_params=input_params,
-                reference_frequency=reference_frequency,
-                image_data_group_name=image_data_group_name,
-                mvc_model_update_approximation=mvc_model_update_approximation,
-                static_image_variable_names=static_image_variable_names,
-            )
+        static_image_variable_names, static_variable_names = imager.static_products(
+            img_xds,
+            input_params=input_params,
+            reference_frequency=reference_frequency,
+            image_data_group_name=image_data_group_name,
+            mvc_model_update_approximation=mvc_model_update_approximation,
+            static_image_variable_names=static_image_variable_names,
         )
 
         missing = [name for name in static_variable_names if name not in img_xds]
@@ -2832,14 +2829,13 @@ def _prepare_continuum_image(
             static_xds[name] = img_xds[name].copy(deep=False)
         # The image's data groups and validation records change in place later.
         static_xds.attrs = copy.deepcopy(img_xds.attrs)
-        img_xds = img_xds.drop_vars(
-            [
-                "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
-                "MFS_PRIMARY_BEAM_FIT_MOMENTS",
-                *MVC_LOCAL_BEAM_STATIC_VARIABLES,
-            ],
-            errors="ignore",
-        )
+        for name in (
+            "MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR",
+            "MFS_PRIMARY_BEAM_FIT_MOMENTS",
+            *MVC_LOCAL_BEAM_STATIC_VARIABLES,
+        ):
+            if name in img_xds:
+                del img_xds[name]
 
     # ------------------------------------------------------------------
     # Later imaging cycles: reinstall static products.
@@ -2856,7 +2852,7 @@ def _prepare_continuum_image(
         static_xds = input_params["static_xds"]
 
         # Write static variables into img_xds
-        img_xds = _install_static_continuum_products(
+        _install_static_continuum_products(
             img_xds,
             static_xds,
             image_data_group_name=image_data_group_name,
@@ -2864,7 +2860,7 @@ def _prepare_continuum_image(
 
     # This transformation is performed exactly once, after the global
     # inverse FFT. The map/reduce products must remain in correlation basis.
-    img_xds = transform_polarization_basis(
+    transform_polarization_basis(
         img_xds,
         new_polarization_basis="stokes",
         overwrite=True,
@@ -2926,7 +2922,7 @@ def _prepare_continuum_image(
 
         img_xds[variable_name] = data_array.transpose(*expected_dims)
 
-    return img_xds, static_xds, psf_fit_return_df
+    return static_xds, psf_fit_return_df
 
 
 def _prepare_post_update_continuum_model_state(
@@ -3235,7 +3231,7 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
         form_mfs_residual_grid_from_cache,
     )
 
-    input_data["image"] = form_mfs_residual_grid_from_cache(
+    form_mfs_residual_grid_from_cache(
         observed_grid_xds,
         image_xds,
         image_data_group_in_observed=image_data_group_name,
@@ -3365,18 +3361,13 @@ def continuum_cycle_append_node(
         else:
             restoration_xds = imager.fit_primary_beam_taylor(input_data, input_params)
 
-    (
+    img_xds = input_data["image"]
+    static_xds, psf_fit_return_df = _prepare_continuum_image(
         img_xds,
-        static_xds,
-        psf_fit_return_df,
-    ) = _prepare_continuum_image(
-        input_data["image"],
         input_params,
         initialize_static_products=is_first_cycle,
         input_checked=input_checked or input_params.get("input_checked", False),
     )
-
-    input_data["image"] = img_xds
 
     install_clean_mask(
         img_xds,
@@ -3546,7 +3537,8 @@ def continuum_cycle_append_node(
         None if psf_fit_return_df is None else psf_fit_return_df.reset_index(drop=True)
     )
 
-    return prepare_continuum_result_for_transfer(return_dict)
+    prepare_continuum_result_for_transfer(return_dict)
+    return return_dict
 
 
 @shares_param_docs
@@ -3623,8 +3615,9 @@ def continuum_finalize_node(
     else:
         _prepare_cached_mfs_residual_grid(input_data, input_params)
 
-        img_xds, static_xds, _ = _prepare_continuum_image(
-            input_data["image"],
+        img_xds = input_data["image"]
+        static_xds, _ = _prepare_continuum_image(
+            img_xds,
             input_params,
             initialize_static_products=False,
             input_checked=checked,
@@ -3634,7 +3627,7 @@ def continuum_finalize_node(
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
     imager = IMAGERS[_continuum_imager_name(input_params)]
-    img_xds = imager.install_model(img_xds, model_xds)
+    imager.install_model(img_xds, model_xds)
 
     beam_fit_start = time.time()
     restoration_xds = input_params.get("restoration_xds")
@@ -3644,7 +3637,7 @@ def continuum_finalize_node(
         )
 
         beam_image = restoration_xds.assign(PRIMARY_BEAM=static_xds.PRIMARY_BEAM)
-        beam_image = transform_polarization_basis(
+        transform_polarization_basis(
             beam_image, new_polarization_basis="stokes", overwrite=True
         )
         primary_beam_taylor = beam_image.PRIMARY_BEAM_TAYLOR
@@ -3664,7 +3657,7 @@ def continuum_finalize_node(
     # restore
     if input_params.get("restore", False):
         restoration_output = input_params.get("restoration_output", "apparent")
-        img_xds, restore_timing_df = imager.imaging_conclude(
+        restore_timing_df = imager.imaging_conclude(
             img_xds,
             image_data_group_in_residual_name=(
                 input_params.get(
@@ -3706,7 +3699,8 @@ def continuum_finalize_node(
     )
     _add_task_execution_metadata(finalization_timing, finalization_start)
     input_data["timing_finalization"] = finalization_timing
-    return prepare_continuum_result_for_transfer(input_data)
+    prepare_continuum_result_for_transfer(input_data)
+    return input_data
 
 
 @shares_param_docs
@@ -4039,23 +4033,23 @@ def model_update_continuum_single_field(
         )
         timing["T_convergence"] = time.time() - start
         timing["T_model_update_node_task"] = time.time() - node_start
-        return prepare_continuum_result_for_transfer(
-            {
-                "image": img_xds,
-                "timing_node_tasks": input_data.get("timing_node_tasks"),
-                "timing_model_update": pd.DataFrame(
-                    {key: [value] for key, value in timing.items()}
-                ),
-                "deconvolution": combined_deconvolve_dict,
-                "cycle_control_state": cycle_control_state,
-                "stopcode": stopcode,
-                "stopdesc": stopdesc,
-                "residual_statistics": residual_imaging_dict,
-                "residual_converged": True,
-                "is_first_cycle": False,
-                "hessian_cache": hessian_cache,
-            }
-        )
+        result = {
+            "image": img_xds,
+            "timing_node_tasks": input_data.get("timing_node_tasks"),
+            "timing_model_update": pd.DataFrame(
+                {key: [value] for key, value in timing.items()}
+            ),
+            "deconvolution": combined_deconvolve_dict,
+            "cycle_control_state": cycle_control_state,
+            "stopcode": stopcode,
+            "stopdesc": stopdesc,
+            "residual_statistics": residual_imaging_dict,
+            "residual_converged": True,
+            "is_first_cycle": False,
+            "hessian_cache": hessian_cache,
+        }
+        prepare_continuum_result_for_transfer(result)
+        return result
 
     # Reuse the shared controls with fresh statistics on every cycle, rather
     # than using the preceding approximate model-update residual history.
@@ -4151,18 +4145,18 @@ def model_update_continuum_single_field(
 
     # Preserve the map/reduce timing separately rather than mixing rows from
     # different types of node task.
-    return prepare_continuum_result_for_transfer(
-        {
-            "image": img_xds,
-            "timing_node_tasks": input_data.get("timing_node_tasks"),
-            "timing_model_update": node_timing_df,
-            "deconvolution": combined_deconvolve_dict,
-            "residual_converged": False,
-            "residual_statistics": residual_imaging_dict,
-            "cycle_control_state": cycle_control_state,
-            "stopcode": stopcode,
-            "stopdesc": stopdesc,
-            "is_first_cycle": False,
-            "hessian_cache": hessian_cache,
-        }
-    )
+    result = {
+        "image": img_xds,
+        "timing_node_tasks": input_data.get("timing_node_tasks"),
+        "timing_model_update": node_timing_df,
+        "deconvolution": combined_deconvolve_dict,
+        "residual_converged": False,
+        "residual_statistics": residual_imaging_dict,
+        "cycle_control_state": cycle_control_state,
+        "stopcode": stopcode,
+        "stopdesc": stopdesc,
+        "is_first_cycle": False,
+        "hessian_cache": hessian_cache,
+    }
+    prepare_continuum_result_for_transfer(result)
+    return result

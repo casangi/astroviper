@@ -238,7 +238,7 @@ def test_partitioned_mvc_reuses_resolved_vla_prescription(dtype):
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    channel, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         image,
         resolved,
         list_dish_diameters=resolved["list_dish_diameters"],
@@ -248,4 +248,4 @@ def test_partitioned_mvc_reuses_resolved_vla_prescription(dtype):
     full = evaluate_primary_beam(
         [1e9, 1.5e9], ["I"], {**resolved, "ipower": 2}, resolved, dtype=dtype
     )
-    np.testing.assert_array_equal(channel.PRIMARY_BEAM.values[0, 0, 0], full[0, 1, 0])
+    np.testing.assert_array_equal(image.PRIMARY_BEAM.values[0, 0, 0], full[0, 1, 0])

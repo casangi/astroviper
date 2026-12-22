@@ -78,7 +78,7 @@ def fold_shift_checkerboard(arr, axes, centred=False):
     Parameters
     ----------
     arr : numpy.ndarray
-        Array to multiply in place; its ``axes`` are even.
+        Array to multiply; its ``axes`` are even. Changed in place.
     axes : tuple of int
         Axes of the checkerboard.
     centred : bool, optional
@@ -86,8 +86,7 @@ def fold_shift_checkerboard(arr, axes, centred=False):
 
     Returns
     -------
-    numpy.ndarray
-        ``arr``.
+    None
     """
     sign_dtype = arr.real.dtype
     for ax in axes:
@@ -99,11 +98,11 @@ def fold_shift_checkerboard(arr, axes, centred=False):
         shape = [1] * arr.ndim
         shape[ax] = n
         arr *= sign.reshape(shape)
-    return arr
 
 
 def _fftw_unaligned_inplace(work, axes, processing_function_threads, inverse):
-    """Transform external unaligned storage using only one aligned line of scratch.
+    """Transform external unaligned storage in place using only one aligned line of
+    scratch.
 
     FFTW requires natural alignment even with SIMD disabled. A separable FFT
     lets spilled buffers stay in place while each row/column uses a reusable
@@ -126,7 +125,6 @@ def _fftw_unaligned_inplace(work, axes, processing_function_threads, inverse):
             plan()
             np.copyto(lines[index], scratch)
         del plan, scratch
-    return work
 
 
 def _fftw_threads(processing_function_threads):
@@ -255,7 +253,8 @@ def _transform2(
             if processing_function_threads is None
             else processing_function_threads
         )
-        return _fftw_unaligned_inplace(x, axes, threads, inverse)
+        _fftw_unaligned_inplace(x, axes, threads, inverse)
+        return x
     transform = library.ifft2 if inverse else library.fft2
     return transform(
         x,

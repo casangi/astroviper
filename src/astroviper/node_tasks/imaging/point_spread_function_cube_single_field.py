@@ -366,7 +366,7 @@ def point_spread_function_cube_single_field(
         attach_observation_frequency_boundaries,
     )
 
-    ps_xdt = attach_observation_frequency_boundaries(
+    attach_observation_frequency_boundaries(
         ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
     )
     T_load = time.time() - start
@@ -395,7 +395,7 @@ def point_spread_function_cube_single_field(
             img_chan.frequency.attrs.pop("full_image_frequencies", None)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
 
-        img_chan, timing_chan, _ = imager.imaging_setup(
+        timing_chan, _ = imager.imaging_setup(
             ps_chan,
             img_chan,
             image_params,

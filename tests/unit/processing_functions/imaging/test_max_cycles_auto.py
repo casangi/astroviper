@@ -608,7 +608,7 @@ def _image(
         time_coords=[0],
         do_sky_coords=False,
     )
-    return image_cube_single_field(
+    timing_df, imaging_dict = image_cube_single_field(
         _processing_set(noise, **visibilities),
         img_xds,
         IMAGE_PARAMS,
@@ -623,6 +623,7 @@ def _image(
         gridding_kernel_params=gridding_kernel_params,
         auto_mask_params=auto_mask_params,
     )
+    return img_xds, timing_df, imaging_dict
 
 
 STOKES_I, STOKES_Q = Key(time=0, pol=0, chan=0), Key(time=0, pol=1, chan=0)
@@ -935,8 +936,9 @@ def _spy_on_the_loop(monkeypatch, on_record=None, on_model_update=None):
         @staticmethod
         def residual_update(*args, **kwargs):
             out = imager.residual_update(*args, **kwargs)
+            img_xds = args[1] if len(args) > 1 else kwargs["img_xds"]
             seen["events"].append("RU")
-            seen["residuals"].append(out[0]["SKY_RESIDUAL"].values.copy())
+            seen["residuals"].append(img_xds["SKY_RESIDUAL"].values.copy())
             return out
 
     def record(img_xds, image_data_group_in_name, cycle_control_params):

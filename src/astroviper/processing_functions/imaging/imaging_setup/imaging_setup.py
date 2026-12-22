@@ -86,7 +86,6 @@ def _attach_continuum_metadata(
         "n_residual_taylor_terms": int(n_taylor_terms),
         "n_psf_taylor_terms": int(2 * n_taylor_terms - 1),
     }
-    return img_xds
 
 
 @shares_param_docs
@@ -133,6 +132,14 @@ def convert_primary_beam_to_reference_frequency(
         MFS image with ``time``, ``polarization``, ``l`` and ``m``
         coordinates, ``frequency`` with ``make_primary_beam_taylor``, and the
         data group ``image_data_group_in_name``. Modified in place.
+        Changed in place: ``PRIMARY_BEAM_REFERENCE`` (``time, polarization, l,
+        m``), the beam at ``reference_frequency``, is added as the
+        ``primary_beam_reference`` role of ``image_data_group_in_name``, and,
+        with ``make_primary_beam_taylor``, the additive Taylor-fit products
+        ``MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR`` (``time, taylor_term,
+        polarization, l, m``) and ``MFS_PRIMARY_BEAM_FIT_MOMENTS`` (``time,
+        psf_taylor_order, polarization``, with ``2 * n_taylor_terms - 1``
+        orders).
     image_params : dict
         Image geometry and primary-beam prescription: ``image_size`` and
         ``cell_size`` (the beam is centred at ``image_size // 2``),
@@ -170,15 +177,7 @@ def convert_primary_beam_to_reference_frequency(
 
     Returns
     -------
-    xarray.Dataset
-        ``img_xds`` with ``PRIMARY_BEAM_REFERENCE`` (``time, polarization, l,
-        m``), the beam at ``reference_frequency``, as the
-        ``primary_beam_reference`` role of ``image_data_group_in_name``, and,
-        with ``make_primary_beam_taylor``, the additive Taylor-fit products
-        ``MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR`` (``time, taylor_term,
-        polarization, l, m``) and ``MFS_PRIMARY_BEAM_FIT_MOMENTS`` (``time,
-        psf_taylor_order, polarization``, with ``2 * n_taylor_terms - 1``
-        orders).
+    None
 
     Raises
     ------
@@ -415,8 +414,6 @@ def convert_primary_beam_to_reference_frequency(
 
     image_data_group["primary_beam_reference"] = "PRIMARY_BEAM_REFERENCE"
 
-    return img_xds
-
 
 @shares_param_docs
 def prepare_continuum_setup(
@@ -445,6 +442,7 @@ def prepare_continuum_setup(
         prepared imaging weights.
     img_xds : xarray.Dataset
         Empty continuum image dataset.
+        Changed in place: the continuum metadata and the data group are added.
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -506,8 +504,6 @@ def prepare_continuum_setup(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The image dataset with the continuum metadata and the data group.
     T_weights : float
         Seconds of the imaging weights.
     weights_were_calculated : bool
@@ -515,7 +511,7 @@ def prepare_continuum_setup(
     """
     import toolviper.utils.logger as logger
 
-    img_xds = _attach_continuum_metadata(
+    _attach_continuum_metadata(
         img_xds,
         n_taylor_terms=n_taylor_terms,
         reference_frequency=reference_frequency,
@@ -528,7 +524,7 @@ def prepare_continuum_setup(
 
     if image_data_group_out_name not in data_groups:
         img_xds.attrs["type"] = "image_dataset"
-        img_xds = img_xds.xr_img.add_data_group(
+        img_xds.xr_img.add_data_group(
             new_data_group_name=image_data_group_out_name,
             new_data_group={
                 "description": (
@@ -607,7 +603,7 @@ def prepare_continuum_setup(
 
     T_weights = time.time() - start
 
-    return img_xds, T_weights, weights_were_calculated
+    return T_weights, weights_were_calculated
 
 
 def continuum_setup_timing(
@@ -714,7 +710,7 @@ def imaging_setup_single_field(
     The dirty image and the residual visibilities are NOT made here -- they are
     per-cycle work done by
     :meth:`~astroviper.processing_functions.imaging.imager_cube_single_field.ImagerCubeSingleField.residual_update`.
-    The image dataset is returned in the Stokes basis (the state the first
+    The image dataset is left in the Stokes basis (the state the first
     residual update expects), with the residual data group created and
     populated with the PSF and primary beam.
 
@@ -724,7 +720,8 @@ def imaging_setup_single_field(
         Visibility data.  Auto-correlations are dropped in place while gridding
         the UV-sampling function.
     img_xds : xarray.Dataset
-        Image dataset to populate with the PSF and primary beam.
+        Image dataset to populate with the PSF and primary beam. Changed in
+        place: it gains them, in the Stokes basis.
     image_params : dict
         Image geometry and output coordinates: ``image_size``, ``cell_size``,
         ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
@@ -907,8 +904,6 @@ def imaging_setup_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        Image dataset in the Stokes basis with the PSF and primary beam added.
     return_df : pandas.DataFrame
         One-row timing frame for the setup step.
     """
@@ -960,7 +955,7 @@ def imaging_setup_single_field(
     # residual image all live in it, and gridding writes into it.
     if image_data_group_out_name not in img_xds.attrs["data_groups"]:
         img_xds.attrs["type"] = "image_dataset"
-        img_xds = img_xds.xr_img.add_data_group(
+        img_xds.xr_img.add_data_group(
             new_data_group_name=image_data_group_out_name,
             new_data_group={"description": "test", "date": "2026"},
         )
@@ -986,7 +981,7 @@ def imaging_setup_single_field(
     # Point spread function: grid the UV-sampling function and inverse-transform
     # it.  Auto-correlations are dropped in place inside this call.
     T_start_psf = time.time()
-    img_xds, point_spread_function_return_df = make_point_spread_function_single_field(
+    point_spread_function_return_df = make_point_spread_function_single_field(
         ps_xdt,
         img_xds,
         image_params,
@@ -1006,7 +1001,7 @@ def imaging_setup_single_field(
     # Primary beam (azimuthally-symmetric Airy disk or beam polynomial).  It is
     # independent of the PSF and is created before the transform to the Stokes
     # basis.
-    img_xds, primary_beam_return_df = make_primary_beam_single_field(
+    primary_beam_return_df = make_primary_beam_single_field(
         img_xds,
         image_params,
         image_data_group_in_name=image_data_group_out_name,
@@ -1017,13 +1012,13 @@ def imaging_setup_single_field(
     T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
 
     start = time.time()
-    img_xds = transform_polarization_basis(
+    transform_polarization_basis(
         img_xds, new_polarization_basis="stokes", overwrite=True
     )
     T_transform_pol = time.time() - start
 
     start = time.time()
-    img_xds = point_spread_function_gaussian_fit(
+    point_spread_function_gaussian_fit(
         img_xds,
         image_data_group_in_name=image_data_group_out_name,
         image_data_group_out_name=image_data_group_out_name,
@@ -1053,4 +1048,4 @@ def imaging_setup_single_field(
     # T_fft_norm) produced by make_point_spread_function_single_field.
     return_df = pd.concat([return_df, point_spread_function_return_df], axis=1)
 
-    return img_xds, return_df
+    return return_df

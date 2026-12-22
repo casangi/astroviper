@@ -122,6 +122,8 @@ def predict_model_visibilities_single_field(
         set in place.
     img_xds : xarray.Dataset
         Image dataset in the Stokes basis holding the model, modified in place.
+        Changed in place: it is turned to the correlation basis and the model
+        is taken out of it (and returned).
     image_params : dict
         Image geometry and output coordinates, for the gridder's ``image_to_uv``.
     gcf_xds : xarray.Dataset or None
@@ -148,8 +150,6 @@ def predict_model_visibilities_single_field(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The image dataset in the correlation basis, without the model.
     model : xarray.DataArray
         The model in the Stokes basis, under the name it had in ``img_xds``.
     T_fft_degrid, T_transform_pol, T_degrid : float
@@ -170,7 +170,7 @@ def predict_model_visibilities_single_field(
     # (which relabels the grid). A gridder that degrids from the model image
     # takes no basis: a copy of the model is converted below.
     start = time.time()
-    img_xds = GRIDDERS[gridder].image_to_uv(
+    GRIDDERS[gridder].image_to_uv(
         img_xds,
         image_params=image_params,
         plane_dim="frequency",
@@ -199,7 +199,7 @@ def predict_model_visibilities_single_field(
     del img_xds[model_name]
 
     start = time.time()
-    img_xds = transform_polarization_basis(
+    transform_polarization_basis(
         img_xds,
         new_polarization_basis=instrument_polarization_basis,
         overwrite=True,
@@ -210,11 +210,13 @@ def predict_model_visibilities_single_field(
         # A gridder that degrids from the model image reads a copy of the
         # model in the correlation basis.
         start = time.time()
-        img_xds[model_name] = transform_polarization_basis(
-            model.to_dataset().copy(deep=True),
+        model_correlation_xds = model.to_dataset().copy(deep=True)
+        transform_polarization_basis(
+            model_correlation_xds,
             new_polarization_basis=instrument_polarization_basis,
             overwrite=True,
-        )[model_name]
+        )
+        img_xds[model_name] = model_correlation_xds[model_name]
         T_transform_pol += time.time() - start
 
     start = time.time()
@@ -248,7 +250,7 @@ def predict_model_visibilities_single_field(
             GRIDDERS[gridder].degrid_role
         ]
         img_xds.xr_img.delete_data_variables(variables=[model_uv_grid_name])
-    return img_xds, model, T_fft_degrid, T_transform_pol, T_degrid
+    return model, T_fft_degrid, T_transform_pol, T_degrid
 
 
 def make_visibility_model_continuum_single_field(

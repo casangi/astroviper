@@ -296,7 +296,7 @@ def prepare_model_uv_continuum_single_field(
     model_uv_xds = model_xds.copy(deep=True)
     model_uv_xds.attrs = copy.deepcopy(model_xds.attrs)
 
-    model_uv_xds = transform_polarization_basis(
+    transform_polarization_basis(
         model_uv_xds,
         new_polarization_basis=instrument_polarization_basis,
         overwrite=True,
@@ -304,7 +304,7 @@ def prepare_model_uv_continuum_single_field(
 
     # The direct Fourier transform predicts from the Taylor model images
     # themselves: no FFT, padding or kernel correction.
-    model_uv_xds = GRIDDERS[gridder].image_to_uv(
+    GRIDDERS[gridder].image_to_uv(
         model_uv_xds,
         image_params=image_params,
         plane_dim="taylor_term",
@@ -441,10 +441,8 @@ def _finalize_reference_primary_beam(
                 f"{variables_with_frequency}."
             )
 
-        img_xds = img_xds.drop_dims(
-            "frequency",
-            errors="ignore",
-        )
+        for name in [n for n, v in img_xds.variables.items() if "frequency" in v.dims]:
+            del img_xds[name]
 
     primary_beam = primary_beam.expand_dims(
         frequency=np.asarray(
@@ -479,12 +477,8 @@ def _finalize_reference_primary_beam(
     image_data_group["primary_beam"] = "PRIMARY_BEAM"
     image_data_group.pop("primary_beam_reference", None)
 
-    img_xds = img_xds.drop_vars(
-        [reference_name],
-        errors="ignore",
-    )
-
-    return img_xds
+    if reference_name in img_xds:
+        del img_xds[reference_name]
 
 
 # -----------------------------------------------------------------------------
@@ -635,7 +629,8 @@ def form_mfs_residual_grid_from_cache(
     image_data_group_in_observed="residual",
     image_data_group_in_model="residual",
 ):
-    """Form an MFS Taylor residual grid using the generic cache operation.
+    """Turn an MFS Taylor model grid into the residual grid, in place, with the
+    generic cache operation.
 
     Parameters
     ----------
@@ -643,6 +638,8 @@ def form_mfs_residual_grid_from_cache(
         Cached observed-data Taylor UV grid.
     model_grid_xds : xarray.Dataset
         Predicted-model Taylor UV grid for the current cycle.
+        Changed in place: it becomes the residual Taylor UV grid, observed
+        minus model.
     image_data_group_in_observed : str, optional
         Observed-grid data group registering the visibility arrays.
     image_data_group_in_model : str, optional
@@ -650,14 +647,13 @@ def form_mfs_residual_grid_from_cache(
 
     Returns
     -------
-    xarray.Dataset
-        Residual Taylor UV grid formed as observed minus model.
+    None
     """
     from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
         form_residual_grid_from_cache,
     )
 
-    return form_residual_grid_from_cache(
+    form_residual_grid_from_cache(
         observed_grid_xds,
         model_grid_xds,
         image_data_group_in_observed=image_data_group_in_observed,
@@ -862,7 +858,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         n_taylor_terms = image_params["n_taylor_terms"]
         reference_frequency = image_params["reference_frequency"]
 
-        img_xds, T_weights, weights_were_calculated = prepare_continuum_setup(
+        T_weights, weights_were_calculated = prepare_continuum_setup(
             ps_xdt,
             img_xds,
             imaging_weights_params,
@@ -876,26 +872,25 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
 
         start = time.time()
-        (
-            img_xds,
-            point_spread_function_return_df,
-        ) = make_point_spread_function_continuum_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            n_taylor_terms=n_taylor_terms,
-            reference_frequency=reference_frequency,
-            ms_data_group_in_name=processing_set_data_group_name,
-            image_data_group_in_name=image_data_group_out_name,
-            image_data_group_out_name=image_data_group_out_name,
-            image_data_variables_keep=image_data_variables_keep,
-            gridding_kernel_params=gridding_kernel_params,
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            gridder=gridder,
-            kernels=kernels,
+        point_spread_function_return_df = (
+            make_point_spread_function_continuum_single_field(
+                ps_xdt,
+                img_xds,
+                image_params,
+                n_taylor_terms=n_taylor_terms,
+                reference_frequency=reference_frequency,
+                ms_data_group_in_name=processing_set_data_group_name,
+                image_data_group_in_name=image_data_group_out_name,
+                image_data_group_out_name=image_data_group_out_name,
+                image_data_variables_keep=image_data_variables_keep,
+                gridding_kernel_params=gridding_kernel_params,
+                processing_function_threads=processing_function_threads,
+                fft_backend=fft_backend,
+                complex_dtype=complex_dtype,
+                input_checked=True,
+                gridder=gridder,
+                kernels=kernels,
+            )
         )
         T_make_point_spread_function = time.time() - start
 
@@ -905,7 +900,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             channel_imaging_weight_sums = mfs_channel_imaging_weight_sums(
                 ps_xdt, img_xds, processing_set_data_group_name
             )
-        img_xds = convert_primary_beam_to_reference_frequency(
+        convert_primary_beam_to_reference_frequency(
             img_xds,
             image_params=image_params,
             reference_frequency=reference_frequency,
@@ -917,7 +912,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
         primary_beam_return_df = pd.DataFrame({"T_primary_beam": [time.time() - start]})
         T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
-        return img_xds, continuum_setup_timing(
+        return continuum_setup_timing(
             T_weights,
             T_make_point_spread_function,
             T_primary_beam,
@@ -1053,27 +1048,26 @@ class ImagerContinuumSingleField(ImagerContinuum):
             make_undeconvolved_image_continuum_single_field,
         )
 
-        (
-            img_xds,
-            make_undeconvolved_image_return_df,
-        ) = make_undeconvolved_image_continuum_single_field(
-            ps_xdt,
-            img_xds,
-            image_params,
-            gcf_xds,
-            n_taylor_terms=n_taylor_terms,
-            reference_frequency=reference_frequency,
-            ms_data_group_in_name=ps_data_group_name,
-            image_data_group_out_name=image_data_group_out_name,
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            gridder=gridder,
-            kernels=kernels,
+        make_undeconvolved_image_return_df = (
+            make_undeconvolved_image_continuum_single_field(
+                ps_xdt,
+                img_xds,
+                image_params,
+                gcf_xds,
+                n_taylor_terms=n_taylor_terms,
+                reference_frequency=reference_frequency,
+                ms_data_group_in_name=ps_data_group_name,
+                image_data_group_out_name=image_data_group_out_name,
+                processing_function_threads=processing_function_threads,
+                complex_dtype=complex_dtype,
+                input_checked=True,
+                gridder=gridder,
+                kernels=kernels,
+            )
         )
 
         T_grid = time.time() - start
-        return img_xds, continuum_residual_update_timing(
+        return continuum_residual_update_timing(
             T_gcf,
             T_degrid,
             T_residual_vis,
@@ -1101,7 +1095,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         kernels: str | dict | None = None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.prepare_combine`: nothing to prepare; the reduction combines the Taylor grids."""
-        return img_xds, 0.0
+        return 0.0
 
     @staticmethod
     def imaging_conclude(
@@ -1192,7 +1186,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             restoration_output,
             restoring_beam,
         )
-        return img_xds, timing_df
+        return timing_df
 
     @staticmethod
     def combine(
@@ -1227,7 +1221,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             if "anti_alias" in GRIDDERS[gridder].gcf_terms
             else None
         )
-        img_xds = GRIDDERS[gridder].uv_to_image(
+        GRIDDERS[gridder].uv_to_image(
             img_xds,
             image_params=image_params,
             image_data_group_in_name=image_data_group_name,
@@ -1273,7 +1267,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
 
         if initialize_static_products:
-            img_xds = GRIDDERS[gridder].uv_to_image(
+            GRIDDERS[gridder].uv_to_image(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name=image_data_group_name,
@@ -1289,7 +1283,6 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 gcf_xds=gridding_kernel,
                 kernels=config["kernels"],
             )
-        return img_xds
 
     @staticmethod
     def static_products(
@@ -1302,7 +1295,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.static_products`: the primary beam at the reference frequency, and the UV sampling when kept."""
         # Install the static PB evaluated at the Taylor reference frequency.
-        img_xds = _finalize_reference_primary_beam(
+        _finalize_reference_primary_beam(
             img_xds,
             reference_frequency=reference_frequency,
             image_data_group_name=image_data_group_name,
@@ -1310,7 +1303,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         if "uv_sampling" in input_params.get("image_data_variables_keep", ()):
             static_image_variable_names += ("UV_SAMPLING", "UV_SAMPLING_NORMALIZATION")
         static_variable_names = static_image_variable_names
-        return img_xds, static_image_variable_names, static_variable_names
+        return static_image_variable_names, static_variable_names
 
     @staticmethod
     def fit_primary_beam_taylor(input_data, input_params):

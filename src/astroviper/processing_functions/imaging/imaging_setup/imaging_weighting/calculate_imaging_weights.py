@@ -670,6 +670,8 @@ def degrid_imaging_weights_continuum(
     ----------
     ps_xdt : xarray.DataTree
         Local processing-set partition for which imaging weights are created.
+        Changed in place: ``WEIGHT_IMAGING`` is created and registered for
+        every MeasurementSet-like dataset it contains.
 
     img_xds : xarray.Dataset
         Image dataset providing image size and angular cell size. Its frequency
@@ -762,9 +764,7 @@ def degrid_imaging_weights_continuum(
 
     Returns
     -------
-    xarray.DataTree
-        The input processing-set partition with ``WEIGHT_IMAGING`` created and
-        registered for every contained MeasurementSet-like dataset.
+    None
 
     Notes
     -----
@@ -1063,8 +1063,6 @@ def degrid_imaging_weights_continuum(
             "weight-density grid and global Briggs factors."
         ),
     )
-
-    return ps_xdt
 
 
 @shares_param_docs

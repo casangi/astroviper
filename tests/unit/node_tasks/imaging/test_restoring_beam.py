@@ -223,7 +223,7 @@ def test_finalization_hands_the_target_to_the_continuum_restore(
         "continuum_single_field",
         "imaging_conclude",
         lambda image, **kwargs: received.update(kwargs),
-        lambda image, **kwargs: (image, pd.DataFrame({"T_restore": [0.0]})),
+        lambda image, **kwargs: pd.DataFrame({"T_restore": [0.0]}),
     )
     params = {
         "prepared_continuum_image": True,

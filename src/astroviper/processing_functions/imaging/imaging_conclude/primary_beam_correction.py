@@ -43,7 +43,7 @@ def correct_sky_by_primary_beam(
     img_xds : xarray.Dataset
         Image dataset with the restored data group (``primary_beam`` role),
         the model data group and the residual data group with the clean beam
-        fit (``beam_fit_params_key`` role).  Modified in place: the corrected
+        fit (``beam_fit_params_key`` role).  Changed in place: the corrected
         sky variable is added and registered on the output data group under
         the ``sky_primary_beam_corrected`` role.
     primary_beam_limit : float, optional
@@ -76,8 +76,6 @@ def correct_sky_by_primary_beam(
 
     Returns
     -------
-    img_xds : xarray.Dataset
-        The input dataset with ``SKY_RESTORED_PRIMARY_BEAM_CORRECTED`` added.
     return_df : pandas.DataFrame
         One-row timing frame with the ``T_correct_sky_by_primary_beam`` column.
 
@@ -183,6 +181,4 @@ def correct_sky_by_primary_beam(
         ),
     )
 
-    return img_xds, pd.DataFrame(
-        {"T_correct_sky_by_primary_beam": [time.time() - start]}
-    )
+    return pd.DataFrame({"T_correct_sky_by_primary_beam": [time.time() - start]})

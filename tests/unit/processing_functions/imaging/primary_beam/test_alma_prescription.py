@@ -310,7 +310,7 @@ def test_channel_and_reference_paths_share_the_casa_prescription(diameter, dtype
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    channel, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         image,
         params,
         list_dish_diameters=params["list_dish_diameters"],
@@ -318,17 +318,17 @@ def test_channel_and_reference_paths_share_the_casa_prescription(diameter, dtype
         ipower=2,
         float_dtype=dtype,
     )
-    expected = channel.PRIMARY_BEAM.isel(frequency=1).values.copy()
-    reference = convert_primary_beam_to_reference_frequency(
-        channel,
+    expected = image.PRIMARY_BEAM.isel(frequency=1).values.copy()
+    convert_primary_beam_to_reference_frequency(
+        image,
         image_params=params,
         reference_frequency=100e9,
         n_taylor_terms=1,
         float_dtype=dtype,
         make_primary_beam_taylor=False,
     )
-    np.testing.assert_array_equal(reference.PRIMARY_BEAM_REFERENCE.values, expected)
-    assert reference.PRIMARY_BEAM_REFERENCE.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(image.PRIMARY_BEAM_REFERENCE.values, expected)
+    assert image.PRIMARY_BEAM_REFERENCE.dtype == np.dtype(dtype)
 
 
 def test_channel_beam_broadcasts_time_and_evaluates_only_selected_dish(monkeypatch):
@@ -360,21 +360,21 @@ def test_channel_beam_broadcasts_time_and_evaluates_only_selected_dish(monkeypat
         },
         attrs={"data_groups": {"residual": {}}},
     )
-    actual, _ = make_continuum_primary_beam_single_field(
+    make_continuum_primary_beam_single_field(
         image,
         {"image_size": [8, 8], "cell_size": [-1e-5, 1e-5]},
         list_dish_diameters=[12.0, 7.0],
         list_blockage_diameters=[0.75, 0.5],
     )
 
-    assert actual.PRIMARY_BEAM.shape == (2, 2, 1, 8, 8)
+    assert image.PRIMARY_BEAM.shape == (2, 2, 1, 8, 8)
     np.testing.assert_array_equal(
-        actual.PRIMARY_BEAM.isel(time=0), actual.PRIMARY_BEAM.isel(time=1)
+        image.PRIMARY_BEAM.isel(time=0), image.PRIMARY_BEAM.isel(time=1)
     )
     np.testing.assert_array_equal(captured["list_dish_diameters"], [12.0])
     np.testing.assert_array_equal(captured["list_blockage_diameters"], [0.75])
-    assert actual.PRIMARY_BEAM.attrs["dish_diameters_m"] == [12.0]
-    assert actual.PRIMARY_BEAM.attrs["blockage_diameters_m"] == [0.75]
+    assert image.PRIMARY_BEAM.attrs["dish_diameters_m"] == [12.0]
+    assert image.PRIMARY_BEAM.attrs["blockage_diameters_m"] == [0.75]
 
 
 def test_vla_airy_evaluation_unchanged():
@@ -424,17 +424,17 @@ def test_cube_beam_does_not_enter_continuum_prescription(monkeypatch):
         attrs={"data_groups": {"residual": {}}},
     )
     params = {"image_size": [8, 8], "cell_size": [-1e-5, 1e-5]}
-    baseline, _ = make_primary_beam_single_field(
-        image.copy(deep=True), params, list_dish_diameters=[12.0]
-    )
+    baseline = image.copy(deep=True)
+    make_primary_beam_single_field(baseline, params, list_dish_diameters=[12.0])
 
     def forbidden(*args, **kwargs):
         pytest.fail("Cube imaging must not call the continuum prescription")
 
     monkeypatch.setattr(continuum_beam, "casa_airy_disk_response", forbidden)
     monkeypatch.setattr(continuum_beam, "resolve_continuum_primary_beam", forbidden)
-    actual, _ = make_primary_beam_single_field(
-        image.copy(deep=True),
+    actual = image.copy(deep=True)
+    make_primary_beam_single_field(
+        actual,
         {
             **params,
             "primary_beam_model": "casa_airy",
