@@ -196,8 +196,10 @@ def test_one_channel_continuum_weights_equal_cube_weights(monkeypatch, weighting
     """Both continuum scopes use the cube's nearest density cell, bit for bit."""
     import importlib
 
+    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+        ImagerContinuumSingleField,
+    )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
-        imaging_setup_continuum_single_field,
         imaging_setup_single_field,
     )
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.briggs_weighting import (
@@ -228,7 +230,7 @@ def test_one_channel_continuum_weights_equal_cube_weights(monkeypatch, weighting
     weights = {}
     for name, setup in (
         ("cube", imaging_setup_single_field),
-        ("continuum local", imaging_setup_continuum_single_field),
+        ("continuum local", ImagerContinuumSingleField.imaging_setup),
     ):
         ps, image = _one_channel_inputs()
         with pytest.raises(_WeightsWritten):

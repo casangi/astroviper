@@ -365,14 +365,7 @@ CHAIN = {
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_continuum_single_field",
     ): KEYWORD,
-    (
-        f"{IM}/imaging_setup/imaging_setup.py",
-        "imaging_setup_continuum_single_field",
-    ): KEYWORD,
-    (
-        f"{IM}/imager_continuum_base.py",
-        "imaging_preparation_continuum_single_field",
-    ): KEYWORD,
+    (f"{IM}/imaging_setup/imaging_setup.py", "prepare_continuum_setup"): KEYWORD,
     # the imaging-weight gridder (weights)
     (
         f"{DA}/imaging/image_continuum_single_field.py",
@@ -1678,11 +1671,11 @@ def test_the_walk_sees_every_edge(tree):
         ),
         # a method read on a name bound to a read of a registry (imager)
         (
-            (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_continuum_single_field"),
+            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.imaging_setup"),
         ),
         (
-            (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_continuum_single_field"),
+            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.imaging_setup"),
         ),
         (
@@ -1764,10 +1757,11 @@ MUTANTS = {
     ),
     "a registry read into a name, its method called without kernels": (
         "forwards",
-        f"{IM}/imaging_setup/imaging_setup.py",
-        "        gridder=gridder,\n        kernels=kernels,\n    )\n\n",
-        "        gridder=gridder,\n    )\n\n",
-        "imaging_setup_continuum_single_field -> "
+        f"{IM}/imager_continuum_base.py",
+        "            gridder=gridder,\n            kernels=kernels,\n        )\n\n"
+        '        timing["T_prep"]',
+        '            gridder=gridder,\n        )\n\n        timing["T_prep"]',
+        "residual_update_continuum_single_field -> "
         "ImagerContinuumSingleField.imaging_setup: kernels is not passed on",
     ),
     "a registry method read into a name, called without kernels": (

@@ -1814,28 +1814,67 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         ps_xdt,
         img_xds,
         image_params,
-        n_taylor_terms,
-        reference_frequency,
-        processing_set_data_group_name,
-        ps_data_group_name,
-        image_data_group_out_name,
-        image_data_variables_keep,
-        make_primary_beam_taylor,
-        gridding_kernel_params,
-        processing_function_threads,
-        fft_backend,
-        complex_dtype,
-        float_dtype,
+        imaging_weights_params,
+        processing_set_data_group_name="corrected",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="pyfftw",
+        image_data_variables_keep=None,
+        image_data_group_out_name="residual",
+        make_primary_beam_taylor=True,
+        gridding_kernel_params=None,
         *,
-        gridder,
         kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_setup`: the channel PSFs and the channel primary beams."""
+        if not input_checked:
+            from astroviper.processing_functions.imaging.config_check import (
+                CONTINUUM_SINGLE_FIELD,
+                check_residual_update,
+            )
+
+            check_residual_update(
+                {
+                    **locals(),
+                    "continuum_mode": ImagerContinuumMvcSingleField.continuum_mode,
+                },
+                mode=CONTINUUM_SINGLE_FIELD,
+            )
+
+        from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
+            continuum_setup_timing,
+            prepare_continuum_setup,
+        )
         from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
             make_point_spread_function_mvc_single_field,
         )
         from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
             make_continuum_primary_beam_single_field,
+        )
+
+        if single_precision_image:
+            float_dtype = np.float32
+            complex_dtype = np.complex64
+        else:
+            float_dtype = np.float64
+            complex_dtype = np.complex128
+
+        n_taylor_terms = image_params["n_taylor_terms"]
+        reference_frequency = image_params["reference_frequency"]
+
+        img_xds, T_weights, weights_were_calculated = prepare_continuum_setup(
+            ps_xdt,
+            img_xds,
+            imaging_weights_params,
+            ImagerContinuumMvcSingleField.continuum_mode,
+            n_taylor_terms,
+            reference_frequency,
+            processing_set_data_group_name=processing_set_data_group_name,
+            image_data_group_out_name=image_data_group_out_name,
+            processing_function_threads=processing_function_threads,
+            kernels=kernels,
         )
 
         start = time.time()
@@ -1846,7 +1885,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             ps_xdt,
             img_xds,
             image_params,
-            ms_data_group_in_name=ps_data_group_name,
+            ms_data_group_in_name=processing_set_data_group_name,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
             gridding_kernel_params=gridding_kernel_params,
@@ -1884,11 +1923,14 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             }
         )
         T_primary_beam = float(primary_beam_return_df["T_primary_beam"].iloc[0])
-        return (
-            img_xds,
-            point_spread_function_return_df,
+        return img_xds, continuum_setup_timing(
+            T_weights,
             T_make_point_spread_function,
             T_primary_beam,
+            n_taylor_terms,
+            reference_frequency,
+            weights_were_calculated,
+            point_spread_function_return_df,
         )
 
     @staticmethod

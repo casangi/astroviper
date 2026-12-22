@@ -9,7 +9,9 @@ each shared parameter lives in the registry of its subdomain
 ``SIMULATION_PARAM_DOCS`` and ``VISIBILITY_MANIPULATION_PARAM_DOCS`` in
 ``processing_functions/<subdomain>/_param_docs.py``, merged by
 :func:`_load_registry`); a ``"<function name>.<parameter name>"`` key gives the
-functions of that name their own description. The :func:`sync_param_docs`
+functions of that name their own description, and a
+``"<class name>.<method name>.<parameter name>"`` key the method of that class
+(it takes precedence over the method's name alone). The :func:`sync_param_docs`
 codegen rewrites the matching ``Parameters`` entries in the source files of
 every function marked with :func:`shares_param_docs`.
 
@@ -293,6 +295,14 @@ def sync_param_docs(check=False):
     class _DocTransformer(cst.CSTTransformer):
         def __init__(self):
             self.changed = False
+            self.classes = []
+
+        def visit_ClassDef(self, node):
+            self.classes.append(node.name.value)
+
+        def leave_ClassDef(self, original_node, updated_node):
+            self.classes.pop()
+            return updated_node
 
         def _maybe_rewrite(self, node):
             # Only rewrite functions explicitly marked with @shares_param_docs.
@@ -314,12 +324,17 @@ def sync_param_docs(check=False):
             if not isinstance(current, str):
                 return node
             # A "<function name>.<parameter name>" key gives the functions of
-            # that name their own description of the parameter.
-            function_prefix = node.name.value + "."
+            # that name their own description of the parameter, and a
+            # "<class name>.<method name>.<parameter name>" key the method of
+            # that class.
             function_registry = dict(registry)
-            for key, description in registry.items():
-                if key.startswith(function_prefix):
-                    function_registry[key[len(function_prefix) :]] = description
+            prefixes = [node.name.value + "."]
+            if self.classes:
+                prefixes.append(f"{self.classes[-1]}.{node.name.value}.")
+            for function_prefix in prefixes:
+                for key, description in registry.items():
+                    if key.startswith(function_prefix):
+                        function_registry[key[len(function_prefix) :]] = description
             new_doc = _rewrite_docstring(current, function_registry)
             if new_doc is None:
                 return node

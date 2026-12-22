@@ -687,14 +687,11 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "degrid_imaging_weights_continuum_node.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
-    "imaging_preparation_continuum_single_field.image_params": (
-        _CONTINUUM_IMAGE_PARAMS_DOC
-    ),
     "prepare_model_uv_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "prepare_model_uv_mvc_single_field.image_params": _CONTINUUM_IMAGE_PARAMS_DOC,
-    "imaging_setup_continuum_single_field.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
+    "ImagerContinuum.imaging_setup.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
     "make_point_spread_function_mvc_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
@@ -720,6 +717,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "independent of this scope."
     ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
+    "prepare_continuum_setup.continuum_mode": (
+        "The ``continuum_mode`` of the imager, which the metadata records."
+    ),
     "resolve_continuum_primary_beam.continuum_mode": (_CONTINUUM_PRIMARY_BEAM_MODE_DOC),
     "fit_primary_beam_taylor.continuum_mode": (
         '``"mfs"`` or ``"mvc"``, the continuum mode of the contributions; it\n'

@@ -556,84 +556,32 @@ def convert_primary_beam_to_reference_frequency(
 
 
 @shares_param_docs
-def imaging_setup_continuum_single_field(
+def prepare_continuum_setup(
     ps_xdt,
     img_xds,
-    image_params,
     imaging_weights_params,
-    continuum_mode="mfs",
+    continuum_mode,
+    n_taylor_terms,
+    reference_frequency,
     processing_set_data_group_name="corrected",
-    single_precision_image=True,
-    processing_function_threads=1,
-    fft_backend="pyfftw",
-    image_data_variables_keep=None,
     image_data_group_out_name="residual",
-    make_primary_beam_taylor=True,
-    gridding_kernel_params=None,
+    processing_function_threads=1,
     *,
     kernels: str | dict | None = None,
-    input_checked: bool = False,
-    gridder="anti_alias",
 ):
-    """Prepare static products for one continuum partition.
+    """Prepare one continuum partition for its PSFs and primary beam.
 
-    Reuse prepared imaging weights or calculate local weights when absent,
-    attach continuum metadata, and build the primary beam and UV sampling
-    grids. MFS produces ``2*n_taylor_terms-1`` Taylor sampling planes; MVC
-    retains frequency planes for map-local FFT and Taylor conversion. Residual
-    calculation and global beam fitting follow in later stages.
+    The steps that every continuum imager's setup takes first: attach the
+    continuum metadata, create the image data group, and read the imaging
+    weights or, when a measurement set has none, calculate them per channel.
 
     Parameters
     ----------
-    continuum_mode : {"mfs", "mvc"}
-        Top-level workflow selection; do not place it inside ``image_params``.
-        ``"mfs"`` grids Taylor-weighted
-        visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
-        the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
-        both the intrinsic source spectral index and the primary-beam spectral
-        index. Wideband primary-beam correction fits the beam in the same Taylor
-        basis and divides the apparent-sky polynomial by the beam polynomial
-        before restoration, removing that contribution from corrected spectral
-        products.
-        ``"mvc"`` forms
-        channel images and common-beam Taylor equations, and predicts
-        ``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe
-        the intrinsic spectrum under the common-beam convention, so
-        ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
-        match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
-        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
     ps_xdt : xarray.DataTree or mapping
         Processing-set partition containing the visibility data and previously
         prepared imaging weights.
     img_xds : xarray.Dataset
-        Empty continuum image dataset. On return, the dataset contains the
-        partition-local static imaging products.
-    image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
-        ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
-        ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
-        the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
-        correlations (see ``instrument_polarization_basis``). The labels must be a
-        nonempty one-dimensional vector. An xarray DataArray must have exactly
-        the dimension ``polarization``; other dimension names are rejected.
-        ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
-        (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
-        datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
-        Times must be finite and nonempty; validation preserves the supplied values.
-        Distributed single-field imagers require exactly one image time plane and
-        an explicit ``fft_padding``. Designed kernels, including the default,
-        require padding at least 1.05; CASA's fixed kernel permits 1.0.
-        Continuum imaging also requires ``frequency_coords``,
-        ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
+        Empty continuum image dataset.
     imaging_weights_params : dict
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
@@ -642,13 +590,16 @@ def imaging_setup_continuum_single_field(
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
+    continuum_mode : str
+        The ``continuum_mode`` of the imager, which the metadata records.
+    n_taylor_terms : int
+        Number of Taylor terms of the residual.
+    reference_frequency : float
+        Reference frequency of the Taylor terms in Hz.
     processing_set_data_group_name : str, optional
         Measurement-set data group to image (e.g. ``"base"`` or ``"corrected"``).
-    single_precision_image : bool, optional
-        If ``True`` the image-domain arrays (gridded uv grids and sky/PSF/model
-        images) are single precision (``complex64`` / ``float32``) and the model
-        update runs in single precision; the visibilities always stay double
-        precision. If ``False`` the image-domain arrays are double precision.
+    image_data_group_out_name : str, optional
+        Name of the continuum image data group. Defaults to ``"residual"``.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -664,60 +615,6 @@ def imaging_setup_continuum_single_field(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
-    fft_backend : str, optional
-        FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
-        ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
-        kernels' FFTs do not use it.
-    image_data_variables_keep : list of str, optional
-        Logical image-variable keys to retain on disk (e.g. ``"sky_residual"``,
-        ``"sky_model"``, ``"point_spread_function"``, ``"primary_beam"``).
-        The distributed cube writer does not publish UV grids; standalone
-        processing functions may retain their working grids in memory.
-    image_data_group_out_name : str, optional
-        Name of the continuum image data group. Defaults to ``"residual"``.
-    make_primary_beam_taylor : bool, optional
-        Collect the first-cycle inputs needed for primary-beam Taylor products.
-        Distributed MFS and MVC form additive Taylor-fit inputs in map tasks,
-        fit the globally reduced beam in the first append node, and keep the
-        fitted diagnostic outside the iterative image and static cache.
-    gridding_kernel_params : dict, optional
-        The gridding convolution kernel the gridder and degridder use:
-        ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
-        approximation of the ``m = 6``, ``alpha = 1`` function with its
-        analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
-        the generalised prolate spheroidal function of Schwab 1984 with its
-        bandwidth and weight exponent chosen for the image region the
-        ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
-        exponential of a semicircle of Barnett et al. 2019 and Arras et al.
-        2021 shaped for that region; or
-        ``"least_misfit"``, the table that minimises the map error over that
-        region for the lookup used, after Ye et al. 2020), ``support`` (the
-        odd number of grid points the kernel spans along one axis; 7 for the
-        ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
-        ``oversampling`` (samples of the kernel table per uv cell) and
-        ``interpolation`` (how the gridders read the table at a stencil
-        point: ``"nearest"`` takes the nearest sample, so the lookup error,
-        and with it the floor the imaging cycle converges to, falls as 1 over
-        the oversampling; ``"linear"`` interpolates the two neighbouring
-        samples and the error falls as 1 over its square). Missing keys take
-        the defaults ``{"type": "least_misfit", "support": 9,
-        "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
-        Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
-        range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
-        package, other paddings solve it at run time); ``None`` is all
-        defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
-        take CASA's values instead, so that type alone is CASA's kernel and
-        sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
-        "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
-        analytic correction. A ``prolate_spheroidal``,
-        ``exponential_semicircle`` or ``least_misfit`` kernel whose image
-        plane correction falls below 1e-6 of its centre value at the edge of
-        the image kept (a support too large for the ``fft_padding``, e.g. 17
-        at 1.05) is refused. The kernel of the
-        former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
-        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
-
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -743,76 +640,17 @@ def imaging_setup_continuum_single_field(
         ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
         in the free device memory runs on the CPU) and ``"trace"`` (a directory
         for one JSON line per kernel call); see :mod:`astroviper._kernels`.
-    input_checked : bool, optional
-        Skip configuration checks already performed by the calling layer.
-        Runtime checks on newly created data always remain active. For graph nodes
-        using an input_params dictionary, its input_checked entry also carries this
-        flag. Set it only for an unchanged configuration in the same imaging mode.
-    gridder : str, optional
-        Registry name of the gridder (a key of
-        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`):
-        ``"anti_alias"`` (the default), convolutional gridding with the
-        anti-aliasing kernel of ``gridding_kernel_params`` (by default the
-        ``least_misfit`` kernel of support 9, oversampling 300 and linear
-        lookup), or ``"direct_fourier_transform"``, which replaces the gridding
-        and the FFTs by the exact direct Fourier transform over the unpadded
-        image, w term included: with the phase
-        ``2 pi (u l + v m + w (n - 1))`` and ``n = sqrt(1 - l**2 - m**2)``, the
-        model visibilities are ``sum M exp(+i phase) / n`` over the model pixels
-        and the image is ``n sum W V exp(-i phase) / sum W`` over the samples,
-        the measurement equation of ``simulate_processing_set``. It uses no
-        kernel and no ``fft_padding``. Its cost is proportional to the samples
-        times the image pixels (30 to 40 s per residual update of 451,500
-        samples, four correlations and 160 x 160 pixels on one core), so give
-        it several ``processing_function_threads``; its results do not depend
-        on their number. Its ``VISIBILITY_NORMALIZATION`` and
-        ``UV_SAMPLING_NORMALIZATION`` hold the sum of the imaging weights, the
-        anti-alias gridder's that sum times the kernel's stencil sums.
 
     Returns
     -------
     img_xds : xarray.Dataset
-        Dataset containing MFS Taylor or MVC frequency UV-sampling products,
-        the primary beam, and continuum metadata.
-    return_df : pandas.DataFrame
-        One-row timing dataframe summarizing the setup stage.
-
+        The image dataset with the continuum metadata and the data group.
+    T_weights : float
+        Seconds of the imaging weights.
+    weights_were_calculated : bool
+        Whether the imaging weights were calculated here.
     """
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_residual_update,
-        )
-
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
-
-    import pandas as pd
     import toolviper.utils.logger as logger
-
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-
-    if image_data_variables_keep is None:
-        image_data_variables_keep = []
-
-    if single_precision_image:
-        float_dtype = np.float32
-        complex_dtype = np.complex64
-    else:
-        float_dtype = np.float64
-        complex_dtype = np.complex128
-
-    ps_data_group_name = processing_set_data_group_name
-
-    n_taylor_terms = image_params["n_taylor_terms"]
-    reference_frequency = image_params["reference_frequency"]
 
     img_xds = _attach_continuum_metadata(
         img_xds,
@@ -906,37 +744,43 @@ def imaging_setup_continuum_single_field(
 
     T_weights = time.time() - start
 
-    # -------------------------------------------------------------
-    # Chunk-local Taylor PSF/Hessian products and the primary beam
-    # -------------------------------------------------------------
-    (
-        img_xds,
-        point_spread_function_return_df,
-        T_make_point_spread_function,
-        T_primary_beam,
-    ) = imager.imaging_setup(
-        ps_xdt,
-        img_xds,
-        image_params,
-        n_taylor_terms=n_taylor_terms,
-        reference_frequency=reference_frequency,
-        processing_set_data_group_name=processing_set_data_group_name,
-        ps_data_group_name=ps_data_group_name,
-        image_data_group_out_name=image_data_group_out_name,
-        image_data_variables_keep=image_data_variables_keep,
-        make_primary_beam_taylor=make_primary_beam_taylor,
-        gridding_kernel_params=gridding_kernel_params,
-        processing_function_threads=processing_function_threads,
-        fft_backend=fft_backend,
-        complex_dtype=complex_dtype,
-        float_dtype=float_dtype,
-        gridder=gridder,
-        kernels=kernels,
-    )
+    return img_xds, T_weights, weights_were_calculated
 
-    # -------------------------------------------------------------
-    # Correlation -> Stokes
-    # -------------------------------------------------------------
+
+def continuum_setup_timing(
+    T_weights,
+    T_make_point_spread_function,
+    T_primary_beam,
+    n_taylor_terms,
+    reference_frequency,
+    weights_were_calculated,
+    point_spread_function_return_df,
+):
+    """Make the one-row timing frame of the setup of a continuum partition.
+
+    Parameters
+    ----------
+    T_weights : float
+        Seconds of the imaging weights.
+    T_make_point_spread_function : float
+        Seconds of the PSFs.
+    T_primary_beam : float
+        Seconds of the primary beam.
+    n_taylor_terms : int
+        Number of Taylor terms of the residual.
+    reference_frequency : float
+        Reference frequency of the Taylor terms in Hz.
+    weights_were_calculated : bool
+        Whether the setup calculated the imaging weights.
+    point_spread_function_return_df : pandas.DataFrame
+        One-row timing frame of the PSFs.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One-row timing dataframe summarizing the setup stage.
+    """
+    import pandas as pd
 
     # Deliberately no point_spread_function_gaussian_fit here. The correct beam
     # is fitted from the globally reduced zeroth-order Taylor PSF.
@@ -971,7 +815,7 @@ def imaging_setup_continuum_single_field(
         axis=1,
     )
 
-    return img_xds, return_df
+    return return_df
 
 
 @shares_param_docs

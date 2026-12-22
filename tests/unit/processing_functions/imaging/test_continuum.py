@@ -2450,14 +2450,11 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
     monkeypatch, continuum_mode
 ):
     """The processing entry point runs setup once and MVC image conversion locally."""
-    import importlib
-
     import pandas as pd
     import xradio.image.image_xds  # noqa: F401
 
-    module = importlib.import_module(
-        "astroviper.processing_functions.imaging.imager_continuum_base"
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
     image = xr.Dataset(
         {
             "PRIMARY_BEAM": xr.DataArray([1.0], dims=("frequency",)),
@@ -2480,15 +2477,23 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
 
     def fake_setup(*args, **kwargs):
         received["setup"].append(kwargs["gridding_kernel_params"])
-        return args[1], pd.DataFrame({"T_setup": [1.0]}), 1.0
+        return args[1], pd.DataFrame({"T_setup": [1.0]})
 
     def fake_cycle(*args, **kwargs):
         received["cycle"].append(kwargs["gridding_kernel_params"])
         return args[1], pd.DataFrame({"T_grid": [1.0]})
 
-    monkeypatch.setattr(
-        module, "imaging_preparation_continuum_single_field", fake_setup
+    imager = next(
+        imager
+        for imager in IMAGERS.values()
+        if imager.imaging_kind == "continuum"
+        and imager.continuum_mode == continuum_mode
     )
+
+    class SetupSpy(imager):
+        imaging_setup = staticmethod(fake_setup)
+
+    monkeypatch.setitem(IMAGERS, imager.name, SetupSpy)
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update.residual_update."
         "residual_update_grid_continuum_single_field",

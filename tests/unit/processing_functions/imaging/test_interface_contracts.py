@@ -404,7 +404,7 @@ NOT_FORWARDED = {
         },
     },
     "continuum_single_field": {
-        "imaging_setup": {"ps_data_group_name": "as ms_data_group_in_name"},
+        "imaging_setup": {"single_precision_image": "read"},
         "residual_update": {
             "model_uv_xds": "as model_xds",
             "is_first_cycle": "read",
@@ -469,10 +469,7 @@ NOT_FORWARDED = {
     },
     "continuum_mvc_single_field": {
         "imaging_setup": {
-            "n_taylor_terms": "unused",
-            "reference_frequency": "unused",
-            "processing_set_data_group_name": "unused",
-            "ps_data_group_name": "as ms_data_group_in_name",
+            "single_precision_image": "read",
             "image_data_variables_keep": "unused",
             "make_primary_beam_taylor": "unused",
             "fft_backend": "unused",
@@ -771,19 +768,34 @@ def _cube_imaging_conclude(stages):
     return Case(check, overrides, {})
 
 
+def _continuum_setup(stages):
+    """The preparation both continuum setups start with; their image_params."""
+    stages.replace(SETUP, "prepare_continuum_setup", (xr.Dataset(), 0.5, True))
+    stages.replace(SETUP, "continuum_setup_timing", lambda *args: args)
+    return {"n_taylor_terms": 2, "reference_frequency": 1.4e9}
+
+
+def _continuum_setup_check(beam, psf_df):
+    def check(result):
+        img_xds, timing = _tuple(result, 2)
+        assert img_xds is beam
+        T_weights, T_psf, T_primary_beam, n_terms, frequency, calculated, df = timing
+        assert (T_weights, n_terms, frequency, calculated) == (0.5, 2, 1.4e9, True)
+        assert df is psf_df
+        assert isinstance(T_psf, float) and isinstance(T_primary_beam, float)
+
+    return check
+
+
 def _mfs_imaging_setup(stages):
+    image_params = _continuum_setup(stages)
     psf = (xr.Dataset(), pd.DataFrame({"T_psf": [0.0]}))
     beam = xr.Dataset()
     stages.replace(PSF, "make_point_spread_function_continuum_single_field", psf)
     stages.replace(SETUP, "mfs_channel_imaging_weight_sums", _Token("weight sums"))
     stages.replace(SETUP, "convert_primary_beam_to_reference_frequency", beam)
-
-    def check(result):
-        img_xds, psf_df, T_psf, T_primary_beam = _tuple(result, 4)
-        assert img_xds is beam and psf_df is psf[1]
-        assert isinstance(T_psf, float) and isinstance(T_primary_beam, float)
-
-    return Case(check, {"make_primary_beam_taylor": True}, {})
+    overrides = {"make_primary_beam_taylor": True, "image_params": image_params}
+    return Case(_continuum_setup_check(beam, psf[1]), overrides, {})
 
 
 def _continuum_residual_update_check(grid, final):
@@ -939,6 +951,7 @@ def _mfs_imaging_conclude(stages):
 
 
 def _mvc_imaging_setup(stages):
+    image_params = _continuum_setup(stages)
     psf = (xr.Dataset(), pd.DataFrame({"T_psf": [0.0]}))
     beam = xr.Dataset(
         {"BEAM": xr.DataArray(np.ones(1))},
@@ -955,13 +968,14 @@ def _mvc_imaging_setup(stages):
         (beam, pd.DataFrame({"T_primary_beam": [0.25]})),
     )
 
+    setup_check = _continuum_setup_check(beam, psf[1])
+
     def check(result):
-        img_xds, psf_df, T_psf, T_primary_beam = _tuple(result, 4)
-        assert img_xds is beam and psf_df is psf[1]
-        assert isinstance(T_psf, float) and T_primary_beam == 0.25
+        setup_check(result)
+        assert result[1][2] == 0.25
 
     keys = ("list_dish_diameters", "list_blockage_diameters")
-    image_params = {key: _Token(key) for key in keys}
+    image_params.update({key: _Token(key) for key in keys})
     return Case(check, {"image_params": image_params}, {"image_params": keys})
 
 
