@@ -9,16 +9,14 @@ import xarray as xr
 from astroviper.processing_functions.imaging import config_check
 
 
-@pytest.mark.parametrize("kind", ["continuum", "mvc"])
-def test_psf_rejects_invalid_configuration_before_reading_data(kind):
+def test_psf_rejects_invalid_configuration_before_reading_data():
     module = importlib.import_module(
         "astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function"
-        if kind == "continuum"
-        else "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
     )
-    function = getattr(module, f"make_point_spread_function_{kind}_single_field")
     with pytest.raises(ValueError, match="frequency_coords"):
-        function(None, None, {"frequency_coords": [0.0]})
+        module.make_point_spread_function_continuum_single_field(
+            None, None, {"frequency_coords": [0.0]}
+        )
 
 
 @pytest.mark.parametrize("checked", [False, True])

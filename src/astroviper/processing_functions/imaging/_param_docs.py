@@ -686,16 +686,10 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "prepare_model_uv_mvc_single_field.image_params": _CONTINUUM_IMAGE_PARAMS_DOC,
     "ImagerContinuum.imaging_setup.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),
-    "make_point_spread_function_mvc_single_field.image_params": (
-        _CONTINUUM_IMAGE_PARAMS_DOC
-    ),
     "make_point_spread_function_continuum_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "make_undeconvolved_image_continuum_single_field.image_params": (
-        _CONTINUUM_IMAGE_PARAMS_DOC
-    ),
-    "make_undeconvolved_image_mvc_single_field.image_params": (
         _CONTINUUM_IMAGE_PARAMS_DOC
     ),
     "ImagerContinuum.residual_update.image_params": (_CONTINUUM_IMAGE_PARAMS_DOC),

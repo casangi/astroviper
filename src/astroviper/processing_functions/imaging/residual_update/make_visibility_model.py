@@ -108,9 +108,10 @@ def predict_model_visibilities_single_field(
 ):
     """Predict the visibilities of the sky model of an image in the Stokes basis.
 
-    Makes the uv grid of the model, turns the image dataset to the correlation
-    basis, degrids the grid (:func:`make_visibility_model_single_field`) into
-    the ``model`` data group of every measurement set and frees it.
+    Makes the array of the model that the gridder degrids, in the correlation
+    basis, turns the image dataset to that basis and degrids the array
+    (:func:`make_visibility_model_single_field`) into the ``model`` data group
+    of every measurement set.
 
     The model is taken out of the dataset before that turn and returned as it
     is: the round trip to the correlations and back rounds with Q, U or V in it.
@@ -165,13 +166,22 @@ def predict_model_visibilities_single_field(
         GRIDDERS,
     )
 
-    # The uv grid is made from the model's Stokes planes, combined into the
-    # correlations as they are padded, before the dataset turns to that basis
-    # (which relabels the grid). A gridder that degrids from the model image
-    # takes no basis: a copy of the model is converted below.
+    # The model is predicted from a dataset of its own, whose model image the
+    # gridder turns into the array it degrids, in the correlation basis. The
+    # other images of img_xds change to that basis for the gridding that follows.
+    data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
+    model_name = data_group["sky"]
+    model = img_xds[model_name]
+    model_xds = img_xds[[model_name]]
+    model_xds.attrs = {
+        **img_xds.attrs,
+        "data_groups": {image_data_group_in_name: dict(data_group)},
+    }
+    del img_xds[model_name]
+
     start = time.time()
     GRIDDERS[gridder].image_to_uv(
-        img_xds,
+        model_xds,
         image_params=image_params,
         plane_dim="frequency",
         image_data_group_in_name=image_data_group_in_name,
@@ -180,23 +190,16 @@ def predict_model_visibilities_single_field(
             "visibility": "VISIBILITY_MODEL",
         },
         overwrite=True,
-        image_data_variables_keep=["sky"],
+        image_data_variables_keep=None,
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         data_variables_to_process=None,
         complex_dtype=complex_dtype,
         gcf_xds=gcf_xds,
-        new_polarization_basis=(
-            None
-            if GRIDDERS[gridder].degrid_role == "sky"
-            else instrument_polarization_basis
-        ),
+        new_polarization_basis=instrument_polarization_basis,
         kernels=kernels,
     )
     T_fft_degrid = time.time() - start
-    model_name = img_xds.attrs["data_groups"][image_data_group_in_name]["sky"]
-    model = img_xds[model_name]
-    del img_xds[model_name]
 
     start = time.time()
     transform_polarization_basis(
@@ -206,23 +209,10 @@ def predict_model_visibilities_single_field(
     )
     T_transform_pol = time.time() - start
 
-    if GRIDDERS[gridder].degrid_role == "sky":
-        # A gridder that degrids from the model image reads a copy of the
-        # model in the correlation basis.
-        start = time.time()
-        model_correlation_xds = model.to_dataset().copy(deep=True)
-        transform_polarization_basis(
-            model_correlation_xds,
-            new_polarization_basis=instrument_polarization_basis,
-            overwrite=True,
-        )
-        img_xds[model_name] = model_correlation_xds[model_name]
-        T_transform_pol += time.time() - start
-
     start = time.time()
     make_visibility_model_single_field(
         ps_xdt,
-        img_xds,
+        model_xds,
         gcf_xds,
         ms_data_group_in_name=ms_data_group_in_name,
         ms_data_group_out_name="model",
@@ -236,20 +226,6 @@ def predict_model_visibilities_single_field(
         kernels=kernels,
     )
     T_degrid = time.time() - start
-
-    if GRIDDERS[gridder].degrid_role == "sky":
-        del img_xds[model_name]
-    else:
-        # The model uv grid is fully consumed by the degridder above and is
-        # rebuilt from the sky model by fft_norm_img_xds next cycle, so free
-        # its ~2.9 GB (13 500² x 2 pol complex64) now. Otherwise it sits
-        # resident through the gridding phase that follows, coexisting with the
-        # equally sized VISIBILITY grid -- at 14 workers per node that
-        # doubled grid residency was part of the 2026-08-16 multi-cycle OOM.
-        model_uv_grid_name = img_xds.attrs["data_groups"][image_data_group_in_name][
-            GRIDDERS[gridder].degrid_role
-        ]
-        img_xds.xr_img.delete_data_variables(variables=[model_uv_grid_name])
     return model, T_fft_degrid, T_transform_pol, T_degrid
 
 
@@ -401,184 +377,58 @@ def make_visibility_model_continuum_single_field(
             "in model_xds.attrs['data_groups']."
         )
 
-    model_data_group = data_groups[image_data_group_in_name]
-    model_visibility_name = model_data_group.get(GRIDDERS[gridder].degrid_role)
-
-    if GRIDDERS[gridder].degrid_role == "sky":
-        # The checks of the model images that a gridder degrids from.
-        if model_visibility_name is None or model_visibility_name not in model_xds:
-            raise KeyError(
-                f"Image data group {image_data_group_in_name!r} does not name a sky "
-                "variable of model_xds."
-            )
-        model = model_xds[model_visibility_name]
-        if (
-            "taylor_term" not in model.dims
-            or model.sizes["taylor_term"] < n_taylor_terms
-        ):
-            raise ValueError(
-                f"The model {model_visibility_name!r} must have at least "
-                f"{n_taylor_terms} Taylor terms; it has dimensions "
-                f"{dict(model.sizes)}."
-            )
-
-    if model_visibility_name is None:
+    degrid_role = GRIDDERS[gridder].degrid_role
+    model_name = data_groups[image_data_group_in_name].get(degrid_role)
+    if model_name not in model_xds:
         raise KeyError(
-            f"Image data group {image_data_group_in_name!r} does not define "
-            "a 'visibility' variable."
+            f"Image data group {image_data_group_in_name!r} names no {degrid_role!r} "
+            "variable of model_xds."
         )
-
-    if model_visibility_name not in model_xds:
-        raise KeyError(
-            f"Model visibility-grid variable {model_visibility_name!r} is "
-            "not present in model_xds."
-        )
-
-    model_taylor_grid = model_xds[model_visibility_name]
-
-    if "taylor_term" not in model_taylor_grid.dims:
+    model = model_xds[model_name]
+    if "taylor_term" not in model.dims or model.sizes["taylor_term"] < n_taylor_terms:
         raise ValueError(
-            f"Model visibility-grid variable {model_visibility_name!r} must "
-            "contain a 'taylor_term' dimension."
+            f"The model {model_name!r} must have at least {n_taylor_terms} Taylor "
+            f"terms; it has dimensions {dict(model.sizes)}."
+        )
+    model = model.transpose(
+        "time", "taylor_term", "polarization", *GRIDDERS[gridder].degrid_dims
+    )
+
+    def predict(ms_xdt, taylor_term):
+        """Predict one Taylor term into the model visibilities of ``ms_xdt``."""
+        GRIDDERS[gridder].degrid(
+            ms_xdt,
+            model_xds,
+            gcf_xds,
+            model.isel(taylor_term=slice(taylor_term, taylor_term + 1)).values,
+            # Every channel is predicted from the one plane of the term.
+            np.zeros(ms_xdt.sizes["frequency"], dtype=np.int64),
+            ms_data_group_in_name=ms_data_group_in_name,
+            ms_data_group_out_name=ms_data_group_out_name,
+            ms_data_group_out_modified=ms_data_group_out_modified,
+            overwrite=True,
+            fft_padding=fft_padding,
+            processing_function_threads=processing_function_threads,
+            description="Continuum Taylor model sampled with the standard degridder.",
+            kernels=kernels,
         )
 
-    available_nterms = model_taylor_grid.sizes["taylor_term"]
-
-    if available_nterms < n_taylor_terms:
-        raise ValueError(
-            f"The model contains {available_nterms} Taylor terms, but "
-            f"n_taylor_terms={n_taylor_terms} was requested."
-        )
-
-    # Ignore any extra Taylor terms that may be present.
-    model_taylor_grid = model_taylor_grid.isel(taylor_term=slice(0, n_taylor_terms))
-    model_grid_dtype = np.dtype(model_taylor_grid.dtype)
-    if GRIDDERS[gridder].degrid_role == "sky":
-        # Model images are degridded in their own precision and may be stored
-        # in any dimension order.
-        model_taylor_grid = model_taylor_grid.transpose(
-            "time", "taylor_term", "polarization", "l", "m"
-        )
-        native_grid_dtype = model_grid_dtype
-    elif not np.issubdtype(model_grid_dtype, np.complexfloating):
-        raise TypeError(
-            "The Fourier Taylor model must use complex64 or complex128; "
-            f"received {model_grid_dtype}."
-        )
-    elif model_grid_dtype.itemsize == np.dtype(np.complex64).itemsize:
-        native_grid_dtype = np.complex64
-    elif model_grid_dtype.itemsize == np.dtype(np.complex128).itemsize:
-        native_grid_dtype = np.complex128
-    else:
-        raise TypeError(
-            "The Fourier Taylor model must use complex64 or complex128; "
-            f"received {model_grid_dtype}."
-        )
-
-    # ------------------------------------------------------------
-    # Wrapper around cube implementation, may need refactoring into a native continuum implementation later
-    # ------------------------------------------------------------
-
-    for _, ms_xdt in ps_xdt.items():
-        if "frequency" in ms_xdt.coords:
-            frequency = ms_xdt.coords["frequency"]
-        elif "frequency" in ms_xdt:
-            frequency = ms_xdt["frequency"]
-        else:
-            raise KeyError(
-                "The measurement-set dataset does not contain a 'frequency' coordinate."
-            )
-
-        if frequency.ndim != 1:
+    for ms_xdt in ps_xdt.values():
+        frequency = np.asarray(ms_xdt["frequency"].values, dtype=np.float64)
+        if frequency.ndim != 1 or not np.all(np.isfinite(frequency)):
             raise ValueError(
-                "The measurement-set frequency coordinate must be "
-                f"one-dimensional; received dimensions {frequency.dims}."
+                "The measurement-set frequency coordinate must be one-dimensional "
+                "and finite."
             )
-
-        frequency_dimension = frequency.dims[0]
-
-        # Use the canonical name expected by the cube degridder.
-        if frequency_dimension != "frequency":
-            frequency = frequency.rename({frequency_dimension: "frequency"})
-
-        frequency_values = np.asarray(
-            frequency.values,
-            dtype=np.float64,
-        )
-
-        if not np.all(np.isfinite(frequency_values)):
-            raise ValueError(
-                "The measurement-set frequency coordinate contains non-finite values."
-            )
-
-        spectral_coordinate = (
-            frequency_values - reference_frequency
-        ) / reference_frequency
-        frequency_map = np.zeros(frequency_values.size, dtype=np.int64)
-        accumulated_model = None
-
-        for taylor_term in range(n_taylor_terms):
-            taylor_grid = model_taylor_grid.isel(
-                taylor_term=taylor_term,
-                drop=True,
-            )
-            preferred_dimension_order = [
-                dimension
-                for dimension in ("time", "polarization", "u", "v")
-                if dimension in taylor_grid.dims
-            ]
-            remaining_dimensions = [
-                dimension
-                for dimension in taylor_grid.dims
-                if dimension not in preferred_dimension_order
-            ]
-            taylor_grid = taylor_grid.transpose(
-                *preferred_dimension_order,
-                *remaining_dimensions,
-            )
-
-            # A single Taylor plane supplies every channel; the spectral
-            # dependence is applied afterward in the much smaller visibility
-            # domain instead of constructing a channel-sized UV-grid cube.
-            single_plane_grid = np.ascontiguousarray(
-                np.expand_dims(taylor_grid.values, axis=1),
-                dtype=native_grid_dtype,
-            )
-            GRIDDERS[gridder].degrid(
-                ms_xdt,
-                model_xds,
-                gcf_xds,
-                single_plane_grid,
-                frequency_map,
-                ms_data_group_in_name=ms_data_group_in_name,
-                ms_data_group_out_name=ms_data_group_out_name,
-                ms_data_group_out_modified=ms_data_group_out_modified,
-                overwrite=True,
-                fft_padding=fft_padding,
-                processing_function_threads=processing_function_threads,
-                description=(
-                    "Continuum Taylor model sampled with the standard degridder."
-                ),
-                kernels=kernels,
-            )
-
-            predicted_model = ms_xdt[output_visibility_name].values
-            if accumulated_model is None:
-                # The zeroth Taylor weight is one for every channel.
-                accumulated_model = predicted_model.copy()
-                continue
-
-            weight_shape = [1] * predicted_model.ndim
-            weight_shape[ms_xdt[output_visibility_name].get_axis_num("frequency")] = (
-                frequency_values.size
-            )
-            np.multiply(
-                predicted_model,
-                (spectral_coordinate**taylor_term).reshape(weight_shape),
-                out=predicted_model,
-            )
-            accumulated_model += predicted_model
-
-        ms_xdt[output_visibility_name].data[...] = accumulated_model
-
-    return
+        predict(ms_xdt, 0)
+        if n_taylor_terms == 1:
+            continue
+        # The gridder writes each term into the same array.
+        visibility = ms_xdt[output_visibility_name].values
+        accumulated = visibility.copy()
+        offset = (frequency - reference_frequency) / reference_frequency
+        for taylor_term in range(1, n_taylor_terms):
+            predict(ms_xdt, taylor_term)
+            visibility *= (offset**taylor_term)[:, None]
+            accumulated += visibility
+        visibility[...] = accumulated

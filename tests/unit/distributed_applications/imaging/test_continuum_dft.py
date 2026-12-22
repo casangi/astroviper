@@ -262,6 +262,34 @@ def test_the_reduce_adds_the_taylor_images_of_the_map_tasks(
     assert np.abs(one["SKY_MODEL"].isel(taylor_term=1).values).max() > 0
 
 
+def test_mvc_images_with_the_dft(tmp_path, processing_sets):
+    """MVC with the DFT gives the images of MVC with the default gridder to
+    within the accuracy of the gridding kernel, and two map tasks give those of
+    one to rounding."""
+    store = processing_sets["two_hands"]
+    image_params = _image_params(store, ["I", "Q"], n_taylor_terms=2)
+    images = {}
+    for gridder, n_tasks in ((DFT, 1), (DFT, 2), ("anti_alias", 1)):
+        image_store = tmp_path / f"{gridder}_{n_tasks}.img.zarr"
+        _continuum(
+            store,
+            image_store,
+            image_params,
+            continuum_mode="mvc",
+            deconvolver="mtmfs",
+            gridder=gridder,
+            n_mapping_parallelism={"frequency": n_tasks},
+        )
+        images[gridder, n_tasks] = load_image(str(image_store))
+    dft = images[DFT, 1]
+    for name in ("POINT_SPREAD_FUNCTION", "SKY_RESIDUAL", "SKY_MODEL"):
+        values = dft[name].values
+        tasks = _relative_difference(images[DFT, 2][name].values, values)
+        gridders = _relative_difference(images["anti_alias", 1][name].values, values)
+        assert tasks <= 1e-11, (name, tasks)
+        assert 1e-9 < gridders <= 0.02, (name, gridders)
+
+
 def test_the_gridder_reaches_the_map_tasks_and_the_append_node(
     monkeypatch, tmp_path, processing_sets
 ):
@@ -314,16 +342,12 @@ def test_the_gridder_reaches_the_map_tasks_and_the_append_node(
     ("overrides", "match"),
     [
         (
-            {"continuum_mode": "mvc"},
-            "continuum_mode='mvc' requires a gridder of .*'anti_alias'",
-        ),
-        (
             {"visibility_memory_mode": "in_memory"},
-            "DFT continuum imaging requires visibility_memory_mode='recompute'",
+            "makes no visibility grid to keep",
         ),
         (
             {"visibility_memory_mode": "in_place"},
-            "DFT continuum imaging requires visibility_memory_mode='recompute'",
+            "makes no visibility grid to keep",
         ),
         ({"image_data_variables_keep": ["sky_residual", "visibility"]}, "uv grids"),
         ({"image_data_variables_keep": ["uv_sampling"]}, "uv grids"),
@@ -332,7 +356,7 @@ def test_the_gridder_reaches_the_map_tasks_and_the_append_node(
             "gridder='direct_fourier_transform' has no gridding kernel",
         ),
     ],
-    ids=["mvc", "in_memory", "in_place", "visibility", "uv_sampling", "support"],
+    ids=["in_memory", "in_place", "visibility", "uv_sampling", "support"],
 )
 def test_refused_before_anything_is_written(tmp_path, overrides, match):
     image_params = {

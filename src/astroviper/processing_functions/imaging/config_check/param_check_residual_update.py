@@ -174,18 +174,15 @@ def check_residual_update(config, *, mode, require_complete=False):
         ):
             raise TypeError("complex_dtype must be complex64 or complex128.")
 
-    # --- Continuum construction ---
+    # --- Imager and gridder ---
     # The imager declares whether it forms channel images or grids all channels
-    # together; MVC takes the gridders of MVC_GRIDDERS only.
-    imager_class = configured_imager(config, mode=mode)
-    if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.config_check._gridding import (
-            check_gridder_continuum_mode,
-        )
+    # together.
+    from astroviper.processing_functions.imaging.config_check._gridding import (
+        check_gridder,
+    )
 
-        check_gridder_continuum_mode(
-            config.get("gridder", "anti_alias"), imager_class.continuum_mode
-        )
+    imager_class = configured_imager(config, mode=mode)
+    check_gridder(config.get("gridder", "anti_alias"))
 
     # --- Cube weighting scope ---
     # Cube imaging does not implement a density shared across all channels.
@@ -374,21 +371,17 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Kernel design ---
     # Validate schema, padding and cached image-edge correction before gridding.
-    # A gridder without the anti-alias term uses no kernel, so it takes none.
+    # A gridder without a gridding kernel refuses a recipe.
     if "gridding_kernel_params" in config:
         from astroviper.processing_functions.imaging.config_check._gridding import (
-            check_gridder_kernel,
             check_gridding_kernel,
         )
 
-        gridder_class = check_gridder_kernel(
-            config.get("gridder", "anti_alias"), config["gridding_kernel_params"]
+        check_gridding_kernel(
+            config.get("gridder", "anti_alias"),
+            config["gridding_kernel_params"],
+            fft_padding=image_params.get("fft_padding"),
         )
-        if "anti_alias" in gridder_class.gcf_terms:
-            check_gridding_kernel(
-                config["gridding_kernel_params"],
-                fft_padding=image_params.get("fft_padding"),
-            )
 
     # --- Weighting method ---
     # Keep uniform as a public method; its kernel recipe must not rewrite inputs.

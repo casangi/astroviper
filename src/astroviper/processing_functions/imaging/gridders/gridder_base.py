@@ -38,6 +38,8 @@ class Gridder(metaclass=Interface):
         ``"uv_sampling_normalization"``. Read-only.
     degrid_role : str or None
         The image data-group role of the model that :meth:`degrid` reads.
+    degrid_dims : tuple of str
+        The two spatial dimensions of that model.
 
     Notes
     -----
@@ -46,11 +48,10 @@ class Gridder(metaclass=Interface):
     what differs. A gridder whose :attr:`degrid_role` is ``"visibility"``
     (``anti_alias``) accumulates into uv grids and transforms them; one
     whose :attr:`degrid_role` is ``"sky"`` (``direct_fourier_transform``)
-    accumulates into the images and degrids from them. :meth:`new_grid`
-    returns ``(values, spatial_dims, variable_type)``; :meth:`grid`,
-    :meth:`grid_uv_sampling` and :meth:`degrid` write in place and return
-    ``None``; :meth:`uv_to_image` and :meth:`image_to_uv` return
-    ``img_xds``.
+    accumulates into the images and degrids from them. The gridding kernel
+    belongs to the gridder: :meth:`resolve_gridding_kernel_params` and
+    :meth:`make_gcf_xds` return ``None`` for a gridder without one. The
+    methods that change ``img_xds`` or ``ms_xds`` in place return ``None``.
     """
 
     name = None
@@ -59,15 +60,65 @@ class Gridder(metaclass=Interface):
     grid_roles = MappingProxyType({})
     grid_uv_sampling_roles = MappingProxyType({})
     degrid_role = None
+    degrid_dims = ()
 
     @staticmethod
-    def new_grid(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
-        """The zero array that :meth:`grid` or :meth:`grid_uv_sampling` accumulates into.
+    def resolve_gridding_kernel_params(gridding_kernel_params):
+        """The complete recipe of the gridding kernel.
 
-        The caller adds it to ``img_xds`` with its leading dimensions (time,
-        plane, polarization) followed by the two spatial dimensions returned
-        here, gives it the ``type`` attribute returned here if there is one,
-        and allocates the float64 normalization array of the leading shape.
+        Parameters
+        ----------
+        gridding_kernel_params : dict or None
+            The recipe; the keys that are not given take their defaults.
+
+        Returns
+        -------
+        dict or None
+            The recipe with every key; ``None`` for a gridder without a
+            gridding kernel.
+
+        Raises
+        ------
+        ValueError
+            For a recipe that the gridder does not support: any recipe, for a
+            gridder without a gridding kernel.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def make_gcf_xds(gridding_kernel_params, fft_padding):
+        """Make the gridding convolution functions that the gridder applies.
+
+        Parameters
+        ----------
+        gridding_kernel_params : dict or None
+            The recipe, as for :meth:`resolve_gridding_kernel_params`.
+        fft_padding : float or None
+            Padding factor of the uv grid; not read by a gridder without one.
+
+        Returns
+        -------
+        xarray.Dataset or None
+            The ``gcf_xds`` of the other methods, with the terms
+            :attr:`gcf_terms`; ``None`` for a gridder without a gridding
+            kernel.
+
+        Raises
+        ------
+        ValueError
+            For a recipe or a padding that the gridder does not support.
+        """
+        raise NotImplementedError
+
+    @staticmethod
+    def grid_layout(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
+        """The layout of the array that :meth:`grid` or :meth:`grid_uv_sampling` accumulates into.
+
+        The caller allocates the array, zero at the start, and the float64
+        normalization array of the leading shape. In ``img_xds`` the array has
+        its leading dimensions (time, plane, polarization) followed by the two
+        spatial dimensions returned here, and the ``type`` attribute returned
+        here if there is one.
 
         Parameters
         ----------
@@ -86,9 +137,10 @@ class Gridder(metaclass=Interface):
 
         Returns
         -------
-        values : numpy.ndarray
-            Zeros, of shape ``leading_shape`` followed by the two spatial
-            sizes.
+        shape : tuple of int
+            ``leading_shape`` followed by the two spatial sizes.
+        dtype : numpy.dtype
+            Data type of the array.
         spatial_dims : tuple of str
             Names of the two spatial dimensions.
         variable_type : str or None
@@ -116,8 +168,8 @@ class Gridder(metaclass=Interface):
 
         Adds the visibilities, weighted by ``weights``, to ``grid`` and the
         sums that normalize the image to ``normalization``, both in place.
-        The caller owns the two arrays (from :meth:`new_grid`, or views of
-        them), and the weights and the frequency map, which are only read.
+        The caller owns the two arrays (see :meth:`grid_layout`; views of larger
+        arrays are allowed), and the weights and the frequency map, which are only read.
         Repeated calls accumulate.
 
         Parameters
@@ -142,7 +194,7 @@ class Gridder(metaclass=Interface):
             Integer plane of ``grid`` of every visibility channel.
         grid : numpy.ndarray
             C-contiguous accumulation array ``(time, plane, polarization)``
-            followed by the spatial dimensions of :meth:`new_grid`.
+            followed by the spatial dimensions of :meth:`grid_layout`.
         normalization : numpy.ndarray
             float64, C-contiguous accumulation array
             ``(time, plane, polarization)``.
@@ -472,12 +524,11 @@ class Gridder(metaclass=Interface):
         Makes the arrays that ``image_data_group_out_modified`` names from the
         images of the roles in ``data_variables_to_process``, and registers
         the output data group. A gridder that degrids from the images
-        themselves (:attr:`degrid_role` ``"sky"``) makes no arrays and keeps
-        the images: it registers those images under the output data group
-        when its name differs from that of the input data group. It refuses
-        a ``new_polarization_basis``: the caller converts the model images
-        (:func:`~astroviper.processing_functions.image_analysis.transform_polarization_basis.transform_polarization_basis`)
-        before :meth:`degrid`.
+        themselves (:attr:`degrid_role` ``"sky"``) makes no arrays: it
+        registers those images under the output data group when its name
+        differs from that of the input data group. With a
+        ``new_polarization_basis`` it first replaces them in ``img_xds`` by
+        new images in that basis.
 
         Parameters
         ----------
@@ -545,9 +596,10 @@ class Gridder(metaclass=Interface):
             ``numpy.complex128``).
         new_polarization_basis : {"linear", "circular"} or None
             The basis whose correlations the Stokes planes of the images are
-            combined into; ``None`` transforms the planes as they are. Only
-            frequency planes, for a gridder that makes arrays, are combined;
-            otherwise it must be ``None``.
+            combined into; ``None`` transforms the planes as they are. The
+            ``polarization`` coordinate of ``img_xds`` keeps the labels of the
+            images. Only frequency planes are combined: it must be ``None``
+            for ``"taylor_term"``.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -583,6 +635,6 @@ class Gridder(metaclass=Interface):
         ValueError
             If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``, or
             a ``new_polarization_basis`` is given with ``"taylor_term"``
-            planes or to a gridder whose :attr:`degrid_role` is ``"sky"``.
+            planes.
         """
         raise NotImplementedError

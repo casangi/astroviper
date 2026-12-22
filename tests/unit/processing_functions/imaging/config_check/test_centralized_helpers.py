@@ -55,19 +55,15 @@ def test_cycle_count_legacy_policy_is_explicit():
         validate_max_cycles(5.5)
 
 
-@pytest.mark.parametrize("mode", ["mfs", "mvc"])
-def test_direct_psf_builder_rejects_config_before_accessing_data(mode):
-    builder = (
-        importlib.import_module(
-            "astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function"
-        ).make_point_spread_function_continuum_single_field
-        if mode == "mfs"
-        else importlib.import_module(
-            "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
-        ).make_point_spread_function_mvc_single_field
+def test_direct_psf_builder_rejects_config_before_accessing_data():
+    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+        make_point_spread_function_continuum_single_field,
     )
+
     with pytest.raises(ValueError, match="n_taylor_terms"):
-        builder(None, None, {"n_taylor_terms": 0})
+        make_point_spread_function_continuum_single_field(
+            None, None, {"n_taylor_terms": 0}
+        )
 
 
 def test_direct_restoration_rejects_cutoff_before_accessing_products():

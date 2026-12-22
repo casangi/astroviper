@@ -555,7 +555,9 @@ def test_a_map_is_checked_against_the_planes_of_an_existing_grid(gridder):
     _call(function, gridder, ms, gcf_xds, image, np.zeros(3, np.int64), 1)
     before = image.copy(deep=True)
     with pytest.raises(ValueError, match=r"plane of the grid \(0 to 0\)"):
-        _call(function, gridder, ms, gcf_xds, image, [0, 1, 2])
+        _call(function, gridder, ms, gcf_xds, image, [0, 1, 2], 1)
+    with pytest.raises(ValueError, match="img_xds holds .* needs"):
+        _call(function, gridder, ms, gcf_xds, image, [0, 1, 2], 3)
     xr.testing.assert_identical(image, before)
 
 

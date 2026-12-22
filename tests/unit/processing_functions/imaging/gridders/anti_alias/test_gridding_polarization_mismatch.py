@@ -104,7 +104,7 @@ def test_a_later_measurement_set_with_other_polarizations_is_refused(
     tails = _guard(img_xds)
     before = {name: img_xds[name].values.copy() for name in tails}
 
-    with pytest.raises(ValueError, match="polarization axis must match"):
+    with pytest.raises(ValueError, match="img_xds holds .* needs"):
         function(_ms(later_n_pol), gcf_xds, img_xds, **CUBE)
 
     for name, tail in tails.items():

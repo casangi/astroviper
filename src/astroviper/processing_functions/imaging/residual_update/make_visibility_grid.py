@@ -351,15 +351,13 @@ def add_grid_single_field(
     gridder,
     uv_sampling,
     description,
-    coords=None,
     kernels: str | dict | None = None,
 ):
     """Grid the visibilities, or the weights, of one measurement set into ``img_xds``.
 
     The body of :func:`add_visibility_grid_single_field` and of
     :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.add_uv_sampling_grid_single_field`,
-    whose other parameters it takes, and the gridding of
-    :func:`~astroviper.processing_functions.imaging.imager_continuum_mvc_single_field.add_visibility_grid_mvc_single_field`.
+    whose other parameters it takes.
 
     Parameters
     ----------
@@ -403,9 +401,9 @@ def add_grid_single_field(
         all zeros (with ``n_frequency_planes`` 1) collapses the channels onto
         one plane.
     n_frequency_planes : int
-        Number of frequency planes of the arrays created on the first call.
+        Number of frequency planes of the grid.
     fft_padding : float
-        Padding factor of the uv grid, handed to the gridder's ``new_grid``
+        Padding factor of the uv grid, handed to the gridder's ``grid_layout``
         and its ``grid`` or ``grid_uv_sampling``.
     processing_function_threads : int
         Number of threads handed to the per-processing-function (C++ / FFT)
@@ -423,7 +421,7 @@ def add_grid_single_field(
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
     complex_dtype : numpy.dtype or None
-        Complex precision handed to the gridder's ``new_grid`` for the created
+        Complex precision handed to the gridder's ``grid_layout`` for the created
         grid; ``None`` for ``numpy.complex128``.
     gridder : str
         Registry name of the gridder (a key of
@@ -438,9 +436,6 @@ def add_grid_single_field(
     description : str
         Description of the output data group, registered when the arrays
         are created.
-    coords : dict, optional
-        Coordinates of the created grid, of which the normalization takes
-        ``time``, ``frequency`` and ``polarization``; none by default.
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
         the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -475,8 +470,8 @@ def add_grid_single_field(
     ------
     ValueError
         If ``frequency_map`` does not have an integer dtype or does not give
-        every channel of ``ms_xds`` a frequency plane of the grid; ``img_xds``
-        is then unchanged.
+        every channel of ``ms_xds`` a frequency plane of the grid, ``img_xds``
+        then being unchanged; or if ``img_xds`` holds arrays of another layout.
     """
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
@@ -485,87 +480,26 @@ def add_grid_single_field(
         checked_frequency_map,
     )
 
-    roles = (
-        GRIDDERS[gridder].grid_uv_sampling_roles
-        if uv_sampling
-        else GRIDDERS[gridder].grid_roles
-    )
-    if image_data_group_out_modified is None:
-        image_data_group_out_modified = dict(roles)
-    _image_data_group_out_modified = copy.deepcopy(image_data_group_out_modified)
-
-    # Read the MS input data group directly; the MS is read-only here.
     ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-
-    # Resolve the image input and output data groups, guarding against
-    # accidental overwrites according to the overwrite flag.
-    _, image_data_group_out = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified=_image_data_group_out_modified,
-        overwrite=overwrite,
-    )
-
     weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]].values
-    n_chan = weight_imaging.shape[2]
-
-    # Time Map #Currently not implemented.
-    n_imag_time = 1
-
-    n_imag_pol = weight_imaging.shape[3]
-
-    if complex_dtype is None:
-        complex_dtype = np.complex128
-
-    normalization_role = (
-        "uv_sampling_normalization" if uv_sampling else "visibility_normalization"
-    )
-    (grid_role,) = roles.keys() - {normalization_role}
-    grid_exists = image_data_group_out[grid_role] in img_xds
     frequency_map = checked_frequency_map(
-        frequency_map,
-        n_chan,
-        img_xds[image_data_group_out[grid_role]].shape[1]
-        if grid_exists
-        else n_frequency_planes,
+        frequency_map, ms_xds.sizes["frequency"], n_frequency_planes
     )
-
-    # Initialise output arrays on the first call; subsequent calls accumulate.
-    if not grid_exists:
-        grid_values, grid_dims, grid_type = GRIDDERS[gridder].new_grid(
-            img_xds,
-            (n_imag_time, n_frequency_planes, n_imag_pol),
-            uv_sampling=uv_sampling,
-            fft_padding=fft_padding,
-            complex_dtype=complex_dtype,
-        )
-        img_xds[image_data_group_out[grid_role]] = xr.DataArray(
-            grid_values,
-            dims=["time", "frequency", "polarization", *grid_dims],
-            coords=coords,
-        )
-        if grid_type is not None:
-            img_xds[image_data_group_out[grid_role]].attrs["type"] = grid_type
-        img_xds[image_data_group_out[normalization_role]] = xr.DataArray(
-            np.zeros((n_imag_time, n_frequency_planes, n_imag_pol), dtype=np.double),
-            dims=["time", "frequency", "polarization"],
-            coords=(
-                None
-                if coords is None
-                else {dim: coords[dim] for dim in ("time", "frequency", "polarization")}
-            ),
-        )
-
-        modify_data_groups_xds(
-            img_xds,
-            image_data_group_out_name,
-            image_data_group_out,
-            description=description,
-        )
-
-    grid = img_xds[image_data_group_out[grid_role]].values
-    normalization = img_xds[image_data_group_out[normalization_role]].values
+    grid, normalization = accumulation_arrays(
+        img_xds,
+        gridder,
+        uv_sampling=uv_sampling,
+        plane_dim="frequency",
+        n_planes=n_frequency_planes,
+        n_polarizations=ms_xds.sizes["polarization"],
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        image_data_group_out_modified=image_data_group_out_modified,
+        overwrite=overwrite,
+        fft_padding=fft_padding,
+        complex_dtype=complex_dtype,
+        description=description,
+    )
 
     grid_method = (
         GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
@@ -583,6 +517,319 @@ def add_grid_single_field(
         processing_function_threads=processing_function_threads,
         kernels=kernels,
     )
+
+
+def delete_accumulated_grid(img_xds, gridder, image_data_group_name, *, uv_sampling):
+    """Delete the array that an earlier call accumulated, if there is one.
+
+    A gridder adds to the array that is in ``img_xds``.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset, changed in place.
+    gridder : str
+        Registry name of the gridder.
+    image_data_group_name : str
+        Image data group of the array.
+    uv_sampling : bool
+        ``True`` for the array of the weights, ``False`` for that of the
+        visibilities.
+    """
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+
+    roles = (
+        GRIDDERS[gridder].grid_uv_sampling_roles
+        if uv_sampling
+        else GRIDDERS[gridder].grid_roles
+    )
+    grid_role = next(iter(roles))
+    data_group = img_xds.attrs["data_groups"].get(image_data_group_name, {})
+    grid_name = data_group.get(grid_role, roles[grid_role])
+    if grid_name in img_xds:
+        img_xds.xr_img.delete_data_variables(variables=[grid_name])
+
+
+def grid_processing_set(ps_xdt, add_grid):
+    """Grid every measurement set of a processing set, without autocorrelations.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        Processing set. Changed in place: the autocorrelations are dropped.
+    add_grid : callable
+        Called with each measurement set.
+
+    Returns
+    -------
+    T_vis_mask, T_grid : float
+        Seconds of the autocorrelations and of ``add_grid``.
+    """
+    import time
+
+    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
+
+    T_vis_mask = T_grid = 0.0
+    for ms_xdt in ps_xdt.values():
+        start = time.time()
+        drop_auto_correlations(ms_xdt)
+        T_vis_mask += time.time() - start
+        start = time.time()
+        add_grid(ms_xdt)
+        T_grid += time.time() - start
+    return T_vis_mask, T_grid
+
+
+def accumulation_arrays(
+    img_xds,
+    gridder,
+    *,
+    uv_sampling,
+    plane_dim,
+    n_planes,
+    n_polarizations,
+    image_data_group_in_name,
+    image_data_group_out_name,
+    image_data_group_out_modified,
+    overwrite,
+    fft_padding,
+    complex_dtype,
+    description,
+):
+    """The arrays of ``img_xds`` that a gridder accumulates into.
+
+    The first call creates them, zero, in ``img_xds`` and registers the output
+    data group; the next calls return the same arrays, so that the measurement
+    sets of a processing set accumulate.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset. Changed in place by the first call.
+    gridder : str
+        Registry name of the gridder, which gives the layout of the grid
+        (:meth:`~astroviper.processing_functions.imaging.gridders.gridder_base.Gridder.grid_layout`).
+    uv_sampling : bool
+        ``True`` for the roles of the gridder's ``grid_uv_sampling_roles``,
+        ``False`` for those of its ``grid_roles``.
+    plane_dim : str
+        The plane dimension: ``"frequency"``, ``"taylor_term"`` or
+        ``"psf_taylor_order"``.
+    n_planes : int
+        Number of planes.
+    n_polarizations : int
+        Number of polarizations.
+    image_data_group_in_name, image_data_group_out_name : str
+        The image data groups, as for :func:`add_grid_single_field`.
+    image_data_group_out_modified : dict or None
+        Data-variable names of the two roles; ``None`` takes the gridder's.
+    overwrite : bool
+        ``False`` refuses output data variables that ``img_xds`` already holds.
+    fft_padding : float or None
+        Padding factor of the uv grid.
+    complex_dtype : numpy.dtype or None
+        Complex precision of the grid; ``None`` for ``numpy.complex128``.
+    description : str
+        Description of the output data group.
+
+    Returns
+    -------
+    grid : numpy.ndarray
+        The grid, ``(time, plane, polarization)`` followed by the gridder's
+        two spatial dimensions.
+    normalization : numpy.ndarray
+        float64 array ``(time, plane, polarization)``.
+
+    Raises
+    ------
+    ValueError
+        If ``img_xds`` holds arrays of another layout.
+    """
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+
+    roles = (
+        GRIDDERS[gridder].grid_uv_sampling_roles
+        if uv_sampling
+        else GRIDDERS[gridder].grid_roles
+    )
+    grid_role, normalization_role = roles
+    _, image_data_group_out = create_data_groups_in_and_out(
+        img_xds,
+        data_group_in_name=image_data_group_in_name,
+        data_group_out_name=image_data_group_out_name,
+        data_group_out_modified=dict(
+            roles
+            if image_data_group_out_modified is None
+            else image_data_group_out_modified
+        ),
+        overwrite=overwrite,
+    )
+    grid_name = image_data_group_out[grid_role]
+    normalization_name = image_data_group_out[normalization_role]
+
+    # Every visibility time is gridded onto one image time.
+    leading_shape = (1, n_planes, n_polarizations)
+    leading_dims = ("time", plane_dim, "polarization")
+    shape, dtype, spatial_dims, variable_type = GRIDDERS[gridder].grid_layout(
+        img_xds,
+        leading_shape,
+        uv_sampling=uv_sampling,
+        fft_padding=fft_padding,
+        complex_dtype=np.complex128 if complex_dtype is None else complex_dtype,
+    )
+    dims = (*leading_dims, *spatial_dims)
+    if grid_name not in img_xds:
+        if plane_dim not in img_xds.coords and plane_dim != "frequency":
+            img_xds.coords[plane_dim] = np.arange(n_planes, dtype=np.int64)
+        attrs = {} if variable_type is None else {"type": variable_type}
+        img_xds[grid_name] = (dims, np.zeros(shape, dtype=dtype), attrs)
+        img_xds[normalization_name] = (
+            leading_dims,
+            np.zeros(leading_shape, dtype=np.float64),
+        )
+        modify_data_groups_xds(
+            img_xds,
+            image_data_group_out_name,
+            image_data_group_out,
+            description=description,
+        )
+    grid = img_xds[grid_name]
+    normalization = img_xds[normalization_name]
+    if (grid.dims, grid.shape) != (dims, shape) or (
+        normalization.dims,
+        normalization.shape,
+    ) != (leading_dims, leading_shape):
+        raise ValueError(
+            f"img_xds holds {grid_name} {dict(grid.sizes)} and {normalization_name} "
+            f"{dict(normalization.sizes)}; the gridder {gridder!r} needs "
+            f"{dict(zip(dims, shape, strict=True))} with a normalization of its "
+            "first three dimensions."
+        )
+    return grid.values, normalization.values
+
+
+def add_taylor_grid_single_field(
+    ms_xds,
+    gcf_xds,
+    img_xds,
+    *,
+    plane_dim,
+    n_planes,
+    reference_frequency,
+    ms_data_group_in_name,
+    image_data_group_in_name,
+    image_data_group_out_name,
+    image_data_group_out_modified,
+    overwrite,
+    fft_padding,
+    processing_function_threads,
+    complex_dtype,
+    gridder,
+    uv_sampling,
+    description,
+    kernels: str | dict | None = None,
+):
+    """Grid one measurement set with the weights of every Taylor term into ``img_xds``.
+
+    The body of :func:`add_visibility_grid_continuum_single_field` and of
+    :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.add_uv_sampling_grid_continuum_single_field`.
+    Plane ``t`` accumulates every channel with the imaging weights times
+    ``((frequency - reference_frequency) / reference_frequency) ** t``. The
+    normalization of every plane is that of plane 0, the sum of the imaging
+    weights: the sum of an odd term has both signs and can be near zero.
+
+    Parameters
+    ----------
+    ms_xds, gcf_xds, img_xds
+        As for :func:`add_grid_single_field`; ``img_xds`` is changed in place.
+    plane_dim : {"taylor_term", "psf_taylor_order"}
+        The plane dimension.
+    n_planes : int
+        Number of Taylor planes.
+    reference_frequency : float
+        Reference frequency of the Taylor terms in Hz.
+    ms_data_group_in_name, image_data_group_in_name, image_data_group_out_name, image_data_group_out_modified, overwrite, fft_padding, processing_function_threads, complex_dtype, gridder, uv_sampling, description
+        As for :func:`add_grid_single_field`.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    None
+
+    Raises
+    ------
+    ValueError
+        If the imaging weights are not ``(time, baseline, frequency,
+        polarization)`` of the channels of ``ms_xds``, or ``img_xds`` holds
+        arrays of another layout.
+    """
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+
+    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
+    weight_imaging = np.ascontiguousarray(
+        ms_xds[ms_data_group_in["weight_imaging"]].values, dtype=np.float64
+    )
+    frequency = np.asarray(ms_xds.frequency.values, dtype=np.float64)
+    if weight_imaging.ndim != 4 or weight_imaging.shape[2:3] != frequency.shape:
+        raise ValueError(
+            "The imaging weights must have dimensions (time, baseline, frequency, "
+            f"polarization) with the {frequency.size} channels of the measurement "
+            f"set; received shape {weight_imaging.shape}."
+        )
+    grid, normalization = accumulation_arrays(
+        img_xds,
+        gridder,
+        uv_sampling=uv_sampling,
+        plane_dim=plane_dim,
+        n_planes=n_planes,
+        n_polarizations=weight_imaging.shape[3],
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        image_data_group_out_modified=image_data_group_out_modified,
+        overwrite=overwrite,
+        fft_padding=fft_padding,
+        complex_dtype=complex_dtype,
+        description=description,
+    )
+
+    grid_method = (
+        GRIDDERS[gridder].grid_uv_sampling if uv_sampling else GRIDDERS[gridder].grid
+    )
+    offset = (frequency - reference_frequency) / reference_frequency
+    # Every channel goes to the one plane of the view of its Taylor term.
+    frequency_map = np.zeros(frequency.size, dtype=np.int64)
+    taylor_weight = np.empty_like(weight_imaging) if n_planes > 1 else None
+    for taylor_term in range(n_planes):
+        if taylor_term == 0:
+            weights = weight_imaging
+        else:
+            weights = np.multiply(
+                weight_imaging, (offset**taylor_term)[:, None], out=taylor_weight
+            )
+        plane_normalization = np.zeros_like(normalization[:, :1])
+        grid_method(
+            ms_xds,
+            img_xds,
+            gcf_xds,
+            weights=weights,
+            frequency_map=frequency_map,
+            grid=grid[:, taylor_term : taylor_term + 1],
+            normalization=plane_normalization,
+            ms_data_group_in_name=ms_data_group_in_name,
+            fft_padding=fft_padding,
+            processing_function_threads=processing_function_threads,
+            kernels=kernels,
+        )
+        if taylor_term == 0:
+            normalization += plane_normalization
 
 
 def add_visibility_grid_continuum_single_field(
@@ -697,266 +944,29 @@ def add_visibility_grid_continuum_single_field(
 
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.utils.fft_sizing import (
-        padded_grid_size,
-    )
-    from astroviper.utils.data_group_tools import (
-        create_data_groups_in_and_out,
-        modify_data_groups_xds,
-    )
-
-    # Read input
-    n_taylor_terms = int(n_taylor_terms)
-    reference_frequency = float(reference_frequency)
-
-    if complex_dtype is None:
-        complex_dtype = np.complex128
-
-    # Prepare image data group
-    if image_data_group_out_modified is None:
-        image_data_group_out_modified = dict(GRIDDERS[gridder].grid_roles)
-    image_data_group_out_modified = copy.deepcopy(image_data_group_out_modified)
-
-    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-
-    _, image_data_group_out = create_data_groups_in_and_out(
+    add_taylor_grid_single_field(
+        ms_xds,
+        gcf_xds,
         img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified=image_data_group_out_modified,
+        plane_dim="taylor_term",
+        n_planes=int(n_taylor_terms),
+        reference_frequency=float(reference_frequency),
+        ms_data_group_in_name=ms_data_group_in_name,
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        image_data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
+        fft_padding=fft_padding,
+        processing_function_threads=processing_function_threads,
+        complex_dtype=complex_dtype,
+        gridder=gridder,
+        uv_sampling=False,
+        description=(
+            "Added Taylor-weighted gridded visibilities to img_xds "
+            "with add_visibility_grid_continuum_single_field."
+        ),
+        kernels=kernels,
     )
-
-    # Find dimensions
-    weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]].values
-
-    if weight_imaging.ndim != 4:
-        raise ValueError(
-            "The imaging-weight array must have dimensions "
-            "(time, baseline, frequency, polarization); received shape "
-            f"{weight_imaging.shape}."
-        )
-
-    n_chan = weight_imaging.shape[2]
-    n_imag_time = 1
-    n_imag_pol = weight_imaging.shape[3]
-
-    # Each gridder invocation writes all input channels into one output plane.
-    frequency_map = np.zeros(n_chan, dtype=int)
-
-    normalization_role = "visibility_normalization"
-    (grid_role,) = GRIDDERS[gridder].grid_roles.keys() - {normalization_role}
-    # The gridder accumulates into a uv grid or into the residual image.
-    into_image = grid_role == "sky"
-
-    if not into_image:
-        n_uv = padded_grid_size(
-            [img_xds.sizes["l"], img_xds.sizes["m"]],
-            fft_padding,
-        )
-
-    # sanity check on naming of axes
-    if "taylor_term" not in img_xds.coords:
-        img_xds.coords["taylor_term"] = np.arange(
-            n_taylor_terms,
-            dtype=np.int32,
-        )
-    elif img_xds.sizes["taylor_term"] != n_taylor_terms:
-        if into_image:
-            raise ValueError(
-                "Existing taylor_term coordinate has length "
-                f"{img_xds.sizes['taylor_term']}, but {n_taylor_terms} planes "
-                "were requested."
-            )
-        raise ValueError(
-            "Existing taylor_term coordinate has length "
-            f"{img_xds.sizes['taylor_term']}, but n_taylor_terms={n_taylor_terms}."
-        )
-
-    visibility_name = image_data_group_out[grid_role]
-    normalization_name = image_data_group_out[normalization_role]
-
-    expected_normalization_shape = (
-        n_imag_time,
-        n_taylor_terms,
-        n_imag_pol,
-    )
-
-    # Prepare empty grids with the correct layout
-    if visibility_name not in img_xds:
-        coords = {
-            dim: img_xds.coords[dim]
-            for dim in ("time", "taylor_term", "polarization", "u", "v")
-            if dim in img_xds.coords
-        }
-        grid_values, grid_dims, grid_type = GRIDDERS[gridder].new_grid(
-            img_xds,
-            (n_imag_time, n_taylor_terms, n_imag_pol),
-            uv_sampling=False,
-            fft_padding=fft_padding,
-            complex_dtype=complex_dtype,
-        )
-        img_xds[visibility_name] = xr.DataArray(
-            grid_values,
-            dims=[
-                "time",
-                "taylor_term",
-                "polarization",
-                *grid_dims,
-            ],
-            coords=coords,
-        )
-        if grid_type is not None:
-            img_xds[visibility_name].attrs["type"] = grid_type
-
-        normalization_coords = {
-            dim: img_xds.coords[dim]
-            for dim in ("time", "taylor_term", "polarization")
-            if dim in img_xds.coords
-        }
-        img_xds[normalization_name] = xr.DataArray(
-            np.zeros(expected_normalization_shape, dtype=np.double),
-            dims=["time", "taylor_term", "polarization"],
-            coords=normalization_coords,
-        )
-
-        modify_data_groups_xds(
-            img_xds,
-            image_data_group_out_name,
-            image_data_group_out,
-            description=(
-                "Added Taylor-weighted gridded visibilities to img_xds "
-                "with add_visibility_grid_continuum_single_field."
-            ),
-        )
-    elif into_image:
-        image_dims = ("time", "taylor_term", "polarization", "l", "m")
-        image_shape = tuple(
-            n_taylor_terms if dim == "taylor_term" else img_xds.sizes[dim]
-            for dim in image_dims
-        )
-        if (
-            img_xds[visibility_name].dims != image_dims
-            or img_xds[visibility_name].shape != image_shape
-            or img_xds[normalization_name].shape != image_shape[:3]
-        ):
-            raise ValueError(
-                f"Existing {visibility_name} has dimensions "
-                f"{img_xds[visibility_name].dims} and shape "
-                f"{img_xds[visibility_name].shape}; expected {image_dims} and "
-                f"{image_shape}."
-            )
-    else:
-        expected_grid_shape = (
-            n_imag_time,
-            n_taylor_terms,
-            n_imag_pol,
-            n_uv[0],
-            n_uv[1],
-        )
-        if img_xds[visibility_name].shape != expected_grid_shape:
-            raise ValueError(
-                f"Existing {visibility_name} has shape "
-                f"{img_xds[visibility_name].shape}; expected "
-                f"{expected_grid_shape}."
-            )
-        if img_xds[normalization_name].shape != expected_normalization_shape:
-            raise ValueError(
-                f"Existing {normalization_name} has shape "
-                f"{img_xds[normalization_name].shape}; expected "
-                f"{expected_normalization_shape}."
-            )
-
-    # extract grid and frequencies
-    grid = img_xds[visibility_name].values
-    normalization = img_xds[normalization_name].values
-
-    frequency_coord = np.asarray(ms_xds.frequency.values)
-
-    if frequency_coord.shape[0] != n_chan:
-        raise ValueError(
-            "The frequency coordinate length does not match the imaging-weight "
-            f"channel axis: {frequency_coord.shape[0]} != {n_chan}."
-        )
-
-    # Taylor weighting related to reference frequency
-    x = (
-        frequency_coord.astype(np.float64, copy=False) - reference_frequency
-    ) / reference_frequency
-
-    # Common zeroth-order normalization.
-    zeroth_normalization = np.zeros(
-        (n_imag_time, 1, n_imag_pol),
-        dtype=np.double,
-    )
-
-    # Gridding per Taylor term
-    for taylor_term in range(n_taylor_terms):
-        # taylor weight
-        taylor_factor = x**taylor_term
-
-        taylor_imaging_weight = np.ascontiguousarray(
-            weight_imaging * taylor_factor[None, None, :, None]
-        )
-
-        grid_view = grid[:, taylor_term : taylor_term + 1, :, :, :]
-
-        # to be overwritten by zero-order normalization
-        temporary_normalization = np.zeros(
-            (n_imag_time, 1, n_imag_pol),
-            dtype=np.double,
-        )
-
-        # gridding functionality
-        GRIDDERS[gridder].grid(
-            ms_xds,
-            img_xds,
-            gcf_xds,
-            weights=taylor_imaging_weight,
-            frequency_map=frequency_map,
-            grid=grid_view,
-            normalization=temporary_normalization,
-            ms_data_group_in_name=ms_data_group_in_name,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            kernels=kernels,
-        )
-
-        #
-        # Keep only the ordinary sum of imaging weights.
-        #
-        if taylor_term == 0:
-            zeroth_normalization += temporary_normalization
-
-    #
-    # Every residual Taylor image is normalized by the same
-    # zeroth-order sum of imaging weights.
-    #
-    # Repeated calls add separate processing-set children to the same Taylor
-    # grid, so their normalization sums must be accumulated in the same way.
-    normalization[...] += zeroth_normalization
-
-    # Format output
-    if not into_image:
-        img_xds[visibility_name].attrs.update(
-            {
-                "description": "MT-MFS Taylor-weighted visibility uv grids.",
-                "n_taylor_terms": n_taylor_terms,
-                "reference_frequency": reference_frequency,
-            }
-        )
-        img_xds[normalization_name].attrs.update(
-            {
-                "description": (
-                    "Normalization sums for MT-MFS Taylor-weighted visibility uv grids."
-                ),
-                "n_taylor_terms": n_taylor_terms,
-                "reference_frequency": reference_frequency,
-            }
-        )
 
 
 def get_visibility_grid_single_field(
@@ -1098,10 +1108,9 @@ def get_visibility_grid_single_field(
     model_name = img_xds.attrs["data_groups"][image_data_group_in_name][
         GRIDDERS[gridder].degrid_role
     ]
-    model = img_xds[model_name]
-    if GRIDDERS[gridder].degrid_role == "sky":
-        # A model image may be stored in any dimension order.
-        model = model.transpose("time", "frequency", "polarization", "l", "m")
+    model = img_xds[model_name].transpose(
+        "time", "frequency", "polarization", *GRIDDERS[gridder].degrid_dims
+    )
 
     GRIDDERS[gridder].degrid(
         ms_xds,

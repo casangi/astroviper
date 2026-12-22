@@ -430,7 +430,7 @@ def test_the_point_spread_function_refuses_a_kernel_recipe_with_the_dft():
         match="gridder='direct_fourier_transform' has no gridding kernel",
     ):
         make_point_spread_function_single_field(
-            None, None, None, gridding_kernel_params={"support": 7}, gridder=DFT
+            None, None, {}, gridding_kernel_params={"support": 7}, gridder=DFT
         )
 
 

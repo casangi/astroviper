@@ -40,9 +40,6 @@ def continuum_gridding_inputs(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
 
     n_taylor_terms = int(image_params["n_taylor_terms"])
     reference_frequency = float(image_params["reference_frequency"])
@@ -50,12 +47,8 @@ def continuum_gridding_inputs(
     complex_dtype = np.complex64 if single_precision_image else np.complex128
 
     start = time.time()
-    if "anti_alias" in GRIDDERS[gridder].gcf_terms:
-        fft_padding = image_params["fft_padding"]
-        gcf_xds = make_gridding_kernel(gridding_kernel_params, fft_padding)
-    else:
-        fft_padding = None
-        gcf_xds = None
+    fft_padding = image_params.get("fft_padding")
+    gcf_xds = GRIDDERS[gridder].make_gcf_xds(gridding_kernel_params, fft_padding)
     T_gcf = time.time() - start
     return (
         n_taylor_terms,

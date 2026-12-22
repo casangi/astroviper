@@ -580,21 +580,18 @@ UV_GRID_COLUMNS = {
 
 def _uv_grid(image_params, gridding_kernel_params, gridder, totals):
     """The uv grid of the task's gridding and its counts of the samples beyond
-    it (see :func:`_add_uv_grid_coverage`); None for the direct Fourier
-    transform, which has no grid."""
+    it (see :func:`_add_uv_grid_coverage`); None for a gridder without a
+    gridding kernel, which has no grid."""
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        resolve_gridding_kernel_params,
     )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,
     )
 
-    if "anti_alias" not in GRIDDERS[gridder].gcf_terms:
+    params = GRIDDERS[gridder].resolve_gridding_kernel_params(gridding_kernel_params)
+    if params is None:
         return None
-    params = resolve_gridding_kernel_params(gridding_kernel_params)
     n_uv = padded_grid_size(image_params["image_size"], image_params["fft_padding"])
     return {
         "cell_size": tuple(float(cell) for cell in image_params["cell_size"]),

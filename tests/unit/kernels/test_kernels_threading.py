@@ -311,15 +311,15 @@ CHAIN = {
     ): KEYWORD,
     (
         f"{IM}/residual_update/make_visibility_grid.py",
+        "add_taylor_grid_single_field",
+    ): KEYWORD,
+    (
+        f"{IM}/residual_update/make_visibility_grid.py",
         "add_visibility_grid_continuum_single_field",
     ): KEYWORD,
     (
         f"{IM}/residual_update/make_visibility_grid.py",
         "get_visibility_grid_single_field",
-    ): KEYWORD,
-    (
-        f"{IM}/imager_continuum_mvc_single_field.py",
-        "add_visibility_grid_mvc_single_field",
     ): KEYWORD,
     (
         f"{IM}/imaging_setup/make_point_spread_function.py",
@@ -330,9 +330,13 @@ CHAIN = {
         "add_uv_sampling_grid_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imager_continuum_mvc_single_field.py",
-        "make_point_spread_function_mvc_single_field",
+        f"{IM}/imaging_setup/make_point_spread_function.py",
+        "grid_point_spread_function_single_field",
     ): KEYWORD,
+    (
+        f"{IM}/imaging_setup/make_point_spread_function.py",
+        "grid_point_spread_function_single_field.add_grid",
+    ): CLOSURE,
     (
         f"{IM}/imaging_setup/make_point_spread_function.py",
         "make_point_spread_function_continuum_single_field",
@@ -343,12 +347,16 @@ CHAIN = {
     ): KEYWORD,
     (
         f"{IM}/residual_update/make_undeconvolved_image.py",
+        "make_undeconvolved_image_single_field.add_grid",
+    ): CLOSURE,
+    (
+        f"{IM}/residual_update/make_undeconvolved_image.py",
         "make_undeconvolved_image_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imager_continuum_mvc_single_field.py",
-        "make_undeconvolved_image_mvc_single_field",
-    ): KEYWORD,
+        f"{IM}/residual_update/make_undeconvolved_image.py",
+        "make_undeconvolved_image_continuum_single_field.add_grid",
+    ): CLOSURE,
     (
         f"{IM}/residual_update/make_visibility_model.py",
         "predict_model_visibilities_single_field",
@@ -361,6 +369,10 @@ CHAIN = {
         f"{IM}/residual_update/make_visibility_model.py",
         "make_visibility_model_continuum_single_field",
     ): KEYWORD,
+    (
+        f"{IM}/residual_update/make_visibility_model.py",
+        "make_visibility_model_continuum_single_field.predict",
+    ): CLOSURE,
     (f"{IM}/imaging_setup/imaging_setup.py", "prepare_continuum_setup"): KEYWORD,
     # the imaging-weight gridder (weights)
     (
@@ -1764,9 +1776,9 @@ MUTANTS = {
         "forwards",
         f"{IM}/residual_update/make_visibility_grid.py",
         "        processing_function_threads=processing_function_threads,\n"
-        "        kernels=kernels,\n    )\n\n\ndef add_visibility_grid_continuum",
+        "        kernels=kernels,\n    )\n\n\ndef delete_accumulated_grid",
         "        processing_function_threads=processing_function_threads,\n"
-        "    )\n\n\ndef add_visibility_grid_continuum",
+        "    )\n\n\ndef delete_accumulated_grid",
         "add_grid_single_field -> GridderAntiAlias.grid: kernels is not passed on",
     ),
     "a registry method read into a name, handed on": (

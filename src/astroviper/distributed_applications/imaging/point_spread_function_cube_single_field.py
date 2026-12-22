@@ -386,9 +386,6 @@ def point_spread_function_cube_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        resolve_gridding_kernel_params,
-    )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         correlation_selection,
         correlations_for_stokes,
@@ -611,10 +608,8 @@ def point_spread_function_cube_single_field(
         "cell_size": [float(cell) for cell in np.asarray(image_params["cell_size"])],
         "fft_padding": float(image_params["fft_padding"]),
         "imaging_weights_params": dict(imaging_weights_params),
-        "gridding_kernel_params": (
-            resolve_gridding_kernel_params(gridding_kernel_params)
-            if "anti_alias" in GRIDDERS[gridder].gcf_terms
-            else None
+        "gridding_kernel_params": GRIDDERS[gridder].resolve_gridding_kernel_params(
+            gridding_kernel_params
         ),
         "psf_fitting_method": psf_fitting_method,
     }

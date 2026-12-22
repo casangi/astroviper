@@ -10,9 +10,6 @@ import xradio.image.image_xds  # noqa: F401
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-    add_visibility_grid_mvc_single_field,
-)
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
     prepare_model_uv_continuum_single_field,
 )
@@ -24,6 +21,12 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
 )
 from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
     make_undeconvolved_image_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+    add_visibility_grid_single_field,
+)
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
 )
 
 
@@ -140,29 +143,20 @@ def mvc_grid_inputs(monkeypatch):
     return ms, image
 
 
-@pytest.mark.parametrize(
-    "keyword,value,message",
-    [
-        ("complex_dtype", np.float64, "complex"),
-        ("fft_padding", 0.9, "fft_padding"),
-        ("fft_padding", np.nan, "fft_padding"),
-    ],
-)
-def test_mvc_grid_rejects_invalid_execution_parameters(
-    mvc_grid_inputs, keyword, value, message
-):
-    ms, image = mvc_grid_inputs
-    with pytest.raises(
-        TypeError if keyword == "complex_dtype" else ValueError, match=message
-    ):
-        add_visibility_grid_mvc_single_field(
-            ms, as_gridding_kernel(np.ones(8)), image, **{keyword: value}
-        )
-    assert not image.data_vars
+def _grid_image_channels(ms, gcf_xds, image, **settings):
+    """Grid as the cube and the MVC imagers do."""
+    add_visibility_grid_single_field(
+        ms,
+        gcf_xds,
+        image,
+        frequency_map=get_frequency_map(image, ms),
+        n_frequency_planes=image.sizes["frequency"],
+        **settings,
+    )
 
 
 @pytest.mark.parametrize("threads", [0, -1])
-def test_mvc_grid_passes_nonpositive_thread_count_to_kernel(
+def test_channel_grid_passes_nonpositive_thread_count_to_kernel(
     mvc_grid_inputs, monkeypatch, threads
 ):
     """The C++ kernel owns the documented nonpositive thread fallback."""
@@ -176,76 +170,17 @@ def test_mvc_grid_passes_nonpositive_thread_count_to_kernel(
         "astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp"
     )
     monkeypatch.setattr(module, "anti_alias_grid", kernel)
-    add_visibility_grid_mvc_single_field(
+    _grid_image_channels(
         ms, as_gridding_kernel(np.ones(8)), image, processing_function_threads=threads
     )
     assert received == [threads]
 
 
-@pytest.mark.parametrize(
-    "fault,message",
-    [
-        ("group", "data group"),
-        ("role", "missing roles"),
-        ("variable", "absent"),
-        ("frequency", "frequency coordinate"),
-        ("nonfinite", "non-finite"),
-        ("weight_dims", "imaging-weight array"),
-        ("visibility_shape", "identical shapes"),
-    ],
-)
-def test_mvc_grid_rejects_malformed_measurement_sets(mvc_grid_inputs, fault, message):
-    ms, image = mvc_grid_inputs
-    error = KeyError
-    if fault == "group":
-        ms.attrs["data_groups"] = {}
-    elif fault == "role":
-        del ms.attrs["data_groups"]["base"]["uvw"]
-    elif fault == "variable":
-        ms = ms.drop_vars("UVW")
-    elif fault == "frequency":
-        ms = ms.drop_vars("frequency")
-    elif fault == "nonfinite":
-        ms = ms.assign_coords(frequency=[1e9, np.nan])
-        error = ValueError
-    elif fault == "weight_dims":
-        ms["WEIGHT_IMAGING"] = xr.DataArray([1.0], dims="invalid")
-        error = ValueError
-    else:
-        ms["VISIBILITY"] = xr.DataArray([1 + 0j], dims="invalid")
-        error = ValueError
-    with pytest.raises(error, match=message):
-        add_visibility_grid_mvc_single_field(ms, as_gridding_kernel(np.ones(8)), image)
-    assert not image.data_vars
-
-
-@pytest.mark.parametrize(
-    "fault,message",
-    [
-        ("frequency", "frequency coordinate"),
-        ("polarization", "polarization coordinate"),
-        ("polarization_size", "different lengths"),
-        ("time", "time coordinate"),
-        ("time_size", "one image time"),
-    ],
-)
-def test_mvc_grid_rejects_malformed_image_axes(mvc_grid_inputs, fault, message):
-    ms, image = mvc_grid_inputs
-    error = KeyError
-    if fault.endswith("_size"):
-        image = image.reindex({fault.removesuffix("_size"): [0, 1]})
-        error = ValueError
-    else:
-        image = image.drop_vars(fault)
-    with pytest.raises(error, match=message):
-        add_visibility_grid_mvc_single_field(ms, as_gridding_kernel(np.ones(8)), image)
-
-
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_mvc_grid_reuses_existing_buffers_across_children(mvc_grid_inputs, dtype):
+def test_channel_grid_reuses_existing_buffers_across_children(mvc_grid_inputs, dtype):
     ms, image = mvc_grid_inputs
     for _ in range(2):
-        add_visibility_grid_mvc_single_field(
+        _grid_image_channels(
             ms, as_gridding_kernel(np.ones(8)), image, complex_dtype=dtype
         )
         if _ == 0:
@@ -258,11 +193,11 @@ def test_mvc_grid_reuses_existing_buffers_across_children(mvc_grid_inputs, dtype
     np.testing.assert_array_equal(normalization, 6)
 
 
-def test_mvc_grid_gives_the_new_arrays_its_coordinates(mvc_grid_inputs):
+def test_channel_grid_gives_the_new_arrays_its_coordinates(mvc_grid_inputs):
     """The arrays are created with the image's coordinates: its frequency as stored."""
     ms, image = mvc_grid_inputs
     image = image.assign_coords(frequency=np.array([1e9, 1.1e9], dtype=np.float32))
-    add_visibility_grid_mvc_single_field(ms, as_gridding_kernel(np.ones(8)), image)
+    _grid_image_channels(ms, as_gridding_kernel(np.ones(8)), image)
     for name in ("VISIBILITY", "VISIBILITY_NORMALIZATION"):
         assert image[name].frequency.dtype == np.float32
         np.testing.assert_array_equal(image[name].frequency, [1e9, 1.1e9])
@@ -271,18 +206,18 @@ def test_mvc_grid_gives_the_new_arrays_its_coordinates(mvc_grid_inputs):
 @pytest.mark.parametrize(
     "fault,message",
     [
-        ("missing_normalization", "missing"),
-        ("grid_shape", "shape"),
-        ("normalization_shape", "shape"),
-        ("grid_dimensions", "dimensions"),
-        ("normalization_dimensions", "dimensions"),
+        ("missing_normalization", "VISIBILITY_NORMALIZATION"),
+        ("grid_shape", "img_xds holds"),
+        ("normalization_shape", "img_xds holds"),
+        ("grid_dimensions", "img_xds holds"),
+        ("normalization_dimensions", "img_xds holds"),
     ],
 )
-def test_mvc_grid_rejects_incompatible_preallocated_buffers(
+def test_channel_grid_rejects_incompatible_preallocated_buffers(
     mvc_grid_inputs, fault, message
 ):
     ms, image = mvc_grid_inputs
-    add_visibility_grid_mvc_single_field(ms, as_gridding_kernel(np.ones(8)), image)
+    _grid_image_channels(ms, as_gridding_kernel(np.ones(8)), image)
     if fault == "missing_normalization":
         image = image.drop_vars("VISIBILITY_NORMALIZATION")
     elif fault == "grid_shape":
@@ -300,7 +235,7 @@ def test_mvc_grid_rejects_incompatible_preallocated_buffers(
     with pytest.raises(
         KeyError if fault == "missing_normalization" else ValueError, match=message
     ):
-        add_visibility_grid_mvc_single_field(ms, as_gridding_kernel(np.ones(8)), image)
+        _grid_image_channels(ms, as_gridding_kernel(np.ones(8)), image)
 
 
 @pytest.mark.parametrize(

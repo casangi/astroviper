@@ -136,7 +136,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
     with pytest.raises(RuntimeReached):
         module.make_undeconvolved_image_continuum_single_field(
             {"child": child},
-            None,
+            xr.Dataset(attrs={"data_groups": {}}),
             {"n_taylor_terms": 1, "reference_frequency": 1e9},
             None,
             input_checked=checked,

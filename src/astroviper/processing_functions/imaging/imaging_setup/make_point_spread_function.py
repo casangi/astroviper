@@ -551,22 +551,9 @@ def make_point_spread_function_single_field(
     --------
     astroviper.processing_functions.imaging.primary_beam.make_primary_beam.make_primary_beam_single_field
     """
-    import time
 
-    import pandas as pd
-
-    from astroviper.processing_functions.imaging.config_check._gridding import (
-        check_gridder_kernel,
-    )
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
-    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_map,
     )
 
     if complex_dtype is None:
@@ -574,55 +561,19 @@ def make_point_spread_function_single_field(
     if image_data_variables_keep is None:
         image_data_variables_keep = []
 
-    # No configuration check runs here.
-    check_gridder_kernel(gridder, gridding_kernel_params)
-    if "point_spread_function" in GRIDDERS[gridder].grid_uv_sampling_roles:
-        # The gridder accumulates into the point spread function itself.
-        data_group = img_xds.attrs["data_groups"].get(image_data_group_out_name, {})
-        image_name = data_group.get(
-            "point_spread_function",
-            GRIDDERS[gridder].grid_uv_sampling_roles["point_spread_function"],
-        )
-        if image_name in img_xds:
-            img_xds.xr_img.delete_data_variables(variables=[image_name])
-
-    T_start_gcf = time.time()
-    if "anti_alias" in GRIDDERS[gridder].gcf_terms:
-        fft_padding = image_params["fft_padding"]
-        gcf_xds = make_gridding_kernel(gridding_kernel_params, fft_padding)
-    else:
-        fft_padding = None
-        gcf_xds = None
-    T_gcf = time.time() - T_start_gcf
-
-    T_vis_mask = 0.0
-    T_uv_sampling_grid = 0.0
-    for ms_xdt in ps_xdt.values():
-        T_start_vis_mask = time.time()
-        drop_auto_correlations(ms_xdt)
-        T_vis_mask += time.time() - T_start_vis_mask
-
-        T_start_uv = time.time()
-        add_uv_sampling_grid_single_field(
-            ms_xdt,
-            gcf_xds,
-            img_xds,
-            ms_data_group_in_name=ms_data_group_in_name,
-            image_data_group_in_name=image_data_group_in_name,
-            image_data_group_out_name=image_data_group_out_name,
-            image_data_group_out_modified=dict(
-                GRIDDERS[gridder].grid_uv_sampling_roles
-            ),
-            overwrite=True,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            gridder=gridder,
-            frequency_map=get_frequency_map(img_xds, ms_xdt),
-            n_frequency_planes=img_xds.sizes["frequency"],
-            kernels=kernels,
-        )  # Will become the PSF.
-        T_uv_sampling_grid += time.time() - T_start_uv
+    timing_df = grid_point_spread_function_single_field(
+        ps_xdt,
+        img_xds,
+        image_params,
+        ms_data_group_in_name=ms_data_group_in_name,
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        gridding_kernel_params=gridding_kernel_params,
+        processing_function_threads=processing_function_threads,
+        complex_dtype=complex_dtype,
+        gridder=gridder,
+        kernels=kernels,
+    )
 
     T_start_fft_norm = time.time()
     GRIDDERS[gridder].uv_to_image(
@@ -638,21 +589,124 @@ def make_point_spread_function_single_field(
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         complex_dtype=complex_dtype,
-        gcf_xds=gcf_xds,
+        gcf_xds=GRIDDERS[gridder].make_gcf_xds(
+            gridding_kernel_params, image_params.get("fft_padding")
+        ),
         kernels=kernels,
     )
-    T_fft_norm = time.time() - T_start_fft_norm
+    timing_df["T_fft_norm"] = time.time() - T_start_fft_norm
+    return timing_df
 
-    return_df = pd.DataFrame(
+
+def grid_point_spread_function_single_field(
+    ps_xdt,
+    img_xds,
+    image_params,
+    *,
+    ms_data_group_in_name,
+    image_data_group_in_name,
+    image_data_group_out_name,
+    gridding_kernel_params,
+    processing_function_threads,
+    complex_dtype,
+    gridder,
+    n_psf_taylor_terms=None,
+    reference_frequency=None,
+    kernels: str | dict | None = None,
+):
+    """Accumulate the arrays that the point spread function is made from.
+
+    Grids the imaging weights of every measurement set, without the
+    autocorrelations, into the arrays of the gridder's
+    ``grid_uv_sampling_roles``: one plane per image channel, or with
+    ``n_psf_taylor_terms`` one plane per Taylor term over all channels. The
+    gridder's ``uv_to_image`` makes the point spread function of them.
+
+    Parameters
+    ----------
+    ps_xdt : xarray.DataTree
+        Processing set. Changed in place: the autocorrelations are dropped.
+    img_xds : xarray.Dataset
+        Image dataset. Changed in place: the arrays are added.
+    image_params : dict
+        Image geometry; ``fft_padding`` is read.
+    ms_data_group_in_name, image_data_group_in_name, image_data_group_out_name, gridding_kernel_params, processing_function_threads, complex_dtype, gridder
+        As for :func:`make_point_spread_function_single_field`.
+    n_psf_taylor_terms : int, optional
+        Number of Taylor terms of the point spread function.
+    reference_frequency : float, optional
+        Reference frequency of the Taylor terms in Hz.
+    kernels : str, dict or None, optional
+        Implementations of the compute kernels, as the distributed applications
+        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
+
+    Returns
+    -------
+    pandas.DataFrame
+        One row of timings: ``T_gcf``, ``T_vis_mask`` and
+        ``T_uv_sampling_grid``.
+    """
+
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+        delete_accumulated_grid,
+        grid_processing_set,
+    )
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        get_frequency_map,
+    )
+
+    start = time.time()
+    fft_padding = image_params.get("fft_padding")
+    gcf_xds = GRIDDERS[gridder].make_gcf_xds(gridding_kernel_params, fft_padding)
+    T_gcf = time.time() - start
+
+    delete_accumulated_grid(
+        img_xds, gridder, image_data_group_out_name, uv_sampling=True
+    )
+    settings = {
+        "ms_data_group_in_name": ms_data_group_in_name,
+        "image_data_group_in_name": image_data_group_in_name,
+        "image_data_group_out_name": image_data_group_out_name,
+        "fft_padding": fft_padding,
+        "processing_function_threads": processing_function_threads,
+        "complex_dtype": complex_dtype,
+        "gridder": gridder,
+    }
+
+    def add_grid(ms_xdt):
+        if n_psf_taylor_terms is None:
+            add_uv_sampling_grid_single_field(
+                ms_xdt,
+                gcf_xds,
+                img_xds,
+                frequency_map=get_frequency_map(img_xds, ms_xdt),
+                n_frequency_planes=img_xds.sizes["frequency"],
+                kernels=kernels,
+                **settings,
+            )
+        else:
+            add_uv_sampling_grid_continuum_single_field(
+                ms_xdt,
+                gcf_xds,
+                img_xds,
+                n_psf_taylor_terms=n_psf_taylor_terms,
+                reference_frequency=reference_frequency,
+                input_checked=True,
+                kernels=kernels,
+                **settings,
+            )
+
+    T_vis_mask, T_uv_sampling_grid = grid_processing_set(ps_xdt, add_grid)
+    return pd.DataFrame(
         {
             "T_gcf": [T_gcf],
             "T_vis_mask": [T_vis_mask],
             "T_uv_sampling_grid": [T_uv_sampling_grid],
-            "T_fft_norm": [T_fft_norm],
         }
     )
-
-    return return_df
 
 
 @shares_param_docs
@@ -1039,206 +1093,33 @@ def add_uv_sampling_grid_continuum_single_field(
 
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
+    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
+        add_taylor_grid_single_field,
     )
 
-    if image_data_group_out_modified is None:
-        image_data_group_out_modified = dict(GRIDDERS[gridder].grid_uv_sampling_roles)
-
-    if complex_dtype is None:
-        complex_dtype = np.complex128
-
-    output_mapping = copy.deepcopy(image_data_group_out_modified)
-    ms_data_group_in = ms_xdt.attrs["data_groups"][ms_data_group_in_name]
-
-    _, image_data_group_out = create_data_groups_in_and_out(
+    add_taylor_grid_single_field(
+        ms_xdt,
+        gcf_xds,
         img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified=output_mapping,
+        plane_dim="psf_taylor_order",
+        n_planes=n_psf_taylor_terms,
+        reference_frequency=reference_frequency,
+        ms_data_group_in_name=ms_data_group_in_name,
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        image_data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
+        fft_padding=fft_padding,
+        processing_function_threads=processing_function_threads,
+        complex_dtype=complex_dtype,
+        gridder=gridder,
+        uv_sampling=True,
+        description=(
+            "Added MT-MFS Taylor-weighted UV-sampling grids with "
+            "add_uv_sampling_grid_continuum_single_field."
+        ),
+        kernels=kernels,
     )
-
-    weight_imaging = np.asarray(ms_xdt[ms_data_group_in["weight_imaging"]].values)
-    if weight_imaging.ndim != 4:
-        raise ValueError(
-            "The imaging-weight array must have dimensions "
-            "(time, baseline, frequency, polarization); "
-            f"received shape {weight_imaging.shape}."
-        )
-
-    n_time, _, n_chan, n_pol = weight_imaging.shape
-    frequency_coord = np.asarray(ms_xdt.frequency.values, dtype=np.float64)
-
-    if frequency_coord.ndim != 1 or frequency_coord.size != n_chan:
-        raise ValueError(
-            "The frequency coordinate must be one-dimensional and match the "
-            f"weight-imaging channel axis: {frequency_coord.shape} versus {n_chan}."
-        )
-
-    # The current single-field image gridder maps all input times into one image
-    # time plane, matching the cube implementation.
-    n_image_time = 1
-    frequency_map = np.zeros(n_chan, dtype=np.int64)
-
-    from astroviper.processing_functions.imaging.utils.fft_sizing import (
-        padded_grid_size,
-    )
-
-    normalization_role = "uv_sampling_normalization"
-    (grid_role,) = GRIDDERS[gridder].grid_uv_sampling_roles.keys() - {
-        normalization_role
-    }
-    # The gridder accumulates into a uv grid or into the point spread function.
-    into_image = grid_role == "point_spread_function"
-
-    if into_image:
-        if "psf_taylor_order" not in img_xds.coords:
-            img_xds.coords["psf_taylor_order"] = np.arange(
-                n_psf_taylor_terms, dtype=np.int64
-            )
-        elif img_xds.sizes["psf_taylor_order"] != n_psf_taylor_terms:
-            raise ValueError(
-                "Existing psf_taylor_order coordinate has length "
-                f"{img_xds.sizes['psf_taylor_order']}, but {n_psf_taylor_terms} "
-                "planes were requested."
-            )
-        # The new arrays take the coordinate of the image they belong to.
-        psf_taylor_order = img_xds.coords["psf_taylor_order"].values
-    else:
-        n_uv = padded_grid_size(
-            [img_xds.sizes["l"], img_xds.sizes["m"]],
-            fft_padding,
-        )
-        psf_taylor_order = np.arange(
-            n_psf_taylor_terms,
-            dtype=np.int64,
-        )
-
-    uv_name = image_data_group_out[grid_role]
-    norm_name = image_data_group_out[normalization_role]
-
-    if uv_name not in img_xds:
-        grid_values, grid_dims, grid_type = GRIDDERS[gridder].new_grid(
-            img_xds,
-            (n_image_time, n_psf_taylor_terms, n_pol),
-            uv_sampling=True,
-            fft_padding=fft_padding,
-            complex_dtype=complex_dtype,
-        )
-        img_xds[uv_name] = xr.DataArray(
-            grid_values,
-            dims=[
-                "time",
-                "psf_taylor_order",
-                "polarization",
-                *grid_dims,
-            ],
-            coords={"psf_taylor_order": psf_taylor_order},
-        )
-        if grid_type is not None:
-            img_xds[uv_name].attrs["type"] = grid_type
-
-        img_xds[norm_name] = xr.DataArray(
-            np.zeros(
-                (n_image_time, n_psf_taylor_terms, n_pol),
-                dtype=np.float64,
-            ),
-            dims=[
-                "time",
-                "psf_taylor_order",
-                "polarization",
-            ],
-            coords={"psf_taylor_order": psf_taylor_order},
-        )
-
-        modify_data_groups_xds(
-            img_xds,
-            image_data_group_out_name,
-            image_data_group_out,
-            description=(
-                "Added MT-MFS Taylor-weighted UV-sampling grids with "
-                "add_uv_sampling_grid_continuum_single_field."
-            ),
-        )
-    elif into_image:
-        image_dims = ("time", "psf_taylor_order", "polarization", "l", "m")
-        image_shape = tuple(
-            n_psf_taylor_terms if dim == "psf_taylor_order" else img_xds.sizes[dim]
-            for dim in image_dims
-        )
-        if (
-            img_xds[uv_name].dims != image_dims
-            or img_xds[uv_name].shape != image_shape
-            or img_xds[norm_name].shape != image_shape[:3]
-        ):
-            raise ValueError(
-                f"Existing {uv_name} has dimensions {img_xds[uv_name].dims} and "
-                f"shape {img_xds[uv_name].shape}; expected {image_dims} and "
-                f"{image_shape}."
-            )
-    else:
-        expected_grid_shape = (
-            n_image_time,
-            n_psf_taylor_terms,
-            n_pol,
-            n_uv[0],
-            n_uv[1],
-        )
-        if img_xds[uv_name].shape != expected_grid_shape:
-            raise ValueError(
-                f"Existing {uv_name} has shape {img_xds[uv_name].shape}, "
-                f"but {expected_grid_shape} is required."
-            )
-
-    target_grid = img_xds[uv_name].values
-    target_normalization = img_xds[norm_name].values
-
-    x_frequency = (frequency_coord - reference_frequency) / reference_frequency
-
-    # Reuse the existing continuum channel map. With one image-time plane, each
-    # Taylor-order view has the contiguous layout required by the C++ gridder.
-    for taylor_order in range(n_psf_taylor_terms):
-        taylor_factor = np.power(x_frequency, taylor_order)
-
-        if (
-            taylor_order == 0
-            and weight_imaging.dtype == np.float64
-            and weight_imaging.flags.c_contiguous
-        ):
-            effective_weight = weight_imaging
-        else:
-            effective_weight = np.ascontiguousarray(
-                weight_imaging * taylor_factor[np.newaxis, np.newaxis, :, np.newaxis]
-            )
-
-        grid_view = target_grid[:, taylor_order : taylor_order + 1, ...]
-        temporary_normalization = np.zeros(
-            (n_image_time, 1, n_pol),
-            dtype=np.float64,
-        )
-
-        GRIDDERS[gridder].grid_uv_sampling(
-            ms_xdt,
-            img_xds,
-            gcf_xds,
-            weights=effective_weight,
-            frequency_map=frequency_map,
-            grid=grid_view,
-            normalization=temporary_normalization,
-            ms_data_group_in_name=ms_data_group_in_name,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            kernels=kernels,
-        )
-
-        # Only order zero defines the common MT-MFS normalization.
-        if taylor_order == 0:
-            target_normalization[:, 0, ...] += temporary_normalization[:, 0, ...]
-
-    # Every Taylor PSF is normalized by the zeroth-order sum of weights.
-    target_normalization[...] = target_normalization[:, 0:1, :]
 
 
 @shares_param_docs
@@ -1453,92 +1334,25 @@ def make_point_spread_function_continuum_single_field(
 
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
-    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
-
-    if complex_dtype is None:
-        complex_dtype = np.complex128
-    if image_data_variables_keep is None:
-        image_data_variables_keep = []
-
-    # Work on a local copy so that this function does not modify the caller's
-    # image-parameter dictionary.
-    image_params = copy.deepcopy(image_params)
-
-    # Support both explicit keyword arguments and values stored in image_params.
+    image_params = dict(image_params)
     if n_taylor_terms is not None:
-        image_params["n_taylor_terms"] = int(n_taylor_terms)
-
+        image_params["n_taylor_terms"] = n_taylor_terms
     if reference_frequency is not None:
-        image_params["reference_frequency"] = float(reference_frequency)
-
-    n_psf_taylor_terms = 2 * image_params["n_taylor_terms"] - 1
-    reference_frequency = float(
-        np.asarray(image_params["reference_frequency"]).reshape(())
+        image_params["reference_frequency"] = reference_frequency
+    return grid_point_spread_function_single_field(
+        ps_xdt,
+        img_xds,
+        image_params,
+        ms_data_group_in_name=ms_data_group_in_name,
+        image_data_group_in_name=image_data_group_in_name,
+        image_data_group_out_name=image_data_group_out_name,
+        gridding_kernel_params=gridding_kernel_params,
+        processing_function_threads=processing_function_threads,
+        complex_dtype=complex_dtype,
+        gridder=gridder,
+        n_psf_taylor_terms=2 * int(image_params["n_taylor_terms"]) - 1,
+        reference_frequency=float(
+            np.asarray(image_params["reference_frequency"]).reshape(())
+        ),
+        kernels=kernels,
     )
-
-    if "point_spread_function" in GRIDDERS[gridder].grid_uv_sampling_roles:
-        # The gridder accumulates into the point spread functions themselves.
-        data_group = img_xds.attrs["data_groups"].get(image_data_group_out_name, {})
-        image_name = data_group.get(
-            "point_spread_function",
-            GRIDDERS[gridder].grid_uv_sampling_roles["point_spread_function"],
-        )
-        if image_name in img_xds:
-            img_xds.xr_img.delete_data_variables(variables=[image_name])
-
-    start = time.time()
-    if "anti_alias" in GRIDDERS[gridder].gcf_terms:
-        fft_padding = image_params["fft_padding"]
-        gcf_xds = make_gridding_kernel(gridding_kernel_params, fft_padding)
-    else:
-        fft_padding = None
-        gcf_xds = None
-    T_gcf = time.time() - start
-
-    T_vis_mask = 0.0
-    T_uv_sampling_grid = 0.0
-
-    for _, ms_xdt in ps_xdt.items():
-        start = time.time()
-        drop_auto_correlations(ms_xdt)
-        T_vis_mask += time.time() - start
-
-        start = time.time()
-        add_uv_sampling_grid_continuum_single_field(
-            ms_xdt,
-            gcf_xds,
-            img_xds,
-            n_psf_taylor_terms=n_psf_taylor_terms,
-            reference_frequency=reference_frequency,
-            ms_data_group_in_name=ms_data_group_in_name,
-            image_data_group_in_name=image_data_group_in_name,
-            image_data_group_out_name=image_data_group_out_name,
-            image_data_group_out_modified=dict(
-                GRIDDERS[gridder].grid_uv_sampling_roles
-            ),
-            overwrite=True,
-            fft_padding=fft_padding,
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            gridder=gridder,
-            kernels=kernels,
-        )
-        T_uv_sampling_grid += time.time() - start
-
-    return_df = pd.DataFrame(
-        {
-            "T_gcf": [T_gcf],
-            "T_vis_mask": [T_vis_mask],
-            "T_uv_sampling_grid": [T_uv_sampling_grid],
-            # "T_fft_norm": [T_fft_norm],
-        }
-    )
-
-    return return_df

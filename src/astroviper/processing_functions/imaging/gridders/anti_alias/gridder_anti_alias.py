@@ -37,10 +37,29 @@ class GridderAntiAlias(Gridder):
         }
     )
     degrid_role = "visibility"
+    degrid_dims = ("u", "v")
 
     @staticmethod
-    def new_grid(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
-        """:meth:`Gridder.new_grid`: zeros of ``complex_dtype`` on the padded uv grid.
+    def resolve_gridding_kernel_params(gridding_kernel_params):
+        """:meth:`Gridder.resolve_gridding_kernel_params` by :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.resolve_gridding_kernel_params`."""
+        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+            resolve_gridding_kernel_params,
+        )
+
+        return resolve_gridding_kernel_params(gridding_kernel_params)
+
+    @staticmethod
+    def make_gcf_xds(gridding_kernel_params, fft_padding):
+        """:meth:`Gridder.make_gcf_xds` by :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`, which caches the kernels."""
+        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
+            make_gridding_kernel,
+        )
+
+        return make_gridding_kernel(gridding_kernel_params, fft_padding)
+
+    @staticmethod
+    def grid_layout(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
+        """:meth:`Gridder.grid_layout`: ``complex_dtype`` on the padded uv grid.
 
         The grids of :meth:`grid` and :meth:`grid_uv_sampling` are the same.
         """
@@ -50,7 +69,8 @@ class GridderAntiAlias(Gridder):
 
         n_uv = padded_grid_size([img_xds.sizes["l"], img_xds.sizes["m"]], fft_padding)
         return (
-            np.zeros((*leading_shape, n_uv[0], n_uv[1]), dtype=complex_dtype),
+            (*leading_shape, int(n_uv[0]), int(n_uv[1])),
+            np.dtype(complex_dtype),
             ("u", "v"),
             None,
         )

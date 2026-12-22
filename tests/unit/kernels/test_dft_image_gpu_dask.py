@@ -229,7 +229,6 @@ def cube_products(store, kernels=None):
         img_xds,
         unit._image_params(FIELD),
         None,
-        False,
         ms_data_group_in_name="base",
         processing_function_threads=THREADS,
         gridder=unit.DFT,

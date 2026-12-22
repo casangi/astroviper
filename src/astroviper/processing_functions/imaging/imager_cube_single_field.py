@@ -150,9 +150,6 @@ class ImagerCubeSingleField(ImagerCube):
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
-        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-            make_gridding_kernel,
-        )
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             calculate_residual_visibilities,
         )
@@ -169,12 +166,8 @@ class ImagerCubeSingleField(ImagerCube):
         ps_data_group_name = processing_set_data_group_name
 
         start = time.time()
-        if "anti_alias" in GRIDDERS[gridder].gcf_terms:
-            fft_padding = image_params["fft_padding"]
-            gcf_xds = make_gridding_kernel(gridding_kernel_params, fft_padding)
-        else:
-            fft_padding = None
-            gcf_xds = None
+        fft_padding = image_params.get("fft_padding")
+        gcf_xds = GRIDDERS[gridder].make_gcf_xds(gridding_kernel_params, fft_padding)
         T_gcf = time.time() - start
 
         # The degrid and residual visibility times stay zero on the first (dirty
@@ -234,7 +227,6 @@ class ImagerCubeSingleField(ImagerCube):
             img_xds,
             image_params,
             gcf_xds,
-            False,
             ms_data_group_in_name=ps_data_group_name,
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,

@@ -51,27 +51,13 @@ def test_a_gridder_that_is_not_a_registry_name_is_refused(mode, gridder):
 
 
 @pytest.mark.parametrize("check", [check_residual_update, check_driver_workflow])
-@pytest.mark.parametrize("gridder", ["direct_fourier_transform", "other_uv_gridder"])
-def test_mvc_with_a_gridder_other_than_anti_alias_is_refused(
-    monkeypatch, check, gridder
-):
-    """MVC calls the anti-alias gridder by its class, so it takes no other, not
-    even one that makes the same uv grids; MFS takes them all. The continuum
-    stage functions run only check_residual_update."""
-
-    class OtherUvGridder(GRIDDERS["anti_alias"]):
-        name = "other_uv_gridder"
-
-    monkeypatch.setitem(GRIDDERS, OtherUvGridder.name, OtherUvGridder)
-    config = {"gridder": gridder, "continuum_mode": "mvc"}
-    with pytest.raises(
-        ValueError,
-        match=r"continuum_mode='mvc' requires a gridder of \('anti_alias',\); "
-        f"received '{gridder}'",
-    ):
-        check(config, mode=CONTINUUM_SINGLE_FIELD)
-    check({**config, "gridder": "anti_alias"}, mode=CONTINUUM_SINGLE_FIELD)
-    check({**config, "continuum_mode": "mfs"}, mode=CONTINUUM_SINGLE_FIELD)
+@pytest.mark.parametrize("continuum_mode", ["mfs", "mvc"])
+@pytest.mark.parametrize("gridder", list(GRIDDERS))
+def test_every_continuum_mode_takes_every_gridder(check, continuum_mode, gridder):
+    check(
+        {"gridder": gridder, "continuum_mode": continuum_mode},
+        mode=CONTINUUM_SINGLE_FIELD,
+    )
 
 
 def test_missing_optional_fft_backend_fails_early(monkeypatch):

@@ -6,10 +6,6 @@ from astroviper.processing_functions.imaging.config_check._common import (
     require_mapping,
 )
 
-# The gridders of MVC continuum imaging: imager_continuum_mvc_single_field.py and
-# make_point_spread_function.py call the anti-alias gridder by its class.
-MVC_GRIDDERS = ("anti_alias",)
-
 
 def check_gridder(gridder):
     """Require a name of the gridder registry.
@@ -37,62 +33,6 @@ def check_gridder(gridder):
     if not isinstance(gridder, str) or gridder not in GRIDDERS:
         raise ValueError(f"gridder must be one of {tuple(GRIDDERS)}.")
     return GRIDDERS[gridder]
-
-
-def check_gridder_kernel(gridder, params):
-    """Require no kernel recipe for a gridder without the anti-alias term.
-
-    Parameters
-    ----------
-    gridder : str
-        A key of
-        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`.
-    params : mapping or None
-        Kernel recipe.
-
-    Returns
-    -------
-    type
-        The gridder's class.
-
-    Raises
-    ------
-    ValueError
-        For a gridder :func:`check_gridder` refuses, or a recipe other than
-        ``None`` for a gridder that uses no kernel.
-    """
-    gridder_class = check_gridder(gridder)
-    if "anti_alias" not in gridder_class.gcf_terms and params is not None:
-        raise ValueError(
-            f"gridder={gridder!r} has no gridding kernel: "
-            "gridding_kernel_params must be None."
-        )
-    return gridder_class
-
-
-def check_gridder_continuum_mode(gridder, continuum_mode):
-    """Require MFS for a gridder that MVC does not support.
-
-    Parameters
-    ----------
-    gridder : str
-        A key of
-        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`.
-    continuum_mode : str
-        Continuum construction.
-
-    Raises
-    ------
-    ValueError
-        For a gridder :func:`check_gridder` refuses, or MVC with a gridder
-        that is not one of :data:`MVC_GRIDDERS`.
-    """
-    check_gridder(gridder)
-    if continuum_mode != "mfs" and gridder not in MVC_GRIDDERS:
-        raise ValueError(
-            f"continuum_mode='mvc' requires a gridder of {MVC_GRIDDERS}; "
-            f"received {gridder!r}."
-        )
 
 
 def check_gridding_kernel_parameters(params):
@@ -164,26 +104,30 @@ def check_kernel_padding(fft_padding):
         raise ValueError("This gridding kernel requires fft_padding >= 1.05.")
 
 
-def check_gridding_kernel(params, *, fft_padding=None):
-    """Check the recipe and cached numerical image-edge correction.
+def check_gridding_kernel(gridder, params, *, fft_padding=None):
+    """Check the gridder, its kernel recipe and the image-edge correction.
 
     Parameters
     ----------
+    gridder : str
+        A key of
+        :data:`~astroviper.processing_functions.imaging.gridders.gridder_registry.GRIDDERS`.
     params : mapping or None
         Kernel recipe; None selects the production default.
     fft_padding : float or None, optional
-        Padding factor supplied to the cached numerical kernel builder.
+        Padding factor of the uv grid.
+
+    Raises
+    ------
+    ValueError
+        For a gridder :func:`check_gridder` refuses, or a recipe or padding
+        that the gridder does not support.
     """
+    gridder_class = check_gridder(gridder)
     if params is not None:
         require_mapping("gridding_kernel_params", params)
-
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
-
-    # None selects the production default, which has the same design/padding
-    # requirements as an explicit recipe. The cached builder owns those rules.
-    make_gridding_kernel(params, fft_padding=fft_padding)
+    # The gridder caches its kernels, so the residual update reuses this one.
+    gridder_class.make_gcf_xds(params, fft_padding)
 
 
 def check_kernel_options(kernel_type, interpolation):

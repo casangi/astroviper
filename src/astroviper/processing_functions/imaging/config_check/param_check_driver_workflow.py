@@ -212,22 +212,19 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         require_mapping("gridding_kernel_params", kernel)
     from astroviper.processing_functions.imaging.config_check._gridding import (
         check_gridder,
-        check_gridder_continuum_mode,
     )
 
     gridder = config.get("gridder", "anti_alias")
     gridder_class = check_gridder(gridder)
-    if mode.imaging_kind == "continuum":
-        check_gridder_continuum_mode(
-            gridder, configured_imager(config, mode=mode).continuum_mode
+    if (
+        mode.imaging_kind == "continuum"
+        and "visibility" not in gridder_class.grid_roles
+        and config.get("visibility_memory_mode", "recompute") != "recompute"
+    ):
+        raise ValueError(
+            f"gridder={gridder!r} makes no visibility grid to keep: continuum "
+            "imaging requires visibility_memory_mode='recompute'."
         )
-        if (
-            "visibility" not in gridder_class.grid_roles
-            and config.get("visibility_memory_mode", "recompute") != "recompute"
-        ):
-            raise ValueError(
-                "DFT continuum imaging requires visibility_memory_mode='recompute'."
-            )
     absent_grids = {
         role
         for role in ("visibility", "uv_sampling")

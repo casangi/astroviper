@@ -554,24 +554,17 @@ def _grid(parameters):
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        resolve_gridding_kernel_params,
-    )
     from astroviper.processing_functions.imaging.utils.fft_sizing import (
         padded_grid_size,
     )
 
     if parameters is None:
         return None
-    dft = (
-        "anti_alias" not in GRIDDERS[parameters.get("gridder", "anti_alias")].gcf_terms
+    gridder = GRIDDERS[parameters.get("gridder", "anti_alias")]
+    kernel = gridder.resolve_gridding_kernel_params(
+        parameters.get("gridding_kernel_params")
     )
-    kernel = (
-        None
-        if dft
-        else resolve_gridding_kernel_params(parameters.get("gridding_kernel_params"))
-    )
-    grid = {"dft": dft, "kernel": kernel}
+    grid = {"dft": kernel is None, "kernel": kernel}
     image_params = parameters.get("image_params") or {}
     if not grid["dft"] and {"image_size", "cell_size"} <= set(image_params):
         grid["cell_size"] = tuple(

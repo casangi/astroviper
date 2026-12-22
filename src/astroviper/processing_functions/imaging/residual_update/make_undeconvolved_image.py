@@ -1,7 +1,5 @@
 """Gridding of the (residual) visibilities into the undeconvolved image grid."""
 
-import time
-
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -11,7 +9,6 @@ def make_undeconvolved_image_single_field(
     img_xds,
     image_params,
     gcf_xds,
-    model_exists,
     ms_data_group_in_name="corrected",
     image_data_group_out_name="residual",
     processing_function_threads=1,
@@ -64,10 +61,6 @@ def make_undeconvolved_image_single_field(
         or from
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
         for a bare table of CASA's prolate spheroidal kernel of support 7.
-    model_exists : bool
-        Accepted for call-site compatibility with the imaging cycle loop;
-        currently unused (the UV-sampling/PSF grid is built once in
-        ``make_point_spread_function_single_field``).
     ms_data_group_in_name : str, optional
         Measurement-set data group to grid from.  Default ``"corrected"``.
     image_data_group_out_name : str, optional
@@ -125,45 +118,27 @@ def make_undeconvolved_image_single_field(
     Returns
     -------
     return_df : pandas.DataFrame
-        One-row timing frame with ``T_vis_mask``, ``T_uv_sampling_grid`` and
-        ``T_vis_grid``.
+        One-row timing frame with ``T_vis_mask`` and ``T_vis_grid``.
     """
     import numpy as np
     import pandas as pd
 
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
         add_visibility_grid_single_field,
+        delete_accumulated_grid,
+        grid_processing_set,
     )
-    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         get_frequency_map,
     )
 
     if complex_dtype is None:
         complex_dtype = np.complex128
+    delete_accumulated_grid(
+        img_xds, gridder, image_data_group_out_name, uv_sampling=False
+    )
 
-    # The gridder adds to an array that is in img_xds: delete the residual image,
-    # or the uv grid that image_data_variables_keep left, of an earlier call.
-    roles = GRIDDERS[gridder].grid_roles
-    (grid_role,) = roles.keys() - {"visibility_normalization"}
-    data_group = img_xds.attrs["data_groups"].get(image_data_group_out_name, {})
-    grid_name = data_group.get(grid_role, roles[grid_role])
-    if grid_name in img_xds:
-        img_xds.xr_img.delete_data_variables(variables=[grid_name])
-
-    T_vis_mask = 0.0
-    T_uv_sampling_grid = 0.0
-    T_vis_grid = 0.0
-
-    for ms_xdt in ps_xdt.values():
-        T_start_vis_mask = time.time()
-        drop_auto_correlations(ms_xdt)
-        T_vis_mask = T_vis_mask + time.time() - T_start_vis_mask
-
-        T_start_vis = time.time()
+    def add_grid(ms_xdt):
         add_visibility_grid_single_field(
             ms_xdt,
             gcf_xds,
@@ -171,13 +146,8 @@ def make_undeconvolved_image_single_field(
             ms_data_group_in_name=ms_data_group_in_name,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
-            image_data_group_out_modified=dict(GRIDDERS[gridder].grid_roles),
             overwrite=True,
-            fft_padding=(
-                image_params["fft_padding"]
-                if "anti_alias" in GRIDDERS[gridder].gcf_terms
-                else None
-            ),
+            fft_padding=image_params.get("fft_padding"),
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             gridder=gridder,
@@ -185,17 +155,9 @@ def make_undeconvolved_image_single_field(
             n_frequency_planes=img_xds.sizes["frequency"],
             kernels=kernels,
         )
-        T_vis_grid = T_vis_grid + time.time() - T_start_vis
 
-    return_df = pd.DataFrame(
-        {
-            "T_vis_mask": [T_vis_mask],
-            "T_uv_sampling_grid": [T_uv_sampling_grid],
-            "T_vis_grid": [T_vis_grid],
-        }
-    )
-
-    return return_df
+    T_vis_mask, T_vis_grid = grid_processing_set(ps_xdt, add_grid)
+    return pd.DataFrame({"T_vis_mask": [T_vis_mask], "T_vis_grid": [T_vis_grid]})
 
 
 @shares_param_docs
@@ -353,73 +315,40 @@ def make_undeconvolved_image_continuum_single_field(
     import numpy as np
     import pandas as pd
 
-    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
-        GRIDDERS,
-    )
     from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
         add_visibility_grid_continuum_single_field,
+        delete_accumulated_grid,
+        grid_processing_set,
     )
-    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
 
     if complex_dtype is None:
         complex_dtype = np.complex128
-
     if n_taylor_terms is None:
         n_taylor_terms = image_params["n_taylor_terms"]
-    n_taylor_terms = int(n_taylor_terms)
-
     if reference_frequency is None:
-        reference_frequency = float(image_params["reference_frequency"])
-    else:
-        reference_frequency = float(reference_frequency)
+        reference_frequency = image_params["reference_frequency"]
+    delete_accumulated_grid(
+        img_xds, gridder, image_data_group_out_name, uv_sampling=False
+    )
 
-    if "sky" in GRIDDERS[gridder].grid_roles:
-        # The gridder accumulates into the residual Taylor images themselves.
-        data_group = img_xds.attrs["data_groups"].get(image_data_group_out_name, {})
-        image_name = data_group.get("sky", GRIDDERS[gridder].grid_roles["sky"])
-        if image_name in img_xds:
-            img_xds.xr_img.delete_data_variables(variables=[image_name])
-
-    T_vis_mask = 0.0
-    T_uv_sampling_grid = 0.0
-    T_vis_grid = 0.0
-
-    for _, ms_xdt in ps_xdt.items():
-        start = time.time()
-        drop_auto_correlations(ms_xdt)
-        T_vis_mask += time.time() - start
-
-        start = time.time()
+    def add_grid(ms_xdt):
         add_visibility_grid_continuum_single_field(
             ms_xdt,
             gcf_xds,
             img_xds,
-            n_taylor_terms=n_taylor_terms,
-            reference_frequency=reference_frequency,
+            n_taylor_terms=int(n_taylor_terms),
+            reference_frequency=float(reference_frequency),
             ms_data_group_in_name=ms_data_group_in_name,
             image_data_group_in_name=image_data_group_out_name,
             image_data_group_out_name=image_data_group_out_name,
-            image_data_group_out_modified=dict(GRIDDERS[gridder].grid_roles),
             overwrite=True,
-            fft_padding=(
-                image_params["fft_padding"]
-                if "anti_alias" in GRIDDERS[gridder].gcf_terms
-                else None
-            ),
+            fft_padding=image_params.get("fft_padding"),
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
             input_checked=True,
             gridder=gridder,
             kernels=kernels,
         )
-        T_vis_grid += time.time() - start
 
-    return_df = pd.DataFrame(
-        {
-            "T_vis_mask": [T_vis_mask],
-            "T_uv_sampling_grid": [T_uv_sampling_grid],
-            "T_vis_grid": [T_vis_grid],
-        }
-    )
-
-    return return_df
+    T_vis_mask, T_vis_grid = grid_processing_set(ps_xdt, add_grid)
+    return pd.DataFrame({"T_vis_mask": [T_vis_mask], "T_vis_grid": [T_vis_grid]})

@@ -24,7 +24,6 @@ from astroviper.processing_functions.imaging.imager_continuum_base import (
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     ImagerContinuumMvcSingleField,
     _convert_mvc_cubes_to_taylor_normal_equations,
-    add_visibility_grid_mvc_single_field,
     apply_mvc_primary_beam_convention,
     finalize_mvc_taylor_normal_equations,
     fit_mvc_primary_beam_taylor,
@@ -55,11 +54,15 @@ from astroviper.processing_functions.imaging.residual_update.make_residual_visib
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
     add_visibility_grid_continuum_single_field,
+    add_visibility_grid_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.utils import Key
+from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    get_frequency_map,
+)
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
 from tests.utils.continuum_images import make_continuum_image
 
@@ -325,11 +328,12 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
                 "kwargs": kwargs,
             }
         )
-        ms_arg["VISIBILITY_MODEL"] = xr.DataArray(
-            np.full(frequencies.size, grid[0, 0, 0, 0, 0], dtype=np.complex128),
-            dims=("frequency",),
-            coords={"frequency": frequencies},
-        )
+        if "VISIBILITY_MODEL" not in ms_arg:
+            ms_arg["VISIBILITY_MODEL"] = xr.DataArray(
+                np.empty((1, 1, 2, 1), dtype=np.complex128),
+                dims=("time", "baseline_id", "frequency", "polarization"),
+            )
+        ms_arg["VISIBILITY_MODEL"].values[...] = grid[0, 0, 0, 0, 0]
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid."
@@ -352,7 +356,7 @@ def test_continuum_prediction_degrids_and_accumulates_each_taylor_plane(monkeypa
         assert call["ms_xds"] is ms_xds
         assert call["geometry"] is model_xds
         assert call["kwargs"]["ms_data_group_in_name"] == "corrected"
-    np.testing.assert_allclose(ms_xds.VISIBILITY_MODEL, [1.7, 2.3])
+    np.testing.assert_allclose(ms_xds.VISIBILITY_MODEL[0, 0, :, 0], [1.7, 2.3])
 
 
 def test_primary_beam_correction_restores_every_taylor_term():
@@ -1158,7 +1162,13 @@ def test_mvc_grid_accumulates_child_into_full_image_frequency_axis(
     extension_module.anti_alias_grid = fake_grid
     monkeypatch.setitem(sys.modules, module_name, extension_module)
 
-    add_visibility_grid_mvc_single_field(ms_xds, as_gridding_kernel(np.ones(8)), image)
+    add_visibility_grid_single_field(
+        ms_xds,
+        as_gridding_kernel(np.ones(8)),
+        image,
+        frequency_map=get_frequency_map(image, ms_xds),
+        n_frequency_planes=image.sizes["frequency"],
+    )
 
     np.testing.assert_array_equal(observed_frequency_map, [1, 3])
     assert image.VISIBILITY.shape[1] == image_frequencies.size
@@ -1214,14 +1224,28 @@ def test_mvc_grid_preserves_frequency_boundaries_across_children(grid_dtype):
     }
     image.frequency.attrs.update(frequency_attrs)
     kernel = make_gridding_kernel({"type": "prolate_spheroidal_casa"}, 1.2)
-    add_visibility_grid_mvc_single_field(child, kernel, image, complex_dtype=grid_dtype)
+    add_visibility_grid_single_field(
+        child,
+        kernel,
+        image,
+        complex_dtype=grid_dtype,
+        frequency_map=get_frequency_map(image, child),
+        n_frequency_planes=image.sizes["frequency"],
+    )
     assert image.frequency.attrs == frequency_attrs
     first_grid = image.VISIBILITY.values.copy()
     first_sum = image.VISIBILITY_NORMALIZATION.values.copy()
     assert np.any(first_grid != 0)
     grid_pointer = image.VISIBILITY.values.ctypes.data
     sum_pointer = image.VISIBILITY_NORMALIZATION.values.ctypes.data
-    add_visibility_grid_mvc_single_field(child, kernel, image, complex_dtype=grid_dtype)
+    add_visibility_grid_single_field(
+        child,
+        kernel,
+        image,
+        complex_dtype=grid_dtype,
+        frequency_map=get_frequency_map(image, child),
+        n_frequency_planes=image.sizes["frequency"],
+    )
     assert image.frequency.attrs == frequency_attrs
     assert image.VISIBILITY.values.ctypes.data == grid_pointer
     assert image.VISIBILITY_NORMALIZATION.values.ctypes.data == sum_pointer
@@ -2466,7 +2490,13 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         coords={"frequency": [1.0e9]},
         attrs={
             "type": "image_dataset",
-            "data_groups": {"residual": {"primary_beam": "PRIMARY_BEAM"}},
+            "data_groups": {
+                "residual": {
+                    "primary_beam": "PRIMARY_BEAM",
+                    "visibility_normalization": "VISIBILITY_NORMALIZATION",
+                    "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
+                }
+            },
         },
     )
     kernel_params = {
@@ -2500,8 +2530,9 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
 
     def fake_ifft(dataset, image_data_group_out_modified, **kwargs):
         received["ifft"].append(kwargs["gcf_xds"])
-        name = next(iter(image_data_group_out_modified.values()))
+        ((role, name),) = image_data_group_out_modified.items()
         dataset[name] = xr.DataArray([0.0], dims=("frequency",))
+        dataset.attrs["data_groups"]["residual"][role] = name
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.normalization.normalize_image."
@@ -2596,20 +2627,15 @@ def test_residual_cycle_times_prediction_stages_once(
         lambda *args, **kwargs: None,
     )
 
-    def fake_grid(*args, **kwargs):
-        assert kwargs["input_checked"] is True
-        return pd.DataFrame()
-
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image."
+    for function in (
         "make_undeconvolved_image_continuum_single_field",
-        fake_grid,
-    )
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field."
-        "make_undeconvolved_image_mvc_single_field",
-        fake_grid,
-    )
+        "make_undeconvolved_image_single_field",
+    ):
+        monkeypatch.setattr(
+            "astroviper.processing_functions.imaging.residual_update."
+            f"make_undeconvolved_image.{function}",
+            lambda *args, **kwargs: pd.DataFrame(),
+        )
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid."
         "form_residual_grid_from_cache",

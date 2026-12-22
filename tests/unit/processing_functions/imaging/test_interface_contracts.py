@@ -34,9 +34,6 @@ from astroviper.processing_functions.imaging.config_check.param_check_model_upda
 )
 from astroviper.processing_functions.imaging.gridders.gridder_base import Gridder
 from astroviper.processing_functions.imaging.gridders.gridder_registry import GRIDDERS
-from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-    make_gridding_kernel,
-)
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.processing_functions.imaging.imager_continuum_base import (
     ImagerContinuum,
@@ -57,7 +54,9 @@ from tests.utils.continuum_images import make_runaway_taylor_image
 # --------------------------------------------------------------------------
 
 GRIDDER = {
-    "new_grid": "(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype)",
+    "resolve_gridding_kernel_params": "(gridding_kernel_params)",
+    "make_gcf_xds": "(gridding_kernel_params, fft_padding)",
+    "grid_layout": "(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype)",
     "grid": (
         "(ms_xds, img_xds, gcf_xds, weights, frequency_map, grid,"
         " normalization, ms_data_group_in_name, fft_padding,"
@@ -215,24 +214,23 @@ def test_every_gridder_returns_the_structures_of_the_family(name):
     gridder = GRIDDERS[name]
     ms_xds = _tiny_measurement_set()
     img_xds = _tiny_image()
-    gcf_xds = (
-        make_gridding_kernel(None, FFT_PADDING)
-        if "anti_alias" in gridder.gcf_terms
-        else None
-    )
+    gcf_xds = gridder.make_gcf_xds(None, FFT_PADDING)
+    assert (gcf_xds is None) == (not gridder.gcf_terms)
+    assert (gridder.resolve_gridding_kernel_params(None) is None) == (gcf_xds is None)
     frequency_map = np.arange(FREQUENCIES.size)
     image_params = {"image_size": [N_PIXELS, N_PIXELS], "fft_padding": FFT_PADDING}
     for method, uv_sampling, roles in (
         ("grid", False, gridder.grid_roles),
         ("grid_uv_sampling", True, gridder.grid_uv_sampling_roles),
     ):
-        allocation = gridder.new_grid(
+        layout = gridder.grid_layout(
             img_xds, (1, FREQUENCIES.size, 2), uv_sampling, FFT_PADDING, np.complex128
         )
-        assert isinstance(allocation, tuple) and len(allocation) == 3
-        values, spatial_dims, variable_type = allocation
-        assert isinstance(values, np.ndarray) and not values.any()
-        assert values.shape[:3] == (1, FREQUENCIES.size, 2)
+        assert isinstance(layout, tuple) and len(layout) == 4
+        shape, dtype, spatial_dims, variable_type = layout
+        assert isinstance(dtype, np.dtype)
+        assert shape[:3] == (1, FREQUENCIES.size, 2)
+        values = np.zeros(shape, dtype=dtype)
         assert isinstance(spatial_dims, tuple) and len(spatial_dims) == 2
         assert variable_type is None or isinstance(variable_type, str)
         normalization = np.zeros((1, FREQUENCIES.size, 2))
@@ -426,6 +424,7 @@ NOT_FORWARDED = {
             "is_first_cycle": "unused",
             "primary_beam_limit": "unused",
             "mvc_model_update_approximation": "unused",
+            "gridder": "unused",
             "gridding_kernel_params": "unused",
             "kernels": "unused",
         },
@@ -461,7 +460,7 @@ NOT_FORWARDED = {
             "image_data_variables_keep": "unused",
             "make_primary_beam_taylor": "unused",
             "fft_backend": "unused",
-            "gridder": "unused",
+            "input_checked": "read",
         },
         "residual_update": {
             "model_uv_xds": "unused",
@@ -470,6 +469,7 @@ NOT_FORWARDED = {
             "observed_visibility_grid_xds": "as observed_grid_xds",
         },
         "prepare_combine": {
+            "gridder": "read",
             "primary_beam_xds": "read",
             "single_precision_image": "read",
             "visibility_memory_mode": "read",
@@ -554,8 +554,6 @@ CONTINUUM_BASE = f"{IMAGING}.imager_continuum_base"
 MFS = f"{IMAGING}.imager_continuum_single_field"
 MVC = f"{IMAGING}.imager_continuum_mvc_single_field"
 CONTINUUM_PRIMARY_BEAM = f"{IMAGING}.primary_beam.continuum_primary_beam"
-KERNEL = f"{IMAGING}.gridding_convolution_functions.anti_alias_term"
-ANTI_ALIAS = f"{IMAGING}.gridders.anti_alias.gridder_anti_alias"
 AUTO_MASK = "astroviper.processing_functions.image_analysis.make_auto_mask"
 POLARIZATION = (
     "astroviper.processing_functions.image_analysis.transform_polarization_basis"
@@ -699,11 +697,10 @@ def _cube_residual_update(stages):
     model = _taylor_plane().rename("SKY_MODEL")
     grid_df = pd.DataFrame({"T_vis_grid": [0.5]})
     gridder = SimpleNamespace(
-        gcf_terms=("anti_alias",),
+        make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
         uv_to_image=stages.recorder(Gridder.uv_to_image, None),
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
-    stages.replace(KERNEL, "make_gridding_kernel", _Token("gcf_xds"))
     stages.replace(
         VISIBILITY_MODEL,
         "predict_model_visibilities_single_field",
@@ -832,11 +829,10 @@ def _additive_variables(stages):
 def _mfs_combine(stages):
     img_xds = xr.Dataset({"SKY_RESIDUAL": (TAYLOR_DIMS, np.zeros((1, 2, 1, 2, 2)))})
     gridder = SimpleNamespace(
-        gcf_terms=("anti_alias",),
+        make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
         uv_to_image=stages.recorder(Gridder.uv_to_image, None),
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
-    stages.replace(KERNEL, "make_gridding_kernel", _Token("gcf_xds"))
     stages.replace(CONTINUUM_BASE, "check_continuum_taylor_layout", None)
     config = {
         "gridding_kernel_params": _Token("gridding_kernel_params"),
@@ -947,7 +943,7 @@ def _mvc_imaging_setup(stages):
             }
         },
     )
-    stages.replace(MVC, "make_point_spread_function_mvc_single_field", psf_df)
+    stages.replace(PSF, "grid_point_spread_function_single_field", psf_df)
     stages.replace(
         CONTINUUM_PRIMARY_BEAM,
         "make_continuum_primary_beam_single_field",
@@ -973,7 +969,7 @@ def _mvc_residual_update(stages):
     stages.replace(MVC, "prepare_model_uv_mvc_single_field", _Token("model uv"))
     stages.replace(VISIBILITY_MODEL, "make_visibility_model_single_field", None)
     stages.replace(RESIDUAL_VISIBILITIES, "residual_visibilities_to_grid", ("ps", 0.5))
-    stages.replace(MVC, "make_undeconvolved_image_mvc_single_field", grid_df)
+    stages.replace(UNDECONVOLVED, "make_undeconvolved_image_single_field", grid_df)
     stages.replace(RESIDUAL_GRID, "form_residual_grid_from_cache", None)
     check = _continuum_residual_update_check(grid_df)
     overrides = {
@@ -993,13 +989,21 @@ def _mvc_prepare_combine(stages):
             "PRIMARY_BEAM": plane,
             "VISIBILITY_NORMALIZATION": plane.isel(l=0, m=0, drop=True),
         },
-        attrs={"data_groups": {"residual": {"primary_beam": "PRIMARY_BEAM"}}},
+        attrs={
+            "data_groups": {
+                "residual": {
+                    "sky": "SKY_RESIDUAL_MVC_CUBE",
+                    "primary_beam": "PRIMARY_BEAM",
+                    "visibility_normalization": "VISIBILITY_NORMALIZATION",
+                }
+            }
+        },
     )
-    gridder = SimpleNamespace(uv_to_image=stages.recorder(Gridder.uv_to_image, None))
-    stages.monkeypatch.setattr(
-        importlib.import_module(ANTI_ALIAS), "GridderAntiAlias", gridder
+    gridder = SimpleNamespace(
+        make_gcf_xds=stages.recorder(Gridder.make_gcf_xds, _Token("gcf_xds")),
+        uv_to_image=stages.recorder(Gridder.uv_to_image, None),
     )
-    stages.replace(KERNEL, "make_gridding_kernel", _Token("gcf_xds"))
+    stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
     contributions = xr.Dataset({"MVC_SUM": xr.DataArray(np.zeros(1), dims="x")})
     stages.replace(MVC, "make_mvc_taylor_normal_equation_contributions", contributions)
 

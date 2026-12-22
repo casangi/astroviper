@@ -5,7 +5,6 @@ import copy
 import time
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 
 from astroviper.processing_functions.imaging.imager_continuum_base import (
@@ -139,6 +138,7 @@ def prepare_model_uv_mvc_single_field(
     image_data_group_in_name="model",
     image_data_group_out_name="model",
     gridding_kernel_params=None,
+    gridder="anti_alias",
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
@@ -305,19 +305,11 @@ def prepare_model_uv_mvc_single_field(
 
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
-    import copy
-
     import numpy as np
     import xarray as xr
 
-    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
-        transform_polarization_basis,
-    )
-    from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
-        GridderAntiAlias,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
     )
     from astroviper.utils.data_group_tools import modify_data_groups_xds
 
@@ -455,15 +447,9 @@ def prepare_model_uv_mvc_single_field(
         ),
     )
 
-    transform_polarization_basis(
-        mvc_xds,
-        new_polarization_basis=(instrument_polarization_basis),
-        overwrite=True,
-    )
-
     complex_dtype = np.complex64 if single_precision_image else np.complex128
 
-    GridderAntiAlias.image_to_uv(
+    GRIDDERS[gridder].image_to_uv(
         mvc_xds,
         image_params=image_params,
         plane_dim="frequency",
@@ -473,15 +459,15 @@ def prepare_model_uv_mvc_single_field(
             "visibility": "VISIBILITY_MODEL",
         },
         overwrite=True,
-        image_data_variables_keep=["sky"],
-        processing_function_threads=(processing_function_threads),
+        image_data_variables_keep=None,
+        processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         data_variables_to_process=None,
         complex_dtype=complex_dtype,
-        gcf_xds=make_gridding_kernel(
-            gridding_kernel_params, image_params["fft_padding"]
+        gcf_xds=GRIDDERS[gridder].make_gcf_xds(
+            gridding_kernel_params, image_params.get("fft_padding")
         ),
-        new_polarization_basis=None,
+        new_polarization_basis=instrument_polarization_basis,
         kernels=kernels,
     )
 
@@ -632,7 +618,6 @@ def make_mvc_taylor_normal_equation_contributions(
         check_model_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
     import numpy as np
-    import xarray as xr
 
     required_cube_dims = ("time", "frequency", "polarization", "l", "m")
     required_normalization_dims = ("time", "frequency", "polarization")
@@ -938,7 +923,6 @@ def finalize_mvc_taylor_normal_equations(
         Imaging-weighted common primary beam.
     """
     import numpy as np
-    import xarray as xr
 
     residual_sum = contributions["MVC_RESIDUAL_WEIGHT_SUM"]
     if bool((residual_sum <= 0.0).any()):
@@ -1198,831 +1182,8 @@ def fit_mvc_primary_beam_taylor(contributions):
 
 
 ###############################################################################
-# Frequency-resolved gridding and residual images
-###############################################################################
-
-
-def add_visibility_grid_mvc_single_field(
-    ms_xds: xr.Dataset,
-    gcf_xds: xr.Dataset,
-    img_xds: xr.Dataset,
-    ms_data_group_in_name: str = "base",
-    image_data_group_in_name: str = "residual",
-    image_data_group_out_name: str = "residual",
-    image_data_group_out_modified: dict | None = None,
-    overwrite: bool = True,
-    fft_padding: float = 1.2,
-    processing_function_threads: int = 1,
-    complex_dtype=None,
-    *,
-    kernels: str | dict | None = None,
-    input_checked: bool = False,
-) -> None:
-    """Grid visibilities into a frequency-resolved MVC UV cube.
-
-    MVC retains the frequency axis through gridding and image formation.
-    Therefore, unlike direct MT-MFS gridding, this function applies no Taylor
-    weights and does not collapse input channels onto Taylor UV planes. Channels use the shared cube nearest-channel mapping, including
-    many-to-one assignments.
-
-    The generated arrays have dimensions
-
-    ``VISIBILITY(time, frequency, polarization, u, v)``
-
-    and
-
-    ``VISIBILITY_NORMALIZATION(time, frequency, polarization)``.
-
-    Repeated calls accumulate contributions from multiple measurement sets into
-    the existing output arrays. Each measurement-set child is mapped onto the output frequency axis.
-
-    Parameters
-    ----------
-    ms_xds : xarray.Dataset
-        Measurement-set dataset containing correlated visibility data, UVW
-        coordinates, imaging weights, and a one-dimensional frequency
-        coordinate.
-
-    gcf_xds : xarray.Dataset
-        The ``gcf_xds`` of the gridding kernel, from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
-        or from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
-        for a bare table of CASA's prolate spheroidal kernel of support 7;
-        its table, support and oversampling go to the C++
-        ``anti_alias_grid`` kernel.
-
-    img_xds : xarray.Dataset
-        Image dataset receiving the frequency-resolved MVC UV grids. Its
-        ``frequency`` coordinate defines the output planes.
-
-    ms_data_group_in_name : str, optional
-        Measurement-set data group containing the logical roles
-        ``"correlated_data"``, ``"uvw"``, and ``"weight_imaging"``.
-
-    image_data_group_in_name : str, optional
-        Existing image data group used as the input group.
-
-    image_data_group_out_name : str, optional
-        Image data group under which the MVC UV-grid products are registered.
-
-    image_data_group_out_modified : dict, optional
-        Output role-to-variable mapping. By default, the function writes
-        ``VISIBILITY`` and ``VISIBILITY_NORMALIZATION``.
-
-    overwrite : bool, optional
-        Passed to the image data-group helper.
-
-    fft_padding : float, optional
-        FFT padding factor used to determine the UV-grid size.
-
-    processing_function_threads : int, optional
-        Number of threads supplied to the C++ gridder.
-
-    complex_dtype : numpy dtype, optional
-        Complex dtype used for the visibility grid. Defaults to
-        ``numpy.complex128``.
-
-    kernels : str, dict or None, optional
-        Implementations of the compute kernels, as the distributed applications
-        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
-    input_checked : bool, optional
-        Skip shared configuration checks after validation by an upper layer.
-        Existing data/product checks always run.
-
-    Returns
-    -------
-    None
-        The function modifies ``img_xds`` in place.
-
-    Notes
-    -----
-    This function only performs the frequency-resolved gridding stage of MVC.
-    The global workflow must subsequently
-
-    1. inverse FFT each map task's frequency planes;
-    2. apply channel-dependent PB correction and form Taylor contributions;
-    3. reduce those contributions and normalize the global Taylor products.
-
-    """
-
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_residual_update,
-        )
-
-        check_residual_update(
-            {
-                **locals(),
-                "continuum_mode": "mvc",
-                "image_params": {"time_coords": img_xds.time.values}
-                if "time" in img_xds.coords
-                else {},
-            },
-            mode=CONTINUUM_SINGLE_FIELD,
-        )
-
-    from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
-        GridderAntiAlias,
-    )
-    from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (
-        add_grid_single_field,
-    )
-    from astroviper.processing_functions.imaging.utils.fft_sizing import (
-        padded_grid_size,
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_map,
-    )
-    from astroviper.utils.data_group_tools import create_data_groups_in_and_out
-
-    if image_data_group_out_modified is None:
-        image_data_group_out_modified = dict(GridderAntiAlias.grid_roles)
-
-    # ------------------------------------------------------------------
-    # Resolve input and output data groups.
-    # ------------------------------------------------------------------
-    data_groups = ms_xds.attrs.get("data_groups", {})
-
-    if ms_data_group_in_name not in data_groups:
-        raise KeyError(
-            f"Measurement-set data group {ms_data_group_in_name!r} is missing."
-        )
-
-    ms_data_group_in = data_groups[ms_data_group_in_name]
-
-    required_roles = (
-        "correlated_data",
-        "uvw",
-        "weight_imaging",
-    )
-
-    missing_roles = [role for role in required_roles if role not in ms_data_group_in]
-
-    if missing_roles:
-        raise KeyError(
-            f"Measurement-set data group "
-            f"{ms_data_group_in_name!r} is missing roles "
-            f"{missing_roles}."
-        )
-
-    for role in required_roles:
-        variable_name = ms_data_group_in[role]
-
-        if variable_name not in ms_xds:
-            raise KeyError(
-                f"Measurement-set data group role {role!r} "
-                f"registers variable {variable_name!r}, but that "
-                "variable is absent."
-            )
-
-    output_mapping = copy.deepcopy(image_data_group_out_modified)
-
-    _, image_data_group_out = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified=output_mapping,
-        overwrite=overwrite,
-    )
-
-    visibility_name = image_data_group_out["visibility"]
-    normalization_name = image_data_group_out["visibility_normalization"]
-
-    # ------------------------------------------------------------------
-    # Validate visibility-domain arrays.
-    # ------------------------------------------------------------------
-    visibility_data = ms_xds[ms_data_group_in["correlated_data"]]
-    weight_imaging = ms_xds[ms_data_group_in["weight_imaging"]]
-
-    if weight_imaging.ndim != 4:
-        raise ValueError(
-            "The imaging-weight array must have dimensions "
-            "(time, baseline, frequency, polarization); "
-            f"received shape {weight_imaging.shape}."
-        )
-
-    if visibility_data.shape != weight_imaging.shape:
-        raise ValueError(
-            "The correlated-data and imaging-weight arrays must "
-            "have identical shapes; received "
-            f"{visibility_data.shape} and "
-            f"{weight_imaging.shape}."
-        )
-
-    n_chan = weight_imaging.shape[2]
-    n_pol = weight_imaging.shape[3]
-
-    if "frequency" not in ms_xds.coords:
-        raise KeyError(
-            "The measurement-set dataset does not contain a frequency coordinate."
-        )
-
-    frequency_coord = np.asarray(
-        ms_xds.coords["frequency"].values,
-        dtype=np.float64,
-    )
-
-    if frequency_coord.ndim != 1:
-        raise ValueError(
-            "The measurement-set frequency coordinate must be "
-            "one-dimensional; received shape "
-            f"{frequency_coord.shape}."
-        )
-
-    if frequency_coord.size != n_chan:
-        raise ValueError(
-            "The measurement-set frequency coordinate length "
-            "does not match the visibility channel axis: "
-            f"{frequency_coord.size} != {n_chan}."
-        )
-
-    if not np.all(np.isfinite(frequency_coord)):
-        raise ValueError(
-            "The measurement-set frequency coordinate contains non-finite values."
-        )
-
-    if "frequency" not in img_xds.coords:
-        raise KeyError("The MVC image dataset must contain a frequency coordinate.")
-
-    image_frequency_coord = np.asarray(
-        img_xds.coords["frequency"].values,
-        dtype=np.float64,
-    )
-
-    if image_frequency_coord.ndim != 1:
-        raise ValueError(
-            "The image frequency coordinate must be "
-            "one-dimensional; received shape "
-            f"{image_frequency_coord.shape}."
-        )
-
-    # Refuses unmappable channels before the axis checks.
-    frequency_map = get_frequency_map(img_xds, ms_xds)
-    n_image_chan = image_frequency_coord.size
-
-    if "polarization" not in img_xds.coords:
-        raise KeyError("The MVC image dataset must contain a polarization coordinate.")
-
-    if img_xds.sizes["polarization"] != n_pol:
-        raise ValueError(
-            "The image and visibility polarization axes have "
-            "different lengths: "
-            f"{img_xds.sizes['polarization']} != {n_pol}."
-        )
-
-    if "time" not in img_xds.coords:
-        raise KeyError("The MVC image dataset must contain a time coordinate.")
-
-    # ------------------------------------------------------------------
-    # Image time plane.
-    # ------------------------------------------------------------------
-    n_image_time = 1
-
-    if img_xds.sizes["time"] != n_image_time:
-        raise ValueError(
-            "The current single-field MVC gridder expects exactly "
-            "one image time plane; received "
-            f"{img_xds.sizes['time']}."
-        )
-
-    # ------------------------------------------------------------------
-    # Determine UV-grid geometry.
-    # ------------------------------------------------------------------
-    n_uv = padded_grid_size(
-        [
-            img_xds.sizes["l"],
-            img_xds.sizes["m"],
-        ],
-        fft_padding,
-    )
-
-    expected_grid_shape = (
-        n_image_time,
-        n_image_chan,
-        n_pol,
-        n_uv[0],
-        n_uv[1],
-    )
-
-    expected_normalization_shape = (
-        n_image_time,
-        n_image_chan,
-        n_pol,
-    )
-
-    # ------------------------------------------------------------------
-    # Validate existing output arrays.
-    # ------------------------------------------------------------------
-    if visibility_name in img_xds:
-        if normalization_name not in img_xds:
-            raise KeyError(
-                f"{visibility_name!r} exists, but corresponding "
-                f"normalization variable "
-                f"{normalization_name!r} is missing."
-            )
-
-        if img_xds[visibility_name].shape != expected_grid_shape:
-            raise ValueError(
-                f"Existing {visibility_name!r} has shape "
-                f"{img_xds[visibility_name].shape}; expected "
-                f"{expected_grid_shape}."
-            )
-
-        if img_xds[normalization_name].shape != expected_normalization_shape:
-            raise ValueError(
-                f"Existing {normalization_name!r} has shape "
-                f"{img_xds[normalization_name].shape}; expected "
-                f"{expected_normalization_shape}."
-            )
-
-        if img_xds[visibility_name].dims != (
-            "time",
-            "frequency",
-            "polarization",
-            "u",
-            "v",
-        ):
-            raise ValueError(
-                f"Existing {visibility_name!r} has dimensions "
-                f"{img_xds[visibility_name].dims}; expected "
-                "(time, frequency, polarization, u, v)."
-            )
-
-        if img_xds[normalization_name].dims != (
-            "time",
-            "frequency",
-            "polarization",
-        ):
-            raise ValueError(
-                f"Existing {normalization_name!r} has dimensions "
-                f"{img_xds[normalization_name].dims}; expected "
-                "(time, frequency, polarization)."
-            )
-
-    # ------------------------------------------------------------------
-    # Grid directly into the output frequency cube.
-    # ------------------------------------------------------------------
-    # Keep coordinate metadata (especially the unpartitioned frequency
-    # axis) when the first child allocates outputs for later children.
-    visibility_coords = {
-        "time": img_xds.coords["time"],
-        "frequency": img_xds.coords["frequency"],
-        "polarization": img_xds.coords["polarization"],
-    }
-
-    if "u" in img_xds.coords:
-        visibility_coords["u"] = img_xds.coords["u"]
-
-    if "v" in img_xds.coords:
-        visibility_coords["v"] = img_xds.coords["v"]
-
-    add_grid_single_field(
-        ms_xds,
-        gcf_xds,
-        img_xds,
-        ms_data_group_in_name=ms_data_group_in_name,
-        image_data_group_in_name=image_data_group_in_name,
-        image_data_group_out_name=image_data_group_out_name,
-        image_data_group_out_modified=image_data_group_out_modified,
-        overwrite=overwrite,
-        frequency_map=frequency_map,
-        n_frequency_planes=n_image_chan,
-        fft_padding=fft_padding,
-        processing_function_threads=processing_function_threads,
-        complex_dtype=complex_dtype,
-        gridder="anti_alias",
-        uv_sampling=False,
-        description=(
-            "Added frequency-resolved MVC visibility grids "
-            "with add_visibility_grid_mvc_single_field."
-        ),
-        coords=visibility_coords,
-        kernels=kernels,
-    )
-
-    # ------------------------------------------------------------------
-    # Record output semantics.
-    # ------------------------------------------------------------------
-    img_xds[visibility_name].attrs.update(
-        {
-            "description": ("Frequency-resolved MVC visibility UV grids."),
-            "continuum_mode": "mvc",
-            "channel_mapping": "nearest",
-            "n_frequency_planes": n_image_chan,
-        }
-    )
-
-    img_xds[normalization_name].attrs.update(
-        {
-            "description": ("Per-frequency MVC visibility-grid normalization sums."),
-            "continuum_mode": "mvc",
-            "channel_mapping": "nearest",
-            "n_frequency_planes": n_image_chan,
-        }
-    )
-
-
-@shares_param_docs
-def make_undeconvolved_image_mvc_single_field(
-    ps_xdt,
-    img_xds,
-    image_params,
-    gcf_xds,
-    ms_data_group_in_name="corrected",
-    image_data_group_out_name="residual",
-    processing_function_threads=1,
-    complex_dtype=None,
-    *,
-    kernels: str | dict | None = None,
-    input_checked: bool = False,
-):
-    """Grid residual visibilities into a frequency-resolved MVC UV cube.
-
-    Parameters
-    ----------
-    ps_xdt : xarray.DataTree or mapping
-        Processing Set partition containing visibilities and imaging weights.
-    img_xds : xarray.Dataset
-        MVC image dataset updated with channelized residual UV grids.
-        Changed in place: the MVC residual uv cube is accumulated in it.
-    image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
-        ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
-        ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
-        the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
-        correlations (see ``instrument_polarization_basis``). The labels must be a
-        nonempty one-dimensional vector. An xarray DataArray must have exactly
-        the dimension ``polarization``; other dimension names are rejected.
-        ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
-        (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
-        datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
-        Times must be finite and nonempty; validation preserves the supplied values.
-        Distributed single-field imagers require exactly one image time plane and
-        an explicit ``fft_padding``. Designed kernels, including the default,
-        require padding at least 1.05; CASA's fixed kernel permits 1.0.
-        Continuum imaging also requires ``frequency_coords``,
-        ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
-    gcf_xds : xarray.Dataset
-        The ``gcf_xds`` of the gridding kernel, from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`,
-        or from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.as_gridding_kernel`
-        for a bare table of CASA's prolate spheroidal kernel of support 7.
-    ms_data_group_in_name : str, optional
-        Measurement Set data group registering residual visibilities and weights.
-    image_data_group_out_name : str, optional
-        Output image data-group name.
-    processing_function_threads : int, optional
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels. A distributed application resolves ``0`` (auto) once, before
-        its checks, to the CPUs per Dask worker thread of the host with the
-        fewest, at least 1 (1 where these are not known, as under MPI), and
-        warns when a host's worker threads times the count exceed its CPUs
-        (see
-        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
-        Node tasks and processing functions do not resolve ``0``; those that
-        check the count refuse it. Given a count below 1, a C++ kernel and the
-        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
-        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
-        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
-        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
-        thread.
-    complex_dtype : numpy.dtype or None, optional
-        Complex dtype of the channelized residual UV grids.
-
-    kernels : str, dict or None, optional
-        Implementations of the compute kernels: the DFT prediction (``dft``),
-        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
-        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
-        (``grid``) and the imaging-weight gridder (``weights``). It does not
-        choose the gridding convolution kernel (the table that ``grid``
-        convolves with). ``None`` (default) calls the reference kernels, as
-        without this parameter. A string selects implementations: an optional
-        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
-        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
-        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
-        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
-        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
-        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
-        calls they take; a call they decline (a float32 ``weight`` or a strided
-        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
-        the reference as given, on ``processing_function_threads`` threads.
-        ``grid=ref1`` is the reference gridder at one thread, whose grids do
-        not change from run to run. A dict holds the string under ``"selection"``
-        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
-        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
-        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
-        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
-        in the free device memory runs on the CPU) and ``"trace"`` (a directory
-        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
-    input_checked : bool, optional
-        Skip configuration checks already performed by the calling layer.
-        Runtime checks on newly created data always remain active. For graph nodes
-        using an input_params dictionary, its input_checked entry also carries this
-        flag. Set it only for an unchanged configuration in the same imaging mode.
-
-    Returns
-    -------
-    return_df : pandas.DataFrame
-        One-row timing dataframe for filtering and visibility gridding.
-    """
-
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_residual_update,
-        )
-
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
-
-    import numpy as np
-    import pandas as pd
-
-    from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
-        GridderAntiAlias,
-    )
-    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
-
-    if complex_dtype is None:
-        complex_dtype = np.complex128
-
-    T_vis_mask = 0.0
-    T_vis_grid = 0.0
-
-    for _, ms_xdt in ps_xdt.items():
-        start = time.time()
-        drop_auto_correlations(ms_xdt)
-        T_vis_mask += time.time() - start
-
-        start = time.time()
-        add_visibility_grid_mvc_single_field(
-            ms_xdt,
-            gcf_xds,
-            img_xds,
-            ms_data_group_in_name=ms_data_group_in_name,
-            image_data_group_in_name=image_data_group_out_name,
-            image_data_group_out_name=image_data_group_out_name,
-            image_data_group_out_modified=dict(GridderAntiAlias.grid_roles),
-            overwrite=True,
-            fft_padding=image_params["fft_padding"],
-            processing_function_threads=(processing_function_threads),
-            complex_dtype=complex_dtype,
-            input_checked=True,
-            kernels=kernels,
-        )
-        T_vis_grid += time.time() - start
-
-    return_df = pd.DataFrame(
-        {
-            "T_vis_mask": [T_vis_mask],
-            "T_vis_grid": [T_vis_grid],
-        }
-    )
-
-    return return_df
-
-
-###############################################################################
 # The imager
 ###############################################################################
-
-
-@shares_param_docs
-def make_point_spread_function_mvc_single_field(
-    ps_xdt,
-    img_xds,
-    image_params,
-    ms_data_group_in_name="base",
-    image_data_group_in_name="residual",
-    image_data_group_out_name="residual",
-    gridding_kernel_params=None,
-    processing_function_threads=1,
-    complex_dtype=None,
-    input_checked: bool = False,
-    *,
-    kernels: str | dict | None = None,
-):
-    """Grid a frequency-resolved PSF cube for an MVC map partition.
-
-    Unlike direct MFS, MVC does not apply Taylor weights during gridding.  Channels use the shared cube nearest-channel policy. Map tasks subsequently
-    FFT these planes and form ``2*n_taylor_terms-1`` Taylor Hessian contributions;
-    reduction combines the contributions before global normalization.
-
-    Parameters
-    ----------
-    ps_xdt : xarray.DataTree or mapping
-        Processing Set partition containing prepared imaging weights.
-    img_xds : xarray.Dataset
-        Frequency-resolved MVC image dataset updated with UV-sampling grids.
-        Changed in place: the frequency-resolved ``UV_SAMPLING`` and
-        ``UV_SAMPLING_NORMALIZATION`` are added.
-    image_params : dict
-        Image geometry and output coordinates: ``image_size``, ``cell_size``,
-        ``phase_direction``, ``time_coords``, ``polarization_coords`` and the
-        ``fft_padding`` gridding/FFT padding factor. ``polarization_coords`` is
-        ``["I", "Q"]`` (linear feeds) or ``["I", "V"]`` (circular feeds) to image
-        the two parallel hands, or ``["I", "Q", "U", "V"]`` to image all four
-        correlations (see ``instrument_polarization_basis``). The labels must be a
-        nonempty one-dimensional vector. An xarray DataArray must have exactly
-        the dimension ``polarization``; other dimension names are rejected.
-        ``time_coords`` accepts XRADIO image-factory time formats: numeric MJD
-        (UTC) days, numeric strings, ISO time strings, datetime64 values, Python
-        datetime objects, or Astropy Time, as scalars or one-dimensional sequences.
-        Times must be finite and nonempty; validation preserves the supplied values.
-        Distributed single-field imagers require exactly one image time plane and
-        an explicit ``fft_padding``. Designed kernels, including the default,
-        require padding at least 1.05; CASA's fixed kernel permits 1.0.
-        Continuum imaging also requires ``frequency_coords``,
-        ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
-        ``spectral_reference``
-        sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
-        ``list_blockage_diameters`` are arrays in metres,
-        ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
-        ``primary_beam_ipower`` is the exponent applied to the voltage pattern
-        (default 2, the power beam). These primary-beam keys override the inferred
-        beam prescription.
-    ms_data_group_in_name : str, optional
-        Measurement Set data group registering the imaging weights.
-    image_data_group_in_name : str, optional
-        Key in the image's ``data_groups`` whose ``"sky"`` (and, optionally,
-        ``"mask"``) roles name the input data variables.  Datasets without
-        data groups fall back to the conventional ``"SKY"`` variable.
-    image_data_group_out_name : str, optional
-        Output image data-group name.
-    gridding_kernel_params : dict, optional
-        The gridding convolution kernel the gridder and degridder use:
-        ``type`` (``"prolate_spheroidal_casa"``, Schwab's rational
-        approximation of the ``m = 6``, ``alpha = 1`` function with its
-        analytic correction, the kernel CASA uses; ``"prolate_spheroidal"``,
-        the generalised prolate spheroidal function of Schwab 1984 with its
-        bandwidth and weight exponent chosen for the image region the
-        ``fft_padding`` keeps; ``"exponential_semicircle"``, the modified
-        exponential of a semicircle of Barnett et al. 2019 and Arras et al.
-        2021 shaped for that region; or
-        ``"least_misfit"``, the table that minimises the map error over that
-        region for the lookup used, after Ye et al. 2020), ``support`` (the
-        odd number of grid points the kernel spans along one axis; 7 for the
-        ``prolate_spheroidal_casa`` kernel, any odd number from 3 for the others),
-        ``oversampling`` (samples of the kernel table per uv cell) and
-        ``interpolation`` (how the gridders read the table at a stencil
-        point: ``"nearest"`` takes the nearest sample, so the lookup error,
-        and with it the floor the imaging cycle converges to, falls as 1 over
-        the oversampling; ``"linear"`` interpolates the two neighbouring
-        samples and the error falls as 1 over its square). Missing keys take
-        the defaults ``{"type": "least_misfit", "support": 9,
-        "oversampling": 300, "interpolation": "linear"}``, the kernel RADPS
-        Memo 13a selects for kernel errors of at most 0.1 sigma at a dynamic
-        range of 1e4 (its table for ``fft_padding`` 1.2 ships with the
-        package, other paddings solve it at run time); ``None`` is all
-        defaults. With the type ``"prolate_spheroidal_casa"`` missing keys
-        take CASA's values instead, so that type alone is CASA's kernel and
-        sampling, ``{"type": "prolate_spheroidal_casa", "support": 7,
-        "oversampling": 100, "interpolation": "nearest"}``, with Schwab's
-        analytic correction. A ``prolate_spheroidal``,
-        ``exponential_semicircle`` or ``least_misfit`` kernel whose image
-        plane correction falls below 1e-6 of its centre value at the edge of
-        the image kept (a support too large for the ``fft_padding``, e.g. 17
-        at 1.05) is refused. The kernel of the
-        former ``gridder="prolate_spheroidal"`` is ``"prolate_spheroidal_casa"``,
-        not ``"prolate_spheroidal"``. The gridder ``"direct_fourier_transform"``
-        uses no kernel: ``gridding_kernel_params`` must then be ``None``.
-    processing_function_threads : int, optional
-        Number of threads handed to the per-processing-function (C++ / FFT)
-        kernels. A distributed application resolves ``0`` (auto) once, before
-        its checks, to the CPUs per Dask worker thread of the host with the
-        fewest, at least 1 (1 where these are not known, as under MPI), and
-        warns when a host's worker threads times the count exceed its CPUs
-        (see
-        :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
-        Node tasks and processing functions do not resolve ``0``; those that
-        check the count refuse it. Given a count below 1, a C++ kernel and the
-        PSF fit run one thread, and the Python FFTs pass the count to scipy.fft
-        and pyfftw, whose scipy interfaces refuse ``0`` and read a negative
-        ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
-        numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
-        thread.
-    complex_dtype : numpy.dtype or None, optional
-        Complex dtype of the UV-sampling grids.
-
-    input_checked : bool, optional
-        Skip configuration checks already performed by the calling layer.
-        Runtime checks on newly created data always remain active. For graph nodes
-        using an input_params dictionary, its input_checked entry also carries this
-        flag. Set it only for an unchanged configuration in the same imaging mode.
-    kernels : str, dict or None, optional
-        Implementations of the compute kernels: the DFT prediction (``dft``),
-        the DFT imaging (``dft_image``), the Hogbom and Asp model updates
-        (``hogbom``, ``asp``), the uv <-> lm FFTs (``fft``), the gridder
-        (``grid``) and the imaging-weight gridder (``weights``). It does not
-        choose the gridding convolution kernel (the table that ``grid``
-        convolves with). ``None`` (default) calls the reference kernels, as
-        without this parameter. A string selects implementations: an optional
-        leading ``<impl>`` for every kernel that has it, then ``<kernel>=<impl>``
-        tokens, such as ``"fast"`` or ``"fast,hogbom=gpu"``; kernels not named
-        stay ``"ref"``. ``fast`` and ``gpu`` give the reference's results
-        bit for bit except ``dft=fast``, ``dft=gpu``, ``fft=gpu``,
-        ``dft_image=fast`` and ``dft_image=gpu``, which agree to rounding, and
-        ``grid=fast`` and ``grid=gpu``, which give ``grid=ref1``'s bits on the
-        calls they take; a call they decline (a float32 ``weight`` or a strided
-        ``vis_data``, for example: see :mod:`astroviper._kernels.fast.grid`) runs
-        the reference as given, on ``processing_function_threads`` threads.
-        ``grid=ref1`` is the reference gridder at one thread, whose grids do
-        not change from run to run. A dict holds the string under ``"selection"``
-        with the options ``"gpu_min_size"`` (a dict ``{kernel: size}``: for each
-        kernel, the size, in its unit, below which a ``gpu`` call of it runs on
-        the CPU), ``"gpu_memory_limit"`` (bytes, or a percentage such as
-        ``"50%"``, of the device memory; a ``gpu`` call that does not fit in it or
-        in the free device memory runs on the CPU) and ``"trace"`` (a directory
-        for one JSON line per kernel call); see :mod:`astroviper._kernels`.
-
-    Returns
-    -------
-    return_df : pandas.DataFrame
-        One-row timing dataframe for kernel creation, visibility filtering, and
-        UV-sampling gridding.
-    """
-    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
-        add_uv_sampling_grid_single_field,
-    )
-
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_residual_update,
-        )
-
-        check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
-
-    from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
-        GridderAntiAlias,
-    )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
-    from astroviper.processing_functions.imaging.utils import drop_auto_correlations
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_map,
-    )
-
-    # Validate the shared cube nearest-channel policy before gridding.
-    for ms_xdt in ps_xdt.values():
-        get_frequency_map(img_xds, ms_xdt)
-
-    if complex_dtype is None:
-        complex_dtype = np.complex128
-
-    start = time.time()
-    cgk_1D = make_gridding_kernel(gridding_kernel_params, image_params["fft_padding"])
-    T_gcf = time.time() - start
-
-    T_vis_mask = 0.0
-    T_uv_sampling_grid = 0.0
-
-    for _, ms_xdt in ps_xdt.items():
-        start = time.time()
-        drop_auto_correlations(ms_xdt)
-        T_vis_mask += time.time() - start
-
-        start = time.time()
-        add_uv_sampling_grid_single_field(
-            ms_xdt,
-            cgk_1D,
-            img_xds,
-            ms_data_group_in_name=ms_data_group_in_name,
-            image_data_group_in_name=image_data_group_in_name,
-            image_data_group_out_name=image_data_group_out_name,
-            image_data_group_out_modified=dict(GridderAntiAlias.grid_uv_sampling_roles),
-            overwrite=True,
-            fft_padding=image_params["fft_padding"],
-            processing_function_threads=processing_function_threads,
-            complex_dtype=complex_dtype,
-            frequency_map=get_frequency_map(img_xds, ms_xdt),
-            n_frequency_planes=img_xds.sizes["frequency"],
-            kernels=kernels,
-        )
-        T_uv_sampling_grid += time.time() - start
-
-    return_df = pd.DataFrame(
-        {
-            "T_gcf": [T_gcf],
-            "T_vis_mask": [T_vis_mask],
-            "T_uv_sampling_grid": [T_uv_sampling_grid],
-        }
-    )
-
-    return return_df
 
 
 def _restore_mvc_primary_beam_corrected(
@@ -2184,6 +1345,9 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             continuum_setup_timing,
             prepare_continuum_setup,
         )
+        from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+            grid_point_spread_function_single_field,
+        )
         from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
             make_continuum_primary_beam_single_field,
         )
@@ -2212,7 +1376,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         )
 
         start = time.time()
-        point_spread_function_return_df = make_point_spread_function_mvc_single_field(
+        point_spread_function_return_df = grid_point_spread_function_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -2222,7 +1386,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             gridding_kernel_params=gridding_kernel_params,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
-            input_checked=True,
+            gridder=gridder,
             kernels=kernels,
         )
         T_make_point_spread_function = time.time() - start
@@ -2305,6 +1469,9 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
             residual_visibilities_to_grid,
         )
+        from astroviper.processing_functions.imaging.residual_update.make_undeconvolved_image import (
+            make_undeconvolved_image_single_field,
+        )
         from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
             make_visibility_model_single_field,
         )
@@ -2354,6 +1521,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 image_data_group_in_name=image_data_group_in_name,
                 image_data_group_out_name=image_data_group_in_name,
                 gridding_kernel_params=gridding_kernel_params,
+                gridder=gridder,
                 input_checked=True,
                 kernels=kernels,
             )
@@ -2368,8 +1536,9 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                     "correlated_data": "VISIBILITY_MODEL",
                 },
                 image_data_group_in_name=(image_data_group_in_name),
-                processing_function_threads=(processing_function_threads),
-                fft_padding=image_params["fft_padding"],
+                processing_function_threads=processing_function_threads,
+                fft_padding=image_params.get("fft_padding"),
+                gridder=gridder,
                 kernels=kernels,
             )
             # MVC prepares its channel-dependent UV model locally immediately
@@ -2386,7 +1555,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
 
         start = time.time()
 
-        make_undeconvolved_image_return_df = make_undeconvolved_image_mvc_single_field(
+        make_undeconvolved_image_return_df = make_undeconvolved_image_single_field(
             ps_xdt,
             img_xds,
             image_params,
@@ -2395,7 +1564,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             image_data_group_out_name=image_data_group_out_name,
             processing_function_threads=processing_function_threads,
             complex_dtype=complex_dtype,
-            input_checked=True,
+            gridder=gridder,
             kernels=kernels,
         )
 
@@ -2443,15 +1612,13 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         primary_beam_limit,
         mvc_model_update_approximation,
         gridding_kernel_params,
+        gridder,
         *,
         kernels: str | dict | None = None,
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.prepare_combine`: the channel residual and first-cycle PSF images, the map task's Taylor normal-equation contributions, and in a cached first cycle the observed grid."""
-        from astroviper.processing_functions.imaging.gridders.anti_alias.gridder_anti_alias import (
-            GridderAntiAlias,
-        )
-        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-            make_gridding_kernel,
+        from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+            GRIDDERS,
         )
 
         mvc_observed_grid_xds = None
@@ -2466,41 +1633,19 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             mvc_observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
 
         start = time.time()
-        gridding_kernel = make_gridding_kernel(
-            gridding_kernel_params, image_params["fft_padding"]
-        )
-
-        GridderAntiAlias.uv_to_image(
-            img_xds,
-            image_params=image_params,
-            image_data_group_in_name="residual",
-            image_data_group_out_name="residual",
-            image_data_group_out_modified={
-                "sky": "SKY_RESIDUAL_MVC_CUBE",
-            },
-            overwrite=True,
-            image_data_variables_keep=[],
-            processing_function_threads=processing_function_threads,
-            fft_backend=fft_backend,
-            complex_dtype=(np.complex64 if single_precision_image else np.complex128),
-            gcf_xds=gridding_kernel,
-            kernels=kernels,
-        )
-
-        if "SKY_RESIDUAL_MVC_CUBE" not in img_xds:
-            raise RuntimeError(
-                "The MVC map task did not create its channel residual image cube."
-            )
-
+        images = {"sky": "SKY_RESIDUAL_MVC_CUBE"}
         if is_first_cycle:
-            GridderAntiAlias.uv_to_image(
+            images["point_spread_function"] = "POINT_SPREAD_FUNCTION_MVC_CUBE"
+        gcf_xds = GRIDDERS[gridder].make_gcf_xds(
+            gridding_kernel_params, image_params.get("fft_padding")
+        )
+        for role, name in images.items():
+            GRIDDERS[gridder].uv_to_image(
                 img_xds,
                 image_params=image_params,
                 image_data_group_in_name="residual",
                 image_data_group_out_name="residual",
-                image_data_group_out_modified={
-                    "point_spread_function": "POINT_SPREAD_FUNCTION_MVC_CUBE",
-                },
+                image_data_group_out_modified={role: name},
                 overwrite=True,
                 image_data_variables_keep=[],
                 processing_function_threads=processing_function_threads,
@@ -2508,14 +1653,9 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
                 complex_dtype=(
                     np.complex64 if single_precision_image else np.complex128
                 ),
-                gcf_xds=gridding_kernel,
+                gcf_xds=gcf_xds,
                 kernels=kernels,
             )
-
-            if "POINT_SPREAD_FUNCTION_MVC_CUBE" not in img_xds:
-                raise RuntimeError(
-                    "The first MVC map task did not create its channel PSF image cube."
-                )
 
         residual_group = img_xds.attrs["data_groups"]["residual"]
         primary_beam_name = residual_group.get("primary_beam")
@@ -2533,11 +1673,15 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             )
 
         contributions = make_mvc_taylor_normal_equation_contributions(
-            img_xds["SKY_RESIDUAL_MVC_CUBE"],
-            (img_xds["POINT_SPREAD_FUNCTION_MVC_CUBE"] if is_first_cycle else None),
+            img_xds[residual_group["sky"]],
+            img_xds[residual_group["point_spread_function"]]
+            if is_first_cycle
+            else None,
             primary_beam,
-            img_xds["VISIBILITY_NORMALIZATION"],
-            img_xds["UV_SAMPLING_NORMALIZATION"] if is_first_cycle else None,
+            img_xds[residual_group["visibility_normalization"]],
+            img_xds[residual_group["uv_sampling_normalization"]]
+            if is_first_cycle
+            else None,
             n_taylor_terms=image_params.get("n_taylor_terms", 2),
             reference_frequency=image_params["reference_frequency"],
             primary_beam_limit=primary_beam_limit,

@@ -37,7 +37,9 @@ from astroviper.processing_functions.imaging.utils.imaging_polarization import (
 from astroviper.utils.data_group_tools import create_data_groups_in_and_out
 
 METHODS = (
-    "new_grid",
+    "resolve_gridding_kernel_params",
+    "make_gcf_xds",
+    "grid_layout",
     "grid",
     "grid_uv_sampling",
     "degrid",
@@ -51,6 +53,7 @@ CONSTANTS = (
     "grid_roles",
     "grid_uv_sampling_roles",
     "degrid_role",
+    "degrid_dims",
 )
 
 N_PIXELS = 24
@@ -263,6 +266,7 @@ def test_direct_fourier_transform_constants():
         ("uv_sampling_normalization", "UV_SAMPLING_NORMALIZATION"),
     ]
     assert GridderDirectFourierTransform.degrid_role == "sky"
+    assert GridderDirectFourierTransform.degrid_dims == ("l", "m")
 
 
 @pytest.mark.parametrize("roles", ["grid_roles", "grid_uv_sampling_roles"])
@@ -289,14 +293,28 @@ def test_direct_fourier_transform_implements_every_method_as_a_static_method(met
 
 @pytest.mark.parametrize("uv_sampling", [False, True])
 @CASES
-def test_new_grid_is_the_allocation_of_main(uv_sampling, n_pol, complex_dtype):
+def test_grid_layout_is_the_image(uv_sampling, n_pol, complex_dtype):
     image = _image(CORRELATIONS[n_pol])
-    values, spatial_dims, variable_type = GridderDirectFourierTransform.new_grid(
+    expected = _main_allocation(image, uv_sampling, complex_dtype)
+    assert GridderDirectFourierTransform.grid_layout(
         image, (1, IMAGE_FREQUENCIES.size, n_pol), uv_sampling, None, complex_dtype
+    ) == (
+        expected.shape,
+        expected.dtype,
+        ("l", "m"),
+        "point_spread_function" if uv_sampling else "sky",
     )
-    _assert_same_bits(values, _main_allocation(image, uv_sampling, complex_dtype))
-    assert spatial_dims == ("l", "m")
-    assert variable_type == ("point_spread_function" if uv_sampling else "sky")
+
+
+def test_it_has_no_gridding_kernel():
+    assert GridderDirectFourierTransform.resolve_gridding_kernel_params(None) is None
+    assert GridderDirectFourierTransform.make_gcf_xds(None, None) is None
+    for method, arguments in (
+        ("resolve_gridding_kernel_params", ({},)),
+        ("make_gcf_xds", ({"support": 7}, 1.2)),
+    ):
+        with pytest.raises(ValueError, match="has no gridding kernel"):
+            getattr(GridderDirectFourierTransform, method)(*arguments)
 
 
 @GRID_METHODS
@@ -384,7 +402,7 @@ def test_grid_methods_accumulate_into_one_plane_of_an_image(method, kernel_funct
     _assert_same_bits(normalization, expected_normalization)
 
 
-@pytest.mark.parametrize("method", ["new_grid", "grid"])
+@pytest.mark.parametrize("method", ["grid_layout", "grid"])
 def test_an_image_of_other_polarizations_is_refused_as_on_main(method):
     image = _image(CORRELATIONS[4])
     ms_xds = _measurement_set(2, 0)
@@ -393,8 +411,8 @@ def test_an_image_of_other_polarizations_is_refused_as_on_main(method):
         "polarizations for 2 visibility polarizations."
     )
     with pytest.raises(ValueError, match=message):
-        if method == "new_grid":
-            GridderDirectFourierTransform.new_grid(
+        if method == "grid_layout":
+            GridderDirectFourierTransform.grid_layout(
                 image, (1, IMAGE_FREQUENCIES.size, 2), False, None, np.complex128
             )
         else:
@@ -557,17 +575,34 @@ def test_image_to_uv_registers_another_output_group_as_main(plane_dim):
 
 @pytest.mark.parametrize(
     "plane_dim, new_polarization_basis",
-    [("channel", None), ("frequency", "linear"), ("taylor_term", "circular")],
+    [("channel", None), ("channel", "linear"), ("taylor_term", "circular")],
 )
-def test_image_to_uv_refuses_another_plane_dimension_and_a_polarization_basis(
+def test_image_to_uv_refuses_another_plane_dimension_and_a_basis_of_taylor_terms(
     plane_dim, new_polarization_basis
 ):
     image = _model_image()
     original = copy.deepcopy(image)
     with pytest.raises(
         ValueError,
-        match="plane_dim must be 'frequency' or 'taylor_term', and "
-        "new_polarization_basis None: the direct Fourier transform degrids",
+        match="plane_dim must be 'frequency', or 'taylor_term' without "
+        "new_polarization_basis",
     ):
         _image_to_uv(image, "model_out", plane_dim, new_polarization_basis)
     xr.testing.assert_identical(image, original)
+
+
+def test_image_to_uv_combines_the_stokes_planes_into_the_correlations():
+    image = _model_image()
+    stokes = image["SKY_MODEL"].values
+    original = stokes.copy()
+    assert _image_to_uv(image, "model_out", "frequency", "linear") is None
+    correlations = image["SKY_MODEL"].values
+    np.testing.assert_array_equal(
+        correlations[:, :, 0], stokes[:, :, 0] + stokes[:, :, 1]
+    )
+    np.testing.assert_array_equal(
+        correlations[:, :, 1], stokes[:, :, 0] - stokes[:, :, 1]
+    )
+    np.testing.assert_array_equal(stokes, original)
+    assert list(image.polarization.values) == ["I", "Q"]
+    assert image.attrs["data_groups"]["model_out"]["sky"] == "SKY_MODEL"

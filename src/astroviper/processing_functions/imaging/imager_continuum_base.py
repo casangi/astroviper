@@ -1008,13 +1008,6 @@ def residual_update_continuum_single_field(
     timing["T_residual_update"] = time.time() - start
     accumulate_timing(timing, residual_return_df)
 
-    # MVC channels are exclusively owned by this map task. Normalize and
-    # inverse-transform them here so the distributed reducer carries cropped
-    # image cubes rather than padded UV grids. The normalization arrays remain
-    # in the dataset because the global Taylor conversion reuses them as
-    # spectral weights.
-    timing["T_local_ifft"] = 0.0
-
     timing["T_local_ifft"] = IMAGERS[imager].prepare_combine(
         img_xds,
         image_params,
@@ -1027,6 +1020,7 @@ def residual_update_continuum_single_field(
         primary_beam_limit=primary_beam_limit,
         mvc_model_update_approximation=mvc_model_update_approximation,
         gridding_kernel_params=gridding_kernel_params,
+        gridder=gridder,
         kernels=kernels,
     )
 
@@ -2656,6 +2650,7 @@ class ImagerContinuum(Imager):
         primary_beam_limit,
         mvc_model_update_approximation,
         gridding_kernel_params,
+        gridder,
         *,
         kernels: str | dict | None = None,
     ):
@@ -2666,7 +2661,7 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, mvc_model_update_approximation, gridding_kernel_params
+        img_xds, image_params, primary_beam_xds, single_precision_image, processing_function_threads, fft_backend, visibility_memory_mode, is_first_cycle, primary_beam_limit, mvc_model_update_approximation, gridding_kernel_params, gridder
             As for
             :func:`~astroviper.processing_functions.imaging.imager_continuum_base.residual_update_continuum_single_field`.
             ``img_xds`` is changed in place: the products the reduction

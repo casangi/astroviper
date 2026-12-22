@@ -40,10 +40,27 @@ class GridderDirectFourierTransform(Gridder):
         }
     )
     degrid_role = "sky"
+    degrid_dims = ("l", "m")
 
     @staticmethod
-    def new_grid(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
-        """:meth:`Gridder.new_grid`: zeros of the image size, typed ``"sky"`` or ``"point_spread_function"``.
+    def resolve_gridding_kernel_params(gridding_kernel_params):
+        """:meth:`Gridder.resolve_gridding_kernel_params`: ``None``, and it refuses a recipe."""
+        if gridding_kernel_params is not None:
+            raise ValueError(
+                f"gridder={GridderDirectFourierTransform.name!r} has no gridding "
+                "kernel: gridding_kernel_params must be None."
+            )
+
+    @staticmethod
+    def make_gcf_xds(gridding_kernel_params, fft_padding):
+        """:meth:`Gridder.make_gcf_xds`: ``None``, and it refuses a recipe."""
+        GridderDirectFourierTransform.resolve_gridding_kernel_params(
+            gridding_kernel_params
+        )
+
+    @staticmethod
+    def grid_layout(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
+        """:meth:`Gridder.grid_layout`: the image size, typed ``"sky"`` or ``"point_spread_function"``.
 
         The sky is ``complex_dtype`` in a four-correlation basis; otherwise the
         array is float32 for ``complex64`` and float64 for ``complex128``. A
@@ -69,10 +86,8 @@ class GridderDirectFourierTransform(Gridder):
             else float_dtype
         )
         return (
-            np.zeros(
-                (*leading_shape, img_xds.sizes["l"], img_xds.sizes["m"]),
-                dtype=image_dtype,
-            ),
+            (*leading_shape, img_xds.sizes["l"], img_xds.sizes["m"]),
+            np.dtype(image_dtype),
             ("l", "m"),
             "point_spread_function" if uv_sampling else "sky",
         )
@@ -345,42 +360,39 @@ class GridderDirectFourierTransform(Gridder):
     ):
         """:meth:`Gridder.image_to_uv` without a transform: :meth:`degrid` reads the images.
 
-        An output data group of another name than the input group is
-        registered with the images of the roles of ``data_variables_to_process``.
-        It makes no arrays, so it accepts and does not use ``image_params``,
-        ``gcf_xds``, ``image_data_group_out_modified``, ``overwrite``,
-        ``image_data_variables_keep`` (the images stay in ``img_xds``),
-        ``processing_function_threads``, ``fft_backend``, ``complex_dtype``
-        and ``kernels``.
-
-        Raises
-        ------
-        ValueError
-            If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``, or
-            ``new_polarization_basis`` is not ``None``.
+        With a ``new_polarization_basis`` the images of the roles of
+        ``data_variables_to_process`` are replaced in ``img_xds`` by new images
+        in that basis. An output data group of another name than the input
+        group is registered with these images. The settings of the FFT and of
+        the uv grids are not used.
         """
-        if (
-            plane_dim not in ("frequency", "taylor_term")
-            or new_polarization_basis is not None
+        if plane_dim not in ("frequency", "taylor_term") or (
+            plane_dim == "taylor_term" and new_polarization_basis is not None
         ):
             raise ValueError(
-                "plane_dim must be 'frequency' or 'taylor_term', and "
-                "new_polarization_basis None: the direct Fourier transform "
-                "degrids from the images, so the caller converts them "
-                "(transform_polarization_basis); received "
-                f"plane_dim={plane_dim!r} and "
+                "plane_dim must be 'frequency', or 'taylor_term' without "
+                f"new_polarization_basis; received plane_dim={plane_dim!r} and "
                 f"new_polarization_basis={new_polarization_basis!r}."
             )
+        data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
+        roles = data_variables_to_process or ["sky"]
+        if new_polarization_basis is not None:
+            from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+                transform_polarization_basis,
+            )
+
+            for role in roles:
+                name = data_group_in[role]
+                converted = transform_polarization_basis(
+                    img_xds[[name]], new_polarization_basis, overwrite=False
+                )[name]
+                img_xds[name] = (converted.dims, converted.values, converted.attrs)
         if image_data_group_out_name != image_data_group_in_name:
             from astroviper.utils.data_group_tools import modify_data_groups_xds
 
-            data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
             modify_data_groups_xds(
                 img_xds,
                 image_data_group_out_name,
-                {
-                    role: data_group_in[role]
-                    for role in (data_variables_to_process or ["sky"])
-                },
+                {role: data_group_in[role] for role in roles},
                 description="Model images for the direct Fourier transform.",
             )

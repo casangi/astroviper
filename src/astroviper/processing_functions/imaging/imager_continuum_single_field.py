@@ -241,9 +241,6 @@ def prepare_model_uv_continuum_single_field(
     from astroviper.processing_functions.imaging.gridders.gridder_registry import (
         GRIDDERS,
     )
-    from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-        make_gridding_kernel,
-    )
 
     if not isinstance(model_xds, xr.Dataset):
         raise TypeError(
@@ -321,10 +318,8 @@ def prepare_model_uv_continuum_single_field(
         fft_backend=fft_backend,
         data_variables_to_process=None,
         complex_dtype=complex_dtype,
-        gcf_xds=(
-            make_gridding_kernel(gridding_kernel_params, image_params["fft_padding"])
-            if "anti_alias" in GRIDDERS[gridder].gcf_terms
-            else None
+        gcf_xds=GRIDDERS[gridder].make_gcf_xds(
+            gridding_kernel_params, image_params.get("fft_padding")
         ),
         new_polarization_basis=None,
         kernels=kernels,
@@ -369,11 +364,8 @@ def prepare_model_uv_continuum_single_field(
     model_visibility.attrs.update(
         {
             "description": (
-                "Global Fourier-domain continuum Taylor model used for "
-                "distributed degridding."
-                if GRIDDERS[gridder].degrid_role == "visibility"
-                else "Global continuum Taylor model in the correlation basis, "
-                "predicted by the direct Fourier transform."
+                "Global continuum Taylor model in the correlation basis, as the "
+                f"gridder {gridder!r} degrids it."
             ),
             "n_taylor_terms": n_taylor_terms,
             "instrument_polarization_basis": (instrument_polarization_basis),
@@ -1091,6 +1083,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         primary_beam_limit,
         mvc_model_update_approximation,
         gridding_kernel_params,
+        gridder,
         *,
         kernels: str | dict | None = None,
     ):
@@ -1207,19 +1200,12 @@ class ImagerContinuumSingleField(ImagerContinuum):
         from astroviper.processing_functions.imaging.gridders.gridder_registry import (
             GRIDDERS,
         )
-        from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
-            make_gridding_kernel,
-        )
         from astroviper.processing_functions.imaging.imager_continuum_base import (
             check_continuum_taylor_layout,
         )
 
-        gridding_kernel = (
-            make_gridding_kernel(
-                config["gridding_kernel_params"], image_params["fft_padding"]
-            )
-            if "anti_alias" in GRIDDERS[gridder].gcf_terms
-            else None
+        gcf_xds = GRIDDERS[gridder].make_gcf_xds(
+            config["gridding_kernel_params"], image_params.get("fft_padding")
         )
         GRIDDERS[gridder].uv_to_image(
             img_xds,
@@ -1234,7 +1220,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
             processing_function_threads=config["processing_function_threads"],
             fft_backend=config["fft_backend"],
             complex_dtype=config["complex_dtype"],
-            gcf_xds=gridding_kernel,
+            gcf_xds=gcf_xds,
             kernels=config["kernels"],
         )
 
@@ -1280,7 +1266,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 processing_function_threads=config["processing_function_threads"],
                 fft_backend=config["fft_backend"],
                 complex_dtype=config["complex_dtype"],
-                gcf_xds=gridding_kernel,
+                gcf_xds=gcf_xds,
                 kernels=config["kernels"],
             )
 

@@ -32,7 +32,7 @@ def _inputs(frequencies):
             "l": np.arange(8) * 1e-5,
             "m": np.arange(8) * 1e-5,
         },
-        attrs={"type": "image_dataset"},
+        attrs={"type": "image_dataset", "data_groups": {}},
     )
     return ps, image
 
@@ -87,9 +87,9 @@ def test_weighting_uses_nearest_frequency_map():
     np.testing.assert_array_equal(grid.call_args.kwargs["frequency_map"], [2, 0])
 
 
-def test_mvc_psf_accepts_shifted_frequency_with_cube_gridder():
-    from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-        make_point_spread_function_mvc_single_field,
+def test_channel_psf_grid_accepts_shifted_frequency():
+    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+        grid_point_spread_function_single_field,
     )
 
     ps, image = _inputs([1.21e9, 1.0e9])
@@ -101,7 +101,18 @@ def test_mvc_psf_accepts_shifted_frequency_with_cube_gridder():
             + "imaging_setup.make_point_spread_function.add_uv_sampling_grid_single_field"
         ) as grid,
     ):
-        make_point_spread_function_mvc_single_field(ps, image, {"fft_padding": 1.2})
+        grid_point_spread_function_single_field(
+            ps,
+            image,
+            {"fft_padding": 1.2},
+            ms_data_group_in_name="corrected",
+            image_data_group_in_name="residual",
+            image_data_group_out_name="residual",
+            gridding_kernel_params=None,
+            processing_function_threads=1,
+            complex_dtype=np.complex128,
+            gridder="anti_alias",
+        )
     grid.assert_called_once()
     np.testing.assert_array_equal(grid.call_args.kwargs["frequency_map"], [2, 0])
     assert grid.call_args.kwargs["n_frequency_planes"] == 3

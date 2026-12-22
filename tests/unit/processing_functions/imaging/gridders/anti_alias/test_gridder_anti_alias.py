@@ -29,6 +29,7 @@ from astroviper.processing_functions.imaging.gridders.gridder_base import Gridde
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     anti_alias_kernel_arguments,
     make_gridding_kernel,
+    resolve_gridding_kernel_params,
 )
 from astroviper.processing_functions.imaging.normalization.normalize_image import (
     fft_norm_continuum_img_xds,
@@ -41,7 +42,9 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
 )
 
 METHODS = (
-    "new_grid",
+    "resolve_gridding_kernel_params",
+    "make_gcf_xds",
+    "grid_layout",
     "grid",
     "grid_uv_sampling",
     "degrid",
@@ -55,6 +58,7 @@ CONSTANTS = (
     "grid_roles",
     "grid_uv_sampling_roles",
     "degrid_role",
+    "degrid_dims",
 )
 
 N_PIXELS = 24
@@ -265,6 +269,7 @@ def test_anti_alias_gridder_constants():
         ("uv_sampling_normalization", "UV_SAMPLING_NORMALIZATION"),
     ]
     assert GridderAntiAlias.degrid_role == "visibility"
+    assert GridderAntiAlias.degrid_dims == ("u", "v")
 
 
 @pytest.mark.parametrize("roles", ["grid_roles", "grid_uv_sampling_roles"])
@@ -291,18 +296,29 @@ def test_anti_alias_gridder_implements_every_method_as_a_static_method(method):
 
 @pytest.mark.parametrize("uv_sampling", [False, True])
 @pytest.mark.parametrize("complex_dtype", [np.complex64, np.complex128])
-def test_new_grid_is_the_allocation_of_main(uv_sampling, complex_dtype):
+def test_grid_layout_is_the_padded_uv_grid(uv_sampling, complex_dtype):
     image = _image(CORRELATIONS[4])
-    values, spatial_dims, variable_type = GridderAntiAlias.new_grid(
-        image, (1, IMAGE_FREQUENCIES.size, 4), uv_sampling, FFT_PADDING, complex_dtype
-    )
     n_uv = padded_grid_size([image.sizes["l"], image.sizes["m"]], FFT_PADDING)
-    expected = np.zeros(
-        (1, IMAGE_FREQUENCIES.size, 4, n_uv[0], n_uv[1]), dtype=complex_dtype
+    assert GridderAntiAlias.grid_layout(
+        image, (1, IMAGE_FREQUENCIES.size, 4), uv_sampling, FFT_PADDING, complex_dtype
+    ) == (
+        (1, IMAGE_FREQUENCIES.size, 4, n_uv[0], n_uv[1]),
+        complex_dtype,
+        ("u", "v"),
+        None,
     )
-    _assert_same_bits(values, expected)
-    assert spatial_dims == ("u", "v")
-    assert variable_type is None
+
+
+@pytest.mark.parametrize("kernel_name", list(KERNELS))
+def test_the_kernel_methods_are_the_kernel_module(kernel_name):
+    params = KERNELS[kernel_name]
+    assert GridderAntiAlias.resolve_gridding_kernel_params(
+        params
+    ) == resolve_gridding_kernel_params(params)
+    xr.testing.assert_identical(
+        GridderAntiAlias.make_gcf_xds(params, FFT_PADDING),
+        make_gridding_kernel(params, FFT_PADDING),
+    )
 
 
 @GRID_METHODS
@@ -314,9 +330,10 @@ def test_grid_methods_are_the_kernel_calls_of_main(
     gcf_xds = make_gridding_kernel(KERNELS[kernel_name], FFT_PADDING)
     image = _image(CORRELATIONS[n_pol])
     leading_shape = (1, IMAGE_FREQUENCIES.size, n_pol)
-    grid, _, _ = GridderAntiAlias.new_grid(
+    shape, dtype, _, _ = GridderAntiAlias.grid_layout(
         image, leading_shape, method == "grid_uv_sampling", FFT_PADDING, complex_dtype
     )
+    grid = np.zeros(shape, dtype=dtype)
     normalization = np.zeros(leading_shape)
     expected_grid = grid.copy()
     expected_normalization = normalization.copy()
@@ -365,9 +382,10 @@ def test_grid_methods_accumulate_into_one_plane_of_a_grid(method, kernel_functio
         ms_xds.WEIGHT_IMAGING.values * x[None, None, :, None]
     )
     frequency_map = np.zeros(MS_FREQUENCIES.size, dtype=np.int64)
-    grid, _, _ = GridderAntiAlias.new_grid(
+    shape, dtype, _, _ = GridderAntiAlias.grid_layout(
         image, (1, 3, 2), method == "grid_uv_sampling", FFT_PADDING, np.complex128
     )
+    grid = np.zeros(shape, dtype=dtype)
     normalization = np.zeros((1, 1, 2))
     expected_grid = grid.copy()
     expected_normalization = normalization.copy()

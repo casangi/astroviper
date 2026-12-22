@@ -15,7 +15,9 @@ from astroviper.processing_functions.imaging.gridders.gridder_registry import GR
 from astroviper.utils.interface import Interface
 
 METHODS = (
-    "new_grid",
+    "resolve_gridding_kernel_params",
+    "make_gcf_xds",
+    "grid_layout",
     "grid",
     "grid_uv_sampling",
     "degrid",
@@ -47,5 +49,6 @@ def test_every_registered_gridder_is_an_interface_class_of_its_name(name):
         assert len(roles) == 2
         assert normalization_role in roles
     assert gridder.degrid_role is not None
+    assert len(gridder.degrid_dims) == 2
     for method in METHODS:
         assert isinstance(gridder.__dict__[method], staticmethod)

@@ -7,7 +7,9 @@ import pytest
 from astroviper.processing_functions.imaging.gridders.gridder_base import Gridder
 
 METHODS = (
-    "new_grid",
+    "resolve_gridding_kernel_params",
+    "make_gcf_xds",
+    "grid_layout",
     "grid",
     "grid_uv_sampling",
     "degrid",
@@ -21,6 +23,7 @@ CONSTANTS = (
     "grid_roles",
     "grid_uv_sampling_roles",
     "degrid_role",
+    "degrid_dims",
 )
 
 
@@ -54,6 +57,7 @@ def test_gridder_declares_no_gridder():
     assert Gridder.normalization is None
     assert Gridder.gcf_terms == ()
     assert Gridder.degrid_role is None
+    assert Gridder.degrid_dims == ()
 
 
 @pytest.mark.parametrize("method", METHODS)
