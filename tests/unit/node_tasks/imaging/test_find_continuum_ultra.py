@@ -776,14 +776,25 @@ def test_selection_moments_and_noise_equal_the_cube_reductions(
 @pytest.fixture(scope="module")
 def unsharded_store(cube):
     """The cube in an unsharded store whose chunks hold 12 channels of one
-    Stokes and 16 x 16 px, as stores converted from CASA images hold."""
+    Stokes and 16 x 16 px, as stores converted from CASA images hold.
+
+    The arrays it rewrites are not copied: their shard files are sparse (fixed
+    slots), and a plain copy would write out every hole, gigabytes for this
+    small cube."""
     store = str(cube["directory"] / "unsharded.img.zarr")
-    shutil.copytree(cube["store"], store)
+    shutil.copytree(
+        cube["store"],
+        store,
+        ignore=lambda directory, names: (
+            set(VARIABLES.values()) & set(names)
+            if os.path.samefile(directory, cube["store"])
+            else set()
+        ),
+    )
     for name in VARIABLES.values():
-        stored = zarr.open_array(os.path.join(store, name), mode="r")
+        stored = zarr.open_array(os.path.join(cube["store"], name), mode="r")
         values, attributes = stored[...], dict(stored.attrs)
         dimension_names = stored.metadata.dimension_names
-        shutil.rmtree(os.path.join(store, name))
         array = zarr.create_array(
             os.path.join(store, name),
             shape=values.shape,
