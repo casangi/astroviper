@@ -330,7 +330,7 @@ CHAIN = {
         "add_uv_sampling_grid_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imaging_setup/make_point_spread_function.py",
+        f"{IM}/imager_continuum_mvc_single_field.py",
         "make_point_spread_function_mvc_single_field",
     ): KEYWORD,
     (

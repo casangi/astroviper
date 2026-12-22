@@ -57,13 +57,14 @@ def test_cycle_count_legacy_policy_is_explicit():
 
 @pytest.mark.parametrize("mode", ["mfs", "mvc"])
 def test_direct_psf_builder_rejects_config_before_accessing_data(mode):
-    module = importlib.import_module(
-        "astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function"
-    )
     builder = (
-        module.make_point_spread_function_continuum_single_field
+        importlib.import_module(
+            "astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function"
+        ).make_point_spread_function_continuum_single_field
         if mode == "mfs"
-        else module.make_point_spread_function_mvc_single_field
+        else importlib.import_module(
+            "astroviper.processing_functions.imaging.imager_continuum_mvc_single_field"
+        ).make_point_spread_function_mvc_single_field
     )
     with pytest.raises(ValueError, match="n_taylor_terms"):
         builder(None, None, {"n_taylor_terms": 0})

@@ -773,7 +773,7 @@ def _mfs_imaging_setup(stages):
     psf = (xr.Dataset(), pd.DataFrame({"T_psf": [0.0]}))
     beam = xr.Dataset()
     stages.replace(PSF, "make_point_spread_function_continuum_single_field", psf)
-    stages.replace(SETUP, "mfs_channel_imaging_weight_sums", _Token("weight sums"))
+    stages.replace(MFS, "mfs_channel_imaging_weight_sums", _Token("weight sums"))
     stages.replace(SETUP, "convert_primary_beam_to_reference_frequency", beam)
     overrides = {"make_primary_beam_taylor": True, "image_params": image_params}
     return Case(_continuum_setup_check(beam, psf[1]), overrides, {})
@@ -956,7 +956,7 @@ def _mvc_imaging_setup(stages):
             }
         },
     )
-    stages.replace(PSF, "make_point_spread_function_mvc_single_field", psf)
+    stages.replace(MVC, "make_point_spread_function_mvc_single_field", psf)
     stages.replace(
         CONTINUUM_PRIMARY_BEAM,
         "make_continuum_primary_beam_single_field",

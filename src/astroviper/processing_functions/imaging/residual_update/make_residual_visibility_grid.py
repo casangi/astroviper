@@ -132,36 +132,3 @@ def form_residual_grid_from_cache(
     )
     residual_xds.attrs["visibility_grid_source"] = "cached_observed_minus_model"
     return residual_xds
-
-
-def form_mfs_residual_grid_from_cache(
-    observed_grid_xds,
-    model_grid_xds,
-    image_data_group_in_observed="residual",
-    image_data_group_in_model="residual",
-):
-    """Form an MFS Taylor residual grid using the generic cache operation.
-
-    Parameters
-    ----------
-    observed_grid_xds : xarray.Dataset
-        Cached observed-data Taylor UV grid.
-    model_grid_xds : xarray.Dataset
-        Predicted-model Taylor UV grid for the current cycle.
-    image_data_group_in_observed : str, optional
-        Observed-grid data group registering the visibility arrays.
-    image_data_group_in_model : str, optional
-        Model-grid data group registering the visibility arrays.
-
-    Returns
-    -------
-    xarray.Dataset
-        Residual Taylor UV grid formed as observed minus model.
-    """
-    return form_residual_grid_from_cache(
-        observed_grid_xds,
-        model_grid_xds,
-        image_data_group_in_observed=image_data_group_in_observed,
-        image_data_group_in_model=image_data_group_in_model,
-        grid_kind="MFS",
-    )

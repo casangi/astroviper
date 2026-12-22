@@ -33,6 +33,8 @@ from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field i
 )
 from astroviper.processing_functions.imaging.imager_continuum_single_field import (
     fit_mfs_primary_beam_taylor,
+    form_mfs_residual_grid_from_cache,
+    mfs_channel_imaging_weight_sums,
     prepare_model_uv_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imager_registry import imager_name
@@ -44,13 +46,11 @@ from astroviper.processing_functions.imaging.imaging_conclude.restore import (
 )
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     convert_primary_beam_to_reference_frequency,
-    mfs_channel_imaging_weight_sums,
 )
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
-    form_mfs_residual_grid_from_cache,
     form_residual_grid_from_cache,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_grid import (

@@ -88,7 +88,7 @@ def test_weighting_uses_nearest_frequency_map():
 
 
 def test_mvc_psf_accepts_shifted_frequency_with_cube_gridder():
-    from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
+    from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
         make_point_spread_function_mvc_single_field,
     )
 
