@@ -130,9 +130,11 @@ class TestGridImagingWeightsFrequencyMap(unittest.TestCase):
         briggs_factors = np.ones((2, 2, 1))
 
         for bad_map, message in (
-            ([0], "one grid-plane index"),
-            ([0, 2], "outside the imaging-weight grid"),
-            ([-1, 0], "outside the imaging-weight grid"),
+            ([0], "each of the 2 visibility channels"),
+            ([0, 2], "each of the 2 visibility channels"),
+            ([-1, 0], "each of the 2 visibility channels"),
+            ([0.5, 0.0], "integer dtype"),
+            ([True, False], "integer dtype"),
         ):
             with self.subTest(frequency_map=bad_map):
                 with self.assertRaisesRegex(ValueError, message):
@@ -158,6 +160,48 @@ class TestGridImagingWeightsFrequencyMap(unittest.TestCase):
                         frequency_map=np.array(bad_map),
                     )
         np.testing.assert_array_equal(grid, 0.0)
+        with self.assertRaisesRegex(ValueError, "each of the 3 visibility channels"):
+            grid_imaging_weights(
+                grid, sum_weight, *_visibilities(n_chan=3), N_UV, DELTA_LM
+            )
+
+    def test_integer_maps_of_other_types_give_the_same_bits(self):
+        uvw, data_weight, freq_chan = _visibilities(n_chan=3)
+        briggs_factors = np.ones((2, 2, 1))
+        results = []
+        for frequency_map in (
+            np.array([1, 0, 1], dtype=np.int64),
+            np.array([1, 0, 1], dtype=np.int32),
+            np.array([1, 0, 1], dtype=np.uint64),
+            [1, 0, 1],
+            np.array([1, 9, 0, 9, 1, 9], dtype=np.int64)[::2],
+        ):
+            grid = np.zeros((2, 1, *N_UV))
+            sum_weight = np.zeros((2, 1))
+            grid_imaging_weights(
+                grid,
+                sum_weight,
+                uvw,
+                data_weight,
+                freq_chan,
+                N_UV,
+                DELTA_LM,
+                frequency_map=frequency_map,
+            )
+            imaging_weight = degrid_imaging_weights(
+                grid,
+                uvw,
+                data_weight,
+                briggs_factors,
+                freq_chan,
+                N_UV,
+                DELTA_LM,
+                frequency_map=frequency_map,
+            )
+            results.append((grid, sum_weight, imaging_weight))
+        for result in results[1:]:
+            for array, expected in zip(result, results[0], strict=True):
+                np.testing.assert_array_equal(array, expected)
 
 
 if __name__ == "__main__":

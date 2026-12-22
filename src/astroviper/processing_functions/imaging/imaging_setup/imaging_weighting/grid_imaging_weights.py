@@ -2,28 +2,20 @@ import numpy as np
 
 
 def _resolve_frequency_map(frequency_map, n_vis_chan, grid):
-    """Return a validated ``int64`` channel map for the weight kernels.
+    """Return the checked ``int64`` channel map for the weight kernels.
 
-    ``None`` yields the identity map. Every entry must name a plane of
-    ``grid`` (first axis) and there must be one entry per visibility channel,
-    because the C++ kernels index the grid with these values unchecked.
+    ``None`` yields the identity map. The map, the identity too, must pass
+    :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.checked_frequency_map`
+    for the planes of ``grid`` (first axis), because the C++ kernels index the
+    grid with these values unchecked.
     """
+    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+        checked_frequency_map,
+    )
+
     if frequency_map is None:
-        chan_map = np.arange(n_vis_chan, dtype=np.int64)
-    else:
-        chan_map = np.ascontiguousarray(frequency_map, dtype=np.int64)
-    if chan_map.shape != (n_vis_chan,):
-        raise ValueError(
-            "frequency_map must contain one grid-plane index per visibility "
-            f"channel; received shape {chan_map.shape} for {n_vis_chan} channels."
-        )
-    n_chan_grid = grid.shape[0]
-    if chan_map.size and (chan_map.min() < 0 or chan_map.max() >= n_chan_grid):
-        raise ValueError(
-            "frequency_map contains an index outside the imaging-weight grid "
-            f"({n_chan_grid} channel planes)."
-        )
-    return chan_map
+        frequency_map = np.arange(n_vis_chan, dtype=np.int64)
+    return checked_frequency_map(frequency_map, n_vis_chan, grid.shape[0])
 
 
 def grid_imaging_weights(
@@ -86,14 +78,15 @@ def grid_imaging_weights(
         one per 2**15 samples, with the reference's bits at every count.
         With ``"weights=gpu"`` the count changes neither the GPU's work nor
         its bits; it keeps its meaning for the calls that run on the CPU.
-    frequency_map : np.ndarray (int64), shape (n_vis_chan,), optional
+    frequency_map : array-like of int, shape (n_vis_chan,), optional
         Grid plane (image channel) each visibility channel accumulates into.
         ``None`` (default) uses the identity map, i.e. the grid has one plane
         per visibility channel. Pass the map returned by
         :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`
         when the visibility channels are a subset of, or offset from, the
         image frequency axis. An all-zero map accumulates all visibility
-        channels into one continuum plane.
+        channels into one continuum plane. A map without an integer dtype,
+        or with a plane outside ``grid``, raises ``ValueError``.
     truncate_uv_cells : bool, default ``False``
         If True, use CASA continuum integer truncation after shifting UV
         coordinates into the grid domain. If False, use nearest-cell assignment.
@@ -187,11 +180,13 @@ def degrid_imaging_weights(
         Image pixel scale (Δl, Δm) in radians.
     processing_function_threads : int, default ``1``
         As for :func:`grid_imaging_weights`.
-    frequency_map : np.ndarray (int64), shape (n_vis_chan,), optional
+    frequency_map : array-like of int, shape (n_vis_chan,), optional
         Grid plane (image channel) each visibility channel samples for both the
         density grid and Briggs factors; must be the same map used to grid the
         weights. ``None`` (default) uses the identity map. An all-zero map lets
-        every visibility channel sample one collapsed continuum plane.
+        every visibility channel sample one collapsed continuum plane. A map
+        without an integer dtype, or with a plane outside
+        ``grid_imaging_weight``, raises ``ValueError``.
     truncate_uv_cells : bool, default ``False``
         If True, sample the CASA continuum truncated UV cell. If False, sample
         the nearest UV cell used by cube and continuum weighting.
