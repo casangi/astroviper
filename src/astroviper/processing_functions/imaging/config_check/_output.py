@@ -3,6 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check._common import (
+    configured_continuum_mode,
     require_mapping,
 )
 
@@ -81,7 +82,7 @@ def check_kept_variables(
             and grids
             and (
                 mode.imaging_kind == "cube"
-                or config.get("continuum_mode", "mfs") == "mvc"
+                or configured_continuum_mode(config, mode=mode) == "mvc"
             )
         ):
             raise ValueError(

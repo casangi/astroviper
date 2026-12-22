@@ -715,6 +715,18 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "independent of this scope."
     ),
     "continuum_mode": _CONTINUUM_MODE_DOC,
+    "imager": (
+        "Registry name of the continuum imager (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
+        'whose methods run the stages: ``"continuum_single_field"`` (MFS, the\n'
+        'default) or ``"continuum_mvc_single_field"`` (MVC). The application\n'
+        "resolves it once from its ``continuum_mode``."
+    ),
+    "imaging_cycle.imager": (
+        "Registry name of the imager (a key of\n"
+        ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
+        'whose methods run the stages: ``"cube_single_field"``.'
+    ),
     "prepare_continuum_setup.continuum_mode": (
         "The ``continuum_mode`` of the imager, which the metadata records."
     ),

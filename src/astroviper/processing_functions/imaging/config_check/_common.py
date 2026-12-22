@@ -238,6 +238,47 @@ def check_continuum_mode(value):
         raise ValueError("continuum_mode must be 'mfs' or 'mvc'.")
 
 
+def configured_continuum_mode(config, *, mode):
+    """The continuum mode of a configuration.
+
+    The application takes the user's ``continuum_mode``; its graph nodes and
+    the map task's step take the registry name of the imager it resolved
+    (``imager``), whose ``continuum_mode`` is the mode.
+
+    Parameters
+    ----------
+    config : mapping
+        A configuration with ``continuum_mode``, or with ``imager``, the
+        registry name of an imager, or with neither.
+    mode : ImagingMode
+        Spectral imaging kind and supported field layout.
+
+    Returns
+    -------
+    str
+        ``config["continuum_mode"]`` when given; for a continuum mode, else
+        the ``continuum_mode`` of the imager that ``config["imager"]`` names;
+        else ``"mfs"``, the default of the continuum entries.
+
+    Raises
+    ------
+    ValueError
+        If, for a continuum mode, ``config["imager"]`` names no imager of the
+        mode.
+    """
+    if "continuum_mode" in config or mode.imaging_kind != "continuum":
+        return config.get("continuum_mode", "mfs")
+    if "imager" in config:
+        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+            check_imager,
+        )
+        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+        check_imager(config["imager"], mode=mode)
+        return IMAGERS[config["imager"]].continuum_mode
+    return "mfs"
+
+
 def check_fft_backend(backend):
     """Require a supported and locally importable FFT implementation.
 

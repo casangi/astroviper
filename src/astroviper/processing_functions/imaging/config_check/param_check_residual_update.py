@@ -3,6 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check._common import (
+    configured_continuum_mode,
     imaging_weighting_scope,
     require_boolean,
     require_finite_real,
@@ -176,7 +177,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- Continuum construction ---
     # Continuum residuals can be formed by either the MFS or MVC path; MVC
     # takes the gridders of MVC_GRIDDERS only.
-    continuum_mode = config.get("continuum_mode", "mfs")
+    continuum_mode = configured_continuum_mode(config, mode=mode)
     if mode.imaging_kind == "continuum":
         from astroviper.processing_functions.imaging.config_check._common import (
             check_continuum_mode,
@@ -543,7 +544,7 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     # --- Channel assignment ---
     # Use the production nearest-channel rule, preserving averaging/shifted axes.
     image = config.get("image_params", {})
-    continuum_mode = config.get("continuum_mode", "mfs")
+    continuum_mode = configured_continuum_mode(config, mode=mode)
     if "frequency_coords" in image and (
         mode.imaging_kind == "cube" or continuum_mode == "mvc"
     ):

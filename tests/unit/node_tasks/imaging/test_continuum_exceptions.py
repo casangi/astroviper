@@ -19,7 +19,7 @@ from astroviper.utils.clean_mask import install_clean_mask
     "fault,error,message",
     [
         ("mode", ValueError, "visibility_memory_mode"),
-        ("continuum_mode", ValueError, "continuum_mode"),
+        ("imager", ValueError, "imager must be one of"),
         ("group", KeyError, "data group"),
         ("role", KeyError, "register both"),
         ("variable", KeyError, "missing variables"),
@@ -37,11 +37,11 @@ def test_cached_mfs_append_rejects_incomplete_state(fault, error, message):
             }
         },
     )
-    params = {"visibility_memory_mode": "in_memory", "continuum_mode": "mfs"}
+    params = {"visibility_memory_mode": "in_memory", "imager": "continuum_single_field"}
     if fault == "mode":
         params["visibility_memory_mode"] = "unsupported"
-    elif fault == "continuum_mode":
-        params["continuum_mode"] = "cube"
+    elif fault == "imager":
+        params["imager"] = "cube_single_field"
     elif fault == "group":
         image.attrs["data_groups"] = {}
     elif fault == "role":

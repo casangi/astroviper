@@ -590,7 +590,7 @@ def residual_update_continuum_single_field(
     img_xds,
     image_params,
     imaging_weights_params,
-    continuum_mode="mfs",
+    imager="continuum_single_field",
     primary_beam_xds=None,
     processing_set_data_group_name="corrected",
     deconvolver="hogbom",
@@ -636,23 +636,12 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
-    continuum_mode : {"mfs", "mvc"}
-        Top-level workflow selection; do not place it inside ``image_params``.
-        ``"mfs"`` grids Taylor-weighted
-        visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
-        the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
-        both the intrinsic source spectral index and the primary-beam spectral
-        index. Wideband primary-beam correction fits the beam in the same Taylor
-        basis and divides the apparent-sky polynomial by the beam polynomial
-        before restoration, removing that contribution from corrected spectral
-        products.
-        ``"mvc"`` forms
-        channel images and common-beam Taylor equations, and predicts
-        ``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe
-        the intrinsic spectrum under the common-beam convention, so
-        ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
-        match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
-        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+    imager : str
+        Registry name of the continuum imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
+        whose methods run the stages: ``"continuum_single_field"`` (MFS, the
+        default) or ``"continuum_mvc_single_field"`` (MVC). The application
+        resolves it once from its ``continuum_mode``.
     primary_beam_xds : xarray.Dataset, optional
         Cached primary beam for this MVC partition.
     observed_visibility_grid_xds : xarray.Dataset, optional
@@ -921,16 +910,8 @@ def residual_update_continuum_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.utils import accumulate_timing
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
 
     if image_data_variables_keep is None:
         image_data_variables_keep = []
@@ -949,7 +930,7 @@ def residual_update_continuum_single_field(
         logger.debug("Processing continuum chunk " + str(task_id))
 
         start = time.time()
-        img_xds, setup_return_df = imager.imaging_setup(
+        img_xds, setup_return_df = IMAGERS[imager].imaging_setup(
             ps_xdt,
             img_xds,
             image_params,
@@ -1005,7 +986,7 @@ def residual_update_continuum_single_field(
     # -------------------------------------------------------------
     start = time.time()
 
-    img_xds, residual_return_df = imager.residual_update(
+    img_xds, residual_return_df = IMAGERS[imager].residual_update(
         ps_xdt,
         img_xds,
         model_uv_xds,
@@ -1037,7 +1018,7 @@ def residual_update_continuum_single_field(
     # spectral weights.
     timing["T_local_ifft"] = 0.0
 
-    img_xds, timing["T_local_ifft"] = imager.prepare_combine(
+    img_xds, timing["T_local_ifft"] = IMAGERS[imager].prepare_combine(
         img_xds,
         image_params,
         primary_beam_xds=primary_beam_xds,

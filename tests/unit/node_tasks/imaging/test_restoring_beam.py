@@ -28,7 +28,7 @@ CELL = 1e-5
 FWHM = 2.0 * np.sqrt(2.0 * np.log(2.0))
 PSF_SIGMA_PIXELS = (2.0, 1.5)
 PSF_PARAMS = {
-    "continuum_mode": "mfs",
+    "imager": "continuum_single_field",
     "gridder": "direct_fourier_transform",
     "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
 }

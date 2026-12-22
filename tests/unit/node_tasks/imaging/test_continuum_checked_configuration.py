@@ -40,7 +40,7 @@ def test_append_checks_only_unchecked_configuration_before_beam_fitting(
     # Primary-beam Taylor fitting is now the first runtime product consumer.
     monkeypatch.setattr(processing, "fit_mvc_primary_beam_taylor", runtime)
     params = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "deconvolver": "hogbom",
         "input_checked": dictionary_flag,
         "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
@@ -85,7 +85,7 @@ def test_preparation_checks_only_unchecked_configuration_before_finalization(
     runtime = Mock(side_effect=RuntimeReached)
     monkeypatch.setattr(processing, "finalize_mvc_taylor_normal_equations", runtime)
     params = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "deconvolver": "hogbom",
         "input_checked": dictionary_flag,
         "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
@@ -113,7 +113,7 @@ def test_checked_append_still_requires_actual_mvc_primary_beam_products():
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     params = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
     }
     with pytest.raises(KeyError, match="MVC primary-beam Taylor fit is missing"):
@@ -128,7 +128,7 @@ def test_checked_preparation_still_requires_actual_mvc_reduction_products():
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     params = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
     }
     with pytest.raises(KeyError, match="MVC_RESIDUAL_BEAM_CHANNEL_COUNT"):

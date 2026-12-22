@@ -149,10 +149,8 @@ def test_continuum_accumulation_rejects_mode_before_reading_products():
     module = importlib.import_module(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
-    with pytest.raises(ValueError, match="continuum_mode"):
-        module._prepare_post_update_continuum_model_state(
-            None, {"continuum_mode": "invalid"}
-        )
+    with pytest.raises(ValueError, match="imager must be one of"):
+        module._prepare_post_update_continuum_model_state(None, {"imager": "invalid"})
 
 
 @pytest.mark.parametrize(

@@ -326,7 +326,7 @@ def test_automatic_sensitivity_reduction_is_associative_and_requires_every_parti
             {"sum_weight_imaging": ("correlation", [1.0 + index, 2.0 + index])},
             coords={"correlation": ["XX", "YY"]},
         )
-    params = {"continuum_mode": "mfs", "additive_variables": ()}
+    params = {"imager": "continuum_single_field", "additive_variables": ()}
     flat = combine_continuum_chunks(leaves, params)
     partial = combine_continuum_chunks(leaves[:2], params)
     tree = combine_continuum_chunks([partial, leaves[2]], params)
@@ -343,7 +343,7 @@ def test_mfs_reducer_retains_one_identical_static_primary_beam():
     """MFS keeps a static PB once and validates duplicate copies."""
     result = combine_continuum_chunks(
         [_mfs_map_result(1, value=3.0), _mfs_map_result(2, value=3.0)],
-        {"continuum_mode": "mfs", "additive_variables": ()},
+        {"imager": "continuum_single_field", "additive_variables": ()},
     )
     np.testing.assert_allclose(result["image"]["PRIMARY_BEAM_REFERENCE"], 3.0)
 
@@ -353,7 +353,7 @@ def test_mfs_reducer_rejects_inconsistent_static_primary_beams():
     with pytest.raises(ValueError, match="Static variable.*differs"):
         combine_continuum_chunks(
             [_mfs_map_result(1, value=1.0), _mfs_map_result(2, value=2.0)],
-            {"continuum_mode": "mfs", "additive_variables": ()},
+            {"imager": "continuum_single_field", "additive_variables": ()},
         )
 
 

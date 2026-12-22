@@ -7,6 +7,8 @@ import pytest
 import xarray as xr
 
 from astroviper.processing_functions.imaging import config_check
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.imager_registry import imager_name
 from tests.utils.continuum_images import make_continuum_image
 
 node = importlib.import_module(
@@ -35,7 +37,7 @@ def test_unchecked_finalization_rejects_configuration_before_runtime(
 ):
     image = make_continuum_image(continuum_mode=mode)
     params = {
-        "continuum_mode": mode,
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
         "prepared_continuum_image": prepared,
         "restore": restore,
@@ -80,7 +82,7 @@ def test_finalization_real_preparation_reuses_only_checked_configuration(
         checks[name] = Mock(wraps=getattr(config_check, name))
         monkeypatch.setattr(config_check, name, checks[name])
     params = {
-        "continuum_mode": mode,
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
         "input_checked": dictionary,
         "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
@@ -146,7 +148,7 @@ def test_checked_restoration_still_checks_actual_products(mode, dictionary, miss
     model = image[["SKY_MODEL"]].copy(deep=True)
     snapshot = model.copy(deep=True)
     params = {
-        "continuum_mode": mode,
+        "imager": imager_name(CONTINUUM_SINGLE_FIELD, mode),
         "deconvolver": "mtmfs",
         "prepared_continuum_image": True,
         "restore": True,

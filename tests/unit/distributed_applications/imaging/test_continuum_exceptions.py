@@ -52,7 +52,7 @@ def test_reducer_rejects_incomplete_or_malformed_results(fault, error, message):
         leaf["observed_visibility_grid_mapping"] = []
     with pytest.raises(error, match=message):
         combine_continuum_chunks(
-            [leaf], {"continuum_mode": "mfs", "additive_variables": []}
+            [leaf], {"imager": "continuum_single_field", "additive_variables": []}
         )
 
 
@@ -69,5 +69,5 @@ def test_reducer_rejects_duplicate_weight_and_beam_cache_ownership(kind):
             leaf[kind] = xr.Dataset()
     with pytest.raises(ValueError, match="Duplicate"):
         combine_continuum_chunks(
-            leaves, {"continuum_mode": "mvc", "additive_variables": []}
+            leaves, {"imager": "continuum_mvc_single_field", "additive_variables": []}
         )

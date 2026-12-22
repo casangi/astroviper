@@ -626,6 +626,40 @@ def _recompute_wideband_primary_beam(
     )
 
 
+def _continuum_imager_name(input_params):
+    """The registry name of the continuum imager that a graph node's
+    parameters name.
+
+    Parameters
+    ----------
+    input_params : dict
+        Node parameters; ``input_params["imager"]`` is the registry name of
+        the imager that the application resolved (default
+        ``"continuum_single_field"``, MFS).
+
+    Returns
+    -------
+    str
+        The imager's key in
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`.
+
+    Raises
+    ------
+    ValueError
+        If the name is not that of a continuum single-field imager.
+    """
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+    )
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_imager,
+    )
+
+    name = input_params.get("imager", "continuum_single_field")
+    check_imager(name, mode=CONTINUUM_SINGLE_FIELD)
+    return name
+
+
 def _unwrap_continuum_reduce_result(input_data, node_name):
     """Return the dictionary produced by the continuum reduce stage."""
     if isinstance(input_data, list | tuple):
@@ -958,7 +992,7 @@ def residual_update_continuum_single_field(
     data_selection,
     image_store,
     input_data_store,
-    continuum_mode="mfs",
+    imager="continuum_single_field",
     model_xds=None,
     processing_set_data_group_name="corrected",
     instrument_polarization_basis="linear",
@@ -1030,23 +1064,12 @@ def residual_update_continuum_single_field(
 
     Parameters
     ----------
-    continuum_mode : {"mfs", "mvc"}
-        Top-level workflow selection; do not place it inside ``image_params``.
-        ``"mfs"`` grids Taylor-weighted
-        visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe
-        the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains
-        both the intrinsic source spectral index and the primary-beam spectral
-        index. Wideband primary-beam correction fits the beam in the same Taylor
-        basis and divides the apparent-sky polynomial by the beam polynomial
-        before restoration, removing that contribution from corrected spectral
-        products.
-        ``"mvc"`` forms
-        channel images and common-beam Taylor equations, and predicts
-        ``M_nu * A_nu / Abar``. Its ``SKY_MODEL`` coefficients therefore describe
-        the intrinsic spectrum under the common-beam convention, so
-        ``tt1 / tt0`` excludes the primary-beam spectral index. These conventions
-        match CASA's standard-gridder MT-MFS and MVC behavior. MVC images the two
-        parallel hands only; ``["I", "Q", "U", "V"]`` is refused.
+    imager : str
+        Registry name of the continuum imager (a key of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
+        whose methods run the stages: ``"continuum_single_field"`` (MFS, the
+        default) or ``"continuum_mvc_single_field"`` (MVC). The application
+        resolves it once from its ``continuum_mode``.
     model_xds : xarray.Dataset, optional
         Accumulated image-domain Taylor model used for MVC prediction.
     weight_cache_mapping : dict, optional
@@ -1508,20 +1531,11 @@ def residual_update_continuum_single_field(
             processing_set_data_group_name=(processing_set_data_group_name),
         )
 
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.utils.continuum_cache import kept_caches
 
     kept = kept_caches(
-        imager.caches,
+        IMAGERS[imager].caches,
         {
             "visibility_memory_mode": visibility_memory_mode,
             "wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode,
@@ -1532,7 +1546,7 @@ def residual_update_continuum_single_field(
     # Resolve the task-local MVC primary beam
     # =============================================================
 
-    if "wideband_primary_beam" in dict(imager.caches) and not is_first_cycle:
+    if "wideband_primary_beam" in dict(IMAGERS[imager].caches) and not is_first_cycle:
         task_id = int(task_id)
 
         if wideband_primary_beam_memory_mode == "in_place":
@@ -1640,7 +1654,7 @@ def residual_update_continuum_single_field(
         model_uv_xds=model_uv_xds,
         model_xds=model_xds,
         primary_beam_xds=primary_beam_xds,
-        continuum_mode=continuum_mode,
+        imager=imager,
         task_id=task_id,
         primary_beam_limit=primary_beam_limit,
         mvc_model_update_approximation=mvc_model_update_approximation,
@@ -1682,7 +1696,7 @@ def residual_update_continuum_single_field(
             )
             mvc_observed_visibility_grid_xds = None
 
-    if imager.drops_frequency_variables:
+    if IMAGERS[imager].drops_frequency_variables:
         # Taylor numerators and normalization sums have already been formed by
         # this map task.  Keep the channel PB only in pb_xds for later model
         # prediction and do not send any frequency-sized image through reduce.
@@ -2659,16 +2673,9 @@ def _prepare_continuum_image(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
     from astroviper.processing_functions.imaging.imager_continuum_base import (
         check_continuum_taylor_layout,
         point_spread_function_gaussian_fit_continuum,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
     )
 
     config = _resolve_continuum_append_configuration(
@@ -2681,8 +2688,9 @@ def _prepare_continuum_image(
     reference_frequency = config["reference_frequency"]
     image_data_group_name = config["image_data_group_in_name"]
 
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = IMAGERS[_continuum_imager_name(input_params)]
     mvc_model_update_approximation = input_params.get(
         "mvc_model_update_approximation",
         "local_beam_moments",
@@ -2951,14 +2959,6 @@ def _prepare_post_update_continuum_model_state(
     model_uv_xds : xarray.Dataset or None
         Fourier-domain MFS Taylor model, or ``None`` for MVC.
     """
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
     is_first_cycle = bool(input_params.get("is_first_cycle", True))
 
     if not is_first_cycle and input_params.get("model_xds") is None:
@@ -2966,8 +2966,9 @@ def _prepare_post_update_continuum_model_state(
             "Later continuum append nodes require input_params['model_xds']."
         )
 
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+    imager = IMAGERS[_continuum_imager_name(input_params)]
     model_xds = imager.accumulate_model(
         model_update_xds,
         previous_model_xds=previous_model_xds,
@@ -3161,21 +3162,9 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
             f"'recompute'; received {visibility_memory_mode!r}."
         )
 
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-    if continuum_mode not in ("mfs", "mvc"):
-        raise ValueError(
-            f"continuum_mode must be either 'mfs' or 'mvc'; received {continuum_mode!r}."
-        )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    imager = IMAGERS[_continuum_imager_name(input_params)]
     if "mfs_visibility_grid" not in dict(imager.caches):
         # MVC caches are task-local and have already been applied before each
         # map task's inverse FFT and Taylor construction.
@@ -3365,19 +3354,12 @@ def continuum_cycle_append_node(
 
     restoration_xds = None
     if is_first_cycle:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-        )
-        from astroviper.processing_functions.imaging.imager_registry import (
-            IMAGERS,
-            imager_name,
-        )
-
-        continuum_mode = input_params.get("continuum_mode", "mfs")
         try:
-            imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+            from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
+            imager = IMAGERS[_continuum_imager_name(input_params)]
         except ValueError:
-            # _prepare_continuum_image refuses a mode that names no imager.
+            # _prepare_continuum_image refuses a name that is no continuum imager.
             pass
         else:
             restoration_xds = imager.fit_primary_beam_taylor(input_data, input_params)
@@ -3406,19 +3388,9 @@ def continuum_cycle_append_node(
     if input_params.get("auto_mask_params") is not None:
         import numpy as np
 
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-        )
-        from astroviper.processing_functions.imaging.imager_registry import (
-            IMAGERS,
-            imager_name,
-        )
+        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-        imager = IMAGERS[
-            imager_name(
-                CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs")
-            )
-        ]
+        imager = IMAGERS[_continuum_imager_name(input_params)]
         start = time.time()
         cycle_control_params = input_params["cycle_control_params"]
         image_data_group_name = input_params.get("image_data_group_in_name", "residual")
@@ -3657,17 +3629,9 @@ def continuum_finalize_node(
         )
 
     model_xds = input_params["model_xds"]
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-    imager = IMAGERS[
-        imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
-    ]
+    imager = IMAGERS[_continuum_imager_name(input_params)]
     img_xds = imager.install_model(img_xds, model_xds)
 
     beam_fit_start = time.time()
@@ -3701,7 +3665,6 @@ def continuum_finalize_node(
             restore_continuum_image,
         )
 
-        continuum_mode = input_params.get("continuum_mode", "mfs")
         restoration_output = input_params.get("restoration_output", "apparent")
         img_xds, restore_timing_df = restore_continuum_image(
             img_xds,
@@ -3721,7 +3684,7 @@ def continuum_finalize_node(
             deconvolver=input_params.get("deconvolver", "hogbom"),
             restoration_output=restoration_output,
             restoring_beam=input_params.get("restoring_beam"),
-            continuum_mode=continuum_mode,
+            continuum_mode=imager.continuum_mode,
             input_checked=True,
             fft_backend=input_params.get("fft_backend", "pyfftw"),
         )
@@ -3983,17 +3946,9 @@ def model_update_continuum_single_field(
     ensure_planes(
         cycle_control_state, img_xds.sizes["time"], 1, img_xds.sizes["polarization"]
     )
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-    imager = IMAGERS[
-        imager_name(CONTINUUM_SINGLE_FIELD, input_params.get("continuum_mode", "mfs"))
-    ]
+    imager = IMAGERS[_continuum_imager_name(input_params)]
     residual_imaging_dict = imager.residual_imaging_dict(
         img_xds, image_data_group_in_name, cycle_control_params
     )
@@ -4057,6 +4012,9 @@ def model_update_continuum_single_field(
     if stopcode.imaging != 0:
         # No processing-function update follows convergence. Validate the
         # actual final products here, with the same content-verified cache.
+        from astroviper.processing_functions.imaging.config_check import (
+            CONTINUUM_SINGLE_FIELD,
+        )
         from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
             check_model_products,
         )

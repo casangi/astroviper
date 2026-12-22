@@ -264,7 +264,7 @@ def continuum_products(store, kernels=None):
         unit._empty_image(image_params["frequency_coords"]),
         image_params,
         {"weighting": "natural"},
-        continuum_mode="mfs",
+        imager="continuum_single_field",
         processing_set_data_group_name="base",
         single_precision_image=False,
         processing_function_threads=THREADS,

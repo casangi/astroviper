@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
 from astroviper.processing_functions.imaging.gridders.anti_alias.degrid_visibility_grid import (
     degrid_visibility_grid_single_field,
 )
@@ -34,6 +35,7 @@ from astroviper.processing_functions.imaging.imager_continuum_single_field impor
     fit_mfs_primary_beam_taylor,
     prepare_model_uv_continuum_single_field,
 )
+from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     NO_FIT_BEAM,
     _restored_spectral_products,
@@ -2519,7 +2521,7 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         image,
         {"n_taylor_terms": 2, "reference_frequency": 1.0e9, "fft_padding": 1.2},
         {},
-        continuum_mode=continuum_mode,
+        imager=imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
         is_first_cycle=True,
         gridding_kernel_params=kernel_params,
     )

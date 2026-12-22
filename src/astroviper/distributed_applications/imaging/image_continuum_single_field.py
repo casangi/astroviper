@@ -1365,22 +1365,20 @@ def combine_continuum_chunks(input_data, input_params):
 
     # Execution policy comes only from the reduce-stage parameters. Image
     # metadata records how a product was formed; it does not select the path.
-    continuum_mode = input_params.get("continuum_mode", "mfs")
-
     if "static_variables" in input_params:
         static_variables = tuple(input_params["static_variables"])
     else:
         from astroviper.processing_functions.imaging.config_check import (
             CONTINUUM_SINGLE_FIELD,
         )
-        from astroviper.processing_functions.imaging.imager_registry import (
-            IMAGERS,
-            imager_name,
+        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+            check_imager,
         )
+        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-        static_variables = IMAGERS[
-            imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)
-        ].static_variables
+        imager = input_params.get("imager", "continuum_single_field")
+        check_imager(imager, mode=CONTINUUM_SINGLE_FIELD)
+        static_variables = IMAGERS[imager].static_variables
 
     # ------------------------------------------------------------------
     # Helper functions
@@ -3446,7 +3444,7 @@ def image_continuum_single_field(
         None if restoring_beam is None else [float(value) for value in restoring_beam]
     )
     input_params["primary_beam_limit"] = float(primary_beam_limit)
-    input_params["continuum_mode"] = continuum_mode
+    input_params["imager"] = imager.name
     input_params["mvc_model_update_approximation"] = mvc_model_update_approximation
     input_params["instrument_polarization_basis"] = instrument_polarization_basis
     input_params["single_precision_image"] = single_precision_image
@@ -3482,7 +3480,7 @@ def image_continuum_single_field(
                 "cycle_control_params",
                 "deconvolver",
                 "single_precision_image",
-                "continuum_mode",
+                "imager",
             )
         }
     )
@@ -3675,7 +3673,7 @@ def image_continuum_single_field(
 
             if not is_first_cycle:
                 _check_cycle_inputs(
-                    model_xds, model_uv_xds, static_xds, continuum_mode, n_cycles
+                    model_xds, model_uv_xds, static_xds, imager, n_cycles
                 )
 
                 # The model the map tasks predict from, as the imager names it.
@@ -3689,7 +3687,7 @@ def image_continuum_single_field(
             # static PSF/PB products are supplied by
             # continuum_cycle_append_node.
             reduce_input_params = {
-                "continuum_mode": imager.continuum_mode,
+                "imager": imager.name,
                 "additive_variables": imager.additive_variables(
                     gridder, is_first_cycle, restore, mvc_model_update_approximation
                 ),
@@ -3714,7 +3712,7 @@ def image_continuum_single_field(
                 "fft_backend": fft_backend,
                 "single_precision_image": single_precision_image,
                 "instrument_polarization_basis": instrument_polarization_basis,
-                "continuum_mode": continuum_mode,
+                "imager": imager.name,
                 "mvc_model_update_approximation": mvc_model_update_approximation,
                 "visibility_memory_mode": visibility_memory_mode,
                 "image_store": image_store,
@@ -3740,7 +3738,7 @@ def image_continuum_single_field(
                     "cycle_control_params",
                     "deconvolver",
                     "single_precision_image",
-                    "continuum_mode",
+                    "imager",
                 ),
             )
 
@@ -3875,7 +3873,7 @@ def image_continuum_single_field(
                     cycle_return_dict,
                     cycle_acceleration,
                     cycle_acceleration_state_xds,
-                    continuum_mode,
+                    imager,
                 )
             )
 
@@ -3947,7 +3945,7 @@ def image_continuum_single_field(
             static_xds,
             restoration_xds,
             image_params,
-            continuum_mode,
+            imager,
             deconvolver,
             restore,
             restoration_output,
@@ -4144,7 +4142,7 @@ def _warn_on_registered_imaging_weights(ps_xdt, processing_set_data_group_name):
         )
 
 
-def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, continuum_mode, n_cycles):
+def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, imager, n_cycles):
     """Refuse an imaging cycle after the first when the state that the earlier
     cycles returned is missing.
 
@@ -4156,8 +4154,9 @@ def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, continuum_mode, n_c
         The Fourier-domain model, which MFS needs.
     static_xds : xarray.Dataset or None
         The static products of the first imaging cycle.
-    continuum_mode : {"mfs", "mvc"}
-        The continuum imaging mode.
+    imager : type
+        The continuum imager of the run (a class of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`).
     n_cycles : int
         The number of the imaging cycle.
 
@@ -4172,15 +4171,6 @@ def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, continuum_mode, n_c
             f"No accumulated continuum model is available for imaging cycle {n_cycles}."
         )
 
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
     if imager.map_task_model == "model_uv_xds" and model_uv_xds is None:
         raise RuntimeError("No Fourier-domain MFS model is available.")
 
@@ -4234,7 +4224,7 @@ def _record_cycle_graph_timing(
 
 
 def _check_appended_model_state(
-    cycle_return_dict, cycle_acceleration, cycle_acceleration_state_xds, continuum_mode
+    cycle_return_dict, cycle_acceleration, cycle_acceleration_state_xds, imager
 ):
     """Check the model state that the append node of an imaging cycle
     returned; with Nesterov momentum, warn when momentum switched off on
@@ -4248,8 +4238,9 @@ def _check_appended_model_state(
         The cycle acceleration.
     cycle_acceleration_state_xds : xarray.Dataset or None
         The cycle-acceleration state of the previous imaging cycle.
-    continuum_mode : {"mfs", "mvc"}
-        The continuum imaging mode.
+    imager : type
+        The continuum imager of the run (a class of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`).
 
     Returns
     -------
@@ -4283,15 +4274,6 @@ def _check_appended_model_state(
         )
     cycle_acceleration_state_xds = cycle_return_dict.get("cycle_acceleration_state_xds")
 
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
-    from astroviper.processing_functions.imaging.imager_registry import (
-        IMAGERS,
-        imager_name,
-    )
-
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
     if imager.map_task_model == "model_uv_xds" and model_uv_xds is None:
         raise RuntimeError(
             "The MFS append node did not prepare the Fourier-domain model."
@@ -4307,7 +4289,7 @@ def _finalize_continuum_image(
     static_xds,
     restoration_xds,
     image_params,
-    continuum_mode,
+    imager,
     deconvolver,
     restore,
     restoration_output,
@@ -4340,8 +4322,9 @@ def _finalize_continuum_image(
         The restoration state of the first imaging cycle.
     image_params : dict
         The resolved image parameters.
-    continuum_mode : {"mfs", "mvc"}
-        The continuum imaging mode.
+    imager : type
+        The continuum imager of the run (a class of
+        :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`).
     deconvolver : str
         The deconvolver.
     restore : bool
@@ -4371,15 +4354,6 @@ def _finalize_continuum_image(
         # MFS without restoration has no remaining image-domain science.
         # Install the accumulated model locally and avoid transferring the
         # complete image and model through an otherwise one-node graph.
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-        )
-        from astroviper.processing_functions.imaging.imager_registry import (
-            IMAGERS,
-            imager_name,
-        )
-
-        imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
         start = time.time()
         final_return_dict["image"] = imager.install_model(
             final_return_dict["image"], model_xds
@@ -4400,7 +4374,7 @@ def _finalize_continuum_image(
             "restoration_xds": restoration_xds,
             "model_xds": model_xds,
             "image_params": image_params,
-            "continuum_mode": continuum_mode,
+            "imager": imager.name,
             "deconvolver": deconvolver,
             "restore": restore,
             "restoration_output": restoration_output,

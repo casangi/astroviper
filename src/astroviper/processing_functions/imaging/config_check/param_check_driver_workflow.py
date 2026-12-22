@@ -4,6 +4,7 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.config_check._common import (
     check_fft_backend,
+    configured_continuum_mode,
     require_boolean,
     require_finite_real,
     require_integer,
@@ -217,7 +218,9 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     gridder = config.get("gridder", "anti_alias")
     gridder_class = check_gridder(gridder)
     if mode.imaging_kind == "continuum":
-        check_gridder_continuum_mode(gridder, config.get("continuum_mode", "mfs"))
+        check_gridder_continuum_mode(
+            gridder, configured_continuum_mode(config, mode=mode)
+        )
         if (
             "visibility" not in gridder_class.grid_roles
             and config.get("visibility_memory_mode", "recompute") != "recompute"
@@ -420,7 +423,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         require_mapping("cycle/deconvolution controls", controls)
         significance = controls.get("asp_scale_significance", True)
         require_boolean("asp_scale_significance", significance)
-        continuum_mode = config.get("continuum_mode", "mfs")
+        continuum_mode = configured_continuum_mode(config, mode=mode)
         if (
             continuum_mode == "mvc"
             and significance
@@ -540,7 +543,7 @@ def check_configuration_consistency(reference, candidate, *, names=None):
             "cycle_control_params",
             "deconvolver",
             "single_precision_image",
-            "continuum_mode",
+            "imager",
         )
     for name in names:
         if (name in reference) != (name in candidate):

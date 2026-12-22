@@ -357,7 +357,7 @@ def image_products(product, store, w_zeroed, kernels):
             _empty_image(FREQUENCIES),
             image_params,
             {"weighting": "natural"},
-            continuum_mode="mfs",
+            imager="continuum_single_field",
             single_precision_image=False,
             is_first_cycle=True,
             **common,

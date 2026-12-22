@@ -135,7 +135,7 @@ def test_first_cached_mfs_append_captures_an_independent_observed_grid():
     cached = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_memory",
             "is_first_cycle": True,
         },
@@ -153,7 +153,7 @@ def test_later_cached_mfs_append_forms_residual_from_reduced_model_grid():
     returned_cache = continuum_node._prepare_cached_mfs_residual_grid(
         input_data,
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_memory",
             "is_first_cycle": False,
             "observed_visibility_grid_xds": _mfs_uv_grid(5.0),
@@ -193,7 +193,7 @@ def test_in_place_mfs_append_persists_and_reloads_observed_grid(tmp_path):
     returned_cache = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_place",
             "is_first_cycle": True,
             "image_store": str(image_store),
@@ -209,7 +209,7 @@ def test_in_place_mfs_append_persists_and_reloads_observed_grid(tmp_path):
     continuum_node._prepare_cached_mfs_residual_grid(
         later_input,
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "in_place",
             "is_first_cycle": False,
             "image_store": str(image_store),
@@ -274,7 +274,7 @@ def test_recompute_mfs_append_does_not_require_or_modify_a_cache():
     returned_cache = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
         {
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "visibility_memory_mode": "recompute",
             "is_first_cycle": False,
         },
@@ -348,7 +348,7 @@ def test_mfs_append_accumulates_before_preparing_fourier_model(monkeypatch):
         {
             "is_first_cycle": False,
             "model_xds": previous,
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "image_params": {"n_taylor_terms": 2},
             "instrument_polarization_basis": "circular",
             "single_precision_image": False,
@@ -390,7 +390,7 @@ def test_mvc_append_returns_accumulated_image_model_without_global_fft(monkeypat
         {
             "is_first_cycle": False,
             "model_xds": previous,
-            "continuum_mode": "mvc",
+            "imager": "continuum_mvc_single_field",
         },
         previous,
     )
@@ -414,7 +414,7 @@ def test_append_copies_the_model_without_an_accelerated_step(monkeypatch):
         {
             "is_first_cycle": False,
             "model_xds": _model_dataset(2.0),
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "image_params": {},
         },
     )
@@ -566,7 +566,7 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
     image, static, _ = continuum_node._prepare_continuum_image(
         reduced,
         {
-            "continuum_mode": "mvc",
+            "imager": "continuum_mvc_single_field",
             "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
         },
         initialize_static_products=True,
@@ -873,7 +873,7 @@ def test_first_cycle_does_not_rewrite_loaded_global_weights(monkeypatch):
         image_store="image.zarr",
         weight_memory_mode="in_place",
         weight_cache_is_active=True,
-        continuum_mode="mfs",
+        imager="continuum_single_field",
         mvc_model_update_approximation="local_beam_moments",
         data_group={"correlated_data": "VISIBILITY"},
         input_data=processing_set,
@@ -915,7 +915,7 @@ def test_residual_update_node_passes_the_gridding_kernel_on(
         image_store="image.zarr",
         weight_memory_mode="in_place",
         weight_cache_is_active=True,
-        continuum_mode="mfs",
+        imager="continuum_single_field",
         data_group={"correlated_data": "VISIBILITY"},
         gridding_kernel_params=gridding_kernel_params,
     )
@@ -951,7 +951,7 @@ def test_residual_update_node_passes_the_gridder_on(monkeypatch, gridder):
         image_store="image.zarr",
         weight_memory_mode="in_place",
         weight_cache_is_active=True,
-        continuum_mode="mfs",
+        imager="continuum_single_field",
         data_group={"correlated_data": "VISIBILITY"},
         gridder=gridder,
     )
@@ -1548,7 +1548,7 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
     monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
     monkeypatch.setattr("toolviper.utils.logger.warning", warnings.append)
     common = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "mvc_model_update_approximation": mvc_model_update_approximation,
         "cycle_control_state": controller,
         "deconvolver": "mtmfs",
@@ -1863,7 +1863,7 @@ def test_later_mfs_cycle_predicts_with_all_accumulated_taylor_terms(monkeypatch)
         {
             "is_first_cycle": False,
             "model_xds": previous,
-            "continuum_mode": "mfs",
+            "imager": "continuum_single_field",
             "image_params": {},
         },
         previous,
@@ -2279,7 +2279,7 @@ def _run_accelerated_append(
         continuum_node, "model_update_continuum_single_field", fake_model_update
     )
     result = continuum_node.continuum_cycle_append_node(
-        {"image": image}, {"continuum_mode": "mvc", **input_params}
+        {"image": image}, {"imager": "continuum_mvc_single_field", **input_params}
     )
     return result, residual
 
@@ -2647,7 +2647,7 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
     result = continuum_node.continuum_cycle_append_node(
         {"image": image},
         {
-            "continuum_mode": "mvc",
+            "imager": "continuum_mvc_single_field",
             "deconvolver": "mtmfs",
             "cycle_control_state": controller,
             "cycle_control_params": {**controls, "primary_beam_limit": 0.2},
@@ -2760,7 +2760,7 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
         "max_psf_fraction": 0.8,
     }
     params = {
-        "continuum_mode": "mvc",
+        "imager": "continuum_mvc_single_field",
         "deconvolver": "mtmfs",
         "cycle_control_params": {**controls, "primary_beam_limit": 0.2},
         "cycle_acceleration": cycle_acceleration,

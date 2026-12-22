@@ -7,6 +7,8 @@ import pytest
 import xarray as xr
 import zarr
 
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.utils.continuum_cache import remove_cache_group
 from tests.utils.continuum_images import make_continuum_image
 
@@ -109,7 +111,7 @@ def test_continuum_finalization_exposes_only_the_flat_sky(continuum_mode):
             "model_xds": model,
             "restore": True,
             "restoration_output": "primary_beam_corrected",
-            "continuum_mode": continuum_mode,
+            "imager": imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
         },
     )
 

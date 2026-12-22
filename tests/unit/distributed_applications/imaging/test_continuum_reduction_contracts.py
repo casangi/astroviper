@@ -31,7 +31,7 @@ def _leaf(task_id):
     return {"image": image, "timing_node_tasks": pd.DataFrame({"task_id": [task_id]})}
 
 
-PARAMS = {"continuum_mode": "mfs", "additive_variables": ["VISIBILITY"]}
+PARAMS = {"imager": "continuum_single_field", "additive_variables": ["VISIBILITY"]}
 
 
 @pytest.mark.parametrize("deep_copy", [True, False])
@@ -120,7 +120,7 @@ def test_tree_reduction_preserves_task_local_observed_grids():
         leaf["observed_visibility_grid_xds"] = xr.Dataset(
             {"GRID": ("frequency", [complex(index + 1)])}
         )
-    params = dict(PARAMS, continuum_mode="mvc")
+    params = dict(PARAMS, imager="continuum_mvc_single_field")
     result = combine_continuum_chunks(
         [combine_continuum_chunks(leaves[:2], params), leaves[2]], params
     )
@@ -140,4 +140,6 @@ def test_reducer_rejects_duplicate_observed_grid_ownership(partial):
             leaf["task_id"] = 0
             leaf["observed_visibility_grid_xds"] = xr.Dataset()
     with pytest.raises(ValueError, match="Duplicate MVC visibility-grid cache"):
-        combine_continuum_chunks(leaves, dict(PARAMS, continuum_mode="mvc"))
+        combine_continuum_chunks(
+            leaves, dict(PARAMS, imager="continuum_mvc_single_field")
+        )

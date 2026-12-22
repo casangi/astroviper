@@ -175,7 +175,7 @@ def test_global_append_converts_counts_only_after_reduction(monkeypatch):
         node._prepare_continuum_image(
             raw,
             {
-                "continuum_mode": "mvc",
+                "imager": "continuum_mvc_single_field",
                 "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
             },
             initialize_static_products=True,
@@ -240,7 +240,7 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
         node._prepare_continuum_image(
             raw,
             {
-                "continuum_mode": "mvc",
+                "imager": "continuum_mvc_single_field",
                 "image_params": {"n_taylor_terms": 2, "reference_frequency": 100.0},
                 "restoring_beam": restoring_beam,
             },
