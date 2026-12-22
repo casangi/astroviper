@@ -107,7 +107,7 @@ def test_read_only_beam_configuration_is_preserved():
 def test_inferred_beam_fails_before_psf(diameters):
     antenna = xr.Dataset({"ANTENNA_DISH_DIAMETER": ("antenna_name", diameters)})
     with pytest.raises((ValueError, NotImplementedError)):
-        check_continuum_beam_metadata({}, antenna, continuum_mode="mfs")
+        check_continuum_beam_metadata({}, antenna)
 
 
 def test_inferred_alma_aperture_and_explicit_override():
@@ -116,9 +116,9 @@ def test_inferred_alma_aperture_and_explicit_override():
         attrs={"overall_telescope_name": "ALMA"},
     )
     with pytest.raises(ValueError, match="12-m or 7-m"):
-        check_continuum_beam_metadata({}, antenna, continuum_mode="mvc")
+        check_continuum_beam_metadata({}, antenna)
     params = {"list_dish_diameters": [10.7]}
-    resolved = check_continuum_beam_metadata(params, antenna, continuum_mode="mvc")
+    resolved = check_continuum_beam_metadata(params, antenna)
     assert resolved["list_dish_diameters"] == [10.7]
     assert resolved["list_blockage_diameters"] == [0.75]
     assert resolved["primary_beam_model"] == "casa_airy"

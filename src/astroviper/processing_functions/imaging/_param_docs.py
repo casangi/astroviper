@@ -71,13 +71,6 @@ _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC = (
     "power beam). Explicit values take precedence over telescope inference."
 )
 
-_CONTINUUM_PRIMARY_BEAM_MODE_DOC = (
-    "Continuum mode used for beam selection. Both modes select a VLA band at\n"
-    "the Taylor reference frequency so channel order cannot change the\n"
-    "prescription; CASA ``makePBImage`` instead selects the MVC beam from the\n"
-    "first image channel. Resolve once before partitioning so every task uses\n"
-    "the same prescription."
-)
 
 _PRIMARY_BEAM_IMAGE_DATASET_DOC = (
     "Image dataset with ``time``, ``frequency``, ``polarization``, ``l`` and\n"
@@ -731,7 +724,6 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "prepare_continuum_setup.continuum_mode": (
         "The ``continuum_mode`` of the imager, which the metadata records."
     ),
-    "resolve_continuum_primary_beam.continuum_mode": (_CONTINUUM_PRIMARY_BEAM_MODE_DOC),
     "fit_primary_beam_taylor.continuum_mode": (
         '``"mfs"`` or ``"mvc"``, the continuum mode of the contributions; it\n'
         "names the fit in the error messages and in the ``description`` and\n"

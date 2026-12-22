@@ -1639,6 +1639,8 @@ def _restored_spectral_products(
 
 def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     """Resolve and cross-check the continuum convention used for restoration."""
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+
     metadata_modes = {
         "residual variable": residual_da.attrs.get("continuum_mode"),
         "image dataset": img_xds.attrs.get("continuum_mode"),
@@ -1650,11 +1652,16 @@ def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
         source: mode for source, mode in metadata_modes.items() if mode is not None
     }
 
-    allowed_modes = {"mfs", "mvc"}
+    allowed_modes = tuple(
+        imager.continuum_mode
+        for imager in IMAGERS.values()
+        if imager.imaging_kind == "continuum"
+    )
     for source, mode in metadata_modes.items():
         if mode not in allowed_modes:
             raise ValueError(
-                f"Invalid continuum_mode {mode!r} in {source}; expected 'mfs' or 'mvc'."
+                f"Invalid continuum_mode {mode!r} in {source}; "
+                f"expected one of {allowed_modes}."
             )
 
     distinct_metadata_modes = set(metadata_modes.values())
@@ -1675,7 +1682,8 @@ def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
 
     if continuum_mode not in allowed_modes:
         raise ValueError(
-            f"continuum_mode must be 'mfs' or 'mvc'; received {continuum_mode!r}."
+            f"continuum_mode must be one of {allowed_modes}; "
+            f"received {continuum_mode!r}."
         )
     if metadata_mode is not None and continuum_mode != metadata_mode:
         raise ValueError(
@@ -1843,7 +1851,9 @@ def check_continuum_restore_configuration(config, img_xds):
     config : mapping
         The arguments of the restore: those of
         :func:`restore_continuum_image`, or of an imager's
-        ``imaging_conclude`` with the imager's ``continuum_mode``.
+        ``imaging_conclude`` with the imager's ``continuum_mode``. A
+        ``continuum_mode`` of ``None`` is not checked: the restore reads it
+        from the image.
     img_xds : xarray.Dataset
         The image to restore; a ``restoring_beam`` must fit its grid.
     """
@@ -1859,7 +1869,10 @@ def check_continuum_restore_configuration(config, img_xds):
     restoring_beam = config["restoring_beam"]
 
     check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
-    check_driver_workflow({**config, "restore": True}, mode=CONTINUUM_SINGLE_FIELD)
+    config = {**config, "restore": True}
+    if config["continuum_mode"] is None:
+        del config["continuum_mode"]
+    check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
     if restoring_beam is not None:
         from astroviper.processing_functions.imaging.config_check._predicates import (
             check_restoring_beam_within_image,

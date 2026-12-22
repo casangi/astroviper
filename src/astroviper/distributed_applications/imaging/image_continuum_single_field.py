@@ -1368,16 +1368,13 @@ def combine_continuum_chunks(input_data, input_params):
     if "static_variables" in input_params:
         static_variables = tuple(input_params["static_variables"])
     else:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-        )
         from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
             check_imager,
         )
         from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
         imager = input_params.get("imager", "continuum_single_field")
-        check_imager(imager, mode=CONTINUUM_SINGLE_FIELD)
+        check_imager(imager, imaging_kind="continuum")
         static_variables = IMAGERS[imager].static_variables
 
     # ------------------------------------------------------------------
@@ -3340,7 +3337,6 @@ def image_continuum_single_field(
     resolved_image_params = check_continuum_beam_metadata(
         image_params,
         ps_xdt.xr_ps.get_combined_antenna_xds(),
-        continuum_mode=continuum_mode,
     )
 
     # Create an empty image on disk with the correct coordinates and dimensions.

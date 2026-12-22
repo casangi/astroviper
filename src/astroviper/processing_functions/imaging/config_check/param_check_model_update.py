@@ -1469,26 +1469,23 @@ def check_deconvolver(deconvolver, *, mode):
         )
 
 
-def check_imager(imager, *, mode):
-    """Require a registered imager of this imaging mode.
+def check_imager(imager, *, imaging_kind):
+    """Require a registered imager of this spectral imaging kind.
 
     Parameters
     ----------
     imager : str
         Registry name of the imager.
-    mode : ImagingMode
-        Spectral imaging kind and supported field layout.
+    imaging_kind : {"cube", "continuum"}
+        Spectral imaging kind that the caller runs, for any field layout.
     """
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
-    mode.require_supported()
     allowed_imagers = tuple(
         name
         for name, imager_class in IMAGERS.items()
-        if (imager_class.imaging_kind, imager_class.field_layout)
-        == (mode.imaging_kind, mode.field_layout)
+        if imager_class.imaging_kind == imaging_kind
     )
-
     if imager not in allowed_imagers:
         raise ValueError(f"imager must be one of {allowed_imagers}.")
 

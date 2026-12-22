@@ -3,7 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check._common import (
-    configured_continuum_mode,
+    configured_imager,
     imaging_weighting_scope,
     require_boolean,
     require_finite_real,
@@ -175,20 +175,16 @@ def check_residual_update(config, *, mode, require_complete=False):
             raise TypeError("complex_dtype must be complex64 or complex128.")
 
     # --- Continuum construction ---
-    # Continuum residuals can be formed by either the MFS or MVC path; MVC
-    # takes the gridders of MVC_GRIDDERS only.
-    continuum_mode = configured_continuum_mode(config, mode=mode)
+    # The imager declares whether it forms channel images or grids all channels
+    # together; MVC takes the gridders of MVC_GRIDDERS only.
+    imager_class = configured_imager(config, mode=mode)
     if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.config_check._common import (
-            check_continuum_mode,
-        )
         from astroviper.processing_functions.imaging.config_check._gridding import (
             check_gridder_continuum_mode,
         )
 
-        check_continuum_mode(continuum_mode)
         check_gridder_continuum_mode(
-            config.get("gridder", "anti_alias"), continuum_mode
+            config.get("gridder", "anti_alias"), imager_class.continuum_mode
         )
 
     # --- Cube weighting scope ---
@@ -281,7 +277,7 @@ def check_residual_update(config, *, mode, require_complete=False):
             )
         if (
             mode.imaging_kind == "continuum"
-            and continuum_mode == "mvc"
+            and imager_class.images_channels
             and time_coords.size != 1
         ):
             raise ValueError("Single-field MVC requires exactly one image time plane.")
@@ -349,7 +345,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         correlations = correlations_for_stokes(
             image_params["polarization_coords"], config["instrument_polarization_basis"]
         )
-        if continuum_mode == "mvc":
+        if mode.imaging_kind == "continuum" and imager_class.images_channels:
             from astroviper.processing_functions.imaging.utils.imaging_polarization import (
                 is_four_correlation_basis,
             )
@@ -544,9 +540,9 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     # --- Channel assignment ---
     # Use the production nearest-channel rule, preserving averaging/shifted axes.
     image = config.get("image_params", {})
-    continuum_mode = configured_continuum_mode(config, mode=mode)
-    if "frequency_coords" in image and (
-        mode.imaging_kind == "cube" or continuum_mode == "mvc"
+    if (
+        "frequency_coords" in image
+        and configured_imager(config, mode=mode).images_channels
     ):
         from astroviper.processing_functions.imaging.config_check._common import (
             selected_frequency_mask,
@@ -815,7 +811,7 @@ def check_selected_samples(samples):
         )
 
 
-def check_continuum_beam_metadata(image_params, antenna_xds, *, continuum_mode):
+def check_continuum_beam_metadata(image_params, antenna_xds):
     """Check and return inferred continuum apertures before output creation.
 
     Parameters
@@ -824,8 +820,6 @@ def check_continuum_beam_metadata(image_params, antenna_xds, *, continuum_mode):
         Unchanged caller configuration, including optional explicit apertures.
     antenna_xds : xarray.Dataset
         Small combined antenna metadata dataset.
-    continuum_mode : {"mfs", "mvc"}
-        Beam-selection context, shared by all frequency tasks.
 
     Returns
     -------
@@ -856,9 +850,7 @@ def check_continuum_beam_metadata(image_params, antenna_xds, *, continuum_mode):
     # --- Inferred prescription ---
     # The resolver checks common diameters and ALMA aperture support.
     # It returns a copy; validate that copy without changing the caller config.
-    resolved = resolve_continuum_primary_beam(
-        image_params, antenna_xds, continuum_mode=continuum_mode
-    )
+    resolved = resolve_continuum_primary_beam(image_params, antenna_xds)
     check_continuum_primary_beam(resolved)
     return resolved
 

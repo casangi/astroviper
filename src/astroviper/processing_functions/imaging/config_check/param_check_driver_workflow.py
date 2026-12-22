@@ -4,7 +4,7 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.config_check._common import (
     check_fft_backend,
-    configured_continuum_mode,
+    configured_imager,
     require_boolean,
     require_finite_real,
     require_integer,
@@ -219,7 +219,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     gridder_class = check_gridder(gridder)
     if mode.imaging_kind == "continuum":
         check_gridder_continuum_mode(
-            gridder, configured_continuum_mode(config, mode=mode)
+            gridder, configured_imager(config, mode=mode).continuum_mode
         )
         if (
             "visibility" not in gridder_class.grid_roles
@@ -423,9 +423,8 @@ def check_driver_workflow(config, *, mode, require_complete=False):
         require_mapping("cycle/deconvolution controls", controls)
         significance = controls.get("asp_scale_significance", True)
         require_boolean("asp_scale_significance", significance)
-        continuum_mode = configured_continuum_mode(config, mode=mode)
         if (
-            continuum_mode == "mvc"
+            configured_imager(config, mode=mode).images_channels
             and significance
             and config.get("clean_mask") is None
             and config.get("auto_mask_params") is None

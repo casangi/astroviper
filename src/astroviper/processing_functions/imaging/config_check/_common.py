@@ -12,7 +12,7 @@ class ImagingMode:
     imaging_kind : {"cube", "continuum"}
         Spectral imaging workflow.
     field_layout : {"single_field", "mosaic"}
-        Field layout. Mosaic modes are reserved and not yet implemented.
+        Field layout.
     """
 
     imaging_kind: str
@@ -25,10 +25,15 @@ class ImagingMode:
             raise ValueError("field_layout must be 'single_field' or 'mosaic'.")
 
     def require_supported(self):
-        """Reject execution of the reserved mosaic workflows."""
-        if self.field_layout == "mosaic":
+        """Reject a mode that no registered imager implements."""
+        from astroviper.processing_functions.imaging.imager_registry import (
+            IMAGERS,
+            imaging_mode,
+        )
+
+        if self not in map(imaging_mode, IMAGERS):
             raise NotImplementedError(
-                f"{self.imaging_kind} mosaic imaging is not implemented."
+                f"{self.imaging_kind} {self.field_layout} imaging is not implemented."
             )
 
 
@@ -226,57 +231,46 @@ def selected_frequency_mask(frequencies, requested_frequencies):
     return map_to_nearest_coordinate(frequencies, requested) >= 0
 
 
-def check_continuum_mode(value):
-    """Require one of the implemented continuum image representations.
-
-    Parameters
-    ----------
-    value : {'mfs', 'mvc'}
-        Requested continuum representation.
-    """
-    if value not in ("mfs", "mvc"):
-        raise ValueError("continuum_mode must be 'mfs' or 'mvc'.")
-
-
-def configured_continuum_mode(config, *, mode):
-    """The continuum mode of a configuration.
+def configured_imager(config, *, mode):
+    """The imager class of a configuration.
 
     The application takes the user's ``continuum_mode``; its graph nodes and
     the map task's step take the registry name of the imager it resolved
-    (``imager``), whose ``continuum_mode`` is the mode.
+    (``imager``).
 
     Parameters
     ----------
     config : mapping
-        A configuration with ``continuum_mode``, or with ``imager``, the
-        registry name of an imager, or with neither.
+        A configuration with ``imager``, the registry name of an imager, or
+        with ``continuum_mode``, or with neither: then the continuum mode is
+        ``"mfs"``, the default of the continuum entries.
     mode : ImagingMode
-        Spectral imaging kind and supported field layout.
+        Spectral imaging kind and field layout.
 
     Returns
     -------
-    str
-        ``config["continuum_mode"]`` when given; for a continuum mode, else
-        the ``continuum_mode`` of the imager that ``config["imager"]`` names;
-        else ``"mfs"``, the default of the continuum entries.
+    type
+        The registered imager whose constants declare what the mode supports.
 
     Raises
     ------
     ValueError
-        If, for a continuum mode, ``config["imager"]`` names no imager of the
-        mode.
+        If ``config`` names no imager of the mode.
     """
-    if "continuum_mode" in config or mode.imaging_kind != "continuum":
-        return config.get("continuum_mode", "mfs")
-    if "imager" in config:
-        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-            check_imager,
-        )
-        from astroviper.processing_functions.imaging.imager_registry import IMAGERS
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_imager,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imager_name,
+    )
 
-        check_imager(config["imager"], mode=mode)
-        return IMAGERS[config["imager"]].continuum_mode
-    return "mfs"
+    if mode.imaging_kind == "cube":
+        return IMAGERS[imager_name(mode)]
+    if "imager" in config and "continuum_mode" not in config:
+        check_imager(config["imager"], imaging_kind=mode.imaging_kind)
+        return IMAGERS[config["imager"]]
+    return IMAGERS[imager_name(mode, config.get("continuum_mode", "mfs"))]
 
 
 def check_fft_backend(backend):

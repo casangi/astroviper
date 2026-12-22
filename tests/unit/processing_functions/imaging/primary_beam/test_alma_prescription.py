@@ -239,32 +239,22 @@ def test_mixed_apertures_require_explicit_selection():
 
 
 @pytest.mark.parametrize(
-    ("params", "source", "error", "message", "kwargs"),
+    ("params", "source", "error", "message"),
     [
         (
             {"primary_beam_model": "invalid"},
             antennas("ALMA", 12),
             ValueError,
             "primary_beam_model",
-            {},
         ),
-        (
-            {},
-            antennas("ALMA", 12),
-            ValueError,
-            "continuum_mode",
-            {"continuum_mode": "cube"},
-        ),
-        ({}, xr.Dataset(), KeyError, "ANTENNA_DISH_DIAMETER", {}),
-        ({}, antennas("ALMA", 10), ValueError, "12-m or 7-m", {}),
+        ({}, xr.Dataset(), KeyError, "ANTENNA_DISH_DIAMETER"),
+        ({}, antennas("ALMA", 10), ValueError, "12-m or 7-m"),
     ],
 )
-def test_invalid_primary_beam_prescriptions_raise(
-    params, source, error, message, kwargs
-):
-    """Reject invalid models, modes, and missing or unsupported apertures."""
+def test_invalid_primary_beam_prescriptions_raise(params, source, error, message):
+    """Reject invalid models and missing or unsupported apertures."""
     with pytest.raises(error, match=message):
-        resolve_continuum_primary_beam(params, source, **kwargs)
+        resolve_continuum_primary_beam(params, source)
 
 
 def test_evaluation_requires_a_resolved_model():

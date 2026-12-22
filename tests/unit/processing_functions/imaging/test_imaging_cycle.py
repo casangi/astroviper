@@ -3,9 +3,10 @@
 A recording imager registered for the test calls the cube imager's methods on
 the 48 x 48 imaging cycle loop of ``test_max_cycles_auto``: one setup, then
 every residual update followed by ``combine`` and the record of the stop test,
-a model update after each but the last, and the conclusion last. An imager of
-another imaging mode, or a name that is not registered, is refused before any
-imaging.
+a model update after each but the last, and the conclusion last. The
+cycle takes the imaging mode from the imager, so that the recording imager
+declares another field layout. An imager of another imaging kind, or a name
+that is not registered, is refused before any imaging.
 """
 
 import pytest
@@ -33,7 +34,7 @@ CALLS = []
 
 class _RecordingImager(ImagerCube):
     name = "recording"
-    field_layout = "single_field"
+    field_layout = "mosaic"
 
     @staticmethod
     def imaging_setup(*args, **kwargs):

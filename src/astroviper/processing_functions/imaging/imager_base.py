@@ -24,9 +24,13 @@ class Imager(metaclass=Interface):
     imaging_kind : str or None
         ``"cube"`` or ``"continuum"``.
     field_layout : str or None
-        ``"single_field"``.
+        ``"single_field"`` or ``"mosaic"``.
     continuum_mode : str or None
         The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
+    images_channels : bool or None
+        Whether the imager forms one image per channel (a cube and an MVC
+        continuum image, whose map tasks drop the channel-sized variables
+        before the reduction) or grids all channels together (MFS).
 
     Notes
     -----
@@ -50,3 +54,4 @@ class Imager(metaclass=Interface):
     imaging_kind = None
     field_layout = None
     continuum_mode = None
+    images_channels = None

@@ -2137,7 +2137,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
     field_layout = "single_field"
     continuum_mode = "mvc"
     map_task_model = "model_xds"
-    drops_frequency_variables = True
+    images_channels = True
     static_variables = ()
     model_state_variables = ("SKY_MODEL", "PRIMARY_BEAM")
     approximate_hessian = True

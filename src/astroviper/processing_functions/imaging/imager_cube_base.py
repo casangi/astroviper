@@ -15,6 +15,7 @@ class ImagerCube(Imager):
     """
 
     imaging_kind = "cube"
+    images_channels = True
 
     @staticmethod
     def imaging_setup(

@@ -187,9 +187,7 @@ def test_mvc_selects_reference_frequency_independent_of_channel_order():
         "reference_frequency": 1.5e9,
         "frequency_coords": np.arange(20) * 5e7 + 1e9,
     }
-    resolved = resolve_continuum_primary_beam(
-        geometry, antennas(), continuum_mode="mvc"
-    )
+    resolved = resolve_continuum_primary_beam(geometry, antennas())
     assert resolved["list_dish_diameters"] == [25]
     assert resolved["list_blockage_diameters"] == [2.36]
 
@@ -197,9 +195,7 @@ def test_mvc_selects_reference_frequency_independent_of_channel_order():
         **geometry,
         "frequency_coords": geometry["frequency_coords"][::-1],
     }
-    reversed_resolved = resolve_continuum_primary_beam(
-        reversed_geometry, antennas(), continuum_mode="mvc"
-    )
+    reversed_resolved = resolve_continuum_primary_beam(reversed_geometry, antennas())
     for key in (
         "primary_beam_model",
         "list_dish_diameters",
@@ -222,9 +218,7 @@ def test_partitioned_mvc_reuses_resolved_vla_prescription(dtype):
         "frequency_coords": [1e9, 1.5e9],
         "reference_frequency": 1.5e9,
     }
-    resolved = resolve_continuum_primary_beam(
-        geometry, antennas(), continuum_mode="mvc"
-    )
+    resolved = resolve_continuum_primary_beam(geometry, antennas())
     assert resolved["list_dish_diameters"] == [25]
     # Every partition must retain the VLA L-band choice resolved from the
     # Taylor reference frequency, without re-selection from its own channels.

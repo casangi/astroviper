@@ -101,8 +101,13 @@ def casa_airy_disk_response(
 
 
 @shares_param_docs
-def resolve_continuum_primary_beam(image_params, antenna_xds, *, continuum_mode="mfs"):
+def resolve_continuum_primary_beam(image_params, antenna_xds):
     """Resolve a beam prescription without changing user parameters or metadata.
+
+    A VLA band is selected at the Taylor reference frequency, so that the
+    order of the channels cannot change the prescription (CASA's
+    ``makePBImage`` selects it from the first image channel). Resolve once
+    before partitioning, so that every task uses the same prescription.
 
     Resolutions to ``casa_airy`` intentionally retain CASA PBMath1DAiry's
     inverted blockage argument rather than the physical annular-aperture
@@ -120,12 +125,6 @@ def resolve_continuum_primary_beam(image_params, antenna_xds, *, continuum_mode=
         power beam). Explicit values take precedence over telescope inference.
     antenna_xds : xarray.Dataset
         Antenna metadata with physical diameters and telescope identification.
-    continuum_mode : {"mfs", "mvc"}
-        Continuum mode used for beam selection. Both modes select a VLA band at
-        the Taylor reference frequency so channel order cannot change the
-        prescription; CASA ``makePBImage`` instead selects the MVC beam from the
-        first image channel. Resolve once before partitioning so every task uses
-        the same prescription.
 
     Returns
     -------
@@ -139,8 +138,8 @@ def resolve_continuum_primary_beam(image_params, antenna_xds, *, continuum_mode=
     Raises
     ------
     ValueError
-        If the beam model or continuum mode is invalid, or CASA-compatible
-        ALMA beam inference receives an unsupported physical dish diameter.
+        If the beam model is invalid, or CASA-compatible ALMA beam inference
+        receives an unsupported physical dish diameter.
     KeyError
         If antenna dish-diameter metadata is absent and no explicit effective
         diameter is supplied.
@@ -150,15 +149,11 @@ def resolve_continuum_primary_beam(image_params, antenna_xds, *, continuum_mode=
     """
     params = dict(image_params)
     model = params.get("primary_beam_model", "auto")
-    from astroviper.processing_functions.imaging.config_check._common import (
-        check_continuum_mode,
-    )
     from astroviper.processing_functions.imaging.config_check._primary_beam import (
         check_continuum_primary_beam,
     )
 
     check_continuum_primary_beam(image_params)
-    check_continuum_mode(continuum_mode)
     if "telescope_name" in antenna_xds:
         names = {
             str(name).strip().upper()

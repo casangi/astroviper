@@ -641,17 +641,14 @@ def _continuum_imager_name(input_params):
     Raises
     ------
     ValueError
-        If the name is not that of a continuum single-field imager.
+        If the name is not that of a continuum imager.
     """
-    from astroviper.processing_functions.imaging.config_check import (
-        CONTINUUM_SINGLE_FIELD,
-    )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_imager,
     )
 
     name = input_params.get("imager", "continuum_single_field")
-    check_imager(name, mode=CONTINUUM_SINGLE_FIELD)
+    check_imager(name, imaging_kind="continuum")
     return name
 
 
@@ -1697,7 +1694,7 @@ def residual_update_continuum_single_field(
             )
             mvc_observed_visibility_grid_xds = None
 
-    if IMAGERS[imager].drops_frequency_variables:
+    if IMAGERS[imager].images_channels:
         # Taylor numerators and normalization sums have already been formed by
         # this map task.  Keep the channel PB only in pb_xds for later model
         # prediction and do not send any frequency-sized image through reduce.

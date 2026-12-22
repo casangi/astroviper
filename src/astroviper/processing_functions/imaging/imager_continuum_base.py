@@ -2154,9 +2154,6 @@ class ImagerContinuum(Imager):
         its name in their parameters: ``"model_uv_xds"``, the Fourier-domain
         model that the append node prepares; ``"model_xds"``, the image
         model.
-    drops_frequency_variables : bool or None
-        Whether a map task drops its frequency-sized variables before the
-        reduction, as it forms the images of its own channels.
     static_variables : tuple of str
         The variables of the map tasks that the reducer
         :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
@@ -2178,7 +2175,6 @@ class ImagerContinuum(Imager):
 
     imaging_kind = "continuum"
     map_task_model = None
-    drops_frequency_variables = None
     static_variables = ()
     model_state_variables = ()
     approximate_hessian = None

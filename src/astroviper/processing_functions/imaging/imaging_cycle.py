@@ -625,17 +625,20 @@ def imaging_cycle(
         predicted for the plane (the channel's limit is the largest of its
         planes').
     """
-    if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CUBE_SINGLE_FIELD,
-            check_config,
-        )
-        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-            check_imager,
-        )
+    from astroviper.processing_functions.imaging.config_check import check_config
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_imager,
+        check_model_products,
+    )
+    from astroviper.processing_functions.imaging.imager_registry import (
+        IMAGERS,
+        imaging_mode,
+    )
 
-        check_imager(imager, mode=CUBE_SINGLE_FIELD)
-        check_config(locals(), mode=CUBE_SINGLE_FIELD)
+    if not input_checked:
+        check_imager(imager, imaging_kind="cube")
+        check_config(locals(), mode=imaging_mode(imager))
+    mode = imaging_mode(imager)
 
     import time
 
@@ -643,7 +646,6 @@ def imaging_cycle(
     import pandas as pd
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
     from astroviper.processing_functions.imaging.utils import (
         accumulate_timing,
         check_convergence,
@@ -757,13 +759,6 @@ def imaging_cycle(
             )
             timing["T_auto_mask"] += time.time() - start
 
-        from astroviper.processing_functions.imaging.config_check._common import (
-            CUBE_SINGLE_FIELD,
-        )
-        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-            check_model_products,
-        )
-
         product_diagnostics = check_model_products(
             img_xds,
             {
@@ -771,7 +766,7 @@ def imaging_cycle(
                 "cycle_control_params": cycle_control_params,
                 "single_precision_image": single_precision_image,
             },
-            mode=CUBE_SINGLE_FIELD,
+            mode=mode,
         )
         img_xds.attrs.setdefault("input_validation", {})["model_products"] = (
             product_diagnostics

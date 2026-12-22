@@ -3,7 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check._common import (
-    configured_continuum_mode,
+    configured_imager,
     require_mapping,
 )
 
@@ -80,10 +80,7 @@ def check_kept_variables(
         if (
             distributed
             and grids
-            and (
-                mode.imaging_kind == "cube"
-                or configured_continuum_mode(config, mode=mode) == "mvc"
-            )
+            and configured_imager(config, mode=mode).images_channels
         ):
             raise ValueError(
                 f"UV-grid outputs {sorted(grids)} are not supported by this imaging workflow."

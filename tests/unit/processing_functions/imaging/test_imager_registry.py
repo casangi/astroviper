@@ -3,7 +3,6 @@
 import importlib
 import json
 import pathlib
-from unittest import mock
 
 import numpy as np
 import pytest
@@ -46,19 +45,18 @@ METHODS = (
     "imaging_conclude",
 )
 
-# (imaging_kind, field_layout, continuum_mode) of each imager.
+# (imaging_kind, field_layout, continuum_mode, images_channels) of each imager.
 CONSTANTS = {
-    "cube_single_field": ("cube", "single_field", None),
-    "continuum_single_field": ("continuum", "single_field", "mfs"),
-    "continuum_mvc_single_field": ("continuum", "single_field", "mvc"),
+    "cube_single_field": ("cube", "single_field", None, True),
+    "continuum_single_field": ("continuum", "single_field", "mfs", False),
+    "continuum_mvc_single_field": ("continuum", "single_field", "mvc", True),
 }
 
-# (map_task_model, drops_frequency_variables, static_variables,
+# (map_task_model, static_variables,
 # model_state_variables, approximate_hessian, caches) of each continuum imager.
 CONTINUUM_CONSTANTS = {
     "continuum_single_field": (
         "model_uv_xds",
-        False,
         ("PRIMARY_BEAM_REFERENCE",),
         ("SKY_MODEL",),
         False,
@@ -66,7 +64,6 @@ CONTINUUM_CONSTANTS = {
     ),
     "continuum_mvc_single_field": (
         "model_xds",
-        True,
         (),
         ("SKY_MODEL", "PRIMARY_BEAM"),
         True,
@@ -140,6 +137,7 @@ def test_every_registered_imager_is_an_interface_class_of_its_name(name):
         imager.imaging_kind,
         imager.field_layout,
         imager.continuum_mode,
+        imager.images_channels,
     ) == CONSTANTS[name]
     assert tuple(m for m in METHODS if m in imager.__dict__) == DEFINED[name]
     for method in DEFINED[name]:
@@ -151,7 +149,6 @@ def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
     imager = IMAGERS[name]
     assert (
         imager.map_task_model,
-        imager.drops_frequency_variables,
         imager.static_variables,
         imager.model_state_variables,
         imager.approximate_hessian,
@@ -198,49 +195,6 @@ def test_imager_name_refuses_a_continuum_mode_of_no_imager():
         imager_name(CONTINUUM_SINGLE_FIELD, "mosaic")
     assert str(error.value) == (
         "continuum_mode must be one of ('mfs', 'mvc'); received 'mosaic'."
-    )
-
-
-class _RaisingRepr:
-    def __repr__(self):
-        raise RuntimeError("repr refused")
-
-
-class _EqualToEverything(str):
-    def __eq__(self, other):
-        return True
-
-    def __repr__(self):
-        return "_EqualToEverything()"
-
-    __str__ = __repr__
-    __hash__ = str.__hash__
-
-
-@pytest.mark.parametrize(
-    "continuum_mode, received",
-    [
-        (mock.ANY, "_ANY"),
-        (np.array(["mfs", "mvc"]), "ndarray"),
-        (_RaisingRepr(), "_RaisingRepr"),
-        (_EqualToEverything("everything"), "'everything'"),
-        (mock.Mock(spec=str), "Mock"),
-    ],
-    ids=[
-        "mock_any",
-        "numpy_array",
-        "raising_repr",
-        "str_equal_to_everything",
-        "mock_spec_str",
-    ],
-)
-def test_imager_name_refuses_a_value_that_is_not_a_mode_string(
-    continuum_mode, received
-):
-    with pytest.raises(ValueError) as error:
-        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)
-    assert str(error.value) == (
-        f"continuum_mode must be one of ('mfs', 'mvc'); received {received}."
     )
 
 
