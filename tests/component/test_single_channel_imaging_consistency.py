@@ -22,9 +22,8 @@ is above 0.2; the Stokes planes I, Q, U and V in double precision; one thread;
 the continuum in MFS with one Taylor term at the channel frequency.
 
 The true model is known, so one residual update with it measures the error of
-the residual update alone: for the one model update of each run, the model
-update of both imagers (``model_update_cube_single_field``, which the
-continuum's Hogbom model update calls as well) leaves the true model, the
+the residual update alone: for the one model update of each run, the
+deconvolution of both imagers (``deconvolve``) leaves the true model, the
 truth times the exact primary beam (:func:`oracle_model_update`), and the
 residual written is the residual of the true model.
 
@@ -156,7 +155,9 @@ from astroviper.processing_functions.imaging.gridders.direct_fourier_transform i
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     DEFAULT_GRIDDING_KERNEL_PARAMS,
 )
-from astroviper.processing_functions.imaging.model_update import model_update
+from astroviper.processing_functions.imaging.model_update import (
+    deconvolve as deconvolve_module,
+)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_DIVERGENCE,
     IMAGING_MAX_CYCLES,
@@ -451,24 +452,21 @@ def simulate(work_dir, sky, w_term):
 
 
 def oracle_model_update(true_model, captured):
-    """A ``model_update_cube_single_field`` that leaves the true model.
+    """A ``deconvolve`` that leaves the true model.
 
-    It runs the model update (which makes the clean mask), records the residual
-    the first model update starts from (the dirty image), the PSF, the primary
-    beam and the mask, and counts the model updates; then it replaces the model
-    by ``true_model`` (Stokes, l, m), or with ``true_model`` None keeps the
-    model the update made.
+    It runs the deconvolution, records the residual the first model update
+    starts from (the dirty image), the PSF and the mask, and counts the model
+    updates; then it replaces the values of the model by ``true_model``
+    (Stokes, l, m), or with ``true_model`` None keeps the model the update made.
     """
-    real = model_update.model_update_cube_single_field
+    real = deconvolve_module.deconvolve
 
-    def model_update_with_the_true_model(
-        img_xds, deconvolver, deconvolve_params, model_exists, **kwargs
-    ):
+    def deconvolve_to_the_true_model(img_xds, *args, **kwargs):
         group_in = kwargs.get("image_data_group_in_name", "residual")
         group_out = kwargs.get("image_data_group_out_name", "model")
         dirty = img_xds[img_xds.attrs["data_groups"][group_in]["sky"]].values
         dirty = dirty[0, 0].astype(np.float64)
-        result = real(img_xds, deconvolver, deconvolve_params, model_exists, **kwargs)
+        result = real(img_xds, *args, **kwargs)
         roles = img_xds.attrs["data_groups"][group_in]
         labels = [str(label) for label in img_xds.polarization.values]
         assert labels == STOKES, labels
@@ -480,7 +478,6 @@ def oracle_model_update(true_model, captured):
             captured.update(
                 dirty=dirty,
                 point_spread_function=plane("point_spread_function"),
-                primary_beam=np.nan_to_num(plane("primary_beam")),
                 mask=plane("mask", bool),
             )
         captured["n_model_updates"] = captured.get("n_model_updates", 0) + 1
@@ -489,12 +486,10 @@ def oracle_model_update(true_model, captured):
         model_name = img_xds.attrs["data_groups"][group_out]["sky"]
         model = img_xds[model_name]
         assert model.dims == ("time", "frequency", "polarization", "l", "m"), model.dims
-        data = np.empty(model.shape, dtype=model.dtype)
-        data[...] = true_model
-        img_xds[model_name] = model.copy(data=data)
+        model.values[...] = true_model
         return result
 
-    return model_update_with_the_true_model
+    return deconvolve_to_the_true_model
 
 
 def psf_weights_spy(captured):
@@ -599,8 +594,8 @@ def image(
     with (
         dask.config.set(scheduler="synchronous"),
         mock.patch.object(
-            model_update,
-            "model_update_cube_single_field",
+            deconvolve_module,
+            "deconvolve",
             oracle_model_update(None if deconvolve else sky["true_model"], captured),
         ),
         mock.patch.object(
@@ -836,9 +831,10 @@ def assert_same_products(cube, continuum, sky):
     at_sources = cube["written_primary_beam"][0][pixels]
     difference = np.abs(at_sources - sky["primary_beam"]).max()
     assert difference <= CUBE_PRIMARY_BEAM_ATOL, difference
-    for name in ("primary_beam", "written_primary_beam"):
-        difference = np.abs(continuum[name] - cube[name]).max()
-        assert difference <= CONTINUUM_PRIMARY_BEAM_ATOL, (name, difference)
+    difference = np.abs(
+        continuum["written_primary_beam"] - cube["written_primary_beam"]
+    ).max()
+    assert difference <= CONTINUUM_PRIMARY_BEAM_ATOL, difference
     # both write the true model unchanged (measured on macOS arm64)
     for run in (cube, continuum):
         difference = np.abs(run["model"] - sky["true_model"]).max()

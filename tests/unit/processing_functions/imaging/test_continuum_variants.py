@@ -3,7 +3,6 @@
 import importlib
 
 import numpy as np
-import pandas as pd
 import pytest
 import xarray as xr
 
@@ -18,7 +17,7 @@ from astroviper.processing_functions.imaging.model_update.continuum_residual_sta
 )
 from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
 from astroviper.processing_functions.imaging.model_update.model_update import (
-    model_update_mtmfs_single_field,
+    model_update_continuum_single_field,
 )
 from tests.utils.continuum_images import (
     convert_mvc_cubes_to_taylor_normal_equations,
@@ -344,7 +343,7 @@ def test_native_mtmfs_receives_taylor_stacks_without_reshaping(monkeypatch, dtyp
         "astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.clean",
         native_clean,
     )
-    statistics, timing = model_update_mtmfs_single_field(
+    statistics, timing = model_update_continuum_single_field(
         image,
         "mtmfs",
         {
@@ -430,7 +429,7 @@ def test_native_mtmfs_copies_and_writes_back_mvc_four_polarization_layout(
         }
 
     monkeypatch.setattr(mtmfs, "clean", native_clean)
-    model_update_mtmfs_single_field(
+    model_update_continuum_single_field(
         image,
         "mtmfs",
         {"max_iter": 1, "gain": 0.1, "scales": [0.0]},
@@ -475,7 +474,7 @@ def test_native_mtmfs_default_per_cycle_limits_follow_deconvolve(
         "astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.clean",
         native_clean,
     )
-    model_update_mtmfs_single_field(
+    model_update_continuum_single_field(
         image,
         "mtmfs",
         {"max_iter": 5, "gain": 0.1, "scales": [0.0], **params},
@@ -511,7 +510,7 @@ def test_native_mtmfs_refuses_gain_and_divergence_values_deconvolve_refuses(
     )
 
     with pytest.raises((ValueError, TypeError), match=match):
-        model_update_mtmfs_single_field(
+        model_update_continuum_single_field(
             image,
             "mtmfs",
             {"max_iter": 5, "gain": 0.1, "scales": [0.0], **params},
@@ -539,7 +538,7 @@ def test_native_mtmfs_adapter_covers_all_planes_terms_and_supports(
     iterations = np.ones((2, 1, 2), dtype=np.int64)
     thresholds = np.zeros((2, 1, 2), dtype=dtype)
 
-    statistics, timing = model_update_mtmfs_single_field(
+    statistics, timing = model_update_continuum_single_field(
         image,
         "mtmfs",
         {
@@ -595,8 +594,8 @@ def test_native_mtmfs_adds_its_components_to_the_model(n_taylor_terms, dtype):
     image["SKY_MODEL"] = image.SKY_RESIDUAL.copy(data=previous.copy())
     params = {"max_iter": 2, "gain": 0.5, "scales": [0.0]}
 
-    statistics, _ = model_update_mtmfs_single_field(image, "mtmfs", dict(params))
-    zero_statistics, _ = model_update_mtmfs_single_field(
+    statistics, _ = model_update_continuum_single_field(image, "mtmfs", dict(params))
+    zero_statistics, _ = model_update_continuum_single_field(
         from_zeros, "mtmfs", dict(params)
     )
 
@@ -659,7 +658,7 @@ def test_native_mtmfs_cleans_the_support_the_stop_test_measures(
         native_clean,
     )
     stop_test = build_continuum_residual_imaging_dict(image, "residual", params)
-    model_update, _ = model_update_mtmfs_single_field(
+    model_update, _ = model_update_continuum_single_field(
         image, "mtmfs", {"max_iter": 5, "gain": 0.1, "scales": [0.0], **params}
     )
 
@@ -689,15 +688,14 @@ def test_cube_deconvolvers_clean_the_support_the_stop_test_measures(
 
     def cube_backend(cube, *args, **kwargs):
         masks.append(cube[cube.attrs["data_groups"]["residual"]["mask"]].values)
-        return {}, pd.DataFrame({"T_deconvolve": [0.0]})
+        return {}
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.model_update.model_update."
-        "model_update_cube_single_field",
+        "astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve",
         cube_backend,
     )
     stop_test = build_continuum_residual_imaging_dict(image, "residual", params)
-    model_update_mtmfs_single_field(image, deconvolver, params)
+    model_update_continuum_single_field(image, deconvolver, params)
 
     (mask,) = masks
     assert mask.shape == (2, 1, 2, 25, 21)
@@ -718,7 +716,7 @@ def test_native_mtmfs_divergence_test_stops_a_runaway(
     gain 0.1 (the peak limit stops this runaway); -1 turns it off."""
     image = make_runaway_taylor_image(dtype)
 
-    statistics, _ = model_update_mtmfs_single_field(
+    statistics, _ = model_update_continuum_single_field(
         image,
         "mtmfs",
         {
@@ -751,37 +749,36 @@ def _hogbom_continuum_image():
     return image
 
 
-@pytest.mark.parametrize(
-    "keywords", [{}, {"write_back_deconvolver_residual": True}], ids=["default", "on"]
-)
-def test_hogbom_writes_back_its_residual_only_on_request(monkeypatch, keywords):
-    """The adapter hands Högbom a view of Taylor term zero where the layout
-    allows, which Högbom then updates in place with or without the write-back.
-    The backend here detaches the residual first, as an adapter that copies
-    would, so that only the write-back can bring it back."""
-    from astroviper.processing_functions.imaging.model_update import model_update
+@pytest.mark.parametrize("with_model", [False, True])
+@pytest.mark.parametrize("deconvolver", ["hogbom", "asp"])
+def test_a_single_term_model_update_works_on_the_arrays_of_the_image(
+    monkeypatch, deconvolver, with_model
+):
+    """The deconvolver gets views of the residual, the PSF and the model, and
+    so changes the residual and the model of the image without a copy."""
+    from astroviper.processing_functions.imaging.model_update import deconvolve
 
     image = (
         _hogbom_continuum_image()
         .isel(taylor_term=slice(0, 1))
         .assign_coords(psf_taylor_order=[0])
     )
-    snapshot = image.SKY_RESIDUAL.copy(deep=True)
-    backend = model_update.model_update_cube_single_field
-    captured = {}
+    if with_model:
+        image["SKY_MODEL"] = xr.full_like(image.SKY_RESIDUAL, 0.25)
+        previous_model = image.SKY_MODEL.values
+    residual = image.SKY_RESIDUAL.values
+    starting_residual = residual.copy()
+    original = deconvolve.deconvolve
+    cubes = []
 
-    def capturing_backend(image_arg, *args, **kwargs):
-        image_arg["SKY_RESIDUAL"] = image_arg.SKY_RESIDUAL.copy(deep=True)
-        result = backend(image_arg, *args, **kwargs)
-        captured["residual"] = image_arg.SKY_RESIDUAL.isel(frequency=0, drop=True)
-        return result
+    def recording(img_xds, *args, **kwargs):
+        cubes.append(img_xds)
+        return original(img_xds, *args, **kwargs)
 
-    monkeypatch.setattr(
-        model_update, "model_update_cube_single_field", capturing_backend
-    )
-    model_update_mtmfs_single_field(
+    monkeypatch.setattr(deconvolve, "deconvolve", recording)
+    model_update_continuum_single_field(
         image,
-        "hogbom",
+        deconvolver,
         {
             "max_iter": 20,
             "max_iter_per_cycle_updated": 20,
@@ -789,35 +786,18 @@ def test_hogbom_writes_back_its_residual_only_on_request(monkeypatch, keywords):
             "gain": 0.1,
             "primary_beam_limit": 0.2,
         },
-        **keywords,
     )
 
-    cleaned = captured["residual"].astype(snapshot.dtype)
-    assert not np.array_equal(cleaned, snapshot.isel(taylor_term=0))
-    np.testing.assert_array_equal(
-        image.SKY_RESIDUAL.isel(taylor_term=0),
-        cleaned if keywords else snapshot.isel(taylor_term=0),
-    )
-
-
-def test_native_mtmfs_ignores_the_residual_write_back_flag():
-    images = []
-    for write_back in (False, True):
-        image, _ = _native_mtmfs_continuum_image(2, (8, 8), np.float64, "mask")
-        model_update_mtmfs_single_field(
-            image,
-            "mtmfs",
-            {
-                "max_iter": 1,
-                "max_iter_per_cycle_updated": np.ones((2, 1, 2), dtype=np.int64),
-                "threshold_per_cycle": np.zeros((2, 1, 2)),
-                "gain": 1.0,
-                "scales": [0.0],
-            },
-            write_back_deconvolver_residual=write_back,
-        )
-        images.append(image)
-    xr.testing.assert_identical(*images)
+    (cube,) = cubes
+    for name in ("SKY_RESIDUAL", "POINT_SPREAD_FUNCTION", "SKY_MODEL"):
+        assert np.shares_memory(cube[name].values, image[name].values)
+    assert image.SKY_RESIDUAL.values is residual
+    assert not np.array_equal(residual, starting_residual)
+    if with_model:
+        assert image.SKY_MODEL.values is previous_model
+        assert previous_model.max() > 0.25
+    else:
+        assert image.SKY_MODEL.values.max() > 0.0
 
 
 def test_single_term_mtmfs_must_be_resolved_by_public_api(monkeypatch):
@@ -830,8 +810,8 @@ def test_single_term_mtmfs_must_be_resolved_by_public_api(monkeypatch):
     )
     called = []
 
-    def hogbom_backend(image_arg, deconvolver, params, **kwargs):
-        called.append(deconvolver)
+    def hogbom_backend(image_arg, algorithm, **kwargs):
+        called.append(algorithm)
         assert image_arg.SKY_RESIDUAL.dims == (
             "time",
             "frequency",
@@ -839,15 +819,14 @@ def test_single_term_mtmfs_must_be_resolved_by_public_api(monkeypatch):
             "l",
             "m",
         )
-        return {}, pd.DataFrame({"T_deconvolve": [0.0]})
+        return {}
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.model_update.model_update."
-        "model_update_cube_single_field",
+        "astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve",
         hogbom_backend,
     )
     with pytest.raises(ValueError, match="between 2 and 4"):
-        model_update_mtmfs_single_field(
+        model_update_continuum_single_field(
             image,
             "mtmfs",
             {"max_iter": 1, "max_iter_per_cycle_updated": 1, "gain": 0.1},
@@ -874,16 +853,15 @@ def test_hogbom_model_update_does_not_leak_temporary_mask_metadata(monkeypatch):
         calls.append(hogbom_image)
         hogbom_image["MASK"] = xr.ones_like(hogbom_image.SKY_RESIDUAL)
         hogbom_image.attrs["data_groups"]["residual"]["mask"] = "MASK"
-        return {}, pd.DataFrame({"T_deconvolve": [0.0]})
+        return {}
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.model_update.model_update."
-        "model_update_cube_single_field",
+        "astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve",
         hogbom_backend,
     )
 
     for _ in range(2):
-        model_update_mtmfs_single_field(
+        model_update_continuum_single_field(
             image,
             "hogbom",
             {"max_iter": 0, "primary_beam_limit": 0.2},
@@ -927,16 +905,15 @@ def test_hogbom_model_update_rejects_mixed_image_precision(monkeypatch, dtype):
             )
         )
         hogbom_image.SKY_MODEL.data[...] = value
-        return {}, pd.DataFrame({"T_deconvolve": [0.0]})
+        return {}
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.model_update.model_update."
-        "model_update_cube_single_field",
+        "astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve",
         hogbom_backend,
     )
 
     with pytest.raises(TypeError, match="same working precision"):
-        model_update_mtmfs_single_field(image, "hogbom", {"max_iter": 1})
+        model_update_continuum_single_field(image, "hogbom", {"max_iter": 1})
 
     assert received_dtypes == []
     assert image.SKY_MODEL.dtype == dtype
@@ -980,15 +957,14 @@ def test_hogbom_adapter_builds_one_contiguous_boolean_mask_plane(monkeypatch):
         assert not received[..., 0, 0].any()
         assert not received[..., 0, 1].any()
         assert received[..., 1:, :].all()
-        return {}, pd.DataFrame({"T_deconvolve": [0.0]})
+        return {}
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.model_update.model_update."
-        "model_update_cube_single_field",
+        "astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve",
         hogbom_backend,
     )
 
-    model_update_mtmfs_single_field(image, "hogbom", {"max_iter": 1})
+    model_update_continuum_single_field(image, "hogbom", {"max_iter": 1})
 
 
 def test_hogbom_adapter_canonicalizes_generated_primary_beam_mask(monkeypatch):
@@ -1015,15 +991,14 @@ def test_hogbom_adapter_canonicalizes_generated_primary_beam_mask(monkeypatch):
         )
         assert received.dtype == np.bool_
         assert received.values.flags.c_contiguous
-        return {}, pd.DataFrame({"T_deconvolve": [0.0]})
+        return {}
 
     monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.model_update.model_update."
-        "model_update_cube_single_field",
+        "astroviper.processing_functions.imaging.model_update.deconvolve.deconvolve",
         hogbom_backend,
     )
 
-    model_update_mtmfs_single_field(image, "hogbom", {"max_iter": 1})
+    model_update_continuum_single_field(image, "hogbom", {"max_iter": 1})
 
 
 @pytest.mark.parametrize(
@@ -1056,7 +1031,7 @@ def test_asp_hands_taylor_term_zero_to_the_cube_asp_kernel(monkeypatch, asp_opti
         }
 
     monkeypatch.setattr(deconvolve.aspclean, "clean_cube", clean_cube)
-    statistics, timing = model_update_mtmfs_single_field(
+    statistics, timing = model_update_continuum_single_field(
         image,
         "asp",
         {
@@ -1112,7 +1087,7 @@ def test_asp_cleans_every_plane_of_taylor_term_zero(dtype, asp_options):
     and the model holds the flux of the plane (measured: within 2.9 %)."""
     image, sky, scale = make_single_term_continuum_image(dtype)
 
-    statistics, _ = model_update_mtmfs_single_field(
+    statistics, _ = model_update_continuum_single_field(
         image,
         "asp",
         {
@@ -1162,8 +1137,8 @@ def _assert_continuum_asp_is_cube_asp(continuum, params):
         continuum.MAX_SIDELOBE_POINT_SPREAD_FUNCTION.values[:, None, :],
     )
 
-    model_update_mtmfs_single_field(continuum, "asp", dict(params))
-    model_update_cube_single_field(cube, "asp", dict(params), model_exists=False)
+    model_update_continuum_single_field(continuum, "asp", dict(params))
+    model_update_cube_single_field(cube, "asp", dict(params))
 
     assert continuum.SKY_MODEL.values.any()
     np.testing.assert_array_equal(continuum.SKY_MODEL.values, cube.SKY_MODEL.values)
@@ -1239,7 +1214,7 @@ def test_asp_divergence_test_stops_a_runaway(
     off. The counts are measured; both option settings give them."""
     image = make_single_term_runaway_image()
 
-    statistics, _ = model_update_mtmfs_single_field(
+    statistics, _ = model_update_continuum_single_field(
         image,
         "asp",
         {
@@ -1262,7 +1237,7 @@ def _clean_faint_source(image, residual_components, scale_significance):
     """One model update of the real Asp kernel through the continuum adapter
     with threshold_per_cycle 5 (5 times the noise); return the Taylor term
     zero model and the plane's record."""
-    statistics, _ = model_update_mtmfs_single_field(
+    statistics, _ = model_update_continuum_single_field(
         image,
         "asp",
         {

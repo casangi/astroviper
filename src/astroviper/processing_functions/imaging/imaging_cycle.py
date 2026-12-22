@@ -845,7 +845,6 @@ def imaging_cycle(
                 img_xds,
                 deconvolver,
                 deconvolve_params,
-                model_exists=model_exists,
                 processing_function_threads=processing_function_threads,
                 image_data_group_in_name="residual",
                 image_data_group_out_name="model",

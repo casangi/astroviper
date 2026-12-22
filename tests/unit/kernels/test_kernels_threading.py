@@ -163,7 +163,7 @@ CHAIN = {
     ): KEYWORD,
     (
         f"{IM}/model_update/model_update.py",
-        "model_update_mtmfs_single_field",
+        "model_update_continuum_single_field",
     ): KEYWORD,
     (f"{IM}/imaging_setup/imaging_setup.py", "imaging_setup_single_field"): KEYWORD,
     (

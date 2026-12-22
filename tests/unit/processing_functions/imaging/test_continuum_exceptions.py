@@ -21,7 +21,7 @@ from astroviper.processing_functions.imaging.model_update.continuum_model import
     accumulate_continuum_model,
 )
 from astroviper.processing_functions.imaging.model_update.model_update import (
-    model_update_mtmfs_single_field,
+    model_update_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
@@ -129,7 +129,7 @@ def test_mode_and_deconvolver_names_are_exact():
     with pytest.raises(ValueError, match="continuum_mode"):
         imager_name(CONTINUUM_SINGLE_FIELD, "MFS")
     with pytest.raises(ValueError, match="deconvolver"):
-        model_update_mtmfs_single_field(image, "MTMFS", {})
+        model_update_continuum_single_field(image, "MTMFS", {})
     with pytest.raises(ValueError, match="deconvolver"):
         restore_continuum_image(image, deconvolver="MTMFS")
 
@@ -206,7 +206,7 @@ def test_model_update_rejects_incomplete_images_and_controls(fault, error, messa
         )
     snapshot = image.copy(deep=True)
     with pytest.raises(error, match=message):
-        model_update_mtmfs_single_field(image, deconvolver, controls)
+        model_update_continuum_single_field(image, deconvolver, controls)
     xr.testing.assert_identical(image, snapshot)
 
 

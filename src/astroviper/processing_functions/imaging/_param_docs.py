@@ -632,7 +632,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_auto_mask_continuum.image_data_group_out_name": _AUTO_MASK_DATA_GROUP_OUT_DOC,
     "continuum_clean_support.image_data_group_in_name": (
         "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
-        "support."
+        "support, broadcast to Taylor term zero of its ``sky``."
     ),
     "model_update_native_mtmfs.image_data_group_in_name": (
         "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
@@ -1089,7 +1089,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_continuum_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "check_continuum_model_products.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "residual_update_continuum_single_field.deconvolver": (_CONTINUUM_DECONVOLVER_DOC),
-    "model_update_mtmfs_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
+    "model_update_continuum_single_field.deconvolver": _CONTINUUM_DECONVOLVER_DOC,
     "instrument_polarization_basis": (
         "Correlation (instrument) polarization basis the gridding is performed in:\n"
         '``"linear"`` or ``"circular"``. The residual update grids and degrids the\n'

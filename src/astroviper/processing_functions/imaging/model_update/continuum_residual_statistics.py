@@ -3,6 +3,7 @@
 from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
     continuum_clean_support,
 )
+from astroviper.processing_functions.imaging.utils.taylor_planes import plane_zero
 
 
 def build_continuum_residual_imaging_dict(
@@ -54,19 +55,11 @@ def build_continuum_residual_imaging_dict(
 
     group = img_xds.attrs["data_groups"][image_data_group_in_name]
 
-    def plane_zero(array):
-        selection = {
-            dim: 0
-            for dim in ("taylor_term", "psf_taylor_order", "frequency")
-            if dim in array.dims
-        }
-        return array.isel(selection, drop=True)
-
     residual = plane_zero(img_xds[group["sky"]]).transpose(
         "time", "polarization", "l", "m"
     )
     support = continuum_clean_support(
-        img_xds, image_data_group_in_name, residual, cycle_control_params
+        img_xds, image_data_group_in_name, cycle_control_params
     )
     if support is None:
         support = np.ones(residual.shape, dtype=bool)

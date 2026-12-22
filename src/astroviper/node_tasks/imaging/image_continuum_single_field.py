@@ -3681,32 +3681,12 @@ def model_update_continuum_single_field(
     *,
     input_checked: bool = False,
 ):
-    """Run one continuum model-update node entirely in memory.
+    """Stop test and model update of one imaging cycle, in memory.
 
-    This node is intended for the GraphViper append stage following the global
-    reduce operation. It receives the globally accumulated continuum image
-    products, determines the model-update parameters with the cycle control
-    functions, executes one continuum model-update step, and returns the updated
-    image dataset in memory.
-
-    No image or processing-set data are read from or written to disk.
-
-    reduce output dictionary
-    │
-    ├── input_data["image"]
-    └── input_data["timing_node_tasks"]
-            │
-            ▼
-    model_update_continuum_single_field
-            │
-            ├── updates the cycle control state
-            ├── determines the model-update parameters
-            ├── calls model_update_mtmfs_single_field
-            ├── updates the continuum sky model
-            └── updates convergence information
-            │
-            ▼
-    updated result dictionary remains in memory
+    The append stage of the graph runs it on the reduced image: it makes the
+    stop test on the residual, takes the per-cycle limits from cycle control,
+    calls :meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.model_update`
+    and books its iterations. It reads and writes no files.
 
     Parameters
     ----------
@@ -3736,9 +3716,6 @@ def model_update_continuum_single_field(
         ``processing_function_threads``
             Number of threads passed to the model-update processing function.
 
-        ``is_first_cycle``
-            Whether this is the first imaging cycle. Defaults to ``True``.
-
         ``cycle_control_state``
             Existing cycle control state. If omitted, a new one is made from
             ``cycle_control_params``.
@@ -3750,8 +3727,7 @@ def model_update_continuum_single_field(
             Model image data-group name. Defaults to ``"model"``.
 
         ``cycle_acceleration``
-            With ``"conjugate_gradient"``, Högbom and Asp write their updated
-            residual back into the image. Defaults to ``"none"``.
+            The acceleration of the imaging cycles. Defaults to ``"none"``.
 
         ``model_xds``
             The model of the preceding imaging cycle. The model update adds
@@ -3862,7 +3838,6 @@ def model_update_continuum_single_field(
         "processing_function_threads",
         1,
     )
-    is_first_cycle = input_params.get("is_first_cycle", True)
 
     image_data_group_in_name = input_params.get(
         "image_data_group_in_name",
@@ -4066,13 +4041,9 @@ def model_update_continuum_single_field(
         img_xds,
         deconvolver,
         deconvolve_params,
-        is_first_cycle=is_first_cycle,
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
-        write_back_deconvolver_residual=(
-            input_params.get("cycle_acceleration", "none") == "conjugate_gradient"
-        ),
         kernels=input_params.get("kernels"),
         input_checked=True,
         product_config=input_params,

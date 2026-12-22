@@ -2832,7 +2832,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         IMAGING_MAX_ITER,
     )
 
-    original_update = model_update.model_update_mtmfs_single_field
+    original_update = model_update.model_update_continuum_single_field
     events = []
 
     def optimistic_update(*args, **kwargs):
@@ -2848,7 +2848,7 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
         return result, timings
 
     monkeypatch.setattr(
-        model_update, "model_update_mtmfs_single_field", optimistic_update
+        model_update, "model_update_continuum_single_field", optimistic_update
     )
     record_imager_method(
         monkeypatch,

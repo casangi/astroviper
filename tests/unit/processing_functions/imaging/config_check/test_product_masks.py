@@ -12,8 +12,8 @@ from astroviper.processing_functions.imaging.config_check.param_check_model_upda
     check_model_products,
 )
 from astroviper.processing_functions.imaging.model_update.model_update import (
+    model_update_continuum_single_field,
     model_update_cube_single_field,
-    model_update_mtmfs_single_field,
 )
 from astroviper.utils.clean_mask import install_clean_mask
 
@@ -72,7 +72,9 @@ def test_direct_model_updates_always_reject_nonfinite_masks(mode, checked):
     before = image.copy(deep=True)
     with pytest.raises(ValueError, match="Mask contains non-finite"):
         if mode == CONTINUUM_SINGLE_FIELD:
-            model_update_mtmfs_single_field(image, "hogbom", {}, input_checked=checked)
+            model_update_continuum_single_field(
+                image, "hogbom", {}, input_checked=checked
+            )
         else:
             model_update_cube_single_field(
                 image, "hogbom", {}, False, input_checked=checked

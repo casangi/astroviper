@@ -1,16 +1,14 @@
 """The clean mask of a continuum model update."""
 
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
-    continuum_frequency_coord,
-    continuum_plane_to_frequency,
+    plane_zero,
+    plane_zero_cube,
 )
 from astroviper.utils.param_docs import shares_param_docs
 
 
 @shares_param_docs
-def continuum_clean_support(
-    img_xds, image_data_group_in_name, residual_plane, control_params
-):
+def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
     """The pixels of Taylor term zero that may be cleaned, or ``None``.
 
     One support for the stop test (:func:`build_continuum_residual_imaging_dict`)
@@ -34,10 +32,7 @@ def continuum_clean_support(
         Continuum image dataset holding the residual data group.
     image_data_group_in_name : str
         Residual data group whose ``mask`` or ``primary_beam`` role gives the
-        support.
-    residual_plane : xarray.DataArray
-        Taylor term zero of the residual, dimensions
-        ``(time, polarization, l, m)``; the support is broadcast to it.
+        support, broadcast to Taylor term zero of its ``sky``.
     control_params : dict
         Cycle control or model update parameters; ``primary_beam_limit``
         (default 0) is read from it.
@@ -51,15 +46,7 @@ def continuum_clean_support(
     import numpy as np
 
     group = img_xds.attrs["data_groups"][image_data_group_in_name]
-
-    def plane_zero(array):
-        selection = {
-            dim: 0
-            for dim in ("taylor_term", "psf_taylor_order", "frequency")
-            if dim in array.dims
-        }
-        return array.isel(selection, drop=True)
-
+    residual_plane = plane_zero(img_xds[group["sky"]])
     mask_name = group.get("mask")
     primary_beam_name = group.get("primary_beam")
     support = None
@@ -168,7 +155,6 @@ def make_auto_mask_continuum(
         check_fft_backend(fft_backend)
 
     import numpy as np
-    import xarray as xr
 
     from astroviper.processing_functions.image_analysis.make_auto_mask import (
         make_auto_mask,
@@ -185,39 +171,23 @@ def make_auto_mask_continuum(
         data_group_out_modified={"mask": "MASK"},
         overwrite=True,
     )
-    frequency = continuum_frequency_coord(img_xds)
-    beam_role = "beam_fit_params_point_spread_function"
-    sidelobe_role = "max_sidelobe_point_spread_function"
-    cube_group = {
-        "sky": "SKY_RESIDUAL",
-        beam_role: group[beam_role],
-        sidelobe_role: group[sidelobe_role],
-    }
-    cube_xds = xr.Dataset(
+    cube_xds = plane_zero_cube(
+        img_xds,
         {
-            "SKY_RESIDUAL": continuum_plane_to_frequency(
-                img_xds, img_xds[group["sky"]], "taylor_term"
-            ),
-            group[beam_role]: img_xds[group[beam_role]].expand_dims(
-                frequency=frequency, axis=1
-            ),
-            group[sidelobe_role]: img_xds[group[sidelobe_role]].expand_dims(
-                frequency=frequency, axis=1
-            ),
-        }
+            image_data_group_in_name: (
+                "sky",
+                "beam_fit_params_point_spread_function",
+                "max_sidelobe_point_spread_function",
+                "primary_beam",
+            )
+        },
     )
-    primary_beam_name = group.get("primary_beam")
-    if primary_beam_name is not None:
-        cube_xds[primary_beam_name] = continuum_plane_to_frequency(
-            img_xds, img_xds[primary_beam_name], "frequency"
-        )
-        cube_group["primary_beam"] = primary_beam_name
+    cube_group = cube_xds.attrs["data_groups"][image_data_group_in_name]
     planes_stopped = None
     if auto_mask_state is not None:
-        cube_xds["MASK"] = cube_xds["SKY_RESIDUAL"].copy(data=auto_mask_state["mask"])
+        cube_xds["MASK"] = cube_xds[group["sky"]].copy(data=auto_mask_state["mask"])
         cube_group["mask"] = "MASK"
         planes_stopped = auto_mask_state["planes_stopped"]
-    cube_xds.attrs["data_groups"] = {image_data_group_in_name: cube_group}
 
     planes_stopped = make_auto_mask(
         cube_xds,

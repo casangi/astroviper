@@ -62,7 +62,7 @@ def test_invalid_runtime_products_precede_backend_and_mutation(
 
     monkeypatch.setattr(deconvolver_mtmfs, "model_update_native_mtmfs", unexpected)
     with pytest.raises((TypeError, ValueError), match=message):
-        model_update.model_update_mtmfs_single_field(
+        model_update.model_update_continuum_single_field(
             image, "mtmfs", controls, input_checked=input_checked
         )
     xr.testing.assert_identical(image, original_image)

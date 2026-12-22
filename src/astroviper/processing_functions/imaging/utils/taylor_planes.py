@@ -1,4 +1,10 @@
-"""The Taylor axes of the continuum images: their layout and their views as one frequency plane."""
+"""The Taylor axes of the continuum images: their layout, and Taylor order zero as an image cube."""
+
+import numpy as np
+import xarray as xr
+
+#: The axes of which a continuum product keeps plane 0 in Taylor order zero.
+PLANE_DIMENSIONS = ("taylor_term", "psf_taylor_order", "frequency")
 
 
 def check_continuum_taylor_layout(product, *, name, term_dimension, expected_count):
@@ -59,8 +65,6 @@ def continuum_frequency_coord(img_xds):
     numpy.ndarray
         The frequency as a float64 array of shape ``(1,)``.
     """
-    import numpy as np
-
     continuum_metadata = img_xds.attrs.get("continuum_imaging", {})
     reference_frequency = continuum_metadata.get("reference_frequency")
     if reference_frequency is None:
@@ -72,35 +76,60 @@ def continuum_frequency_coord(img_xds):
     return np.asarray([float(reference_frequency)], dtype=np.float64)
 
 
-def continuum_plane_to_frequency(img_xds, data_array, plane_dimension):
-    """Project plane zero of a Taylor axis onto one canonical frequency plane.
-
-    Plane 0 of ``plane_dimension`` is selected and that dimension dropped. A
-    remaining ``frequency`` dimension, of length 1, takes the frequency of
-    :func:`continuum_frequency_coord` as its coordinate; without one, a
-    ``frequency`` dimension with that coordinate is inserted after ``time``, or
-    first when there is no ``time`` dimension.
+def plane_zero(data_array):
+    """Taylor order zero of a continuum product, without its plane axis.
 
     Parameters
     ----------
-    img_xds : xarray.Dataset
-        Continuum image dataset that gives the frequency.
     data_array : xarray.DataArray
-        Product with the dimension ``plane_dimension``.
-    plane_dimension : str
-        Dimension of ``data_array`` whose plane 0 is kept, such as
-        ``"taylor_term"``, ``"psf_taylor_order"`` or ``"frequency"``.
+        A product with at most one plane axis of each of
+        :data:`PLANE_DIMENSIONS`.
 
     Returns
     -------
     xarray.DataArray
-        Plane 0 of ``data_array`` on one ``frequency`` plane.
+        A view of plane 0 of each of these axes, which are dropped.
     """
-    frequency_coord = continuum_frequency_coord(img_xds)
-    plane = data_array.isel({plane_dimension: 0}, drop=True)
-    if "frequency" in plane.dims:
-        if plane.sizes["frequency"] != 1:
-            plane = plane.isel(frequency=0, drop=False)
-        return plane.assign_coords(frequency=frequency_coord)
-    axis = plane.dims.index("time") + 1 if "time" in plane.dims else 0
-    return plane.expand_dims(frequency=frequency_coord, axis=axis)
+    planes = {dim: 0 for dim in PLANE_DIMENSIONS if dim in data_array.dims}
+    return data_array.isel(planes, drop=True)
+
+
+def plane_zero_cube(img_xds, roles):
+    """Taylor order zero of a continuum image as an image cube of one channel.
+
+    The functions of the image cubes work on the result. Its variables are
+    views: a function that changes their values in place changes ``img_xds``.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image; not changed itself.
+    roles : dict of str to sequence of str
+        For each data group the roles whose variables the cube holds. A role
+        that the group does not have is left out.
+
+    Returns
+    -------
+    xarray.Dataset
+        The variables with a ``frequency`` axis of length 1 after ``time``, at
+        the frequency of :func:`continuum_frequency_coord`, and the data groups
+        with these roles.
+    """
+    frequency = continuum_frequency_coord(img_xds)
+    variables = {}
+    data_groups = {}
+    for group_name, group_roles in roles.items():
+        group = img_xds.attrs["data_groups"][group_name]
+        data_groups[group_name] = {
+            role: group[role] for role in group_roles if group.get(role) is not None
+        }
+        for name in data_groups[group_name].values():
+            plane = plane_zero(img_xds[name])
+            axis = plane.get_axis_num("time") + 1 if "time" in plane.dims else 0
+            variables[name] = xr.DataArray(
+                np.expand_dims(plane.data, axis),
+                dims=(*plane.dims[:axis], "frequency", *plane.dims[axis:]),
+                coords={**plane.coords, "frequency": frequency},
+                attrs=plane.attrs,
+            )
+    return xr.Dataset(variables, attrs={"data_groups": data_groups})

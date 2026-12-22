@@ -293,6 +293,6 @@ def test_checked_processing_call_still_rejects_missing_runtime_products():
         attrs={"data_groups": {"residual": {}}},
     )
     with pytest.raises(KeyError, match="SKY_RESIDUAL"):
-        processing.model_update_mtmfs_single_field(
+        processing.model_update_continuum_single_field(
             image, "hogbom", {}, input_checked=True
         )

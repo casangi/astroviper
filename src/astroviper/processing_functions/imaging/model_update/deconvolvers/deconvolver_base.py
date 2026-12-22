@@ -146,7 +146,7 @@ class DeconvolverPixels(Deconvolver):
 class DeconvolverTaylorTerms(Deconvolver):
     """Base class of the deconvolvers whose model is the Taylor terms of a continuum image.
 
-    :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`
+    :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`
     calls them on the continuum image dataset.
     """
 

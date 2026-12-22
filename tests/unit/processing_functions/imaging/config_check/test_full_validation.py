@@ -385,7 +385,7 @@ def test_shared_basis_cannot_change_between_stages():
 
 def test_later_plane_hessian_failure_precedes_every_clean_update():
     from astroviper.processing_functions.imaging.model_update.model_update import (
-        model_update_mtmfs_single_field,
+        model_update_continuum_single_field,
     )
 
     first = make_runaway_taylor_image()
@@ -394,7 +394,7 @@ def test_later_plane_hessian_failure_precedes_every_clean_update():
     image = xr.concat([first, second], dim="time")
     snapshot = image.copy(deep=True)
     with pytest.raises(ValueError, match="Taylor-Hessian preflight.*time=1"):
-        model_update_mtmfs_single_field(
+        model_update_continuum_single_field(
             image,
             "mtmfs",
             {"max_iter": 1, "gain": 0.1, "threshold": 0.0, "scales": [0.0]},

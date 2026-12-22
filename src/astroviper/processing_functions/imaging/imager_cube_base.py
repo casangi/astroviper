@@ -352,7 +352,6 @@ class ImagerCube(Imager):
         img_xds,
         deconvolver,
         deconvolve_params,
-        model_exists,
         processing_function_threads=1,
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
@@ -364,7 +363,7 @@ class ImagerCube(Imager):
 
         Parameters
         ----------
-        img_xds, deconvolver, deconvolve_params, model_exists, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
+        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked
             As for
             :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_cube_single_field`.
         kernels : str, dict or None, optional

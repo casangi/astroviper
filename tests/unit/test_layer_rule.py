@@ -95,7 +95,7 @@ DIRECT_STAGE_IMPORTS = {
 EXPORTED_STAGE_FUNCTIONS = {
     "accumulate_continuum_model",
     "correct_sky_by_primary_beam",
-    "model_update_mtmfs_single_field",
+    "model_update_continuum_single_field",
     "prepare_model_uv_continuum_single_field",
     "restore_image",
 }

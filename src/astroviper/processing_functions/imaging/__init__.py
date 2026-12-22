@@ -17,7 +17,7 @@ from astroviper.processing_functions.imaging.model_update.continuum_model import
     accumulate_continuum_model,
 )
 from astroviper.processing_functions.imaging.model_update.model_update import (
-    model_update_mtmfs_single_field,
+    model_update_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
     prepare_model_uv_continuum_single_field,
@@ -29,7 +29,7 @@ from astroviper.processing_functions.imaging.residual_update_continuum_single_fi
 __all__ = [
     "image_cube_single_field",
     "accumulate_continuum_model",
-    "model_update_mtmfs_single_field",
+    "model_update_continuum_single_field",
     "prepare_model_uv_continuum_single_field",
     "residual_update_continuum_single_field",
     "feather_core",

@@ -530,7 +530,6 @@ DISTINCT = {
     "model_exists": True,
     "is_first_cycle": False,
     "last_residual_update": True,
-    "write_back_deconvolver_residual": True,
     "restore": True,
 }
 
@@ -1130,7 +1129,7 @@ for _name in ("continuum_single_field", "continuum_mvc_single_field"):
                 CONTINUUM_BASE, "build_continuum_residual_imaging_dict"
             ),
             (_name, "model_update"): _passes_on(
-                MODEL_UPDATE, "model_update_mtmfs_single_field"
+                MODEL_UPDATE, "model_update_continuum_single_field"
             ),
             (_name, "accumulate_model"): _passes_on(
                 CONTINUUM_BASE, "accumulate_continuum_model"

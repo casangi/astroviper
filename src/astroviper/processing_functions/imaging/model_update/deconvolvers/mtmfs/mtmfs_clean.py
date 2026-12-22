@@ -5,6 +5,7 @@ from astroviper.processing_functions.imaging.model_update.continuum_clean_mask i
 )
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
     continuum_frequency_coord,
+    plane_zero,
 )
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -22,7 +23,7 @@ def model_update_native_mtmfs(
     *,
     input_checked=False,
 ):
-    """Run MT-MFS on products validated by ``model_update_mtmfs_single_field``.
+    """Run MT-MFS on products validated by ``model_update_continuum_single_field``.
 
     It implements
     :meth:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs.DeconvolverMtmfs.deconvolve`.
@@ -35,13 +36,11 @@ def model_update_native_mtmfs(
     ----------
     img_xds : xarray.Dataset
         Continuum image dataset with the residual, PSF and largest-sidelobe
-        variables and the scales
-        ``attrs["input_validation"]["model_products"]["effective_scales"]``.
-        The residual is updated in place, in writable storage installed first
+        variables. The residual is updated in place, in writable storage installed first
         when its own is read-only. ``SKY_MODEL`` (zeros without one) receives
         the components.
     deconvolve_params : dict
-        Iteration controls (``gain``, ``max_iter``, ``max_iter_per_cycle``,
+        The ``scales`` in pixels (default ``[0.0]``), the iteration controls (``gain``, ``max_iter``, ``max_iter_per_cycle``,
         ``threshold``, ``max_iter_divergence``, ``small_scale_bias``,
         ``mask_threshold``, ``record_iteration_history`` and
         ``primary_beam_limit``) and the per-plane limits
@@ -144,19 +143,13 @@ def model_update_native_mtmfs(
 
     reference_plane = residual_da.isel(taylor_term=0, drop=True)
     support = continuum_clean_support(
-        img_xds, image_data_group_in_name, reference_plane, deconvolve_params
+        img_xds, image_data_group_in_name, deconvolve_params
     )
     if support is None:
         support = reference_plane.notnull().values
 
-    max_sidelobe = img_xds[max_sidelobe_name]
-    selection = {
-        dim: 0
-        for dim in ("taylor_term", "frequency", "psf_taylor_order")
-        if dim in max_sidelobe.dims
-    }
     max_sidelobe = (
-        max_sidelobe.isel(selection, drop=True)
+        plane_zero(img_xds[max_sidelobe_name])
         .broadcast_like(reference_plane.isel(l=0, m=0, drop=True))
         .transpose("time", "polarization")
         .values
@@ -268,9 +261,7 @@ def model_update_native_mtmfs(
                 psf_work,
                 model_work,
                 mask=mask_work,
-                scales=img_xds.attrs["input_validation"]["model_products"][
-                    "effective_scales"
-                ],
+                scales=deconvolve_params.get("scales", [0.0]),
                 small_scale_bias=deconvolve_params.get("small_scale_bias", 0.0),
                 max_iter_per_cycle_updated=max_iter,
                 gain=deconvolve_params.get("gain", 0.1),

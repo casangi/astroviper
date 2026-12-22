@@ -120,12 +120,12 @@ def test_cached_hessians_cannot_hide_invalid_runtime_products(fault):
     assert cache == old_cache
 
     from astroviper.processing_functions.imaging.model_update.model_update import (
-        model_update_mtmfs_single_field,
+        model_update_continuum_single_field,
     )
 
     snapshot = image.copy(deep=True)
     with pytest.raises((ValueError, TypeError)):
-        model_update_mtmfs_single_field(
+        model_update_continuum_single_field(
             image,
             "mtmfs",
             config["cycle_control_params"],

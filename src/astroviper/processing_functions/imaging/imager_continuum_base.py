@@ -732,11 +732,9 @@ class ImagerContinuum(Imager):
         img_xds,
         deconvolver,
         deconvolve_params,
-        is_first_cycle=True,
         processing_function_threads=1,
         image_data_group_in_name="residual",
         image_data_group_out_name="model",
-        write_back_deconvolver_residual=False,
         *,
         kernels: str | dict | None = None,
         input_checked: bool = False,
@@ -750,9 +748,9 @@ class ImagerContinuum(Imager):
 
         Parameters
         ----------
-        img_xds, deconvolver, deconvolve_params, is_first_cycle, processing_function_threads, image_data_group_in_name, image_data_group_out_name, write_back_deconvolver_residual, input_checked, product_config, hessian_cache
+        img_xds, deconvolver, deconvolve_params, processing_function_threads, image_data_group_in_name, image_data_group_out_name, input_checked, product_config, hessian_cache
             As for
-            :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_mtmfs_single_field`.
+            :func:`~astroviper.processing_functions.imaging.model_update.model_update.model_update_continuum_single_field`.
         kernels : str, dict or None, optional
             Implementations of the compute kernels, as the distributed applications
             take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
@@ -765,18 +763,16 @@ class ImagerContinuum(Imager):
             Timing frame of the model update.
         """
         from astroviper.processing_functions.imaging.model_update.model_update import (
-            model_update_mtmfs_single_field,
+            model_update_continuum_single_field,
         )
 
-        return model_update_mtmfs_single_field(
+        return model_update_continuum_single_field(
             img_xds,
             deconvolver,
             deconvolve_params,
-            is_first_cycle=is_first_cycle,
             processing_function_threads=processing_function_threads,
             image_data_group_in_name=image_data_group_in_name,
             image_data_group_out_name=image_data_group_out_name,
-            write_back_deconvolver_residual=write_back_deconvolver_residual,
             kernels=kernels,
             input_checked=input_checked,
             product_config=product_config,

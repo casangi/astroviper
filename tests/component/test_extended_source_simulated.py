@@ -98,7 +98,7 @@ from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     clean_beam_kernel_ft,
     convolve_with_clean_beam,
 )
-from astroviper.processing_functions.imaging.model_update import model_update
+from astroviper.processing_functions.imaging.model_update import deconvolve
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_THRESHOLD,
     MODEL_UPDATE_MAX_ITER_PER_CYCLE,
@@ -498,19 +498,19 @@ def run_image(
 
 
 def leave_the_truth(true_model):
-    """A ``model_update_cube_single_field`` whose model is ``true_model``."""
-    real = model_update.model_update_cube_single_field
+    """A ``deconvolve`` whose model is ``true_model``."""
+    real = deconvolve.deconvolve
 
-    def model_update_with_the_true_model(img_xds, *args, **kwargs):
+    def deconvolve_to_the_true_model(img_xds, *args, **kwargs):
         result = real(img_xds, *args, **kwargs)
         group = kwargs.get("image_data_group_out_name", "model")
         name = img_xds.attrs["data_groups"][group]["sky"]
         model = np.zeros(img_xds[name].shape, dtype=img_xds[name].dtype)
         model[:, :, 0] = true_model  # Stokes I; V is 0
-        img_xds[name] = img_xds[name].copy(data=model)
+        img_xds[name].values[...] = model
         return result
 
-    return model_update_with_the_true_model
+    return deconvolve_to_the_true_model
 
 
 def rms(values):
@@ -567,8 +567,8 @@ def kernel_floors(noise_free, clean_mask, tmp_path_factory):
             KERNELS[kernel],
         )
         with mock.patch.object(
-            model_update,
-            "model_update_cube_single_field",
+            deconvolve,
+            "deconvolve",
             leave_the_truth(noise_free["apparent"]),
         ):
             oracle = run_image(

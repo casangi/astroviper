@@ -2932,7 +2932,6 @@ def test_refreshed_statistics_respect_clean_support(explicit_mask):
     support = continuum_clean_support(
         image,
         "residual",
-        image.R.isel(taylor_term=0, drop=True),
         {"primary_beam_limit": 0.2},
     )
     assert support.flags.c_contiguous

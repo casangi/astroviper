@@ -6,7 +6,6 @@ def model_update_cube_single_field(
     img_xds,
     deconvolver,
     deconvolve_params,
-    model_exists,
     processing_function_threads=1,
     image_data_group_in_name="residual",
     image_data_group_out_name="model",
@@ -53,9 +52,6 @@ def model_update_cube_single_field(
         chunk-independent quantity, so the mask does not depend on how the cube
         was split across tasks); it is distinct from the deconvolver
         ``threshold``.
-    model_exists : bool
-        ``False`` on the first model update (no model yet), ``True`` afterwards.
-        Currently informational.
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -200,63 +196,34 @@ def model_update_cube_single_field(
 
 
 @shares_param_docs
-def model_update_mtmfs_single_field(
+def model_update_continuum_single_field(
     img_xds,
     deconvolver,
     deconvolve_params,
-    is_first_cycle=True,
     processing_function_threads=1,
     image_data_group_in_name="residual",
     image_data_group_out_name="model",
-    write_back_deconvolver_residual=False,
     *,
     kernels: str | dict | None = None,
     input_checked: bool = False,
     product_config=None,
     hessian_cache=None,
 ):
-    """Perform one continuum model update.
+    """Update the Taylor model of a continuum image from its residual.
 
-    Dispatch the continuum model update to native MT-MFS or to the cube
-    deconvolvers (Högbom or Asp). Native MT-MFS receives each complete Taylor
-    stack directly as ``(n_taylor_terms, l, m)``. Högbom and Asp temporarily
-    project Taylor term zero onto a single-frequency cube representation.
+    A deconvolver of the Taylor terms (MT-MFS) cleans the complete Taylor
+    stacks. With one Taylor term a deconvolver of image planes (Hogbom, Asp)
+    cleans that term, given as a view with one frequency plane.
 
-    The procedure is
-
-    continuum image dataset
-        │
-        ├── select residual Taylor term 0
-        ├── select PSF Taylor order 0
-        ├── select model Taylor term 0
-        │
-        ▼
-    construct temporary one-channel cube dataset
-    (time, frequency=1, polarization, l, m)
-        │
-        ▼
-    call existing cube model-update implementation
-        │
-        ├── construct the deconvolution mask (if required)
-        ├── determine CLEAN components
-        ├── update the temporary cube model
-        └── return deconvolution statistics
-        │
-        ▼
-    copy the updated model back into
-    SKY_MODEL[taylor_term=0]
-
-    Only the zeroth Taylor coefficient is modified during the model update.
-    Higher-order model terms remain unchanged; subsequent residual updates
-    recalculate the residual Taylor terms.
-
+    Parameters
     Parameters
     ----------
     img_xds : xarray.Dataset
         Globally reduced continuum image dataset. The residual and model images
         are expected to use the ``taylor_term`` dimension, while the point-spread
-        function uses ``psf_taylor_order``. The components are added to its
-        ``SKY_MODEL`` in place, as in the cube, or to zeros when it has none.
+        function uses ``psf_taylor_order``.
+        Changed in place: the components are added to its ``SKY_MODEL``, or to
+        zeros when it has none, and are subtracted from its residual.
 
     deconvolver : str
         Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
@@ -306,9 +273,6 @@ def model_update_mtmfs_single_field(
         ``asp_scale_significance`` and the others) reach the Asp kernel
         unchanged.
 
-    is_first_cycle : bool, optional
-        Indicates whether this is the first model update.
-
     processing_function_threads : int, optional
         Number of threads handed to the per-processing-function (C++ / FFT)
         kernels. A distributed application resolves ``0`` (auto) once, before
@@ -332,13 +296,6 @@ def model_update_mtmfs_single_field(
 
     image_data_group_out_name : str, optional
         Name of the output model data group.
-
-    write_back_deconvolver_residual : bool, optional
-        If ``True``, Högbom and Asp copy their updated residual back into
-        Taylor term zero of the residual, the only term they update. Where
-        they work on a view of that term, they have updated it in place
-        already, and the copy changes nothing. Native MT-MFS always updates
-        the residual in place.
 
     kernels : str, dict or None, optional
         Implementations of the compute kernels: the DFT prediction (``dft``),
@@ -388,13 +345,6 @@ def model_update_mtmfs_single_field(
 
     return_df : pandas.DataFrame
         Timing information for the continuum model update.
-
-    Notes
-    -----
-    Native MT-MFS updates the selected residual Taylor stacks in ``img_xds``
-    in place. Their spatial planes are contiguous while the binding explicitly
-    honors the Taylor-term stride introduced by the polarization axis, so no
-    residual copy or reshape is made.
     """
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check import (
@@ -404,10 +354,8 @@ def model_update_mtmfs_single_field(
 
         check_model_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
-    import copy
     import time
 
-    import numpy as np
     import pandas as pd
     import xarray as xr
 
@@ -420,12 +368,14 @@ def model_update_mtmfs_single_field(
     from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
         continuum_clean_support,
     )
+    from astroviper.processing_functions.imaging.model_update.deconvolve import (
+        deconvolve,
+    )
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
     )
     from astroviper.processing_functions.imaging.utils.taylor_planes import (
-        continuum_frequency_coord,
-        continuum_plane_to_frequency,
+        plane_zero_cube,
     )
     from astroviper.utils.data_group_tools import (
         create_data_groups_in_and_out,
@@ -433,14 +383,10 @@ def model_update_mtmfs_single_field(
     )
 
     max_sidelobe_name = "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
-
     if max_sidelobe_name not in img_xds:
         raise KeyError(
-            f"{max_sidelobe_name} is required before running the "
-            "continuum model update. It must be created by "
-            "point_spread_function_gaussian_fit_continuum() during "
-            "the first append node and restored from static_xds during "
-            "later append nodes."
+            f"The model update needs {max_sidelobe_name}, which "
+            "point_spread_function_gaussian_fit_continuum() makes."
         )
 
     product_diagnostics = check_model_products(
@@ -459,51 +405,16 @@ def model_update_mtmfs_single_field(
         product_diagnostics
     )
 
-    residual_data_group = img_xds.attrs["data_groups"][image_data_group_in_name]
-    residual_name = residual_data_group.get("sky", "SKY_RESIDUAL")
-    psf_name = residual_data_group.get("point_spread_function", "POINT_SPREAD_FUNCTION")
-    residual = img_xds[residual_name]
-
-    # make a cube-compatible copy of the per-plane controls
-    cube_deconvolve_params = copy.deepcopy(deconvolve_params)
-
-    for parameter_name in (
-        "max_iter_per_cycle_updated",
-        "threshold_per_cycle",
-    ):
-        parameter_value = cube_deconvolve_params.get(parameter_name)
-
-        if parameter_value is None or np.ndim(parameter_value) == 0:
-            continue
-
-        parameter_array = np.asarray(parameter_value)
-
-        # Limits already have validated (time, 1, polarization) shape. Only
-        # prepare contiguous storage for the cube/native backend adapters.
-        cube_deconvolve_params[parameter_name] = np.ascontiguousarray(
-            parameter_array[:, 0:1, :]
-        )
-
-    start = time.time()
-
-    data_groups = img_xds.attrs.setdefault(
-        "data_groups",
-        {},
-    )
-
-    residual_data_group = data_groups.setdefault(
-        image_data_group_in_name,
-        {},
-    )
-
-    residual_data_group["max_sidelobe_point_spread_function"] = max_sidelobe_name
+    data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
+    data_group_in["max_sidelobe_point_spread_function"] = max_sidelobe_name
+    residual_name = data_group_in["sky"]
 
     if DECONVOLVERS[deconvolver].model_basis == "taylor_terms":
         return DECONVOLVERS[deconvolver].deconvolve(
             img_xds,
-            cube_deconvolve_params,
+            {**deconvolve_params, "scales": product_diagnostics["effective_scales"]},
             residual_name,
-            psf_name,
+            data_group_in["point_spread_function"],
             max_sidelobe_name,
             image_data_group_in_name,
             image_data_group_out_name,
@@ -512,225 +423,60 @@ def model_update_mtmfs_single_field(
             kernels=kernels,
         )
 
-    # Högbom and Asp share this path; only the labels below name the backend.
-    backend_label = DECONVOLVERS[deconvolver].label
-
-    # ------------------------------------------------------------------
-    # Build a temporary cube-like image dataset.
-    #
-    # The existing Högbom and Asp backends expect
-    #
-    #     time x frequency x polarization x l x m
-    #
-    # whereas the continuum products use Taylor dimensions.
-    # ------------------------------------------------------------------
-
-    frequency_coord = continuum_frequency_coord(img_xds)
-
-    hogbom_xds = xr.Dataset(attrs=copy.deepcopy(img_xds.attrs))
-
-    # Preserve coordinates that do not depend on a Taylor-order dimension.
-    for coord_name, coord in img_xds.coords.items():
-        if (
-            "taylor_term" not in coord.dims
-            and "psf_taylor_order" not in coord.dims
-            and coord_name != "frequency"
-        ):
-            hogbom_xds = hogbom_xds.assign_coords({coord_name: coord.copy(deep=False)})
-
-    hogbom_xds = hogbom_xds.assign_coords(frequency=("frequency", frequency_coord))
-
-    # Copy Taylor-dependent variables into the temporary cube layout.
-    max_sidelobe_name = "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
-
-    for variable_name, data_array in img_xds.data_vars.items():
-        if variable_name == max_sidelobe_name:
-            if data_array.dims == ("time", "polarization"):
-                hogbom_xds[variable_name] = xr.DataArray(
-                    data_array.values[:, np.newaxis, :],
-                    dims=(
-                        "time",
-                        "frequency",
-                        "polarization",
-                    ),
-                    coords={
-                        "time": data_array.coords["time"],
-                        "frequency": frequency_coord,
-                        "polarization": data_array.coords["polarization"],
-                    },
-                    attrs=data_array.attrs.copy(),
-                )
-
-            elif "psf_taylor_order" in data_array.dims:
-                hogbom_xds[variable_name] = continuum_plane_to_frequency(
-                    img_xds, data_array, "psf_taylor_order"
-                )
-
-            elif "frequency" in data_array.dims:
-                hogbom_xds[variable_name] = data_array.isel(
-                    frequency=slice(0, 1)
-                ).assign_coords(frequency=frequency_coord)
-
-            else:
-                raise ValueError(
-                    f"{variable_name} has unsupported dimensions {data_array.dims}."
-                )
-
-        elif "taylor_term" in data_array.dims:
-            hogbom_xds[variable_name] = continuum_plane_to_frequency(
-                img_xds, data_array, "taylor_term"
-            )
-
-        elif "psf_taylor_order" in data_array.dims:
-            hogbom_xds[variable_name] = continuum_plane_to_frequency(
-                img_xds, data_array, "psf_taylor_order"
-            )
-
-        elif "frequency" in data_array.dims:
-            # Primary beam and similar products may retain a frequency
-            # dimension. Högbom only needs one plane here.
-            if data_array.sizes["frequency"] == 1:
-                hogbom_xds[variable_name] = data_array.assign_coords(
-                    frequency=frequency_coord
-                )
-            else:
-                hogbom_xds[variable_name] = data_array.isel(
-                    frequency=0, drop=False
-                ).assign_coords(frequency=frequency_coord)
-
-        else:
-            hogbom_xds[variable_name] = data_array.copy(deep=False)
-
-    # The components are added to Taylor term zero of the model in place, as
-    # in the cube, or to zeros when there is no model; it is copied back below.
-    if "SKY_MODEL" not in hogbom_xds:
-        hogbom_xds["SKY_MODEL"] = xr.zeros_like(hogbom_xds["SKY_RESIDUAL"])
-
-    # Clean the support of the stop test, as the C-contiguous bool mask
-    # Högbom's C++ binding requires.
-    support = continuum_clean_support(
+    # One Taylor term is one image plane, which the deconvolvers of the image
+    # cubes clean. The cube holds views, so they change the residual and the
+    # model of img_xds.
+    start = time.time()
+    data_group_in, data_group_out = create_data_groups_in_and_out(
         img_xds,
-        image_data_group_in_name,
-        residual.isel(taylor_term=0, drop=True),
-        cube_deconvolve_params,
-    )
-    if support is not None:
-        hogbom_data_group = hogbom_xds.attrs["data_groups"][image_data_group_in_name]
-        hogbom_mask_name = hogbom_data_group.setdefault("mask", "MASK")
-        hogbom_xds[hogbom_mask_name] = (
-            ("time", "frequency", "polarization", "l", "m"),
-            support[:, np.newaxis],
-        )
-
-    # Register the temporary model through the data-group interface expected by
-    # deconvolve() and starting_statistics().
-    _, hogbom_model_group = create_data_groups_in_and_out(
-        hogbom_xds,
         data_group_in_name=image_data_group_in_name,
         data_group_out_name=image_data_group_out_name,
         data_group_out_modified={"sky": "SKY_MODEL"},
         overwrite=True,
     )
+    if "SKY_MODEL" not in img_xds:
+        img_xds["SKY_MODEL"] = xr.zeros_like(img_xds[residual_name])
     modify_data_groups_xds(
-        hogbom_xds,
+        img_xds,
         data_group_out_name=image_data_group_out_name,
-        data_group_out=hogbom_model_group,
-        description=f"Temporary single-plane {backend_label} continuum model.",
+        data_group_out=data_group_out,
+        description=(
+            f"Continuum model updated by {DECONVOLVERS[deconvolver].label} CLEAN."
+        ),
     )
-    model_name = hogbom_model_group["sky"]
-
-    T_make_hogbom_view = time.time() - start
-
-    # Högbom and Asp operate on real arrays and support both image precisions.
-    # Match the residual precision throughout and avoid copying arrays already
-    # in the required real dtype.
-    float_dtype = hogbom_xds[residual_name].real.dtype
-    hogbom_xds[residual_name] = hogbom_xds[residual_name].real.astype(
-        float_dtype, copy=False
+    cube_xds = plane_zero_cube(
+        img_xds,
+        {
+            image_data_group_in_name: (
+                "sky",
+                "point_spread_function",
+                "max_sidelobe_point_spread_function",
+            ),
+            image_data_group_out_name: ("sky",),
+        },
     )
-    psf = hogbom_xds[psf_name].real
-    hogbom_xds[psf_name] = psf.copy(
-        data=np.ascontiguousarray(psf.values, dtype=float_dtype)
+    support = continuum_clean_support(
+        img_xds, image_data_group_in_name, deconvolve_params
     )
-    hogbom_xds[model_name] = hogbom_xds[model_name].real.astype(float_dtype, copy=False)
+    if support is not None:
+        cube_xds["MASK"] = (cube_xds[residual_name].dims, support[:, None])
+        cube_xds.attrs["data_groups"][image_data_group_in_name]["mask"] = "MASK"
 
-    # ------------------------------------------------------------------
-    # Run the existing single-frequency cube model-update backend
-    # (Högbom or Asp).
-    # ------------------------------------------------------------------
-    start = time.time()
-
-    deconvolve_dict, hogbom_return_df = model_update_cube_single_field(
-        hogbom_xds,
-        deconvolver,
-        cube_deconvolve_params,
-        model_exists=not is_first_cycle,
+    start_deconvolve = time.time()
+    deconvolve_dict = deconvolve(
+        cube_xds,
+        algorithm=deconvolver,
+        deconvolve_params=deconvolve_params,
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
-        input_checked=True,
         kernels=kernels,
+        input_checked=True,
     )
-
-    T_hogbom = time.time() - start
-
-    # ------------------------------------------------------------------
-    # Copy the cube model back into Taylor term zero.
-    # ------------------------------------------------------------------
-    start = time.time()
-
-    if "SKY_MODEL" not in hogbom_xds:
-        raise RuntimeError(
-            f"The {backend_label} model-update backend did not produce SKY_MODEL."
-        )
-
-    model_zero = hogbom_xds["SKY_MODEL"].isel(
-        frequency=0,
-        drop=True,
-    )
-
-    if "SKY_MODEL" not in img_xds:
-        # Create all model Taylor terms, initialized to zero.
-        img_xds["SKY_MODEL"] = xr.zeros_like(residual)
-
-    # Use positional assignment because the Taylor coordinate need not
-    # literally contain the value zero.
-    img_xds["SKY_MODEL"].data[:, 0, ...] = model_zero.data
-    if write_back_deconvolver_residual:
-        img_xds[residual_name].data[:, 0, ...] = (
-            hogbom_xds[residual_name].isel(frequency=0, drop=True).data
-        )
-
-    _, continuum_model_group = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified={"sky": "SKY_MODEL"},
-        overwrite=True,
-    )
-    modify_data_groups_xds(
-        img_xds,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out=continuum_model_group,
-        description=f"Continuum model updated by {backend_label} CLEAN.",
-    )
-
-    T_copy_model = time.time() - start
-
-    return_df = pd.DataFrame(
+    end = time.time()
+    return deconvolve_dict, pd.DataFrame(
         {
-            "T_make_hogbom_view": [T_make_hogbom_view],
-            "T_hogbom": [T_hogbom],
-            "T_copy_model": [T_copy_model],
-            "T_model_update_cycle": [T_make_hogbom_view + T_hogbom + T_copy_model],
+            "T_deconvolve": [end - start_deconvolve],
+            "T_model_update_cycle": [end - start],
         }
     )
-
-    if hogbom_return_df is not None:
-        hogbom_return_df = hogbom_return_df.reset_index(drop=True)
-        return_df = pd.concat(
-            [return_df, hogbom_return_df],
-            axis=1,
-        )
-
-    return deconvolve_dict, return_df

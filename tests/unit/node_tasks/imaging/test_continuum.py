@@ -1198,10 +1198,8 @@ def test_weight_degrid_node_writes_in_place_and_returns_no_array_cache(monkeypat
     assert result["timing_node_tasks"].iloc[0].n_processing_set_children == 1
 
 
-@pytest.mark.parametrize("initial", [True, False])
-def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initial):
-    """Node and Taylor adapter preserve the controller's per-plane controls."""
-    import astroviper.processing_functions.imaging.model_update.model_update as cube_update
+def test_model_update_passes_the_per_plane_limits_to_the_deconvolver(monkeypatch):
+    import astroviper.processing_functions.imaging.model_update.deconvolve as deconvolve
     import astroviper.processing_functions.imaging.utils as imaging_utils
 
     dims = ("time", "taylor_term", "polarization", "l", "m")
@@ -1251,8 +1249,7 @@ def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initia
     class ReachedBackend(Exception):
         pass
 
-    def backend(image_arg, deconvolver, deconvolve_params, model_exists, **kwargs):
-        assert model_exists is (not initial)
+    def backend(image_arg, deconvolve_params, **kwargs):
         assert deconvolve_params["max_iter"] == 17
         assert deconvolve_params["max_cycles"] == 3
         np.testing.assert_array_equal(
@@ -1272,14 +1269,13 @@ def test_model_update_passes_cube_parameter_names_to_backend(monkeypatch, initia
         raise ReachedBackend
 
     monkeypatch.setattr(imaging_utils, "get_per_cycle_limits", controls)
-    monkeypatch.setattr(cube_update, "model_update_cube_single_field", backend)
+    monkeypatch.setattr(deconvolve, "deconvolve", backend)
     with pytest.raises(ReachedBackend):
         continuum_node.model_update_continuum_single_field(
             {"image": image},
             {
                 "cycle_control_params": params,
                 "cycle_control_state": controller,
-                "is_first_cycle": initial,
             },
         )
     assert params["max_iter_per_cycle"] == 5
@@ -1395,7 +1391,9 @@ def test_continuum_node_updates_controller_and_cumulative_flux(
             )
         return result, pd.DataFrame({"T_mtmfs": [0.25]})
 
-    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", native_backend)
+    monkeypatch.setattr(
+        model_update, "model_update_continuum_single_field", native_backend
+    )
     result = continuum_node.model_update_continuum_single_field(
         {"image": image},
         {
@@ -1559,7 +1557,7 @@ def test_mvc_stops_when_exact_taylor_zero_residual_grows_threefold(
         return result, None
 
     warnings = []
-    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
+    monkeypatch.setattr(model_update, "model_update_continuum_single_field", backend)
     monkeypatch.setattr("toolviper.utils.logger.warning", warnings.append)
     common = {
         "imager": "continuum_mvc_single_field",
@@ -1961,7 +1959,7 @@ def test_refreshed_continuum_residual_can_stop_on_entropy(monkeypatch):
         pytest.fail("An entropy-stopped residual must not run a model update")
 
     monkeypatch.setattr(
-        model_update, "model_update_mtmfs_single_field", unexpected_update
+        model_update, "model_update_continuum_single_field", unexpected_update
     )
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
@@ -2070,7 +2068,7 @@ def test_refreshed_stop_skips_model_update_and_preserves_counters(
         pytest.fail("A confirmed residual stop must not run a model update")
 
     monkeypatch.setattr(
-        model_update, "model_update_mtmfs_single_field", unexpected_update
+        model_update, "model_update_continuum_single_field", unexpected_update
     )
     image = _with_single_term_psf(image)
     result = continuum_node.model_update_continuum_single_field(
@@ -2458,61 +2456,6 @@ def test_converged_appends_take_no_accelerated_step(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "params,write_back",
-    [
-        ({}, False),
-        ({"cycle_acceleration": "none"}, False),
-        ({"cycle_acceleration": "conjugate_gradient"}, True),
-        ({"cycle_acceleration": "nesterov_momentum"}, False),
-    ],
-)
-def test_only_conjugate_gradient_writes_back_the_hogbom_residual(
-    monkeypatch, params, write_back
-):
-    from astroviper.processing_functions.imaging.utils import make_cycle_control_state
-
-    image = _acceleration_image(0).isel(taylor_term=slice(0, 1))
-    image["POINT_SPREAD_FUNCTION"] = (
-        ("time", "psf_taylor_order", "polarization", "l", "m"),
-        np.ones((1, 1, 2, 4, 4)),
-    )
-    image["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"] = (
-        ("time", "polarization"),
-        [[0.1, 0.1]],
-    )
-    image.attrs["data_groups"]["residual"]["primary_beam"] = "PRIMARY_BEAM"
-    controls = {
-        "max_iter": 10,
-        "threshold": 0.0,
-        "gain": 0.1,
-        "max_iter_per_cycle": 2,
-        "psf_sidelobe_factor": 1.0,
-        "min_psf_fraction": 0.05,
-        "max_psf_fraction": 0.8,
-    }
-    captured = {}
-
-    class ReachedBackend(Exception):
-        pass
-
-    def backend(image_arg, deconvolver, controls, **kwargs):
-        captured.update(kwargs)
-        raise ReachedBackend
-
-    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
-    with pytest.raises(ReachedBackend):
-        continuum_node.model_update_continuum_single_field(
-            {"image": image},
-            {
-                "cycle_control_state": make_cycle_control_state(**controls),
-                "cycle_control_params": {**controls, "primary_beam_limit": 0.2},
-                **params,
-            },
-        )
-    assert captured["write_back_deconvolver_residual"] is write_back
-
-
-@pytest.mark.parametrize(
     "cycle_acceleration,expected",
     [
         ("conjugate_gradient", [True, False, False, True]),
@@ -2653,7 +2596,7 @@ def test_plain_step_planes_follow_the_residual_the_model_update_ends_with(
         captured["planes"] = plain_step_planes
         return args[-1], xr.Dataset()
 
-    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
+    monkeypatch.setattr(model_update, "model_update_continuum_single_field", backend)
     monkeypatch.setattr(acceleration, "conjugate_gradient_model_step", step)
     monkeypatch.setattr(acceleration, "nesterov_momentum_model_step", step)
     monkeypatch.setattr(
@@ -2768,7 +2711,7 @@ def test_accelerated_imaging_cycles_book_the_flux_of_the_accelerated_model(
             )
         return result, None
 
-    monkeypatch.setattr(model_update, "model_update_mtmfs_single_field", backend)
+    monkeypatch.setattr(model_update, "model_update_continuum_single_field", backend)
     monkeypatch.setattr(
         continuum_node,
         "_prepare_continuum_image",
@@ -2889,7 +2832,7 @@ def test_continuum_stopping_and_model_update_share_effective_beam_limit(
         raise BackendReached
 
     monkeypatch.setattr(
-        model_update, "model_update_mtmfs_single_field", inspect_model_update
+        model_update, "model_update_continuum_single_field", inspect_model_update
     )
     with pytest.raises(BackendReached):
         continuum_node.model_update_continuum_single_field(
