@@ -2186,6 +2186,11 @@ class ImagerContinuum(Imager):
         Whether the model update uses an approximate Hessian, so that the
         model-update node checks the refreshed residual for divergence
         (except with Asp).
+    caches : tuple of (str, str)
+        The caches of the imager besides the imaging weights: the name of each
+        in :data:`~astroviper.utils.continuum_cache.CONTINUUM_CACHES` and the
+        memory-mode parameter that places it
+        (:func:`~astroviper.utils.continuum_cache.kept_caches`).
     """
 
     imaging_kind = "continuum"
@@ -2193,6 +2198,7 @@ class ImagerContinuum(Imager):
     static_variables = ()
     model_state_variables = ()
     approximate_hessian = None
+    caches = ()
 
     @staticmethod
     @shares_param_docs

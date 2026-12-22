@@ -500,6 +500,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
     static_variables = ("PRIMARY_BEAM_REFERENCE",)
     model_state_variables = ("SKY_MODEL",)
     approximate_hessian = False
+    caches = (("mfs_visibility_grid", "visibility_memory_mode"),)
 
     @staticmethod
     def imaging_setup(

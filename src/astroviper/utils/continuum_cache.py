@@ -49,6 +49,31 @@ CONTINUUM_CACHES = {
 }
 
 
+def kept_caches(caches, memory_modes):
+    """Name the caches that a continuum run keeps, and where it keeps each.
+
+    Parameters
+    ----------
+    caches : tuple of (str, str)
+        The ``caches`` of a continuum imager: the name of each cache in
+        ``CONTINUUM_CACHES`` and the memory-mode parameter that places it.
+    memory_modes : dict
+        The value of each of those parameters.
+
+    Returns
+    -------
+    dict of str to str
+        ``"in_place"`` or ``"in_memory"`` by cache name, in the order of
+        ``caches``; a cache whose memory mode is ``"recompute"`` is not kept
+        and not listed.
+    """
+    return {
+        name: memory_modes[parameter]
+        for name, parameter in caches
+        if memory_modes[parameter] in ("in_place", "in_memory")
+    }
+
+
 def cache_array_dims(array):
     """The dimension names of a Zarr array.
 

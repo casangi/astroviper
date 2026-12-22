@@ -37,6 +37,7 @@ from astroviper.utils.continuum_cache import (
 from astroviper.utils.continuum_cache import (
     cache_array_dims,
     create_cache_arrays,
+    kept_caches,
     mapping_with_task_caches,
     merge_task_caches,
     open_cache_group,
@@ -3403,6 +3404,13 @@ def image_continuum_single_field(
     )
 
     imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
+    kept = kept_caches(
+        imager.caches,
+        {
+            "visibility_memory_mode": visibility_memory_mode,
+            "wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode,
+        },
+    )
 
     start = time.time()
     image_store = write_zarr_image_store(img_xds, image_store, overwrite=overwrite)
@@ -3493,10 +3501,7 @@ def image_continuum_single_field(
     # selection unchanged.
     select_correlations(node_task_data_mapping, correlation_selections)
 
-    if (
-        imager.image_formation == "partition"
-        and wideband_primary_beam_memory_mode == "in_place"
-    ):
+    if kept.get("wideband_primary_beam") == "in_place":
         start = time.time()
         _create_wideband_primary_beam_cache_store(
             image_store,
@@ -3510,7 +3515,7 @@ def image_continuum_single_field(
             time.time() - start
         )
 
-    if imager.image_formation == "reduced" and visibility_memory_mode == "in_place":
+    if kept.get("mfs_visibility_grid") == "in_place":
         start = time.time()
         _create_mfs_visibility_grid_cache_store(
             image_store,
@@ -3524,7 +3529,7 @@ def image_continuum_single_field(
             time.time() - start
         )
 
-    if imager.image_formation == "partition" and visibility_memory_mode == "in_place":
+    if kept.get("mvc_visibility_grid") == "in_place":
         start = time.time()
         _create_mvc_visibility_grid_cache_store(
             image_store,
@@ -3756,10 +3761,7 @@ def image_continuum_single_field(
                 append_input_params["auto_mask_state"] = last_cycle_return_dict[
                     "auto_mask_state"
                 ]
-                if (
-                    imager.image_formation == "reduced"
-                    and visibility_memory_mode == "in_memory"
-                ):
+                if kept.get("mfs_visibility_grid") == "in_memory":
                     if observed_visibility_grid_xds is None:
                         raise RuntimeError(
                             "No cached observed-data MFS grid is available for "
@@ -3781,21 +3783,13 @@ def image_continuum_single_field(
                     weight_cache_mapping,
                     "imaging_weights",
                 )
-            if (
-                imager.image_formation == "partition"
-                and not is_first_cycle
-                and wideband_primary_beam_memory_mode == "in_memory"
-            ):
+            if not is_first_cycle and kept.get("wideband_primary_beam") == "in_memory":
                 cycle_node_task_data_mapping = mapping_with_task_caches(
                     cycle_node_task_data_mapping,
                     pb_cache_mapping,
                     "wideband_primary_beam",
                 )
-            if (
-                imager.image_formation == "partition"
-                and not is_first_cycle
-                and visibility_memory_mode == "in_memory"
-            ):
+            if not is_first_cycle and kept.get("mvc_visibility_grid") == "in_memory":
                 cycle_node_task_data_mapping = mapping_with_task_caches(
                     cycle_node_task_data_mapping,
                     observed_visibility_grid_mapping,
@@ -3842,10 +3836,7 @@ def image_continuum_single_field(
                 static_xds = cycle_return_dict.pop("static_xds")
                 restoration_xds = cycle_return_dict.pop("restoration_xds", None)
 
-                if (
-                    imager.image_formation == "reduced"
-                    and visibility_memory_mode == "in_memory"
-                ):
+                if kept.get("mfs_visibility_grid") == "in_memory":
                     observed_visibility_grid_xds = cycle_return_dict.get(
                         "observed_visibility_grid_xds"
                     )
@@ -3855,10 +3846,7 @@ def image_continuum_single_field(
                             "observed-data visibility-grid cache."
                         )
 
-                if (
-                    imager.image_formation == "partition"
-                    and visibility_memory_mode == "in_memory"
-                ):
+                if kept.get("mvc_visibility_grid") == "in_memory":
                     observed_visibility_grid_mapping = cycle_return_dict.get(
                         "observed_visibility_grid_mapping"
                     )
@@ -3924,11 +3912,7 @@ def image_continuum_single_field(
                 weight_cache_is_active = True
 
             # Store frequency-dependent primary beam in the cache if running as mvc
-            if (
-                imager.image_formation == "partition"
-                and is_first_cycle
-                and wideband_primary_beam_memory_mode == "in_memory"
-            ):
+            if is_first_cycle and kept.get("wideband_primary_beam") == "in_memory":
                 pb_cache_mapping = cycle_return_dict.get("pb_cache_mapping")
                 if pb_cache_mapping is None:
                     raise RuntimeError(
@@ -4028,18 +4012,9 @@ def image_continuum_single_field(
             timing_distributed_application["T_persist_imaging_weights"] = (
                 time.time() - persist_start
             )
-        if (
-            imager.image_formation == "partition"
-            and wideband_primary_beam_memory_mode == "in_place"
-        ):
-            remove_cache_group(image_store, "wideband_primary_beam")
-        if (
-            imager.image_formation == "partition"
-            and visibility_memory_mode == "in_place"
-        ):
-            remove_cache_group(image_store, "mvc_visibility_grid")
-        if imager.image_formation == "reduced" and visibility_memory_mode == "in_place":
-            remove_cache_group(image_store, "mfs_visibility_grid")
+        for cache_name, memory_mode in kept.items():
+            if memory_mode == "in_place":
+                remove_cache_group(image_store, cache_name)
         _write_continuum_image(
             output_image,
             image_store,

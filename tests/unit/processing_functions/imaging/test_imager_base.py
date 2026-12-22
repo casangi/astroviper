@@ -28,6 +28,7 @@ def test_the_constants_of_the_continuum_family():
     assert ImagerContinuum.static_variables == ()
     assert ImagerContinuum.model_state_variables == ()
     assert ImagerContinuum.approximate_hessian is None
+    assert ImagerContinuum.caches == ()
 
 
 @pytest.mark.parametrize(

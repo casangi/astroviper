@@ -8,6 +8,7 @@ from astroviper.utils.continuum_cache import (
     CONTINUUM_CACHES,
     cache_array_dims,
     create_cache_arrays,
+    kept_caches,
     mapping_with_task_caches,
     merge_task_caches,
     open_cache_group,
@@ -90,6 +91,25 @@ def test_cache_group_replacement_and_repeated_removal_keep_the_store(tmp_path):
     root = zarr.open_group(store, mode="r", use_consolidated=False)
     assert CONTINUUM_CACHES["imaging_weights"]["group"] not in root
     np.testing.assert_array_equal(root["PUBLIC"][:], [42.0])
+
+
+def test_kept_caches_lists_the_caches_not_recomputed_in_their_order():
+    caches = (
+        ("wideband_primary_beam", "wideband_primary_beam_memory_mode"),
+        ("mvc_visibility_grid", "visibility_memory_mode"),
+    )
+    modes = {
+        "visibility_memory_mode": "in_place",
+        "wideband_primary_beam_memory_mode": "in_memory",
+    }
+    kept = kept_caches(caches, modes)
+    assert list(kept.items()) == [
+        ("wideband_primary_beam", "in_memory"),
+        ("mvc_visibility_grid", "in_place"),
+    ]
+    modes["wideband_primary_beam_memory_mode"] = "recompute"
+    assert kept_caches(caches, modes) == {"mvc_visibility_grid": "in_place"}
+    assert kept_caches((), modes) == {}
 
 
 def test_single_leaf_cache_mapping_keeps_a_mapping_and_normalizes_a_leaf():

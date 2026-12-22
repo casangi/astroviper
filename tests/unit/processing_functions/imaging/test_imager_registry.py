@@ -54,19 +54,24 @@ CONSTANTS = {
 }
 
 # (image_formation, static_variables, model_state_variables,
-# approximate_hessian) of each continuum imager.
+# approximate_hessian, caches) of each continuum imager.
 CONTINUUM_CONSTANTS = {
     "continuum_single_field": (
         "reduced",
         ("PRIMARY_BEAM_REFERENCE",),
         ("SKY_MODEL",),
         False,
+        (("mfs_visibility_grid", "visibility_memory_mode"),),
     ),
     "continuum_mvc_single_field": (
         "partition",
         (),
         ("SKY_MODEL", "PRIMARY_BEAM"),
         True,
+        (
+            ("wideband_primary_beam", "wideband_primary_beam_memory_mode"),
+            ("mvc_visibility_grid", "visibility_memory_mode"),
+        ),
     ),
 }
 
@@ -147,6 +152,7 @@ def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
         imager.static_variables,
         imager.model_state_variables,
         imager.approximate_hessian,
+        imager.caches,
     ) == CONTINUUM_CONSTANTS[name]
     assert tuple(m for m in METHODS if m not in DEFINED[name]) == CONTINUUM_DEFINED
     for method in CONTINUUM_DEFINED:

@@ -1808,6 +1808,10 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
     static_variables = ()
     model_state_variables = ("SKY_MODEL", "PRIMARY_BEAM")
     approximate_hessian = True
+    caches = (
+        ("wideband_primary_beam", "wideband_primary_beam_memory_mode"),
+        ("mvc_visibility_grid", "visibility_memory_mode"),
+    )
 
     @staticmethod
     def imaging_setup(

@@ -1518,6 +1518,16 @@ def residual_update_continuum_single_field(
 
     imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
 
+    from astroviper.utils.continuum_cache import kept_caches
+
+    kept = kept_caches(
+        imager.caches,
+        {
+            "visibility_memory_mode": visibility_memory_mode,
+            "wideband_primary_beam_memory_mode": wideband_primary_beam_memory_mode,
+        },
+    )
+
     # =============================================================
     # Resolve the task-local MVC primary beam
     # =============================================================
@@ -1652,29 +1662,25 @@ def residual_update_continuum_single_field(
     pb_xds = None
     mvc_observed_visibility_grid_xds = None
 
-    if (
-        imager.image_formation == "partition"
-        and is_first_cycle
-        and wideband_primary_beam_memory_mode in ("in_memory", "in_place")
-    ):
+    if is_first_cycle and "wideband_primary_beam" in kept:
         pb_xds = _extract_mvc_primary_beam_xds(img_xds, task_coords, task_id)
-        if wideband_primary_beam_memory_mode == "in_place":
+        if kept["wideband_primary_beam"] == "in_place":
             _write_wideband_primary_beam_in_place(pb_xds, image_store, io_engine)
             pb_xds = None
 
-    if imager.image_formation == "partition":
-        if is_first_cycle and visibility_memory_mode != "recompute":
-            img_xds, mvc_observed_visibility_grid_xds = (
-                _extract_mvc_observed_visibility_grid(img_xds)
+    if is_first_cycle and "mvc_visibility_grid" in kept:
+        img_xds, mvc_observed_visibility_grid_xds = (
+            _extract_mvc_observed_visibility_grid(img_xds)
+        )
+        if kept["mvc_visibility_grid"] == "in_place":
+            _write_mvc_visibility_grid_in_place(
+                mvc_observed_visibility_grid_xds,
+                image_store,
+                io_engine,
             )
-            if visibility_memory_mode == "in_place":
-                _write_mvc_visibility_grid_in_place(
-                    mvc_observed_visibility_grid_xds,
-                    image_store,
-                    io_engine,
-                )
-                mvc_observed_visibility_grid_xds = None
+            mvc_observed_visibility_grid_xds = None
 
+    if imager.image_formation == "partition":
         # Taylor numerators and normalization sums have already been formed by
         # this map task.  Keep the channel PB only in pb_xds for later model
         # prediction and do not send any frequency-sized image through reduce.
@@ -3168,7 +3174,7 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
     )
 
     imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-    if imager.image_formation == "partition":
+    if "mfs_visibility_grid" not in dict(imager.caches):
         # MVC caches are task-local and have already been applied before each
         # map task's inverse FFT and Taylor construction.
         return None
