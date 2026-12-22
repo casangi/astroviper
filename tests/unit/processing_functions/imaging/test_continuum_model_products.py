@@ -8,8 +8,14 @@ import pytest
 import xarray as xr
 from dask import delayed
 
-from astroviper.processing_functions.imaging import imager_continuum_base
+from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+    check_continuum_model_controls,
+    check_continuum_model_products,
+)
 from astroviper.processing_functions.imaging.model_update import model_update
+from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs import (
+    deconvolver_mtmfs,
+)
 from tests.utils.continuum_images import make_runaway_taylor_image
 
 
@@ -54,7 +60,7 @@ def test_invalid_runtime_products_precede_backend_and_mutation(
     def unexpected(*args, **kwargs):
         pytest.fail("backend entered before rejecting invalid runtime products")
 
-    monkeypatch.setattr(imager_continuum_base, "model_update_native_mtmfs", unexpected)
+    monkeypatch.setattr(deconvolver_mtmfs, "model_update_native_mtmfs", unexpected)
     with pytest.raises((TypeError, ValueError), match=message):
         model_update.model_update_mtmfs_single_field(
             image, "mtmfs", controls, input_checked=input_checked
@@ -85,7 +91,7 @@ def test_shared_product_validation_does_not_load_pixels():
             )
         )
     storage = [product.data for product in products]
-    imager_continuum_base.check_continuum_model_products(
+    check_continuum_model_products(
         products[0], products[1], deconvolver="mtmfs", model=products[2]
     )
     assert all(
@@ -107,7 +113,7 @@ def test_product_alignment_requires_same_sky_grid(product, fault):
     else:
         candidate = candidate.assign_coords(l=candidate.l + 1.0)
     with pytest.raises(ValueError, match="incompatible l"):
-        imager_continuum_base.check_continuum_model_products(
+        check_continuum_model_products(
             residual,
             candidate if product == "psf" else psf,
             deconvolver="mtmfs",
@@ -123,5 +129,5 @@ def test_valid_controls_preserve_scalar_and_plane_arrays(scalar):
         "max_iter_per_cycle_updated": 2 if scalar else np.array([[[2]]]),
     }
     originals = {name: value for name, value in controls.items()}
-    imager_continuum_base.check_continuum_model_controls(controls, image.SKY_RESIDUAL)
+    check_continuum_model_controls(controls, image.SKY_RESIDUAL)
     assert all(controls[name] is value for name, value in originals.items())

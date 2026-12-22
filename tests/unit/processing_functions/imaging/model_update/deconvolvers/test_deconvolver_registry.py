@@ -1,6 +1,7 @@
 """The registry of the deconvolvers, and the names config_check and the schemas take from it."""
 
 import importlib
+import inspect
 import json
 import pathlib
 
@@ -81,7 +82,7 @@ def test_every_registered_deconvolver_declares_its_basis_and_imaging_kinds(name)
     assert deconvolver.name == name
     assert (deconvolver.model_basis, deconvolver.imaging_kinds) == CONSTANTS[name]
     for method in ("deconvolve", "prepare_restoration"):
-        assert isinstance(deconvolver.__dict__[method], staticmethod)
+        assert isinstance(inspect.getattr_static(deconvolver, method), staticmethod)
 
 
 # The messages of check_deconvolver before the registry existed.

@@ -70,6 +70,14 @@ DIRECT_STAGE_IMPORTS = {
     ): "the graph nodes of the continuum's global imaging weights",
     (
         "node_tasks/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum",
+    ): "the beam fit of the reduced PSF, which the first append node runs",
+    (
+        "node_tasks/imaging/image_continuum_single_field.py",
+        "astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid",
+    ): "the residual of the reduced MFS grids, observed minus model",
+    (
+        "node_tasks/imaging/image_continuum_single_field.py",
         "astroviper.processing_functions.imaging.model_update.cycle_acceleration",
     ): "the continuum's cycle acceleration, which its append node runs between model updates",
     (
@@ -85,8 +93,10 @@ DIRECT_STAGE_IMPORTS = {
 #: The functions of the stage packages that the public API exports, meant for
 #: direct calls, which keep their configuration checks.
 EXPORTED_STAGE_FUNCTIONS = {
+    "accumulate_continuum_model",
     "correct_sky_by_primary_beam",
     "model_update_mtmfs_single_field",
+    "prepare_model_uv_continuum_single_field",
     "restore_image",
 }
 

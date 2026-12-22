@@ -177,15 +177,15 @@ CHAIN = {
     (f"{IM}/imaging_cycle.py", "imaging_cycle"): KEYWORD,
     (f"{IM}/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (
-        f"{IM}/imager_continuum_single_field.py",
+        f"{IM}/residual_update/prepare_continuum_model.py",
         "prepare_model_uv_continuum_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imager_continuum_mvc_single_field.py",
+        f"{IM}/residual_update/prepare_continuum_model.py",
         "prepare_model_uv_mvc_single_field",
     ): KEYWORD,
     (
-        f"{IM}/imager_continuum_base.py",
+        f"{IM}/residual_update_continuum_single_field.py",
         "residual_update_continuum_single_field",
     ): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
@@ -1667,7 +1667,7 @@ def test_the_walk_sees_every_edge(tree):
         # a static method by its class, and a function by the attribute of
         # the module a static method imports
         (
-            (f"{IM}/imager_continuum_mvc_single_field.py", "prepare_model_uv_mvc_single_field"),
+            (f"{IM}/residual_update/prepare_continuum_model.py", "prepare_model_uv_mvc_single_field"),
             (f"{GR}/anti_alias/gridder_anti_alias.py", "GridderAntiAlias.image_to_uv"),
         ),
         ((f"{DC}/aspclean/deconvolver_asp.py", "DeconvolverAsp.deconvolve"), (deconvolve, "asp_clean")),
@@ -1679,23 +1679,23 @@ def test_the_walk_sees_every_edge(tree):
         ),
         # a method read on a name bound to a read of a registry (imager)
         (
-            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
+            (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.imaging_setup"),
         ),
         (
-            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
+            (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.imaging_setup"),
         ),
         (
-            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
+            (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.residual_update"),
         ),
         (
-            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
+            (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.residual_update"),
         ),
         (
-            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
+            (f"{IM}/residual_update_continuum_single_field.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.prepare_combine"),
         ),
         (
@@ -1765,7 +1765,7 @@ MUTANTS = {
     ),
     "a registry read into a name, its method called without kernels": (
         "forwards",
-        f"{IM}/imager_continuum_base.py",
+        f"{IM}/residual_update_continuum_single_field.py",
         "            gridder=gridder,\n            kernels=kernels,\n        )\n\n"
         '        timing["T_prep"]',
         '            gridder=gridder,\n        )\n\n        timing["T_prep"]',
@@ -1903,7 +1903,7 @@ MUTANTS = {
     ),
     "a missing parameter": (
         "signatures",
-        f"{IM}/imager_continuum_base.py",
+        f"{IM}/residual_update_continuum_single_field.py",
         "    kernels: str | dict | None = None,\n    input_checked: bool = False,\n",
         "    input_checked: bool = False,\n",
         "no keyword-only kernels",

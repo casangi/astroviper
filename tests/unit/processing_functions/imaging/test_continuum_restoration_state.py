@@ -6,15 +6,15 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-    finalize_mvc_taylor_normal_equations,
-    make_mvc_taylor_normal_equation_contributions,
-)
-from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-    fit_mfs_primary_beam_taylor,
-)
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     convert_primary_beam_to_reference_frequency,
+)
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    fit_mfs_primary_beam_taylor,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
 )
 from tests.unit.processing_functions.imaging.test_continuum_contracts import _mvc_inputs
 
@@ -206,7 +206,7 @@ def test_global_append_refuses_a_target_that_does_not_contain_the_psf_beam(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.imager_continuum_base"
+        "astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum"
     )
     polarization = importlib.import_module(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis"

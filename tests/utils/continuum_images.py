@@ -3,6 +3,11 @@
 import numpy as np
 import xarray as xr
 
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
+)
+
 
 def make_continuum_image(
     psf_axis="psf_taylor_order",
@@ -351,3 +356,70 @@ def make_single_term_faint_source_image(white_noise_outside_mask=False):
         },
     )
     return image, sky, mask
+
+
+def convert_mvc_cubes_to_taylor_normal_equations(
+    residual_cube,
+    psf_cube,
+    primary_beam_cube,
+    residual_normalization,
+    psf_normalization,
+    *,
+    n_taylor_terms,
+    reference_frequency,
+    primary_beam_limit=0.2,
+    mvc_model_update_approximation="local_beam_moments",
+):
+    """The MVC Taylor normal equations of complete channel cubes.
+
+    The contributions of the map tasks and their finalization in one call. The
+    continuum application runs the two apart, so that no channel cube enters
+    its reduce graph.
+
+    Parameters
+    ----------
+    residual_cube : xarray.DataArray
+        Frequency-resolved residual image cube.
+    psf_cube : xarray.DataArray
+        Frequency-resolved PSF image cube.
+    primary_beam_cube : xarray.DataArray
+        Frequency-resolved primary-beam cube.
+    residual_normalization : xarray.DataArray
+        Per-channel residual normalization weights.
+    psf_normalization : xarray.DataArray
+        Per-channel PSF normalization weights.
+    n_taylor_terms : int
+        Number of sky-model Taylor coefficients.
+    reference_frequency : float
+        Taylor-expansion reference frequency in Hz.
+    primary_beam_limit : float, optional
+        Minimum common primary-beam response used by the Taylor solution.
+    mvc_model_update_approximation : {"channel_psf", "local_beam_moments"}, optional
+        MVC approximation used to construct the Taylor residuals and PSFs.
+
+    Returns
+    -------
+    residual_taylor : xarray.DataArray
+        Normalized MVC Taylor residual planes.
+    psf_taylor : xarray.DataArray or None
+        Normalized Taylor PSF/Hessian planes.
+    effective_primary_beam : xarray.DataArray
+        Imaging-weighted common primary beam.
+    """
+    if residual_cube.sizes.get("frequency", 0) < int(n_taylor_terms):
+        raise ValueError(
+            f"MVC requires at least n_taylor_terms={int(n_taylor_terms)} channels; received "
+            f"{residual_cube.sizes.get('frequency', 0)}."
+        )
+    contributions = make_mvc_taylor_normal_equation_contributions(
+        residual_cube,
+        psf_cube,
+        primary_beam_cube,
+        residual_normalization,
+        psf_normalization,
+        n_taylor_terms=n_taylor_terms,
+        reference_frequency=reference_frequency,
+        primary_beam_limit=primary_beam_limit,
+        mvc_model_update_approximation=mvc_model_update_approximation,
+    )
+    return finalize_mvc_taylor_normal_equations(contributions)

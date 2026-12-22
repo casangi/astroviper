@@ -51,7 +51,7 @@ def test_direct_residual_entries_validate_before_reading_data(kind):
         function = ImagerCubeSingleField.residual_update
     else:
         function = importlib.import_module(
-            "astroviper.processing_functions.imaging.imager_continuum_base"
+            "astroviper.processing_functions.imaging.residual_update_continuum_single_field"
         ).residual_update_continuum_single_field
     # Supply inert values for required data arguments: validation must run first.
     arguments = {
@@ -148,7 +148,7 @@ def test_continuum_gridder_keeps_runtime_filtering_when_config_checked(
 @pytest.mark.parametrize("basis", ["invalid", "LINEAR"])
 def test_continuum_model_preparation_rejects_basis_before_reading_model(basis):
     module = importlib.import_module(
-        "astroviper.processing_functions.imaging.imager_continuum_single_field"
+        "astroviper.processing_functions.imaging.residual_update.prepare_continuum_model"
     )
     with pytest.raises(ValueError, match="instrument_polarization_basis"):
         module.prepare_model_uv_continuum_single_field(
@@ -256,7 +256,7 @@ def test_model_update_node_checks_once_then_calls_checked_processing(
         "astroviper.node_tasks.imaging.image_continuum_single_field"
     )
     processing = importlib.import_module(
-        "astroviper.processing_functions.imaging.imager_continuum_base"
+        "astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.deconvolver_mtmfs"
     )
     check = Mock(wraps=config_check.check_model_update)
     monkeypatch.setattr(config_check, "check_model_update", check)

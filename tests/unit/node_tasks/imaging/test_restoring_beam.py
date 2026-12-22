@@ -140,7 +140,7 @@ def stop_after_the_psf_checks(monkeypatch):
         raise _Reached
 
     monkeypatch.setattr(
-        imager_continuum_single_field, "_finalize_reference_primary_beam", reached
+        imager_continuum_single_field, "finalize_reference_primary_beam", reached
     )
 
 

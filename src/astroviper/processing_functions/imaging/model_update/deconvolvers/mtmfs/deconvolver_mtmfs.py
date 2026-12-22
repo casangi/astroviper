@@ -3,6 +3,10 @@
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
     DeconvolverTaylorTerms,
 )
+from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean import (
+    model_update_native_mtmfs,
+    mtmfs_principal_residual_for_restoration,
+)
 
 
 class DeconvolverMtmfs(DeconvolverTaylorTerms):
@@ -29,8 +33,8 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
         kernels: str | dict | None = None,
         input_checked=False,
     ):
-        """:meth:`DeconvolverTaylorTerms.deconvolve` by ``model_update_native_mtmfs`` of
-        :mod:`~astroviper.processing_functions.imaging.imager_continuum_base`.
+        """:meth:`DeconvolverTaylorTerms.deconvolve` by
+        :func:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.model_update_native_mtmfs`.
 
         The threads are those of the kernel's FFTs; the timing holds
         ``T_mtmfs`` too.
@@ -41,11 +45,7 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
             Not used: no kernel of the MT-MFS model update has other
             implementations (see :mod:`astroviper._kernels`).
         """
-        from astroviper.processing_functions.imaging import (
-            imager_continuum_base,
-        )
-
-        return imager_continuum_base.model_update_native_mtmfs(
+        return model_update_native_mtmfs(
             img_xds,
             deconvolve_params,
             residual_name,
@@ -61,13 +61,7 @@ class DeconvolverMtmfs(DeconvolverTaylorTerms):
     def prepare_restoration(residual_da, psf_da):
         """:meth:`DeconvolverTaylorTerms.prepare_restoration`: the principal solution of the Taylor residual.
 
-        A copy, made by ``mtmfs_principal_residual_for_restoration`` of
-        :mod:`~astroviper.processing_functions.imaging.imager_continuum_base`.
+        A copy, made by
+        :func:`~astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.mtmfs_principal_residual_for_restoration`.
         """
-        from astroviper.processing_functions.imaging import (
-            imager_continuum_base,
-        )
-
-        return imager_continuum_base.mtmfs_principal_residual_for_restoration(
-            residual_da, psf_da
-        )
+        return mtmfs_principal_residual_for_restoration(residual_da, psf_da)

@@ -2,10 +2,12 @@
 
 import pytest
 
-from astroviper.processing_functions.imaging import imager_continuum_base
 from astroviper.processing_functions.imaging.model_update import deconvolve
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
+)
+from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs import (
+    deconvolver_mtmfs,
 )
 
 
@@ -45,7 +47,7 @@ def test_mtmfs_passes_every_argument_to_the_continuum_adapter(
 ):
     calls = []
     monkeypatch.setattr(
-        imager_continuum_base,
+        deconvolver_mtmfs,
         "model_update_native_mtmfs",
         lambda *args, **kwargs: calls.append((args, kwargs)) or "results",
     )

@@ -2667,9 +2667,11 @@ def _prepare_continuum_image(
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
-        check_continuum_taylor_layout,
+    from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
         point_spread_function_gaussian_fit_continuum,
+    )
+    from astroviper.processing_functions.imaging.utils.taylor_planes import (
+        check_continuum_taylor_layout,
     )
 
     config = _resolve_continuum_append_configuration(
@@ -3195,15 +3197,16 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
     if observed_grid_xds is None:
         raise KeyError("The cached observed-data MFS visibility grid is missing.")
 
-    from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-        form_mfs_residual_grid_from_cache,
+    from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
+        form_residual_grid_from_cache,
     )
 
-    form_mfs_residual_grid_from_cache(
+    form_residual_grid_from_cache(
         observed_grid_xds,
         image_xds,
         image_data_group_in_observed=image_data_group_name,
         image_data_group_in_model=image_data_group_name,
+        grid_kind="MFS",
     )
     return None
 

@@ -13,6 +13,9 @@ from astroviper.processing_functions.imaging.config_check._predicates import (
     check_primary_beam_limit,
     check_taylor_count,
 )
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    check_continuum_taylor_layout,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # ========================================================================
@@ -847,10 +850,6 @@ def check_model_products(
     # Continuum processing owns its product contract; cube validation stays here.
     model_name = groups.get(image_data_group_out_name, {}).get("sky", "SKY_MODEL")
     if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.imager_continuum_base import (
-            check_continuum_model_products,
-        )
-
         check_continuum_model_products(
             residual,
             psf,
@@ -1025,10 +1024,6 @@ def check_model_products(
     # --- Derived per-plane controls ---
     # Validate every runtime limit before the first image plane can be modified.
     if mode.imaging_kind == "continuum":
-        from astroviper.processing_functions.imaging.imager_continuum_base import (
-            check_continuum_model_controls,
-        )
-
         check_continuum_model_controls(controls, residual)
     else:
         expected_control_shape = (
@@ -1583,3 +1578,144 @@ def check_psf_fit_counts(name, value):
         raise ValueError(message)
     if name == "npix_window" and np.any(values % 2 == 0):
         raise ValueError("npix_window must contain odd counts.")
+
+
+@shares_param_docs
+def check_continuum_model_products(residual, psf, *, deconvolver, model=None):
+    """Check actual model-update products before any image plane is changed.
+
+    Parameters
+    ----------
+    residual, psf : xarray.DataArray
+        Residual Taylor stack and corresponding PSF Taylor-order stack.
+    deconvolver : {"hogbom", "asp", "mtmfs"}
+        Deconvolution algorithm for the model update. ``"hogbom"`` (C++,
+        threaded across planes) requires one Taylor term. Use ``"mtmfs"``
+        for two to four terms. ``"asp"``
+        (C++, adaptive scale pixel) cleans Taylor term zero only and needs
+        ``image_params["n_taylor_terms"] = 1``. In MVC its significance test
+        (``asp_scale_significance``) needs a ``clean_mask`` or an automatic mask
+        that leaves more pixels of the primary-beam support outside it than the
+        image has outside that support: Asp takes the noise from the median
+        absolute deviation of the pixels outside its mask, and MVC sets the
+        residual to 0 outside the support. Without either that noise is 0, or
+        after the residual-shaped components that of their sidelobes there (a
+        warning is logged). ``"mtmfs"`` (C++, multi-term multi-frequency
+        synthesis) cleans the Taylor terms together and needs
+        ``image_params["n_taylor_terms"]`` from 2 to 4. Other values are
+        refused before anything is written, without substituting another algorithm
+        or Taylor order.
+    model : xarray.DataArray, optional
+        Existing model, when present. Its basis and geometry must match the
+        residual. A first update may create this product after validation.
+
+    Notes
+    -----
+    Checks inspect dimensions, precision, and coordinates without reading image
+    pixels. Configuration validation, masks, and numerical Hessian diagnostics
+    are handled separately. No products are changed or converted.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_deconvolver_taylor_terms,
+    )
+
+    # --- Taylor stacks and backend capacity ---
+    # The actual residual fixes every PSF order even for prechecked configuration.
+    nterms = residual.sizes.get("taylor_term")
+    check_continuum_taylor_layout(
+        residual,
+        name=residual.name,
+        term_dimension="taylor_term",
+        expected_count=nterms,
+    )
+    check_continuum_taylor_layout(
+        psf,
+        name=psf.name,
+        term_dimension="psf_taylor_order",
+        expected_count=2 * nterms - 1,
+    )
+    check_deconvolver_taylor_terms(deconvolver, nterms)
+
+    # --- Working precision ---
+    # Native residual updates require real floating storage. Matching precision
+    # prevents hidden conversions and applies to both PSF and existing model.
+    if residual.dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise TypeError("Residual products must use float32 or float64.")
+
+    # --- Model basis and shared product geometry ---
+    # Equal array shapes alone do not guarantee the same sky coordinates.
+    for product in (psf, model):
+        if product is None:
+            continue
+        name = product.name
+        if product.dtype != residual.dtype:
+            raise TypeError(
+                f"{name} and residual must have the same working precision."
+            )
+        if product is model:
+            check_continuum_taylor_layout(
+                model, name=name, term_dimension="taylor_term", expected_count=nterms
+            )
+            if (
+                "taylor_term" in model.coords
+                and "taylor_term" in residual.coords
+                and not np.array_equal(model.taylor_term, residual.taylor_term)
+            ):
+                raise ValueError(
+                    f"{name} and residual have incompatible taylor_term coordinates."
+                )
+        for dimension in ("time", "polarization", "l", "m"):
+            if product.sizes[dimension] != residual.sizes[dimension]:
+                raise ValueError(
+                    f"{name} and residual have incompatible {dimension} geometry."
+                )
+            if (
+                dimension in product.coords
+                and dimension in residual.coords
+                and not np.array_equal(product[dimension], residual[dimension])
+            ):
+                raise ValueError(
+                    f"{name} and residual have incompatible {dimension} coordinates."
+                )
+
+
+def check_continuum_model_controls(controls, residual):
+    """Check derived per-plane limits against an actual residual Taylor stack.
+
+    Parameters
+    ----------
+    controls : mapping
+        Supplied runtime limits. Scalars or (time, 1, polarization) arrays are
+        accepted; supplied values must be finite and nonnegative, with integer
+        dtype for iteration limits.
+    residual : xarray.DataArray
+        Residual whose layout has already been checked. Its time and polarization
+        sizes define the control planes. This function does not load its pixels.
+    """
+    import numpy as np
+
+    from astroviper.processing_functions.imaging.config_check._common import (
+        require_finite_real,
+    )
+
+    # --- Plane correspondence ---
+    # Check all limits before the first plane can be modified by a backend.
+    expected_shape = (residual.sizes["time"], 1, residual.sizes["polarization"])
+    for name in ("threshold_per_cycle", "max_iter_per_cycle_updated"):
+        if name not in controls:
+            continue
+        values = require_finite_real(name, controls[name])
+        if values.ndim != 0 and values.shape != expected_shape:
+            raise ValueError(
+                f"{name} must be scalar or have per-plane shape {expected_shape}."
+            )
+
+        # --- Physical limit values ---
+        # Iteration counts cannot be fractional; neither stopping limit may be
+        # negative. Configuration defaults are resolved by consumers, not here.
+        if np.any(values < 0) or (
+            name == "max_iter_per_cycle_updated" and values.dtype.kind not in "iu"
+        ):
+            raise ValueError(f"{name} contains invalid per-plane limits.")

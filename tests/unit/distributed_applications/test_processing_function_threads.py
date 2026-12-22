@@ -87,7 +87,7 @@ FFT = f"{PF}.fft"
 FFT_FUNCTIONS = ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft", "set_workers")
 HESSIAN_CALLERS = {
     f"{PF}.imaging.config_check.param_check_model_update.check_model_products",
-    f"{PF}.imaging.imager_continuum_base.mtmfs_principal_residual_for_restoration",
+    f"{PF}.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean.mtmfs_principal_residual_for_restoration",
 }
 
 DFT = "direct_fourier_transform"

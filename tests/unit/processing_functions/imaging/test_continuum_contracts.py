@@ -4,21 +4,23 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imager_continuum_base import (
-    accumulate_continuum_model,
-)
-from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-    _convert_mvc_cubes_to_taylor_normal_equations,
-    finalize_mvc_taylor_normal_equations,
-    make_mvc_taylor_normal_equation_contributions,
-)
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
+)
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
 )
 from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
     form_residual_grid_from_cache,
 )
-from tests.utils.continuum_images import make_continuum_image
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
+)
+from tests.utils.continuum_images import (
+    convert_mvc_cubes_to_taylor_normal_equations,
+    make_continuum_image,
+)
 
 
 def test_processing_imaging_exports_only_bound_public_names():
@@ -60,7 +62,7 @@ def test_mvc_moments_preserve_independent_time_and_polarization_planes(
     dtype, n_taylor_terms
 ):
     inputs = _mvc_inputs(dtype)
-    residual, psf, beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    residual, psf, beam = convert_mvc_cubes_to_taylor_normal_equations(
         *inputs, n_taylor_terms=n_taylor_terms, reference_frequency=100.0
     )
     # Independent scalar sums, deliberately avoiding xarray's reduction/alignment.
@@ -106,10 +108,10 @@ def test_mvc_ignores_invalid_channel_weights_but_rejects_empty_planes(bad_weight
     inputs = list(_mvc_inputs())
     for weights in inputs[3:]:
         weights.values[:, 0, :] = bad_weight
-    actual = _convert_mvc_cubes_to_taylor_normal_equations(
+    actual = convert_mvc_cubes_to_taylor_normal_equations(
         *inputs, n_taylor_terms=2, reference_frequency=100.0
     )
-    expected = _convert_mvc_cubes_to_taylor_normal_equations(
+    expected = convert_mvc_cubes_to_taylor_normal_equations(
         *(array.isel(frequency=slice(1, None)) for array in inputs),
         n_taylor_terms=2,
         reference_frequency=100.0,
@@ -118,7 +120,7 @@ def test_mvc_ignores_invalid_channel_weights_but_rejects_empty_planes(bad_weight
         xr.testing.assert_allclose(left, right)
     inputs[3].values[1, :, 1] = bad_weight
     with pytest.raises(ValueError, match="residual normalization.*empty"):
-        _convert_mvc_cubes_to_taylor_normal_equations(
+        convert_mvc_cubes_to_taylor_normal_equations(
             *inputs, n_taylor_terms=2, reference_frequency=100.0
         )
 
@@ -127,7 +129,7 @@ def test_mvc_rejects_empty_psf_plane_independently_of_residual_weights():
     inputs = list(_mvc_inputs())
     inputs[4].values[0, :, 1] = 0
     with pytest.raises(ValueError, match="PSF normalization.*empty"):
-        _convert_mvc_cubes_to_taylor_normal_equations(
+        convert_mvc_cubes_to_taylor_normal_equations(
             *inputs, n_taylor_terms=2, reference_frequency=100.0
         )
 
@@ -163,7 +165,7 @@ def test_mvc_rejects_misaligned_channel_coordinates(index):
 
 def test_mvc_later_residual_update_reuses_effective_beam_without_psf():
     inputs = _mvc_inputs()
-    expected, _, beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    expected, _, beam = convert_mvc_cubes_to_taylor_normal_equations(
         *inputs, n_taylor_terms=2, reference_frequency=100.0
     )
     contribution = make_mvc_taylor_normal_equation_contributions(

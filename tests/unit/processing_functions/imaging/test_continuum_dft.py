@@ -32,11 +32,11 @@ from astroviper.processing_functions.image_analysis.transform_polarization_basis
 from astroviper.processing_functions.imaging.gridders.direct_fourier_transform.direct_fourier_transform import (
     normalize_dft_image,
 )
-from astroviper.processing_functions.imaging.imager_continuum_base import (
-    residual_update_continuum_single_field,
-)
-from astroviper.processing_functions.imaging.imager_continuum_single_field import (
+from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
     prepare_model_uv_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
+    residual_update_continuum_single_field,
 )
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.coordinate_transforms import inverse_sin_project

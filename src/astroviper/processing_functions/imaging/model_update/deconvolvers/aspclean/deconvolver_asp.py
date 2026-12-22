@@ -60,8 +60,3 @@ class DeconvolverAsp(DeconvolverPixels):
             kernels=kernels,
             input_checked=input_checked,
         )
-
-    @staticmethod
-    def prepare_restoration(residual_da, psf_da):
-        """:meth:`DeconvolverPixels.prepare_restoration`: the residual itself."""
-        return residual_da

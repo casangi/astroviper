@@ -3,11 +3,11 @@
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imager_continuum_base import (
-    mtmfs_principal_residual_for_restoration,
-)
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
     DECONVOLVERS,
+)
+from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean import (
+    mtmfs_principal_residual_for_restoration,
 )
 from tests.utils.continuum_images import make_runaway_taylor_image
 

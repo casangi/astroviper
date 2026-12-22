@@ -92,6 +92,11 @@ class DeconvolverPixels(Deconvolver):
     model_basis = "pixels"
 
     @staticmethod
+    def prepare_restoration(residual_da, psf_da):
+        """:meth:`Deconvolver.prepare_restoration`: the residual itself."""
+        return residual_da
+
+    @staticmethod
     def deconvolve(
         residual_cube,
         psf_cube,

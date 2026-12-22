@@ -10,23 +10,27 @@ from astroviper.processing_functions.imaging.config_check import (
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
     as_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.imager_continuum_base import (
-    accumulate_continuum_model,
-    point_spread_function_gaussian_fit_continuum,
-)
-from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
-    apply_mvc_primary_beam_convention,
-    make_mvc_taylor_normal_equation_contributions,
-)
 from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
     restore_continuum_image,
+)
+from astroviper.processing_functions.imaging.imaging_setup.fit_point_spread_function_continuum import (
+    point_spread_function_gaussian_fit_continuum,
+)
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
 )
 from astroviper.processing_functions.imaging.model_update.model_update import (
     model_update_mtmfs_single_field,
 )
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
+    apply_mvc_primary_beam_convention,
 )
 from tests.utils.continuum_images import make_continuum_image
 

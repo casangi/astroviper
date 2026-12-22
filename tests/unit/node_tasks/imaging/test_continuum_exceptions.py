@@ -9,8 +9,8 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
     continuum_finalize_node,
     model_update_continuum_single_field,
 )
-from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-    _finalize_reference_primary_beam,
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    finalize_reference_primary_beam,
 )
 from astroviper.utils.clean_mask import install_clean_mask
 
@@ -136,4 +136,4 @@ def test_reference_beam_finalization_rejects_missing_or_unreduced_state(dependen
         ValueError if dependent_cube else KeyError,
         match="still depend|PRIMARY_BEAM_REFERENCE",
     ):
-        _finalize_reference_primary_beam(image, reference_frequency=100.0)
+        finalize_reference_primary_beam(image, reference_frequency=100.0)

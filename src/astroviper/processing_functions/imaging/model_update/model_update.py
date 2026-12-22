@@ -417,13 +417,15 @@ def model_update_mtmfs_single_field(
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_model_products,
     )
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
+    from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
         continuum_clean_support,
-        continuum_frequency_coord,
-        continuum_plane_to_frequency,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
+    )
+    from astroviper.processing_functions.imaging.utils.taylor_planes import (
+        continuum_frequency_coord,
+        continuum_plane_to_frequency,
     )
     from astroviper.utils.data_group_tools import (
         create_data_groups_in_and_out,

@@ -168,7 +168,7 @@ def convert_primary_beam_to_reference_frequency(
     channel_imaging_weight_sums : xarray.DataArray or None, optional
         Imaging-weight sums with exactly the dimensions ``frequency`` and
         ``polarization`` and the image's coordinates, as
-        :func:`~astroviper.processing_functions.imaging.imager_continuum_single_field.mfs_channel_imaging_weight_sums` makes them; required with
+        :func:`~astroviper.processing_functions.imaging.weight_statistics.mfs_channel_imaging_weight_sums` makes them; required with
         ``make_primary_beam_taylor``. Default ``None``.
     channel_lookup_frequency_max : array_like or None, optional
         Upper frequency in Hz of the Airy lookup table of each image channel,

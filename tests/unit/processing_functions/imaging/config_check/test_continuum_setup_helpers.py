@@ -6,12 +6,12 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.imager_continuum_base import (
-    continuum_frequency_coord,
-)
 from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
     _attach_continuum_metadata,
     _validate_continuum_parameters,
+)
+from astroviper.processing_functions.imaging.utils.taylor_planes import (
+    continuum_frequency_coord,
 )
 
 

@@ -546,6 +546,7 @@ MODEL_UPDATE = f"{IMAGING}.model_update.model_update"
 RESTORE = f"{IMAGING}.imaging_conclude.restore"
 UTILS = f"{IMAGING}.utils"
 CONTINUUM_BASE = f"{IMAGING}.imager_continuum_base"
+TAYLOR_PLANES = f"{IMAGING}.utils.taylor_planes"
 MFS = f"{IMAGING}.imager_continuum_single_field"
 MVC = f"{IMAGING}.imager_continuum_mvc_single_field"
 CONTINUUM_PRIMARY_BEAM = f"{IMAGING}.primary_beam.continuum_primary_beam"
@@ -828,7 +829,7 @@ def _mfs_combine(stages):
         uv_to_image=stages.recorder(Gridder.uv_to_image, None),
     )
     stages.monkeypatch.setitem(GRIDDERS, DISTINCT["gridder"], gridder)
-    stages.replace(CONTINUUM_BASE, "check_continuum_taylor_layout", None)
+    stages.replace(TAYLOR_PLANES, "check_continuum_taylor_layout", None)
     config = {
         "gridding_kernel_params": _Token("gridding_kernel_params"),
         "image_data_variables_keep": _Token("image_data_variables_keep"),
@@ -854,7 +855,7 @@ def _mfs_combine(stages):
 
 
 def _mfs_static_products(stages):
-    stages.replace(MFS, "_finalize_reference_primary_beam", None)
+    stages.replace(MFS, "finalize_reference_primary_beam", None)
 
     def check(result):
         image_names, names = _tuple(result, 2)
@@ -931,7 +932,7 @@ def _continuum_imaging_conclude(stages, module, correction):
 
 def _mfs_imaging_conclude(stages):
     return _continuum_imaging_conclude(
-        stages, MFS, "_restore_mfs_primary_beam_corrected"
+        stages, MFS, "restore_mfs_primary_beam_corrected"
     )
 
 
@@ -1077,7 +1078,7 @@ def _mvc_prepare_model_uv(stages):
 
 def _mvc_imaging_conclude(stages):
     return _continuum_imaging_conclude(
-        stages, MVC, "_restore_mvc_primary_beam_corrected"
+        stages, MVC, "restore_mvc_primary_beam_corrected"
     )
 
 

@@ -16,25 +16,8 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     as_gridding_kernel,
     make_gridding_kernel,
 )
-from astroviper.processing_functions.imaging.imager_continuum_base import (
-    accumulate_continuum_model,
-    make_auto_mask_continuum,
-    residual_update_continuum_single_field,
-)
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     ImagerContinuumMvcSingleField,
-    _convert_mvc_cubes_to_taylor_normal_equations,
-    apply_mvc_primary_beam_convention,
-    finalize_mvc_taylor_normal_equations,
-    fit_mvc_primary_beam_taylor,
-    make_mvc_taylor_normal_equation_contributions,
-    prepare_model_uv_mvc_single_field,
-)
-from astroviper.processing_functions.imaging.imager_continuum_single_field import (
-    fit_mfs_primary_beam_taylor,
-    form_mfs_residual_grid_from_cache,
-    mfs_channel_imaging_weight_sums,
-    prepare_model_uv_continuum_single_field,
 )
 from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.processing_functions.imaging.imaging_conclude.restore import (
@@ -49,6 +32,16 @@ from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import 
 from astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function import (
     add_uv_sampling_grid_continuum_single_field,
 )
+from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
+    make_auto_mask_continuum,
+)
+from astroviper.processing_functions.imaging.model_update.continuum_model import (
+    accumulate_continuum_model,
+)
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    fit_mfs_primary_beam_taylor,
+    fit_mvc_primary_beam_taylor,
+)
 from astroviper.processing_functions.imaging.residual_update.make_residual_visibility_grid import (
     form_residual_grid_from_cache,
 )
@@ -59,12 +52,30 @@ from astroviper.processing_functions.imaging.residual_update.make_visibility_gri
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
 )
+from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_equations import (
+    finalize_mvc_taylor_normal_equations,
+    make_mvc_taylor_normal_equation_contributions,
+)
+from astroviper.processing_functions.imaging.residual_update.prepare_continuum_model import (
+    apply_mvc_primary_beam_convention,
+    prepare_model_uv_continuum_single_field,
+    prepare_model_uv_mvc_single_field,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
+    residual_update_continuum_single_field,
+)
 from astroviper.processing_functions.imaging.utils import Key
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
     get_frequency_map,
 )
+from astroviper.processing_functions.imaging.weight_statistics import (
+    mfs_channel_imaging_weight_sums,
+)
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
-from tests.utils.continuum_images import make_continuum_image
+from tests.utils.continuum_images import (
+    convert_mvc_cubes_to_taylor_normal_equations,
+    make_continuum_image,
+)
 
 
 def test_psf_taylor_gridding_uses_output_views_and_reuses_order_zero_weights(
@@ -200,7 +211,7 @@ def test_cached_mfs_grid_subtracts_model_but_preserves_normalization():
     observed = _mfs_grid_dataset(5.0)
     model = _mfs_grid_dataset(1.5)
 
-    assert form_mfs_residual_grid_from_cache(observed, model) is None
+    assert form_residual_grid_from_cache(observed, model, grid_kind="MFS") is None
 
     np.testing.assert_array_equal(model.VISIBILITY, 3.5)
     np.testing.assert_array_equal(model.VISIBILITY_NORMALIZATION, 4.0)
@@ -211,8 +222,8 @@ def test_cached_mfs_grid_subtracts_model_but_preserves_normalization():
 def test_cached_mfs_grid_ignores_model_normalization():
     """Zero predicted samples may reduce its sum; the observed sum must win."""
     residual = _mfs_grid_dataset(1.5, normalization_value=3.0)
-    form_mfs_residual_grid_from_cache(
-        _mfs_grid_dataset(5.0, normalization_value=4.0), residual
+    form_residual_grid_from_cache(
+        _mfs_grid_dataset(5.0, normalization_value=4.0), residual, grid_kind="MFS"
     )
 
     np.testing.assert_array_equal(residual.VISIBILITY, 3.5)
@@ -811,7 +822,7 @@ def test_mvc_restore_to_a_target_convolves_the_divided_residual(dtype):
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_mtmfs_restore_to_a_target_corrects_every_principal_residual(dtype):
     """Every Taylor term's principal residual takes the Taylor-zero H."""
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs.mtmfs_clean import (
         mtmfs_principal_residual_for_restoration,
     )
 
@@ -1375,7 +1386,7 @@ def test_mvc_channel_psf_conversion_matches_taylor_equations():
         residual_taylor,
         psf_taylor,
         effective_pb,
-    ) = _convert_mvc_cubes_to_taylor_normal_equations(
+    ) = convert_mvc_cubes_to_taylor_normal_equations(
         _frequency_cube(residual, frequency),
         _frequency_cube(psf, frequency),
         _frequency_cube(pb, frequency),
@@ -1414,7 +1425,7 @@ def test_mvc_local_beam_moments_apply_spatial_g_inverse_preconditioner():
     weight = np.array([1.0, 2.0, 3.0])
 
     residual_taylor, psf_taylor, effective_pb = (
-        _convert_mvc_cubes_to_taylor_normal_equations(
+        convert_mvc_cubes_to_taylor_normal_equations(
             _frequency_cube(residual, frequency),
             _frequency_cube(psf, frequency),
             _frequency_cube(primary_beam, frequency),
@@ -1456,7 +1467,7 @@ def test_mvc_conversion_uses_psf_weights_for_common_response():
     psf = np.array([1.0, 4.0])
     pb = np.array([0.5, 1.5])
 
-    _, psf_taylor, effective_pb = _convert_mvc_cubes_to_taylor_normal_equations(
+    _, psf_taylor, effective_pb = convert_mvc_cubes_to_taylor_normal_equations(
         _frequency_cube([2.0, 6.0], frequency),
         _frequency_cube(psf, frequency),
         _frequency_cube(pb, frequency),
@@ -1484,7 +1495,7 @@ def test_mvc_conversion_preserves_single_precision_image_products():
     cube = _frequency_cube([1.0, 2.0], frequency).astype(np.float32)
     normalization = _frequency_normalization([1.0, 1.0], frequency)
 
-    residual, psf, primary_beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    residual, psf, primary_beam = convert_mvc_cubes_to_taylor_normal_equations(
         cube,
         cube,
         cube,
@@ -1512,7 +1523,7 @@ def test_mvc_map_contributions_reduce_to_full_cube_result(
     primary_beam_cube = _frequency_cube([0.5, 0.7, 1.1, 1.3], frequency)
     normalization = _frequency_normalization([1.0, 2.0, 3.0, 4.0], frequency)
 
-    expected = _convert_mvc_cubes_to_taylor_normal_equations(
+    expected = convert_mvc_cubes_to_taylor_normal_equations(
         residual_cube,
         psf_cube,
         primary_beam_cube,
@@ -1823,7 +1834,7 @@ def test_mvc_residual_uses_casa_cancelled_primary_beam_moments(channel_pb):
         )
 
     channel_beam = two_pixel_cube(1.0, channel_pb)
-    _, _, effective_beam = _convert_mvc_cubes_to_taylor_normal_equations(
+    _, _, effective_beam = convert_mvc_cubes_to_taylor_normal_equations(
         two_pixel_cube(0.0, 0.0),
         two_pixel_cube(1.0, 0.0),
         channel_beam,
@@ -1879,7 +1890,7 @@ def test_mvc_channel_near_beam_null_adds_bounded_residual(channel_pb):
     frequency = np.linspace(0.85e9, 1.15e9, nchan)
     weight = _frequency_normalization(np.ones(nchan), frequency)
     for channel in range(nchan):
-        residual, _, effective_beam = _convert_mvc_cubes_to_taylor_normal_equations(
+        residual, _, effective_beam = convert_mvc_cubes_to_taylor_normal_equations(
             _frequency_cube(np.eye(nchan)[channel], frequency),
             _frequency_cube(np.ones(nchan), frequency),
             _frequency_cube(channel_pb, frequency),
@@ -2796,7 +2807,7 @@ def test_shared_degridder_allocates_model_from_weights_without_observed_data(
 
 @pytest.mark.parametrize("with_mask", [False, True])
 def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask):
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
+    from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
         build_continuum_residual_imaging_dict,
     )
     from astroviper.processing_functions.imaging.utils import (
@@ -2839,7 +2850,7 @@ def test_continuum_statistics_use_only_taylor_zero_and_preserve_input(with_mask)
 
 
 def test_continuum_statistics_record_taylor_zero_entropy():
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
+    from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
         build_continuum_residual_imaging_dict,
     )
 
@@ -2889,9 +2900,11 @@ def test_continuum_statistics_record_taylor_zero_entropy():
 
 @pytest.mark.parametrize("explicit_mask", [False, True])
 def test_refreshed_statistics_respect_clean_support(explicit_mask):
-    from astroviper.processing_functions.imaging.imager_continuum_base import (
-        build_continuum_residual_imaging_dict,
+    from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
         continuum_clean_support,
+    )
+    from astroviper.processing_functions.imaging.model_update.continuum_residual_statistics import (
+        build_continuum_residual_imaging_dict,
     )
 
     image = xr.Dataset(
@@ -2937,7 +2950,7 @@ def test_refreshed_statistics_respect_clean_support(explicit_mask):
 def test_mvc_clips_channel_beams_in_casa_taylor_products(clipped_pb):
     """A clipped channel contributes weight but no residual, PSF, or PB signal."""
     frequency = np.array([0.9e9, 1.1e9])
-    residual, psf, pb = _convert_mvc_cubes_to_taylor_normal_equations(
+    residual, psf, pb = convert_mvc_cubes_to_taylor_normal_equations(
         _frequency_cube([5.0, 100.0], frequency),
         _frequency_cube([2.0, 10.0], frequency),
         _frequency_cube([1.0, clipped_pb], frequency),

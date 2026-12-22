@@ -17,8 +17,20 @@ from astroviper.processing_functions.imaging import (
     imager_continuum_base,
     imager_continuum_single_field,
 )
+from astroviper.processing_functions.imaging.imaging_setup import (
+    fit_point_spread_function_continuum,
+)
 from astroviper.processing_functions.imaging.model_update import model_update
-from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
+from astroviper.processing_functions.imaging.primary_beam.primary_beam_taylor import (
+    finalize_reference_primary_beam,
+)
+from astroviper.processing_functions.imaging.residual_update_continuum_single_field import (
+    residual_update_continuum_single_field,
+)
+from astroviper.processing_functions.imaging.utils import (
+    add_to_imaging_dict,
+    taylor_planes,
+)
 from astroviper.utils.clean_mask import install_clean_mask
 from tests.unit.processing_functions.imaging.residual_update.test_residual_update import (
     CELL_SIZE,
@@ -477,7 +489,7 @@ def test_finalize_reference_primary_beam_preserves_reference_frequency():
         coords={"frequency": [1.0e9]},
     )
 
-    imager_continuum_single_field._finalize_reference_primary_beam(
+    finalize_reference_primary_beam(
         image,
         reference_frequency=1.5e9,
     )
@@ -555,7 +567,7 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
         )
 
     monkeypatch.setattr(
-        imager_continuum_base,
+        fit_point_spread_function_continuum,
         "point_spread_function_gaussian_fit_continuum",
         fit,
     )
@@ -1023,7 +1035,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
     }
     keep = ["visibility", "uv_sampling"]
     img_xds = _empty_image(polarization)
-    imager_continuum_base.residual_update_continuum_single_field(
+    residual_update_continuum_single_field(
         _point_source_processing_set("base", polarization=polarization),
         img_xds,
         image_params,
@@ -2930,7 +2942,7 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
         }
         raise LayoutChecked
 
-    monkeypatch.setattr(imager_continuum_base, "check_continuum_taylor_layout", check)
+    monkeypatch.setattr(taylor_planes, "check_continuum_taylor_layout", check)
     with pytest.raises(LayoutChecked):
         continuum_node._prepare_continuum_image(
             image, {}, initialize_static_products=True, input_checked=input_checked
