@@ -166,8 +166,10 @@ does: it holds Python FFTs in the library that `fft_backend` names (`"numpy"`,
    and node tasks write and read, `"in_memory"` at the driver, which receives
    them in the graph results and passes them to the node tasks of the next
    graphs, and `"recompute"` (not for the weights) nowhere;
-   `utils/continuum_cache.py` holds the caches' names, the store functions of
-   their groups and the routing functions of those held per task in memory.
+   each continuum imager names the caches it keeps (`caches`), and
+   `utils/continuum_cache.py` holds the caches' names, the policy
+   `kept_caches` that says which a run keeps, the store functions of their
+   groups and the routing functions of those held per task in memory.
 3. **`processing_functions/`** — Stateless science functions operating on
    in-memory `xarray`/NumPy objects. **No I/O on the input or output data.**
    This is where gridders, weighting, FFT normalization, primary beams, and
@@ -774,12 +776,29 @@ per-variable nodes.
     public function takes the registry name (a `str` such as `"anti_alias"`),
     and the class is looked up in the registry where its methods are called;
     drivers never name an implementation. The cube entries pass the imager's
-    registry name to `imaging_cycle`; the continuum functions take the user's
-    `continuum_mode`, and `imager_name` finds the imager from the entry's
-    imaging mode and that value; strings, never classes, travel through the
-    public functions;
+    registry name to `imaging_cycle`; the continuum application finds its
+    imager once, with `imager_name` from its imaging mode and the user's
+    `continuum_mode`, and passes the registry name (`imager`) to its graph
+    nodes and to the map task's step `residual_update_continuum_single_field`;
+    `restore_continuum_image`, the entry for a stored image, finds it from the
+    image's metadata; strings, never classes, travel through the public
+    functions;
   - a method receives all its inputs as arguments, and state lives in the
-    datasets it is given (`ps_xdt`, `img_xds`, `gcf_xds`), never in the class.
+    datasets it is given (`ps_xdt`, `img_xds`, `gcf_xds`), never in the class;
+  - an imager's stage methods (`imaging_setup`, `residual_update`, `combine`,
+    `model_update`, `imaging_conclude` and the members its family's base
+    adds) hold the sequence of their stage; the stage packages
+    (`imaging_setup/`, `residual_update/`, `model_update/`,
+    `imaging_conclude/`) hold only code that knows no mode, which the imagers
+    and other stage functions call. Outside the imager classes nothing tests
+    the mode or resolves an imager from it, but the entries that resolve
+    their imager (the continuum application from its `continuum_mode`, the
+    cube PSF node task from its imaging mode, `restore_continuum_image` from
+    a stored image's metadata) and the configuration checks, which apply
+    each mode's rules; graph nodes read the registry by the name they are
+    given. What differs between the imagers of a family (the caches a
+    continuum imager keeps, the model its map tasks predict from) is a
+    constant of the class.
 - **Formatting**: **Ruff** (enforced by CI + pre-commit). Don't hand-format.
 - **Imports**: prefer **absolute** imports (`from
   astroviper.processing_functions.imaging.residual_update.residual_update import ...`). Relative
