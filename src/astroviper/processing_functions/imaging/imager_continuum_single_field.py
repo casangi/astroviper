@@ -635,28 +635,40 @@ class ImagerContinuumSingleField(ImagerContinuum):
         model_uv_xds,
         image_params,
         is_first_cycle,
-        model_xds,
-        primary_beam_xds,
-        instrument_polarization_basis,
-        single_precision_image,
-        processing_function_threads,
-        fft_backend,
-        visibility_memory_mode,
-        observed_visibility_grid_xds,
-        image_data_group_in_name,
-        image_data_group_out_name,
-        gridding_kernel_params,
-        n_taylor_terms,
-        reference_frequency,
-        complex_dtype,
-        ps_data_group_name,
-        fft_padding,
-        gcf_xds,
+        model_xds=None,
+        primary_beam_xds=None,
+        processing_set_data_group_name="corrected",
+        instrument_polarization_basis="linear",
+        single_precision_image=True,
+        processing_function_threads=1,
+        fft_backend="pyfftw",
+        image_data_variables_keep=None,
+        visibility_memory_mode="recompute",
+        observed_visibility_grid_xds=None,
+        image_data_group_in_name="model",
+        image_data_group_out_name="residual",
+        last_residual_update=False,
+        gridding_kernel_params=None,
         *,
-        gridder,
         kernels: str | dict | None = None,
+        input_checked: bool = False,
+        gridder="anti_alias",
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.residual_update`: in a later cycle the model visibilities and the residual, then the Taylor grids."""
+        if not input_checked:
+            from astroviper.processing_functions.imaging.config_check import (
+                CONTINUUM_SINGLE_FIELD,
+                check_driver_workflow,
+                check_residual_update,
+            )
+
+            config = {
+                **locals(),
+                "continuum_mode": ImagerContinuumSingleField.continuum_mode,
+            }
+            check_residual_update(config, mode=CONTINUUM_SINGLE_FIELD)
+            check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
+
         import time
 
         from astroviper.processing_functions.imaging.residual_update.calculate_residual_visibilities import (
@@ -665,6 +677,22 @@ class ImagerContinuumSingleField(ImagerContinuum):
         from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
             make_visibility_model_continuum_single_field,
         )
+        from astroviper.processing_functions.imaging.residual_update.residual_update import (
+            continuum_gridding_inputs,
+            continuum_residual_update_timing,
+        )
+
+        (
+            n_taylor_terms,
+            reference_frequency,
+            complex_dtype,
+            fft_padding,
+            gcf_xds,
+            T_gcf,
+        ) = continuum_gridding_inputs(
+            image_params, single_precision_image, gridding_kernel_params, gridder
+        )
+        ps_data_group_name = processing_set_data_group_name
 
         T_degrid = 0.0
         T_residual_vis = 0.0
@@ -746,11 +774,14 @@ class ImagerContinuumSingleField(ImagerContinuum):
         )
 
         T_grid = time.time() - start
-        return (
-            img_xds,
+        return img_xds, continuum_residual_update_timing(
+            T_gcf,
             T_degrid,
             T_residual_vis,
             T_grid,
+            n_taylor_terms,
+            is_first_cycle,
+            last_residual_update,
             make_undeconvolved_image_return_df,
         )
 

@@ -174,10 +174,6 @@ CHAIN = {
         f"{IM}/imaging_setup/make_point_spread_function.py",
         "make_subtraction_point_spread_function_single_field",
     ): KEYWORD,
-    (
-        f"{IM}/residual_update/residual_update.py",
-        "residual_update_grid_continuum_single_field",
-    ): KEYWORD,
     (f"{IM}/imaging_cycle.py", "imaging_cycle"): KEYWORD,
     (f"{IM}/image_cube_single_field.py", "image_cube_single_field"): KEYWORD,
     (
@@ -1679,11 +1675,11 @@ def test_the_walk_sees_every_edge(tree):
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.imaging_setup"),
         ),
         (
-            (f"{IM}/residual_update/residual_update.py", "residual_update_grid_continuum_single_field"),
+            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_single_field.py", "ImagerContinuumSingleField.residual_update"),
         ),
         (
-            (f"{IM}/residual_update/residual_update.py", "residual_update_grid_continuum_single_field"),
+            (f"{IM}/imager_continuum_base.py", "residual_update_continuum_single_field"),
             (f"{IM}/imager_continuum_mvc_single_field.py", "ImagerContinuumMvcSingleField.residual_update"),
         ),
         (
@@ -1895,7 +1891,7 @@ MUTANTS = {
     ),
     "a missing parameter": (
         "signatures",
-        f"{IM}/residual_update/residual_update.py",
+        f"{IM}/imager_continuum_base.py",
         "    kernels: str | dict | None = None,\n    input_checked: bool = False,\n",
         "    input_checked: bool = False,\n",
         "no keyword-only kernels",

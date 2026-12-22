@@ -57,9 +57,6 @@ from astroviper.processing_functions.imaging.residual_update.make_visibility_gri
 from astroviper.processing_functions.imaging.residual_update.make_visibility_model import (
     make_visibility_model_continuum_single_field,
 )
-from astroviper.processing_functions.imaging.residual_update.residual_update import (
-    residual_update_grid_continuum_single_field,
-)
 from astroviper.processing_functions.imaging.utils import Key
 from astroviper.utils.continuum_cache import MVC_LOCAL_BEAM_STATIC_VARIABLES
 from tests.utils.continuum_images import make_continuum_image
@@ -2490,15 +2487,11 @@ def test_residual_update_wraps_setup_cycle_and_local_mvc_ifft(
         and imager.continuum_mode == continuum_mode
     )
 
-    class SetupSpy(imager):
+    class StageSpy(imager):
         imaging_setup = staticmethod(fake_setup)
+        residual_update = staticmethod(fake_cycle)
 
-    monkeypatch.setitem(IMAGERS, imager.name, SetupSpy)
-    monkeypatch.setattr(
-        "astroviper.processing_functions.imaging.residual_update.residual_update."
-        "residual_update_grid_continuum_single_field",
-        fake_cycle,
-    )
+    monkeypatch.setitem(IMAGERS, imager.name, StageSpy)
 
     def fake_ifft(dataset, image_data_group_out_modified, **kwargs):
         received["ifft"].append(kwargs["gcf_xds"])
@@ -2553,6 +2546,8 @@ def test_residual_cycle_times_prediction_stages_once(
     import time
 
     import pandas as pd
+
+    from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
     image = xr.Dataset(
         coords={"frequency": [1.0e9]},
@@ -2624,13 +2619,18 @@ def test_residual_cycle_times_prediction_stages_once(
     clock = iter(times)
     monkeypatch.setattr(time, "time", lambda: next(clock))
 
-    _, timing = residual_update_grid_continuum_single_field(
+    imager = next(
+        imager
+        for imager in IMAGERS.values()
+        if imager.imaging_kind == "continuum"
+        and imager.continuum_mode == continuum_mode
+    )
+    _, timing = imager.residual_update(
         {},
         image,
         xr.Dataset(),
         image_params,
         is_first_cycle=False,
-        continuum_mode=continuum_mode,
         model_xds=xr.Dataset(),
         primary_beam_xds=xr.Dataset(),
         visibility_memory_mode=visibility_memory_mode,

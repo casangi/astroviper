@@ -407,14 +407,13 @@ NOT_FORWARDED = {
         "imaging_setup": {"single_precision_image": "read"},
         "residual_update": {
             "model_uv_xds": "as model_xds",
-            "is_first_cycle": "read",
             "model_xds": "unused",
             "primary_beam_xds": "unused",
+            "processing_set_data_group_name": "as ms_data_group_in_name",
             "instrument_polarization_basis": "unused",
-            "single_precision_image": "unused",
             "fft_backend": "unused",
+            "image_data_variables_keep": "unused",
             "observed_visibility_grid_xds": "unused",
-            "gridding_kernel_params": "unused",
         },
         "prepare_combine": {
             "img_xds": "read",
@@ -477,12 +476,9 @@ NOT_FORWARDED = {
         },
         "residual_update": {
             "model_uv_xds": "unused",
-            "is_first_cycle": "read",
+            "processing_set_data_group_name": "as ms_data_group_in_name",
+            "image_data_variables_keep": "unused",
             "observed_visibility_grid_xds": "as observed_grid_xds",
-            "n_taylor_terms": "unused",
-            "reference_frequency": "unused",
-            "fft_padding": "unused",
-            "gridder": "unused",
         },
         "prepare_combine": {
             "primary_beam_xds": "read",
@@ -566,6 +562,7 @@ VISIBILITY_MODEL = f"{IMAGING}.residual_update.make_visibility_model"
 RESIDUAL_VISIBILITIES = f"{IMAGING}.residual_update.calculate_residual_visibilities"
 UNDECONVOLVED = f"{IMAGING}.residual_update.make_undeconvolved_image"
 RESIDUAL_GRID = f"{IMAGING}.residual_update.make_residual_visibility_grid"
+RESIDUAL_UPDATE = f"{IMAGING}.residual_update.residual_update"
 MODEL_UPDATE = f"{IMAGING}.model_update.model_update"
 RESTORE = f"{IMAGING}.imaging_conclude.restore"
 UTILS = f"{IMAGING}.utils"
@@ -798,17 +795,28 @@ def _mfs_imaging_setup(stages):
     return Case(_continuum_setup_check(beam, psf[1]), overrides, {})
 
 
+def _continuum_residual_update(stages):
+    """The inputs and the timing frame that both continuum residual updates use."""
+    inputs = (2, 1.4e9, np.complex128, 1.3, _Token("gcf_xds"), 0.25)
+    stages.replace(RESIDUAL_UPDATE, "continuum_gridding_inputs", inputs)
+    stages.replace(
+        RESIDUAL_UPDATE, "continuum_residual_update_timing", lambda *args: args
+    )
+
+
 def _continuum_residual_update_check(grid, final):
     def check(result):
-        img_xds, T_degrid, T_residual_vis, T_grid, grid_df = _tuple(result, 5)
+        img_xds, timing = _tuple(result, 2)
+        T_gcf, T_degrid, T_residual_vis, T_grid, n_terms, _, _, grid_df = timing
         assert img_xds is final and grid_df is grid[1]
-        assert T_residual_vis == 0.5
+        assert (T_gcf, T_residual_vis, n_terms) == (0.25, 0.5, 2)
         assert isinstance(T_degrid, float) and isinstance(T_grid, float)
 
     return check
 
 
 def _mfs_residual_update(stages):
+    _continuum_residual_update(stages)
     grid = (xr.Dataset(), pd.DataFrame())
     stages.replace(
         VISIBILITY_MODEL, "make_visibility_model_continuum_single_field", None
@@ -980,6 +988,7 @@ def _mvc_imaging_setup(stages):
 
 
 def _mvc_residual_update(stages):
+    _continuum_residual_update(stages)
     grid = (xr.Dataset(), pd.DataFrame())
     residual = xr.Dataset()
     stages.replace(MVC, "prepare_model_uv_mvc_single_field", _Token("model uv"))
