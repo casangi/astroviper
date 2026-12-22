@@ -697,12 +697,15 @@ When applicable multiple instances of map-reduce can be done in a single distrib
   thread of the host with the fewest (`dask.system.cpu_count()` where the tasks run, over the
   host's worker threads), at least 1, and 1 where these are not known (MPI, a scheduler not
   recognised). When a host's worker threads times the count exceed its CPUs, it logs one warning
-  that lists every such host; it never refuses a count.
+  that lists every such host; it never refuses a count. An application that calls other
+  applications (Delphi, the simulator's report) calls them inside
+  `processing_function_threads_resolved` with the count it resolved, so that they neither query
+  the workers nor warn again.
   `tests/unit/distributed_applications/test_processing_function_threads.py` runs each
   application that takes the count and tests that the count reaches each C++ kernel and
   Python FFT that takes one and that its runs call (every C++ kernel with a count but
-  Asp's plane `clean`, which no application calls), and that `0` is resolved; it tests the
-  warning with one application. List a new extension module there, and a new binding that
+  Asp's plane `clean`, which no application calls), and that `0` is resolved; it tests that one
+  call of the PSF application, of Delphi and of the simulator with its report warns once. List a new extension module there, and a new binding that
   takes the count, with a run that reaches it.
   `tests/unit/processing_functions/test_kernel_thread_counts.py` fails on a kernel source
   under `processing_functions/` or `_kernels/`, other than the vendored pocketfft, that

@@ -14,6 +14,7 @@ import pytest
 import xarray as xr
 from graphviper.graph_tools.coordinate_utils import make_parallel_coord
 
+from astroviper.utils import data_partitioning
 from astroviper.utils.data_partitioning import (
     COMPUTE_RESOURCES_HOST_KEYS,
     COMPUTE_RESOURCES_KEYS,
@@ -21,6 +22,7 @@ from astroviper.utils.data_partitioning import (
     calculate_frequency_chunking,
     check_compute_resources,
     get_compute_resources,
+    processing_function_threads_resolved,
     resolve_processing_function_threads,
 )
 
@@ -347,6 +349,37 @@ def test_resolve_threads_keeps_other_counts(monkeypatch):
     )
     for value in (None, 1.5, True, False):
         assert resolve_processing_function_threads(value, "dask") is value
+
+
+def test_resolve_threads_inside_the_block_of_a_resolved_count(monkeypatch):
+    """Inside processing_function_threads_resolved the block's count comes back
+    without a query or a warning; 0, other counts and the count after the block
+    are resolved as usual, and an inner block's count holds until it ends."""
+    monkeypatch.setattr("dask.system.CPU_COUNT", 12)
+    messages = _log_messages(monkeypatch)
+    queries = []
+    real_dask_hosts = data_partitioning._dask_hosts
+
+    def dask_hosts():
+        queries.append(1)
+        return real_dask_hosts()
+
+    monkeypatch.setattr(data_partitioning, "_dask_hosts", dask_hosts)
+    with dask.config.set(scheduler="threads", num_workers=4):
+        with processing_function_threads_resolved(4):
+            assert resolve_processing_function_threads(4, "dask") == 4
+            assert resolve_processing_function_threads(np.int64(4), "dask") == 4
+            assert (queries, messages) == ([], [])
+            with processing_function_threads_resolved(3):
+                assert resolve_processing_function_threads(4, "dask") == 4
+                assert resolve_processing_function_threads(3, "dask") == 3
+            assert resolve_processing_function_threads(0, "dask") == 3
+            assert resolve_processing_function_threads(4, "dask") == 4
+        assert resolve_processing_function_threads(4, "dask") == 4
+        with processing_function_threads_resolved(0):
+            assert resolve_processing_function_threads(0, "dask") == 3
+    assert len(queries) == 4
+    assert [level for level, _ in messages] == ["warning", "info", "warning", "info"]
 
 
 def test_resolve_threads_when_the_cpus_per_thread_are_not_known(monkeypatch):

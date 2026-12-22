@@ -1,3 +1,6 @@
+import contextlib
+import contextvars
+
 import toolviper.utils.logger as logger
 
 bytes_in_dtype = {
@@ -321,6 +324,33 @@ def _dask_hosts():
     return scheduler, hosts
 
 
+#: The count of the innermost processing_function_threads_resolved block.
+_RESOLVED_THREADS = contextvars.ContextVar("resolved_threads", default=None)
+
+
+@contextlib.contextmanager
+def processing_function_threads_resolved(processing_function_threads):
+    """Hand the count an application resolved to the applications it calls.
+
+    Inside the block, :func:`resolve_processing_function_threads` returns this
+    count unchanged, without querying the workers or warning again, when an
+    application is given it; any other count is resolved as usual. A
+    distributed application that calls other distributed applications (Delphi,
+    the simulator's report) enters it with the count that
+    :func:`resolve_processing_function_threads` returned to it.
+
+    Parameters
+    ----------
+    processing_function_threads : int
+        The count the calling application resolved.
+    """
+    token = _RESOLVED_THREADS.set(processing_function_threads)
+    try:
+        yield
+    finally:
+        _RESOLVED_THREADS.reset(token)
+
+
 def resolve_processing_function_threads(processing_function_threads, compute_backend):
     """The ``processing_function_threads`` that a distributed application passes down.
 
@@ -354,11 +384,18 @@ def resolve_processing_function_threads(processing_function_threads, compute_bac
     host whose worker threads times the returned count exceed its CPUs; it
     never refuses a count. With a distributed client it reads
     ``Client.scheduler_info`` and runs one function on every worker, once.
+    Inside :func:`processing_function_threads_resolved` it returns the count
+    of the block, when given it, and does neither.
     """
     import numbers
 
     if isinstance(processing_function_threads, bool) or not isinstance(
         processing_function_threads, numbers.Integral
+    ):
+        return processing_function_threads
+    if (
+        processing_function_threads != 0
+        and processing_function_threads == _RESOLVED_THREADS.get()
     ):
         return processing_function_threads
     hosts = (_dask_hosts()[1] or {}) if compute_backend == "dask" else {}

@@ -674,8 +674,10 @@ def test_zero_is_resolved(application, inputs, tmp_path, monkeypatch):
         assert parameters["provenance"]["delphi_inputs"][COUNT] == 3
 
 
-def test_oversubscription_warns_once(inputs, tmp_path, monkeypatch):
-    """4 threads on 3 CPUs: one warning for one application call."""
+@pytest.mark.parametrize("run", ["R4", "R5", "R6"])
+def test_oversubscription_warns_once(run, inputs, tmp_path, monkeypatch):
+    """4 threads on 3 CPUs: one warning for one application call, also for
+    Delphi's and the simulator's report's calls of other applications."""
     monkeypatch.setattr("dask.system.CPU_COUNT", 3)
     warnings = []
     real_warning = logger.warning
@@ -686,7 +688,7 @@ def test_oversubscription_warns_once(inputs, tmp_path, monkeypatch):
         return real_warning(message, *args, **kwargs)
 
     monkeypatch.setattr(logger, "warning", warning)
-    _psf(inputs, 4, tmp_path)
+    RUNS[run](inputs, 4, tmp_path)
     assert len(warnings) == 1
 
 

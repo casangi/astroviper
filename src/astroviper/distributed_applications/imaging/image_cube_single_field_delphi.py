@@ -271,7 +271,10 @@ def image_cube_single_field_delphi(
         robust when ``robust`` is ``None``), correlations the imager cannot
         image, or refits of the PSF that give no plausible minor axis.
     """
-    from astroviper.utils.data_partitioning import resolve_processing_function_threads
+    from astroviper.utils.data_partitioning import (
+        processing_function_threads_resolved,
+        resolve_processing_function_threads,
+    )
 
     processing_function_threads = resolve_processing_function_threads(
         processing_function_threads, compute_backend
@@ -389,14 +392,16 @@ def image_cube_single_field_delphi(
             if k != "teardown_force_exit_seconds"
         }
     )
-    point_spread_function_xds = point_spread_function_cube_single_field(
-        ps_store,
-        image_params,
-        imaging_weights_params,
-        n_mapping_parallelism=n_mapping_parallelism,
-        mpi_cluster_setup=mpi_cluster_setup_before_last,
-        **point_spread_function_arguments,
-    )
+    # The applications it calls take the count resolved above.
+    with processing_function_threads_resolved(processing_function_threads):
+        point_spread_function_xds = point_spread_function_cube_single_field(
+            ps_store,
+            image_params,
+            imaging_weights_params,
+            n_mapping_parallelism=n_mapping_parallelism,
+            mpi_cluster_setup=mpi_cluster_setup_before_last,
+            **point_spread_function_arguments,
+        )
 
     # The pass samples the minor axis with 2 to 3 pixels, too few for a
     # reliable fit: the PSF of its highest channel is fitted again at 5 and
@@ -410,23 +415,24 @@ def image_cube_single_field_delphi(
     refits = []
     for index, refit_cell in enumerate(refit_cell_sizes):
         last_compute = calculate_parameters_only and index == len(refit_cell_sizes) - 1
-        refits.append(
-            point_spread_function_cube_single_field(
-                ps_store,
-                {
-                    **image_params,
-                    "image_size": [refit_image_sizes[index]] * 2,
-                    "cell_size": np.array([-refit_cell, refit_cell]),
-                    "frequency_coords": np.array([refit_frequency]),
-                },
-                imaging_weights_params,
-                n_mapping_parallelism={"frequency": 1},
-                mpi_cluster_setup=mpi_cluster_setup
-                if last_compute
-                else mpi_cluster_setup_before_last,
-                **point_spread_function_arguments,
+        with processing_function_threads_resolved(processing_function_threads):
+            refits.append(
+                point_spread_function_cube_single_field(
+                    ps_store,
+                    {
+                        **image_params,
+                        "image_size": [refit_image_sizes[index]] * 2,
+                        "cell_size": np.array([-refit_cell, refit_cell]),
+                        "frequency_coords": np.array([refit_frequency]),
+                    },
+                    imaging_weights_params,
+                    n_mapping_parallelism={"frequency": 1},
+                    mpi_cluster_setup=mpi_cluster_setup
+                    if last_compute
+                    else mpi_cluster_setup_before_last,
+                    **point_spread_function_arguments,
+                )
             )
-        )
     beam_fit_params_refit = [
         refit["BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"].sel(polarization="I").values[0]
         for refit in refits
@@ -529,7 +535,8 @@ def image_cube_single_field_delphi(
     if calculate_parameters_only:
         return parameters
 
-    result = image_cube_single_field(parameters_file=parameters_file)
+    with processing_function_threads_resolved(processing_function_threads):
+        result = image_cube_single_field(parameters_file=parameters_file)
     result["parameters"] = parameters
     return result
 

@@ -873,6 +873,9 @@ def simulate_processing_set(
         from astroviper.distributed_applications.simulation.simulate_processing_set_report import (
             simulate_processing_set_report,
         )
+        from astroviper.utils.data_partitioning import (
+            processing_function_threads_resolved,
+        )
         from astroviper.utils.report import make_report
 
         # The defaults of the call and the selection, which the report shows.
@@ -885,25 +888,27 @@ def simulate_processing_set(
             from astroviper._kernels import parse_kernels
 
             kernel_selection = dict(parse_kernels(kernels).selection)
-        result["report"] = make_report(
-            simulate_processing_set_report,
-            result,
-            ps_store=ps_store,
-            report=report,
-            sky_components=normalized_components,
-            noise_params=noise_params,
-            sky_image_params=sky_image,
-            processing_function_threads=processing_function_threads,
-            compute_backend=compute_backend,
-            mpi_cluster_setup=mpi_cluster_setup,
-            thread_info=thread_info,
-            fft_backend=fft_backend,
-            kernels=kernels,
-            parameters=call_parameters,
-            parameter_defaults=parameter_defaults,
-            kernel_selection=kernel_selection,
-            uvw_params=uvw_params,
-        )
+        # The applications the report calls take the count resolved above.
+        with processing_function_threads_resolved(processing_function_threads):
+            result["report"] = make_report(
+                simulate_processing_set_report,
+                result,
+                ps_store=ps_store,
+                report=report,
+                sky_components=normalized_components,
+                noise_params=noise_params,
+                sky_image_params=sky_image,
+                processing_function_threads=processing_function_threads,
+                compute_backend=compute_backend,
+                mpi_cluster_setup=mpi_cluster_setup,
+                thread_info=thread_info,
+                fft_backend=fft_backend,
+                kernels=kernels,
+                parameters=call_parameters,
+                parameter_defaults=parameter_defaults,
+                kernel_selection=kernel_selection,
+                uvw_params=uvw_params,
+            )
     return result
 
 
