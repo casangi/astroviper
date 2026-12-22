@@ -579,7 +579,8 @@ class MomentsAccumulator:
             self.median_coord_index[crossed] = i
 
     def merge(self, other):
-        """Fold another accumulator's pass-1 state into this one (in place).
+        """Fold another accumulator's pass-1 state into this one (in place;
+        returns None).
 
         Both must describe the same moments, map shape and moment-axis
         coordinate and have accumulated disjoint plane sets. Only valid for
@@ -611,7 +612,6 @@ class MomentsAccumulator:
             self.argmin[better] = other.argmin[better]
         if other.value_dtype == np.float64:
             self.value_dtype = np.float64
-        return self
 
     def finalize(self) -> dict:
         """Return ``{moment_name: map}`` for the requested moments (NaN where

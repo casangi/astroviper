@@ -242,7 +242,7 @@ def merge_find_continuum_cube_reductions(input_data, input_params):
     start_unixtime = time.time()
     merged = input_data[0]["reductions"]
     for other in input_data[1:]:
-        merged = merge_find_continuum_reductions(merged, other["reductions"])
+        merge_find_continuum_reductions(merged, other["reductions"])
     combined, records = _gather_timing(input_data)
     records.append(_reduce_record(start_unixtime, input_data, combined))
     return {

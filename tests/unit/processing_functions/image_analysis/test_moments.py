@@ -413,8 +413,9 @@ class TestStreamingAccumulator:
         for i in range(sky.shape[0]):
             full.add_plane(i, sky[i], mask[i])
             parts[i % 3].add_plane(i, sky[i], mask[i])
-        merged = parts[2].merge(parts[0]).merge(parts[1])
-        a, b = full.finalize(), merged.finalize()
+        parts[2].merge(parts[0])
+        parts[2].merge(parts[1])
+        a, b = full.finalize(), parts[2].finalize()
         for name in names:
             np.testing.assert_allclose(a[name], b[name], rtol=1e-12, equal_nan=True)
 

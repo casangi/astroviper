@@ -542,7 +542,9 @@ class FindContinuumMoments:
             np.minimum(maps["MINIMUM"], plane, out=maps["MINIMUM"], where=valid)
 
     def merge(self, other):
-        """Add the maps of ``other`` (disjoint channels; ``None`` is the identity).
+        """Add the maps of ``other`` (disjoint channels; ``None`` is the identity)
+        into these, in place: ``self`` then holds the sum; it may share arrays
+        with ``other``.
 
         Parameters
         ----------
@@ -550,18 +552,16 @@ class FindContinuumMoments:
 
         Returns
         -------
-        FindContinuumMoments
-            ``self``, holding the sum; it may share arrays with ``other``.
+        None
         """
         if other is None or other.maps is None:
-            return self
+            return
         if self.maps is None:
             self.maps = other.maps
-            return self
+            return
         for field, mine in self.maps.items():
             combine = {"MAXIMUM": np.maximum, "MINIMUM": np.minimum}.get(field, np.add)
             combine(mine, other.maps[field], out=mine)
-        return self
 
     def finalize(self):
         """CASA moment number to its float64 map, NaN where no channel
@@ -809,18 +809,22 @@ def merge_find_continuum_reductions(partials, other):
 
     Parameters
     ----------
-    partials, other : list
-        Partial results of :func:`find_continuum_cube_reductions` for the same
-        requests; a ``None`` moments partial is the identity.
+    partials : list
+        Partial results of :func:`find_continuum_cube_reductions`; changed in
+        place: they become the merged partial results.
+    other : list
+        Partial results of the same requests for the other channels; a
+        ``None`` moments partial (in either list) is the identity.
 
     Returns
     -------
-    list
-        The merged partial results (``partials`` is updated in place).
+    None
     """
     for index, (mine, theirs) in enumerate(zip(partials, other, strict=True)):
-        if mine is None or isinstance(mine, FindContinuumMoments):
-            partials[index] = theirs if mine is None else mine.merge(theirs)
+        if mine is None:
+            partials[index] = theirs
+        elif isinstance(mine, FindContinuumMoments):
+            mine.merge(theirs)
         elif "channels" in mine:
             values = mine["values"]
             if isinstance(values, dict):
@@ -840,7 +844,6 @@ def merge_find_continuum_reductions(partials, other):
             mine["sumsq"] += theirs["sumsq"]
             mine["min"] = min(mine["min"], theirs["min"])
             mine["max"] = max(mine["max"], theirs["max"])
-    return partials
 
 
 def finalize_find_continuum_reductions(partials, requests):
