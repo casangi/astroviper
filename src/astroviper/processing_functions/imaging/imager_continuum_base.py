@@ -3024,60 +3024,46 @@ class ImagerContinuum(Imager):
     @staticmethod
     def imaging_conclude(
         img_xds,
-        image_data_group_in_residual_name,
-        processing_function_threads,
-        primary_beam_limit,
-        primary_beam_key,
-        restoration_output,
-        restoring_beam,
-        fft_backend,
-        restoration_residual_da,
-        image_dims,
-        residual_ordered,
-        model_ordered,
-        taylor_coord,
-        beam_taylor,
-        pixel_size,
+        image_data_group_in_residual_name="residual",
+        image_data_group_in_model_name="model",
+        image_data_group_out_restore_name="restored",
+        processing_function_threads=1,
+        primary_beam_limit=0.2,
+        primary_beam_key="primary_beam",
+        deconvolver="hogbom",
+        restoration_output="apparent",
+        restoring_beam=None,
+        input_checked=False,
+        fft_backend="scipy",
     ):
-        """Restore the Taylor terms with the correction for the primary beam.
+        """Restore the continuum image of this imager.
 
-        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`
-        calls it with ``restoration_output`` ``"primary_beam_corrected"`` or
-        ``"both"``.
+        The method holds the sequence of the restore: the configuration check
+        (unless ``input_checked``); the residual and the model
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.resolve_continuum_restoration_products`);
+        the check that the image's metadata names this imager's
+        ``continuum_mode``; the arrays to restore
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.prepare_continuum_restoration`);
+        the restore, with the imager's own correction for the primary beam
+        when ``restoration_output`` asks for a corrected image; and the
+        products written into the image
+        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.write_continuum_restoration`).
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`,
+        the entry for a stored image, resolves the imager from the image's
+        metadata and calls it.
 
         Parameters
         ----------
-        img_xds, image_data_group_in_residual_name, processing_function_threads, primary_beam_limit, primary_beam_key, restoration_output, restoring_beam, fft_backend
+        img_xds, image_data_group_in_residual_name, image_data_group_in_model_name, image_data_group_out_restore_name, processing_function_threads, primary_beam_limit, primary_beam_key, deconvolver, restoration_output, restoring_beam, input_checked, fft_backend
             As for
             :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`.
-        restoration_residual_da : xarray.DataArray
-            The residual Taylor terms to restore, from the deconvolver's
-            ``prepare_restoration``.
-        image_dims : tuple of str
-            ``("time", "taylor_term", "polarization", "l", "m")``.
-        residual_ordered, model_ordered : xarray.DataArray
-            The residual to restore and the model, in the order ``image_dims``.
-        taylor_coord : xarray.DataArray
-            Their ``taylor_term`` coordinate.
-        beam_taylor : xarray.DataArray
-            PSF beam of every Taylor term, ``(time, taylor_term,
-            polarization, beam_params)``.
-        pixel_size : float
-            Pixel size in radians.
 
         Returns
         -------
-        products : dict of str to numpy.ndarray
-            The restored Taylor terms in the order ``image_dims``:
-            ``"primary_beam_corrected"`` and, with ``restoration_output``
-            ``"both"``, ``"apparent"``.
-        array_timing : dict
-            Its ``"apparent"`` and ``"primary_beam_corrected"`` are the seconds
-            of the two products.
-        corrected_spectral_residual : xarray.DataArray
-            The primary-beam corrected residual, in the order of
-            ``restoration_residual_da``.
-        correction_primary_beam : xarray.DataArray
-            The primary beam of the correction, in the order ``image_dims``.
+        img_xds : xarray.Dataset
+            The image, changed in place, with its restored products.
+        timing_df : pandas.DataFrame
+            ``T_restore`` and, with a primary-beam corrected product,
+            ``T_correct_sky_by_primary_beam``.
         """
         raise NotImplementedError

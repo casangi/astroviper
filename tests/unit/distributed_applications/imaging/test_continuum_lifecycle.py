@@ -11,6 +11,7 @@ from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGL
 from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.utils.continuum_cache import remove_cache_group
 from tests.utils.continuum_images import make_continuum_image
+from tests.utils.recording_imager import record_imager_method
 
 driver = importlib.import_module(
     "astroviper.distributed_applications.imaging.image_continuum_single_field"
@@ -44,14 +45,13 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
         assert kwargs["initialize_static_products"] is False
         return data, xr.Dataset(), None
 
-    original_restore = processing.restore_continuum_image
-
-    def restore_once(data, **kwargs):
-        calls.append("restore")
-        return original_restore(data, **kwargs)
-
     monkeypatch.setattr(node, "_prepare_continuum_image", prepare)
-    monkeypatch.setattr(processing, "restore_continuum_image", restore_once)
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda *args, **kwargs: calls.append("restore"),
+    )
     result = node.continuum_finalize_node(
         {"image": image},
         {
@@ -67,7 +67,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     xr.testing.assert_identical(result["image"].SKY_MODEL, model.SKY_MODEL)
     assert not np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
     if restore:
-        expected, _ = original_restore(
+        expected, _ = processing.restore_continuum_image(
             make_continuum_image(),
             restoration_output=restoration_output,
         )

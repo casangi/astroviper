@@ -3661,12 +3661,8 @@ def continuum_finalize_node(
 
     # restore
     if input_params.get("restore", False):
-        from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-            restore_continuum_image,
-        )
-
         restoration_output = input_params.get("restoration_output", "apparent")
-        img_xds, restore_timing_df = restore_continuum_image(
+        img_xds, restore_timing_df = imager.imaging_conclude(
             img_xds,
             image_data_group_in_residual_name=(
                 input_params.get(
@@ -3684,7 +3680,6 @@ def continuum_finalize_node(
             deconvolver=input_params.get("deconvolver", "hogbom"),
             restoration_output=restoration_output,
             restoring_beam=input_params.get("restoring_beam"),
-            continuum_mode=imager.continuum_mode,
             input_checked=True,
             fft_backend=input_params.get("fft_backend", "pyfftw"),
         )

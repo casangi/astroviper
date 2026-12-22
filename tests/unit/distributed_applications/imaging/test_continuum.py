@@ -36,6 +36,8 @@ from astroviper.distributed_applications.imaging.image_continuum_single_field im
     prepare_continuum_imaging_weights_global,
 )
 from astroviper.distributed_applications.simulation import simulate_processing_set
+from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
+from astroviper.processing_functions.imaging.imager_registry import imager_name
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.clean_mask import load_clean_mask
 from astroviper.utils.continuum_cache import (
@@ -47,6 +49,7 @@ from astroviper.utils.data_group_tools import (
     modify_data_groups_ps_xdt,
 )
 from astroviper.utils.telescope_layout import read_telescope_layout
+from tests.utils.recording_imager import record_imager_method
 
 TW_HYDRA_STORE_NAME = "twhya_selfcal_lsrk_5chans.ps.zarr"
 TW_HYDRA_RELATIVE_TOLERANCE = 1.0e-6
@@ -2410,16 +2413,13 @@ def test_the_restore_takes_the_application_fft_backend(
     tmp_path, wideband_store, monkeypatch, fft_backend
 ):
     """The continuum application hands its fft_backend to the final restore."""
-    import astroviper.processing_functions.imaging.imaging_conclude.restore as processing
-
     received = []
-    original_restore = processing.restore_continuum_image
-
-    def recorded_restore(*args, **kwargs):
-        received.append(kwargs["fft_backend"])
-        return original_restore(*args, **kwargs)
-
-    monkeypatch.setattr(processing, "restore_continuum_image", recorded_restore)
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda *args, **kwargs: received.append(kwargs["fft_backend"]),
+    )
     _run_tw_hydra_continuum(
         wideband_store,
         tmp_path / "restored.img.zarr",
@@ -2830,7 +2830,6 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     expected_updates,
 ):
     """An optimistic model-update peak cannot terminate the distributed driver."""
-    import astroviper.processing_functions.imaging.imaging_conclude.restore as processing
     from astroviper.processing_functions.imaging.model_update import model_update
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         IMAGING_MAX_CYCLES,
@@ -2838,7 +2837,6 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
     )
 
     original_update = model_update.model_update_mtmfs_single_field
-    original_restore = processing.restore_continuum_image
     events = []
 
     def optimistic_update(*args, **kwargs):
@@ -2853,14 +2851,15 @@ def test_refreshed_residual_resumes_after_provisional_threshold_without_restorin
                 fields["peakres"] = 0.0
         return result, timings
 
-    def counted_restore(*args, **kwargs):
-        events.append("restore")
-        return original_restore(*args, **kwargs)
-
     monkeypatch.setattr(
         model_update, "model_update_mtmfs_single_field", optimistic_update
     )
-    monkeypatch.setattr(processing, "restore_continuum_image", counted_restore)
+    record_imager_method(
+        monkeypatch,
+        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode),
+        "imaging_conclude",
+        lambda *args, **kwargs: events.append("restore"),
+    )
     processing_set = open_processing_set(str(tw_hydra_store))
     result, image = _run_tw_hydra_continuum(
         tw_hydra_store,

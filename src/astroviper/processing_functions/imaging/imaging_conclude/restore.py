@@ -1837,6 +1837,395 @@ def restore_taylor_terms(
     return products, array_timing
 
 
+def check_continuum_restore_configuration(config, img_xds):
+    """Check the configuration of a continuum restore.
+
+    Parameters
+    ----------
+    config : mapping
+        The arguments of the restore: those of
+        :func:`restore_continuum_image`, or of an imager's
+        ``imaging_conclude`` with the imager's ``continuum_mode``.
+    img_xds : xarray.Dataset
+        The image to restore; a ``restoring_beam`` must fit its grid.
+    """
+    from astroviper.processing_functions.imaging.config_check import (
+        CONTINUUM_SINGLE_FIELD,
+        check_driver_workflow,
+    )
+    from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
+        check_deconvolver,
+    )
+
+    deconvolver = config["deconvolver"]
+    restoring_beam = config["restoring_beam"]
+
+    check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
+    check_driver_workflow({**config, "restore": True}, mode=CONTINUUM_SINGLE_FIELD)
+    if restoring_beam is not None:
+        from astroviper.processing_functions.imaging.config_check._predicates import (
+            check_restoring_beam_within_image,
+        )
+
+        check_restoring_beam_within_image(
+            restoring_beam,
+            [img_xds.sizes["l"], img_xds.sizes["m"]],
+            [
+                img_xds.l.values[1] - img_xds.l.values[0],
+                img_xds.m.values[1] - img_xds.m.values[0],
+            ],
+        )
+
+
+def resolve_continuum_restoration_products(
+    img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
+):
+    """The residual and the model that a continuum restore reads.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The image to restore.
+    image_data_group_in_residual_name : str
+        The data group of the residual.
+    image_data_group_in_model_name : str
+        The data group of the model.
+
+    Returns
+    -------
+    residual_name, model_name : str
+        Their variables, each with a ``taylor_term`` dimension of at least one
+        term.
+
+    Raises
+    ------
+    ValueError
+        If either has no ``taylor_term`` dimension or no Taylor term.
+    """
+    # ------------------------------------------------------------------
+    # Resolve the residual and model variables using the shared role contract.
+    # Taylor-axis checks and cube-view construction remain local to continuum.
+    # ------------------------------------------------------------------
+    residual_name = resolve_restoration_product(
+        img_xds, image_data_group_in_residual_name, "sky"
+    )
+    model_name = resolve_restoration_product(
+        img_xds, image_data_group_in_model_name, "sky"
+    )
+
+    residual_da = img_xds[residual_name]
+    model_da = img_xds[model_name]
+
+    for variable_name, data_array in (
+        (residual_name, residual_da),
+        (model_name, model_da),
+    ):
+        if "taylor_term" not in data_array.dims:
+            raise ValueError(
+                f"{variable_name!r} must contain a 'taylor_term' "
+                f"dimension. Found {data_array.dims}."
+            )
+
+        if data_array.sizes["taylor_term"] < 1:
+            raise ValueError(f"{variable_name!r} contains no Taylor terms.")
+
+    return residual_name, model_name
+
+
+def prepare_continuum_restoration(
+    img_xds,
+    residual_name,
+    model_name,
+    image_data_group_in_residual_name,
+    deconvolver,
+):
+    """The arrays that a continuum restore restores, in the order it restores
+    them.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The image to restore.
+    residual_name, model_name : str
+        Its residual and model
+        (:func:`resolve_continuum_restoration_products`).
+    image_data_group_in_residual_name : str
+        The data group of the residual, which names the PSF and its beam.
+    deconvolver : str
+        The deconvolver, whose ``prepare_restoration`` gives the residual to
+        restore.
+
+    Returns
+    -------
+    dict
+        ``residual_da``, ``model_da`` and ``beam_da`` (the variables);
+        ``restoration_residual_da``; ``image_dims``,
+        ``("time", "taylor_term", "polarization", "l", "m")``;
+        ``residual_ordered`` and ``model_ordered`` (in that order);
+        ``taylor_coord``; ``beam_taylor``, the PSF beam of every Taylor term
+        ``(time, taylor_term, polarization, beam_params)``; ``pixel_size`` in
+        radians.
+    """
+    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
+        DECONVOLVERS,
+    )
+
+    residual_da = img_xds[residual_name]
+    model_da = img_xds[model_name]
+
+    # ------------------------------------------------------------------
+    # Resolve the PSF.
+    # ------------------------------------------------------------------
+    psf_name = resolve_restoration_product(
+        img_xds,
+        image_data_group_in_residual_name,
+        "point_spread_function",
+        fallback="POINT_SPREAD_FUNCTION",
+    )
+
+    psf_da = img_xds[psf_name]
+    for plane_dimension in ("psf_taylor_order", "taylor_term", "frequency"):
+        if plane_dimension in psf_da.dims and psf_da.sizes[plane_dimension] < 1:
+            raise ValueError(
+                f"PSF variable {psf_name!r} contains no Taylor-order planes."
+            )
+
+    restoration_residual_da = DECONVOLVERS[deconvolver].prepare_restoration(
+        residual_da, psf_da
+    )
+
+    # ------------------------------------------------------------------
+    # Resolve the fitted restoring beam.
+    # ------------------------------------------------------------------
+    beam_fit_key = "beam_fit_params_point_spread_function"
+    beam_name = resolve_restoration_product(
+        img_xds,
+        image_data_group_in_residual_name,
+        beam_fit_key,
+        fallback="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
+    )
+
+    beam_da = img_xds[beam_name]
+
+    image_dims = ("time", "taylor_term", "polarization", "l", "m")
+    for variable_name, data_array in (
+        (residual_name, restoration_residual_da),
+        (model_name, model_da),
+    ):
+        missing_dims = [dim for dim in image_dims if dim not in data_array.dims]
+        if missing_dims:
+            raise ValueError(
+                f"{variable_name!r} is missing restoration dimensions {missing_dims}."
+            )
+    residual_ordered = restoration_residual_da.transpose(*image_dims)
+    model_ordered = model_da.transpose(*image_dims)
+    taylor_coord = residual_ordered.taylor_term
+
+    beam_plane = beam_da
+    for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
+        if plane_dimension in beam_plane.dims:
+            beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
+    beam_taylor = repeat_for_taylor(beam_plane, taylor_coord)
+    expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
+    missing_beam_dims = [
+        dim for dim in expected_beam_dims if dim not in beam_taylor.dims
+    ]
+    if missing_beam_dims:
+        raise ValueError(
+            f"Beam variable {beam_name!r} cannot be converted to dimensions "
+            f"{expected_beam_dims}. Missing dimensions: {missing_beam_dims}."
+        )
+    beam_taylor = beam_taylor.transpose(*expected_beam_dims)
+
+    pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
+
+    return {
+        "residual_da": residual_da,
+        "model_da": model_da,
+        "beam_da": beam_da,
+        "restoration_residual_da": restoration_residual_da,
+        "image_dims": image_dims,
+        "residual_ordered": residual_ordered,
+        "model_ordered": model_ordered,
+        "taylor_coord": taylor_coord,
+        "beam_taylor": beam_taylor,
+        "pixel_size": pixel_size,
+    }
+
+
+def write_continuum_restoration(
+    img_xds,
+    prepared,
+    products,
+    array_timing,
+    corrected_spectral_residual,
+    correction_primary_beam,
+    image_data_group_in_residual_name,
+    image_data_group_out_restore_name,
+    restoration_output,
+    restoring_beam,
+):
+    """Write the products of a continuum restore into the image, in place.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The image restored; changed in place: the restored Taylor images,
+        ``BEAM_FIT_PARAMS_SKY_RESTORED``, the spectral products and the
+        restored data group.
+    prepared : dict
+        The arrays of :func:`prepare_continuum_restoration`.
+    products : dict of str to numpy.ndarray
+        The restored Taylor terms, ``"apparent"`` and or
+        ``"primary_beam_corrected"``, in the order ``prepared["image_dims"]``.
+    array_timing : dict
+        The seconds of each product.
+    corrected_spectral_residual, correction_primary_beam : xarray.DataArray or None
+        With a primary-beam corrected product, the corrected residual and the
+        primary beam of the correction; else ``None``.
+    image_data_group_in_residual_name : str
+        The data group of the residual.
+    image_data_group_out_restore_name : str
+        The data group of the restored images.
+    restoration_output : {"apparent", "primary_beam_corrected", "both"}
+        The restored images.
+    restoring_beam : sequence of float or None
+        The target beam, or ``None``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        ``T_restore`` and, with a primary-beam corrected product,
+        ``T_correct_sky_by_primary_beam``.
+    """
+    import pandas as pd
+
+    from astroviper.utils.data_group_tools import (
+        create_data_groups_in_and_out,
+        modify_data_groups_xds,
+    )
+
+    residual_da = prepared["residual_da"]
+    beam_da = prepared["beam_da"]
+    restoration_residual_da = prepared["restoration_residual_da"]
+    residual_ordered = prepared["residual_ordered"]
+    needs_primary_beam = restoration_output in {"primary_beam_corrected", "both"}
+
+    apparent_name = "SKY_RESTORED_FLAT_NOISE"
+    corrected_name = "SKY_RESTORED_FLAT_SKY"
+    sky_name = (
+        corrected_name
+        if restoration_output == "primary_beam_corrected"
+        else apparent_name
+    )
+    _, continuum_restored_group = create_data_groups_in_and_out(
+        img_xds,
+        data_group_in_name=image_data_group_in_residual_name,
+        data_group_out_name=image_data_group_out_restore_name,
+        data_group_out_modified={"sky": sky_name},
+        overwrite=True,
+    )
+    if restoring_beam is None:
+        # The restore applies the plane zero beam of the first polarization to
+        # every Taylor term and polarization.
+        restored_beams = fill_planes_without_fit(
+            beam_da.isel(
+                {
+                    dim: [0]
+                    for dim in (
+                        "frequency",
+                        "taylor_term",
+                        "psf_taylor_order",
+                        "polarization",
+                    )
+                    if dim in beam_da.dims
+                }
+            ).values,
+            NO_FIT_BEAM,
+        )
+    else:
+        restored_beams = restoring_beam
+    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = _restored_beam_variable(
+        beam_da, restored_beams
+    )
+    continuum_restored_group["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
+
+    apparent_da = None
+    if "apparent" in products:
+        apparent_da = residual_ordered.copy(data=products["apparent"]).transpose(
+            *residual_da.dims
+        )
+        img_xds[apparent_name] = apparent_da
+
+    corrected_da = None
+    if "primary_beam_corrected" in products:
+        corrected_da = residual_ordered.copy(
+            data=products["primary_beam_corrected"]
+        ).transpose(*residual_da.dims)
+        img_xds[corrected_name] = corrected_da
+        if restoration_output == "both":
+            continuum_restored_group["sky_flat_sky"] = corrected_name
+
+    spectral_restored_da = apparent_da
+    spectral_residual_da = restoration_residual_da
+    if corrected_da is not None:
+        # The corrected Taylor stack is the best estimate of the intrinsic sky.
+        spectral_restored_da = corrected_da
+        spectral_residual_da = corrected_spectral_residual
+
+    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
+    flat_noise_restored_zero_da = None
+    if spectral_restored_da is not None:
+        if apparent_da is not None:
+            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
+        elif corrected_da is not None:
+            correction_beam_zero = correction_primary_beam.isel(
+                taylor_term=0, drop=True
+            )
+            # Corrected-only output deliberately avoids constructing another
+            # full restored Taylor stack; only its tt0 flat-noise proxy is
+            # needed for the spectral-product validity mask.
+            flat_noise_restored_zero_da = (
+                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
+            )
+    spectral_products = (
+        _restored_spectral_products(
+            spectral_restored_da,
+            spectral_residual_da,
+            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
+            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
+        )
+        if spectral_restored_da is not None
+        else {}
+    )
+    for product_name, product in spectral_products.items():
+        img_xds[product_name] = product
+    if "ALPHA" in spectral_products:
+        continuum_restored_group["alpha"] = "ALPHA"
+        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
+    if "BETA" in spectral_products:
+        continuum_restored_group["beta"] = "BETA"
+
+    description = (
+        "Continuum Taylor images restored with the shared clean-beam and "
+        "primary-beam implementation."
+    )
+    if restoring_beam is not None:
+        description += f" Restored to the beam {list(map(float, restoring_beam))} rad."
+    modify_data_groups_xds(
+        img_xds,
+        data_group_out_name=image_data_group_out_restore_name,
+        data_group_out=continuum_restored_group,
+        description=description,
+    )
+    timing = {"T_restore": [float(array_timing["apparent"])]}
+    if needs_primary_beam:
+        timing["T_correct_sky_by_primary_beam"] = [
+            float(array_timing["primary_beam_corrected"])
+        ]
+    return pd.DataFrame(timing)
+
+
 @shares_param_docs
 def restore_continuum_image(
     img_xds,
@@ -2002,33 +2391,7 @@ def restore_continuum_image(
     does."""
 
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check import (
-            CONTINUUM_SINGLE_FIELD,
-            check_driver_workflow,
-        )
-        from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-            check_deconvolver,
-        )
-
-        check_deconvolver(deconvolver, mode=CONTINUUM_SINGLE_FIELD)
-        check_driver_workflow(
-            {**locals(), "restore": True}, mode=CONTINUUM_SINGLE_FIELD
-        )
-        if restoring_beam is not None:
-            from astroviper.processing_functions.imaging.config_check._predicates import (
-                check_restoring_beam_within_image,
-            )
-
-            check_restoring_beam_within_image(
-                restoring_beam,
-                [img_xds.sizes["l"], img_xds.sizes["m"]],
-                [
-                    img_xds.l.values[1] - img_xds.l.values[0],
-                    img_xds.m.values[1] - img_xds.m.values[0],
-                ],
-            )
-
-    import pandas as pd
+        check_continuum_restore_configuration(locals(), img_xds)
 
     from astroviper.processing_functions.imaging.config_check import (
         CONTINUUM_SINGLE_FIELD,
@@ -2037,264 +2400,30 @@ def restore_continuum_image(
         IMAGERS,
         imager_name,
     )
-    from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
-        DECONVOLVERS,
+
+    # The residual and the model are checked before the mode is resolved from
+    # their metadata; the imager's imaging_conclude holds the restore.
+    residual_name, _ = resolve_continuum_restoration_products(
+        img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
     )
-    from astroviper.utils.data_group_tools import (
-        create_data_groups_in_and_out,
-        modify_data_groups_xds,
-    )
-
-    # ------------------------------------------------------------------
-    # Resolve the residual and model variables using the shared role contract.
-    # Taylor-axis checks and cube-view construction remain local to continuum.
-    # ------------------------------------------------------------------
-    residual_name = resolve_restoration_product(
-        img_xds, image_data_group_in_residual_name, "sky"
-    )
-    model_name = resolve_restoration_product(
-        img_xds, image_data_group_in_model_name, "sky"
-    )
-
-    residual_da = img_xds[residual_name]
-    model_da = img_xds[model_name]
-
-    for variable_name, data_array in (
-        (residual_name, residual_da),
-        (model_name, model_da),
-    ):
-        if "taylor_term" not in data_array.dims:
-            raise ValueError(
-                f"{variable_name!r} must contain a 'taylor_term' "
-                f"dimension. Found {data_array.dims}."
-            )
-
-        if data_array.sizes["taylor_term"] < 1:
-            raise ValueError(f"{variable_name!r} contains no Taylor terms.")
-
     continuum_mode = _resolve_restoration_continuum_mode(
         img_xds,
-        residual_da,
+        img_xds[residual_name],
         continuum_mode,
     )
-    imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-
-    # ------------------------------------------------------------------
-    # Resolve the PSF.
-    # ------------------------------------------------------------------
-    psf_name = resolve_restoration_product(
+    return IMAGERS[
+        imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)
+    ].imaging_conclude(
         img_xds,
-        image_data_group_in_residual_name,
-        "point_spread_function",
-        fallback="POINT_SPREAD_FUNCTION",
+        image_data_group_in_residual_name=image_data_group_in_residual_name,
+        image_data_group_in_model_name=image_data_group_in_model_name,
+        image_data_group_out_restore_name=image_data_group_out_restore_name,
+        processing_function_threads=processing_function_threads,
+        primary_beam_limit=primary_beam_limit,
+        primary_beam_key=primary_beam_key,
+        deconvolver=deconvolver,
+        restoration_output=restoration_output,
+        restoring_beam=restoring_beam,
+        input_checked=True,
+        fft_backend=fft_backend,
     )
-
-    psf_da = img_xds[psf_name]
-    for plane_dimension in ("psf_taylor_order", "taylor_term", "frequency"):
-        if plane_dimension in psf_da.dims and psf_da.sizes[plane_dimension] < 1:
-            raise ValueError(
-                f"PSF variable {psf_name!r} contains no Taylor-order planes."
-            )
-
-    restoration_residual_da = DECONVOLVERS[deconvolver].prepare_restoration(
-        residual_da, psf_da
-    )
-
-    # ------------------------------------------------------------------
-    # Resolve the fitted restoring beam.
-    # ------------------------------------------------------------------
-    beam_fit_key = "beam_fit_params_point_spread_function"
-    beam_name = resolve_restoration_product(
-        img_xds,
-        image_data_group_in_residual_name,
-        beam_fit_key,
-        fallback="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-    )
-
-    beam_da = img_xds[beam_name]
-
-    needs_primary_beam = restoration_output in {"primary_beam_corrected", "both"}
-
-    image_dims = ("time", "taylor_term", "polarization", "l", "m")
-    for variable_name, data_array in (
-        (residual_name, restoration_residual_da),
-        (model_name, model_da),
-    ):
-        missing_dims = [dim for dim in image_dims if dim not in data_array.dims]
-        if missing_dims:
-            raise ValueError(
-                f"{variable_name!r} is missing restoration dimensions {missing_dims}."
-            )
-    residual_ordered = restoration_residual_da.transpose(*image_dims)
-    model_ordered = model_da.transpose(*image_dims)
-    taylor_coord = residual_ordered.taylor_term
-
-    beam_plane = beam_da
-    for plane_dimension in ("frequency", "taylor_term", "psf_taylor_order"):
-        if plane_dimension in beam_plane.dims:
-            beam_plane = beam_plane.isel({plane_dimension: 0}, drop=True)
-    beam_taylor = repeat_for_taylor(beam_plane, taylor_coord)
-    expected_beam_dims = ("time", "taylor_term", "polarization", "beam_params")
-    missing_beam_dims = [
-        dim for dim in expected_beam_dims if dim not in beam_taylor.dims
-    ]
-    if missing_beam_dims:
-        raise ValueError(
-            f"Beam variable {beam_name!r} cannot be converted to dimensions "
-            f"{expected_beam_dims}. Missing dimensions: {missing_beam_dims}."
-        )
-    beam_taylor = beam_taylor.transpose(*expected_beam_dims)
-
-    pixel_size = abs(float(img_xds.l.values[1] - img_xds.l.values[0]))
-
-    if needs_primary_beam:
-        (
-            products,
-            array_timing,
-            corrected_spectral_residual,
-            correction_primary_beam,
-        ) = imager.imaging_conclude(
-            img_xds,
-            image_data_group_in_residual_name=image_data_group_in_residual_name,
-            processing_function_threads=processing_function_threads,
-            primary_beam_limit=primary_beam_limit,
-            primary_beam_key=primary_beam_key,
-            restoration_output=restoration_output,
-            restoring_beam=restoring_beam,
-            fft_backend=fft_backend,
-            restoration_residual_da=restoration_residual_da,
-            image_dims=image_dims,
-            residual_ordered=residual_ordered,
-            model_ordered=model_ordered,
-            taylor_coord=taylor_coord,
-            beam_taylor=beam_taylor,
-            pixel_size=pixel_size,
-        )
-    else:
-        products, array_timing = restore_taylor_terms(
-            residual_ordered,
-            model_ordered,
-            beam_taylor,
-            pixel_size,
-            processing_function_threads=processing_function_threads,
-            primary_beam=None,
-            primary_beam_limit=primary_beam_limit,
-            restoration_output=restoration_output,
-            restoring_beam=restoring_beam,
-            fft_backend=fft_backend,
-        )
-        corrected_spectral_residual = correction_primary_beam = None
-
-    apparent_name = "SKY_RESTORED_FLAT_NOISE"
-    corrected_name = "SKY_RESTORED_FLAT_SKY"
-    sky_name = (
-        corrected_name
-        if restoration_output == "primary_beam_corrected"
-        else apparent_name
-    )
-    _, continuum_restored_group = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_residual_name,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out_modified={"sky": sky_name},
-        overwrite=True,
-    )
-    if restoring_beam is None:
-        # The restore applies the plane zero beam of the first polarization to
-        # every Taylor term and polarization.
-        restored_beams = fill_planes_without_fit(
-            beam_da.isel(
-                {
-                    dim: [0]
-                    for dim in (
-                        "frequency",
-                        "taylor_term",
-                        "psf_taylor_order",
-                        "polarization",
-                    )
-                    if dim in beam_da.dims
-                }
-            ).values,
-            NO_FIT_BEAM,
-        )
-    else:
-        restored_beams = restoring_beam
-    img_xds["BEAM_FIT_PARAMS_SKY_RESTORED"] = _restored_beam_variable(
-        beam_da, restored_beams
-    )
-    continuum_restored_group["beam_fit_params_sky"] = "BEAM_FIT_PARAMS_SKY_RESTORED"
-
-    apparent_da = None
-    if "apparent" in products:
-        apparent_da = residual_ordered.copy(data=products["apparent"]).transpose(
-            *residual_da.dims
-        )
-        img_xds[apparent_name] = apparent_da
-
-    corrected_da = None
-    if "primary_beam_corrected" in products:
-        corrected_da = residual_ordered.copy(
-            data=products["primary_beam_corrected"]
-        ).transpose(*residual_da.dims)
-        img_xds[corrected_name] = corrected_da
-        if restoration_output == "both":
-            continuum_restored_group["sky_flat_sky"] = corrected_name
-
-    spectral_restored_da = apparent_da
-    spectral_residual_da = restoration_residual_da
-    if corrected_da is not None:
-        # The corrected Taylor stack is the best estimate of the intrinsic sky.
-        spectral_restored_da = corrected_da
-        spectral_residual_da = corrected_spectral_residual
-
-    flat_noise_residual_zero_da = restoration_residual_da.isel(taylor_term=0, drop=True)
-    flat_noise_restored_zero_da = None
-    if spectral_restored_da is not None:
-        if apparent_da is not None:
-            flat_noise_restored_zero_da = apparent_da.isel(taylor_term=0, drop=True)
-        elif corrected_da is not None:
-            correction_beam_zero = correction_primary_beam.isel(
-                taylor_term=0, drop=True
-            )
-            # Corrected-only output deliberately avoids constructing another
-            # full restored Taylor stack; only its tt0 flat-noise proxy is
-            # needed for the spectral-product validity mask.
-            flat_noise_restored_zero_da = (
-                corrected_da.isel(taylor_term=0, drop=True) * correction_beam_zero
-            )
-    spectral_products = (
-        _restored_spectral_products(
-            spectral_restored_da,
-            spectral_residual_da,
-            flat_noise_restored_zero_da=flat_noise_restored_zero_da,
-            flat_noise_residual_zero_da=flat_noise_residual_zero_da,
-        )
-        if spectral_restored_da is not None
-        else {}
-    )
-    for product_name, product in spectral_products.items():
-        img_xds[product_name] = product
-    if "ALPHA" in spectral_products:
-        continuum_restored_group["alpha"] = "ALPHA"
-        continuum_restored_group["alpha_error"] = "ALPHA_ERROR"
-    if "BETA" in spectral_products:
-        continuum_restored_group["beta"] = "BETA"
-
-    description = (
-        "Continuum Taylor images restored with the shared clean-beam and "
-        "primary-beam implementation."
-    )
-    if restoring_beam is not None:
-        description += f" Restored to the beam {list(map(float, restoring_beam))} rad."
-    modify_data_groups_xds(
-        img_xds,
-        data_group_out_name=image_data_group_out_restore_name,
-        data_group_out=continuum_restored_group,
-        description=description,
-    )
-    timing = {"T_restore": [float(array_timing["apparent"])]}
-    if needs_primary_beam:
-        timing["T_correct_sky_by_primary_beam"] = [
-            float(array_timing["primary_beam_corrected"])
-        ]
-    return img_xds, pd.DataFrame(timing)

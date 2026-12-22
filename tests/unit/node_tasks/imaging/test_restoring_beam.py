@@ -11,13 +11,13 @@ import pytest
 import xarray as xr
 
 import astroviper.node_tasks.imaging.image_continuum_single_field as continuum_node
-import astroviper.processing_functions.imaging.imaging_conclude.restore as continuum_processing
 from astroviper.processing_functions.imaging import imager_continuum_single_field
 from tests.unit.node_tasks.imaging.test_channel_loop import (
     _fake_processing_set,
     _FakeScience,
     _task_inputs,
 )
+from tests.utils.recording_imager import record_imager_method
 
 # The package exports the function common_beam under the module's name.
 common_beam = importlib.import_module(
@@ -218,12 +218,13 @@ def test_finalization_hands_the_target_to_the_continuum_restore(
     model = image.rename({"SKY_RESIDUAL": "SKY_MODEL"})
     model.attrs = {"data_groups": {"model": {"sky": "SKY_MODEL"}}}
     received = {}
-
-    def fake_restore(image, **kwargs):
-        received.update(kwargs)
-        return image, pd.DataFrame({"T_restore": [0.0]})
-
-    monkeypatch.setattr(continuum_processing, "restore_continuum_image", fake_restore)
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda image, **kwargs: received.update(kwargs),
+        lambda image, **kwargs: (image, pd.DataFrame({"T_restore": [0.0]})),
+    )
     params = {
         "prepared_continuum_image": True,
         "static_xds": xr.Dataset(),

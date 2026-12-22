@@ -10,6 +10,7 @@ from astroviper.processing_functions.imaging import config_check
 from astroviper.processing_functions.imaging.config_check import CONTINUUM_SINGLE_FIELD
 from astroviper.processing_functions.imaging.imager_registry import imager_name
 from tests.utils.continuum_images import make_continuum_image
+from tests.utils.recording_imager import record_imager_method
 
 node = importlib.import_module(
     "astroviper.node_tasks.imaging.image_continuum_single_field"
@@ -53,7 +54,12 @@ def test_unchecked_finalization_rejects_configuration_before_runtime(
 
     monkeypatch.setattr(node, "_prepare_continuum_image", forbidden)
     monkeypatch.setattr(node, "_prepare_cached_mfs_residual_grid", forbidden)
-    monkeypatch.setattr(processing, "restore_continuum_image", forbidden)
+    record_imager_method(
+        monkeypatch,
+        imager_name(CONTINUUM_SINGLE_FIELD, mode),
+        "imaging_conclude",
+        forbidden,
+    )
     error = TypeError if "prepared_continuum_image" in invalid else ValueError
     with pytest.raises(error, match=match):
         node.continuum_finalize_node({"image": image}, params)

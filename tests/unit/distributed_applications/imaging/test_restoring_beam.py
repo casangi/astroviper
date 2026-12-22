@@ -24,6 +24,7 @@ from astroviper.distributed_applications.imaging.image_cube_single_field import 
 from astroviper.distributed_applications.simulation import simulate_processing_set
 from astroviper.utils.beam_models import airy_disk_model
 from astroviper.utils.telescope_layout import read_telescope_layout
+from tests.utils.recording_imager import record_imager_method
 from tests.utils.reports import report_without_times
 
 ARCSEC = np.pi / (180 * 3600)
@@ -382,7 +383,6 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target the restored beam, kept although the default list does not have
     it, is the PSF beam of Stokes I, which the restore applies to Stokes Q
     too."""
-    import astroviper.processing_functions.imaging.imaging_conclude.restore as continuum_processing
 
     reference = _image_continuum(processing_set, tmp_path / "none.img.zarr")
     psf_beam = reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values
@@ -397,14 +397,11 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     target = psf_beam.reshape(-1, 3)[0]
 
     received = []
-    restore = continuum_processing.restore_continuum_image
-
-    def recording_restore(*args, **kwargs):
-        received.append(kwargs["restoring_beam"])
-        return restore(*args, **kwargs)
-
-    monkeypatch.setattr(
-        continuum_processing, "restore_continuum_image", recording_restore
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda *args, **kwargs: received.append(kwargs["restoring_beam"]),
     )
     keep = ["sky_residual"]
     image = _image_continuum(

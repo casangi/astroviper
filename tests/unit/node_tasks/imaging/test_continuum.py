@@ -17,7 +17,6 @@ from astroviper.processing_functions.imaging import (
     imager_continuum_base,
     imager_continuum_single_field,
 )
-from astroviper.processing_functions.imaging.imaging_conclude import restore
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
 from astroviper.utils.clean_mask import install_clean_mask
@@ -36,6 +35,7 @@ from tests.utils.continuum_images import (
     make_single_term_continuum_image,
     make_single_term_runaway_image,
 )
+from tests.utils.recording_imager import record_imager_method
 
 
 def _model_dataset(value):
@@ -2162,11 +2162,16 @@ def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
     received = {}
 
     def fake_restore(image, **kwargs):
-        received.update(kwargs)
         image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
         return image, pd.DataFrame({"T_restore": [0.0]})
 
-    monkeypatch.setattr(restore, "restore_continuum_image", fake_restore)
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda image, **kwargs: received.update(kwargs),
+        fake_restore,
+    )
     continuum_node.continuum_finalize_node(
         {"image": image, "residual_converged": True},
         {
@@ -2189,11 +2194,16 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
     received = {}
 
     def fake_restore(image, **kwargs):
-        received.update(kwargs)
         image["SKY_RESTORED_FLAT_NOISE"] = image["SKY_RESIDUAL"].copy()
         return image, pd.DataFrame({"T_restore": [0.0]})
 
-    monkeypatch.setattr(restore, "restore_continuum_image", fake_restore)
+    record_imager_method(
+        monkeypatch,
+        "continuum_single_field",
+        "imaging_conclude",
+        lambda image, **kwargs: received.update(kwargs),
+        fake_restore,
+    )
     params = {
         "prepared_continuum_image": True,
         "static_xds": xr.Dataset(),

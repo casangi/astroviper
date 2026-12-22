@@ -453,18 +453,7 @@ NOT_FORWARDED = {
         },
         "fit_primary_beam_taylor": {"input_data": "read", "input_params": "read"},
         "prepare_model_uv": {"input_params": "read"},
-        "imaging_conclude": {
-            "image_data_group_in_residual_name": "as data_group_name",
-            "primary_beam_limit": "as limit",
-            "primary_beam_key": "unused",
-            "restoration_output": "read",
-            "restoration_residual_da": "read",
-            "image_dims": "read",
-            "residual_ordered": "as apparent_da",
-            "model_ordered": "as apparent_da",
-            "taylor_coord": "unused",
-            "beam_taylor": "read",
-        },
+        "imaging_conclude": {"primary_beam_key": "unused", "input_checked": "read"},
     },
     "continuum_mvc_single_field": {
         "imaging_setup": {
@@ -519,12 +508,7 @@ NOT_FORWARDED = {
             "input_params": "unused",
             "input_checked": "unused",
         },
-        "imaging_conclude": {
-            "image_data_group_in_residual_name": "as data_group_name",
-            "primary_beam_key": "as role",
-            "restoration_residual_da": "read",
-            "image_dims": "read",
-        },
+        "imaging_conclude": {"input_checked": "read"},
     },
 }
 
@@ -931,31 +915,34 @@ def _mfs_prepare_model_uv(stages):
     )
 
 
-def _restore_overrides():
-    return {
-        "img_xds": xr.Dataset({"PRIMARY_BEAM_IN": _taylor_plane()}),
-        "image_dims": TAYLOR_DIMS,
-        "restoration_residual_da": _taylor_plane(),
-        "residual_ordered": _taylor_plane(),
-        "model_ordered": _taylor_plane(),
-        "beam_taylor": _taylor_plane(),
-    }
+def _continuum_imaging_conclude(stages, module, correction):
+    """The continuum restore: the shared steps of restore.py around the
+    imager's own correction for the primary beam (``correction`` of
+    ``module``), which ``restoration_output="both"`` asks for."""
+    img_xds = xr.Dataset(
+        {"SKY_RESIDUAL": _taylor_plane(), "SKY_MODEL": _taylor_plane()}
+    )
+    prepared = _Token("prepared arrays")
+    timing_df = _Token("timing frame")
+    stages.replace(
+        RESTORE, "resolve_continuum_restoration_products", ("SKY_RESIDUAL", "SKY_MODEL")
+    )
+    stages.replace(RESTORE, "_resolve_restoration_continuum_mode", "mode")
+    stages.replace(RESTORE, "prepare_continuum_restoration", prepared)
+    stages.replace(module, correction, ({}, {}, None, None))
+    stages.replace(RESTORE, "write_continuum_restoration", timing_df)
+
+    def check(result):
+        restored, timing = _tuple(result, 2)
+        assert restored is img_xds and timing is timing_df
+
+    return Case(check, {"img_xds": img_xds, "restoration_output": "both"}, {})
 
 
 def _mfs_imaging_conclude(stages):
-    stages.replace(RESTORE, "resolve_restoration_product", "PRIMARY_BEAM_IN")
-    stages.replace(RESTORE, "divide_taylor_polynomials", _taylor_plane())
-    stages.replace(RESTORE, "restore_image_arrays", ({}, {"apparent": 0.25}))
-    stages.replace(RESTORE, "require_backend_product", _Token("restored"))
-
-    def check(result):
-        products, timing, residual, primary_beam = _tuple(result, 4)
-        assert set(products) == {"apparent", "primary_beam_corrected"}
-        assert timing == {"apparent": 0.25, "primary_beam_corrected": 0.25}
-        assert isinstance(residual, xr.DataArray)
-        assert isinstance(primary_beam, xr.DataArray)
-
-    return Case(check, _restore_overrides(), {})
+    return _continuum_imaging_conclude(
+        stages, MFS, "_restore_mfs_primary_beam_corrected"
+    )
 
 
 def _mvc_imaging_setup(stages):
@@ -1086,22 +1073,9 @@ def _mvc_prepare_model_uv(stages):
 
 
 def _mvc_imaging_conclude(stages):
-    restored = ({"apparent": _Token("restored")}, {"apparent": 0.25})
-    stages.replace(RESTORE, "resolve_restoration_product", "PRIMARY_BEAM_IN")
-    stages.replace(RESTORE, "repeat_for_taylor", _taylor_plane())
-    stages.replace(RESTORE, "restore_taylor_terms", restored)
-
-    def check(result):
-        products, timing, residual, primary_beam = _tuple(result, 4)
-        assert products is restored[0] and timing is restored[1]
-        assert isinstance(residual, xr.DataArray)
-        assert isinstance(primary_beam, xr.DataArray)
-
-    overrides = _restore_overrides()
-    overrides["img_xds"] = xr.Dataset(
-        {"PRIMARY_BEAM_IN": _taylor_plane().isel(taylor_term=[0])}
+    return _continuum_imaging_conclude(
+        stages, MVC, "_restore_mvc_primary_beam_corrected"
     )
-    return Case(check, overrides, {})
 
 
 BUILDERS = {
