@@ -21,6 +21,13 @@ from astroviper.processing_functions.imaging.imaging_conclude import restore
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.utils import add_to_imaging_dict
 from astroviper.utils.clean_mask import install_clean_mask
+from tests.unit.processing_functions.imaging.residual_update.test_residual_update import (
+    CELL_SIZE,
+    FREQUENCY,
+    IMAGE_SIZE,
+    _empty_image,
+    _point_source_processing_set,
+)
 from tests.unit.processing_functions.imaging.test_continuum_restoration_state import (
     _global_mvc_contributions,
 )
@@ -993,6 +1000,54 @@ def test_append_preparation_normalizes_by_the_gridder_of_its_parameters(
             },
             initialize_static_products=True,
         )
+
+
+@pytest.mark.parametrize(
+    "polarization,stokes",
+    [(["XX", "YY"], ["I", "Q"]), (["XX", "XY", "YX", "YY"], ["I", "Q", "U", "V"])],
+)
+def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, stokes):
+    """The append preparation turns the reduced MFS image to Stokes but leaves
+    the normalizations of the kept uv grids as the gridder made them, the sums
+    of each correlation."""
+    image_params = {
+        "image_size": IMAGE_SIZE,
+        "cell_size": CELL_SIZE,
+        "phase_direction": np.array([1.0, 0.5]),
+        "time_coords": [0],
+        "polarization_coords": stokes,
+        "fft_padding": 1.2,
+        "n_taylor_terms": 1,
+        "reference_frequency": FREQUENCY,
+    }
+    keep = ["visibility", "uv_sampling"]
+    img_xds, _ = imager_continuum_base.residual_update_continuum_single_field(
+        _point_source_processing_set("base", polarization=polarization),
+        _empty_image(polarization),
+        image_params,
+        {"weighting": "natural"},
+        processing_set_data_group_name="base",
+        single_precision_image=False,
+        fft_backend="scipy",
+        image_data_variables_keep=keep,
+    )
+    names = ("VISIBILITY_NORMALIZATION", "UV_SAMPLING_NORMALIZATION")
+    made = {name: img_xds[name].values.copy() for name in names}
+    img_xds, _, _ = continuum_node._prepare_continuum_image(
+        img_xds,
+        {
+            "image_params": image_params,
+            "image_data_variables_keep": keep,
+            "single_precision_image": False,
+            "fft_backend": "scipy",
+        },
+        initialize_static_products=True,
+        input_checked=True,
+    )
+    assert list(img_xds.polarization.values) == stokes
+    assert "VISIBILITY" in img_xds and "UV_SAMPLING" in img_xds
+    for name in names:
+        np.testing.assert_array_equal(img_xds[name], made[name])
 
 
 def test_weight_density_node_returns_valid_reducer_leaf(monkeypatch):

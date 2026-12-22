@@ -2541,8 +2541,9 @@ def image_continuum_single_field(
         Restored and spectral products require ``restore=True``. Alpha products
         require at least two Taylor terms; beta requires at least three.
         MFS can retain the Taylor UV grids ``visibility`` and ``uv_sampling``;
-        MVC cannot publish channel UV grids. Unavailable products are rejected
-        before input reads or graph construction.
+        MVC cannot publish channel UV grids. Kept UV grids and normalizations
+        are written and returned in the Stokes basis of the image. Unavailable
+        products are rejected before input reads or graph construction.
     compressor : object, optional
         Output Zarr compressor.
     processing_set_data_group_name : str
@@ -3246,6 +3247,9 @@ def image_continuum_single_field(
         make_frequency_parallel_coords,
         map_tasks_to_input,
         select_correlations,
+    )
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        correlation_variables_to_stokes,
     )
     from astroviper.processing_functions.imaging.utils import (
         make_cycle_control_state_from_params,
@@ -3991,12 +3995,21 @@ def image_continuum_single_field(
         # finalization instead produces Taylor-term products, so replace the store
         # with the finalized dataset and let its real dimensions define the schema.
         start = time.time()
-        output_image = _continuum_image_for_disk(
-            return_dict["image"],
-            image_data_variables_keep,
+        # The kept uv grids and normalizations, in the correlation basis in
+        # memory, are written in the Stokes basis of the image.
+        output_image = correlation_variables_to_stokes(
+            _continuum_image_for_disk(
+                return_dict["image"],
+                image_data_variables_keep,
+            ),
+            correlation_coords,
         )
         output_image.attrs.setdefault("input_validation", {})["spectral_design"] = (
             spectral_diagnostics
+        )
+        # So are they in the image returned.
+        return_dict["image"] = correlation_variables_to_stokes(
+            return_dict["image"], correlation_coords
         )
         return_dict["image"].attrs.setdefault("input_validation", {})[
             "spectral_design"

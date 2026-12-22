@@ -260,6 +260,81 @@ def test_a_kept_uv_grid_is_not_added_to(polarization, stokes):
 
 
 @pytest.mark.parametrize(
+    "polarization,stokes",
+    [(["XX", "YY"], ["I", "Q"]), (["XX", "XY", "YX", "YY"], ["I", "Q", "U", "V"])],
+)
+def test_kept_normalizations_stay_in_the_correlation_basis(
+    monkeypatch, polarization, stokes
+):
+    """The setup and every residual update turn the image to Stokes but leave
+    the normalizations of the kept uv grids as the gridder made them, the sums
+    of each correlation."""
+    from astroviper.processing_functions.imaging.gridders.gridder_registry import (
+        GRIDDERS,
+    )
+
+    gridder_class = GRIDDERS["anti_alias"]
+    normalization_roles = {
+        "point_spread_function": "uv_sampling_normalization",
+        "sky": "visibility_normalization",
+    }
+    made = {}
+
+    class Spy(gridder_class):
+        @staticmethod
+        def uv_to_image(img_xds, **kwargs):
+            (role,) = kwargs["image_data_group_out_modified"]
+            name = img_xds.attrs["data_groups"][kwargs["image_data_group_in_name"]][
+                normalization_roles[role]
+            ]
+            made[name] = img_xds[name].values.copy()
+            return gridder_class.uv_to_image(img_xds, **kwargs)
+
+    monkeypatch.setitem(GRIDDERS, "anti_alias", Spy)
+    image_params = {
+        "image_size": IMAGE_SIZE,
+        "cell_size": CELL_SIZE,
+        "phase_direction": np.array([1.0, 0.5]),
+        "time_coords": [0],
+        "polarization_coords": stokes,
+        "fft_padding": 1.2,
+    }
+    common = dict(
+        processing_set_data_group_name="base",
+        single_precision_image=False,
+        fft_backend="scipy",
+    )
+    ps_xdt = _point_source_processing_set("base", polarization=polarization)
+    img_xds, _ = imaging_setup_single_field(
+        ps_xdt,
+        _empty_image(polarization),
+        image_params,
+        {"weighting": "natural"},
+        image_data_variables_keep=["uv_sampling"],
+        **common,
+    )
+    assert "UV_SAMPLING" in img_xds
+    np.testing.assert_array_equal(
+        img_xds["UV_SAMPLING_NORMALIZATION"], made["UV_SAMPLING_NORMALIZATION"]
+    )
+    for cycle in range(2):
+        img_xds, _ = ImagerCubeSingleField.residual_update(
+            ps_xdt,
+            img_xds,
+            image_params,
+            model_exists=cycle > 0,
+            image_data_variables_keep=["visibility"],
+            **common,
+        )
+        assert list(img_xds.polarization.values) == stokes
+        assert "VISIBILITY" in img_xds
+        for name in ("UV_SAMPLING_NORMALIZATION", "VISIBILITY_NORMALIZATION"):
+            np.testing.assert_array_equal(img_xds[name], made[name])
+        if cycle == 0:
+            img_xds = _add_point_source_model(img_xds)
+
+
+@pytest.mark.parametrize(
     "polarization,basis,stokes",
     [
         (["XX", "YY"], "linear", ["I", "Q"]),

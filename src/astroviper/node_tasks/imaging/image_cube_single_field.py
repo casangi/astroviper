@@ -456,6 +456,7 @@ def _select_chunk_writer(
     image_store,
     image_data_variables_keep,
     processing_function_threads,
+    correlations,
 ):
     """The write path for this task's finished chunks, as a callable
     ``write(chunk_xds, chunk_task_coords)``.
@@ -463,12 +464,21 @@ def _select_chunk_writer(
     A variable of ``image_data_variables_keep`` that the run does not make
     (``mask`` of a run without deconvolution, for example) is skipped: only
     the kept variables a chunk holds are written, and the others keep the
-    fill value of the image store.
+    fill value of the image store. The uv grids and normalizations, which the
+    chunk holds in the basis of ``correlations``, are written in its Stokes
+    basis
+    (:func:`~astroviper.processing_functions.image_analysis.transform_polarization_basis.correlation_variables_to_stokes`).
     """
+    from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
+        correlation_variables_to_stokes,
+    )
+
     if not graph_mode:
 
         def write(chunk_xds, chunk_task_coords):
-            chunk_xds.to_zarr(image_store, consolidated=True)
+            correlation_variables_to_stokes(chunk_xds, correlations).to_zarr(
+                image_store, consolidated=True
+            )
 
         return write
 
@@ -480,7 +490,7 @@ def _select_chunk_writer(
             image_store,
             _variables_made(image_data_variables_keep, chunk_xds),
             chunk_task_coords,
-            chunk_xds,
+            correlation_variables_to_stokes(chunk_xds, correlations),
             output_image_format=output_image_format,
             image_sharding=image_sharding,
             processing_function_threads=processing_function_threads,
@@ -1641,6 +1651,7 @@ def image_cube_single_field(
         image_store,
         image_data_variables_keep,
         processing_function_threads,
+        correlation_pol_coords,
     )
     # Masked statistics use the clean MASK when present; a max_iter=0 run has
     # none, so the fallback mask PRIMARY_BEAM > primary_beam_limit (the same

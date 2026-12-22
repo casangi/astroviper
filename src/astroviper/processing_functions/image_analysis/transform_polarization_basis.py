@@ -194,6 +194,38 @@ def select_transform_matrix(
     )
 
 
+def _correlation_basis_variables(img_xds):
+    """The variables a change of basis leaves in the basis they were made in.
+
+    These are the uv grids (a ``u`` or ``v`` dimension) and the gridders'
+    normalizations, the sums of the weights of each correlation: the
+    variables of the ``visibility_normalization`` and
+    ``uv_sampling_normalization`` roles of the data groups.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset.
+
+    Returns
+    -------
+    set of str
+        Names of data variables of ``img_xds``.
+    """
+    names = {
+        data_group[role]
+        for data_group in img_xds.attrs.get("data_groups", {}).values()
+        for role in ("visibility_normalization", "uv_sampling_normalization")
+        if role in data_group
+    }
+    names.update(
+        name
+        for name, variable in img_xds.data_vars.items()
+        if "u" in variable.dims or "v" in variable.dims
+    )
+    return names & set(img_xds.data_vars)
+
+
 def transform_polarization_basis(
     img_xds: xr.Dataset,
     new_polarization_basis: str,
@@ -216,7 +248,10 @@ def transform_polarization_basis(
         four-correlation basis the sky images are complex (the cross hands
         carry two Stokes parameters in their real and imaginary parts): the
         conversion to Stokes returns real images, the conversion from Stokes
-        complex ones.  Masks are left untouched by these conversions.
+        complex ones.  Masks are left untouched by these conversions, and so
+        are the uv grids and the variables of the ``visibility_normalization``
+        and ``uv_sampling_normalization`` roles of the data groups, the
+        gridders' sums of the weights of each correlation.
     new_polarization_basis : str
         Target basis.  One of ``'stokes'``, ``'linear'``, or ``'circular'``
         for built-in conversions; any string is accepted when
@@ -243,7 +278,7 @@ def transform_polarization_basis(
         # variables in place without mutating the caller's dataset. A deep copy
         # (rather than an empty Dataset) guarantees every data variable is
         # present in the output -- including the pass-through variables (PSF,
-        # primary beam, uv-domain grids) that the loop skips.
+        # primary beam, uv-domain grids, normalizations) that the loop skips.
         img_transformed_xds = img_xds.copy(deep=True)
 
     # Determine the output polarization labels via the single source of truth.
@@ -273,6 +308,8 @@ def transform_polarization_basis(
     # real, so the data type changes with the basis.
     complex_conversion = bool(np.any(np.imag(matrix) != 0))
     to_stokes = new_polarization_basis == "stokes"
+
+    correlation_basis_variables = _correlation_basis_variables(img_xds)
 
     for var_name in list(img_xds.data_vars):
         variable_type = img_xds[var_name].attrs.get("type")
@@ -304,8 +341,10 @@ def transform_polarization_basis(
         # freed as soon as they are consumed (VISIBILITY_MODEL right after the
         # degrid, VISIBILITY inside ifft_norm), so this skip is usually vacuous,
         # but it must stay: it also protects any grid a caller chose to keep via
-        # image_data_variables_keep.
-        if "u" in img_xds[var_name].dims or "v" in img_xds[var_name].dims:
+        # image_data_variables_keep. The gridders' normalizations stay with
+        # them (_correlation_basis_variables); writers convert both
+        # (correlation_variables_to_stokes).
+        if var_name in correlation_basis_variables:
             continue
 
         if ("polarization" in img_xds[var_name].dims) and ("BEAM_FIT" not in var_name):
@@ -368,6 +407,76 @@ def transform_polarization_basis(
     img_transformed_xds.coords["polarization"] = new_pol_labels
 
     return img_transformed_xds
+
+
+def correlation_variables_to_stokes(img_xds, correlations):
+    """``img_xds`` with its uv grids and normalizations in its Stokes basis.
+
+    :func:`transform_polarization_basis` leaves the uv grids and the gridders'
+    normalizations in the correlation basis they were made in, under the
+    Stokes labels it gives the dataset. A written image holds every variable
+    in the basis its ``polarization`` coordinate names, so its writers convert
+    them with the matrix of :func:`select_transform_matrix`. A normalization,
+    a real sum of weights, takes the real part, as a Stokes image does; a uv
+    grid stays complex, as the transform of a real image is.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Image dataset in the Stokes basis.
+    correlations : sequence of str
+        The correlations of the uv grids and normalizations in the order of
+        their polarization planes: the polarization labels of ``img_xds``
+        before its transform to Stokes.
+
+    Returns
+    -------
+    xarray.Dataset
+        A shallow copy of ``img_xds`` with those variables converted, or
+        ``img_xds`` itself when it has none. ``img_xds`` is not changed.
+    """
+    names = _correlation_basis_variables(img_xds)
+    if not names:
+        return img_xds
+    matrix, in_pol_labels, out_pol_labels = select_transform_matrix(
+        frozenset(correlations), "stokes"
+    )
+    stokes_labels = list(img_xds.polarization.values)
+    converted_xds = img_xds.copy(deep=False)
+    for name in sorted(names):
+        variable = img_xds[name]
+        single = variable.dtype in (np.float32, np.complex64)
+        if np.iscomplexobj(matrix):
+            matrix_dtype = np.complex64 if single else np.complex128
+        else:
+            matrix_dtype = np.float32 if single else np.float64
+        transform_da = xr.DataArray(
+            matrix.astype(matrix_dtype),
+            dims=["polarization", "pol_in"],
+            coords={"polarization": out_pol_labels, "pol_in": in_pol_labels},
+        )
+        stokes = (
+            xr.dot(
+                transform_da,
+                variable.rename({"polarization": "pol_in"}).assign_coords(
+                    pol_in=list(correlations)
+                ),
+                dim="pol_in",
+                optimize=True,
+            )
+            .sel(polarization=stokes_labels)
+            .transpose(*variable.dims)
+            .values
+        )
+        if variable.dtype.kind == "f":
+            stokes = stokes.real
+        converted_xds[name] = xr.DataArray(
+            np.ascontiguousarray(stokes),
+            dims=variable.dims,
+            coords=variable.coords,
+            attrs=variable.attrs,
+        )
+    return converted_xds
 
 
 def get_transformation_matrix(

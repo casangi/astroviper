@@ -1324,8 +1324,9 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "Restored and spectral products require ``restore=True``. Alpha products\n"
         "require at least two Taylor terms; beta requires at least three.\n"
         "MFS can retain the Taylor UV grids ``visibility`` and ``uv_sampling``;\n"
-        "MVC cannot publish channel UV grids. Unavailable products are rejected\n"
-        "before input reads or graph construction."
+        "MVC cannot publish channel UV grids. Kept UV grids and normalizations\n"
+        "are written and returned in the Stokes basis of the image. Unavailable\n"
+        "products are rejected before input reads or graph construction."
     ),
     "image_continuum_single_field.restore": (
         "If ``True`` restore every Taylor coefficient after deconvolution and\n"
