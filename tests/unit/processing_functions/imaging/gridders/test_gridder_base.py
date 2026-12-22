@@ -1,7 +1,5 @@
 """The interface class Gridder obeys the rules of the interface classes."""
 
-import inspect
-
 import pytest
 
 from astroviper.processing_functions.imaging.gridders.gridder_base import Gridder
@@ -61,12 +59,6 @@ def test_gridder_declares_no_gridder():
 
 
 @pytest.mark.parametrize("method", METHODS)
-def test_gridder_methods_are_static_and_not_implemented(method):
+def test_gridder_methods_are_static_and_abstract(method):
     assert isinstance(Gridder.__dict__[method], staticmethod)
-    function = getattr(Gridder, method)
-    n_positional = sum(
-        parameter.kind is parameter.POSITIONAL_OR_KEYWORD
-        for parameter in inspect.signature(function).parameters.values()
-    )
-    with pytest.raises(NotImplementedError):
-        function(*[None] * n_positional)
+    assert getattr(Gridder, method).__isabstractmethod__

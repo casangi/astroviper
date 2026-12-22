@@ -1,5 +1,7 @@
 """The base class of the continuum imagers."""
 
+from abc import abstractmethod
+
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.processing_functions.imaging.model_update.continuum_clean_mask import (
     make_auto_mask_continuum,
@@ -60,6 +62,7 @@ class ImagerContinuum(Imager):
     caches = ()
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def imaging_setup(
         ps_xdt,
@@ -267,9 +270,9 @@ class ImagerContinuum(Imager):
         return_df : pandas.DataFrame
             One-row timing dataframe summarizing the setup stage.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def residual_update(
         ps_xdt,
@@ -520,9 +523,9 @@ class ImagerContinuum(Imager):
         return_df : pandas.DataFrame
             Timing summary for the residual-update stage.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def prepare_combine(
         img_xds,
         image_params,
@@ -560,9 +563,9 @@ class ImagerContinuum(Imager):
         T_local_ifft : float
             Seconds of the preparation; ``0.0`` without one.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def additive_variables(gridder, is_first_cycle, restore, imager_params):
         """Name the variables of the continuum map tasks that their reduction sums.
 
@@ -586,9 +589,9 @@ class ImagerContinuum(Imager):
         tuple of str
             The names of the variables to sum.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def combine(img_xds, config, static_xds, *, initialize_static_products):
         """Make the residual Taylor images from the reduced products.
 
@@ -611,9 +614,9 @@ class ImagerContinuum(Imager):
             Whether this is the first imaging cycle, which makes the static
             products.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def static_products(img_xds, config, static_image_variable_names):
         """Make or check the primary beam of the static products and name them.
 
@@ -637,9 +640,9 @@ class ImagerContinuum(Imager):
         static_variable_names : tuple of str
             Those and the other variables the static products keep.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def fit_primary_beam_taylor(input_data, input_params):
         """Fit the primary-beam Taylor terms of the restore to the reduced products.
 
@@ -658,7 +661,6 @@ class ImagerContinuum(Imager):
         xarray.Dataset or None
             The fitted primary-beam Taylor terms; ``None`` without a fit.
         """
-        raise NotImplementedError
 
     @staticmethod
     def auto_mask(
@@ -811,6 +813,7 @@ class ImagerContinuum(Imager):
         )
 
     @staticmethod
+    @abstractmethod
     def prepare_model_uv(model_xds, input_params, *, input_checked=False):
         """Prepare the model for the visibility prediction of the next residual update.
 
@@ -834,7 +837,6 @@ class ImagerContinuum(Imager):
             update reads; ``None`` when that prediction starts from the
             image-domain model.
         """
-        raise NotImplementedError
 
     @staticmethod
     def install_model(img_xds, model_xds):
@@ -859,6 +861,7 @@ class ImagerContinuum(Imager):
         install_continuum_model(img_xds, model_xds)
 
     @staticmethod
+    @abstractmethod
     def imaging_conclude(
         img_xds,
         image_data_group_in_residual_name="residual",
@@ -902,4 +905,3 @@ class ImagerContinuum(Imager):
             ``T_restore`` and, with a primary-beam corrected product,
             ``T_correct_sky_by_primary_beam``.
         """
-        raise NotImplementedError

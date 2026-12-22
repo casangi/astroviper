@@ -1,8 +1,6 @@
 """The base classes of the imagers declare no imager and implement only what
 the continuum imagers share."""
 
-import inspect
-
 import pytest
 
 from astroviper.processing_functions.imaging.imager_base import Imager
@@ -53,13 +51,6 @@ def test_the_constants_of_the_continuum_family():
         (ImagerContinuum, "imaging_conclude"),
     ],
 )
-def test_declared_methods_are_static_and_not_implemented(base, method):
+def test_declared_methods_are_static_and_abstract(base, method):
     assert isinstance(base.__dict__[method], staticmethod)
-    function = getattr(base, method)
-    required = {
-        name: None
-        for name, parameter in inspect.signature(function).parameters.items()
-        if parameter.default is parameter.empty
-    }
-    with pytest.raises(NotImplementedError):
-        function(**required)
+    assert getattr(base, method).__isabstractmethod__

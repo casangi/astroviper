@@ -51,6 +51,10 @@ class Interface(type):
 def make_registry(*classes):
     """Map the ``name`` of each interface class to the class.
 
+    A base class marks the methods that every implementation has to give with
+    :func:`abc.abstractmethod`; a class that lacks one is refused here, when
+    the registry is made, and not where the method is first called.
+
     Parameters
     ----------
     *classes : type
@@ -63,11 +67,20 @@ def make_registry(*classes):
 
     Raises
     ------
+    TypeError
+        If a class has an abstract method.
     ValueError
         If two classes have the same name.
     """
     registry = {}
     for cls in classes:
+        missing = [
+            name
+            for name in dir(cls)
+            if getattr(inspect.getattr_static(cls, name), "__isabstractmethod__", False)
+        ]
+        if missing:
+            raise TypeError(f"{cls.__name__} does not implement {missing}.")
         if cls.name in registry:
             raise ValueError(f"Two interface classes are named {cls.name!r}.")
         registry[cls.name] = cls

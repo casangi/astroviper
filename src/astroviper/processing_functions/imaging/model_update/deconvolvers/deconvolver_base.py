@@ -4,6 +4,8 @@ A deconvolver runs the model update, which cleans the residual into the model
 in place, and gives the residual that the restore adds to the restored model.
 """
 
+from abc import abstractmethod
+
 from astroviper.utils.interface import Interface
 
 
@@ -62,6 +64,7 @@ class Deconvolver(metaclass=Interface):
     peak_residual_can_rise = False
 
     @staticmethod
+    @abstractmethod
     def prepare_restoration(residual_da, psf_da):
         """Give the residual that the restore adds to the restored model.
 
@@ -78,7 +81,6 @@ class Deconvolver(metaclass=Interface):
             The residual to restore: ``residual_da`` itself for ``"pixels"``,
             a new array for ``"taylor_terms"``.
         """
-        raise NotImplementedError
 
 
 class DeconvolverPixels(Deconvolver):
@@ -97,6 +99,7 @@ class DeconvolverPixels(Deconvolver):
         return residual_da
 
     @staticmethod
+    @abstractmethod
     def deconvolve(
         residual_cube,
         psf_cube,
@@ -140,7 +143,6 @@ class DeconvolverPixels(Deconvolver):
             ``(time, frequency, polarization)``; ``iterations_performed`` and
             ``stop_code`` are among them.
         """
-        raise NotImplementedError
 
 
 class DeconvolverTaylorTerms(Deconvolver):
@@ -153,6 +155,7 @@ class DeconvolverTaylorTerms(Deconvolver):
     model_basis = "taylor_terms"
 
     @staticmethod
+    @abstractmethod
     def deconvolve(
         img_xds,
         deconvolve_params,
@@ -202,4 +205,3 @@ class DeconvolverTaylorTerms(Deconvolver):
             One row of times in seconds, ``T_model_update_cycle`` of the whole
             model update among them.
         """
-        raise NotImplementedError

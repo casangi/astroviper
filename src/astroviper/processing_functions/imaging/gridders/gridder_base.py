@@ -6,6 +6,7 @@ The imaging modes stay with the callers: they choose the weights and the
 plane maps, and own the arrays the gridder accumulates into.
 """
 
+from abc import abstractmethod
 from types import MappingProxyType
 
 from astroviper.utils.interface import Interface
@@ -63,6 +64,7 @@ class Gridder(metaclass=Interface):
     degrid_dims = ()
 
     @staticmethod
+    @abstractmethod
     def resolve_gridding_kernel_params(gridding_kernel_params):
         """The complete recipe of the gridding kernel.
 
@@ -83,9 +85,9 @@ class Gridder(metaclass=Interface):
             For a recipe that the gridder does not support: any recipe, for a
             gridder without a gridding kernel.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def make_gcf_xds(gridding_kernel_params, fft_padding):
         """Make the gridding convolution functions that the gridder applies.
 
@@ -108,9 +110,9 @@ class Gridder(metaclass=Interface):
         ValueError
             For a recipe or a padding that the gridder does not support.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def grid_layout(img_xds, leading_shape, uv_sampling, fft_padding, complex_dtype):
         """The layout of the array that :meth:`grid` or :meth:`grid_uv_sampling` accumulates into.
 
@@ -146,9 +148,9 @@ class Gridder(metaclass=Interface):
         variable_type : str or None
             The ``type`` attribute of the variable, or ``None`` for none.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def grid(
         ms_xds,
@@ -251,9 +253,9 @@ class Gridder(metaclass=Interface):
         -------
         None
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def grid_uv_sampling(
         ms_xds,
         img_xds,
@@ -277,9 +279,9 @@ class Gridder(metaclass=Interface):
         ``correlated_data`` role is not read; the image of ``grid`` is the
         point spread function.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def degrid(
         ms_xds,
@@ -387,9 +389,9 @@ class Gridder(metaclass=Interface):
         -------
         None
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def uv_to_image(
         img_xds,
@@ -507,9 +509,9 @@ class Gridder(metaclass=Interface):
         -------
         None
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def image_to_uv(
         img_xds,
@@ -647,4 +649,3 @@ class Gridder(metaclass=Interface):
             a ``new_polarization_basis`` is given with ``"taylor_term"``
             planes.
         """
-        raise NotImplementedError

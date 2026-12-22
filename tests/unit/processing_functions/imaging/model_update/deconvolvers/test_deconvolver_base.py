@@ -1,7 +1,5 @@
 """The interface classes of the deconvolvers declare no deconvolver and implement nothing."""
 
-import inspect
-
 import pytest
 
 from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_base import (
@@ -33,12 +31,11 @@ def test_the_bases_declare_no_deconvolver(base, model_basis):
         (DeconvolverTaylorTerms, "deconvolve"),
     ],
 )
-def test_the_methods_of_the_bases_are_static_and_not_implemented(base, method):
+def test_the_methods_of_the_bases_are_static_and_abstract(base, method):
     assert isinstance(base.__dict__[method], staticmethod)
-    function = getattr(base, method)
-    n_positional = sum(
-        parameter.kind is parameter.POSITIONAL_OR_KEYWORD
-        for parameter in inspect.signature(function).parameters.values()
-    )
-    with pytest.raises(NotImplementedError):
-        function(*[None] * n_positional)
+    assert getattr(base, method).__isabstractmethod__
+
+
+def test_the_deconvolvers_of_planes_restore_the_residual_itself():
+    residual = object()
+    assert DeconvolverPixels.prepare_restoration(residual, None) is residual

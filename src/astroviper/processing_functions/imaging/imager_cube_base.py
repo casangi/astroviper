@@ -1,5 +1,7 @@
 """The interface of the cube imagers."""
 
+from abc import abstractmethod
+
 from astroviper.processing_functions.imaging.imager_base import Imager
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -18,6 +20,7 @@ class ImagerCube(Imager):
     images_channels = True
 
     @staticmethod
+    @abstractmethod
     def imaging_setup(
         ps_xdt,
         img_xds,
@@ -64,9 +67,9 @@ class ImagerCube(Imager):
             Entries for the deconvolution parameters of every model update:
             ``{"subtraction_psf_cube": ...}`` when that PSF is made, else empty.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     @shares_param_docs
     def residual_update(
         ps_xdt,
@@ -281,9 +284,9 @@ class ImagerCube(Imager):
             the normalization of the image and ``T_fft_degrid`` the gridder's
             ``image_to_uv``, which transforms nothing.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def combine(img_xds):
         """Make the image from the products of the residual update.
 
@@ -297,9 +300,9 @@ class ImagerCube(Imager):
         -------
         None
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def auto_mask(
         img_xds,
         auto_mask_params,
@@ -328,9 +331,9 @@ class ImagerCube(Imager):
             ``(time, frequency, polarization)`` bool ``planes_stopped``,
             updated.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def residual_imaging_dict(img_xds, image_data_group_in_name, cycle_control_params):
         """Record the statistics of the residual for the stop test of cycle control.
 
@@ -345,9 +348,9 @@ class ImagerCube(Imager):
         dict
             The per-plane statistics of the residual.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def model_update(
         img_xds,
         deconvolver,
@@ -377,9 +380,9 @@ class ImagerCube(Imager):
         timing_df : pandas.DataFrame
             One-row timing frame of the model update.
         """
-        raise NotImplementedError
 
     @staticmethod
+    @abstractmethod
     def imaging_conclude(
         img_xds,
         cycle_control_params,
@@ -419,4 +422,3 @@ class ImagerCube(Imager):
         timing_df : pandas.DataFrame or None
             One-row timing frame of the restore; ``None`` without it.
         """
-        raise NotImplementedError

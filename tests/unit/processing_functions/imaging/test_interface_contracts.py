@@ -124,8 +124,8 @@ def _methods(cls):
 
 
 def _is_declaration(function):
-    """Whether ``function`` only raises ``NotImplementedError``."""
-    return function.__code__.co_names == ("NotImplementedError",)
+    """Whether ``function`` is an abstract method of its interface."""
+    return getattr(function, "__isabstractmethod__", False)
 
 
 def _check_family(cls, base):

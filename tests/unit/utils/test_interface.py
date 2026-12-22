@@ -1,3 +1,5 @@
+from abc import abstractmethod
+
 import pytest
 
 from astroviper.utils.interface import Interface, make_registry
@@ -11,8 +13,9 @@ class _Base(metaclass=Interface):
         return value + 1
 
     @staticmethod
+    @abstractmethod
     def run(value):
-        raise NotImplementedError
+        """Run it."""
 
 
 class _First(_Base):
@@ -23,14 +26,17 @@ class _First(_Base):
         return _Base.add_one(value)
 
 
-class _Second(_Base):
+class _Second(_First):
     name = "second"
+
+
+class _Incomplete(_Base):
+    name = "incomplete"
 
 
 def test_static_methods_are_called_through_the_class():
     assert _First.run(1) == 2
-    with pytest.raises(NotImplementedError):
-        _Second.run(1)
+    assert _Second.run(1) == 2
 
 
 def test_an_interface_class_cannot_be_instantiated():
@@ -79,3 +85,8 @@ def test_registry_maps_each_name_to_its_class():
 def test_registry_refuses_two_classes_of_one_name():
     with pytest.raises(ValueError, match="'first'"):
         make_registry(_First, _First)
+
+
+def test_registry_refuses_a_class_that_lacks_a_method():
+    with pytest.raises(TypeError, match=r"_Incomplete does not implement \['run'\]"):
+        make_registry(_First, _Incomplete)
