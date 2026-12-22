@@ -386,20 +386,20 @@ class TestImfitSkyCoords:
             }
         )
 
-        out = _attach_sky_coordinates(ds, xds)
+        _attach_sky_coordinates(ds, xds)
 
-        np.testing.assert_allclose(out["right_ascension"].values, [17.5])
-        np.testing.assert_allclose(out["declination"].values, [6.25])
+        np.testing.assert_allclose(ds["right_ascension"].values, [17.5])
+        np.testing.assert_allclose(ds["declination"].values, [6.25])
         np.testing.assert_allclose(
-            out["right_ascension_err"].values,
+            ds["right_ascension_err"].values,
             [np.sqrt((10.0 * 0.2) ** 2 + (2.0 * 0.5) ** 2)],
         )
         np.testing.assert_allclose(
-            out["declination_err"].values,
+            ds["declination_err"].values,
             [np.sqrt((-3.0 * 0.2) ** 2 + (4.0 * 0.5) ** 2)],
         )
-        assert out["right_ascension"].attrs["description"]
-        assert out["declination_err"].attrs["description"]
+        assert ds["right_ascension"].attrs["description"]
+        assert ds["declination_err"].attrs["description"]
 
     @pytest.mark.parametrize(
         "l_coord,m_coord,match",
@@ -1062,7 +1062,7 @@ class TestImfitCoverageGaps:
             np.array([[[0.0]]]), dims=("time", "frequency", "polarization")
         )
 
-        ds = _deconvolve_and_attach(ds, (bmaj, bmin, bpa))
+        _deconvolve_and_attach(ds, (bmaj, bmin, bpa))
 
         assert "fwhm_major_deconv" in ds.data_vars
         assert "is_unresolved" in ds.data_vars
@@ -1112,10 +1112,10 @@ class TestImfitCoverageGaps:
             dims=beam_dims,
         )
 
-        out = _deconvolve_and_attach(ds, (bmaj, bmin, bpa))
+        _deconvolve_and_attach(ds, (bmaj, bmin, bpa))
 
-        assert out["is_unresolved"].dtype == np.dtype(bool)
-        assert out["is_marginally_resolved"].dtype == np.dtype(bool)
+        assert ds["is_unresolved"].dtype == np.dtype(bool)
+        assert ds["is_marginally_resolved"].dtype == np.dtype(bool)
 
 
 class TestImfitHelperCoverage:
@@ -1339,7 +1339,7 @@ class TestImfitHelperCoverage:
         np.testing.assert_allclose(dec.values, [0.5], atol=1e-12)
         assert attrs["frame"] == "icrs"
 
-    def test_attach_sky_coordinates_returns_input_when_world_centers_absent(self):
+    def test_attach_sky_coordinates_adds_nothing_when_world_centers_absent(self):
         """Sky-coordinate attachment should no-op when l/m centers are unavailable."""
         from astroviper.distributed_applications.image_analysis.imfit import (
             _attach_sky_coordinates,
@@ -1348,9 +1348,9 @@ class TestImfitHelperCoverage:
         xds = _make_xradio_image(components=[], noise_sigma=0.0)
         ds = xr.Dataset({"success": xr.DataArray(np.array(True))})
 
-        out = _attach_sky_coordinates(ds, xds)
+        _attach_sky_coordinates(ds, xds)
 
-        assert out is ds
+        assert list(ds.variables) == ["success"]
 
 
 class TestImfitMetadata:

@@ -689,23 +689,24 @@ def _lm_to_radec_from_wcs(
     )
 
 
-def _attach_sky_coordinates(ds: xr.Dataset, xds: xr.Dataset) -> xr.Dataset:
+def _attach_sky_coordinates(ds: xr.Dataset, xds: xr.Dataset) -> None:
     """Add sky coordinates (RA/Dec) to the result Dataset.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result Dataset containing ``x0_world`` (l) and ``y0_world`` (m) centers.
+        Result Dataset containing ``x0_world`` (l) and ``y0_world`` (m) centers;
+        changed in place: the sky coordinate variables are added (none without
+        those centers or without a way to compute them).
     xds : xr.Dataset
         Original xradio input Dataset, used for coordinate grids and metadata.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with sky coordinate variables added.
+    None
     """
     if "x0_world" not in ds or "y0_world" not in ds:
-        return ds
+        return
 
     l_vals = ds["x0_world"]
     m_vals = ds["y0_world"]
@@ -745,7 +746,7 @@ def _attach_sky_coordinates(ds: xr.Dataset, xds: xr.Dataset) -> xr.Dataset:
                 "reference_direction found; sky coordinates cannot be computed.",
                 stacklevel=3,
             )
-            return ds
+            return
         ra, dec, coord_attrs = _lm_to_radec_from_wcs(
             l_vals, m_vals, phase_center, frame, projection
         )
@@ -762,7 +763,6 @@ def _attach_sky_coordinates(ds: xr.Dataset, xds: xr.Dataset) -> xr.Dataset:
             _attach_sky_coord_errors_from_wcs(
                 ds, l_vals, m_vals, phase_center, frame, projection
             )
-    return ds
 
 
 def _attach_sky_coord_errors_from_grids(
@@ -915,21 +915,21 @@ def _attach_sky_coord_errors_from_wcs(
 def _deconvolve_and_attach(
     ds: xr.Dataset,
     beam: tuple[xr.DataArray, xr.DataArray, xr.DataArray],
-) -> xr.Dataset:
+) -> None:
     """Deconvolve fitted components from the beam and attach results.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result Dataset containing world-frame source sizes and PA.
+        Result Dataset containing world-frame source sizes and PA; changed in
+        place: the deconvolved quantities, flags and upper limits are added.
     beam : tuple of (bmaj, bmin, bpa) DataArrays
         Beam FWHM major, FWHM minor, and PA in radians. Dims are a subset
         of ``(time, frequency, polarization)``.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with deconvolved quantities, flags, and upper limits added.
+    None
     """
     bmaj, bmin, bpa = beam
 
@@ -1088,8 +1088,6 @@ def _deconvolve_and_attach(
             ds["sigma_major_deconv_pixel_err"] = d_fwhm_maj_err * FWHM2SIG / avg_scale
             ds["sigma_minor_deconv_pixel_err"] = d_fwhm_min_err * FWHM2SIG / avg_scale
 
-    return ds
-
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -1243,14 +1241,14 @@ def imfit(
     )
 
     # Stage 3: translate l/m centers to sky coordinates
-    ds = _attach_sky_coordinates(ds, xds)
+    _attach_sky_coordinates(ds, xds)
 
     # Stage 4: prune math-convention and redundant pixel-PA angles
     ds = _prune_math_angles(ds)
 
     # Stage 5: deconvolve from beam
     if beam is not None and "fwhm_major_world" in ds:
-        ds = _deconvolve_and_attach(ds, beam)
+        _deconvolve_and_attach(ds, beam)
 
     # Stage 6: attach metadata
     for attr_name in ("coordinate_system_info",):

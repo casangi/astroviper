@@ -1567,7 +1567,7 @@ def _interp_centers_world(
     cy: np.ndarray,
     dim_x: str,
     dim_y: str,
-) -> xr.Dataset:
+) -> None:
     """
     Add world-coordinate center estimates by interpolating fitted pixel centers.
 
@@ -1575,7 +1575,9 @@ def _interp_centers_world(
     ----------
     ds : xr.Dataset
         Result dataset containing pixel-center variables such as ``x0_pixel`` and
-        ``y0_pixel``.
+        ``y0_pixel``; changed in place: the interpolated ``x0_world``,
+        ``y0_world`` and corresponding error variables are added when the
+        coordinate axes are suitable.
     cx : np.ndarray
         One-dimensional x-axis world coordinate values associated with pixel columns.
     cy : np.ndarray
@@ -1587,9 +1589,7 @@ def _interp_centers_world(
 
     Returns
     -------
-    xr.Dataset
-        Dataset with interpolated ``x0_world``, ``y0_world`` and corresponding error
-        variables added when the coordinate axes are suitable.
+    None
 
     Notes
     -----
@@ -1601,7 +1601,7 @@ def _interp_centers_world(
     idx_x, val_x = _prepare_pixel_center_interp(cx)
     idx_y, val_y = _prepare_pixel_center_interp(cy)
     if idx_x is None or idx_y is None:
-        return ds
+        return
 
     def _interp_x(v: np.ndarray) -> np.ndarray:
         return np.interp(v, idx_x, val_x)
@@ -1697,23 +1697,22 @@ def _interp_centers_world(
     ds["y0_world_err"].attrs["description"] = (
         "1-sigma uncertainty of y0_world via local axis slope."
     )
-    return ds
 
 
-def _add_variance_explained(ds: xr.Dataset) -> xr.Dataset:
+def _add_variance_explained(ds: xr.Dataset) -> None:
     """
     Attach a descriptive metadata note to the variance-explained result variable.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset containing a ``variance_explained`` variable.
+        Result dataset containing a ``variance_explained`` variable; changed in
+        place: an expanded explanatory note is stored in
+        ``ds["variance_explained"].attrs["note"]``.
 
     Returns
     -------
-    xr.Dataset
-        The same dataset with an expanded explanatory note stored in
-        ``ds["variance_explained"].attrs["note"]``.
+    None
 
     Notes
     -----
@@ -1750,7 +1749,6 @@ def _add_variance_explained(ds: xr.Dataset) -> xr.Dataset:
         "  • Verify frame/scale (pixel vs world, local pixel size)\n"
         "  • If noise is high, a low value can be expected — consider SNR or weighting in the fit"
     )
-    return ds
 
 
 def _build_call(
@@ -1808,7 +1806,8 @@ def _add_angle_attrs(ds, conv, frame):
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset containing the theta variables produced by the fitter.
+        Result dataset containing the theta variables produced by the fitter;
+        changed in place: the angle metadata is populated.
     conv : str
         Angle convention label. Supported public choices are ``"math"`` and ``"pa"``.
     frame : str
@@ -1817,8 +1816,7 @@ def _add_angle_attrs(ds, conv, frame):
 
     Returns
     -------
-    xr.Dataset
-        The same dataset with angle metadata populated.
+    None
 
     Notes
     -----
@@ -1843,7 +1841,6 @@ def _add_angle_attrs(ds, conv, frame):
             ds[_name].attrs["convention"] = _conv
             ds[_name].attrs["frame"] = _frame
             ds[_name].attrs["units"] = "rad"
-    return ds
 
 
 @dataclass
@@ -3194,7 +3191,8 @@ def _build_published_parameter_dataset(
     conv = "pa" if want_pa else "math"
     ds.attrs["axes_handedness"] = "left" if context.is_left_handed else "right"
     ds.attrs["theta_convention"] = conv
-    return _add_angle_attrs(ds, conv, "pixel")
+    _add_angle_attrs(ds, conv, "pixel")
+    return ds
 
 
 def _attach_optional_plane_outputs(
@@ -3203,14 +3201,15 @@ def _attach_optional_plane_outputs(
     context: _FitExecutionContext,
     return_residual: bool,
     return_model: bool,
-) -> xr.Dataset:
+) -> None:
     """
     Attach optional model and residual planes using the public axis ordering.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset under construction.
+        Result dataset under construction; changed in place: the requested
+        image-plane outputs are added.
     fit : dict[str, xr.DataArray]
         Canonicalized fit outputs containing optional plane data.
     context : _FitExecutionContext
@@ -3222,8 +3221,7 @@ def _attach_optional_plane_outputs(
 
     Returns
     -------
-    xr.Dataset
-        Dataset with optional image-plane outputs attached.
+    None
 
     Notes
     -----
@@ -3247,7 +3245,6 @@ def _attach_optional_plane_outputs(
             context.dim_x,
             context.dim_y,
         )
-    return ds
 
 
 def _attach_world_center_outputs(
@@ -3255,14 +3252,15 @@ def _attach_world_center_outputs(
     fit: dict[str, xr.DataArray],
     context: _FitExecutionContext,
     world_mode: bool,
-) -> xr.Dataset:
+) -> None:
     """
     Publish component-center coordinates in world units when axis metadata permit it.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset under construction.
+        Result dataset under construction; changed in place: the
+        ``x0_world``/``y0_world`` variables are added when possible.
     fit : dict[str, xr.DataArray]
         Canonicalized fit outputs containing native center parameters.
     context : _FitExecutionContext
@@ -3272,8 +3270,7 @@ def _attach_world_center_outputs(
 
     Returns
     -------
-    xr.Dataset
-        Dataset with ``x0_world``/``y0_world`` variables attached when possible.
+    None
 
     Notes
     -----
@@ -3290,7 +3287,7 @@ def _attach_world_center_outputs(
         and _axis_is_valid(np.asarray(context.coord_y, dtype=float))
     )
     if not world_mode and not attached_world_axes:
-        return ds
+        return
 
     if world_mode:
         ds["x0_world"] = fit["x0"]
@@ -3301,9 +3298,9 @@ def _attach_world_center_outputs(
         ds["y0_world"].attrs["description"] = "Component center y in world coordinates."
         ds["x0_world_err"].attrs["description"] = "1-sigma uncertainty of x0_world."
         ds["y0_world_err"].attrs["description"] = "1-sigma uncertainty of y0_world."
-        return ds
+        return
 
-    return _interp_centers_world(
+    _interp_centers_world(
         ds,
         np.asarray(context.coord_x),
         np.asarray(context.coord_y),
@@ -3370,14 +3367,15 @@ def _attach_fit_invocation_metadata(
     unlabeled_axis_order: str | None,
     coords,
     world_mode: bool,
-) -> xr.Dataset:
+) -> None:
     """
     Attach call provenance and package metadata to the fit result dataset.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset under construction.
+        Result dataset under construction; changed in place: the provenance and
+        package metadata are stored in its attrs.
     n_components : int
         Number of Gaussian components used in the fit.
     dims : Sequence[str | int] | None
@@ -3413,8 +3411,7 @@ def _attach_fit_invocation_metadata(
 
     Returns
     -------
-    xr.Dataset
-        Dataset with invocation and package provenance stored in ``attrs``.
+    None
 
     Notes
     -----
@@ -3465,22 +3462,21 @@ def _attach_fit_invocation_metadata(
     ds.attrs["package"] = pkg
     ds.attrs["version"] = ver
     ds.attrs["fit_native_frame"] = "world" if world_mode else "pixel"
-    return ds
 
 
-def _apply_fit_variable_docs(ds: xr.Dataset) -> xr.Dataset:
+def _apply_fit_variable_docs(ds: xr.Dataset) -> None:
     """
     Attach self-documenting descriptions and units to published fit variables.
 
     Parameters
     ----------
     ds : xr.Dataset
-        Result dataset returned by :func:`fit_multi_gaussian2d`.
+        Result dataset returned by :func:`fit_multi_gaussian2d`; changed in
+        place: the variable descriptions and angle units are populated.
 
     Returns
     -------
-    xr.Dataset
-        Dataset with variable descriptions and angle units populated.
+    None
 
     Notes
     -----
@@ -3542,8 +3538,7 @@ def _apply_fit_variable_docs(ds: xr.Dataset) -> xr.Dataset:
         if name.startswith("theta") and name in ds:
             ds[name].attrs["units"] = "rad"
     if "variance_explained" in ds:
-        ds = _add_variance_explained(ds)
-    return ds
+        _add_variance_explained(ds)
 
 
 # ----------------------- Public API -----------------------
@@ -3882,17 +3877,17 @@ def fit_multi_gaussian2d(
         world_mode,
         want_pa,
     )
-    ds = _attach_optional_plane_outputs(
+    _attach_optional_plane_outputs(
         ds,
         fit,
         context,
         bool(return_residual),
         bool(return_model),
     )
-    ds = _attach_world_center_outputs(ds, fit, context, world_mode)
+    _attach_world_center_outputs(ds, fit, context, world_mode)
 
     # Stage 6: finish with call provenance and self-documenting variable metadata.
-    ds = _attach_fit_invocation_metadata(
+    _attach_fit_invocation_metadata(
         ds,
         n_components=int(n_components),
         dims=dims,
@@ -3912,7 +3907,8 @@ def fit_multi_gaussian2d(
         coords=coords,
         world_mode=world_mode,
     )
-    return _apply_fit_variable_docs(ds)
+    _apply_fit_variable_docs(ds)
+    return ds
 
 
 # TODO: move to a plotting module
