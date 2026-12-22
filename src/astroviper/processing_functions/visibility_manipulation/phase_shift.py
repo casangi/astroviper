@@ -1,17 +1,9 @@
 import copy
 
-# import numba  # numba disabled (dependency removed)
 import numpy as np
 import xarray as xr
 import xradio.measurement_set  # noqa: F401 -- registers the xr_ms accessor
-
-# from numba import jit  # numba disabled (dependency removed)
 from scipy import constants
-
-# silence NumbaPerformanceWarning
-# import warnings
-# from numba.errors import NumbaPerformanceWarning
-# warnings.filterwarnings("ignore", category=NumbaPerformanceWarning) #Suppress  NumbaPerformanceWarning: '@' is faster on contiguous arrays warning. This happens for phasor_loop and apply_rotation_matrix functions.
 
 # Based on CASACORE measures/Measures/UVWMachine.cc and CASA code/synthesis/TransformMachines2/FTMachine.cc::girarUVW
 
@@ -48,7 +40,6 @@ def phase_shift_vis_ds(ms_xds, shift_params, sel_params):
     psf_dataset : xarray.core.dataset.Dataset
     """
 
-    # from graphviper.parameter_checking.check_params import check_sel_params
     from astroviper.utils.check_params import check_sel_params
 
     _sel_params = copy.deepcopy(sel_params)
@@ -76,8 +67,6 @@ def phase_shift_vis_ds(ms_xds, shift_params, sel_params):
         field_phase_direction, _shift_params
     )
 
-    # print("uvw_rotmat, phase_rotation",uvw_rotmat, phase_rotation)
-
     ms_xds[data_group_out["uvw"]] = xr.DataArray(
         ms_xds[data_group_in["uvw"]].values @ uvw_rotmat,
         dims=ms_xds[data_group_in["uvw"]].dims,
@@ -103,7 +92,6 @@ def phase_shift_vis_ds(ms_xds, shift_params, sel_params):
     )  # phasor_ngcasa = - phasor_casa. Sign flip is due to CASA
 
     if _shift_params["single_precision"]:
-        # print("single precision")
         ms_xds[data_group_out["correlated_data"]] = (
             (phasor * ms_xds[data_group_in["correlated_data"]]).astype(np.complex64)
         ).astype(np.complex128)
@@ -157,16 +145,13 @@ def calc_rotation_matrices(field_phase_direction, shift_params):
     return uvw_rotmat, phase_rotation
 
 
-# numba disabled (dependency removed); kernel now runs as plain Python.
-# @jit(nopython=True, cache=True, nogil=True)
 def directional_cosine(phase_direction_in_radians):
     """
     # In https://arxiv.org/pdf/astro-ph/0207413.pdf see equation 160
     phase_direction_in_radians (RA,DEC)
     """
 
-    phase_direction_cosine = np.zeros((3,), dtype=np.float64)  # was numba.f8
-    # phase_direction_cosine = np.zeros((3,))
+    phase_direction_cosine = np.zeros((3,), dtype=np.float64)
     phase_direction_cosine[0] = np.cos(phase_direction_in_radians[0]) * np.cos(
         phase_direction_in_radians[1]
     )
@@ -178,13 +163,10 @@ def directional_cosine(phase_direction_in_radians):
 
 
 def check_shift_params(shift_params):
-    # from graphviper.parameter_checking.check_params import check_params
 
     from astroviper.utils.check_params import check_params
 
     params_passed = True
-
-    # if not(_check_params(shift_params, 'new_phase_direction', [dict])): params_passed = False
 
     if not (
         check_params(shift_params, "common_tangent_reprojection", [bool], default=True)

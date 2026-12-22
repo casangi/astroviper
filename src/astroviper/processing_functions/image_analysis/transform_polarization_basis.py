@@ -334,16 +334,10 @@ def transform_polarization_basis(
             ):
                 continue
 
-        # Skip uv-domain grids (e.g. VISIBILITY_MODEL). The residual update grids
-        # and degrids in the telescope's NATIVE polarization basis while the model
-        # update works in Stokes, so a uv grid is never the thing being
-        # basis-transformed -- transforming one would be wasteful (large complex
-        # grid, padded 1.2x) and pointless. Since 2026-08 the per-cycle grids are
-        # freed as soon as they are consumed (VISIBILITY_MODEL right after the
-        # degrid, VISIBILITY inside ifft_norm), so this skip is usually vacuous,
-        # but it must stay: it also protects any grid a caller chose to keep via
-        # image_data_variables_keep. The gridders' normalizations stay with
-        # them (_correlation_basis_variables); writers convert both
+        # The uv grids stay in the correlation basis: the residual update grids
+        # and degrids there, and only the image-domain variables are in Stokes.
+        # The normalizations of the gridders stay with their grids
+        # (_correlation_basis_variables); writers convert both
         # (correlation_variables_to_stokes).
         if var_name in correlation_basis_variables:
             continue
@@ -516,70 +510,3 @@ def get_transformation_matrix(
         )
 
     return matrix, in_pol_labels, out_pol_labels
-
-
-# def transform_polarization_basis_image_data_variable(
-#     data_var: xr.DataArray,
-#     new_polarization_basis: Optional[str] = None,
-#     transformation_matrix: Optional[np.ndarray] = None,
-# ) -> xr.DataArray:
-#     """Apply a polarization basis transformation to a single image data variable.
-
-#     The contraction is performed with :func:`xarray.dot` using ``optimize=True``,
-#     which delegates to *opt_einsum* when it is installed.  xarray's
-#     label-based alignment ensures that the polarization axis is matched by
-#     coordinate value, so the input data does not need to be in any particular
-#     polarization order.
-
-#     Parameters
-#     ----------
-#     data_var : xr.DataArray
-#         Image with dimensions ``(time, frequency, polarization, l, m)``.
-#         The ``polarization`` coordinate must contain recognized labels
-#         (e.g. ``["XX", "XY", "YX", "YY"]`` or ``["I", "Q", "U", "V"]``)
-#         unless *transformation_matrix* is supplied, in which case any labels
-#         are accepted.
-#     new_polarization_basis : str, optional
-#         Target basis: ``'stokes'``, ``'linear'``, or ``'circular'``.
-#         Drives the automatic matrix selection via :func:`select_transform_matrix`.
-#         Ignored when *transformation_matrix* is provided, except as a hint
-#         for the output polarization labels (see *transformation_matrix*).
-#     transformation_matrix : np.ndarray of shape (n_out, n_in), optional
-#         Explicit transformation matrix.  When provided *new_polarization_basis*
-#         is only used to look up standard output labels from
-#         ``_CUSTOM_MATRIX_OUTPUT_LABELS``; if no match is found, integer
-#         indices ``[0, 1, …, n_out-1]`` are used as the output
-#         ``polarization`` coordinate.
-
-#     Returns
-#     -------
-#     xr.DataArray
-#         Transformed array with the same dimension order as *data_var* and an
-#         updated ``polarization`` coordinate.  All other coordinates and
-#         attributes are preserved.
-#     """
-
-#     matrix, in_pol_labels, out_pol_labels = get_transformation_matrix(list(data_var.polarization.values), new_polarization_basis, transformation_matrix)
-
-
-#     # Rename the input polarization dim to avoid a name clash with the output
-#     # "polarization" dim that xr.dot will produce from the transform DataArray.
-#     data_renamed = data_var.rename({"polarization": "pol_in"})
-
-#     original_dims = list(data_var.dims)
-
-#     transform_da = xr.DataArray(
-#         matrix,
-#         dims=["polarization", "pol_in"],
-#         coords={"polarization": out_pol_labels, "pol_in": in_pol_labels},
-#     )
-
-#     # xr.dot contracts over "pol_in", aligning on coordinate labels.
-#     # optimize=True enables opt_einsum path optimization when available.
-#     result = xr.dot(transform_da, data_renamed, dim="pol_in", optimize=True)
-
-#     # Restore the original dimension order: (time, frequency, polarization, l, m)
-#     result = result.transpose(*original_dims)
-
-#     result.attrs = data_var.attrs.copy()
-#     return result

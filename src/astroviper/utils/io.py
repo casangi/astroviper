@@ -313,7 +313,6 @@ def write_result_chunk_to_disk_using_zarr(
 
     for dv in image_data_variables_keep:
         dv = dv.upper()
-        # size_dict = img_xds.sizes
         idx = []
         for dim in img_xds[dv].dims:
             if dim in task_coords:

@@ -446,10 +446,6 @@ MAKE_REGISTRY = ("astroviper.utils.interface", ("make_registry",))
 #: (file, caller, method) -> the classes, (file, class). A registry call not
 #: listed is a call of the method of every class the registry holds.
 REACHES = {
-    # imaging_cycle accepts the cube imagers only (check_imager)
-    (f"{IM}/imaging_cycle.py", "imaging_cycle", "combine"): {
-        (f"{IM}/imager_cube_single_field.py", "ImagerCubeSingleField"),
-    },
     # the PSF node task looks up the imager of CUBE_SINGLE_FIELD
     (
         f"{NT}/imaging/point_spread_function_cube_single_field.py",

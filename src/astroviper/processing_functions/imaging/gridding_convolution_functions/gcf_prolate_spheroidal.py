@@ -49,7 +49,6 @@ def create_prolate_spheroidal_kernel(oversampling, support, n_uv):
     kernel_points_1D = kernel_points_1D / support_center
 
     _, kernel_1D = prolate_spheroidal_function(kernel_points_1D)
-    # kernel_1D /= np.sum(np.real(kernel_1D[oversampling_center,:]))
 
     if (oversampling % 2) == 0:
         kernel = np.zeros(
@@ -64,9 +63,6 @@ def create_prolate_spheroidal_kernel(oversampling, support, n_uv):
         for y in range(oversampling):
             kernel[x, y, :, :] = np.outer(kernel_1D[x, :], kernel_1D[y, :])
 
-    # norm = np.sum(np.real(kernel))
-    # kernel /= norm
-
     # Gridding correction function (applied after dirty image is created)
     kernel_image_points_1D_u = np.abs(2.0 * coordinates(n_uv[0]))
     kernel_image_1D_u = prolate_spheroidal_function(kernel_image_points_1D_u)[0]
@@ -75,8 +71,6 @@ def create_prolate_spheroidal_kernel(oversampling, support, n_uv):
     kernel_image_1D_v = prolate_spheroidal_function(kernel_image_points_1D_v)[0]
 
     kernel_image = np.outer(kernel_image_1D_u, kernel_image_1D_v)
-    # kernel_image[kernel_image > 0.0] = kernel_image.max() / kernel_image[kernel_image > 0.0]
-    # kernel_image =  kernel_image/kernel_image.max()
 
     return kernel, kernel_image
 

@@ -852,39 +852,6 @@ def deconvolve(
     # Drive the CLEAN loop in C++. The helper owns the full
     # (time, frequency, polarization) iteration and the parallel worker
     # pool.
-    # print("The start_peakres is ", start_peakres)
-    # print("The start_peakres_nomask is ", start_peakres_nomask)
-    # print("The start_model_flux is ", start_model_flux)
-
-    # import matplotlib.pyplot as plt
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(psf_arr[0,0,1])
-    # plt.colorbar()
-    # plt.title("PSF ")
-
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(residual_arr[0,0,1])
-    # plt.colorbar()
-    # plt.title("REsidual ")
-
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(mask_arr[0,0,1])
-    # plt.colorbar()
-    # plt.title("Mask ")
-
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(mask_arr[0,0,0])
-    # plt.colorbar()
-    # plt.title("Mask ")
-
-    #     idx = np.unravel_index(np.abs(arr).argmax(), arr.shape)
-    # return float(arr[idx])
-    # print("The max abs value in PSF:", np.max(np.abs(psf_arr[0,0,1])))
-    # print("The max abs value in Residual:", np.max(np.abs(residual_arr[0,0,1])))
-
-    # print(np.unravel_index(np.abs(residual_arr[0,0,1]).argmax(), residual_arr.shape))
-
-    # plt.show()
 
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,

@@ -99,7 +99,6 @@ def check_params(
                     "######### ERROR:Dictionary parameters must have a default. Please report bug."
                 )
                 return False
-            # print('is a dict',default)
             for default_element in default:
                 if default_element in parm_dict[string_key]:
                     check_params(
@@ -149,9 +148,7 @@ def check_params(
                     return False
     else:
         if default is not None:
-            # print(parm_dict, string_key,  default)
             parm_dict[string_key] = default
-            # print("Setting default", string_key, " to ", parm_dict[string_key])
         else:
             print("######### ERROR:Parameter ", string_key, "must be specified")
             return False

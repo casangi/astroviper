@@ -83,7 +83,6 @@ def airy_disk_rorder(freq_chan, pol, pb_params, grid_params):
         aperture = dish_diameter / 2
         x_grid, y_grid = np.meshgrid(x, y, indexing="ij")
 
-        # r_grid = (np.sin(np.sqrt(x_grid**2 + y_grid**2))[:,:,None]*k*aperture) #d0 x d1 x chan
         r_grid = np.moveaxis(
             (np.sqrt(x_grid**2 + y_grid**2)[:, :, None] * k * aperture), 2, 0
         )  # chan x d0 x d1
@@ -101,7 +100,6 @@ def airy_disk_rorder(freq_chan, pol, pb_params, grid_params):
             ) ** ipower
 
     airy_disk[:, :, 0, image_center[0], image_center[1]] = 1.0  # Fix centre value
-    # airy_disk[airy_disk<pb_limit] = 0.0
     airy_disk = np.tile(airy_disk, (1, 1, len(pol), 1, 1))
 
     return airy_disk
@@ -264,17 +262,5 @@ def airy_disk_rorder_v2(
         image_size[1],
     )
     airy_disk = np.broadcast_to(airy_disk, out_shape)
-
-    # import matplotlib.pyplot as plt
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(airy_disk[0,0,0])
-    # plt.colorbar()
-    # plt.title("Primary Beam ")
-
-    # plt.figure(figsize=(20,10))
-    # plt.imshow(airy_disk[0,0,1])
-    # plt.colorbar()
-    # plt.title("Primary Beam ")
-    # plt.show()
 
     return airy_disk

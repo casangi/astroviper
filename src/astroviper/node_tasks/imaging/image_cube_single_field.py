@@ -1876,7 +1876,7 @@ def image_cube_single_field(
     )
 
     # Two reference-cycle classes pin this task's gigabytes past `= None`
-    # (2026-08-12 findings; each survives until a full gc pass otherwise):
+    # (each survives until a full garbage collection otherwise):
     # 1. DataTree parent<->child links (the loaded chunk's tree, released
     #    after the last channel's science call; released here only when the
     #    loop did not run), and

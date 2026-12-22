@@ -127,7 +127,6 @@ def _fringe_node_task(input_params: dict):
                 snr = 9999
             else:
                 xcount = np.sum(np.logical_not(flags[:, i, :, p]))
-                # print(f"{peak=:6g} {x=:6g} {xcount=:6g}")
                 # Note that the weird weight stuff boils down to sqrt(xcount), if weights are approximately constant
                 snr = np.tan(x) ** 1.163 * np.sqrt(sumw_ / np.sqrt(sumww_ / xcount))
             q.CALIBRATION_PARAMETER.loc[
@@ -157,7 +156,6 @@ def _fringefit_single(
         input_params=input_params,
         in_memory_compute=False,
     )
-    # print(f"{graph=}")
     dask_graph = generate_dask_workflow(graph)
     # Strip the singleton list wrapper at source
     [res] = dask.compute(dask_graph)

@@ -26,7 +26,6 @@ def calculate_briggs_params(grid_of_imaging_weights, sum_weight, imaging_weights
             where=density_ratio > 0,
         )
 
-        # print("briggs_factors", briggs_factors)
     elif imaging_weights_parms["weighting"] == "briggs_abs":
         robust = imaging_weights_parms["robust"]
         briggs_factors = np.ones((2,) + sum_weight.shape)

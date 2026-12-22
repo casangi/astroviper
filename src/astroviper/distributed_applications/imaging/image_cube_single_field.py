@@ -1383,7 +1383,6 @@ def image_cube_single_field(
     timing_distributed_application["T_write_empty_image"] = time.time() - start
 
     # Add nan images (these will be overwritten with the actual image data but this ensures the coordinates and dtypes are correct and allows for lazy writing of the data)
-    # create_empty_data_varable_on_disk(zarr_store, dv_names, dims, shape, chunk, variable_dtype, compressor)
     start = time.time()
     if output_image_format == "zarr":
         create_empty_data_variables_on_disk(

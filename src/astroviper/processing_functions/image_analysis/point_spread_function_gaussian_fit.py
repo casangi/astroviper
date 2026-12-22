@@ -126,8 +126,6 @@ def point_spread_function_gaussian_fit(
         data_group_out_modified=image_data_group_out_modified,
         overwrite=overwrite,
     )
-    # print(img_xds.attrs["data_groups"])
-    # print("image_data_group_in ", image_data_group_in)
     psf_name = image_data_group_in["point_spread_function"]
 
     sampling = np.array(sampling)
@@ -140,20 +138,7 @@ def point_spread_function_gaussian_fit(
             img_xds[psf_name]["m"][1] - img_xds[psf_name]["m"][0],
         ]
     )
-    # To make fitting result expressed in arcsecond uncomment the below
-    #    * 3600
-    #    * 180
-    #    / np.pi
 
-    # px, py, amp, psf2d = locate_peak_psf(img_xds[psf_name].values)
-    # print(" locate_peak_psf: px, py, amp=", px, py, amp)
-    # if amp < 1e-7:
-    #    raise ValueError("PSF peak amplitude is zero")
-
-    # npoints, blc, trc, x, y, sigma = find_n_points(
-    #    npix_window, cutoff, px, py, psf2d, delta
-    # )
-    # print(" after find_n_points blc, trc=", blc, trc)
     # Only the per-slice boxes and sidelobe levels are needed here; the main-lobe
     # cube extract_main_lobe also returns (one PSF-sized array) is dropped at once
     # instead of being held through the fit and the sidelobe measurement.
@@ -165,7 +150,6 @@ def point_spread_function_gaussian_fit(
     # Expand each slice's fitting window and clamp it to the image bounds.
     blc = blc - expand_pixel
     trc = trc + expand_pixel
-    # print(" blc, trc after expanding=", blc, trc)
     blc = np.maximum(blc, 0)
     trc[..., 0] = np.minimum(trc[..., 0], psf_shape[3] - 1)
     trc[..., 1] = np.minimum(trc[..., 1], psf_shape[4] - 1)
@@ -203,8 +187,6 @@ def point_spread_function_gaussian_fit(
     # Uncomment line below to change beam_param units to arcsec and deg
     # psf_gaussian_fit_core returns bmaj and bmin in  and pa in deg.
     # Converting to radian for storing to the xradio image
-    # ellipse_params[..., :2] = np.deg2rad(ellipse_params[..., :2] / 3600.0)
-    # ellipse_params[..., 2] = np.deg2rad(ellipse_params[..., 2])
 
     img_xds.coords["beam_params_label"] = ["major", "minor", "pa"]
 

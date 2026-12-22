@@ -11,14 +11,9 @@ def drop_auto_correlations(ms_xdt):
     reused across imaging cycles) require C-contiguous input, so C-order is
     restored before storing the dataset back.
 
-    Idempotent: re-running on already-masked data keeps every baseline and is a
-    TRUE no-op -- it returns before touching the dataset. This matters for
-    memory, not just speed: ``where(..., drop=True)`` fancy-indexes EVERY data
-    variable into a fresh array, so on a multi-cycle run (which calls this once
-    per residual update) the old spelling copied the entire measurement set --
-    observed + model + residual visibilities, weights, uvw -- every cycle,
-    transiently doubling the measurement set's residency (part of the
-    2026-08-16 multi-cycle OOM).
+    A measurement set without auto-correlations is not touched: ``where(...,
+    drop=True)`` copies every data variable, and the residual update calls this
+    function once per imaging cycle.
 
     Parameters
     ----------

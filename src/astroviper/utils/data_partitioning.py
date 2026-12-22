@@ -46,7 +46,6 @@ def get_thread_info(client=None):
 
             cpu_cores = psutil.cpu_count()
             total_memory = psutil.virtual_memory().total / (1024**3)
-            # print(cpu_cores,total_memory)
             thread_info = {
                 "n_threads": cpu_cores,
                 "memory_per_thread": total_memory / cpu_cores,

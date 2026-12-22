@@ -1,7 +1,6 @@
 import numpy as np
 import xarray as xr
 
-# from memory_profiler import profile
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
@@ -210,7 +209,6 @@ def ifft_norm_img_xds(
 
     complex_sky = is_four_correlation_basis(img_xds.polarization.values)
 
-    # for data_variable in ["aperture", "uv_sampling", "visibility"]:
     for data_variable in image_data_group_out_modified:
         data_variable_out = fft_pair[
             data_variable
@@ -349,10 +347,6 @@ def ifft_norm_img_xds(
             # as `del raw_grid` is called after the loop.
             img_xds.xr_img.delete_data_variables(variables=[grid_var_name])
             del raw_grid  # free ≈ 9 GB as early as possible
-
-        # img_xds[data_group_out[ifft_pair[data_variable_out]]] = xr.DataArray(
-        #     result, dims=("time", "frequency", "polarization", "l", "m")
-        # )
 
         modify_data_groups_xds(
             img_xds,
