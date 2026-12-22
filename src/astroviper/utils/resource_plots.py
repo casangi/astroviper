@@ -897,6 +897,10 @@ def _plot_task_series(
 
     The y-axis is clipped to the 99.5th percentile of the plotted values (or
     the average's peak if larger).
+
+    A given ``ax`` is changed in place (the series is drawn on it) and None is
+    returned; without one, the series is drawn on a new figure's Axes, which
+    are returned. None as well when no series was recorded.
     """
     if column not in df or df[column].isna().all():
         logger.info(
@@ -973,7 +977,7 @@ def _plot_task_series(
     ax.set_title(title)
     ax.grid(True, color="lightgray", alpha=0.5)
     ax.legend()
-    return ax
+    return ax if created_ax else None
 
 
 def _scope_title(title, parts):
