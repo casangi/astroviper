@@ -621,7 +621,8 @@ match them in any new kernel:
    copies of a block of 8 lines in single precision.
 3. **In-place output.** Accumulators (`grid`, `normalization`) and CLEAN buffers
    (residual/model cubes) are written through `mutable_data()` pointers; they
-   are *not* returned. Repeated calls accumulate (e.g. summing over MSes).
+   are *not* returned. Repeated calls accumulate (e.g. summing over MSes). The
+   Python functions follow the same rule (§8, *One name per object*).
 4. **Release the GIL during compute**: capture raw pointers, then
    `py::gil_scoped_release release;` around the heavy loop. The NumPy buffers
    stay valid because Python owns them.
@@ -759,6 +760,26 @@ per-variable nodes.
     `cycle_control_state`); **iteration control** is the stop test inside the
     model update (the deconvolver kernels). A quantity keeps one name from
     cycle control down to the kernel arguments.
+- **One name per object: an argument changed in place is not returned.** A
+  function either changes an argument in place or returns a new object for
+  it, never both, as Python's `list.sort()` (changes the list, returns `None`)
+  and `sorted()` (returns a new list). A function that adds, replaces or
+  removes variables, coordinates or attributes of a dataset it was given,
+  writes into an array it was given, or updates a dict or list it was given
+  (accumulators and merges included) returns nothing for that argument; the
+  caller keeps using its own name. What a function returns is new: timings,
+  statistics, records, or objects it made. A flag that chooses between the two
+  follows the rule in each branch: `transform_polarization_basis(...,
+  overwrite=True)` changes its input and returns `None`; with
+  `overwrite=False` it returns a new dataset. The Parameters entry of an
+  argument that is changed says so ("Changed in place: ..."), and the Returns
+  section lists only new objects. A function that returns a new object does
+  not change its argument: metadata (`attrs`, data groups) that a shallow copy
+  shares with the argument is copied before it is changed. Never add an
+  image-sized copy to avoid a change in place (the memory budgets of the tests
+  do not grow). Two kinds are exempt: decorators, which return the function
+  they decorate, and functions given an `out=` buffer, which fill and return
+  it (NumPy style).
 - **Interface classes**: a class exists only where several implementations
   share an interface (imagers, gridders, deconvolvers, solvers). Where the
   implementations of an interface form families whose methods take different
