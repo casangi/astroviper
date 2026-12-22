@@ -147,6 +147,8 @@ _small_images = collections.OrderedDict()
 
 
 def _remember(write_id, values, mask):
+    """Keep the arrays of a small image under ``write_id``; ``values`` and
+    ``mask`` are changed in place: they become read-only."""
     values.flags.writeable = False
     mask.flags.writeable = False
     _small_images[write_id] = values, mask
@@ -155,7 +157,6 @@ def _remember(write_id, values, mask):
         v.nbytes + m.nbytes for v, m in _small_images.values()
     ):
         _small_images.popitem(last=False)
-    return values, mask
 
 
 def _read(path):
@@ -167,7 +168,8 @@ def _read(path):
         _small_images.move_to_end(write_id)
         values, mask = _small_images[write_id]
     else:
-        values, mask = _remember(write_id, *read_small_image(path)[:2])
+        values, mask = read_small_image(path)[:2]
+        _remember(write_id, values, mask)
     return values, mask, attributes["casa_metadata"]
 
 
