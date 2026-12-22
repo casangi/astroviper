@@ -496,7 +496,8 @@ class ImagerContinuumSingleField(ImagerContinuum):
     name = "continuum_single_field"
     field_layout = "single_field"
     continuum_mode = "mfs"
-    image_formation = "reduced"
+    map_task_model = "model_uv_xds"
+    drops_frequency_variables = False
     static_variables = ("PRIMARY_BEAM_REFERENCE",)
     model_state_variables = ("SKY_MODEL",)
     approximate_hessian = False

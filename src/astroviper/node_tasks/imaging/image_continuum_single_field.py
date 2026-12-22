@@ -1532,7 +1532,7 @@ def residual_update_continuum_single_field(
     # Resolve the task-local MVC primary beam
     # =============================================================
 
-    if imager.image_formation == "partition" and not is_first_cycle:
+    if "wideband_primary_beam" in dict(imager.caches) and not is_first_cycle:
         task_id = int(task_id)
 
         if wideband_primary_beam_memory_mode == "in_place":
@@ -1601,19 +1601,21 @@ def residual_update_continuum_single_field(
                 f"task={expected_frequency}."
             )
 
-        if visibility_memory_mode == "in_place":
-            observed_visibility_grid_xds = _load_mvc_visibility_grid_in_place(
-                img_xds,
-                image_store,
-            )
-        elif (
-            visibility_memory_mode == "in_memory"
-            and observed_visibility_grid_xds is None
-        ):
-            raise ValueError(
-                "Later MVC imaging cycles with visibility_memory_mode='in_memory' "
-                "require a task-local observed_visibility_grid_xds."
-            )
+    # A later map task's kept MVC grid: from the image store, or received in memory.
+    if not is_first_cycle and kept.get("mvc_visibility_grid") == "in_place":
+        observed_visibility_grid_xds = _load_mvc_visibility_grid_in_place(
+            img_xds,
+            image_store,
+        )
+    elif (
+        not is_first_cycle
+        and kept.get("mvc_visibility_grid") == "in_memory"
+        and observed_visibility_grid_xds is None
+    ):
+        raise ValueError(
+            "Later MVC imaging cycles with visibility_memory_mode='in_memory' "
+            "require a task-local observed_visibility_grid_xds."
+        )
 
     # =============================================================
     # Run processing function
@@ -1680,7 +1682,7 @@ def residual_update_continuum_single_field(
             )
             mvc_observed_visibility_grid_xds = None
 
-    if imager.image_formation == "partition":
+    if imager.drops_frequency_variables:
         # Taylor numerators and normalization sums have already been formed by
         # this map task.  Keep the channel PB only in pb_xds for later model
         # prediction and do not send any frequency-sized image through reduce.

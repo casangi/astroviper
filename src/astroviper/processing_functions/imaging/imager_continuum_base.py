@@ -2171,9 +2171,14 @@ class ImagerContinuum(Imager):
 
     Attributes
     ----------
-    image_formation : str or None
-        Where the images are formed: ``"partition"``, each map task those of
-        its own channels; ``"reduced"``, once, from the reduced products.
+    map_task_model : str or None
+        The model that the map tasks of a later imaging cycle predict from, by
+        its name in their parameters: ``"model_uv_xds"``, the Fourier-domain
+        model that the append node prepares; ``"model_xds"``, the image
+        model.
+    drops_frequency_variables : bool or None
+        Whether a map task drops its frequency-sized variables before the
+        reduction, as it forms the images of its own channels.
     static_variables : tuple of str
         The variables of the map tasks that the reducer
         :func:`~astroviper.distributed_applications.imaging.image_continuum_single_field.combine_continuum_chunks`
@@ -2194,7 +2199,8 @@ class ImagerContinuum(Imager):
     """
 
     imaging_kind = "continuum"
-    image_formation = None
+    map_task_model = None
+    drops_frequency_variables = None
     static_variables = ()
     model_state_variables = ()
     approximate_hessian = None

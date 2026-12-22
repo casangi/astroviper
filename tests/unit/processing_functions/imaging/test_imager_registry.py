@@ -53,18 +53,20 @@ CONSTANTS = {
     "continuum_mvc_single_field": ("continuum", "single_field", "mvc"),
 }
 
-# (image_formation, static_variables, model_state_variables,
-# approximate_hessian, caches) of each continuum imager.
+# (map_task_model, drops_frequency_variables, static_variables,
+# model_state_variables, approximate_hessian, caches) of each continuum imager.
 CONTINUUM_CONSTANTS = {
     "continuum_single_field": (
-        "reduced",
+        "model_uv_xds",
+        False,
         ("PRIMARY_BEAM_REFERENCE",),
         ("SKY_MODEL",),
         False,
         (("mfs_visibility_grid", "visibility_memory_mode"),),
     ),
     "continuum_mvc_single_field": (
-        "partition",
+        "model_xds",
+        True,
         (),
         ("SKY_MODEL", "PRIMARY_BEAM"),
         True,
@@ -148,7 +150,8 @@ def test_every_registered_imager_is_an_interface_class_of_its_name(name):
 def test_the_constants_and_the_shared_methods_of_the_continuum_imagers(name):
     imager = IMAGERS[name]
     assert (
-        imager.image_formation,
+        imager.map_task_model,
+        imager.drops_frequency_variables,
         imager.static_variables,
         imager.model_state_variables,
         imager.approximate_hessian,

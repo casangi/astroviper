@@ -24,7 +24,8 @@ def test_the_base_classes_declare_no_imager(base, imaging_kind):
 
 
 def test_the_constants_of_the_continuum_family():
-    assert ImagerContinuum.image_formation is None
+    assert ImagerContinuum.map_task_model is None
+    assert ImagerContinuum.drops_frequency_variables is None
     assert ImagerContinuum.static_variables == ()
     assert ImagerContinuum.model_state_variables == ()
     assert ImagerContinuum.approximate_hessian is None

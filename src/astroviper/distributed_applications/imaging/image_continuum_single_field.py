@@ -3678,10 +3678,11 @@ def image_continuum_single_field(
                     model_xds, model_uv_xds, static_xds, continuum_mode, n_cycles
                 )
 
-                cycle_input_params["model_uv_xds"] = model_uv_xds
-
-                if imager.image_formation == "partition":
-                    cycle_input_params["model_xds"] = model_xds
+                # The model the map tasks predict from, as the imager names it.
+                cycle_input_params[imager.map_task_model] = {
+                    "model_xds": model_xds,
+                    "model_uv_xds": model_uv_xds,
+                }[imager.map_task_model]
 
             # During the first imaging cycle the PSF and residual Taylor products
             # are reduced. Later cycles only produce new residual products; the
@@ -4180,7 +4181,7 @@ def _check_cycle_inputs(model_xds, model_uv_xds, static_xds, continuum_mode, n_c
     )
 
     imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-    if imager.image_formation == "reduced" and model_uv_xds is None:
+    if imager.map_task_model == "model_uv_xds" and model_uv_xds is None:
         raise RuntimeError("No Fourier-domain MFS model is available.")
 
     if static_xds is None:
@@ -4291,11 +4292,11 @@ def _check_appended_model_state(
     )
 
     imager = IMAGERS[imager_name(CONTINUUM_SINGLE_FIELD, continuum_mode)]
-    if imager.image_formation == "reduced" and model_uv_xds is None:
+    if imager.map_task_model == "model_uv_xds" and model_uv_xds is None:
         raise RuntimeError(
             "The MFS append node did not prepare the Fourier-domain model."
         )
-    if imager.image_formation == "partition" and model_uv_xds is not None:
+    if imager.map_task_model != "model_uv_xds" and model_uv_xds is not None:
         raise RuntimeError("The MVC append node returned unexpected MFS UV state.")
     return model_xds, model_uv_xds, cycle_acceleration_state_xds
 
