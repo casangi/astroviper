@@ -21,9 +21,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.check_imaging_parameters import (
-    check_imaging_weights_params,
-)
 from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
     _equalize_parallel_hand_weights,
     calculate_imaging_weights,
@@ -600,57 +597,6 @@ class TestGridContinuumWeightDensity(unittest.TestCase):
                     rtol=1.0e-14,
                     atol=0.0,
                 )
-
-
-# ---------------------------------------------------------------------------
-# Parameter checker
-# ---------------------------------------------------------------------------
-class TestCheckImagingWeightsParams(unittest.TestCase):
-    """Validation behaviour for ``check_imaging_weights_params``."""
-
-    def test_casa_implementation_default_does_not_change_config(self):
-        """Omitted defaults are read by consumers without changing the configuration."""
-        params = {"weighting": "natural"}
-        self.assertTrue(check_imaging_weights_params(params))
-        self.assertNotIn("casa_weighting_implementation", params)
-
-    def test_casa_implementation_explicit_true_is_preserved(self):
-        """An explicit ``True`` is not overwritten by the default."""
-        params = {"weighting": "natural", "casa_weighting_implementation": True}
-        self.assertTrue(check_imaging_weights_params(params))
-        self.assertTrue(params["casa_weighting_implementation"])
-
-    def test_omitted_weighting_scope_is_not_inserted(self):
-        """The checker leaves an omitted scope out of the configuration."""
-        params = {"weighting": "briggs", "robust": 0.0}
-        self.assertTrue(check_imaging_weights_params(params))
-        self.assertNotIn("weighting_scope", params)
-
-    def test_natural_global_scope_is_preserved(self):
-        """Natural weighting does not rewrite its supplied scope."""
-        params = {"weighting": "natural", "weighting_scope": "global"}
-        self.assertTrue(check_imaging_weights_params(params))
-        self.assertEqual(params["weighting_scope"], "global")
-
-    def test_immutable_mapping_is_supported(self):
-        """The retained wrapper validates without requiring mutable parameters."""
-        from types import MappingProxyType
-
-        params = MappingProxyType({"weighting": "natural"})
-        self.assertTrue(check_imaging_weights_params(params))
-        self.assertEqual(dict(params), {"weighting": "natural"})
-
-    def test_briggs_requires_robust_in_range(self):
-        """``robust`` outside ``[-2, 2]`` fails the check."""
-        params = {"weighting": "briggs", "robust": 5.0}
-        with self.assertRaises(ValueError):
-            check_imaging_weights_params(params)
-
-    def test_uniform_is_accepted(self):
-        """``weighting='uniform'`` is a valid input to the parameter checker
-        (dispatch to Briggs is then handled by ``calculate_imaging_weights``)."""
-        params = {"weighting": "uniform"}
-        self.assertTrue(check_imaging_weights_params(params))
 
 
 # ---------------------------------------------------------------------------

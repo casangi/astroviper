@@ -1,6 +1,6 @@
 """The FFT module rule of AGENTS.md, checked on the source without importing it.
 
-Outside processing_functions/fft.py and parked/, no module imports numpy.fft,
+Outside processing_functions/fft.py, no module imports numpy.fft,
 scipy.fft, scipy.fftpack or pyFFTW with an import statement, takes the ``fft`` or
 ``fftpack`` attribute of a name bound to numpy or scipy, or uses one of the
 scipy.signal and astropy functions listed here, which transform inside (also as
@@ -179,7 +179,7 @@ def _scan(source=None):
     found = []
     for path in sorted(source.rglob("*.py")):
         file = path.relative_to(source).as_posix()
-        if file == FFT_MODULE or file.startswith("parked/"):
+        if file == FFT_MODULE:
             continue
         found.extend(_findings(path, file))
     return found

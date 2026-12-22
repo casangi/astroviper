@@ -1,191 +1,11 @@
-import copy
-
 import numpy as np
 import xarray as xr
 
-from astroviper.processing_functions.imaging.gridders.mosaic_grid import mosaic_grid_jit
 from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
 from astroviper.utils.param_docs import shares_param_docs
-
-
-def add_visibility_grid_mosaic(
-    ms_xds: xr.Dataset,
-    gcf_xds: xr.Dataset,
-    img_xds: xr.Dataset,
-    ms_data_group_in_name: str = "base",
-    image_data_group_in_name: str = "mosaic",
-    image_data_group_out_name: str = "mosaic",
-    image_data_group_out_modified: dict | None = None,
-    overwrite: bool = True,
-    fft_padding: float = 1.2,
-    *,
-    frequency_map: np.ndarray,
-    n_frequency_planes: int,
-):
-    """Grid correlated visibilities for a mosaic observation into an image dataset.
-
-    Reads correlated visibility data and imaging weights from ``ms_xds``, grids
-    them onto the UV plane using a direction-dependent convolution function
-    (GCF), and accumulates the result into ``img_xds``.  The gridded
-    visibilities and their normalization (sum of weights) are stored as new
-    data variables in ``img_xds``, and a corresponding output data group is
-    registered via
-    :func:`~astroviper.utils.data_group_tools.modify_data_groups_xds`.
-
-    This function is designed to be called once per measurement set in a
-    mosaic loop; the grid arrays in ``img_xds`` are accumulated in place so
-    that repeated calls sum contributions from multiple MSes.
-
-    Parameters
-    ----------
-    ms_xds : xr.Dataset
-        Measurement set dataset.  Must contain the data variables referenced
-        by ``ms_data_group_in_name`` (``correlated_data``, ``uvw``,
-        ``weight_imaging``) and a ``frequency`` coordinate.
-    gcf_xds : xr.Dataset
-        Gridding convolution function dataset.  Must contain
-        ``CF_BASELINE_MAP``, ``CF_CHAN_MAP``, ``CF_POL_MAP``, ``CONV_KERNEL``,
-        ``SUPPORT``, and ``PHASE_GRADIENT`` data variables, as well as an
-        ``oversampling`` attribute.
-    img_xds : xr.Dataset
-        Image dataset that accumulates the gridded visibilities.  The arrays
-        named by ``image_data_group_out_modified`` are created on the first call
-        (if absent) and accumulated on subsequent calls.  Cell size and image
-        dimensions are read directly from ``img_xds`` via
-        ``img_xds.xr_img.get_lm_cell_size()`` and ``img_xds.sizes``.
-    ms_data_group_in_name : str, default ``"base"``
-        Key of the MS input data group in ``ms_xds.attrs["data_groups"]``.
-        Must provide ``"correlated_data"``, ``"uvw"``, and ``"weight_imaging"``
-        role keys.
-    image_data_group_in_name : str, default ``"mosaic"``
-        Key of the image input data group in ``img_xds.attrs["data_groups"]``.
-        Typically set by a preceding call to
-        :func:`~astroviper.processing_functions.imaging.imaging_setup.make_point_spread_function.add_uv_sampling_grid_mosaic`.
-    image_data_group_out_name : str, default ``"mosaic"``
-        Key under which the output data group is registered in
-        ``img_xds.attrs["data_groups"]``.
-    image_data_group_out_modified : dict, default ``{"visibility": "VISIBILITY", "visibility_normalization": "VISIBILITY_NORMALIZATION"}``
-        Mapping of role keys to the data-variable names written into
-        ``img_xds``.  ``"visibility"`` stores the complex gridded visibilities
-        and ``"visibility_normalization"`` stores the per-channel,
-        per-polarization sum of imaging weights.
-    overwrite : bool, default ``True``
-        If ``True``, an existing output data group or output data variables
-        are silently overwritten.  Defaults to ``True`` because this function
-        is typically called in a loop that accumulates into the same arrays.
-    fft_padding : float, default ``1.2``
-        Padding factor applied to the image size when computing the UV-grid
-        dimensions: ``n_uv = fft_padding * [img_xds.sizes["l"], img_xds.sizes["m"]]``.
-        Values greater than ``1.0`` reduce aliasing from the FFT.
-    frequency_map : numpy.ndarray
-        Integer image channel of every channel: ``numpy.arange`` of the
-        channels gives each its own image channel, all zeros (with
-        ``n_frequency_planes`` 1) collapses them onto one image channel.
-    n_frequency_planes : int
-        Number of image channels of the arrays created on the first call.
-
-    Returns
-    -------
-    None
-        Modifies ``img_xds`` in place (data variables and ``data_groups``
-        attribute); no return value.
-
-    See Also
-    --------
-    add_visibility_grid_single_field : Non-mosaic (anti-aliasing gridder) variant.
-    mosaic_grid_jit : Mosaic gridding kernel (pure Python; currently unmaintained).
-    """
-    if image_data_group_out_modified is None:
-        image_data_group_out_modified = {
-            "visibility": "VISIBILITY",
-            "visibility_normalization": "VISIBILITY_NORMALIZATION",
-        }
-    _image_data_group_out_modified = copy.deepcopy(image_data_group_out_modified)
-
-    # Read the MS input data group directly; the MS is read-only here.
-    ms_data_group_in = ms_xds.attrs["data_groups"][ms_data_group_in_name]
-
-    # Resolve the image input and output data groups, guarding against
-    # accidental overwrites according to the overwrite flag.
-    _, image_data_group_out = create_data_groups_in_and_out(
-        img_xds,
-        data_group_in_name=image_data_group_in_name,
-        data_group_out_name=image_data_group_out_name,
-        data_group_out_modified=_image_data_group_out_modified,
-        overwrite=overwrite,
-    )
-
-    n_imag_pol = img_xds.sizes["polarization"]
-    pol_map = (np.arange(0, n_imag_pol)).astype(int)
-
-    from astroviper.processing_functions.imaging.utils.fft_sizing import (
-        padded_grid_size,
-    )
-
-    n_uv = padded_grid_size([img_xds.sizes["l"], img_xds.sizes["m"]], fft_padding)
-    delta_lm = img_xds.xr_img.get_lm_cell_size()
-    oversampling = gcf_xds.attrs["oversampling"]
-
-    # Initialise output arrays on the first call; subsequent calls accumulate.
-    if image_data_group_out["visibility"] not in img_xds:
-        img_xds[image_data_group_out["visibility"]] = xr.DataArray(
-            np.zeros(
-                (n_frequency_planes, n_imag_pol, n_uv[0], n_uv[1]), dtype=np.complex128
-            ),
-            dims=["frequency", "polarization", "u", "v"],
-        )
-        img_xds[image_data_group_out["visibility_normalization"]] = xr.DataArray(
-            np.zeros((n_frequency_planes, n_imag_pol), dtype=np.double),
-            dims=["frequency", "polarization"],
-        )
-
-    grid = img_xds[image_data_group_out["visibility"]].values
-    sum_weight = img_xds[image_data_group_out["visibility_normalization"]].values
-
-    vis_data = ms_xds[ms_data_group_in["correlated_data"]].values
-    uvw = ms_xds[ms_data_group_in["uvw"]].values
-    freq_chan = ms_xds.frequency.values
-    imaging_weight = ms_xds[ms_data_group_in["weight_imaging"]].values
-
-    do_psf = False
-
-    cf_baseline_map = gcf_xds["CF_BASELINE_MAP"].values
-    cf_chan_map = gcf_xds["CF_CHAN_MAP"].values
-    cf_pol_map = gcf_xds["CF_POL_MAP"].values
-    conv_kernel = gcf_xds["CONV_KERNEL"].values
-    weight_support = gcf_xds["SUPPORT"].values
-    phase_gradient = gcf_xds["PHASE_GRADIENT"].values
-
-    mosaic_grid_jit(
-        grid,
-        sum_weight,
-        do_psf,
-        vis_data,
-        uvw,
-        freq_chan,
-        frequency_map,
-        pol_map,
-        cf_baseline_map,
-        cf_chan_map,
-        cf_pol_map,
-        imaging_weight,
-        conv_kernel,
-        n_uv,
-        delta_lm,
-        weight_support,
-        oversampling,
-        phase_gradient,
-    )
-
-    modify_data_groups_xds(
-        img_xds,
-        image_data_group_out_name,
-        image_data_group_out,
-        description="Added gridded visibilities to img_xds with add_visibility_grid_mosaic.",
-    )
 
 
 def add_visibility_grid_single_field(
@@ -216,10 +36,8 @@ def add_visibility_grid_single_field(
     registered via
     :func:`~astroviper.utils.data_group_tools.modify_data_groups_xds`.
 
-    This function is the non-mosaic counterpart of
-    :func:`add_visibility_grid_mosaic`.  By default it uses the separable anti-aliasing gridder (the C++ ``anti_alias_grid`` kernel, the
-    standard gridder in CASA) rather than the direction-dependent mosaic
-    gridder, so ``gcf_xds`` needs only the anti-alias term.
+    ``gridder`` names the gridder; the default is the separable anti-aliasing
+    gridder (the C++ ``anti_alias_grid`` kernel, the standard gridder in CASA).
 
     Parameters
     ----------
@@ -307,7 +125,6 @@ def add_visibility_grid_single_field(
 
     See Also
     --------
-    add_visibility_grid_mosaic : Mosaic (direction-dependent GCF) variant.
     astroviper.processing_functions.imaging.gridders.anti_alias.anti_alias_grid_cpp.anti_alias_grid :
         C++ separable anti-aliasing gridder.
     """

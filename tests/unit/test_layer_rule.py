@@ -4,9 +4,8 @@ Every import statement of src/astroviper counts: at module level and inside
 functions, ``import x`` and ``from x import y``, relative ones resolved against
 the importing module. A module of a layer imports from its own layer or a lower
 one, in the order distributed_applications, node_tasks, processing_functions,
-utils, and no module outside parked/ imports from parked/. The other top-level
-packages, calibration, data, parked and _kernels, are not layers: the order
-does not apply to imports from or into them.
+utils. The other top-level packages, calibration, data and _kernels, are not
+layers: the order does not apply to imports from or into them.
 
 The imagers are the entry to the stage packages of imaging (AGENTS.md, section
 8): node tasks and distributed applications import from them only the listed
@@ -150,16 +149,6 @@ def test_imports_go_down_or_sideways():
     ]
     assert not new, "Imports from a higher layer:\n" + "\n".join(new)
     assert not known - found, f"No longer in the tree: {sorted(known - found)}"
-
-
-def test_nothing_outside_parked_imports_from_it():
-    assert (SOURCE / "parked").is_dir(), SOURCE
-    imports = [
-        f"{file}:{line} imports from {module} (parked)"
-        for file, line, module, target, _ in _import_statements()
-        if target == "parked" and file.split("/")[0] != "parked"
-    ]
-    assert not imports, "Imports from parked/:\n" + "\n".join(imports)
 
 
 def test_node_tasks_and_applications_reach_the_stages_through_the_imagers():

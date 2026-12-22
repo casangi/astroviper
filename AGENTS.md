@@ -202,22 +202,12 @@ permits validation only: graph construction, scheduling, and execution remain
 in `distributed_applications/`; input/output data I/O remains outside the
 validation module. Other processing functions retain the normal layer rules.
 
-**`parked/` package:**
-`src/astroviper/parked/` keeps old code for reference instead of deleting it;
-its README lists each parked module and where it came from (path and commit).
-Code that nothing uses any more is moved there unchanged rather than deleted;
-an unused wrapper of code that stays is removed.
-The package is outside the four layers and is not tested or maintained:
-nothing outside it may import from it, and coverage leaves it out
-(`[tool.coverage.run]` in [`pyproject.toml`](pyproject.toml)).
-
 **Layer-rule test:**
 `tests/unit/test_layer_rule.py` checks every import statement of
 `src/astroviper`, parsed with `ast` without importing the package, and fails
-on an import from a higher layer and on an import from `parked/` by a module
-outside it. The top-level packages `calibration/`, `data/` and `_kernels/` are
-outside the layers, as `parked/` is: the layer order does not apply to imports
-from or into them. The only upward imports it accepts are four existing ones inside
+on an import from a higher layer. The top-level packages `calibration/`,
+`data/` and `_kernels/` are outside the layers: the layer order does not apply
+to imports from or into them. The only upward imports it accepts are four existing ones inside
 functions of `utils/`, which it lists; do not add another.
 
 ### Public API surface

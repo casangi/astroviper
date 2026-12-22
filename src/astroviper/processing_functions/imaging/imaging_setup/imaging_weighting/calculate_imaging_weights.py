@@ -170,20 +170,6 @@ def _equalize_parallel_hand_weights(
     return equalized[..., np.newaxis]
 
 
-def normalize_imaging_weight_params(imaging_weights_params):
-    """Validate and return the original weighting configuration unchanged.
-
-    The historical name is kept for internal callers. Uniform weighting is
-    handled by the Briggs kernel recipe without rewriting this mapping.
-    """
-    from astroviper.processing_functions.imaging.check_imaging_parameters import (
-        check_imaging_weights_params,
-    )
-
-    check_imaging_weights_params(imaging_weights_params)
-    return imaging_weights_params
-
-
 def prepare_local_data_weights(
     ms_xds,
     ms_data_group,
