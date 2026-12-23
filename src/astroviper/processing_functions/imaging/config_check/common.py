@@ -121,20 +121,18 @@ def require_boolean(name, value):
         raise TypeError(f"{name} must be a bool.")
 
 
-def imaging_weighting_scope(params, *, mode):
+def imaging_weighting_scope(params):
     """Resolve the execution scope without modifying the supplied configuration.
 
     Natural weighting needs no uv-density grid and always uses the local path,
     independently of a supplied local/global scope. Other methods retain their
-    explicit scope or the mode-specific default. Validate supplied values before
+    explicit scope; the default is ``"local"``. Validate supplied values before
     calling this resolver so irrelevant settings cannot conceal malformed input.
 
     Parameters
     ----------
     params : mapping
         Validated imaging-weight configuration.
-    mode : ImagingMode
-        Imaging kind that determines density-weighting defaults.
 
     Returns
     -------
@@ -143,14 +141,7 @@ def imaging_weighting_scope(params, *, mode):
     """
     if params.get("weighting", "natural") == "natural":
         return "local"
-    if "weighting_scope" in params:
-        return params["weighting_scope"]
-    if mode.imaging_kind == "continuum" and params.get("weighting", "natural") in (
-        "briggs",
-        "uniform",
-    ):
-        return "global"
-    return "local"
+    return params.get("weighting_scope", "local")
 
 
 def selected_frequency_mask(frequencies, requested_frequencies):
@@ -197,20 +188,21 @@ def configured_imager(config, *, mode):
     ----------
     config : mapping
         A configuration with ``imager``, the registry name of an imager, or
-        with ``continuum_mode``, or with neither: then the continuum mode is
-        ``"mfs"``, the default of the continuum entries.
+        with ``continuum_mode``, or with neither.
     mode : ImagingMode
         Spectral imaging kind and field layout.
 
     Returns
     -------
-    type
-        The registered imager whose constants declare what the mode supports.
+    type or None
+        The registered imager whose constants declare what the mode supports;
+        ``None`` for a continuum configuration that names no imager, as that of
+        the functions that both continuum modes use.
 
     Raises
     ------
     ValueError
-        If ``config`` names no imager of the mode.
+        If ``config`` names an imager that is not one of the mode.
     """
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
         check_imager,
@@ -222,10 +214,31 @@ def configured_imager(config, *, mode):
 
     if mode.imaging_kind == "cube":
         return IMAGERS[imager_name(mode)]
-    if "imager" in config and "continuum_mode" not in config:
+    if "continuum_mode" in config:
+        return IMAGERS[imager_name(mode, config["continuum_mode"])]
+    if "imager" in config:
         check_imager(config["imager"], imaging_kind=mode.imaging_kind)
         return IMAGERS[config["imager"]]
-    return IMAGERS[imager_name(mode, config.get("continuum_mode", "mfs"))]
+    return None
+
+
+def makes_channel_images(config, *, mode):
+    """Whether the imager that a configuration names makes channel images.
+
+    Parameters
+    ----------
+    config : mapping
+        As for :func:`configured_imager`.
+    mode : ImagingMode
+        Spectral imaging kind and field layout.
+
+    Returns
+    -------
+    bool
+        ``images_channels`` of the imager; ``False`` when ``config`` names none.
+    """
+    imager = configured_imager(config, mode=mode)
+    return imager is not None and imager.images_channels
 
 
 def check_kernels(kernels):

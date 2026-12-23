@@ -1,10 +1,11 @@
 """The primary beam of continuum imaging: its prescription and its image.
 
-:func:`resolve_continuum_primary_beam` selects the beam of a telescope as CASA
-does. ``"airy"`` is the obscured Airy disk that cube imaging uses too, and
-``"casa_airy"`` the beam image of CASA's ``PBMath1DAiry``
-(:func:`~astroviper.processing_functions.antenna_beams.airy_disk.casa_airy_beam_image_response`).
-EVLA beam polynomials are not implemented here.
+:func:`resolve_continuum_primary_beam` gives the beam of a telescope. ``"airy"``,
+the default, is the obscured Airy disk that cube imaging uses too.
+``"casa_airy"`` is the beam image of CASA's ``PBMath1DAiry``
+(:func:`~astroviper.processing_functions.antenna_beams.airy_disk.casa_airy_beam_image_response`),
+which inverts the blockage; it is for comparisons with CASA only. EVLA beam
+polynomials are not implemented here.
 """
 
 from __future__ import annotations
@@ -22,26 +23,48 @@ from astroviper.processing_functions.antenna_beams.symmetric_beams import (
 )
 from astroviper.utils.param_docs import shares_param_docs
 
+# Blockage diameter (m) of the VLA antennas in CASA's PBMath.
+_VLA_BLOCKAGE_DIAMETER = 2.36
+
+# Bands (GHz) for which CASA's PBMath::whichCommonPBtoUse has a VLA beam.
+_CASA_VLA_BANDS = (
+    (0, 0.1),
+    (0.2, 0.4),
+    (1, 2),
+    (4, 7),
+    (7, 11),
+    (11, 19),
+    (19, 35),
+    (35, 55),
+)
+
 
 @shares_param_docs
 def resolve_continuum_primary_beam(image_params, antenna_xds):
     """Resolve a beam prescription without changing user parameters or metadata.
 
-    A VLA band is selected at the Taylor reference frequency, so that the
-    order of the channels cannot change the prescription (CASA's
-    ``makePBImage`` selects it from the first image channel). Resolve once
-    before partitioning, so that every task uses the same prescription.
+    The dish and blockage diameters depend on the telescope and not on the beam
+    model, so that ``"airy"`` and ``"casa_airy"`` differ in their pattern only.
+    ALMA antennas have the effective diameters of
+    :data:`~astroviper.processing_functions.antenna_beams.beam_models.AIRY_DISK_MODELS`,
+    which cube imaging uses: the taper of the illumination makes their beam wider
+    than that of a uniform aperture of the physical dish.
 
-    Resolutions to ``casa_airy`` intentionally retain CASA PBMath1DAiry's
-    inverted blockage argument rather than the physical annular-aperture
-    expression. The distinction is documented and compared in
-    ``docs/processing_functions_tutorials/imaging/cube_single_field_primary_beam.ipynb``.
+    ``"casa_airy"`` has CASA's exception for the VLA: at a reference frequency
+    outside CASA's bands the aperture is that of ``VLA_NVSS``. The band is
+    selected at the Taylor reference frequency, so that the order of the channels
+    cannot change the prescription (CASA's ``makePBImage`` selects it from the
+    first image channel). Resolve once before partitioning, so that every task
+    uses the same prescription.
+
+    ``docs/processing_functions_tutorials/imaging/cube_single_field_primary_beam.ipynb``
+    compares the two patterns.
 
     Parameters
     ----------
     image_params : dict
-        Primary-beam configuration. ``primary_beam_model`` accepts ``"auto"``
-        (default), ``"airy"`` (physical annular aperture), or ``"casa_airy"``.
+        Primary-beam configuration. ``primary_beam_model`` is ``"airy"`` (default),
+        the obscured Airy disk, or ``"casa_airy"``, the beam of ``tclean``.
         ``list_dish_diameters`` and ``list_blockage_diameters`` contain metres;
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz; and
         ``primary_beam_ipower`` is the voltage-pattern exponent (default 2, the
@@ -52,31 +75,31 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
     Returns
     -------
     dict
-        Copied parameters with a resolved prescription and aperture diameters.
-        Auto uses CASA's effective aperture for ALMA/ACA and its squint-free
-        Airy prescriptions for legacy VLA bands (including the NVSS fallback).
-        EVLA retains the physical Airy model. Explicit aperture parameters
-        remain authoritative.
+        Copied parameters with the beam model and the aperture diameters.
+        Explicit parameters are kept. Without them the diameters (dish,
+        blockage) in metres are 10.7 and 0.75 for the ALMA 12 m antennas, 6.25
+        and 0.75 for the 7 m antennas, the physical dish and 2.36 for the VLA
+        and the EVLA, and the physical dish and 0.75 for another telescope.
 
     Raises
     ------
     ValueError
-        If the beam model is invalid, or CASA-compatible ALMA beam inference
-        receives an unsupported physical dish diameter.
+        If the beam model is invalid, or an ALMA antenna has a physical dish
+        diameter other than 12 m or 7 m.
     KeyError
         If antenna dish-diameter metadata is absent and no explicit effective
         diameter is supplied.
     NotImplementedError
-        If automatic resolution finds multiple or nonpositive physical dish
-        diameters.
+        If the antennas have more than one or a nonpositive physical dish
+        diameter and no explicit effective diameter is supplied.
     """
-    params = dict(image_params)
-    model = params.get("primary_beam_model", "auto")
     from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_continuum_primary_beam,
     )
 
     check_continuum_primary_beam(image_params)
+    params = dict(image_params)
+    casa = params.setdefault("primary_beam_model", "airy") == "casa_airy"
     if "telescope_name" in antenna_xds:
         names = {
             str(name).strip().upper()
@@ -87,37 +110,9 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
             str(antenna_xds.attrs.get("overall_telescope_name", "")).strip().upper()
         }
     is_alma = bool(names) and names.issubset({"ALMA", "ACA", "ALMASD"})
-    # PBMath::whichCommonPBtoUse selects these legacy VLA bands. Each uses
-    # PBMath1DAiry(25 m, 2.36 m, 0.8564 deg at 1 GHz); EVLA instead uses
-    # frequency-dependent polynomial beams. In band gaps CASA selects VLA_NVSS,
-    # which instead uses a 24.5-m unobstructed aperture with the same support.
-    reference_frequency = params.get("reference_frequency")
-    frequencies = np.asarray(params.get("frequency_coords", []), dtype=float)
-    if reference_frequency is None:
-        reference_frequency = np.mean(frequencies) if frequencies.size else np.nan
-    frequency_ghz = float(reference_frequency) / 1e9
-    is_vla = (
-        bool(names)
-        and all(name.startswith("VLA") for name in names)
-        and np.isfinite(frequency_ghz)
-        and frequency_ghz > 0
-    )
-    is_vla_band = is_vla and any(
-        lower < frequency_ghz < upper
-        for lower, upper in (
-            (0, 0.1),
-            (0.2, 0.4),
-            (1, 2),
-            (4, 7),
-            (7, 11),
-            (11, 19),
-            (19, 35),
-            (35, 55),
-        )
-    )
-    if model == "auto":
-        model = "casa_airy" if is_alma or is_vla else "airy"
-    params["primary_beam_model"] = model
+    is_vla = bool(names) and all(name.startswith(("VLA", "EVLA")) for name in names)
+    is_casa_vla = casa and is_vla and all(name.startswith("VLA") for name in names)
+    is_casa_nvss = is_casa_vla and not _in_casa_vla_band(params)
 
     diameter_name = "ANTENNA_DISH_DIAMETER"
     physical = None
@@ -136,37 +131,43 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
                 "Continuum primary beams require one common positive antenna dish diameter."
             )
         effective = physical
-        if is_alma and model == "casa_airy":
+        if is_alma:
             if np.isclose(physical, 12.0):
-                effective = 10.7
+                effective = airy_disk_model("alma")["dish_diameter"]
             elif np.isclose(physical, 7.0):
-                effective = 6.25
+                effective = airy_disk_model("aca")["dish_diameter"]
             else:
                 raise ValueError(
-                    "CASA-compatible ALMA beams require a 12-m or 7-m aperture, or an explicit effective diameter."
+                    "ALMA primary beams require a 12-m or 7-m aperture, or an "
+                    f"explicit effective diameter; {diameter_name} is {physical} m."
                 )
-        if is_vla and model == "casa_airy":
-            effective = 25.0 if is_vla_band else 24.5
+        if is_casa_vla:
+            effective = 24.5 if is_casa_nvss else 25.0
         params["list_dish_diameters"] = [effective]
     if params.get("list_blockage_diameters") is None:
-        blockage = 0.75
-        if is_vla and model == "casa_airy":
-            blockage = 2.36 if is_vla_band else 0.0
-        params["list_blockage_diameters"] = [blockage]
-    if model == "casa_airy":
-        params.setdefault(
-            "primary_beam_max_radius_1ghz",
-            _casa_table_radius(
-                "vla_nvss"
-                if is_vla
-                else (
-                    "aca"
-                    if physical is not None and np.isclose(physical, 7.0)
-                    else "alma"
-                )
-            ),
-        )
+        blockage = _VLA_BLOCKAGE_DIAMETER if is_vla else 0.75
+        params["list_blockage_diameters"] = [0.0 if is_casa_nvss else blockage]
+    if casa:
+        if is_casa_vla:
+            table = "vla_nvss"
+        elif physical is not None and np.isclose(physical, 7.0):
+            table = "aca"
+        else:
+            table = "alma"
+        params.setdefault("primary_beam_max_radius_1ghz", _casa_table_radius(table))
     return params
+
+
+def _in_casa_vla_band(image_params):
+    """Whether CASA has a VLA beam for the band of the reference frequency.
+
+    Without a reference frequency the mean of the image channels is used.
+    """
+    reference_frequency = image_params.get("reference_frequency")
+    if reference_frequency is None:
+        reference_frequency = np.mean(image_params["frequency_coords"])
+    frequency_ghz = float(reference_frequency) / 1e9
+    return any(lower < frequency_ghz < upper for lower, upper in _CASA_VLA_BANDS)
 
 
 def continuum_primary_beam_image(
@@ -200,7 +201,7 @@ def continuum_primary_beam_image(
     Raises
     ------
     ValueError
-        If ``primary_beam_model`` is not resolved to ``"airy"`` or ``"casa_airy"``.
+        If ``primary_beam_model`` is neither ``"airy"`` nor ``"casa_airy"``.
     """
     dish_diameter, blockage_diameter = continuum_aperture(image_params)
     ipower = image_params.get("primary_beam_ipower", 2)
@@ -220,7 +221,9 @@ def continuum_primary_beam_image(
             dtype,
         )
     if model != "casa_airy":
-        raise ValueError("Resolve primary_beam_model before evaluating the beam.")
+        raise ValueError(
+            f"primary_beam_model must be 'airy' or 'casa_airy', not {model!r}."
+        )
     image = np.empty((len(frequency), len(l), len(m)), dtype=dtype)
     for plane, channel_frequency in zip(image, frequency, strict=True):
         plane[...] = casa_airy_beam_image_response(

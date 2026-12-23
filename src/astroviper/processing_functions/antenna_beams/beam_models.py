@@ -7,6 +7,7 @@ Three kinds of **antenna (voltage) beam models** are understood by the simulator
    "dish_diameter": m, "blockage_diameter": m, "max_rad_1GHz": rad}``.
    ``max_rad_1GHz`` is the radius (at 1 GHz) beyond which the beam is zero;
    ``None`` is no cut (only for ``"airy"``; ``"casa_airy"`` needs its table radius).
+   ``func`` is ``"airy"`` and ``blockage_diameter`` is 0 when they are not given.
    :data:`AIRY_DISK_MODELS` are textbook obscured Airy disks without a cut;
    :func:`airy_disk_model` with ``func="casa_airy"`` gives CASA's
    ``PBMath1DAiry`` with the ``PBMath`` table radius.
@@ -125,7 +126,7 @@ def airy_disk_model(name: str, func: str | None = None) -> dict:
 def normalize_beam_model_dict(model: dict) -> dict:
     """Return a copy of an analytic beam model with its defaults filled in."""
     out = dict(model)
-    out.setdefault("func", "casa_airy")
+    out.setdefault("func", "airy")
     out.setdefault("blockage_diameter", 0.0)
     for required in ("dish_diameter", "max_rad_1GHz"):
         if required not in out:

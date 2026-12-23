@@ -456,7 +456,7 @@ def test_primary_beam_params_beam_model_is_the_telescope_beam(telescope):
 def test_primary_beam_params_beam_model_is_normalized():
     model = {"dish_diameter": 10.7, "max_rad_1GHz": 0.0311}
     assert resolve_primary_beam_model({"beam_model": model}) == {
-        "func": "casa_airy",
+        "func": "airy",
         "dish_diameter": 10.7,
         "blockage_diameter": 0.0,
         "max_rad_1GHz": 0.0311,

@@ -20,6 +20,7 @@ from astroviper.processing_functions.imaging.config_check.param_check_residual_u
     "beam",
     [
         {"primary_beam_model": "unknown"},
+        {"primary_beam_model": "auto"},
         {"list_dish_diameters": []},
         {"list_dish_diameters": [0.0]},
         {"list_dish_diameters": [12.0], "list_blockage_diameters": [12.0]},
@@ -46,7 +47,13 @@ def test_explicit_continuum_beam_rejected(beam):
         {"telescope": "vla", "effective_dish_diameter": 25.0},
         {"telescope": "vla", "max_rad_1GHz": None},
         {"beam_model": {}, "telescope": "alma"},
-        {"beam_model": {"dish_diameter": 12.0, "max_rad_1GHz": None}},
+        {
+            "beam_model": {
+                "func": "casa_airy",
+                "dish_diameter": 12.0,
+                "max_rad_1GHz": None,
+            }
+        },
         {"beam_model": {"func": "bad", "dish_diameter": 12.0, "max_rad_1GHz": 1.0}},
         {
             "beam_model": {
@@ -121,7 +128,7 @@ def test_inferred_alma_aperture_and_explicit_override():
     resolved = check_continuum_beam_metadata(params, antenna)
     assert resolved["list_dish_diameters"] == [10.7]
     assert resolved["list_blockage_diameters"] == [0.75]
-    assert resolved["primary_beam_model"] == "casa_airy"
+    assert resolved["primary_beam_model"] == "airy"
     assert params == {"list_dish_diameters": [10.7]}
 
 

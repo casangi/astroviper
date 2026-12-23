@@ -629,7 +629,7 @@ def test_minor_append_normalizes_single_leaf_cache_state(monkeypatch):
             "weight_datasets": weights,
             "observed_visibility_grid_xds": observed_grid,
         },
-        {"is_first_cycle": True},
+        {"is_first_cycle": True, "imager": "continuum_single_field"},
     )
     assert result["pb_cache_mapping"] == {7: pb_xds}
     assert result["weight_cache_mapping"] == {7: weights}
@@ -758,6 +758,7 @@ def test_append_hands_its_fft_backend_to_the_mask(auto_mask_call, fft_backend):
     """The append node hands fft_backend to the mask, "scipy" without one."""
     params = {
         "is_first_cycle": True,
+        "imager": "continuum_single_field",
         "auto_mask_params": {},
         "cycle_control_params": {"threshold": 0.1},
     }
@@ -773,6 +774,7 @@ def test_append_has_no_threshold_reached_for_the_first_mask(auto_mask_call):
         {"image": xr.Dataset()},
         {
             "is_first_cycle": True,
+            "imager": "continuum_single_field",
             "auto_mask_params": {},
             "cycle_control_params": {"threshold": 0.1},
         },
@@ -801,6 +803,7 @@ def test_append_gives_the_mask_the_limit_of_the_model_update(
         controls["primary_beam_limit"] = control_limit
     input_params = {
         "is_first_cycle": True,
+        "imager": "continuum_single_field",
         "auto_mask_params": {},
         "cycle_control_params": controls,
     }
@@ -1014,6 +1017,7 @@ def test_append_preparation_normalizes_by_the_gridder_of_its_parameters(
             image,
             {
                 "image_params": {"n_taylor_terms": 2, "reference_frequency": 1e9},
+                "imager": "continuum_single_field",
                 "gridder": "direct_fourier_transform",
                 "input_checked": True,
             },
@@ -1046,6 +1050,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         img_xds,
         image_params,
         {"weighting": "natural"},
+        imager="continuum_single_field",
         processing_set_data_group_name="base",
         single_precision_image=False,
         fft_backend="scipy",
@@ -1057,6 +1062,7 @@ def test_kept_mfs_normalizations_stay_in_the_correlation_basis(polarization, sto
         img_xds,
         {
             "image_params": image_params,
+            "imager": "continuum_single_field",
             "image_data_variables_keep": keep,
             "single_precision_image": False,
             "fft_backend": "scipy",
@@ -2194,6 +2200,7 @@ def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
     continuum_node.continuum_finalize_node(
         {"image": image, "residual_converged": True},
         {
+            "imager": "continuum_single_field",
             "prepared_continuum_image": True,
             "static_xds": xr.Dataset(),
             "model_xds": _model_dataset(0.75),
@@ -2224,6 +2231,7 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
         fake_restore,
     )
     params = {
+        "imager": "continuum_single_field",
         "prepared_continuum_image": True,
         "static_xds": xr.Dataset(),
         "model_xds": _model_dataset(0.75),
@@ -2894,7 +2902,10 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
     monkeypatch.setattr(taylor_planes, "check_continuum_taylor_layout", check)
     with pytest.raises(LayoutChecked):
         continuum_node._prepare_continuum_image(
-            image, {}, initialize_static_products=True, input_checked=input_checked
+            image,
+            {"imager": "continuum_single_field"},
+            initialize_static_products=True,
+            input_checked=input_checked,
         )
 
 

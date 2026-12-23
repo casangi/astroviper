@@ -594,7 +594,7 @@ def _continuum_imager_name(input_params):
     input_params : dict
         Node parameters; ``input_params["imager"]`` is the registry name of
         the imager that the application resolved (default
-        ``"continuum_single_field"``, MFS).
+        ``"continuum_mvc_single_field"``, MVC).
 
     Returns
     -------
@@ -611,7 +611,7 @@ def _continuum_imager_name(input_params):
         check_imager,
     )
 
-    name = input_params.get("imager", "continuum_single_field")
+    name = input_params.get("imager", "continuum_mvc_single_field")
     check_imager(name, imaging_kind="continuum")
     return name
 
@@ -959,7 +959,7 @@ def residual_update_continuum_single_field(
     data_selection,
     image_store,
     input_data_store,
-    imager="continuum_single_field",
+    imager="continuum_mvc_single_field",
     model_xds=None,
     processing_set_data_group_name="corrected",
     instrument_polarization_basis="linear",
@@ -1033,8 +1033,8 @@ def residual_update_continuum_single_field(
     imager : str
         Registry name of the continuum imager (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stages: ``"continuum_single_field"`` (MFS, the
-        default) or ``"continuum_mvc_single_field"`` (MVC). The application
+        whose methods run the stages: ``"continuum_mvc_single_field"`` (MVC, the
+        default) or ``"continuum_single_field"`` (MFS). The application
         resolves it once from its ``continuum_mode``.
     model_xds : xarray.Dataset, optional
         Accumulated image-domain Taylor model used for MVC prediction.
@@ -1075,7 +1075,7 @@ def residual_update_continuum_single_field(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
@@ -1086,7 +1086,7 @@ def residual_update_continuum_single_field(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -1792,7 +1792,7 @@ def grid_imaging_weight_density_continuum_node(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
@@ -1802,7 +1802,7 @@ def grid_imaging_weight_density_continuum_node(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.
@@ -2090,7 +2090,7 @@ def degrid_imaging_weights_continuum_node(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
@@ -2100,7 +2100,7 @@ def degrid_imaging_weights_continuum_node(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.

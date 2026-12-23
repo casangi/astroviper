@@ -4,8 +4,8 @@ import numpy as np
 
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check.common import (
-    configured_imager,
     imaging_weighting_scope,
+    makes_channel_images,
     require_boolean,
     require_mapping,
 )
@@ -184,12 +184,14 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Imager and gridder ---
     # The imager declares whether it forms channel images or grids all channels
-    # together.
+    # together (MVC or MFS).
     from astroviper.processing_functions.imaging.config_check.gridding import (
         check_gridder,
     )
 
-    imager_class = configured_imager(config, mode=mode)
+    is_mvc = mode.imaging_kind == "continuum" and makes_channel_images(
+        config, mode=mode
+    )
     check_gridder(config.get("gridder", "anti_alias"))
 
     # --- Cube weighting scope ---
@@ -280,11 +282,7 @@ def check_residual_update(config, *, mode, require_complete=False):
             raise ValueError(
                 "Single-field imaging requires exactly one image time plane."
             )
-        if (
-            mode.imaging_kind == "continuum"
-            and imager_class.images_channels
-            and time_coords.size != 1
-        ):
+        if is_mvc and time_coords.size != 1:
             raise ValueError("Single-field MVC requires exactly one image time plane.")
 
     # ========================================================================
@@ -350,7 +348,7 @@ def check_residual_update(config, *, mode, require_complete=False):
         correlations = correlations_for_stokes(
             image_params["polarization_coords"], config["instrument_polarization_basis"]
         )
-        if mode.imaging_kind == "continuum" and imager_class.images_channels:
+        if is_mvc:
             from astroviper.processing_functions.imaging.utils.imaging_polarization import (
                 is_four_correlation_basis,
             )
@@ -420,7 +418,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     ):
         raise ValueError("weighting_scope must be 'local' or 'global'.")
     # Absolute Briggs uses per-channel density; continuum Briggs may use global.
-    scope = imaging_weighting_scope(weights, mode=mode)
+    scope = imaging_weighting_scope(weights)
     if weighting == "briggs_abs" and scope == "global":
         raise ValueError("briggs_abs requires weighting_scope='local'.")
 
@@ -541,10 +539,7 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
     # --- Channel assignment ---
     # Use the production nearest-channel rule, preserving averaging/shifted axes.
     image = config.get("image_params", {})
-    if (
-        "frequency_coords" in image
-        and configured_imager(config, mode=mode).images_channels
-    ):
+    if "frequency_coords" in image and makes_channel_images(config, mode=mode):
         from astroviper.processing_functions.imaging.config_check.common import (
             selected_frequency_mask,
         )

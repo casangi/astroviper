@@ -496,6 +496,7 @@ RUNS = {
     "R2": partial(
         _continuum,
         weighting=BRIGGS,
+        continuum_mode="mfs",
         deconvolver="mtmfs",
         auto_mask_params=MASK,
         restore=True,
@@ -517,13 +518,15 @@ RUNS = {
     ),
     "I2": partial(_cube, gridder=DFT, deconvolver="hogbom_many_threads"),
     "I3": partial(_cube, gridder=DFT, deconvolver="asp"),
-    "I4": partial(_continuum, gridder=DFT, deconvolver="mtmfs"),
+    "I4": partial(_continuum, continuum_mode="mfs", gridder=DFT, deconvolver="mtmfs"),
     "I5": partial(_simulator, sky_model_image_predict={"predict": "dft"}),
     "I6": partial(_simulator, **GRIDDED_PREDICTION),
 }
 ZERO_RUNS = {
     "cube": partial(_cube, gridder=DFT),
-    "continuum": partial(_continuum, gridder=DFT, deconvolver="mtmfs"),
+    "continuum": partial(
+        _continuum, continuum_mode="mfs", gridder=DFT, deconvolver="mtmfs"
+    ),
     "point_spread_function": _psf,
     "delphi": _delphi,
     "feather": _feather,

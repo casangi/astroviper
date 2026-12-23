@@ -37,9 +37,11 @@ def check_continuum_primary_beam(image_params):
     """
     # --- Beam prescription ---
     # An unsupported explicit model must not survive until beam evaluation.
-    model = image_params.get("primary_beam_model", "auto")
-    if model not in ("auto", "airy", "casa_airy"):
-        raise ValueError("primary_beam_model must be 'auto', 'airy', or 'casa_airy'.")
+    model = image_params.get("primary_beam_model", "airy")
+    if model not in ("airy", "casa_airy"):
+        raise ValueError(
+            f"primary_beam_model must be 'airy' or 'casa_airy', not {model!r}."
+        )
 
     # --- Explicit aperture lists ---
     # Empty/mismatched lists can otherwise truncate a zip or leave a zero beam.

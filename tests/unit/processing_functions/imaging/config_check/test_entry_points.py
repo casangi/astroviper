@@ -234,6 +234,7 @@ def test_append_passes_checked_flag_to_model_update_node(monkeypatch, checked):
     )
     params = {
         "input_checked": checked,
+        "imager": "continuum_single_field",
         "image_params": {"n_taylor_terms": 1, "reference_frequency": 1e9},
         "deconvolver": "hogbom",
         "cycle_control_params": {},

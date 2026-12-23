@@ -376,8 +376,12 @@ def test_fits_rows_are_filled_before_the_report(
     assert report_without_times(later) == made
 
 
+@pytest.mark.parametrize(
+    ("continuum_mode", "imager"),
+    [("mvc", "continuum_mvc_single_field"), ("mfs", "continuum_single_field")],
+)
 def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
-    processing_set, tmp_path, monkeypatch
+    processing_set, tmp_path, monkeypatch, continuum_mode, imager
 ):
     """The restored Taylor stacks equal those without a target; the beam
     variables are kept although the caller's list (left unchanged) has
@@ -386,7 +390,9 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     it, is the PSF beam of Stokes I, which the restore applies to Stokes Q
     too."""
 
-    reference = _image_continuum(processing_set, tmp_path / "none.img.zarr")
+    reference = _image_continuum(
+        processing_set, tmp_path / "none.img.zarr", continuum_mode=continuum_mode
+    )
     psf_beam = reference.BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION.values
     np.testing.assert_array_equal(
         reference.BEAM_FIT_PARAMS_SKY_RESTORED.values,
@@ -401,7 +407,7 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     received = []
     record_imager_method(
         monkeypatch,
-        "continuum_single_field",
+        imager,
         "imaging_conclude",
         lambda *args, **kwargs: received.append(kwargs["restoring_beam"]),
     )
@@ -409,6 +415,7 @@ def test_a_continuum_target_equal_to_the_psf_beam_restores_bit_for_bit(
     image = _image_continuum(
         processing_set,
         tmp_path / "target.img.zarr",
+        continuum_mode=continuum_mode,
         image_data_variables_keep=keep,
         restoring_beam=target,
     )

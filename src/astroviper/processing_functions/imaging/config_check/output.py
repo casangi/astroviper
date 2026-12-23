@@ -3,7 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions.imaging.config_check.common import (
-    configured_imager,
+    makes_channel_images,
     require_mapping,
 )
 
@@ -79,11 +79,7 @@ def check_kept_variables(
         # MFS retains Taylor grids. MVC discards channel grids after forming
         # its Taylor images; the cube writer has no UV-grid output schema.
         grids = requested & {"visibility", "uv_sampling", "aperture"}
-        if (
-            distributed
-            and grids
-            and configured_imager(config, mode=mode).images_channels
-        ):
+        if distributed and grids and makes_channel_images(config, mode=mode):
             raise ValueError(
                 f"UV-grid outputs {sorted(grids)} are not supported by this imaging workflow."
             )

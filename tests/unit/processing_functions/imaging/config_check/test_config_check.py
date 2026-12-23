@@ -183,11 +183,20 @@ def test_natural_weighting_resolves_to_local_without_mutating_config(scope):
     check_residual_update(
         {"imaging_weights_params": params}, mode=CONTINUUM_SINGLE_FIELD
     )
-    assert (
-        imaging_weighting_scope(MappingProxyType(params), mode=CONTINUUM_SINGLE_FIELD)
-        == "local"
-    )
+    assert imaging_weighting_scope(MappingProxyType(params)) == "local"
     assert params == original
+
+
+@pytest.mark.parametrize("weighting", ["uniform", "briggs", "briggs_abs"])
+def test_weights_are_local_unless_a_scope_is_given(weighting):
+    from astroviper.processing_functions.imaging.config_check.common import (
+        imaging_weighting_scope,
+    )
+
+    assert imaging_weighting_scope({"weighting": weighting}) == "local"
+    for scope in ("local", "global"):
+        params = {"weighting": weighting, "weighting_scope": scope}
+        assert imaging_weighting_scope(params) == scope
 
 
 @pytest.mark.parametrize("scope", [None, "GLOBAL", "invalid", False, 0])

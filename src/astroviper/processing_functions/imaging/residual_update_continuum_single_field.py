@@ -9,7 +9,7 @@ def residual_update_continuum_single_field(
     img_xds,
     image_params,
     imaging_weights_params,
-    imager="continuum_single_field",
+    imager="continuum_mvc_single_field",
     primary_beam_xds=None,
     processing_set_data_group_name="corrected",
     deconvolver="hogbom",
@@ -58,8 +58,8 @@ def residual_update_continuum_single_field(
     imager : str
         Registry name of the continuum imager (a key of
         :data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)
-        whose methods run the stages: ``"continuum_single_field"`` (MFS, the
-        default) or ``"continuum_mvc_single_field"`` (MVC). The application
+        whose methods run the stages: ``"continuum_mvc_single_field"`` (MVC, the
+        default) or ``"continuum_single_field"`` (MFS). The application
         resolves it once from its ``continuum_mode``.
     primary_beam_xds : xarray.Dataset, optional
         Cached primary beam for this MVC partition.
@@ -97,7 +97,7 @@ def residual_update_continuum_single_field(
         ``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.
         ``spectral_reference``
         sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``
-        selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and
+        selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and
         ``list_blockage_diameters`` are arrays in metres,
         ``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and
         ``primary_beam_ipower`` is the exponent applied to the voltage pattern
@@ -108,7 +108,7 @@ def residual_update_continuum_single_field(
         Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,
         ``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an
         explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.
-        ``weighting_scope`` is ``"local"`` for a density per
+        ``weighting_scope`` is ``"local"`` (default) for a density per
         frequency channel or ``"global"`` for one density across all selected
         channels in distributed continuum imaging. Natural weighting is
         independent of this scope.

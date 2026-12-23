@@ -9,6 +9,7 @@ from astroviper.processing_functions.imaging.config_check import (
 )
 from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
+    makes_channel_images,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
     check_imager,
@@ -60,7 +61,11 @@ def test_a_mode_is_supported_when_an_imager_of_it_is_registered(monkeypatch):
     "config, mode, name",
     [
         ({}, CUBE_SINGLE_FIELD, "cube_single_field"),
-        ({}, CONTINUUM_SINGLE_FIELD, "continuum_single_field"),
+        (
+            {"continuum_mode": "mfs"},
+            CONTINUUM_SINGLE_FIELD,
+            "continuum_single_field",
+        ),
         (
             {"continuum_mode": "mvc"},
             CONTINUUM_SINGLE_FIELD,
@@ -75,6 +80,14 @@ def test_a_mode_is_supported_when_an_imager_of_it_is_registered(monkeypatch):
 )
 def test_the_imager_of_a_configuration(config, mode, name):
     assert configured_imager(config, mode=mode) is IMAGERS[name]
+
+
+def test_a_configuration_without_an_imager_gets_no_check_of_a_mode():
+    """The functions that MFS and MVC share are called without either."""
+    assert configured_imager({}, mode=CONTINUUM_SINGLE_FIELD) is None
+    assert not makes_channel_images({}, mode=CONTINUUM_SINGLE_FIELD)
+    assert makes_channel_images({"continuum_mode": "mvc"}, mode=CONTINUUM_SINGLE_FIELD)
+    assert makes_channel_images({}, mode=CUBE_SINGLE_FIELD)
 
 
 def test_a_continuum_mode_of_no_imager_is_refused():

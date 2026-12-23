@@ -40,7 +40,7 @@ _CONTINUUM_IMAGE_PARAMS_DOC = (
     "``n_taylor_terms`` (CASA ``nterms``), and ``reference_frequency`` in Hz.\n"
     "``spectral_reference``\n"
     'sets the spectral frame (default ``"lsrk"``). ``primary_beam_model``\n'
-    "selects ``auto``, ``airy`` or ``casa_airy``; ``list_dish_diameters`` and\n"
+    "selects ``airy`` (default) or ``casa_airy``; ``list_dish_diameters`` and\n"
     "``list_blockage_diameters`` are arrays in metres,\n"
     "``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz, and\n"
     "``primary_beam_ipower`` is the exponent applied to the voltage pattern\n"
@@ -60,8 +60,8 @@ _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
 )
 
 _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC = (
-    'Primary-beam configuration. ``primary_beam_model`` accepts ``"auto"``\n'
-    '(default), ``"airy"`` (physical annular aperture), or ``"casa_airy"``.\n'
+    'Primary-beam configuration. ``primary_beam_model`` is ``"airy"`` (default),\n'
+    'the obscured Airy disk, or ``"casa_airy"``, the beam of ``tclean``.\n'
     "``list_dish_diameters`` and ``list_blockage_diameters`` contain metres;\n"
     "``primary_beam_max_radius_1ghz`` is a radius in radians at 1 GHz; and\n"
     "``primary_beam_ipower`` is the voltage-pattern exponent (default 2, the\n"
@@ -125,6 +125,7 @@ _CONTINUUM_DECONVOLVER_DOC = (
 
 _CONTINUUM_MODE_DOC = (
     "Top-level workflow selection; do not place it inside ``image_params``.\n"
+    'The default is ``"mvc"``.\n'
     '``"mfs"`` grids Taylor-weighted\n'
     "visibilities directly. Its ``SKY_MODEL`` Taylor coefficients describe\n"
     "the apparent sky, ``A_nu * I_nu``; consequently ``tt1 / tt0`` contains\n"
@@ -658,7 +659,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         'Weighting configuration: ``weighting`` is ``"natural"``, ``"uniform"``,\n'
         '``"briggs"`` or ``"briggs_abs"``. Both Briggs variants require an\n'
         "explicit finite real ``robust`` in ``[-2, 2]``; no default is inferred.\n"
-        '``weighting_scope`` is ``"local"`` for a density per\n'
+        '``weighting_scope`` is ``"local"`` (default) for a density per\n'
         'frequency channel or ``"global"`` for one density across all selected\n'
         "channels in distributed continuum imaging. Natural weighting is\n"
         "independent of this scope."
@@ -667,8 +668,8 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "imager": (
         "Registry name of the continuum imager (a key of\n"
         ":data:`~astroviper.processing_functions.imaging.imager_registry.IMAGERS`)\n"
-        'whose methods run the stages: ``"continuum_single_field"`` (MFS, the\n'
-        'default) or ``"continuum_mvc_single_field"`` (MVC). The application\n'
+        'whose methods run the stages: ``"continuum_mvc_single_field"`` (MVC, the\n'
+        'default) or ``"continuum_single_field"`` (MFS). The application\n'
         "resolves it once from its ``continuum_mode``."
     ),
     "imaging_cycle.imager": (

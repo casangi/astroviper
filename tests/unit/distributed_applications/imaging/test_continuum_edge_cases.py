@@ -77,6 +77,28 @@ def test_public_api_rejects_invalid_mtmfs_taylor_orders(params, error, message):
         )
 
 
+def test_the_default_mode_is_mvc_in_every_layer():
+    from importlib import import_module
+    from inspect import signature
+
+    application = signature(image_continuum_single_field).parameters
+    assert application["continuum_mode"].default == "mvc"
+    for layer, module in (
+        ("node_tasks.imaging", "image_continuum_single_field"),
+        (
+            "processing_functions.imaging",
+            "residual_update_continuum_single_field",
+        ),
+    ):
+        function = import_module(
+            f"astroviper.{layer}.{module}"
+        ).residual_update_continuum_single_field
+        assert (
+            signature(function).parameters["imager"].default
+            == "continuum_mvc_single_field"
+        )
+
+
 def test_public_api_rejects_msv2_before_creating_output(monkeypatch, tmp_path):
     """Continuum users get a conversion hint without an empty image store."""
     monkeypatch.setattr(
