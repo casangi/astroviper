@@ -163,6 +163,19 @@ def test_mvc_rejects_misaligned_channel_coordinates(index):
         )
 
 
+@pytest.mark.parametrize("approximation", ["local_beam_moments", "channel_psf"])
+def test_mvc_taylor_images_have_the_axis_order_of_an_image(approximation):
+    """``l`` and ``m`` last: the functions that follow work on lines of pixels."""
+    residual, psf, _ = convert_mvc_cubes_to_taylor_normal_equations(
+        *_mvc_inputs(),
+        n_taylor_terms=2,
+        reference_frequency=100.0,
+        mvc_model_update_approximation=approximation,
+    )
+    assert residual.dims == ("time", "taylor_term", "polarization", "l", "m")
+    assert psf.dims == ("time", "psf_taylor_order", "polarization", "l", "m")
+
+
 def test_mvc_later_residual_update_reuses_effective_beam_without_psf():
     inputs = _mvc_inputs()
     expected, _, beam = convert_mvc_cubes_to_taylor_normal_equations(

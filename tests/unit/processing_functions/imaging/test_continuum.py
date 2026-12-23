@@ -1590,8 +1590,8 @@ def test_mvc_prediction_applies_channel_over_effective_primary_beam():
         dims=("time", "polarization", "l", "m"),
         coords={"time": [0], "polarization": ["I"], "l": [0.0], "m": [0.0]},
     )
-    actual = apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
-    np.testing.assert_allclose(actual.squeeze(), [5.0, 30.0])
+    apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
+    np.testing.assert_allclose(model.squeeze(), [5.0, 30.0])
 
 
 def test_mvc_primary_beam_taylor_fit_survives_chunk_reduction():
@@ -1799,8 +1799,8 @@ def test_mvc_prediction_masks_zero_effective_beam_without_warning():
     )
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)
-        actual = apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
-    np.testing.assert_array_equal(actual, 0.0)
+        apply_mvc_primary_beam_convention(model, channel_pb, effective_pb)
+    np.testing.assert_array_equal(model, 0.0)
 
 
 @pytest.mark.parametrize(
@@ -1846,11 +1846,8 @@ def test_mvc_residual_uses_casa_cancelled_primary_beam_moments(channel_pb):
         mvc_model_update_approximation="channel_psf",
         **options,
     )
-    prediction = apply_mvc_primary_beam_convention(
-        two_pixel_cube(0.0, model_change[0] + model_change[1] * x),
-        channel_beam,
-        effective_beam,
-    )
+    prediction = two_pixel_cube(0.0, model_change[0] + model_change[1] * x)
+    apply_mvc_primary_beam_convention(prediction, channel_beam, effective_beam)
     residual, _, _ = finalize_mvc_taylor_normal_equations(
         make_mvc_taylor_normal_equation_contributions(
             -prediction,
@@ -1973,11 +1970,11 @@ def _mvc_image_point_sources(
     for _ in range(20):
         apparent = sky.copy()
         if effective_beam is not None:
-            apparent -= apply_mvc_primary_beam_convention(
-                cube(np.einsum("ct,tij->cij", basis, model)),
-                cube(channel_beam),
-                effective_beam,
-            ).values[0, :, 0]
+            prediction = cube(np.einsum("ct,tij->cij", basis, model))
+            apply_mvc_primary_beam_convention(
+                prediction, cube(channel_beam), effective_beam
+            )
+            apparent -= prediction.values[0, :, 0]
         padded = np.zeros((8, 2 * size, 2 * size))
         padded[:, :size, :size] = apparent
         residual_cube = np.fft.irfft2(np.fft.rfft2(padded) * psf_ft)[:, :size, :size]

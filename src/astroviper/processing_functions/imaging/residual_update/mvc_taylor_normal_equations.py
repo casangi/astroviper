@@ -4,6 +4,50 @@ import numpy as np
 import xarray as xr
 
 
+def _positive_weights(normalization):
+    """The weight of each channel in float64, 0 where it is not a positive number."""
+    weight = normalization.values.astype(np.float64)
+    return np.where(np.isfinite(weight) & (weight > 0.0), weight, 0.0)
+
+
+def _taylor_moments(channel_plane, weight, x_frequency, n_orders):
+    """``sum(weight * x_frequency**order * plane)`` over the channels.
+
+    The channels are added one at a time, so that the function holds one channel
+    besides the sums and not the weighted cube of each order.
+
+    Parameters
+    ----------
+    channel_plane : callable
+        ``channel_plane(channel)`` gives the plane ``(time, polarization, l, m)``
+        of a channel.
+    weight : numpy.ndarray
+        Weight of each channel, ``(time, frequency, polarization)``.
+    x_frequency : numpy.ndarray
+        ``(frequency - reference) / reference`` of each channel.
+    n_orders : int
+        Number of orders, from 0.
+
+    Returns
+    -------
+    numpy.ndarray
+        The sums in float64, ``(time, order, polarization, l, m)``. A product
+        that is NaN is not added.
+    """
+    factors = [weight * x_frequency[:, None] ** order for order in range(n_orders)]
+    sums = None
+    for channel in range(x_frequency.size):
+        plane = channel_plane(channel)
+        if sums is None:
+            sums = np.zeros((plane.shape[0], n_orders, *plane.shape[1:]))
+            term = np.empty(plane.shape)
+        for order, factor in enumerate(factors):
+            np.multiply(factor[:, channel, :, None, None], plane, out=term)
+            np.copyto(term, 0.0, where=np.isnan(term))
+            sums[:, order] += term
+    return sums
+
+
 def make_mvc_taylor_normal_equation_contributions(
     residual_cube,
     psf_cube,
@@ -183,14 +227,10 @@ def make_mvc_taylor_normal_equation_contributions(
     if frequency.size == 0:
         raise ValueError("An MVC map contribution requires at least one channel.")
 
-    x_frequency = xr.DataArray(
-        (frequency - reference_frequency) / reference_frequency,
-        dims=("frequency",),
-        coords={"frequency": residual_cube.frequency},
-    )
+    x_frequency = (frequency - reference_frequency) / reference_frequency
 
-    # Accumulate weights in float64 for numerical stability, then return image
-    # products at the precision requested by the input cube.
+    # The sums are in float64 for numerical stability; the append node returns
+    # images at the precision of the cubes.
     output_dtype = (
         np.float32
         if all(
@@ -199,56 +239,81 @@ def make_mvc_taylor_normal_equation_contributions(
         )
         else np.float64
     )
+    n_psf_taylor_terms = 2 * n_taylor_terms - 1
+    local_beam_moments = mvc_model_update_approximation == "local_beam_moments"
+    residual = residual_cube.values
+    primary_beam = primary_beam_cube.values
+    plane_coords = {
+        name: coordinate
+        for name, coordinate in residual_cube.coords.items()
+        if "frequency" not in coordinate.dims
+    }
+    weight_coords = {
+        name: coordinate
+        for name, coordinate in plane_coords.items()
+        if set(coordinate.dims) <= {"time", "polarization"}
+    }
 
-    def _clean_weights(normalization):
-        return xr.where(
-            np.isfinite(normalization) & (normalization > 0.0),
-            normalization.astype(np.float64),
-            0.0,
-        )
+    def finite_beam(channel):
+        beam = primary_beam[:, channel]
+        return np.where(np.isfinite(beam), beam, beam.dtype.type(0))
 
-    residual_weight = _clean_weights(residual_normalization)
-    residual_weight_sum = residual_weight.sum(dim="frequency")
+    def valid_beam(channel):
+        # NaN and infinity are not above the limit.
+        beam = primary_beam[:, channel]
+        return np.isfinite(beam) & (beam > primary_beam_limit)
 
-    valid_channel_pb = np.isfinite(primary_beam_cube) & (
-        primary_beam_cube > primary_beam_limit
-    )
-    # CASA clips each channel PB before forming the effective PB and the
-    # residual/PSF Taylor numerators. Keep every channel weight in the scalar
-    # denominator, including weights from clipped channels.
-    finite_primary_beam = xr.where(valid_channel_pb, primary_beam_cube, 0.0)
+    def clipped_beam(channel):
+        # CASA clips each channel PB before forming the effective PB and the
+        # residual/PSF Taylor numerators. Keep every channel weight in the scalar
+        # denominator, including weights from clipped channels.
+        beam = primary_beam[:, channel]
+        return np.where(valid_beam(channel), beam, beam.dtype.type(0))
 
-    if mvc_model_update_approximation == "local_beam_moments":
-        # Form the exact-gradient numerator u from A_nu R_nu.
-        channel_primary_beam = xr.where(
-            np.isfinite(primary_beam_cube), primary_beam_cube, 0.0
-        )
-        residual_for_taylor_sum = channel_primary_beam * residual_cube
-    else:
+    def residual_plane(channel):
+        plane = residual[:, channel]
+        if local_beam_moments:
+            # The exact-gradient numerator u from A_nu R_nu.
+            return finite_beam(channel) * plane
         # Approximate A_nu / A as one while retaining the channel-dependent PSF.
-        residual_for_taylor_sum = xr.where(
-            valid_channel_pb,
-            residual_cube,
-            0.0,
+        return np.where(valid_beam(channel), plane, plane.dtype.type(0))
+
+    def psf_plane(channel):
+        plane = psf_cube.values[:, channel]
+        plane = np.where(np.isfinite(plane), plane, plane.dtype.type(0))
+        if local_beam_moments:
+            return plane
+        return clipped_beam(channel).astype(np.float64) * plane
+
+    def moments(channel_plane, weight, dimension, n_orders):
+        return xr.DataArray(
+            _taylor_moments(channel_plane, weight, x_frequency, n_orders),
+            dims=("time", dimension, "polarization", "l", "m"),
+            coords={**plane_coords, dimension: np.arange(n_orders, dtype=np.int64)},
         )
 
-    residual_terms = []
-    for order in range(n_taylor_terms):
-        numerator = (
-            residual_weight * x_frequency**order * residual_for_taylor_sum
-        ).sum(dim="frequency")
-        residual_terms.append(numerator)
+    def weight_moments(weight):
+        return xr.DataArray(
+            np.stack(
+                [
+                    (weight * x_frequency[:, None] ** order).sum(axis=1)
+                    for order in range(n_psf_taylor_terms)
+                ],
+                axis=1,
+            ),
+            dims=("time", "psf_taylor_order", "polarization"),
+            coords={
+                **weight_coords,
+                "psf_taylor_order": np.arange(n_psf_taylor_terms, dtype=np.int64),
+            },
+        )
 
-    residual_numerator = xr.concat(
-        residual_terms,
-        dim=xr.IndexVariable("taylor_term", np.arange(n_taylor_terms, dtype=np.int64)),
-    ).transpose("time", "taylor_term", "polarization", "l", "m")
-    residual_numerator.attrs = {
-        "description": (
-            "Additive local-beam-moment MVC Taylor residual numerators."
-            if mvc_model_update_approximation == "local_beam_moments"
-            else "Additive channel-PSF MVC Taylor residual numerators."
-        ),
+    def weight_sum(weight):
+        return xr.DataArray(
+            weight.sum(axis=1), dims=("time", "polarization"), coords=weight_coords
+        )
+
+    common_attrs = {
         "continuum_mode": "mvc",
         "reference_frequency": reference_frequency,
         "n_taylor_terms": n_taylor_terms,
@@ -256,122 +321,68 @@ def make_mvc_taylor_normal_equation_contributions(
         "primary_beam_convention": "casa_mvc_common_beam",
         "mvc_model_update_approximation": mvc_model_update_approximation,
     }
+    approximation = "local-beam-moment" if local_beam_moments else "channel-PSF"
 
+    residual_weight = _positive_weights(residual_normalization)
+    residual_numerator = moments(
+        residual_plane, residual_weight, "taylor_term", n_taylor_terms
+    )
+    residual_numerator.attrs = {
+        "description": f"Additive {approximation} MVC Taylor residual numerators.",
+        **common_attrs,
+    }
     contributions = xr.Dataset(
         {
             "MVC_RESIDUAL_TAYLOR_NUMERATOR": residual_numerator,
-            "MVC_RESIDUAL_WEIGHT_SUM": residual_weight_sum,
+            "MVC_RESIDUAL_WEIGHT_SUM": weight_sum(residual_weight),
         },
-        attrs={
-            "continuum_mode": "mvc",
-            "n_taylor_terms": n_taylor_terms,
-            "reference_frequency": reference_frequency,
-            "primary_beam_limit": primary_beam_limit,
-            "primary_beam_convention": "casa_mvc_common_beam",
-            "mvc_model_update_approximation": mvc_model_update_approximation,
-            "mvc_output_dtype": np.dtype(output_dtype).name,
-        },
+        attrs={**common_attrs, "mvc_output_dtype": np.dtype(output_dtype).name},
     )
 
-    n_psf_taylor_terms = 2 * n_taylor_terms - 1
-    if (
-        mvc_model_update_approximation == "local_beam_moments"
-        and include_local_beam_static
-    ):
-        psf_taylor_order = xr.IndexVariable(
-            "psf_taylor_order", np.arange(n_psf_taylor_terms, dtype=np.int64)
+    if local_beam_moments and include_local_beam_static:
+        contributions["MVC_RESIDUAL_BEAM_SQUARED_TAYLOR_SUM"] = moments(
+            lambda channel: finite_beam(channel) ** 2,
+            residual_weight,
+            "psf_taylor_order",
+            n_psf_taylor_terms,
         )
-        contributions["MVC_RESIDUAL_BEAM_SQUARED_TAYLOR_SUM"] = xr.concat(
-            [
-                (residual_weight * x_frequency**order * channel_primary_beam**2).sum(
-                    dim="frequency"
-                )
-                for order in range(n_psf_taylor_terms)
-            ],
-            dim=psf_taylor_order,
-        ).transpose("time", "psf_taylor_order", "polarization", "l", "m")
-        contributions["MVC_RESIDUAL_WEIGHT_TAYLOR_SUM"] = xr.concat(
-            [
-                (residual_weight * x_frequency**order).sum(dim="frequency")
-                for order in range(n_psf_taylor_terms)
-            ],
-            dim=psf_taylor_order,
-        ).transpose("time", "psf_taylor_order", "polarization")
-        contributions["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"] = (
-            (valid_channel_pb & (residual_weight > 0.0))
-            .sum(dim="frequency")
-            .transpose("time", "polarization", "l", "m")
+        contributions["MVC_RESIDUAL_WEIGHT_TAYLOR_SUM"] = weight_moments(
+            residual_weight
+        )
+        channel_count = np.zeros(residual[:, 0].shape, dtype=np.int64)
+        for channel in range(frequency.size):
+            channel_count += valid_beam(channel) & (
+                residual_weight[:, channel, :, None, None] > 0.0
+            )
+        contributions["MVC_RESIDUAL_BEAM_CHANNEL_COUNT"] = xr.DataArray(
+            channel_count, dims=("time", "polarization", "l", "m"), coords=plane_coords
         )
 
     if psf_cube is not None:
-        psf_weight = _clean_weights(psf_normalization)
-        psf_weight_sum = psf_weight.sum(dim="frequency")
-
-        finite_psf = xr.where(np.isfinite(psf_cube), psf_cube, 0.0)
-        if mvc_model_update_approximation == "local_beam_moments":
-            psf_terms = [
-                (psf_weight * x_frequency**order * finite_psf).sum(dim="frequency")
-                for order in range(n_psf_taylor_terms)
-            ]
-        else:
-            psf_terms = [
-                (
-                    psf_weight * x_frequency**order * finite_primary_beam * finite_psf
-                ).sum(dim="frequency")
-                for order in range(n_psf_taylor_terms)
-            ]
-        psf_numerator = xr.concat(
-            psf_terms,
-            dim=xr.IndexVariable(
-                "psf_taylor_order",
-                np.arange(n_psf_taylor_terms, dtype=np.int64),
-            ),
-        ).transpose("time", "psf_taylor_order", "polarization", "l", "m")
+        psf_weight = _positive_weights(psf_normalization)
+        psf_numerator = moments(
+            psf_plane, psf_weight, "psf_taylor_order", n_psf_taylor_terms
+        )
         psf_numerator.attrs = {
             "description": (
                 "Additive beam-free local-beam-moment MVC Taylor PSF numerators."
-                if mvc_model_update_approximation == "local_beam_moments"
+                if local_beam_moments
                 else "Additive channel-PSF MVC Taylor PSF numerators."
             ),
-            "continuum_mode": "mvc",
-            "reference_frequency": reference_frequency,
-            "n_taylor_terms": n_taylor_terms,
             "n_psf_taylor_terms": n_psf_taylor_terms,
-            "primary_beam_limit": primary_beam_limit,
-            "primary_beam_convention": "casa_mvc_common_beam",
-            "mvc_model_update_approximation": mvc_model_update_approximation,
+            **common_attrs,
         }
         contributions["MVC_PSF_TAYLOR_NUMERATOR"] = psf_numerator
-        contributions["MVC_PSF_WEIGHT_SUM"] = psf_weight_sum
-        contributions["MVC_PRIMARY_BEAM_WEIGHTED_SUM"] = (
-            (finite_primary_beam * psf_weight)
-            .sum(dim="frequency")
-            .transpose("time", "polarization", "l", "m")
+        contributions["MVC_PSF_WEIGHT_SUM"] = weight_sum(psf_weight)
+        contributions["MVC_PRIMARY_BEAM_WEIGHTED_SUM"] = moments(
+            clipped_beam, psf_weight, "taylor_term", 1
+        ).isel(taylor_term=0, drop=True)
+        contributions["MVC_PRIMARY_BEAM_TAYLOR_NUMERATOR"] = moments(
+            finite_beam, psf_weight, "taylor_term", n_taylor_terms
         )
-        contributions["MVC_PRIMARY_BEAM_TAYLOR_NUMERATOR"] = xr.concat(
-            [
-                (
-                    psf_weight
-                    * x_frequency**order
-                    * xr.where(np.isfinite(primary_beam_cube), primary_beam_cube, 0.0)
-                ).sum(dim="frequency")
-                for order in range(n_taylor_terms)
-            ],
-            dim=xr.IndexVariable(
-                "taylor_term",
-                np.arange(n_taylor_terms, dtype=np.int64),
-            ),
-        ).transpose("time", "taylor_term", "polarization", "l", "m")
-        contributions["MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS"] = xr.concat(
-            [
-                (psf_weight * x_frequency**order).sum(dim="frequency")
-                for order in range(n_psf_taylor_terms)
-            ],
-            dim=xr.IndexVariable(
-                "psf_taylor_order",
-                np.arange(n_psf_taylor_terms, dtype=np.int64),
-            ),
-        ).transpose("time", "psf_taylor_order", "polarization")
+        contributions["MVC_PRIMARY_BEAM_FIT_WEIGHT_MOMENTS"] = weight_moments(
+            psf_weight
+        )
 
     return contributions
 
@@ -424,9 +435,11 @@ def finalize_mvc_taylor_normal_equations(
     Returns
     -------
     residual_taylor : xarray.DataArray
-        Normalized MVC Taylor residual planes.
+        Normalized MVC Taylor residual planes,
+        ``(time, taylor_term, polarization, l, m)``.
     psf_taylor : xarray.DataArray or None
-        Normalized Taylor PSF/Hessian planes when PSF contributions are present.
+        Normalized Taylor PSF/Hessian planes when PSF contributions are present,
+        ``(time, psf_taylor_order, polarization, l, m)``.
     effective_primary_beam : xarray.DataArray
         Imaging-weighted common primary beam.
     """
@@ -501,14 +514,12 @@ def finalize_mvc_taylor_normal_equations(
             .transpose("time", "polarization", "psf_taylor_order")
             .values[..., hankel]
         )
-        residual_taylor = xr.where(
-            valid_effective_pb,
-            effective_primary_beam
-            * contributions["MVC_RESIDUAL_TAYLOR_NUMERATOR"].copy(
+        residual_taylor = (
+            contributions["MVC_RESIDUAL_TAYLOR_NUMERATOR"].copy(
                 data=np.einsum("tpij,tplmj->tiplm", spectral_moments, coefficients)
-            ),
-            0.0,
-        )
+            )
+            * effective_primary_beam
+        ).where(valid_effective_pb, 0.0)
         psf_taylor = None
         if "MVC_PSF_TAYLOR_NUMERATOR" in contributions:
             psf_taylor = (
@@ -518,21 +529,17 @@ def finalize_mvc_taylor_normal_equations(
     else:
         # CASA's R'_nu = Abar * R_nu / A_nu correction cancels the A_nu and
         # Abar factors introduced by its subsequent cube-to-Taylor residual sum.
-        residual_taylor = xr.where(
-            valid_effective_pb,
-            contributions["MVC_RESIDUAL_TAYLOR_NUMERATOR"] / residual_sum,
-            0.0,
-        )
+        residual_taylor = (
+            contributions["MVC_RESIDUAL_TAYLOR_NUMERATOR"] / residual_sum
+        ).where(valid_effective_pb, 0.0)
 
         psf_taylor = None
         if "MVC_PSF_TAYLOR_NUMERATOR" in contributions:
             psf_sum = contributions["MVC_PSF_WEIGHT_SUM"]
-            psf_taylor = xr.where(
-                valid_effective_pb,
+            psf_taylor = (
                 contributions["MVC_PSF_TAYLOR_NUMERATOR"]
-                / (psf_sum * effective_primary_beam),
-                0.0,
-            )
+                / (psf_sum * effective_primary_beam)
+            ).where(valid_effective_pb, 0.0)
 
     output_dtype = np.dtype(contributions.attrs.get("mvc_output_dtype", "float64"))
     residual_taylor = residual_taylor.astype(output_dtype, copy=False)

@@ -22,16 +22,11 @@ def apply_mvc_primary_beam_convention(
     ----------
     model_cube : xarray.DataArray
         Frequency-resolved MVC sky model in the common effective-beam
-        convention.
+        convention. Changed in place to the channel-primary-beam convention.
     primary_beam_cube : xarray.DataArray
         Channel-dependent primary-beam power pattern ``A_nu``.
     effective_primary_beam : xarray.DataArray
         Imaging-weighted common primary beam ``Abar``.
-
-    Returns
-    -------
-    xarray.DataArray
-        Model cube transformed to the channel-primary-beam convention.
     """
 
     required_cube_dims = ("time", "frequency", "polarization", "l", "m")
@@ -93,20 +88,45 @@ def apply_mvc_primary_beam_convention(
                 "are not aligned."
             )
 
-    effective_pb_data = np.asarray(effective_primary_beam.data)[:, None, ...]
-    valid_effective_pb = np.isfinite(effective_pb_data) & (effective_pb_data > 0.0)
-    numerator = np.asarray(model_cube.data) * np.asarray(primary_beam_cube.data)
-    corrected = np.zeros_like(numerator)
-    np.divide(
-        numerator,
-        effective_pb_data,
-        out=corrected,
-        where=valid_effective_pb,
-    )
-    result = model_cube.copy(data=corrected)
-    result.attrs = model_cube.attrs.copy()
-    result.attrs["primary_beam_convention"] = "channel_pb_over_effective_pb"
-    return result
+    effective_pb = effective_primary_beam.values
+    valid_effective_pb = np.isfinite(effective_pb) & (effective_pb > 0.0)
+    for channel in range(model_cube.sizes["frequency"]):
+        plane = model_cube.values[:, channel]
+        plane *= primary_beam_cube.values[:, channel]
+        np.divide(plane, effective_pb, out=plane, where=valid_effective_pb)
+        plane[~valid_effective_pb] = 0.0
+    model_cube.attrs["primary_beam_convention"] = "channel_pb_over_effective_pb"
+
+
+def _taylor_model_cube(model_taylor, x_frequency):
+    """The model of each channel, ``sum(model_t * x_frequency**t)``, in float64.
+
+    The channels are evaluated one at a time into the cube, so that the products
+    of all terms and channels are never held together.
+
+    Parameters
+    ----------
+    model_taylor : xarray.DataArray
+        Taylor terms of the model.
+    x_frequency : numpy.ndarray
+        ``(frequency - reference) / reference`` of each channel.
+
+    Returns
+    -------
+    numpy.ndarray
+        The model, ``(time, frequency, polarization, l, m)``.
+    """
+    terms = model_taylor.transpose(
+        "time", "taylor_term", "polarization", "l", "m"
+    ).values
+    powers = x_frequency[:, None] ** np.arange(terms.shape[1])
+    cube = np.zeros((terms.shape[0], x_frequency.size, *terms.shape[2:]))
+    product = np.empty_like(cube[:, 0])
+    for channel, channel_powers in enumerate(powers):
+        for order, power in enumerate(channel_powers):
+            np.multiply(terms[:, order], power, out=product)
+            cube[:, channel] += product
+    return cube
 
 
 @shares_param_docs
@@ -308,29 +328,16 @@ def prepare_model_uv_mvc_single_field(
 
     x = (frequency_values - reference_frequency) / reference_frequency
 
-    basis = xr.DataArray(
-        x[:, None] ** np.arange(n_taylor_terms)[None, :],
-        dims=("frequency", "taylor_term"),
+    model_cube = xr.DataArray(
+        _taylor_model_cube(model_taylor, x),
+        dims=("time", "frequency", "polarization", "l", "m"),
         coords={
             "frequency": frequency_values,
-            "taylor_term": model_taylor.coords["taylor_term"],
+            **{
+                name: model_taylor.coords[name]
+                for name in ("time", "polarization", "l", "m")
+            },
         },
-    )
-
-    # Result:
-    # (time, frequency, polarization, l, m)
-    # Reconstruct the frequency-dependent image cube from the
-    # image-domain Taylor model.
-    model_cube = (model_taylor * basis).sum(dim="taylor_term")
-
-    # Xarray appends the new frequency dimension after the existing
-    # model dimensions. Restore the canonical image-cube ordering.
-    model_cube = model_cube.transpose(
-        "time",
-        "frequency",
-        "polarization",
-        "l",
-        "m",
     )
 
     pb_name = primary_beam_xds.attrs.get(
@@ -376,7 +383,7 @@ def prepare_model_uv_mvc_single_field(
         drop=True,
     ).transpose("time", "polarization", "l", "m")
 
-    model_cube = apply_mvc_primary_beam_convention(
+    apply_mvc_primary_beam_convention(
         model_cube,
         primary_beam,
         effective_primary_beam,
@@ -398,23 +405,7 @@ def prepare_model_uv_mvc_single_field(
 
     mvc_xds = mvc_xds.assign_coords(frequency=frequency_values)
 
-    mvc_xds["SKY_MODEL_MVC"] = xr.DataArray(
-        model_cube.data,
-        dims=(
-            "time",
-            "frequency",
-            "polarization",
-            "l",
-            "m",
-        ),
-        coords={
-            "time": model_cube.coords["time"],
-            "frequency": frequency_values,
-            "polarization": model_cube.coords["polarization"],
-            "l": model_cube.coords["l"],
-            "m": model_cube.coords["m"],
-        },
-    )
+    mvc_xds["SKY_MODEL_MVC"] = model_cube
 
     modify_data_groups_xds(
         mvc_xds,
