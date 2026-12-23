@@ -58,7 +58,7 @@ def max_aliasing_error(kernel_transform, params, support, x):
     kernel_transform : callable
         Fourier transform of the kernel, called as
         ``kernel_transform(positions, support, p1, p2)``, such as
-        :func:`exponential_semicircle_transform`.
+        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_exponential_semicircle.exponential_semicircle_transform`.
     params : sequence of float
         The two shape parameters ``(p1, p2)`` of the kernel, such as
         ``(beta, mu)``.

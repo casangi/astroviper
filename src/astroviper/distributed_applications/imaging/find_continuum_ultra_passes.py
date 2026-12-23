@@ -369,7 +369,7 @@ def run_first_round_pass(
     window_xds : xarray.Dataset
         The spectral window, opened lazily.
     layout : FindContinuumUltraLayout
-        Layout of the window (:func:`plan_find_continuum_ultra_layout`).
+        Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`).
     settings : FindContinuumSettings
         Settings of the window; its ``moment_channel_weights`` are read.
     first_round_store : str
@@ -530,7 +530,7 @@ def run_spectrum_pass(
     window_xds : xarray.Dataset
         The spectral window, opened lazily.
     layout : FindContinuumUltraLayout
-        Layout of the window (:func:`plan_find_continuum_ultra_layout`).
+        Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`).
     first_round_store : str
         Path of the window's complete first-round store, whose primary-beam
         masks the tasks read.
@@ -661,7 +661,7 @@ def run_selection_moments_pass(
     window_xds : xarray.Dataset
         The spectral window, opened lazily.
     layout : FindContinuumUltraLayout
-        Layout of the window (:func:`plan_find_continuum_ultra_layout`).
+        Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`).
     settings : FindContinuumSettings
         Settings of the window; its ``moment_channel_weights`` are read.
     first_round_store : str

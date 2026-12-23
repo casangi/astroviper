@@ -40,7 +40,7 @@ chunked (a partial read of an on-disk chunk decodes the whole chunk).
    the parallel axis is derived from the per-chunk estimate
    ``accumulators(map cells) + memory_budget_gb + decode transient`` for
    streamed moments (or the slab + median copies otherwise) and the
-   available threads / memory (:func:`calculate_data_chunking`). With
+   available threads / memory (:func:`~astroviper.utils.data_partitioning.calculate_data_chunking`). With
    streaming, memory almost never constrains the chunk count, which frees
    the choice for I/O efficiency (next point).
 3. **Align parallel chunks with on-disk chunks.** A task whose slice covers

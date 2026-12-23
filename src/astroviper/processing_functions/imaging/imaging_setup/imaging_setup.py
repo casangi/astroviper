@@ -146,7 +146,7 @@ def convert_primary_beam_to_reference_frequency(
         power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the
         support radius in radians at 1 GHz, which scales inversely with frequency.
         The driver resolves these from the telescope metadata
-        (:func:`resolve_continuum_primary_beam`).
+        (:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`).
     reference_frequency : float
         Taylor reference frequency in Hz: the reference beam is evaluated
         there, and the fit expands in

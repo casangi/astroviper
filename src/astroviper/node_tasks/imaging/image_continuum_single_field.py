@@ -2430,7 +2430,7 @@ def _prepare_continuum_image(
         ``restoring_beam`` that does not contain the fitted PSF beam
         (:func:`~astroviper.processing_functions.image_analysis.common_beam.correcting_beam`),
         or any ``restoring_beam`` when the fit failed, raises
-        :class:`ValueError` right after the fit.
+        ``ValueError`` right after the fit.
 
     initialize_static_products : bool
         If true, construct and cache the global PSF, restoring-beam fit, and

@@ -302,7 +302,7 @@ def make_empty_visibility_xds(
     xr.Dataset
         Main dataset with all required coordinates and attributes; the data
         variables (``VISIBILITY``, ``UVW``, ``WEIGHT``, ``FLAG``) are created on
-        disk by :func:`create_empty_measurement_set_v4_on_disk`.
+        disk by :func:`~astroviper.utils.io.measurement_set_v4.create_empty_measurement_set_v4_on_disk`.
     """
     from importlib import metadata
 

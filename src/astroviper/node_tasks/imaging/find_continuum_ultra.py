@@ -372,7 +372,7 @@ def find_continuum_spectrum_task(
     first_round_store : str
         Path of the first-round store whose primary-beam masks are read.
     regions_store : str
-        Path of the pass's regions store (:func:`write_region_masks`) with
+        Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with
         ``MEAN_REGION`` and, with ``scaled_mad``, ``SCALED_MAD_REGION``.
     use_spectrum_mask : bool
         Take the mean only where the stored spectrum mask holds.
@@ -573,7 +573,7 @@ def find_continuum_selection_moments_task(
         float64 moment-0 weight (km/s) of every channel of the window, the
         weight of cube channel ``c`` at ``c - start``.
     regions_store : str or None
-        Path of the pass's regions store (:func:`write_region_masks`) with
+        Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with
         ``NOISE_REGION`` (needed with ``noise``).
     noise : bool
         Make the median and median absolute deviation of every selected

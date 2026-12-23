@@ -282,7 +282,7 @@ def make_continuum_primary_beam_single_field(
         power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the
         support radius in radians at 1 GHz, which scales inversely with frequency.
         The driver resolves these from the telescope metadata
-        (:func:`resolve_continuum_primary_beam`).
+        (:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`).
     image_data_group_in_name : str, optional
         Image data group whose existing entries are carried into the output
         group. Default ``"residual"``.

@@ -13,7 +13,7 @@ from astroviper.utils.param_docs import shares_param_docs
 def continuum_clean_support(img_xds, image_data_group_in_name, control_params):
     """The pixels of Taylor term zero that may be cleaned, or ``None``.
 
-    One support for the stop test (:func:`build_continuum_residual_imaging_dict`)
+    One support for the stop test (:func:`~astroviper.processing_functions.imaging.model_update.continuum_residual_statistics.build_continuum_residual_imaging_dict`)
     and every model update, so that a plane is never kept going
     for a peak its model update may not clean. It is the clean mask of the
     data group (values above 0.5) or, without one, the pixels where the

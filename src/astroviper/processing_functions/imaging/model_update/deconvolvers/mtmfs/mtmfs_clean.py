@@ -57,7 +57,7 @@ def model_update_native_mtmfs(
         Variable of the largest PSF sidelobe.
     image_data_group_in_name : str
         Residual data group whose ``mask`` or ``primary_beam`` role gives the
-        clean support (:func:`continuum_clean_support`); without either, the
+        clean support (:func:`~astroviper.processing_functions.imaging.model_update.continuum_clean_mask.continuum_clean_support`); without either, the
         support is every non-NaN pixel of Taylor term zero.
     image_data_group_out_name : str
         Data group set to ``{"sky": "SKY_MODEL"}``.

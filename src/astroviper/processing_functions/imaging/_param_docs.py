@@ -56,7 +56,7 @@ _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
     'power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the\n'
     "support radius in radians at 1 GHz, which scales inversely with frequency.\n"
     "The driver resolves these from the telescope metadata\n"
-    "(:func:`resolve_continuum_primary_beam`)."
+    "(:func:`~astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam.resolve_continuum_primary_beam`)."
 )
 
 _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC = (
@@ -441,11 +441,11 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
         "whole map if not given."
     ),
     "find_continuum_spectrum_task.regions_store": (
-        "Path of the pass's regions store (:func:`write_region_masks`) with\n"
+        "Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with\n"
         "``MEAN_REGION`` and, with ``scaled_mad``, ``SCALED_MAD_REGION``."
     ),
     "find_continuum_selection_moments_task.regions_store": (
-        "Path of the pass's regions store (:func:`write_region_masks`) with\n"
+        "Path of the pass's regions store (:func:`~astroviper.node_tasks.imaging.find_continuum_ultra.write_region_masks`) with\n"
         "``NOISE_REGION`` (needed with ``noise``)."
     ),
     # The passes.
@@ -455,7 +455,7 @@ _FIND_CONTINUUM_ULTRA_PARAM_DOCS = {
         for name, description in {
             "window_xds": "The spectral window, opened lazily.",
             "layout": (
-                "Layout of the window (:func:`plan_find_continuum_ultra_layout`)."
+                "Layout of the window (:func:`~astroviper.distributed_applications.imaging.find_continuum_ultra_passes.plan_find_continuum_ultra_layout`)."
             ),
             "pass_directory": (
                 "New directory of the pass's stores, removed when the pass ends or\n"
@@ -597,7 +597,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC
     ),
     "make_auto_mask.auto_mask_params": (
-        "Keys of :data:`AUTO_MASK_DEFAULTS`; those left out take these defaults."
+        "Keys of :data:`~astroviper.processing_functions.image_analysis.make_auto_mask.AUTO_MASK_DEFAULTS`; those left out take these defaults."
     ),
     "make_auto_mask_continuum.auto_mask_params": "The automatic mask parameters.",
     "make_auto_mask.image_data_group_in_name": _AUTO_MASK_DATA_GROUP_IN_DOC,
@@ -610,7 +610,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     ),
     "model_update_native_mtmfs.image_data_group_in_name": (
         "Residual data group whose ``mask`` or ``primary_beam`` role gives the\n"
-        "clean support (:func:`continuum_clean_support`); without either, the\n"
+        "clean support (:func:`~astroviper.processing_functions.imaging.model_update.continuum_clean_mask.continuum_clean_support`); without either, the\n"
         "support is every non-NaN pixel of Taylor term zero."
     ),
     "make_primary_beam_single_field.img_xds": _PRIMARY_BEAM_IMAGE_DATASET_DOC,

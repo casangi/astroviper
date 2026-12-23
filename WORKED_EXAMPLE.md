@@ -1,8 +1,7 @@
-## How-To Example: Imaging Deep-Dive
+# Worked example: one cube image through the layers
 
-This is the subsystem to know best — use it as the worked example of how the
-four layers fit together. The cube single-field imager is implemented across all
-three code layers, each named `image_cube_single_field`. A typical user-facing
+The cube single-field imager shows how the four layers fit together. Each of
+the three upper layers has a function `image_cube_single_field`. A typical user-facing
 call (see the tutorial notebook
 `docs/distributed_applications_tutorials/imaging/single_field_cube.ipynb` for a
 runnable end-to-end version):
@@ -46,7 +45,7 @@ return_dict = image_cube_single_field(
 
 The rest of this section walks down the layers behind that call:
 
-### 12.1 Driver — `distributed_applications/imaging/image_cube_single_field.py`
+### 1 Driver — `distributed_applications/imaging/image_cube_single_field.py`
 The user-facing function. It checks the configuration, plans the run in
 memory, checks the input against the plan, and only then creates the output,
 so a configuration or an input that a check refuses leaves no image behind.
@@ -106,14 +105,16 @@ so a configuration or an input that a check refuses leaves no image behind.
    (`distributed_applications.reports.report.make_report`).
 
 
-### 12.2 Node task — `node_tasks/imaging/image_cube_single_field.py`
+### 2 Node task — `node_tasks/imaging/image_cube_single_field.py`
 The node task has a **fully explicit, NumPy-documented, standalone-callable
 signature** (`image_cube_single_field(image_params, imaging_weights_params, ...,
 task_coords, data_selection, image_store, input_data_store, ..., graph_mode=True)`);
-it checks its configuration (`check_config`) unless `input_checked`.
-1. Build the empty per-chunk `img_xds` (correlation pol labels derived from
-   `instrument_polarization_basis`).
-2. Get data: use `input_data` if the loading layer pre-loaded it, else
+it checks its workflow and I/O settings (`check_driver_workflow`) unless
+`input_checked`; the processing function that it calls checks the rest.
+1. Make the empty `img_xds` of the chunk in the correlations
+   (`make_task_image` of `node_tasks/imaging/task_input.py`).
+2. Get the data (`load_task_visibilities`, same module): `input_data` if
+   GraphVIPER loaded it, else
    `astroviper.node_tasks.load_data.load_processing_set(io_engine, ...)` (eager)
    for this chunk's `data_selection`: the chunk engine or XRADIO's loader
    reads a processing set, and `load_processing_set_msv2` reads the task's
@@ -136,12 +137,12 @@ it checks its configuration (`check_config`) unless `input_checked`.
    chunk is written without any copy. `image_sharding` (a `{dimension: size}`
    dict, any dimension) selects the sharded writer.
 
-### 12.3 Science — `processing_functions/imaging/image_cube_single_field.py`
-Paths in 12.3 and 12.4 are relative to `processing_functions/imaging/`; those
+### 3 Science — `processing_functions/imaging/image_cube_single_field.py`
+Paths in 3 and 4 are relative to `processing_functions/imaging/`; those
 that start with another subdomain (`image_analysis/`, `simulation/`) are
 relative to `processing_functions/`.
 
-#### 12.3.1 Entry
+#### 3.1 Entry
 `image_cube_single_field` checks its configuration (`check_config`, unless
 `input_checked`) and calls `imaging_cycle("cube_single_field", ...,
 input_checked=True)` (`imaging_cycle.py`), which runs the CLEAN loop of
@@ -154,7 +155,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 `imaging_cycle` reaches every stage through a method of it,
 `IMAGERS[imager].<method>`.
 
-#### 12.3.2 The call path, stage by stage
+#### 3.2 The call path, stage by stage
 
 | Stage | When | Imager method | Stage function |
 | --- | --- | --- | --- |
@@ -216,7 +217,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   restored variables to `image_data_variables_keep`
   (`_kept_image_variables`) so they are created and written.
 
-#### 12.3.3 Where the behaviour lives
+#### 3.3 Where the behaviour lives
 - **`imaging_cycle.py`** — the loop: cycle control, the per-cycle limits,
   the masks and checks between the residual update and the stop test, and
   the timing and `imaging_dict` bookkeeping. It calls the imager only as
@@ -243,15 +244,13 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   of each stage. Those of the setup, the model update and the restore, and
   the cube imager's `residual_update`, are public and callable alone
   (they check their configuration unless `input_checked`) and share their
-  parameter descriptions (`@shares_param_docs`, 12.6; those of
+  parameter descriptions (`@shares_param_docs`, 6; those of
   `residual_update` are at `ImagerCube`). The operations of
   `residual_update/` that it calls know nothing of the imaging mode.
-- **Free helpers in the imager modules** — `imager_cube_single_field.py`
-  holds only its class. `imager_continuum_base.py` holds the continuum
-  functions that MFS and MVC share and their base class `ImagerContinuum`,
-  which implements the methods the two share;
-  `imager_continuum_single_field.py` and `imager_continuum_mvc_single_field.py`
-  hold, beside their classes, the functions of MFS only and of MVC only.
+- **Functions of one mode only** — the imager modules hold only the classes. A
+  step that only MFS or only MVC has is a function in the package of its stage,
+  for example `residual_update/mvc_taylor_normal_equations.py` and
+  `imaging_conclude/restore_primary_beam_corrected.py`.
 - **Gridders and deconvolvers** — interface classes looked up by the user's
   string where their methods are called: `GRIDDERS[gridder]`
   (`gridders/gridder_registry.py`; the interface `Gridder` in
@@ -275,7 +274,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   `plot_convergence_history`, `matches` and `ends_with_stop_test`; import
   those from their modules.
 
-### 12.4 Key processing functions & gridders
+### 4 Key processing functions & gridders
 > Naming convention: single-field imaging functions put the `single_field`
 > qualifier **at the end** (`make_point_spread_function_single_field`,
 > `make_primary_beam_single_field`, `make_undeconvolved_image_single_field`,
@@ -316,9 +315,10 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
   - Gridders: `gridders/gridder_registry.py` (`GRIDDERS`: `"anti_alias"`,
     `"direct_fourier_transform"`). `make_point_spread_function_single_field`,
     `make_undeconvolved_image_single_field` and
-    `make_visibility_model_single_field` pass each measurement set's
-    frequency map (`utils/frequency_mapping.py::get_frequency_map`) to the
-    gridding and degridding functions above.
+    `make_visibility_model_single_field` pass the image plane of each time,
+    channel and correlation of a measurement set (`utils/plane_mapping.py`,
+    `utils/frequency_mapping.py::get_frequency_map`) to the gridding and
+    degridding functions above.
   - FFT + normalization: `normalization/fourier_transform.py` and
     `normalization/normalize_image.py` (`ifft_norm_img_xds`, `fft_norm_img_xds`:
     the anti-alias gridder's `uv_to_image` and `image_to_uv`).
@@ -346,7 +346,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
     residual (FFT convolution, clean beam built from the residual group's
     `beam_fit_params_point_spread_function`).
 
-### 12.5 Imaging I/O conventions — `utils/io/image_store.py`
+### 5 Imaging I/O conventions — `utils/io/image_store.py`
 - `imaging_data_variables_and_dims_double_precision` /
   `..._single_precision` map each logical role → `{"dims", "dtype", "name"}`.
   This is the single source of truth for image variable names, dims, and dtypes.
@@ -360,11 +360,12 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 
 #### Precision model (`single_precision_image`)
 The distributed application `single_precision_image` (default `True`) controls **image-domain**
-precision only; visibilities are `complex128`:
+precision only:
 
 | Stage | `single_precision_image=True` | `=False` |
 | --- | --- | --- |
-| Observed/model/residual **visibilities** | `complex128` | `complex128` |
+| Observed **visibilities** and weights | as stored | as stored |
+| Model and residual **visibilities** | `complex128` | `complex128` |
 | Gridded UV / UV-sampling grid | `complex64` | `complex128` |
 | Grid **normalization** accumulator | `float64` (always) | `float64` |
 | Sky / PSF / model **images** | `float32` | `float64` |
@@ -391,7 +392,7 @@ PSF of twice the image size. On-disk Zarr
 dtypes follow via `create_empty_data_variables_on_disk(double_precision=not
 single_precision_image)`.
 
-### 12.6 Layer interfaces & parameter-doc codegen
+### 6 Layer interfaces & parameter-doc codegen
 Every imaging layer (distributed applications, node task, processing functions) exposes a
 **fully explicit, NumPy-documented, standalone-callable** signature — none of
 them take an opaque `input_params` dict. Two pieces of infrastructure keep that
@@ -404,7 +405,7 @@ clean:
   automatically via `graphviper.graph_tools.map.make_graph_node_task`, which
   returns a thin `<name>_wrap(input_params)` adapter that expands the dict into
   the function's declared keyword arguments, **forwarding only the keys it
-  declares** (extra keys the distributed_applications/graphviper add are dropped). Legacy node
+  declares** (extra keys the distributed_applications/graphviper add are dropped). Node
   tasks that take a single `input_params` dict are passed through unchanged. So
   the distributed application passes the explicit `node_tasks.imaging.image_cube_single_field`
   straight to `map` — **no astroviper-side wrapper** — and the node task stays a

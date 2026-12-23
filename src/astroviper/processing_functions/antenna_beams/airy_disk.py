@@ -113,7 +113,7 @@ def casa_airy_disk_response(
     (scaled to the observing frequency) and truncates to the nearest lower sample;
     :data:`CASA_AIRY_TWIDDLE` reproduces its truncated constants.  Directions
     beyond ``max_rad_1GHz / (frequency / 1 GHz)`` are **not** zeroed here (see
-    :func:`sample_jones`).
+    :func:`~astroviper.processing_functions.antenna_beams.jones_beams.sample_jones`).
 
     Parameters
     ----------

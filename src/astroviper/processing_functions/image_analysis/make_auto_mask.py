@@ -349,7 +349,7 @@ def make_auto_mask(
         residual update. The mask is written to it as the ``mask`` of the
         output group.
     auto_mask_params : dict
-        Keys of :data:`AUTO_MASK_DEFAULTS`; those left out take these defaults.
+        Keys of :data:`~astroviper.processing_functions.image_analysis.make_auto_mask.AUTO_MASK_DEFAULTS`; those left out take these defaults.
     primary_beam_limit : float, optional
         Fraction of the peak primary beam: the pixels below it and where the
         primary beam is 0 stay outside the statistics and the mask.

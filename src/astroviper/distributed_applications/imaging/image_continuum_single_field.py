@@ -2076,7 +2076,7 @@ def calculate_number_of_chunks_for_continuum_imaging(
     """Determine the number of frequency chunks for continuum imaging.
 
     Computes the memory required per single-frequency chunk and delegates to
-    :func:`calculate_data_chunking` to find a chunk count that satisfies both
+    :func:`~astroviper.utils.data_partitioning.calculate_data_chunking` to find a chunk count that satisfies both
     memory and parallelism constraints. If ``n_frequency_chunks`` is already
     provided it is returned unchanged.
 
@@ -2091,7 +2091,7 @@ def calculate_number_of_chunks_for_continuum_imaging(
     n_frequency_chunks : int or None
         If not ``None``, this value is returned directly without any computation.
     thread_info : dict or None
-        Thread information as returned by :func:`get_thread_info`.
+        Thread information as returned by :func:`~astroviper.utils.data_partitioning.get_thread_info`.
         If ``None``, thread information is queried automatically.
     n_taylor_terms : int, optional
         Number of continuum Taylor terms held by every map task.

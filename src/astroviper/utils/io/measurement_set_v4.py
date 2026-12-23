@@ -33,7 +33,7 @@ def create_empty_measurement_set_v4_on_disk(
     ms_name : str
         Name of the MSv4 group inside the processing set.
     ms_xds : xr.Dataset
-        From :func:`make_empty_visibility_xds`.
+        From :func:`~astroviper.processing_functions.simulation.measurement_set_layout.make_empty_visibility_xds`.
     antenna_xds, field_and_source_xds : xr.Dataset
     parallel_coords : dict
         GraphVIPER parallel coordinates (keys ``time`` and/or ``frequency``).
