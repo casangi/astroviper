@@ -39,9 +39,9 @@ built.
 from __future__ import annotations
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.jones_beams import (
-    SPEED_OF_LIGHT,
     apply_mueller,
     sample_jones,
 )

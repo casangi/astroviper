@@ -4,37 +4,39 @@ from math import factorial
 
 import numpy as np
 import pytest
-import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
+from astroviper.processing_functions.antenna_beams.airy_disk import (
+    airy_disk_response,
+    casa_airy_disk_response,
+)
 from astroviper.processing_functions.antenna_beams.beam_models import (
     AIRY_DISK_MODELS,
     airy_disk_model,
+    beam_model_kind,
     beam_polynomial_coefficient_index,
+    dish_diameters_of_beam_models,
     list_aperture_polynomial_coefficient_models,
     list_beam_polynomial_coefficient_models,
     normalize_beam_model_dict,
-    normalize_beam_model_xds,
     read_aperture_polynomial_coefficients,
     read_beam_polynomial_coefficients,
 )
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     MAP_MUELLER_TO_JONES,
-    SPEED_OF_LIGHT,
-    airy_disk_response,
     apply_mueller,
-    beam_model_kind,
     bilinear_interpolate,
-    casa_airy_disk_response,
-    dish_diameters_of_beam_models,
     evaluate_beam_models,
     make_airy_jones_beam,
     make_mueller_matrix,
     make_polynomial_jones_beam,
     make_zernike_jones_beam,
     pack_beam_models,
-    polynomial_beam_response,
     resolve_beam_params,
     sample_jones,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    polynomial_beam_response,
     symmetric_beam_response,
 )
 from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
@@ -75,16 +77,15 @@ def test_airy_disk_models(name, dish, blockage, max_rad):
     assert AIRY_DISK_MODELS[name]["func"] == "airy"  # copies, not mutated
 
 
-def test_normalize_legacy_names():
-    model = normalize_beam_model_dict(
-        {"func": "airy", "dish_diam": 25.0, "blockage_diam": 2.0, "max_rad_1GHz": 0.01}
-    )
-    assert model == {
-        "func": "airy",
+def test_defaults_of_an_analytic_beam_model():
+    given = {"dish_diameter": 25.0, "max_rad_1GHz": 0.01}
+    assert normalize_beam_model_dict(given) == {
+        "func": "casa_airy",
         "dish_diameter": 25.0,
-        "blockage_diameter": 2.0,
+        "blockage_diameter": 0.0,
         "max_rad_1GHz": 0.01,
     }
+    assert given == {"dish_diameter": 25.0, "max_rad_1GHz": 0.01}
     with pytest.raises(ValueError):
         normalize_beam_model_dict({"func": "airy"})
     for func in ("casa_airy", "none"):
@@ -92,22 +93,6 @@ def test_normalize_legacy_names():
             normalize_beam_model_dict(
                 {"func": func, "dish_diameter": 25.0, "max_rad_1GHz": None}
             )
-    legacy = xr.Dataset(
-        {"J": (("pa", "chan", "pol", "l", "m"), np.zeros((1, 1, 2, 3, 3), complex))},
-        coords={
-            "pa": [0.0],
-            "chan": [1e9],
-            "pol": [5, 8],
-            "l": np.arange(3.0),
-            "m": np.arange(3.0),
-        },
-        attrs={"dish_diam": 25},
-    )
-    new = normalize_beam_model_xds(legacy)
-    assert set(new.dims) == {"parallactic_angle", "frequency", "polarization", "l", "m"}
-    assert list(new.polarization.values) == ["RR", "LL"]
-    assert "JONES" in new and new.attrs["dish_diameter"] == 25
-    assert beam_model_kind(new) == "jones_image"
 
 
 def test_read_shipped_coefficient_models():

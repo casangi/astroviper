@@ -21,10 +21,10 @@ warn about them and its report show them; it changes nothing.
 from __future__ import annotations
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 __all__ = ["uv_extremes", "uv_grid_coverage", "uv_grid_limit"]
 
-SPEED_OF_LIGHT = 299792458.0  # m / s, as the gridders take it
 
 # Elements (times x baselines x channels) of the blocks of uv_grid_coverage.
 _BLOCK_ELEMENTS = 2**18

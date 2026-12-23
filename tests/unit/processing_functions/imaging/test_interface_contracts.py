@@ -947,10 +947,8 @@ def _mvc_imaging_setup(stages):
         assert timing[2] == 0.25
         assert img_xds.BEAM.attrs["continuum_mode"] == "mvc"
 
-    keys = ("list_dish_diameters", "list_blockage_diameters")
-    image_params.update({key: _Token(key) for key in keys})
     overrides = {"img_xds": img_xds, "image_params": image_params}
-    return Case(check, overrides, {"image_params": keys})
+    return Case(check, overrides, {})
 
 
 def _mvc_residual_update(stages):

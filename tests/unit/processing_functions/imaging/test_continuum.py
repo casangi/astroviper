@@ -2227,20 +2227,13 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
 
     frequency = np.asarray([0.8e9, 1.0e9, 1.2e9])
     polarization = ["XX", "YY"]
-    channel_beam = np.asarray(
-        [
-            [[0.75], [0.8]],
-            [[1.0], [1.0]],
-            [[1.1], [1.3]],
-        ]
-    ).reshape(3, 2, 1, 1)
+    channel_beam = np.asarray([0.75, 1.0, 1.1]).reshape(3, 1, 1)
 
-    def evaluate_primary_beam(frequencies, polarizations, *args, **kwargs):
-        frequencies = np.asarray(frequencies)
+    def beam_image(image_params, l, m, frequencies, dtype):  # noqa: E741
         indices = [np.flatnonzero(frequency == value)[0] for value in frequencies]
-        return channel_beam[None, indices, ...]
+        return channel_beam[indices]
 
-    monkeypatch.setattr(continuum_beam, "evaluate_primary_beam", evaluate_primary_beam)
+    monkeypatch.setattr(continuum_beam, "continuum_primary_beam_image", beam_image)
     image = xr.Dataset(
         coords={
             "time": [0],
@@ -2270,7 +2263,7 @@ def test_mfs_primary_beam_taylor_inputs_reuse_channel_imaging_weights(monkeypatc
     expected_numerator = np.stack(
         [
             np.sum(
-                spectral_weights.values * channel_beam[..., 0, 0] * x[:, None] ** order,
+                spectral_weights.values * channel_beam[..., 0] * x[:, None] ** order,
                 axis=0,
             )
             for order in range(2)

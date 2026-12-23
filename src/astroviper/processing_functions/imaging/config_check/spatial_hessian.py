@@ -2,6 +2,7 @@
 
 import numpy as np
 import toolviper.utils.logger as logger
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions import fft
 from astroviper.utils.param_docs import shares_param_docs
@@ -321,7 +322,7 @@ def check_gaussian_spatial_hessian(
     # sigma_i**2 * exp(-2*pi**2*sigma_i**2*|u|**2). Keep its area factor:
     # independently normalizing each Fourier Gaussian would alter Taylor
     # coupling. Only a common area and weight scale may cancel here.
-    fwhm = (299792458.0 / frequencies) / baselines
+    fwhm = (SPEED_OF_LIGHT / frequencies) / baselines
     maximum_spatial_frequency = 1.0 / fwhm
     sigma = fwhm / np.sqrt(8 * np.log(2))
     areas = (sigma / sigma.max()) ** 2

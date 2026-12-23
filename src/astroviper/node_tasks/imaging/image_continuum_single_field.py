@@ -586,9 +586,6 @@ def _recompute_wideband_primary_beam(
         image_params,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
-        list_dish_diameters=image_params.get("list_dish_diameters"),
-        list_blockage_diameters=image_params.get("list_blockage_diameters"),
-        ipower=image_params.get("primary_beam_ipower", 2),
         float_dtype=(np.float32 if single_precision_image else np.float64),
     )
     return _extract_mvc_primary_beam_xds(

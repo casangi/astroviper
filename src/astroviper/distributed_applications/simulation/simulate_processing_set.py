@@ -447,8 +447,10 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
+    from astroviper.processing_functions.antenna_beams.beam_models import (
         dish_diameters_of_beam_models,
+    )
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
         resolve_beam_params,
     )
     from astroviper.processing_functions.imaging.config_check.common import (

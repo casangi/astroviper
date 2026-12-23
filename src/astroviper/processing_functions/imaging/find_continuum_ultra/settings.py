@@ -10,6 +10,7 @@ from, each computed as findContinuum computes it before its first round.
 
 import numpy as np
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.imaging.find_continuum_ultra.numerics import (
     line_fit,
@@ -21,7 +22,6 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
 from astroviper.utils.param_docs import shares_param_docs
 
 ARCSEC_PER_RAD = 206264.80624709636  # fC 7368
-SPEED_OF_LIGHT = 2.99792458e8  # m/s (fC 5314, 7369)
 # km/s, of the radio velocity whose channel widths weight moment 0, and of the
 # channel width in km/s (fC 1757).
 SPEED_OF_LIGHT_KM_S = 299792.458

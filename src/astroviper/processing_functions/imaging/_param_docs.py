@@ -48,18 +48,15 @@ _CONTINUUM_IMAGE_PARAMS_DOC = (
     "beam prescription."
 )
 
-_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
-    'Image geometry. Must contain ``"image_size"`` (``(nx, ny)``) and\n'
-    '``"cell_size"`` (l, m cell sizes in radians). The image centre is derived\n'
-    "internally as ``image_size // 2``; the supplied dictionary is not mutated."
-)
-
 _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC = (
-    _PRIMARY_BEAM_IMAGE_PARAMS_DOC
-    + '\n``primary_beam_model`` selects ``"airy"`` (the default for direct\n'
-    'calls) or ``"casa_airy"``; the continuum driver resolves ``"auto"`` from\n'
-    "telescope metadata first. ``primary_beam_max_radius_1ghz`` is the support\n"
-    "radius in radians at 1 GHz and scales inversely with frequency."
+    'The beam: ``primary_beam_model``, ``"airy"`` (default) or ``"casa_airy"``;\n'
+    "``list_dish_diameters`` and ``list_blockage_diameters`` in metres, of which\n"
+    "the first is used (defaults 10.7 and 0.75, the ALMA 12 m antennas);\n"
+    "``primary_beam_ipower``, the exponent of the voltage pattern (default 2, the\n"
+    'power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``, the\n'
+    "support radius in radians at 1 GHz, which scales inversely with frequency.\n"
+    "The driver resolves these from the telescope metadata\n"
+    "(:func:`resolve_continuum_primary_beam`)."
 )
 
 _CONTINUUM_PRIMARY_BEAM_RESOLUTION_PARAMS_DOC = (
@@ -86,15 +83,6 @@ _PRIMARY_BEAM_DATA_GROUP_IN_DOC = (
 _PRIMARY_BEAM_DATA_GROUP_OUT_DOC = (
     "Name of the data group under which ``PRIMARY_BEAM`` is registered.\n"
     'Default ``"residual"``.'
-)
-
-_PRIMARY_BEAM_DISH_DIAMETERS_DOC = (
-    "Antenna dish diameters in metres. Defaults to ``numpy.array([10.7])``,\n"
-    "the effective ALMA 12 m diameter used by the reference imaging tests."
-)
-
-_PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC = (
-    "Sub-reflector blockage diameters in metres. Defaults to\n``numpy.array([0.75])``."
 )
 
 _PRIMARY_BEAM_IPOWER_DOC = (
@@ -574,13 +562,6 @@ IMAGING_PARAM_DOCS = {
         "fit the globally reduced beam in the first append node, and keep the\n"
         "fitted diagnostic outside the iterative image and static cache."
     ),
-    "lookup_frequency_max": (
-        "Upper frequency in Hz used to build the physical Airy interpolation\n"
-        "table. Supply the maximum frequency of the complete task when evaluating\n"
-        "its channels separately, preserving the same beam samples as a batched\n"
-        "evaluation. None uses the maximum of freq_chan. The CASA Airy model\n"
-        "uses its own per-channel tables and does not need this bound."
-    ),
     "hessian_cache": (
         "Workflow-owned mutable cache for content-verified PSF/Hessian diagnostics.\n"
         "Reuse requires matching PSF contents, coordinates, precision, Taylor basis,\n"
@@ -609,7 +590,6 @@ Runtime checks on newly created data always remain active. For graph nodes
 using an input_params dictionary, its input_checked entry also carries this
 flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "image_params": _IMAGE_PARAMS_DOC,
-    "make_primary_beam_single_field.image_params": _PRIMARY_BEAM_IMAGE_PARAMS_DOC,
     "make_continuum_primary_beam_single_field.image_params": (
         _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC
     ),
@@ -649,20 +629,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
     "make_continuum_primary_beam_single_field.image_data_group_out_name": (
         _PRIMARY_BEAM_DATA_GROUP_OUT_DOC
     ),
-    "make_primary_beam_single_field.list_dish_diameters": (
-        _PRIMARY_BEAM_DISH_DIAMETERS_DOC
-    ),
-    "make_continuum_primary_beam_single_field.list_dish_diameters": (
-        _PRIMARY_BEAM_DISH_DIAMETERS_DOC
-    ),
-    "make_primary_beam_single_field.list_blockage_diameters": (
-        _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
-    ),
-    "make_continuum_primary_beam_single_field.list_blockage_diameters": (
-        _PRIMARY_BEAM_BLOCKAGE_DIAMETERS_DOC
-    ),
     "make_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
-    "make_continuum_primary_beam_single_field.ipower": _PRIMARY_BEAM_IPOWER_DOC,
     "make_primary_beam_single_field.float_dtype": _PRIMARY_BEAM_FLOAT_DTYPE_DOC,
     "make_continuum_primary_beam_single_field.float_dtype": (
         _PRIMARY_BEAM_FLOAT_DTYPE_DOC
@@ -815,7 +782,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         '``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square\n'
         "of the voltage pattern the simulator applies for the model, computed by\n"
         "the same function\n"
-        "(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);\n"
+        "(:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);\n"
         'an Airy disk (``func="airy"``) the imager interpolates from a radial\n'
         "table, within 1e-9 of it.\n"
         "The CASA variants, to compare with the ``.pb`` of ``tclean``, are such\n"
@@ -1457,13 +1424,7 @@ flag. Set it only for an unchanged configuration in the same imaging mode.""",
         "coefficients of 0.7 to 0.9."
     ),
     "convert_primary_beam_to_reference_frequency.image_params": (
-        "Image geometry and primary-beam prescription: ``image_size`` and\n"
-        "``cell_size`` (the beam is centred at ``image_size // 2``),\n"
-        '``primary_beam_model`` (``"airy"``, the default, or ``"casa_airy"``),\n'
-        "``list_dish_diameters`` and ``list_blockage_diameters`` in metres\n"
-        "(default ``[10.7]`` and ``[0.75]``), ``primary_beam_ipower`` (default\n"
-        '2) and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz``. The\n'
-        "dictionary is not modified."
+        _CONTINUUM_PRIMARY_BEAM_IMAGE_PARAMS_DOC
     ),
     "convert_primary_beam_to_reference_frequency.image_data_group_in_name": (
         "Image data group that gets the ``primary_beam_reference`` role.\n"

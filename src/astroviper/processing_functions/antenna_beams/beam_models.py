@@ -22,19 +22,19 @@ Three kinds of **antenna (voltage) beam models** are understood by the simulator
    frequency.  They are evaluated at the exact radius ``|lm|``, or, with an
    ``n_sample`` attr, at the radius of CASA's lookup table of ``n_sample``
    radii out to ``max_rad_1GHz``.
-
-The legacy SIRIUS coordinate names (``chan``, ``pol``, ``coef_indx``,
-``dish_diam``) are translated by :func:`normalize_beam_model_xds`.
 """
 
 from __future__ import annotations
 
 import importlib.resources
 import os
+from collections.abc import Sequence
 from datetime import date
 
 import numpy as np
 import xarray as xr
+
+from astroviper.utils.polarization_labels import POLARIZATION_CODE_TO_NAME
 
 DEG_TO_RAD = np.pi / 180.0
 
@@ -81,27 +81,6 @@ _MAX_RAD_1GHZ_BY_TELESCOPE = {
 # table at 1 GHz.
 EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ = 58.0 / 60.0 * DEG_TO_RAD
 
-_LEGACY_ATTR_NAMES = {
-    "dish_diam": "dish_diameter",
-    "blockage_diam": "blockage_diameter",
-}
-_LEGACY_COORD_NAMES = {
-    "chan": "frequency",
-    "pol": "polarization",
-    "coef_indx": "coefficient",
-    "pa": "parallactic_angle",
-}
-_POL_CODE_TO_NAME = {
-    5: "RR",
-    6: "RL",
-    7: "LR",
-    8: "LL",
-    9: "XX",
-    10: "XY",
-    11: "YX",
-    12: "YY",
-}
-
 
 def beam_model_directory(kind: str) -> str:
     """Directory of shipped model files.
@@ -144,10 +123,8 @@ def airy_disk_model(name: str, func: str | None = None) -> dict:
 
 
 def normalize_beam_model_dict(model: dict) -> dict:
-    """Return an analytic beam-model dict with the canonical key names."""
-    out = {}
-    for key, value in model.items():
-        out[_LEGACY_ATTR_NAMES.get(key, key)] = value
+    """Return a copy of an analytic beam model with its defaults filled in."""
+    out = dict(model)
     out.setdefault("func", "casa_airy")
     out.setdefault("blockage_diameter", 0.0)
     for required in ("dish_diameter", "max_rad_1GHz"):
@@ -155,34 +132,6 @@ def normalize_beam_model_dict(model: dict) -> dict:
             raise ValueError(f"Analytic beam model is missing '{required}': {model}")
     if out["func"] in ("casa_airy", "none") and out["max_rad_1GHz"] is None:
         raise ValueError(f"A {out['func']!r} beam model needs max_rad_1GHz: {model}")
-    return out
-
-
-def normalize_beam_model_xds(xds: xr.Dataset) -> xr.Dataset:
-    """Translate legacy SIRIUS coordinate/attribute names of a beam-model dataset.
-
-    ``chan -> frequency``, ``pol -> polarization`` (casacore codes -> MSv4 labels),
-    ``coef_indx -> coefficient``, ``pa -> parallactic_angle``, ``J -> JONES`` and
-    ``dish_diam -> dish_diameter``.  Datasets already using the new names are
-    returned unchanged (a shallow copy).
-    """
-    renames = {
-        k: v for k, v in _LEGACY_COORD_NAMES.items() if k in xds.dims or k in xds.coords
-    }
-    out = xds.rename(renames) if renames else xds.copy()
-    if "J" in out.data_vars:
-        out = out.rename({"J": "JONES"})
-    if "polarization" in out.coords and np.issubdtype(
-        out.polarization.dtype, np.integer
-    ):
-        out = out.assign_coords(
-            polarization=[_POL_CODE_TO_NAME[int(p)] for p in out.polarization.values]
-        )
-    attrs = dict(out.attrs)
-    for old, new in _LEGACY_ATTR_NAMES.items():
-        if old in attrs:
-            attrs[new] = attrs.pop(old)
-    out.attrs = attrs
     return out
 
 
@@ -261,7 +210,7 @@ def read_aperture_polynomial_coefficients(
         },
         coords={
             "frequency": frequency * frequency_unit_to_hertz,
-            "polarization": [_POL_CODE_TO_NAME[int(p)] for p in pol_codes],
+            "polarization": [POLARIZATION_CODE_TO_NAME[int(p)] for p in pol_codes],
             "coefficient": np.arange(n_coef),
         },
         attrs={
@@ -456,3 +405,37 @@ def beam_polynomial_coefficient_index(
         lower,
         upper,
     )
+
+
+def beam_model_kind(model) -> str:
+    """``"analytic"``, ``"aperture_polynomial_coefficients"``, ``"beam_polynomial_coefficients"`` or ``"jones_image"``."""
+    if isinstance(model, dict):
+        return "analytic"
+    if isinstance(model, xr.Dataset):
+        if "ZPC" in model.data_vars:
+            return "aperture_polynomial_coefficients"
+        if "BPC" in model.data_vars:
+            return "beam_polynomial_coefficients"
+        if "JONES" in model.data_vars:
+            return "jones_image"
+    raise TypeError(f"Unsupported beam model {type(model)}: {model!r}")
+
+
+def normalize_beam_model(model):
+    """The beam model with the defaults of an analytic one filled in (a new dict)."""
+    return normalize_beam_model_dict(model) if isinstance(model, dict) else model
+
+
+def dish_diameters_of_beam_models(beam_models: Sequence) -> np.ndarray:
+    """Dish diameter (m) of each model in a list."""
+    out = []
+    for model in beam_models:
+        model = normalize_beam_model(model)
+        out.append(
+            float(
+                model["dish_diameter"]
+                if isinstance(model, dict)
+                else model.attrs["dish_diameter"]
+            )
+        )
+    return np.array(out)

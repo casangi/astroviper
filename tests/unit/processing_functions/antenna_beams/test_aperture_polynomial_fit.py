@@ -3,12 +3,12 @@
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.aperture_polynomial_fit import (
     _basis_transform,
     fit_aperture_polynomial_coefficients,
 )
-from astroviper.processing_functions.antenna_beams.jones_beams import SPEED_OF_LIGHT
 from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
     zernike_basis,
 )

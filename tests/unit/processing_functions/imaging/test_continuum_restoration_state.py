@@ -36,10 +36,8 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
     values = np.random.default_rng(42).uniform(0.2, 5, (len(frequency), 2))
     partitions = ([0, 2, 4], [1, 3, 5, 6])
     images = []
-    lookup_frequency_max = np.empty_like(frequency)
     for indices in partitions:
         local_frequency = frequency[indices]
-        lookup_frequency_max[indices] = local_frequency.max()
         image = xr.Dataset(
             coords={
                 "time": [0, 1],
@@ -87,7 +85,6 @@ def test_reduced_mfs_fit_matches_partition_local_projection(dtype, beam_model, n
         n_taylor_terms=nterms,
         float_dtype=dtype,
         channel_imaging_weight_sums=global_weights,
-        channel_lookup_frequency_max=lookup_frequency_max,
     )
     names = ["MFS_PRIMARY_BEAM_TAYLOR_NUMERATOR", "MFS_PRIMARY_BEAM_FIT_MOMENTS"]
     expected = fit_mfs_primary_beam_taylor(global_image[names])

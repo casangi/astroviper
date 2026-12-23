@@ -5,8 +5,7 @@ from __future__ import annotations
 import os
 
 import numpy as np
-
-SPEED_OF_LIGHT = 299792458.0  # m / s
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 # The node task timing columns of the task stream.
 SIMULATION_TASK_STREAM_COLUMNS = {

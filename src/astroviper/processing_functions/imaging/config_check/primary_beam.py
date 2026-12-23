@@ -150,7 +150,6 @@ def _check_explicit_beam_model(model):
     import xarray as xr
 
     # --- Analytic model ---
-    # Required fields and legacy aliases follow the existing beam normalizer.
     if isinstance(model, Mapping) and not isinstance(model, xr.Dataset):
         from astroviper.processing_functions.antenna_beams.beam_models import (
             normalize_beam_model_dict,
@@ -187,11 +186,6 @@ def _check_explicit_beam_model(model):
         raise ValueError(
             "beam_model must be an analytic mapping or beam-polynomial dataset."
         )
-    from astroviper.processing_functions.antenna_beams.beam_models import (
-        normalize_beam_model_xds,
-    )
-
-    model = normalize_beam_model_xds(model)
     if model.BPC.dims != ("frequency", "polarization", "coefficient"):
         raise ValueError(
             "beam_model BPC needs (frequency, polarization, coefficient) dimensions."

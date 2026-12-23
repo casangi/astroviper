@@ -66,10 +66,6 @@ from astroviper.processing_functions.image_analysis import (
 from astroviper.processing_functions.image_analysis.image_statistics import (
     RESIDUAL_STATISTICS,
 )
-from astroviper.processing_functions.imaging.primary_beam.make_pb_symmetric import (
-    airy_disk_rorder,
-    airy_disk_rorder_v2,
-)
 from astroviper.processing_functions.imaging.utils.cycle_control import (
     IMAGING_MAX_CYCLES,
     print_imaging_dict,
@@ -1012,31 +1008,6 @@ def test_single_field_imaging_niter0(plot_saver, processing_function_threads):
         rtol=1e-6,
         atol=0.0,
     ), "Beam fit parameters for the point spread function differ from the reference."
-
-    # The two airy-disk implementations should agree.
-    pb_parms = {
-        "list_dish_diameters": np.array([10.7]),
-        "list_blockage_diameters": np.array([0.75]),
-        "ipower": 1,
-    }
-    image_params["image_center"] = np.array(image_params["image_size"]) // 2
-
-    # Select the first (only) dish diameter and add a leading time axis.
-    PB_v2 = airy_disk_rorder_v2(
-        img_av_xds.frequency.values,
-        img_av_xds.polarization.values,
-        pb_parms,
-        image_params,
-    )[0, ...][None, ...]
-    PB_v1 = airy_disk_rorder(
-        img_av_xds.frequency.values,
-        img_av_xds.polarization.values,
-        pb_parms,
-        image_params,
-    )[0, ...][None, ...]
-    assert np.allclose(PB_v1, PB_v2), (
-        "airy_disk_rorder and airy_disk_rorder_v2 produced different primary beams."
-    )
 
 
 @pytest.mark.parametrize("processing_function_threads", [1, 12])

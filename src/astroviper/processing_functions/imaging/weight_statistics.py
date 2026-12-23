@@ -22,10 +22,9 @@ simulation without noise writes ``WEIGHT = 1``).
 """
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.utils.param_docs import shares_param_docs
-
-SPEED_OF_LIGHT = 299792458.0  # m/s
 
 # Samples (time x baseline x frequency x polarization) per block of whole
 # integrations in calculate_weight_statistics_single_field; the copies and

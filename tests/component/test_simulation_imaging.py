@@ -13,10 +13,8 @@ from xradio.schema.check import check_datatree
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.distributed_applications.imaging import image_cube_single_field
+from astroviper.processing_functions.antenna_beams.airy_disk import airy_disk_response
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
-from astroviper.processing_functions.antenna_beams.jones_beams import (
-    airy_disk_response,
-)
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
     celestial_coord_to_sin_pixel,
     sin_project,

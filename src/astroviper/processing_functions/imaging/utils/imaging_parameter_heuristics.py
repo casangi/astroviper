@@ -29,6 +29,7 @@ Pure functions behind
 from __future__ import annotations
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.imaging.utils.imaging_polarization import (
     CORRELATIONS,
@@ -36,7 +37,6 @@ from astroviper.processing_functions.imaging.utils.imaging_polarization import (
 )
 from astroviper.utils.param_docs import shares_param_docs
 
-SPEED_OF_LIGHT = 299792458.0
 # Assumed.
 FIELD_OF_VIEW_MARGIN = 1.1
 # Derived: at least 2 puts every baseline on the uv grid of the PSF pass; 3 adds an
@@ -224,9 +224,9 @@ def primary_beam_radius(
     """Radius at which the imager's primary beam (power) falls to ``level``.
 
     The beam is the one the imager makes for ``primary_beam_params``
-    (:func:`~astroviper.processing_functions.imaging.primary_beam.make_primary_beam.resolve_primary_beam_params`
+    (:func:`~astroviper.processing_functions.imaging.primary_beam.make_primary_beam.resolve_primary_beam_model`
     and the power pattern of
-    :func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`,
+    :func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`,
     zero beyond ``max_rad_1GHz / (frequency / 1 GHz)``, if any), and the radius is the
     first crossing of the main lobe, found on a scan out to ``1.5 lambda / D``
     for an Airy disk (else to just past ``max_rad_1GHz / (frequency / 1 GHz)``)
@@ -259,7 +259,7 @@ def primary_beam_radius(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such
@@ -288,12 +288,12 @@ def primary_beam_radius(
     """
     from scipy.optimize import brentq
 
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
+    from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+        pack_symmetric_beam_model,
         symmetric_beam_response,
     )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
-        pack_primary_beam_model,
-        resolve_primary_beam_params,
+        resolve_primary_beam_model,
     )
 
     if not input_checked:
@@ -302,10 +302,9 @@ def primary_beam_radius(
         )
 
         check_beam_level(level)
-    resolved = resolve_primary_beam_params(
-        {"telescope": "alma"} if primary_beam_params is None else primary_beam_params
+    packed_model = pack_symmetric_beam_model(
+        resolve_primary_beam_model(primary_beam_params), float(frequency)
     )
-    packed_model = pack_primary_beam_model(resolved["beam_model"], float(frequency))
     if packed_model["kind"] == "analytic" and packed_model["func"] != "none":
         scan_radius = (
             1.5 * SPEED_OF_LIGHT / float(frequency) / packed_model["dish_diameter"]
@@ -368,7 +367,7 @@ def field_of_view(
         ``read_beam_polynomial_coefficients("EVLA_")``). The beam is the square
         of the voltage pattern the simulator applies for the model, computed by
         the same function
-        (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.symmetric_beam_response`);
+        (:func:`~astroviper.processing_functions.antenna_beams.symmetric_beams.symmetric_beam_response`);
         an Airy disk (``func="airy"``) the imager interpolates from a radial
         table, within 1e-9 of it.
         The CASA variants, to compare with the ``.pb`` of ``tclean``, are such

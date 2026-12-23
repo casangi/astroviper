@@ -3,23 +3,19 @@
 Beam models are described in :mod:`astroviper.processing_functions.antenna_beams.beam_models`.  This module
 turns them into what the visibility kernel needs:
 
-* analytic Airy-disk responses, shared with the imaging primary-beam code
-  (:mod:`astroviper.processing_functions.antenna_beams.airy_disk`;
-  ``casa_airy`` reproduces CASA ``PBMath1DAiry`` including its 10000-point
-  lookup quantisation and constant truncation);
-* 1-D beam polynomials (CASA ``PBMath1DPoly``);
+* the response of an analytic or beam-polynomial model
+  (:mod:`astroviper.processing_functions.antenna_beams.symmetric_beams`), which
+  the primary beams of the imagers use too;
 * Zernike aperture coefficients → Jones beam images
   ``JONES[parallactic_angle, frequency, polarization, l, m]`` via an inverse FFT
   of the aperture illumination (:func:`make_zernike_jones_beam`);
-* :func:`evaluate_beam_models` (SIRIUS ``evaluate_beam_models``) which computes
+* :func:`evaluate_beam_models`, which computes
   parallactic angles and converts every Zernike model in a list to Jones images
   on a reduced set of parallactic angles;
 * :func:`pack_beam_models` / :func:`sample_jones` — the flat representation and
   the per-direction Jones sampler (analytic / polynomial / bilinear on images)
   used by the NumPy visibility kernel, and :func:`apply_mueller` which scales
-  the 4-correlation flux by the Mueller matrix of two sampled Jones vectors;
-* :func:`symmetric_beam_response` — the analytic and polynomial responses
-  :func:`sample_jones` samples, which the imaging primary beam evaluates too.
+  the 4-correlation flux by the Mueller matrix of two sampled Jones vectors.
 
 Jones vectors are the row-major flattened 2x2 matrix ``[J_pp, J_pq, J_qp, J_qq]``
 with ``(p, q) = (R, L)`` or ``(X, Y)``; the 16 Mueller elements are numbered
@@ -33,20 +29,23 @@ from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.special import jn_zeros
 
 from astroviper.processing_functions import fft
-from astroviper.processing_functions.antenna_beams.airy_disk import (
-    CASA_AIRY_N_SAMPLE,
-    CASA_AIRY_TWIDDLE,  # noqa: F401  (re-exported; part of the public API)
-    SPEED_OF_LIGHT,
-    airy_disk_response,
-    casa_airy_disk_response,
-)
 from astroviper.processing_functions.antenna_beams.beam_models import (
-    beam_polynomial_coefficient_index,
+    beam_model_kind,
+    normalize_beam_model,
     normalize_beam_model_dict,
-    normalize_beam_model_xds,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    beam_polynomial_of_channels,
+    nearest_frequency_index,
+    outside_beam_cut,
+    pack_symmetric_beam_model,
+    packed_max_rad,
+    symmetric_beam_image,
+    symmetric_beam_response,
 )
 from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
     zernike_surface,
@@ -63,8 +62,6 @@ from astroviper.processing_functions.coordinates.coordinate_transforms import (
 from astroviper.utils.polarization_labels import (
     polarization_index,
 )
-
-ARCMIN_TO_RAD = np.pi / (180.0 * 60.0)
 
 MAP_MUELLER_TO_JONES = np.array(
     [
@@ -101,50 +98,6 @@ def resolve_beam_params(beam_params: dict | None) -> dict:
 # ----------------------------------------------------------------------------
 # Analytic responses
 # ----------------------------------------------------------------------------
-def polynomial_beam_response(
-    l: np.ndarray,  # noqa: E741
-    m: np.ndarray,
-    frequency: np.ndarray,
-    coefficients: np.ndarray,
-    max_rad_1GHz: float,
-    ipower: int = 1,
-    n_sample: int | None = CASA_AIRY_N_SAMPLE,
-) -> np.ndarray:
-    """CASA ``PBMath1DPoly`` style 1-D beam: ``(sum_i c_i r^(2 i))^(ipower / 2)``.
-
-    ``r`` is the radius in arcmin scaled to 1 GHz (``|lm| * frequency / 1 GHz``),
-    quantised like the CASA lookup when ``n_sample`` is given.  The coefficients
-    describe the **power** beam, so ``ipower=1`` returns the voltage response.
-
-    Parameters
-    ----------
-    l, m : np.ndarray (broadcastable), radians
-    frequency : np.ndarray (broadcastable), Hz
-    coefficients : np.ndarray, [..., n_coefficients]
-        Leading axes broadcast with ``l``, ``m`` and ``frequency``.
-    max_rad_1GHz : float, radians
-    ipower : int
-    n_sample : int or None
-
-    Returns
-    -------
-    np.ndarray
-    """
-    frequency = np.asarray(frequency, dtype=np.float64)
-    rho = np.sqrt(
-        np.asarray(l, dtype=np.float64) ** 2 + np.asarray(m, dtype=np.float64) ** 2
-    )
-    if n_sample is not None:
-        r_inc = (max_rad_1GHz / (frequency / 1e9)) / (n_sample - 1)
-        rho = np.trunc(rho / r_inc) * r_inc
-    r = rho * (frequency / 1e9) / ARCMIN_TO_RAD
-    beam = np.zeros(np.broadcast(r, frequency).shape, dtype=np.float64)
-    for i, c in enumerate(
-        np.moveaxis(np.asarray(coefficients, dtype=np.float64), -1, 0)
-    ):
-        beam = beam + c * r ** (2 * i)
-    beam = np.where(beam < 0, 0.0, beam)
-    return beam ** (0.5 * ipower)
 
 
 # ----------------------------------------------------------------------------
@@ -241,7 +194,7 @@ def make_airy_jones_beam(
     cell_size = beam_image_cell_size(max_rad, frequency, params)
     l, m = beam_image_coordinates(params["image_size"], cell_size)  # noqa: E741
     resp = symmetric_beam_response(
-        pack_beam_models([model])[0],
+        pack_symmetric_beam_model(model, frequency),
         l[None, :, None],
         m[None, None, :],
         frequency[:, None, None],
@@ -265,20 +218,12 @@ def make_polynomial_jones_beam(
     polarization: Sequence[str] = ("RR", "LL"),
 ) -> xr.Dataset:
     """Jones beam image of a beam-polynomial model (the rows CASA picks)."""
-    bpc_xds = normalize_beam_model_xds(bpc_xds)
     params = resolve_beam_params(beam_params)
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
     max_rad = float(bpc_xds.attrs["max_rad_1GHz"])
     cell_size = beam_image_cell_size(max_rad, frequency, params)
     l, m = beam_image_coordinates(params["image_size"], cell_size)  # noqa: E741
-    resp = np.empty((len(frequency), len(l), len(m)))
-    packed_model = pack_beam_models(
-        evaluate_beam_models(
-            [bpc_xds], np.zeros(1), frequency, np.zeros((1, 2)), np.zeros(3)
-        )[0]
-    )[0]
-    for i, f in enumerate(frequency):
-        resp[i] = symmetric_beam_response(packed_model, l[:, None], m[None, :], f)
+    resp = symmetric_beam_image(bpc_xds, l, m, frequency)
     jones = np.repeat(resp[None, :, None, :, :], len(polarization), axis=2).astype(
         np.complex128
     )
@@ -329,7 +274,6 @@ def make_zernike_jones_beam(
     xr.Dataset
         ``JONES[parallactic_angle, frequency, polarization, l, m]`` (complex128).
     """
-    zpc_xds = normalize_beam_model_xds(zpc_xds)
     params = resolve_beam_params(beam_params)
     parallactic_angle = np.atleast_1d(np.asarray(parallactic_angle, dtype=np.float64))
     frequency = np.atleast_1d(np.asarray(frequency, dtype=np.float64))
@@ -430,8 +374,8 @@ def make_mueller_matrix(
         ``MUELLER[parallactic_angle, frequency, mueller_element, l, m]`` with
         ``polarization_1``/``polarization_2`` coordinates on ``mueller_element``.
     """
-    j1x = normalize_beam_model_xds(jones_xds_1)
-    j2x = normalize_beam_model_xds(jones_xds_2)
+    j1x = jones_xds_1
+    j2x = jones_xds_2
     idx1 = polarization_index(j1x.polarization.values)
     idx2 = polarization_index(j2x.polarization.values)
     sel = np.asarray(mueller_selection, dtype=np.int64)
@@ -471,42 +415,6 @@ def make_mueller_matrix(
 # ----------------------------------------------------------------------------
 # Model lists
 # ----------------------------------------------------------------------------
-def beam_model_kind(model) -> str:
-    """``"analytic"``, ``"aperture_polynomial_coefficients"``, ``"beam_polynomial_coefficients"`` or ``"jones_image"``."""
-    if isinstance(model, dict):
-        return "analytic"
-    if isinstance(model, xr.Dataset):
-        if "ZPC" in model.data_vars:
-            return "aperture_polynomial_coefficients"
-        if "BPC" in model.data_vars:
-            return "beam_polynomial_coefficients"
-        if "JONES" in model.data_vars or "J" in model.data_vars:
-            return "jones_image"
-    raise TypeError(f"Unsupported beam model {type(model)}: {model!r}")
-
-
-def normalize_beam_model(model):
-    """Canonical form of a beam model (dict with canonical keys, or xds with canonical names)."""
-    return (
-        normalize_beam_model_dict(model)
-        if isinstance(model, dict)
-        else normalize_beam_model_xds(model)
-    )
-
-
-def dish_diameters_of_beam_models(beam_models: Sequence) -> np.ndarray:
-    """Dish diameter (m) of each model in a list."""
-    out = []
-    for model in beam_models:
-        model = normalize_beam_model(model)
-        out.append(
-            float(
-                model["dish_diameter"]
-                if isinstance(model, dict)
-                else model.attrs["dish_diameter"]
-            )
-        )
-    return np.array(out)
 
 
 def evaluate_beam_models(
@@ -577,11 +485,7 @@ def evaluate_beam_models(
                 )
             )
         elif kind == "beam_polynomial_coefficients":
-            evaluated.append(
-                model.isel(
-                    frequency=beam_polynomial_coefficient_index(model, frequency)
-                ).assign_coords(frequency=frequency)
-            )
+            evaluated.append(beam_polynomial_of_channels(model, frequency))
         else:
             evaluated.append(model)
     return evaluated, parallactic_angle
@@ -605,34 +509,8 @@ def pack_beam_models(evaluated_beam_models: Sequence) -> list[dict]:
     for model in evaluated_beam_models:
         model = normalize_beam_model(model)
         kind = beam_model_kind(model)
-        if kind == "analytic":
-            packed.append(
-                {
-                    "kind": "analytic",
-                    "func": model["func"],
-                    "dish_diameter": float(model["dish_diameter"]),
-                    "blockage_diameter": float(model["blockage_diameter"]),
-                    "max_rad_1GHz": _packed_max_rad(model["max_rad_1GHz"]),
-                }
-            )
-        elif kind == "beam_polynomial_coefficients":
-            n_sample = model.attrs.get("n_sample")
-            if n_sample is not None and int(n_sample) < 2:
-                raise ValueError(
-                    f"n_sample must be None (exact radius) or at least 2; got {n_sample!r}"
-                )
-            packed.append(
-                {
-                    "kind": "polynomial",
-                    "frequency": np.asarray(model.frequency.values, dtype=np.float64),
-                    "coefficients": np.ascontiguousarray(
-                        model.BPC.values[:, 0, :], dtype=np.float64
-                    ),
-                    "dish_diameter": float(model.attrs["dish_diameter"]),
-                    "max_rad_1GHz": float(model.attrs["max_rad_1GHz"]),
-                    "n_sample": n_sample,
-                }
-            )
+        if kind in ("analytic", "beam_polynomial_coefficients"):
+            packed.append(pack_symmetric_beam_model(model))
         elif kind == "jones_image":
             l = model.l.values  # noqa: E741
             m = model.m.values
@@ -650,7 +528,7 @@ def pack_beam_models(evaluated_beam_models: Sequence) -> list[dict]:
                     "cell_size_l": float(l[1] - l[0]),
                     "cell_size_m": float(m[1] - m[0]),
                     "dish_diameter": float(model.attrs["dish_diameter"]),
-                    "max_rad_1GHz": _packed_max_rad(model.attrs["max_rad_1GHz"]),
+                    "max_rad_1GHz": packed_max_rad(model.attrs["max_rad_1GHz"]),
                 }
             )
         else:
@@ -661,115 +539,9 @@ def pack_beam_models(evaluated_beam_models: Sequence) -> list[dict]:
     return packed
 
 
-def _packed_max_rad(max_rad_1GHz):
-    return np.inf if max_rad_1GHz is None else float(max_rad_1GHz)
-
-
 # ----------------------------------------------------------------------------
 # Sampling
 # ----------------------------------------------------------------------------
-def _analytic_response(model: dict, l, m, frequency, ipower=1):  # noqa: E741
-    func = model["func"]
-    if func == "casa_airy":
-        return casa_airy_disk_response(
-            l,
-            m,
-            frequency,
-            model["dish_diameter"],
-            model["blockage_diameter"],
-            model["max_rad_1GHz"],
-            ipower,
-        )
-    if func == "airy":
-        return airy_disk_response(
-            l, m, frequency, model["dish_diameter"], model["blockage_diameter"], ipower
-        )
-    if func == "none":
-        return np.ones(
-            np.broadcast(np.asarray(l), np.asarray(m), np.asarray(frequency)).shape
-        )
-    raise ValueError(
-        f"Unknown analytic beam function {func!r} (use 'casa_airy', 'airy' or 'none')."
-    )
-
-
-def _nearest_frequency_index(frequency, model_frequency):
-    # np.argmin(np.abs(frequency[..., None] - model_frequency), axis=-1); for a
-    # model resolved to these frequencies the first row of each frequency,
-    # without the (..., n_frequency, n_model_frequency) temporary.
-    if frequency.shape[-1:] == model_frequency.shape and np.array_equal(
-        frequency, np.broadcast_to(model_frequency, frequency.shape)
-    ):
-        _, first, inverse = np.unique(
-            model_frequency, return_index=True, return_inverse=True
-        )
-        return np.broadcast_to(first[inverse], frequency.shape)
-    return np.argmin(np.abs(frequency[..., None] - model_frequency), axis=-1)
-
-
-def _outside_beam_cut(packed_model: dict, l, m, frequency):  # noqa: E741
-    # the radius as the C++ kernel computes it, not np.hypot
-    rho = np.sqrt(
-        np.asarray(l, dtype=np.float64) ** 2 + np.asarray(m, dtype=np.float64) ** 2
-    )
-    return rho >= packed_model["max_rad_1GHz"] / (frequency / 1e9)
-
-
-def symmetric_beam_response(
-    packed_model: dict,
-    l: np.ndarray,  # noqa: E741
-    m: np.ndarray,
-    frequency: np.ndarray,
-    ipower: int = 1,
-) -> np.ndarray:
-    """Response of an analytic or beam-polynomial model, zero beyond its cut.
-
-    :func:`sample_jones` takes its voltage pattern (``ipower=1``) and the
-    imaging primary beam
-    (:func:`~astroviper.processing_functions.imaging.primary_beam.make_primary_beam.make_primary_beam_single_field`)
-    its power pattern (``ipower=2``), so the simulator and the imager share
-    the beam.  A beam polynomial takes the row of the nearest of its
-    frequencies.
-
-    Parameters
-    ----------
-    packed_model : dict
-        An ``"analytic"`` or ``"polynomial"`` element of :func:`pack_beam_models`.
-    l, m : np.ndarray (broadcastable), radians
-    frequency : np.ndarray (broadcastable), Hz
-    ipower : int
-
-    Returns
-    -------
-    np.ndarray
-        Broadcast shape of ``l``, ``m`` and ``frequency``; zero where
-        ``sqrt(l**2 + m**2) >= max_rad_1GHz / (frequency / 1 GHz)``.
-
-    Raises
-    ------
-    ValueError
-        For another kind of model or an unknown analytic function.
-    """
-    frequency = np.asarray(frequency, dtype=np.float64)
-    kind = packed_model["kind"]
-    if kind == "analytic":
-        response = _analytic_response(packed_model, l, m, frequency, ipower)
-    elif kind == "polynomial":
-        i_chan = _nearest_frequency_index(frequency, packed_model["frequency"])
-        response = polynomial_beam_response(
-            l,
-            m,
-            frequency,
-            packed_model["coefficients"][i_chan],
-            packed_model["max_rad_1GHz"],
-            ipower,
-            packed_model["n_sample"],
-        )
-    else:
-        raise ValueError(
-            f"Packed beam model kind {kind!r} is not azimuthally symmetric."
-        )
-    return np.where(_outside_beam_cut(packed_model, l, m, frequency), 0.0, response)
 
 
 def bilinear_interpolate(image: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -849,7 +621,7 @@ def sample_jones(
                 )
             )
         )
-        i_chan = _nearest_frequency_index(frequency, packed_model["frequency"])
+        i_chan = nearest_frequency_index(frequency, packed_model["frequency"])
         scale = frequency / packed_model["frequency"][i_chan]  # [n_chan]
         delta_pa = parallactic_angle - packed_model["parallactic_angle"][i_pa]
         l_rot, m_rot = rotate_coordinates(
@@ -866,7 +638,7 @@ def sample_jones(
             )  # [n_pol, n]
             for i_p, p in enumerate(pol_index):
                 jones[:, c, p] = sampled[i_p]
-        jones[_outside_beam_cut(packed_model, l, m, freq)] = 0.0  # [n, n_chan]
+        jones[outside_beam_cut(packed_model, l, m, freq)] = 0.0  # [n, n_chan]
     else:
         raise ValueError(f"Unknown packed beam model kind {kind!r}.")
     return jones

@@ -1,36 +1,25 @@
-"""Airy-disk antenna response functions shared by imaging and simulation.
+"""Airy-disk antenna responses.
 
-These are the analytic Airy voltage/power patterns of the cube imager and the
-simulator:
+* :func:`airy_disk_response`: the obscured Airy pattern
+  (https://en.wikipedia.org/wiki/Airy_disk, *Obscured Airy pattern* section), and
+  :func:`airy_disk_response_from_table` for the pixels of an image;
+* :func:`casa_airy_disk_response`: the pattern of CASA's ``PBMath1DAiry``, with its
+  10000-point table and truncated constants, and
+  :func:`casa_airy_beam_image_response` with the rounding of the ``.pb`` image of
+  ``tclean`` too.
 
-* :func:`airy_disk_response` -- the textbook obscured Airy pattern
-  (https://en.wikipedia.org/wiki/Airy_disk, *Obscured Airy pattern* section);
-* :func:`casa_airy_disk_response` -- CASA ``PBMath1DAiry`` compatible variant
-  (10000-point lookup quantisation and truncated constants) that reproduces the
-  ``.pb`` image written by ``tclean`` to float32 precision.
-
-Following the CASA definition, the **primary beam** is the power sensitivity
-pattern of the antenna: the square of the absolute value of the voltage
-pattern, ``P = |V| ** 2`` (``ipower=2``).  ``ipower=1`` returns the voltage
-pattern itself, which is what the simulation subdomain uses to build per-
-antenna Jones responses (a baseline of identical antennas then responds with
-``V_1 V_2^* = P``).
-
-The simulation module :mod:`astroviper.processing_functions.antenna_beams.jones_beams`
-re-exports these functions; the imaging primary-beam step
-(:mod:`astroviper.processing_functions.imaging.primary_beam.make_primary_beam`)
-evaluates them with ``ipower=2``: :func:`airy_disk_response` for the named
-telescope models, :func:`casa_airy_disk_response` for their CASA variant.
+The primary beam is the power pattern of the antenna, the square of the voltage
+pattern: ``ipower=2`` gives the power pattern and ``ipower=1`` the voltage pattern.
 """
 
 from __future__ import annotations
 
 import numpy as np
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.special import j1
 
-SPEED_OF_LIGHT = 299792458.0
 # CASA PBMath truncates some constants when building its 1 GHz lookup table; this
-# factor reproduces CASA's Airy disk to ~7 significant figures (SIRIUS casa_twiddle).
+# factor reproduces CASA's Airy disk to ~7 significant figures.
 CASA_AIRY_TWIDDLE = (180 * 7.016 * SPEED_OF_LIGHT) / ((np.pi**2) * 1e9 * 1.566 * 24.5)
 CASA_AIRY_N_SAMPLE = 10000
 
@@ -154,3 +143,127 @@ def casa_airy_disk_response(
         r = np.arcsin(rho * k * aperture)
     val = casa_airy_pattern(r, dish_diameter, blockage_diameter)
     return val**ipower
+
+
+def casa_airy_beam_image_response(
+    l: np.ndarray,  # noqa: E741
+    m: np.ndarray,
+    frequency: np.ndarray,
+    dish_diameter: float,
+    blockage_diameter: float,
+    max_rad_1GHz: float,
+    ipower: int = 1,
+    n_sample: int | None = CASA_AIRY_N_SAMPLE,
+) -> np.ndarray:
+    """The Airy disk of CASA's primary-beam image, with its single-precision rounding.
+
+    :func:`casa_airy_disk_response` with the roundings of the image that ``tclean``
+    writes (``PBMath1D`` applies a single-precision table to a single-precision
+    image), and zero beyond the table. CASA tabulates the pattern on ``n_sample`` radii out to ``max_rad_1GHz``
+    (scaled to the observing frequency) and truncates to the nearest lower sample;
+    :data:`CASA_AIRY_TWIDDLE` reproduces its truncated constants.  Directions
+    beyond ``max_rad_1GHz / (frequency / 1 GHz)`` are zeroed, matching the
+    support of CASA's lookup table.
+
+    The blockage enters as in :func:`casa_airy_pattern`; the notebook
+    ``docs/processing_functions_tutorials/imaging/cube_single_field_primary_beam.ipynb``
+    compares it with the obscured Airy disk.
+
+    Parameters
+    ----------
+    l, m : np.ndarray (broadcastable), radians
+    frequency : np.ndarray (broadcastable), Hz
+    dish_diameter, blockage_diameter : float, metres
+    max_rad_1GHz : float, radians
+    ipower : int
+    n_sample : int or None
+        ``None`` disables lookup quantisation while retaining CASA's radial scale.
+
+    Returns
+    -------
+    np.ndarray
+    """
+    frequency = np.asarray(frequency, dtype=np.float64)
+    k = 2 * np.pi * frequency / SPEED_OF_LIGHT
+    aperture = dish_diameter / 2
+    rho = np.sqrt(
+        np.asarray(l, dtype=np.float64) ** 2 + np.asarray(m, dtype=np.float64) ** 2
+    )
+    if n_sample is not None:
+        # PBMath1D applies its Float image using squared pixel offsets in
+        # degrees, a Float radius in arcmin GHz, and truncation to a table bin.
+        # Preserving those roundings avoids one-bin errors near boundaries.
+        degree_l = np.rad2deg(np.asarray(l, dtype=np.float64))
+        degree_m = np.rad2deg(np.asarray(m, dtype=np.float64))
+        radius_squared = (degree_l**2).astype(np.float32) + (degree_m**2).astype(
+            np.float32
+        )
+        radius = (np.sqrt(radius_squared) * (60.0 * frequency / 1e9)).astype(np.float32)
+        max_arcmin = np.rad2deg(max_rad_1GHz) * 60.0
+        index = np.trunc(radius.astype(np.float64) * ((n_sample - 1) / max_arcmin))
+        # Evaluate Bessel functions only on the lookup table, not every pixel.
+        r = (
+            np.arange(n_sample, dtype=np.float64)
+            / (n_sample - 1)
+            * max_rad_1GHz
+            * aperture
+            * (2 * np.pi * 1e9 / SPEED_OF_LIGHT)
+            * CASA_AIRY_TWIDDLE
+        )
+    else:
+        r = rho * k * aperture * CASA_AIRY_TWIDDLE
+    val = casa_airy_pattern(r, dish_diameter, blockage_diameter)
+    if n_sample is not None:
+        # The CASA voltage table and output image are single precision.
+        val = val.astype(np.float32)[np.clip(index, 0, n_sample - 1).astype(np.int64)]
+    return np.where(rho <= max_rad_1GHz / (frequency / 1e9), val**ipower, 0.0)
+
+
+#: Step of the table of :func:`airy_disk_response_from_table` in the argument
+#: ``r = rho k D / 2``: a linear interpolation errs by at most
+#: ``AIRY_TABLE_STEP**2 / 8`` times the curvature.
+AIRY_TABLE_STEP = 1e-4
+
+
+def airy_disk_response_from_table(
+    radius, frequency, dish_diameter, blockage_diameter=0.0, ipower=1
+):
+    """:func:`airy_disk_response` at many radii, interpolated from a table.
+
+    The table has the spacing :data:`AIRY_TABLE_STEP` along one radius, so the
+    result is within 1e-9 of the exact response.
+
+    Parameters
+    ----------
+    radius : numpy.ndarray
+        Radii ``sqrt(l**2 + m**2)`` in radians.
+    frequency : float, Hz
+    dish_diameter, blockage_diameter : float, metres
+    ipower : int
+
+    Returns
+    -------
+    numpy.ndarray
+        float64, the shape of ``radius``.
+    """
+    radius_max = float(radius.max())
+    if radius_max == 0.0:
+        return np.ones_like(radius)
+    r_per_radian = np.pi * frequency * dish_diameter / SPEED_OF_LIGHT
+    n_table = int(np.ceil(radius_max * r_per_radian / AIRY_TABLE_STEP)) + 2
+    table = airy_disk_response(
+        np.linspace(0.0, radius_max, n_table),
+        0.0,
+        frequency,
+        dish_diameter,
+        blockage_diameter,
+        ipower,
+    )
+    # Evenly spaced table: the index is arithmetic, not a search.
+    position = radius * ((n_table - 1) / radius_max)
+    index = np.minimum(position.astype(np.intp), n_table - 2)
+    position -= index
+    response = np.take(np.diff(table), index)
+    response *= position
+    response += np.take(table, index)
+    return response

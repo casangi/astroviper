@@ -50,7 +50,7 @@ def _sky_image_visibilities(
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
+    from astroviper.processing_functions.antenna_beams.symmetric_beams import (
         symmetric_beam_response,
     )
     from astroviper.processing_functions.simulation.sky_image_visibilities import (

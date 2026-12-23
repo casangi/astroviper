@@ -13,7 +13,7 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
     read_beam_polynomial_coefficients,
 )
-from astroviper.processing_functions.antenna_beams.jones_beams import (
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     polynomial_beam_response,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (

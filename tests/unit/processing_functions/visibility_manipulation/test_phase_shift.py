@@ -37,8 +37,8 @@ def _measurement_set(phase_center, sources=SOURCES, dtype=np.complex128, n_field
         beam_models=[
             {
                 "func": "none",
-                "dish_diam": 25.0,
-                "blockage_diam": 0.0,
+                "dish_diameter": 25.0,
+                "blockage_diameter": 0.0,
                 "max_rad_1GHz": 0.1,
             }
         ],

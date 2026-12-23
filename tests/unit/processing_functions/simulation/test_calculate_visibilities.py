@@ -2,14 +2,15 @@
 
 import numpy as np
 import pytest
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
-import astroviper.processing_functions.antenna_beams.jones_beams as antenna_beams
+import astroviper.processing_functions.antenna_beams.jones_beams as jones_beams
 from astroviper.processing_functions.antenna_beams.beam_models import (
     airy_disk_model,
+    dish_diameters_of_beam_models,
     read_beam_polynomial_coefficients,
 )
 from astroviper.processing_functions.antenna_beams.jones_beams import (
-    SPEED_OF_LIGHT,
     evaluate_beam_models,
     pack_beam_models,
 )
@@ -119,9 +120,9 @@ def test_visibilities_with_zernike_beams(name, implementation, monkeypatch):
     assert rel < 0.15
     assert rel > 1e-6  # the axis fix is real
 
-    original = antenna_beams.bilinear_interpolate
+    original = jones_beams.bilinear_interpolate
     monkeypatch.setattr(
-        antenna_beams, "bilinear_interpolate", lambda image, x, y: original(image, y, x)
+        jones_beams, "bilinear_interpolate", lambda image, x, y: original(image, y, x)
     )
     if implementation == "cpp":
         pytest.skip("legacy axis swap can only be reproduced in the NumPy sampler")
@@ -299,9 +300,9 @@ def test_simulate_processing_set_processing_function_end_to_end():
         channel_width=0.5e9,
         integration_time=2000.0,
         # SIRIUS took the collecting area from the beam model diameters
-        antenna_dish_diameter=antenna_beams.dish_diameters_of_beam_models(
-            f["beam_models"]
-        )[f["beam_model_map"]],
+        antenna_dish_diameter=dish_diameters_of_beam_models(f["beam_models"])[
+            f["beam_model_map"]
+        ],
     )
     assert set(timing) == {"T_uvw", "T_beams", "T_visibilities", "T_noise"}
     assert xds.VISIBILITY.dims == ("time", "baseline_id", "frequency", "polarization")

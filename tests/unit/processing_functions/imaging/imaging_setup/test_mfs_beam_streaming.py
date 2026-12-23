@@ -30,24 +30,15 @@ def test_streamed_beam_moments_match_dense_channel_sum(
             "time": [0, 1],
             "frequency": frequencies,
             "polarization": polarizations,
-            "l": np.arange(image_size[0]),
-            "m": np.arange(image_size[1]),
+            "l": -(np.arange(image_size[0]) - image_size[0] // 2) * 2e-3,
+            "m": (np.arange(image_size[1]) - image_size[1] // 2) * 2e-3,
         },
         attrs={"data_groups": {"residual": {}}},
     )
     params = {
-        "image_size": image_size,
-        "cell_size": [-2e-3, 2e-3],
-        "image_center": [size // 2 for size in image_size],
-        "n_taylor_terms": nterms,
         "primary_beam_model": beam_model,
         "list_dish_diameters": [10.7],
         "list_blockage_diameters": [0.75],
-    }
-    pb_params = {
-        "list_dish_diameters": np.asarray([10.7]),
-        "list_blockage_diameters": np.asarray([0.75]),
-        "ipower": 2,
     }
     values = np.random.default_rng(42).uniform(0.2, 3, (len(frequencies), 4))
     values *= np.logspace(-2, 2, len(frequencies))[:, None]
@@ -58,16 +49,15 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         dims=("frequency", "polarization"),
         coords={"frequency": frequencies, "polarization": polarizations},
     )
-    evaluate = beam.evaluate_primary_beam
-    dense_beam = evaluate(frequencies, polarizations, pb_params, params, dtype=dtype)
-    reference_beam = evaluate(
-        np.asarray([reference]), polarizations, pb_params, params, dtype=dtype
-    )
+    evaluate = beam.continuum_primary_beam_image
+    axes = (image.l.values, image.m.values)
+    dense_beam = evaluate(params, *axes, frequencies, dtype)
+    reference_beam = evaluate(params, *axes, [reference], dtype)
     x = (frequencies - reference) / reference
     expected_numerator = np.stack(
         [
             np.sum(
-                dense_beam[0]
+                dense_beam[:, None]
                 * values[:, :, None, None]
                 * x[:, None, None, None] ** order,
                 axis=0,
@@ -84,21 +74,19 @@ def test_streamed_beam_moments_match_dense_channel_sum(
     calls = []
     previous_storage = None
 
-    def evaluate_one_channel(frequency, *args, **kwargs):
+    def evaluate_one_channel(params, l, m, frequency, dtype):  # noqa: E741
         nonlocal previous_storage
         assert len(frequency) == 1
         # No previous channel's backing allocation may survive until the next
         # evaluation. Holding a list of singleton beams would still use cube memory.
         assert previous_storage is None or previous_storage() is None
-        result = evaluate(frequency, *args, **kwargs)
+        result = evaluate(params, l, m, frequency, dtype)
         if len(calls) < len(frequencies):
             index = len(calls)
             assert frequency[0] == frequencies[index]
-            assert kwargs["lookup_frequency_max"] == frequencies.max()
-            np.testing.assert_array_equal(result, dense_beam[:, index : index + 1])
+            np.testing.assert_array_equal(result, dense_beam[index : index + 1])
         else:
             assert frequency[0] == reference
-            assert kwargs.get("lookup_frequency_max") is None
         storage = result
         while isinstance(storage.base, np.ndarray):
             storage = storage.base
@@ -106,7 +94,7 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         calls.append(frequency[0])
         return result
 
-    monkeypatch.setattr(beam, "evaluate_primary_beam", evaluate_one_channel)
+    monkeypatch.setattr(beam, "continuum_primary_beam_image", evaluate_one_channel)
     convert_primary_beam_to_reference_frequency(
         image,
         image_params=params,
@@ -125,6 +113,7 @@ def test_streamed_beam_moments_match_dense_channel_sum(
         )
         np.testing.assert_array_equal(moments.isel(time=time), expected_moments)
         np.testing.assert_array_equal(
-            image.PRIMARY_BEAM_REFERENCE.isel(time=time), reference_beam[0, 0]
+            image.PRIMARY_BEAM_REFERENCE.isel(time=time),
+            np.broadcast_to(reference_beam, (4, *image_size)),
         )
     assert image.PRIMARY_BEAM_REFERENCE.dtype == dtype

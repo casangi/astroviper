@@ -402,7 +402,7 @@ def test_imaging_setup_uses_the_primary_beam_params():
         EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ,
         read_beam_polynomial_coefficients,
     )
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
+    from astroviper.processing_functions.antenna_beams.symmetric_beams import (
         polynomial_beam_response,
     )
     from astroviper.processing_functions.imaging.image_cube_single_field import (

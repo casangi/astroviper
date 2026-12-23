@@ -2,13 +2,11 @@
 
 import numpy as np
 import pytest
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.integrate import quad
 from scipy.special import j0, jn_zeros
 
-from astroviper.processing_functions.antenna_beams.airy_disk import (
-    SPEED_OF_LIGHT,
-    airy_disk_response,
-)
+from astroviper.processing_functions.antenna_beams.airy_disk import airy_disk_response
 
 FREQUENCY = 90e9
 DISH_DIAMETER = 10.7

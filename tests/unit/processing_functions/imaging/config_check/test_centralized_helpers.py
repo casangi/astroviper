@@ -32,13 +32,13 @@ def test_beam_resolver_uses_the_preflight_predicate(monkeypatch):
         "astroviper.processing_functions.imaging.config_check.primary_beam"
     )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
-        resolve_primary_beam_params,
+        resolve_primary_beam_model,
     )
 
     params = {"telescope": "alma"}
     check = Mock(wraps=checks.check_cube_primary_beam)
     monkeypatch.setattr(checks, "check_cube_primary_beam", check)
-    assert resolve_primary_beam_params(params)["beam_model"]["dish_diameter"] > 0
+    assert resolve_primary_beam_model(params)["dish_diameter"] > 0
     check.assert_called_once_with(params)
     assert params == {"telescope": "alma"}
 

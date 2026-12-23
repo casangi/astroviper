@@ -152,6 +152,8 @@ from astroviper.distributed_applications.imaging import (
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     pack_beam_models,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     symmetric_beam_response,
 )
 from astroviper.processing_functions.coordinates.coordinate_transforms import (

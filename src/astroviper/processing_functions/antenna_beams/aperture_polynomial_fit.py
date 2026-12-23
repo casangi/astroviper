@@ -13,11 +13,9 @@ from collections.abc import Sequence
 
 import numpy as np
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 from scipy.optimize import least_squares
 
-from astroviper.processing_functions.antenna_beams.airy_disk import (
-    SPEED_OF_LIGHT,
-)
 from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
     zernike_basis,
 )
