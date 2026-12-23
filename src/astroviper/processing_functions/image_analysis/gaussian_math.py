@@ -143,6 +143,92 @@ def normalize_angle(angle_value: float, *, angle: str, degrees: bool) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Covariance matrix of a Gaussian
+#
+# The covariance matrix [[cxx, cxy], [cxy, cyy]] of an elliptical Gaussian changes
+# linearly when the axes are scaled or when Gaussians are convolved. The widths and
+# the angle do not.
+# ---------------------------------------------------------------------------
+
+
+def covariance_from_gaussian(sigma_1, sigma_2, theta):
+    """Return the covariance matrix of an elliptical Gaussian.
+
+    Parameters
+    ----------
+    sigma_1, sigma_2 : array-like
+        Sigma along the first and the second principal axis.
+    theta : array-like
+        Angle of the first principal axis in radians, measured from +x toward +y.
+
+    Returns
+    -------
+    tuple of np.ndarray
+        The elements ``(cxx, cxy, cyy)`` of the symmetric matrix.
+    """
+    c = np.cos(theta)
+    s = np.sin(theta)
+    var_1 = np.asarray(sigma_1, dtype=float) ** 2
+    var_2 = np.asarray(sigma_2, dtype=float) ** 2
+    cxx = c * c * var_1 + s * s * var_2
+    cxy = c * s * (var_1 - var_2)
+    cyy = s * s * var_1 + c * c * var_2
+    return cxx, cxy, cyy
+
+
+def gaussian_from_covariance(cxx, cxy, cyy):
+    """Return the principal axes of a Gaussian from its covariance matrix.
+
+    Parameters
+    ----------
+    cxx, cxy, cyy : array-like
+        Elements of a symmetric positive-definite 2×2 matrix.
+
+    Returns
+    -------
+    sigma_major, sigma_minor : np.ndarray
+        Sigma along the major and the minor axis.
+    theta : np.ndarray
+        Angle of the major axis in radians, measured from +x toward +y, in
+        ``[-pi/2, pi/2]``.
+    """
+    cxx = np.asarray(cxx, dtype=float)
+    cxy = np.asarray(cxy, dtype=float)
+    cyy = np.asarray(cyy, dtype=float)
+    tr = cxx + cyy
+    det = cxx * cyy - cxy * cxy
+    disc = np.sqrt(np.maximum(tr * tr / 4.0 - det, 0.0))
+    sigma_major = np.sqrt(np.maximum(tr / 2.0 + disc, 0.0))
+    sigma_minor = np.sqrt(np.maximum(tr / 2.0 - disc, 0.0))
+    theta = 0.5 * np.arctan2(2.0 * cxy, cxx - cyy)
+    return sigma_major, sigma_minor, theta
+
+
+def scale_gaussian(sigma_1, sigma_2, theta, scale_x, scale_y):
+    """Return a Gaussian after a change of the units of the x and y axes.
+
+    Parameters
+    ----------
+    sigma_1, sigma_2 : array-like
+        Sigma along the first and the second principal axis.
+    theta : array-like
+        Angle of the first principal axis in radians, measured from +x toward +y.
+    scale_x, scale_y : array-like
+        New units per old unit along each axis, for example radians per pixel.
+        A negative value changes the direction of the axis.
+
+    Returns
+    -------
+    sigma_major, sigma_minor, theta : np.ndarray
+        The Gaussian in the new units, as from :func:`gaussian_from_covariance`.
+    """
+    cxx, cxy, cyy = covariance_from_gaussian(sigma_1, sigma_2, theta)
+    return gaussian_from_covariance(
+        cxx * scale_x**2, cxy * (scale_x * scale_y), cyy * scale_y**2
+    )
+
+
+# ---------------------------------------------------------------------------
 # Gaussian deconvolution
 #
 # Given a measured (convolved) source Gaussian and a beam Gaussian, recover
@@ -152,82 +238,22 @@ def normalize_angle(angle_value: float, *, angle: str, degrees: bool) -> float:
 
 
 def _gauss_to_cov(sigma_maj, sigma_min, pa):
-    """Build a 2×2 covariance matrix from Gaussian parameters.
+    """Return :func:`covariance_from_gaussian` for a position angle ``pa``.
 
-    Parameters
-    ----------
-    sigma_maj : array-like
-        Major-axis sigma (not FWHM).
-    sigma_min : array-like
-        Minor-axis sigma (not FWHM).
-    pa : array-like
-        Position angle in radians, measured from +y toward +x (east of north,
-        standard astronomical convention).
-
-    Returns
-    -------
-    tuple of (c00, c01, c11)
-        Upper-triangle elements of the symmetric 2×2 covariance matrix in the
-        (l, m) frame.  Full matrix is [[c00, c01], [c01, c11]].
-
-    Notes
-    -----
-    PA is converted to the math angle (from +x toward +y) internally so that
-    the rotation matrix aligns the major axis correctly in the (l, m) plane.
+    ``pa`` is in radians, measured from +y toward +x (east of north).
     """
-    sigma_maj = np.asarray(sigma_maj, dtype=float)
-    sigma_min = np.asarray(sigma_min, dtype=float)
-    pa = np.asarray(pa, dtype=float)
-    # Convert PA to math angle for rotation matrix
-    th = np.pi / 2.0 - pa
-    c = np.cos(th)
-    s = np.sin(th)
-    s2maj = sigma_maj**2
-    s2min = sigma_min**2
-    # C = R @ diag(σ_maj², σ_min²) @ R.T
-    c00 = c * c * s2maj + s * s * s2min
-    c01 = c * s * (s2maj - s2min)
-    c11 = s * s * s2maj + c * c * s2min
-    return c00, c01, c11
+    return covariance_from_gaussian(
+        sigma_maj, sigma_min, np.pi / 2.0 - np.asarray(pa, dtype=float)
+    )
 
 
 def _cov_to_gauss(c00, c01, c11):
-    """Extract Gaussian parameters from a 2×2 covariance matrix.
+    """Return :func:`gaussian_from_covariance` with a position angle in ``[0, pi)``.
 
-    Parameters
-    ----------
-    c00, c01, c11 : array-like
-        Upper-triangle elements of a symmetric positive-definite 2×2 matrix.
-
-    Returns
-    -------
-    sigma_maj : np.ndarray
-        Major-axis sigma.
-    sigma_min : np.ndarray
-        Minor-axis sigma.
-    pa : np.ndarray
-        Position angle in radians (astronomical convention: from +y toward +x).
-
-    Notes
-    -----
-    Eigenvalues of the 2×2 matrix give σ² values. The math-convention angle
-    of the eigenvector is converted back to PA.
+    The position angle is in radians, measured from +y toward +x (east of north).
     """
-    c00 = np.asarray(c00, dtype=float)
-    c01 = np.asarray(c01, dtype=float)
-    c11 = np.asarray(c11, dtype=float)
-    tr = c00 + c11
-    det = c00 * c11 - c01 * c01
-    disc = np.sqrt(np.maximum(tr * tr / 4.0 - det, 0.0))
-    lam1 = tr / 2.0 + disc  # larger eigenvalue
-    lam2 = tr / 2.0 - disc  # smaller eigenvalue
-    sigma_maj = np.sqrt(np.maximum(lam1, 0.0))
-    sigma_min = np.sqrt(np.maximum(lam2, 0.0))
-    # Math-convention angle of the major eigenvector
-    th_math = 0.5 * np.arctan2(2.0 * c01, c00 - c11)
-    # Convert to PA
-    pa = (np.pi / 2.0 - th_math) % np.pi
-    return sigma_maj, sigma_min, pa
+    sigma_maj, sigma_min, theta = gaussian_from_covariance(c00, c01, c11)
+    return sigma_maj, sigma_min, (np.pi / 2.0 - theta) % np.pi
 
 
 def deconvolve_gaussian(

@@ -39,6 +39,7 @@ from astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit imp
     fit_multi_gaussian2d,
     plot_components,
 )
+from astroviper.processing_functions.image_analysis.gaussian_math import FWHM2SIG
 
 # ------------------------- fixtures / helpers -------------------------
 
@@ -552,17 +553,17 @@ class TestBoundsDimsAPI:
         z = np.zeros((16, 17), float)
         # array (n,6)
         arr = np.array([[1.0, 5.0, 6.0, 2.0, 2.0, 0.0]], float)
-        p1 = mg._normalize_initial_guesses(z, 1, arr, None, None)
+        p1 = mg._normalize_initial_guesses(z, 1, arr)
         assert p1.shape == (7,)
         flat_arr = [1.0, 5.0, 6.0, 2.0, 2.0, 0.0]
-        p1_flat = mg._normalize_initial_guesses(z, 1, flat_arr, None, None)
+        p1_flat = mg._normalize_initial_guesses(z, 1, flat_arr)
         np.testing.assert_allclose(p1_flat, p1)
         # dict with ndarray
         dct = {
             "offset": 0.2,
             "components": np.array([[1.0, 5.0, 6.0, 2.0, 2.0, 0.0]], float),
         }
-        p2 = mg._normalize_initial_guesses(z, 1, dct, None, None)
+        p2 = mg._normalize_initial_guesses(z, 1, dct)
         assert p2[0] == pytest.approx(0.2)
         # dict with list of dicts
         dct_list = {
@@ -577,16 +578,92 @@ class TestBoundsDimsAPI:
                 }
             ]
         }
-        p3 = mg._normalize_initial_guesses(z, 1, dct_list, None, None)
+        p3 = mg._normalize_initial_guesses(z, 1, dct_list)
         assert p3.shape == (7,)
         # wrong shape -> error
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(
-                z, 2, np.array([[1, 2, 3, 4, 5, 6]]), None, None
-            )
+            mg._normalize_initial_guesses(z, 2, np.array([[1, 2, 3, 4, 5, 6]]))
         # dict missing 'components' -> error
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, 1, {"offset": 0.0}, None, None)
+            mg._normalize_initial_guesses(z, 1, {"offset": 0.0})
+
+    @pytest.mark.parametrize("angle", ["math", "pa"])
+    @pytest.mark.parametrize(
+        "form",
+        [
+            lambda row, names: np.array([row]),
+            lambda row, names: [row],
+            lambda row, names: row,
+            lambda row, names: dict(zip(names, row, strict=True)),
+            lambda row, names: [dict(zip(names, row, strict=True))],
+            lambda row, names: {"offset": 0.3, "components": np.array([row])},
+            lambda row, names: {"offset": 0.3, "components": [row]},
+            lambda row, names: {"offset": 0.3, "components": row},
+            lambda row, names: {
+                "offset": 0.3,
+                "components": [dict(zip(names, row, strict=True))],
+            },
+        ],
+        ids=[
+            "array",
+            "list of rows",
+            "row",
+            "dict",
+            "list of dicts",
+            "offset and array",
+            "offset and list of rows",
+            "offset and row",
+            "offset and list of dicts",
+        ],
+    )
+    def test_each_form_of_guesses_gives_the_same_start(
+        self, monkeypatch: pytest.MonkeyPatch, form, angle: str
+    ) -> None:
+        """The optimizer starts from the given offset, widths and angle for each form."""
+        starts = []
+
+        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+            starts.append(p0)
+            return p0, np.eye(p0.size)
+
+        monkeypatch.setattr(mg, "curve_fit", fake_fit)
+        plane = np.full((20, 20), 0.1)
+        for widths, names, initial_is_fwhm in (
+            ([5.0, 4.0], ("fwhm_major", "fwhm_minor"), True),
+            ([5.0 * FWHM2SIG, 4.0 * FWHM2SIG], ("sigma_x", "sigma_y"), False),
+        ):
+            guesses = form(
+                [0.8, 6.0, 7.0, *widths, 0.2], ("amp", "x0", "y0", *names, "theta")
+            )
+            fit_multi_gaussian2d(
+                plane,
+                n_components=1,
+                initial_guesses=guesses,
+                initial_is_fwhm=initial_is_fwhm,
+                angle=angle,
+                unlabeled_axis_order="yx",
+            )
+        has_offset = isinstance(guesses, dict) and "offset" in guesses
+        expected = [
+            0.3 if has_offset else 0.1,  # without an offset: the median
+            0.8,
+            6.0,
+            7.0,
+            5.0 * FWHM2SIG,
+            4.0 * FWHM2SIG,
+            0.2 if angle == "math" else np.pi / 2 - 0.2,
+        ]
+        assert len(starts) == 2
+        for start in starts:
+            np.testing.assert_allclose(start, expected, rtol=1e-12)
+
+    def test_missing_theta_starts_along_x(self) -> None:
+        """A component dictionary without an angle starts at zero in each convention."""
+        guess = {"amplitude": 1.0, "x0": 2.0, "y0": 3.0, "sx": 2.0, "sy": 1.0}
+        for theta_is_pa in (False, True):
+            offset, table = mg._parse_initial_guesses(guess, 1, theta_is_pa=theta_is_pa)
+            assert offset is None
+            np.testing.assert_array_equal(table, [[1.0, 2.0, 3.0, 2.0, 1.0, 0.0]])
 
 
 # ------------------------- optimizer / masking failure paths -------------------------
@@ -819,7 +896,7 @@ class TestInitialGuessesTopLevelListOfDicts:
             }
         ]
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, 2, init, None, None)
+            mg._normalize_initial_guesses(z, 2, init)
 
     def test_top_level_list_of_dicts_happy_path_parses_and_packs(self) -> None:
         """Verify that top-level list-of-dicts guesses are parsed and packed into optimizer parameters correctly."""
@@ -842,7 +919,7 @@ class TestInitialGuessesTopLevelListOfDicts:
                 "sy": 3.0,
             },  # theta omitted → defaults to 0.0
         ]
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.0  # median-based offset for this path
         assert np.allclose(amp, [1.2, 0.8])
@@ -2007,7 +2084,7 @@ class TestAPIHelpers:
             ],
         }
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, n, init, None, None)
+            mg._normalize_initial_guesses(z, n, init)
 
     def test_init_components_list_happy_path_synonyms_and_theta_default(self) -> None:
         """Verify that component-dict synonyms are normalized correctly and that missing theta defaults to zero."""
@@ -2030,7 +2107,7 @@ class TestAPIHelpers:
             ],
         }
 
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
         # Unpack and verify values
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.1
@@ -2052,12 +2129,12 @@ class TestAPIHelpers:
             "components": [{"x0": 4.0, "y0": 5.0, "sigma_x": 2.0, "sigma_y": 2.0}]
         }
         with pytest.raises((KeyError, ValueError)):
-            mg._normalize_initial_guesses(z, n, bad_amp, None, None)
+            mg._normalize_initial_guesses(z, n, bad_amp)
 
         # Case B: missing both sigma_x/sx and sigma_y/sy -> float(None) TypeError
         bad_sigma = {"components": [{"amp": 1.0, "x0": 4.0, "y0": 5.0}]}
         with pytest.raises((TypeError, ValueError, KeyError)):
-            mg._normalize_initial_guesses(z, n, bad_sigma, None, None)
+            mg._normalize_initial_guesses(z, n, bad_sigma)
 
     def test_init_components_list_len_mismatch_raises_covers_221_223(self) -> None:
         """Verify that component lists inside initial_guesses must contain exactly n_components entries."""
@@ -2075,7 +2152,7 @@ class TestAPIHelpers:
         ]
         init = {"offset": 0.0, "components": init_list}
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, n, init, None, None)
+            mg._normalize_initial_guesses(z, n, init)
 
     def test_init_components_list_happy_path_covers_224_232(self) -> None:
         """Verify that component-list dictionaries normalize correctly across the supported key synonyms."""
@@ -2101,7 +2178,7 @@ class TestAPIHelpers:
                 },  # theta omitted → 0.0
             ],
         }
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.1
         assert np.allclose(amp, [1.2, 0.8])
@@ -2128,7 +2205,7 @@ class TestAPIHelpers:
         )
         init = {"offset": 0.0, "components": comps}
         with pytest.raises(ValueError):
-            mg._normalize_initial_guesses(z, n, init, None, None)
+            mg._normalize_initial_guesses(z, n, init)
 
     def test_init_components_tuple_happy_path_covers_224_to_232(self) -> None:
         """Verify that tuple-based component collections are normalized the same way as list-based ones."""
@@ -2153,7 +2230,7 @@ class TestAPIHelpers:
             },  # theta omitted → defaults to 0.0
         )
         init = {"offset": 0.1, "components": comps}
-        p = mg._normalize_initial_guesses(z, n, init, None, None)
+        p = mg._normalize_initial_guesses(z, n, init)
 
         off, amp, x0, y0, sx, sy, th = mg._unpack_params(p, n)
         assert off == 0.1
@@ -2173,7 +2250,7 @@ class TestAPIHelpers:
             [1.0, 6.0, 7.0, 2.0, 2.0, 0.1],
             [0.7, 12.0, 5.0, 3.0, 1.5, 0.2],
         ]
-        p = mg._normalize_initial_guesses(z, n, init_list, None, None)
+        p = mg._normalize_initial_guesses(z, n, init_list)
         off, amp, *_ = mg._unpack_params(p, n)
         assert off == 0.0  # offset seeded from masked median
         assert np.allclose(amp, [1.0, 0.7])
@@ -2289,25 +2366,20 @@ class TestAPIHelpers:
                 coord_type="pixel",  # DataArray has no coords; use pixel indices
             )
 
-    def test_init_array_wrong_shape_hits_conv_arr_early_return_then_raises(
-        self,
-    ) -> None:
-        """angle='pa' forces init → _convert_init_theta; (n,5) array triggers early return in _conv_arr."""
+    def test_init_array_with_wrong_shape_raises(self) -> None:
+        """An array of guesses without the angle column is refused."""
         ny, nx = 16, 16
         img = xr.DataArray(np.zeros((ny, nx), float), dims=("y", "x"))
 
         # n_components=1 but provide a (1,5) array → missing theta column
         init_wrong = np.array([[0.9, 8.0, 7.0, 5.0, 4.0]], dtype=float)
 
-        # Public API call; this goes through _convert_init_theta (because angle='pa'),
-        # where _conv_arr sees shape != (n,6) and returns unchanged; later the
-        # normalization step raises on bad shape. Covers the 'return out' line.
         with pytest.raises(ValueError, match=r"initial_guesses .* got \(1, 5\)"):
             fit_multi_gaussian2d(
                 img,
                 n_components=1,
                 initial_guesses=init_wrong,
-                angle="pa",  # ensure the _convert_init_theta path is executed
+                angle="pa",
                 return_model=False,
                 return_residual=False,
                 coord_type="pixel",  # DataArray has no coords; use pixel indices
@@ -2735,42 +2807,16 @@ class TestResultMetadataVersion:
 
 
 class TestBoundsFwhmMapping:
-    def _dummy_results(
-        self, da: xr.DataArray, n: int
-    ) -> tuple[
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-        xr.DataArray,
-    ]:
+    def _dummy_results(self, da: xr.DataArray, n: int) -> tuple[xr.DataArray, ...]:
         comp = xr.DataArray(np.zeros((n,), dtype=float), dims=("component",))
-        # 6 params + 6 errors + 4 derived
-        blocks = [comp.copy() for _ in range(6 + 6 + 4)]
+        # 6 params + 6 errors
+        blocks = [comp.copy() for _ in range(6 + 6)]
         offset = xr.DataArray(0.0)
         offset_e = xr.DataArray(0.0)
         success = xr.DataArray(True)
         varexp = xr.DataArray(1.0)
         resid = xr.DataArray(np.zeros_like(da.values), dims=da.dims)
-        model = xr.DataArray(np.zeros_like(da.values), dims=da.dims)
-        return (*blocks, offset, offset_e, success, varexp, resid, model)
+        return (*blocks, offset, offset_e, success, varexp, resid)
 
     def test_paired_fwhm_bounds_map_to_sigma_bounds_per_component(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2812,7 +2858,7 @@ class TestBoundsFwhmMapping:
         )
         assert isinstance(ds, xr.Dataset)
 
-        conv = mg._FWHM2SIG
+        conv = FWHM2SIG
         expected = {
             "sigma_x": [(1.0 * conv, 4.0 * conv), (2.0 * conv, 5.0 * conv)],
             "sigma_y": [(0.5 * conv, 2.0 * conv), (1.0 * conv, 3.0 * conv)],
@@ -2854,7 +2900,7 @@ class TestBoundsFwhmMapping:
         )
         assert isinstance(ds, xr.Dataset)
 
-        conv = mg._FWHM2SIG
+        conv = FWHM2SIG
         expected = {
             "sigma_x": [(1.0 * conv, 4.0 * conv), (2.0 * conv, 5.0 * conv)],
             "sigma_y": [(0.5 * conv, 2.0 * conv), (1.0 * conv, 3.0 * conv)],
@@ -2927,7 +2973,7 @@ class TestBoundsFwhmMapping:
             )
             assert isinstance(ds, xr.Dataset)
 
-            conv = mg._FWHM2SIG
+            conv = FWHM2SIG
             assert seen["bounds"] == {
                 "sigma_x": (5.0 * conv, 7.0 * conv),
                 "sigma_y": (4.0 * conv, 6.0 * conv),
@@ -3756,7 +3802,7 @@ class TestCoverageGaps:
         np.testing.assert_allclose(ds["sigma_minor_pixel"].values, 3.0, atol=0.5)
 
     def test_fwhm_keys_in_comp_dict_guesses(self):
-        """_extract_params_from_comp_dicts converts fwhm_major/fwhm_minor to sigma."""
+        """The FWHM keys of a component dictionary are converted to sigma."""
         SIG2FWHM = 2.0 * math.sqrt(2.0 * math.log(2.0))
         fwhm_maj = 4.0 * SIG2FWHM
         fwhm_min = 3.0 * SIG2FWHM
@@ -3766,8 +3812,7 @@ class TestCoverageGaps:
             [dict(amp=1.0, x0=30.0, y0=24.0, sigma_x=4.0, sigma_y=3.0, theta=0.0)],
             noise=0.01,
         )
-        # Use fwhm keys with initial_is_fwhm=False — the _extract_params_from_comp_dicts
-        # path handles these internally as sigma = fwhm * FWHM2SIG
+        # The keys give the kind of width, also with initial_is_fwhm=False.
         init = [
             {
                 "amp": 1.0,

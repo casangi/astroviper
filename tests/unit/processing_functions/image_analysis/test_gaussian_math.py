@@ -8,8 +8,10 @@ from astroviper.processing_functions.image_analysis.gaussian_math import (
     SIG2FWHM,
     _cov_to_gauss,
     _gauss_to_cov,
+    covariance_from_gaussian,
     deconvolve_gaussian,
     deconvolve_gaussian_with_errors,
+    scale_gaussian,
 )
 
 # ---------------------------------------------------------------------------
@@ -55,6 +57,50 @@ class TestCovRoundTrip:
 # ---------------------------------------------------------------------------
 # deconvolve_gaussian
 # ---------------------------------------------------------------------------
+
+
+class TestScaleGaussian:
+    """Tests for the change of the axis units of a Gaussian."""
+
+    def test_covariance_agrees_with_the_moments_of_the_profile(self):
+        """The covariance is that of a profile turned from +x toward +y."""
+        x, y = np.meshgrid(np.arange(-60.0, 61.0), np.arange(-60.0, 61.0))
+        sigma_1, sigma_2, theta = 8.0, 3.0, 0.5
+        along = x * np.cos(theta) + y * np.sin(theta)
+        across = -x * np.sin(theta) + y * np.cos(theta)
+        profile = np.exp(-0.5 * ((along / sigma_1) ** 2 + (across / sigma_2) ** 2))
+        moments = [
+            (profile * a * b).sum() / profile.sum() for a, b in ((x, x), (x, y), (y, y))
+        ]
+        np.testing.assert_allclose(
+            covariance_from_gaussian(sigma_1, sigma_2, theta), moments, rtol=1e-8
+        )
+
+    def test_equal_scales_keep_the_angle(self):
+        major, minor, theta = scale_gaussian(5.0, 2.0, 0.7, 0.1, 0.1)
+        np.testing.assert_allclose([major, minor, theta], [0.5, 0.2, 0.7])
+
+    def test_a_reversed_axis_mirrors_the_angle(self):
+        """An axis such as right ascension decreases with the pixel index."""
+        major, minor, theta = scale_gaussian(5.0, 2.0, 0.7, -0.1, 0.1)
+        np.testing.assert_allclose([major, minor, theta], [0.5, 0.2, -0.7])
+
+    def test_the_longer_axis_is_the_major_axis(self):
+        """A large scale along y makes the second principal axis the major axis."""
+        major, minor, theta = scale_gaussian(5.0, 2.0, 0.0, 1.0, 10.0)
+        np.testing.assert_allclose([major, minor, abs(theta)], [20.0, 5.0, np.pi / 2])
+
+    def test_the_inverse_scales_give_the_original(self):
+        sigma_1, sigma_2, theta = (
+            np.array([4.0, 6.0]),
+            np.array([1.0, 5.0]),
+            np.array([0.3, -1.2]),
+        )
+        scale_x, scale_y = np.array([-0.5, 2.0]), np.array([0.25, 3.0])
+        scaled = scale_gaussian(sigma_1, sigma_2, theta, scale_x, scale_y)
+        np.testing.assert_allclose(
+            scale_gaussian(*scaled, 1 / scale_x, 1 / scale_y), (sigma_1, sigma_2, theta)
+        )
 
 
 class TestDeconvolveGaussian:
