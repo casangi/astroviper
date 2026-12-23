@@ -411,9 +411,9 @@ def test_mvc_append_returns_accumulated_image_model_without_global_fft(monkeypat
     assert model_uv_xds is None
 
 
-def test_append_copies_the_model_without_an_accelerated_step(monkeypatch):
-    """The model update adds its components to the previous model in place,
-    so without an accelerated step the state is a copy of its model."""
+def test_append_keeps_the_model_without_an_accelerated_step(monkeypatch):
+    """The model update adds its components to a copy of the previous model,
+    so without an accelerated step the state is its model."""
     model = _model_dataset(2.5)
     monkeypatch.setattr(
         imager_continuum_single_field,
@@ -432,7 +432,7 @@ def test_append_copies_the_model_without_an_accelerated_step(monkeypatch):
     )
 
     np.testing.assert_array_equal(model_xds["SKY_MODEL"], 2.5)
-    assert not np.shares_memory(model_xds["SKY_MODEL"].values, model.SKY_MODEL.values)
+    assert np.shares_memory(model_xds["SKY_MODEL"].values, model.SKY_MODEL.values)
 
 
 def _static_products():
@@ -498,8 +498,8 @@ def test_finalize_reference_primary_beam_preserves_reference_frequency():
     assert image.PRIMARY_BEAM.attrs["effective_frequency_hz"] == 1.5e9
 
 
-def test_install_static_products_does_not_alias_the_cache():
-    """Per-cycle polarization conversion must not mutate cached static arrays."""
+def test_install_static_products_shares_read_only_arrays():
+    """The image shares the arrays of the cache and cannot change them."""
     static = _static_products()
     result = xr.Dataset()
     continuum_node._install_static_continuum_products(
@@ -507,16 +507,14 @@ def test_install_static_products_does_not_alias_the_cache():
         static,
     )
 
-    result["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"].data[...] = 0.0
-
-    np.testing.assert_array_equal(
-        static["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"],
-        1.0,
-    )
+    for name in result.data_vars:
+        assert np.shares_memory(result[name].values, static[name].values)
+        with pytest.raises(ValueError, match="read-only"):
+            result[name].values[...] = 0.0
 
 
 @pytest.mark.parametrize("missing", [None, "UV_SAMPLING", "UV_SAMPLING_NORMALIZATION"])
-def test_requested_static_sampling_grid_is_complete_and_independent(missing):
+def test_requested_static_sampling_grid_is_complete_and_shared(missing):
     static = _static_products()
     static["UV_SAMPLING"] = xr.DataArray(
         np.ones((1, 3, 1, 2, 2), dtype=complex),
@@ -535,8 +533,7 @@ def test_requested_static_sampling_grid_is_complete_and_independent(missing):
         result = xr.Dataset()
         continuum_node._install_static_continuum_products(result, static)
         assert result.attrs["data_groups"]["residual"]["uv_sampling"] == "UV_SAMPLING"
-        result.UV_SAMPLING.values[:] = 0
-        np.testing.assert_array_equal(static.UV_SAMPLING, 1)
+        assert np.shares_memory(result.UV_SAMPLING.values, static.UV_SAMPLING.values)
 
 
 def test_install_static_products_rejects_frequency_still_in_use():
@@ -559,7 +556,9 @@ def test_static_products_keep_their_own_metadata(monkeypatch):
             dims=("time", "frequency", "polarization", "beam_params"),
         )
         img_xds["MAX_SIDELOBE_POINT_SPREAD_FUNCTION"] = xr.DataArray(
-            np.zeros((2, 1, 2)), dims=("time", "frequency", "polarization")
+            np.zeros((2, 1, 2)),
+            dims=("time", "frequency", "polarization"),
+            attrs={"type": "point_spread_function_metadata"},
         )
         img_xds.attrs["data_groups"][image_data_group_out_name].update(
             beam_fit_params_point_spread_function="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",

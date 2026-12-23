@@ -726,14 +726,24 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
     }
 
 
+def _read_only_view(variable):
+    """``variable`` on a read-only view of its array.
+
+    The static products of the first imaging cycle are shared by every later
+    cycle: a stage that wrote into one of them would raise.
+    """
+    view = variable.values.view()
+    view.flags.writeable = False
+    return variable.copy(data=view)
+
+
 def _install_static_continuum_products(
     img_xds,
     static_xds,
     image_data_group_name="residual",
 ):
-    """Install cached PSF, PB, and beam-fit products into a residual image,
-    ``img_xds``, in place."""
-    import xarray as xr
+    """Install read-only views of the cached PSF, PB, and beam-fit products
+    into a residual image, ``img_xds``, in place."""
 
     static_variable_names = [
         "POINT_SPREAD_FUNCTION",
@@ -788,11 +798,7 @@ def _install_static_continuum_products(
             if source_coords:
                 img_xds.coords.update(source_coords)
 
-            img_xds[name] = xr.Variable(
-                source.dims,
-                source.data.copy(),
-                attrs=source.attrs.copy(),
-            )
+            img_xds[name] = _read_only_view(source.variable)
 
     data_groups = img_xds.attrs.setdefault("data_groups", {})
     residual_group = data_groups.setdefault(image_data_group_name, {})
@@ -2797,15 +2803,12 @@ def _prepare_continuum_image(
                 f"Missing: {missing}."
             )
 
-        # Keep the correlation-basis cache independent: img_xds is converted
-        # to Stokes below, while later residual updates reinstall this cache
-        # and perform that conversion exactly once per cycle.
-        static_xds = img_xds[list(static_image_variable_names)].copy(deep=True)
-        for name in static_variable_names[len(static_image_variable_names) :]:
-            # The contribution arrays are dropped from img_xds before its
-            # polarization conversion, so the cache can retain them without a
-            # second image-sized allocation.
-            static_xds[name] = img_xds[name].copy(deep=False)
+        # The image and the cache share the static products: a PSF, its beam and
+        # a primary beam are the same in the correlation and the Stokes basis,
+        # and no stage changes them.
+        for name in static_variable_names:
+            img_xds[name] = _read_only_view(img_xds[name].variable)
+        static_xds = img_xds[list(static_variable_names)].copy(deep=False)
         # The image's data groups and validation records change in place later.
         static_xds.attrs = copy.deepcopy(img_xds.attrs)
         for name in (
@@ -3166,7 +3169,11 @@ def _prepare_cached_mfs_residual_grid(input_data, input_params):
             raise KeyError(
                 f"The first MFS reduction cannot cache missing variables {missing}."
             )
-        observed_grid_xds = image_xds[cache_names].copy(deep=True)
+        # The inverse FFT works in place on the grid of image_xds, so the grid
+        # that stays in memory is a copy.
+        observed_grid_xds = image_xds[cache_names].copy(
+            deep=visibility_memory_mode == "in_memory"
+        )
         observed_grid_xds.attrs = copy.deepcopy(image_xds.attrs)
         observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
         if visibility_memory_mode == "in_place":

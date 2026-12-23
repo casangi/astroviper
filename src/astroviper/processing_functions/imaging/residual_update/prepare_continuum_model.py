@@ -690,8 +690,6 @@ def prepare_model_uv_continuum_single_field(
 
         check_residual_update(locals(), mode=CONTINUUM_SINGLE_FIELD)
 
-    import copy
-
     from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
         transform_polarization_basis,
     )
@@ -746,14 +744,11 @@ def prepare_model_uv_continuum_single_field(
     complex_dtype = np.complex64 if single_precision_image else np.complex128
 
     # The accumulated model must remain in Stokes basis for the next model
-    # update and for final restoration. Work on an independent copy.
-    model_uv_xds = model_xds.copy(deep=True)
-    model_uv_xds.attrs = copy.deepcopy(model_xds.attrs)
-
-    transform_polarization_basis(
-        model_uv_xds,
+    # update and for final restoration.
+    model_uv_xds = transform_polarization_basis(
+        model_xds,
         new_polarization_basis=instrument_polarization_basis,
-        overwrite=True,
+        overwrite=False,
     )
 
     # The direct Fourier transform predicts from the Taylor model images

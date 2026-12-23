@@ -65,7 +65,7 @@ def test_finalization_prepares_only_when_needed_and_restores_once(
     assert calls == ([] if prepared else ["prepare"]) + (["restore"] if restore else [])
     xr.testing.assert_identical(model, model_snapshot)
     xr.testing.assert_identical(result["image"].SKY_MODEL, model.SKY_MODEL)
-    assert not np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
+    assert np.shares_memory(result["image"].SKY_MODEL, model.SKY_MODEL)
     if restore:
         expected = make_continuum_image()
         processing.restore_continuum_image(

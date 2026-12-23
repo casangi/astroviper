@@ -108,9 +108,13 @@ def form_residual_grid_from_cache(
             "identical dimensions and shapes."
         )
 
+    # The residual takes the array of the model grid, unless that is read-only
+    # (e.g. received from another process).
+    model_values = model_grid.values
     residual_values = np.subtract(
         observed_grid.values,
-        model_grid.values,
+        model_values,
+        out=model_values if model_values.flags.writeable else None,
     )
     model_grid_xds[model_names["visibility"]] = xr.DataArray(
         residual_values,

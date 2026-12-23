@@ -10,7 +10,7 @@ def accumulate_continuum_model(
     """Create the accumulated continuum model for the next residual update.
 
     The model update adds its components to the model in place, so the image
-    it returns holds the model, which is copied as the model state. Cycle
+    it returns holds the model, which is the model state. Cycle
     acceleration replaces the step of the model update by its own step, which
     is added to the previous model: positional array addition, after
     validating dimensions and shapes.
@@ -25,9 +25,9 @@ def accumulate_continuum_model(
         effective ``PRIMARY_BEAM``).
     previous_model_xds : xarray.Dataset, optional
         Accumulated model returned by the preceding append node. If omitted,
-        the model of ``model_increment_xds`` is copied as the model state.
+        the model of ``model_increment_xds`` is the model state.
     model_state_variables : tuple of str, default ``("SKY_MODEL",)``
-        The variables of the model state, copied from ``model_increment_xds``
+        The variables of the model state, taken from ``model_increment_xds``
         without ``previous_model_xds``: the ``model_state_variables`` of the
         imager. MVC's retain the effective primary beam with the accumulated
         Taylor model.
@@ -39,8 +39,10 @@ def accumulate_continuum_model(
     Returns
     -------
     xarray.Dataset
-        Independent, in-memory accumulated model state containing
-        ``SKY_MODEL`` and the other ``model_state_variables``.
+        Model state containing ``SKY_MODEL`` and the other
+        ``model_state_variables``. It shares its arrays with the input, but
+        for the sum with ``previous_model_xds``, and is not changed after: the
+        next model update adds its components to a copy of the model.
 
     Raises
     ------
@@ -82,7 +84,7 @@ def accumulate_continuum_model(
                 f"variables: {missing}."
             )
 
-        return model_increment_xds[model_variable_names].copy(deep=True)
+        return model_increment_xds[model_variable_names].copy(deep=False)
 
     if not isinstance(previous_model_xds, xr.Dataset):
         raise TypeError(
@@ -108,20 +110,27 @@ def accumulate_continuum_model(
             f"{model_increment.shape} != {previous_model.shape}."
         )
 
-    accumulated_model_xds = previous_model_xds.copy(deep=True)
-    accumulated_model = accumulated_model_xds["SKY_MODEL"]
-    accumulated_model.data = accumulated_model.data + model_increment.data
-    accumulated_model.attrs = previous_model.attrs.copy()
-
-    return accumulated_model_xds
+    return previous_model_xds.assign(
+        SKY_MODEL=previous_model.copy(
+            data=previous_model.values + model_increment.values
+        )
+    )
 
 
 def install_continuum_model(img_xds, model_xds):
-    """Install an independent accumulated model in a continuum image.
+    """Install the accumulated model in a continuum image.
 
     This final-state operation is shared by the restoration node and the
-    driver's no-restoration fast path. The deep copy keeps the returned image
-    independent of the separately retained model state.
+    driver's no-restoration fast path. The image shares the array of the model
+    state.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        Continuum image. Changed in place: receives ``SKY_MODEL`` and the
+        ``model`` data group.
+    model_xds : xarray.Dataset
+        Model state of :func:`accumulate_continuum_model`.
     """
     from astroviper.utils.data_group_tools import modify_data_groups_xds
 
@@ -130,7 +139,7 @@ def install_continuum_model(img_xds, model_xds):
 
     if "SKY_MODEL" in img_xds:
         del img_xds["SKY_MODEL"]
-    img_xds["SKY_MODEL"] = model_xds["SKY_MODEL"].copy(deep=True)
+    img_xds["SKY_MODEL"] = model_xds["SKY_MODEL"].copy(deep=False)
     modify_data_groups_xds(
         img_xds,
         data_group_out_name="model",

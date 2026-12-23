@@ -205,7 +205,7 @@ def make_auto_mask_continuum(
     sky = img_xds[group["sky"]]
     img_xds[image_data_group_out["mask"]] = (
         sky.dims,
-        np.broadcast_to(mask, sky.shape).copy(),
+        np.broadcast_to(mask, sky.shape),
         {"description": "Automatic deconvolution mask.", "type": "mask"},
     )
     modify_data_groups_xds(

@@ -166,7 +166,7 @@ def _model_dataset(value, *, include_primary_beam=False):
     )
 
 
-def test_accumulate_continuum_model_copies_initial_mvc_state():
+def test_accumulate_continuum_model_takes_the_initial_mvc_state():
     """The initial MVC state retains its Taylor model and effective beam."""
     initial = _model_dataset(2.0, include_primary_beam=True)
 
@@ -177,7 +177,7 @@ def test_accumulate_continuum_model_copies_initial_mvc_state():
 
     assert set(actual.data_vars) == {"SKY_MODEL", "PRIMARY_BEAM"}
     np.testing.assert_array_equal(actual["SKY_MODEL"], initial["SKY_MODEL"])
-    assert actual["SKY_MODEL"].data is not initial["SKY_MODEL"].data
+    assert np.shares_memory(actual["SKY_MODEL"].values, initial["SKY_MODEL"].values)
 
 
 def _mfs_grid_dataset(grid_value, normalization_value=4.0):
@@ -2352,7 +2352,7 @@ def test_prepare_mfs_model_transforms_and_fourier_converts_all_terms(
     monkeypatch.setattr(
         "astroviper.processing_functions.image_analysis.transform_polarization_basis."
         "transform_polarization_basis",
-        lambda dataset, **kwargs: None,
+        lambda dataset, **kwargs: dataset.copy(deep=False),
     )
 
     fft_options = {}
