@@ -47,9 +47,7 @@ def display_jones(
         jones_xds.m.values[-1] * scale,
     ]
     pols = list(jones_xds.polarization.values)
-    from astroviper.processing_functions.simulation.measurement_set_layout import (
-        polarization_index,
-    )
+    from astroviper.utils.polarization_labels import polarization_index
 
     index = polarization_index(pols)
     data = jones_xds.JONES.isel(
