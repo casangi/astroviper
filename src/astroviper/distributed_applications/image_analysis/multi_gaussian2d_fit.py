@@ -154,6 +154,11 @@ def _unpack_params(
 # ----------------------- Multi-Gaussian model -----------------------
 
 
+def _wrap_axis_angle(theta):
+    """Return the angle in ``[-pi/2, pi/2)`` that gives the same axis as ``theta``."""
+    return (theta + np.pi / 2) % np.pi - np.pi / 2
+
+
 def _multi_gaussian2d_sum(
     X: np.ndarray,
     Y: np.ndarray,
@@ -1254,16 +1259,16 @@ def _interp_centers_world(ds: xr.Dataset, cx: np.ndarray, cy: np.ndarray) -> Non
 
     Notes
     -----
-    Ascending and descending coordinate axes are both supported. Uncertainty
-    propagation uses the local slope of each 1-D coordinate axis, estimated with
-    ``np.gradient``.
+    Ascending and descending coordinate axes are both supported. The uncertainty is
+    multiplied by the local distance between the pixels of the axis.
     """
     for name, axis in (("x0", cx), ("y0", cy)):
         index, values = _prepare_pixel_center_interp(axis)
         center = ds[f"{name}_pixel"]
         ds[f"{name}_world"] = _map_elements(np.interp, center, xp=index, fp=values)
-        slope = _map_elements(np.interp, center, xp=index, fp=np.gradient(values))
-        ds[f"{name}_world_err"] = slope * ds[f"{name}_pixel_err"]
+        step = np.abs(np.gradient(values))
+        scale = _map_elements(np.interp, center, xp=index, fp=step)
+        ds[f"{name}_world_err"] = scale * ds[f"{name}_pixel_err"]
         ds[f"{name}_world"].attrs["description"] = (
             f"Component center {name[0]} in world coordinates "
             "(interpolated from pixel index)."
@@ -1913,7 +1918,7 @@ def _canonicalize_fit_outputs(
         "sigma_major_err": xr.where(is_major_sx, sx_e, sy_e),
         "sigma_minor": xr.where(is_major_sx, sy, sx),
         "sigma_minor_err": xr.where(is_major_sx, sy_e, sx_e),
-        "theta": (theta + np.pi / 2) % np.pi - np.pi / 2,
+        "theta": _wrap_axis_angle(theta),
         "theta_err": th_e,
         "offset": offset,
         "offset_err": offset_e,
@@ -1981,7 +1986,9 @@ def _scale_shape_with_errors(
             )
             for change in (step, -step)
         )
-        return (above - below) / (2.0 * step)
+        difference = above - below
+        difference[2] = _wrap_axis_angle(difference[2])
+        return difference / (2.0 * step)
 
     new_major_err, new_minor_err = np.hypot(
         _derivative(0)[:2] * sigma_major_err, _derivative(1)[:2] * sigma_minor_err
@@ -2113,7 +2120,7 @@ def _build_published_parameter_dataset(
             center = _map_elements(np.interp, fit[name], xp=source, fp=index)
             scale = _local_pixel_scale(axis, center)
             centers[f"{name}_pixel"] = center
-            centers[f"{name}_pixel_err"] = fit[f"{name}_err"] / scale
+            centers[f"{name}_pixel_err"] = fit[f"{name}_err"] / np.abs(scale)
             scales.append(scale)
         shapes = {
             "pixel": _scaled_shape(*(1.0 / scale for scale in scales)),

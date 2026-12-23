@@ -1625,6 +1625,44 @@ class TestAxisUnits:
                 err_msg=name,
             )
 
+    @pytest.mark.parametrize("coord_type", ["pixel", "world"])
+    @pytest.mark.parametrize("x_sign, y_sign", [(-1, 1), (1, -1), (-1, -1)])
+    def test_a_descending_axis_keeps_the_uncertainties(
+        self,
+        plane: np.ndarray,
+        pixel_fit: xr.Dataset,
+        coord_type: str,
+        x_sign: int,
+        y_sign: int,
+    ) -> None:
+        """Right ascension and ``l`` decrease with the pixel index."""
+        step = 0.1
+        x, y = (
+            sign * step * np.arange(size)
+            for sign, size in zip((x_sign, y_sign), plane.shape, strict=True)
+        )
+        fit = fit_multi_gaussian2d(self._image(plane, x, y), 1, coord_type=coord_type)
+        names = [name for name in pixel_fit.data_vars if name.endswith("_pixel_err")]
+        assert {"x0_pixel_err", "y0_pixel_err"} < set(names)
+        for name in names:
+            unit = 1.0 if name.startswith("theta") else step
+            world_name = name.replace("pixel", "world")
+            np.testing.assert_allclose(
+                fit[name], pixel_fit[name], rtol=1e-5, err_msg=name
+            )
+            np.testing.assert_allclose(
+                fit[world_name], unit * pixel_fit[name], rtol=1e-5, err_msg=world_name
+            )
+
+    @pytest.mark.parametrize(
+        "theta", [-np.pi / 2, 0.0, 1.0, np.pi / 2 - 1e-4, np.pi / 2]
+    )
+    def test_equal_scales_keep_the_angle_uncertainty(self, theta: float) -> None:
+        """The angle has a jump of pi at the y axis; its uncertainty has none."""
+        shape = (np.array([value]) for value in (8.0, 3.0, theta, 0.1, 0.05, 0.01))
+        scaled = mg._scale_shape_with_errors(*shape, np.array([0.2]), np.array([0.2]))
+        np.testing.assert_allclose(scaled[3:], [[0.02], [0.01], [0.01]], rtol=1e-6)
+
     def test_bounds_are_in_axis_units(
         self, plane: np.ndarray, pixel_fit: xr.Dataset
     ) -> None:
