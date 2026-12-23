@@ -13,11 +13,13 @@ namespace astroviper {
 // any alignment. Every sample is read in double precision, so a kernel needs
 // no converted or contiguous copy of its input.
 template <typename Single, typename Double> class SampleView {
-    const unsigned char* data_;
-    std::array<std::ptrdiff_t, 4> strides_;  // in bytes
-    bool single_;
+    const unsigned char* data_ = nullptr;
+    std::array<std::ptrdiff_t, 4> strides_{};  // in bytes
+    bool single_ = false;
 
 public:
+    SampleView() = default;  // no samples, for a kernel that does not read them
+
     SampleView(const void* data, const std::array<std::ptrdiff_t, 4>& strides, bool single)
         : data_(static_cast<const unsigned char*>(data)), strides_(strides), single_(single) {}
 

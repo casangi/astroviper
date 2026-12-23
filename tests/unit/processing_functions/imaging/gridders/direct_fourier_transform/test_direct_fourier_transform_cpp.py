@@ -376,6 +376,33 @@ def test_an_image_without_pixels_sums_only_the_normalization(n_l, n_m):
     np.testing.assert_array_equal(psf_normalization, expected)
 
 
+def test_samples_are_read_in_their_own_storage():
+    """Single precision, and one channel or polarization of a larger array, give
+    the bits of contiguous double-precision copies of the same samples."""
+    inp = _inputs()
+    single = dict(
+        vis_data=inp["vis_data"].astype(np.complex64),
+        weight=inp["weight"].astype(np.float32),
+    )
+    strided = {k: np.repeat(v, 2, axis=-1)[..., ::2] for k, v in single.items()}
+    double = dict(
+        vis_data=single["vis_data"].astype(np.complex128),
+        weight=single["weight"].astype(np.float64),
+    )
+    outputs = []
+    for samples in (double, single, strided):
+        image, normalization = _empty(inp)
+        dft_image(image, normalization, *_image_args(dict(inp, **samples)))
+        psf, psf_normalization = _empty(inp, dtype=np.float64)
+        dft_image_uv_sampling(
+            psf, psf_normalization, *_uv_sampling_args(dict(inp, **samples))
+        )
+        outputs.append((image, normalization, psf, psf_normalization))
+    for other in outputs[1:]:
+        for expected, result in zip(outputs[0], other, strict=True):
+            np.testing.assert_array_equal(result, expected)
+
+
 def test_calls_accumulate():
     inp_a, inp_b = _inputs(seed=4), _inputs(seed=5)
     image, normalization = _empty(inp_a)
@@ -523,7 +550,15 @@ def test_binding_validation():
     with pytest.raises(RuntimeError, match="image column"):
         dft_image(image, normalization, *_image_args(bad))
     # the large inputs are never converted: another dtype is refused
-    bad = dict(inp, vis_data=inp["vis_data"].astype(np.complex64))
+    bad = dict(inp, vis_data=inp["vis_data"].real.copy())
+    with pytest.raises(
+        RuntimeError, match="vis_data.*expected native complex64 or complex128"
+    ):
+        dft_image(image, normalization, *_image_args(bad))
+    bad = dict(inp, weight=inp["weight"].astype(np.int64))
+    with pytest.raises(RuntimeError, match="weight.*expected native float32 or"):
+        dft_image(image, normalization, *_image_args(bad))
+    bad = dict(inp, uvw=inp["uvw"].astype(np.float32))
     with pytest.raises(TypeError):
         dft_image(image, normalization, *_image_args(bad))
     vis = np.zeros(inp["vis_data"].shape, dtype=np.complex128)

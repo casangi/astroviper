@@ -185,9 +185,9 @@ struct PlaneSamples {
 // n_components = 2: weight * vis (re, im); 1: weight (the uv sampling).
 template <int NComponents>
 PlaneSamples collect_samples(
-    double* normalization, const std::complex<double>* vis_data, const double* uvw,
+    double* normalization, const astroviper::ComplexSamples& vis_data, const double* uvw,
     const double* frequency_coord, const std::int64_t* frequency_map,
-    const std::int64_t* time_map, const std::int64_t* pol_map, const double* weight,
+    const std::int64_t* time_map, const std::int64_t* pol_map, const astroviper::RealSamples& weight,
     std::int64_t m_chan, std::int64_t m_pol, std::int64_t n_planes, std::int64_t n_time,
     std::int64_t n_baseline, std::int64_t n_vis_chan, std::int64_t n_pol) {
     std::vector<double> scale(static_cast<std::size_t>(n_vis_chan));
@@ -195,10 +195,11 @@ PlaneSamples collect_samples(
 
     // weighted value of one polarization of a sample; false if the sample is
     // skipped: a NaN value or a zero weight (a zero visibility is imaged)
-    auto sample_value = [&](std::int64_t index, double* out) -> bool {
-        const double sample_weight = astroviper::scalar_load(weight, index);
+    auto sample_value = [&](std::int64_t t, std::int64_t b, std::int64_t c, std::int64_t p,
+                            double* out) -> bool {
+        const double sample_weight = weight(t, b, c, p);
         if constexpr (NComponents == 2) {
-            const std::complex<double> weighted = astroviper::scalar_load(vis_data, index) * sample_weight;
+            const std::complex<double> weighted = vis_data(t, b, c, p) * sample_weight;
             if (std::isnan(weighted.real()) || std::isnan(weighted.imag())) return false;
             if (sample_weight == 0.0) return false;
             astroviper::scalar_store(out, 0, weighted.real());
@@ -220,9 +221,8 @@ PlaneSamples collect_samples(
             if (!std::isfinite(astroviper::scalar_load(uvw_b, 0)) || !std::isfinite(astroviper::scalar_load(uvw_b, 1)) || !std::isfinite(astroviper::scalar_load(uvw_b, 2)))
                 continue;
             for (std::int64_t c = 0; c < n_vis_chan; ++c) {
-                const std::int64_t base = ((t * n_baseline + b) * n_vis_chan + c) * n_pol;
                 bool any = false;
-                for (std::int64_t p = 0; p < n_pol && !any; ++p) any = sample_value(base + p, value);
+                for (std::int64_t p = 0; p < n_pol && !any; ++p) any = sample_value(t, b, c, p, value);
                 if (any) ++samples.plane_start[astroviper::scalar_load(time_map, t) * m_chan + astroviper::scalar_load(frequency_map, c) + 1];
             }
         }
@@ -244,18 +244,17 @@ PlaneSamples collect_samples(
             if (!std::isfinite(astroviper::scalar_load(uvw_b, 0)) || !std::isfinite(astroviper::scalar_load(uvw_b, 1)) || !std::isfinite(astroviper::scalar_load(uvw_b, 2)))
                 continue;
             for (std::int64_t c = 0; c < n_vis_chan; ++c) {
-                const std::int64_t base = ((t * n_baseline + b) * n_vis_chan + c) * n_pol;
                 const std::int64_t a_time = astroviper::scalar_load(time_map, t);
                 const std::int64_t a_chan = astroviper::scalar_load(frequency_map, c);
                 const std::int64_t plane = a_time * m_chan + a_chan;
                 const std::int64_t k = cursor[plane];
                 bool any = false;
                 for (std::int64_t p = 0; p < n_pol; ++p) {
-                    if (!sample_value(base + p, value)) continue;
+                    if (!sample_value(t, b, c, p, value)) continue;
                     any = true;
                     double* stored = samples.values.data() + (k * n_pol + p) * NComponents;
                     for (int i = 0; i < NComponents; ++i) astroviper::scalar_store(stored, i, astroviper::scalar_load(value, i));
-                    astroviper::scalar_add(normalization, (a_time * m_chan + a_chan) * m_pol + astroviper::scalar_load(pol_map, p), astroviper::scalar_load(weight, base + p));
+                    astroviper::scalar_add(normalization, (a_time * m_chan + a_chan) * m_pol + astroviper::scalar_load(pol_map, p), weight(t, b, c, p));
                 }
                 if (!any) continue;
                 samples.u[k] = astroviper::scalar_load(uvw_b, 0) * scale[c];
@@ -436,9 +435,9 @@ void cos_sin_turns(const double* turns, double* cos_values, double* sin_values,
 
 template <typename ImageT>
 void dft_image(
-    ImageT* image, double* normalization, const std::complex<double>* vis_data,
+    ImageT* image, double* normalization, const astroviper::ComplexSamples& vis_data,
     const double* uvw, const double* frequency_coord, const std::int64_t* frequency_map,
-    const std::int64_t* time_map, const std::int64_t* pol_map, const double* weight,
+    const std::int64_t* time_map, const std::int64_t* pol_map, const astroviper::RealSamples& weight,
     const double* l, const double* m, std::int64_t m_time, std::int64_t m_chan,
     std::int64_t m_pol, std::int64_t n_l, std::int64_t n_m, std::int64_t n_time,
     std::int64_t n_baseline, std::int64_t n_vis_chan, std::int64_t n_pol,
@@ -455,13 +454,13 @@ template <typename ImageT>
 void dft_image_uv_sampling(
     ImageT* image, double* normalization, const double* uvw, const double* frequency_coord,
     const std::int64_t* frequency_map, const std::int64_t* time_map,
-    const std::int64_t* pol_map, const double* weight, const double* l, const double* m,
+    const std::int64_t* pol_map, const astroviper::RealSamples& weight, const double* l, const double* m,
     std::int64_t m_time, std::int64_t m_chan, std::int64_t m_pol, std::int64_t n_l,
     std::int64_t n_m, std::int64_t n_time, std::int64_t n_baseline, std::int64_t n_vis_chan,
     std::int64_t n_pol, int processing_function_threads) {
     const std::int64_t n_planes = m_time * m_chan;
     const PlaneSamples samples = collect_samples<1>(
-        normalization, nullptr, uvw, frequency_coord, frequency_map, time_map, pol_map, weight,
+        normalization, {}, uvw, frequency_coord, frequency_map, time_map, pol_map, weight,
         m_chan, m_pol, n_planes, n_time, n_baseline, n_vis_chan, n_pol);
     image_samples<ImageT, 1>(image, samples, pol_map, l, m, m_pol, n_planes, n_l, n_m,
                              n_pol, processing_function_threads);
@@ -597,9 +596,9 @@ void dft_predict(
 // Explicit instantiations.
 #define DFT_IMAGE_INSTANTIATE(IMAGET)                                                         \
     template void dft_image<IMAGET>(                                                           \
-        IMAGET*, double*, const std::complex<double>*, const double*, const double*,          \
-        const std::int64_t*, const std::int64_t*, const std::int64_t*, const double*,         \
-        const double*, const double*, std::int64_t, std::int64_t, std::int64_t, std::int64_t, \
+        IMAGET*, double*, const astroviper::ComplexSamples&, const double*, const double*,    \
+        const std::int64_t*, const std::int64_t*, const std::int64_t*,                        \
+        const astroviper::RealSamples&, const double*, const double*, std::int64_t, std::int64_t, std::int64_t, std::int64_t, \
         std::int64_t, std::int64_t, std::int64_t, std::int64_t, std::int64_t, int);
 
 DFT_IMAGE_INSTANTIATE(float)
@@ -611,9 +610,9 @@ DFT_IMAGE_INSTANTIATE(std::complex<double>)
 #define DFT_UV_SAMPLING_INSTANTIATE(IMAGET)                                                    \
     template void dft_image_uv_sampling<IMAGET>(                                              \
         IMAGET*, double*, const double*, const double*, const std::int64_t*,                  \
-        const std::int64_t*, const std::int64_t*, const double*, const double*, const double*, \
-        std::int64_t, std::int64_t, std::int64_t, std::int64_t, std::int64_t, std::int64_t,   \
-        std::int64_t, std::int64_t, std::int64_t, int);
+        const std::int64_t*, const std::int64_t*, const astroviper::RealSamples&,             \
+        const double*, const double*, std::int64_t, std::int64_t, std::int64_t, std::int64_t, \
+        std::int64_t, std::int64_t, std::int64_t, std::int64_t, std::int64_t, int);
 
 DFT_UV_SAMPLING_INSTANTIATE(float)
 DFT_UV_SAMPLING_INSTANTIATE(double)

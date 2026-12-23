@@ -1266,7 +1266,7 @@ BINDING_VALIDATION = (
     "weight_shape",
     "l_hemisphere",
     "m_length",
-    "vis_complex64",
+    "vis_float64",
     "uv_image_complex",
 )
 

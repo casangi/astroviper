@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -250,9 +251,9 @@ bool allocate(Scratch& s, const Plan& p, int support, i64 n_pol, i64 n_chan, i64
     return true;
 }
 
-// What a gridder call adds: the visibilities times the weights (anti_alias_grid,
-// complex128 or complex64 visibilities) or the weights (uv sampling).
-enum class Source { vis128, vis64, weight };
+// What a gridder call adds: the visibilities times the weights
+// (anti_alias_grid) or the weights (uv sampling).
+enum class Source { visibility, weight };
 
 // One anti_alias_grid or anti_alias_grid_uv_sampling call on its team;
 // kSingle: a complex64 grid. worker(w) is worker w's whole part of the call.
@@ -355,10 +356,10 @@ private:
             if (u_center - support_center < 0) continue;
             if (v_center - support_center < 0) continue;
             // each polarization's terms and liveness
+            const i64 i_time = i_tb / c_.n_baseline, i_baseline = i_tb % c_.n_baseline;
             int live = 0;
             for (i64 p = 0; p < n_pol; ++p) {
-                const i64 at = s * n_pol + p;
-                const double weight = load<double>(c_.weight, at);
+                const double weight = c_.weight(i_time, i_baseline, i_chan, p);
                 double wr = weight, wi = weight;
                 bool is_live;
                 if constexpr (kSource == Source::weight) {
@@ -366,14 +367,10 @@ private:
                     is_live = !(std::isnan(weight) || weight == 0.0);
                 } else {
                     // grid.cpp:158-165: vis * weight componentwise, unless a part is NaN or
-                    // both are zero. A complex64 visibility is widened exactly.
-                    if constexpr (kSource == Source::vis64) {
-                        wr = static_cast<double>(load<float>(c_.vis, 2 * at)) * weight;
-                        wi = static_cast<double>(load<float>(c_.vis, 2 * at + 1)) * weight;
-                    } else {
-                        wr = load<double>(c_.vis, 2 * at) * weight;
-                        wi = load<double>(c_.vis, 2 * at + 1) * weight;
-                    }
+                    // both are zero
+                    const std::complex<double> vis = c_.vis(i_time, i_baseline, i_chan, p);
+                    wr = vis.real() * weight;
+                    wi = vis.imag() * weight;
                     is_live = !(std::isnan(wr) || std::isnan(wi)) && !(wr == 0.0 && wi == 0.0);
                 }
                 s_.wr[j * n_pol + p] = wr;
@@ -392,7 +389,7 @@ private:
                                               v_center_indx - v_pos, s_.kv + j * S);
             s_.uc[j] = u_center_indx;
             s_.vc[j] = v_center_indx;
-            const i64 a_time = load<i64>(c_.time_map, i_tb / c_.n_baseline);
+            const i64 a_time = load<i64>(c_.time_map, i_time);
             s_.tc[j] = (a_time * c_.m_chan + load<i64>(c_.frequency_map, i_chan)) * c_.m_pol;
             if (count) {
                 const i64 bin = u_center_indx / p_.bin;
@@ -580,8 +577,9 @@ bool run_grid(const GridCall& c, const Kernels& kernels, const Plan& plan, Scrat
 }
 
 // A gridder call of either entry: its plan and scratch, then its team for its
-// grid and source element types.
-Path run_gridder(const GridCall& call, Source source, const Tuning& tuning, Stats* stats) noexcept {
+// grid's element type.
+template <Source kSource>
+Path run_gridder(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept {
     Stats local;
     Stats& st = stats != nullptr ? *stats : local;
     st = Stats{};
@@ -610,21 +608,9 @@ Path run_gridder(const GridCall& call, Source source, const Tuning& tuning, Stat
               scratch.uv_scale_u, scratch.uv_scale_v);
     const Kernels& k = kernels(call.isa);
     const bool single = call.grid_type == Element::complex64;
-    bool ran = false;
-    switch (source) {
-        case Source::vis128:
-            ran = single ? run_grid<true, Source::vis128>(call, k, plan, scratch, tuning, st)
-                         : run_grid<false, Source::vis128>(call, k, plan, scratch, tuning, st);
-            break;
-        case Source::vis64:
-            ran = single ? run_grid<true, Source::vis64>(call, k, plan, scratch, tuning, st)
-                         : run_grid<false, Source::vis64>(call, k, plan, scratch, tuning, st);
-            break;
-        case Source::weight:
-            ran = single ? run_grid<true, Source::weight>(call, k, plan, scratch, tuning, st)
-                         : run_grid<false, Source::weight>(call, k, plan, scratch, tuning, st);
-            break;
-    }
+    const bool ran = single
+                         ? run_grid<true, kSource>(call, k, plan, scratch, tuning, st)
+                         : run_grid<false, kSource>(call, k, plan, scratch, tuning, st);
     if (!ran) {
         st.decline = Decline::thread_start;
         return Path::declined;
@@ -827,13 +813,11 @@ i64 grid_scratch_bytes(i64 block, int support, i64 n_pol, i64 n_chan, i64 m_u, i
 }
 
 Path grid_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept {
-    const Source source =
-        call.vis_type == Element::complex64 ? Source::vis64 : Source::vis128;
-    return run_gridder(call, source, tuning, stats);
+    return run_gridder<Source::visibility>(call, tuning, stats);
 }
 
 Path uv_call(const GridCall& call, const Tuning& tuning, Stats* stats) noexcept {
-    return run_gridder(call, Source::weight, tuning, stats);
+    return run_gridder<Source::weight>(call, tuning, stats);
 }
 
 i64 degrid_scratch_bytes(int support, i64 n_pol, i64 n_chan, int workers) {

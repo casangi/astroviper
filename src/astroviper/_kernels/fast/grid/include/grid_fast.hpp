@@ -49,6 +49,7 @@
 
 #include "grid_fast_kernels.hpp"
 #include "isa.hpp"
+#include "sample_view.hpp"
 
 namespace grid_fast {
 
@@ -69,11 +70,10 @@ enum class Element { complex64, complex128 };
 constexpr i64 kDegridChunk = 1024;
 
 // An anti_alias_grid or anti_alias_grid_uv_sampling call the binding
-// accepted. The input arrays are C-contiguous with the reference's dtypes and
-// shapes and are read by memcpy, at any alignment: vis_data (complex128, or
-// complex64, which is widened exactly to double as it is read; not read by uv
-// sampling), uvw, frequency_coord and weight (float64), the three maps
-// (int64). grid and normalization are aligned; cgk_1D is aligned (the binding
+// accepted. vis_data (not read by uv sampling) and weight are read through
+// their views, in double precision. The other input arrays are C-contiguous
+// with the reference's dtypes and shapes and are read by memcpy, at any
+// alignment: uvw and frequency_coord (float64), the three maps (int64). grid and normalization are aligned; cgk_1D is aligned (the binding
 // gives an aligned copy of a misaligned one), as the reference's kernel lookup
 // dereferences it. All extents are int64 (each within int, which the binding
 // checks).
@@ -81,14 +81,13 @@ struct GridCall {
     void* grid;  // (m_time, m_chan, m_pol, m_u, m_v), complex64 or complex128
     Element grid_type;
     double* normalization;  // (m_time, m_chan, m_pol)
-    const unsigned char* vis;  // (n_time, n_baseline, n_chan, n_pol); uv sampling: none
-    Element vis_type;
+    astroviper::ComplexSamples vis;  // (n_time, n_baseline, n_chan, n_pol); uv sampling: empty
     const unsigned char* uvw;  // (n_time, n_baseline, 3)
     const unsigned char* frequency_coord;  // (n_chan,)
     const unsigned char* frequency_map;    // (n_chan,), values in [0, m_chan)
     const unsigned char* time_map;         // (n_time,), values in [0, m_time)
     const unsigned char* pol_map;          // (n_pol,), values in [0, m_pol)
-    const unsigned char* weight;           // (n_time, n_baseline, n_chan, n_pol)
+    astroviper::RealSamples weight;        // (n_time, n_baseline, n_chan, n_pol)
     const double* cgk_1D;
     i64 m_time, m_chan, m_pol, m_u, m_v;
     i64 n_time, n_baseline, n_chan, n_pol;

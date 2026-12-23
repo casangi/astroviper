@@ -200,22 +200,15 @@ class GridderDirectFourierTransform(Gridder):
         time_map, frequency_map, polarization_map = checked_plane_maps(
             ms_xds, grid.shape[:3], time_map, frequency_map, polarization_map
         )
-        # The bindings take the visibilities, uvw and weights without conversion.
         uvw = np.ascontiguousarray(
             ms_xds[ms_data_group_in["uvw"]].values, dtype=np.float64
         )
-        weight = np.ascontiguousarray(weights, dtype=np.float64)
         frequency_coord = np.ascontiguousarray(
             ms_xds.frequency.values, dtype=np.float64
         )
         l, m = image_direction_cosines(img_xds)
         correlated_data = (
-            (
-                np.ascontiguousarray(
-                    ms_xds[ms_data_group_in["correlated_data"]].values,
-                    dtype=np.complex128,
-                ),
-            )
+            (ms_xds[ms_data_group_in["correlated_data"]].values,)
             if with_correlated_data
             else ()
         )
@@ -228,7 +221,7 @@ class GridderDirectFourierTransform(Gridder):
             frequency_map,
             time_map,
             polarization_map,
-            weight,
+            weights,
             l,
             m,
             processing_function_threads=processing_function_threads,

@@ -89,8 +89,10 @@ field ``small_angle``:
     polarization sums more than 2**1000 of |re| + |im|; and when a buffer
     cannot be allocated or a thread started.
 
-Misaligned inputs (Dask's deserialised arrays) are read through aligned
-copies; the image and the normalization are written in place at any
+``vis_data`` and ``weight`` are read in place in double precision: they can be
+of single or double precision, with any strides and at any alignment. Other
+misaligned inputs (Dask's deserialised arrays) are read through aligned copies;
+the image and the normalization are written in place at any
 alignment. ``ISA`` is the instruction set that ``isa="best"`` selects here
 (``"avx2"`` when the CPU has it, else ``"generic"``); ``bind(entry,
 isa="generic")`` runs the baseline routines, with the same bits.

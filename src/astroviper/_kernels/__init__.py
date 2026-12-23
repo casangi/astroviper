@@ -35,11 +35,11 @@ kernel         entries                           implementations
 ``grid=ref1``'s grids and normalizations bit for bit (the reference gridder
 at one thread; the reference's grids at more than one thread change from run
 to run), and the reference's degridded visibilities. A call they decline
-runs the reference as given, on ``processing_function_threads`` threads;
-imaging makes two kinds of such calls from real data, a float32 ``weight``
-(natural weighting of data converted from an MSv2) and cube imaging's
-strided per-channel ``vis_data`` (``_kernels.fast.grid`` lists the rules and
-measures them).
+runs the reference as given, on ``processing_function_threads`` threads
+(``_kernels.fast.grid`` lists the rules). ``grid=fast`` reads ``vis_data`` and
+``weight`` in single or double precision with any strides, as the reference
+does; ``grid=gpu`` declines a float32 ``weight`` (natural weighting of data
+converted from an MSv2) and cube imaging's strided per-channel ``vis_data``.
 ``dft=fast`` gives the reference's bits on the planes that its path B
 computes with engine R; its path S and its engine O, which path B's engine
 rule takes for dense mirror-symmetric planes, agree to rounding.

@@ -19,8 +19,9 @@ against ``grid_cases.classify``), and gives, for each entry:
   an accepted one the bits of the reference at one thread (NaN-aware), on
   aligned copies of a misaligned call's arrays.
 
-A complex64 ``vis_data`` of ``anti_alias_grid`` is a positive row; a float64, ``>c16``, ``>c8``, non-contiguous complex64 or list
-``vis_data`` still declines. Every entry has positive controls on each dtype
+The gridders take ``vis_data`` and ``weight`` in single or double precision
+with any strides (positive rows); a float64, ``>c16``, ``>c8`` or list
+``vis_data`` declines. Every entry has positive controls on each dtype
 pair it takes, the subset rule of the shared corpus (fast takes => the
 reference runs the call as given) holds on every row, and the ``int`` range
 predicate is tested through ``_exceeds_int`` on shapes only (such arrays are
@@ -136,15 +137,15 @@ CORPUS_EXPECTED = {
     "normalization_in_grid": OVERLAP,
     "vis_complex64": FAST,
     "vis_float64": VIS_TYPE,
-    "vis_strided": {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
+    "vis_strided": {GRID: FAST, DEGRID: CONTIGUITY},
     "vis_list": VIS_TYPE,
     "vis_big_endian": VIS_TYPE,
     "vis_readonly": {GRID: FAST, DEGRID: READ_ONLY},
     "vis_misaligned": FAST,
     "vis_short": SHAPES,
     "vis_in_grid": OVERLAP,
-    "weight_float32": ARRAY_TYPE,
-    "weight_strided": ARRAY_TYPE,
+    "weight_float32": FAST,
+    "weight_strided": FAST,
     "weight_misaligned": FAST,
     "weight_short": SHAPES,
     "uvw_float32": ARRAY_TYPE,
@@ -234,6 +235,19 @@ def _strided_complex64(vis, call):
     return np.repeat(vis.astype(C64), 2, axis=-1)[..., ::2]
 
 
+def _strided_float32(weight, call):
+    return np.repeat(weight.astype(np.float32), 2, axis=-1)[..., ::2]
+
+
+def _after_strided_weights(normalization, call):
+    """The normalization in the last bytes of the memory that strided weights
+    span."""
+    parent = np.repeat(call.values["weight"], 2, axis=-1)
+    call.values["weight"] = parent[..., ::2]
+    view = parent.reshape(-1)[-normalization.size - 1 : -1]
+    return view.reshape(normalization.shape)
+
+
 def _integer_uvw(uvw, call):
     """Whole metres: every offset is 0 (1 and 2 cells per metre), so a
     support-1 linear lookup reads the table values 0 and 1 only."""
@@ -300,7 +314,25 @@ LANE_ROWS = [
             {GRID: gc.RUNS, DEGRID: gc.RAISES},
             _changed(vis_data=_strided_complex64),
         ),
-        {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
+        {GRID: FAST, DEGRID: CONTIGUITY},
+    ),
+    (
+        gc.Row(
+            "samples_single_precision_strided",
+            dict.fromkeys(gc.GRID_ENTRIES, gc.RUNS),
+            _changed(vis_data=_strided_complex64, weight=_strided_float32),
+            "one channel of a chunk of float32 weights, as imaging gives it",
+        ),
+        FAST,
+    ),
+    (
+        gc.Row(
+            "normalization_between_weights",
+            dict.fromkeys(gc.GRID_ENTRIES, gc.ALIASED),
+            _changed(normalization=_after_strided_weights),
+            "past the first weight.nbytes bytes of the weights' memory",
+        ),
+        OVERLAP,
     ),
     (
         gc.Row(

@@ -96,9 +96,11 @@ static VisibilityShape visibility_shape(const py::buffer_info& uvw_info,
 // untyped py::array and the binding dispatches on its dtype, so pybind11
 // cannot silently cast it into a temporary copy (which would drop the
 // writes). The normalization accumulator is float64, checked the same way.
-// The large read-only inputs (visibilities, weights, uvw) are taken with
-// .noconvert(): an array of another dtype or layout is refused instead of
-// copied. Python owns every array; the GIL is released during the compute.
+// The visibilities (complex64 or complex128) and the weights (float32 or
+// float64) are untyped for the same reason: the kernel reads them in double
+// precision with their own strides. uvw is taken with .noconvert(): another
+// dtype or layout is refused instead of copied. Python owns every array; the
+// GIL is released during the compute.
 // ---------------------------------------------------------------------------
 static void check_image(const py::buffer_info& image_info, const py::buffer_info& norm_info,
                         const py::array& normalization) {
@@ -118,13 +120,13 @@ static void check_image(const py::buffer_info& image_info, const py::buffer_info
 void dft_image_bind(
     py::array                                                        image,           // (m_time, m_chan, m_pol, n_l, n_m) float32/float64/complex64/complex128, writable
     py::array                                                        normalization,   // (m_time, m_chan, m_pol) float64, writable
-    py::array_t<cdbl,    py::array::c_style>                         vis_data,        // (n_time, n_baseline, n_vis_chan, n_pol) complex128
+    py::array                                                        vis_data,        // (n_time, n_baseline, n_vis_chan, n_pol) complex64/complex128
     py::array_t<double,  py::array::c_style>                         uvw,             // (n_time, n_baseline, 3) float64, metres
     py::array_t<double,  py::array::c_style | py::array::forcecast>  frequency_coord, // (n_vis_chan,) Hz
     py::array_t<int64_t, py::array::c_style>                         frequency_map,   // (n_vis_chan,)
     py::array_t<int64_t, py::array::c_style>                         time_map,        // (n_time,)
     py::array_t<int64_t, py::array::c_style>                         pol_map,         // (n_pol,)
-    py::array_t<double,  py::array::c_style>                         weight,          // (n_time, n_baseline, n_vis_chan, n_pol) float64
+    py::array                                                        weight,          // (n_time, n_baseline, n_vis_chan, n_pol) float32/float64
     py::array_t<double,  py::array::c_style | py::array::forcecast>  l,               // (n_l,) direction cosines
     py::array_t<double,  py::array::c_style | py::array::forcecast>  m,               // (n_m,) direction cosines
     int processing_function_threads
@@ -139,9 +141,7 @@ void dft_image_bind(
     const VisibilityShape s = visibility_shape(uvw_info, vis_info, "vis_data");
     if (wt_info.ndim != 4 || wt_info.shape != vis_info.shape)
         throw std::runtime_error("weight must have the shape of vis_data");
-    require_c_contiguous(vis_info, "vis_data");
     require_c_contiguous(uvw_info, "uvw");
-    require_c_contiguous(wt_info, "weight");
 
     const int64_t m_time = image_info.shape[0], m_chan = image_info.shape[1],
                   m_pol = image_info.shape[2], n_l = image_info.shape[3],
@@ -155,9 +155,11 @@ void dft_image_bind(
 
     const py::dtype dtype = image.dtype();
     double* norm_ptr = static_cast<double*>(norm_info.ptr);
-    const cdbl* vis_ptr = static_cast<const cdbl*>(vis_info.ptr);
+    const auto vis = astroviper::complex_samples(
+        vis_data, {s.n_time, s.n_baseline, s.n_vis_chan, s.n_pol}, "vis_data");
     const double* uvw_ptr = static_cast<const double*>(uvw_info.ptr);
-    const double* wt_ptr = static_cast<const double*>(wt_info.ptr);
+    const auto wt = astroviper::real_samples(
+        weight, {s.n_time, s.n_baseline, s.n_vis_chan, s.n_pol}, "weight");
     const double* freq_ptr = frequency_coord.data();
     const int64_t* freq_map_ptr = frequency_map.data();
     const int64_t* time_map_ptr = time_map.data();
@@ -170,8 +172,8 @@ void dft_image_bind(
         ImageT* image_ptr = static_cast<ImageT*>(image_info.ptr);
         py::gil_scoped_release release;
         direct_fourier_transform::dft_image<ImageT>(
-            image_ptr, norm_ptr, vis_ptr, uvw_ptr, freq_ptr, freq_map_ptr, time_map_ptr,
-            pol_map_ptr, wt_ptr, l_ptr, m_ptr, m_time, m_chan, m_pol, n_l, n_m, s.n_time,
+            image_ptr, norm_ptr, vis, uvw_ptr, freq_ptr, freq_map_ptr, time_map_ptr,
+            pol_map_ptr, wt, l_ptr, m_ptr, m_time, m_chan, m_pol, n_l, n_m, s.n_time,
             s.n_baseline, s.n_vis_chan, s.n_pol, processing_function_threads);
     };
     if (dtype.equal(py::dtype::of<double>())) {
@@ -195,7 +197,7 @@ void dft_image_uv_sampling_bind(
     py::array_t<int64_t, py::array::c_style>                         frequency_map,   // (n_vis_chan,)
     py::array_t<int64_t, py::array::c_style>                         time_map,        // (n_time,)
     py::array_t<int64_t, py::array::c_style>                         pol_map,         // (n_pol,)
-    py::array_t<double,  py::array::c_style>                         weight,          // (n_time, n_baseline, n_vis_chan, n_pol) float64
+    py::array                                                        weight,          // (n_time, n_baseline, n_vis_chan, n_pol) float32/float64
     py::array_t<double,  py::array::c_style | py::array::forcecast>  l,               // (n_l,)
     py::array_t<double,  py::array::c_style | py::array::forcecast>  m,               // (n_m,)
     int processing_function_threads
@@ -208,7 +210,6 @@ void dft_image_uv_sampling_bind(
     check_image(image_info, norm_info, normalization);
     const VisibilityShape s = visibility_shape(uvw_info, wt_info, "weight");
     require_c_contiguous(uvw_info, "uvw");
-    require_c_contiguous(wt_info, "weight");
 
     const int64_t m_time = image_info.shape[0], m_chan = image_info.shape[1],
                   m_pol = image_info.shape[2], n_l = image_info.shape[3],
@@ -223,7 +224,8 @@ void dft_image_uv_sampling_bind(
     const py::dtype dtype = image.dtype();
     double* norm_ptr = static_cast<double*>(norm_info.ptr);
     const double* uvw_ptr = static_cast<const double*>(uvw_info.ptr);
-    const double* wt_ptr = static_cast<const double*>(wt_info.ptr);
+    const auto wt = astroviper::real_samples(
+        weight, {s.n_time, s.n_baseline, s.n_vis_chan, s.n_pol}, "weight");
     const double* freq_ptr = frequency_coord.data();
     const int64_t* freq_map_ptr = frequency_map.data();
     const int64_t* time_map_ptr = time_map.data();
@@ -237,7 +239,7 @@ void dft_image_uv_sampling_bind(
         py::gil_scoped_release release;
         direct_fourier_transform::dft_image_uv_sampling<ImageT>(
             image_ptr, norm_ptr, uvw_ptr, freq_ptr, freq_map_ptr, time_map_ptr, pol_map_ptr,
-            wt_ptr, l_ptr, m_ptr, m_time, m_chan, m_pol, n_l, n_m, s.n_time, s.n_baseline,
+            wt, l_ptr, m_ptr, m_time, m_chan, m_pol, n_l, n_m, s.n_time, s.n_baseline,
             s.n_vis_chan, s.n_pol, processing_function_threads);
     };
     if (dtype.equal(py::dtype::of<double>())) {
@@ -364,13 +366,13 @@ PYBIND11_MODULE(_direct_fourier_transform_ext, module) {
                "std::thread workers; a count below 1 runs one.",
                py::arg("image"),
                py::arg("normalization"),
-               py::arg("vis_data").noconvert(),
+               py::arg("vis_data"),
                py::arg("uvw").noconvert(),
                py::arg("frequency_coord"),
                py::arg("frequency_map"),
                py::arg("time_map"),
                py::arg("pol_map"),
-               py::arg("weight").noconvert(),
+               py::arg("weight"),
                py::arg("l"),
                py::arg("m"),
                py::arg("processing_function_threads") = 1);
@@ -388,7 +390,7 @@ PYBIND11_MODULE(_direct_fourier_transform_ext, module) {
                py::arg("frequency_map"),
                py::arg("time_map"),
                py::arg("pol_map"),
-               py::arg("weight").noconvert(),
+               py::arg("weight"),
                py::arg("l"),
                py::arg("m"),
                py::arg("processing_function_threads") = 1);

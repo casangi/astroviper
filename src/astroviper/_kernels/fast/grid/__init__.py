@@ -70,12 +70,13 @@ Each call takes one of two paths:
        compared in place, so a name that UTF-8 cannot encode declines too;
     2. pybind11 would take each argument without a conversion: a grid (and
        the degrid's ``vis_data``) whose dtype is NumPy's native complex64 or
-       complex128; the other arrays of the reference's element type, native
-       byte order and C-contiguous (not a list, not another dtype); ``n_uv``
+       complex128; the gridders' ``vis_data`` (complex64 or complex128) and
+       ``weight`` (float32 or float64) with any strides; the other arrays of
+       the reference's element type, native byte order and C-contiguous (not
+       a list, not another dtype); ``n_uv``
        and ``delta_lm`` as the reference's casting conversion makes them;
        ``support``, ``oversampling``, ``interpolation`` and
-       ``processing_function_threads`` as its int conversion takes them; the
-       complex64 ``vis_data`` above excepted;
+       ``processing_function_threads`` as its int conversion takes them;
     3. the reference binding's own checks pass: the dimensions,
        C-contiguity, writable outputs, a ``delta_lm`` of shape ``(2,)``;
     4. the reference would run the call with defined behaviour, and the fast
@@ -110,21 +111,10 @@ holds for accepted calls only: a declined call runs the reference as given,
 on ``processing_function_threads`` threads, whose grids are not reproducible
 from run to run above one thread. The grids of a run are therefore
 reproducible at any thread count only if each of its gridder calls takes the
-fast path or runs on one thread. Two kinds of call that imaging makes from
-real data decline by rule 2, and so also run at the reference's speed:
-
-* a ``vis_data`` that is not C-contiguous: cube imaging selects each image
-  channel of a chunk of several channels as a view, a strided one-channel
-  slice;
-* a float32 ``weight``: natural weighting keeps the dtype of the data's
-  weights (float32 in data converted from an MSv2).
-
-In the gridder test files run with ``grid=fast`` (the kernel plugin's
-gridder files), 692 of 2,700 ``anti_alias_grid`` calls declined: 189 with a
-float32 weight, which took 9.0 s against 4.5 s for the 2,008 fast calls,
-and 500 of the other 503, those diagnosed, for a strided ``vis_data``
-(0.17 s); and 84 of 1,687 uv sampling calls, 83 of them with a float32
-weight (2.3 s against 3.1 s for the fast calls).
+fast path or runs on one thread. The calls that imaging makes from real data
+take it: cube imaging gives each image channel of a chunk as a strided view of
+``vis_data``, and natural weighting gives a float32 ``weight`` for data
+converted from an MSv2.
 
 Threads. An accepted call runs on T threads, T the least of
 ``processing_function_threads`` (1 when it is not given or below 1, as in the
@@ -178,8 +168,7 @@ higher at 6 threads or more); the reference's are its best of the same 7 at
 * ``anti_alias_grid``: 0.139 s on one thread against the reference's
   0.911 s, 0.048 s on 6 threads against its 0.276 s, 0.040 s on 12 and
   0.051 s on 24. A complex64 grid: 0.133 s (0.847 s) and 0.049 s (0.224 s).
-  A complex64 ``vis_data``: 0.138 s, against 0.916 s for the reference,
-  which converts it. A fresh ``np.zeros`` grid, whose pages the call
+  A complex64 ``vis_data``: 0.138 s, against 0.916 s for the reference. A fresh ``np.zeros`` grid, whose pages the call
   commits: 0.151 s on one thread, 0.053 s on 6 (the reference: 0.263 s).
 * ``anti_alias_grid_uv_sampling``: 0.143 s (0.567 s) and 0.050 s on 6
   threads (0.181 s).
@@ -202,9 +191,7 @@ It gains little in these cases:
   samples of support 9 on a few cells take 7 to 8 ms (two runs) whatever
   ``processing_function_threads`` is, against 13.9 ms for the reference on
   one thread (66 to 69 ms on 6).
-* A declined call takes the reference's time, plus the checks: among them
-  cube imaging's strided ``vis_data`` and float32 weights (see
-  Reproducibility).
+* A declined call takes the reference's time, plus the checks.
 
 The generic instruction set was not timed.
 

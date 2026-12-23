@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace astroviper::fast::pyaccept {
 
@@ -86,6 +87,20 @@ std::optional<py::array> typed(py::handle object) {
     return array;
 }
 
+// An argument of visibility samples (sample_view.hpp), when the reference reads
+// it as given: an ndarray of element type Single or Double in native byte
+// order, with any strides and at any alignment. sample_view (array_dtype.hpp)
+// gives its view once the shape is checked.
+template <typename Single, typename Double>
+std::optional<py::array> samples(py::handle object) {
+    if (!object || !py::isinstance<py::array>(object)) return std::nullopt;
+    auto array = py::reinterpret_borrow<py::array>(object);
+    if (!array.dtype().equal(py::dtype::of<Single>()) &&
+        !array.dtype().equal(py::dtype::of<Double>()))
+        return std::nullopt;
+    return array;
+}
+
 // pybind11's int caster with conversions, as the reference's
 // processing_function_threads takes its value, or nothing where it refuses it.
 inline std::optional<int> int_argument(py::handle object) {
@@ -126,12 +141,24 @@ inline bool valid_direction_cosines(const py::array& l, const py::array& m, py::
     return l2_max + m2_max < 1.0;
 }
 
-// Whether two C-contiguous arrays share a byte.
+// The first byte of an array that is not empty, and the byte after its last.
+inline std::pair<const char*, const char*> byte_range(const py::array& array) {
+    const auto* first = static_cast<const char*>(array.data());
+    const char* last = first;
+    for (py::ssize_t axis = 0; axis < array.ndim(); ++axis) {
+        const py::ssize_t reach = (array.shape(axis) - 1) * array.strides(axis);
+        (reach < 0 ? first : last) += reach;
+    }
+    return {first, last + array.itemsize()};
+}
+
+// Whether the byte ranges of two arrays meet (for C-contiguous arrays: whether
+// they share a byte).
 inline bool overlaps(const py::array& a, const py::array& b) {
-    const auto* a_begin = static_cast<const char*>(a.data());
-    const auto* b_begin = static_cast<const char*>(b.data());
-    return a.nbytes() > 0 && b.nbytes() > 0 && a_begin < b_begin + b.nbytes() &&
-           b_begin < a_begin + a.nbytes();
+    if (a.size() == 0 || b.size() == 0) return false;
+    const auto [a_begin, a_end] = byte_range(a);
+    const auto [b_begin, b_end] = byte_range(b);
+    return a_begin < b_end && b_begin < a_end;
 }
 
 }  // namespace astroviper::fast::pyaccept

@@ -3,6 +3,8 @@
 #include <complex>
 #include <cstdint>
 
+#include "sample_view.hpp"
+
 namespace direct_fourier_transform {
 
 /**
@@ -71,13 +73,14 @@ namespace direct_fourier_transform {
  *
  * @param image          Output, shape (m_time, m_chan, m_pol, n_l, n_m).
  * @param normalization  Output, shape (m_time, m_chan, m_pol).
- * @param vis_data       Visibilities, shape (n_time, n_baseline, n_vis_chan, n_pol).
+ * @param vis_data       Visibilities, shape (n_time, n_baseline, n_vis_chan, n_pol), of single
+ *                       or double precision with any strides, read in double precision.
  * @param uvw            Baseline coordinates in metres, shape (n_time, n_baseline, 3).
  * @param frequency_coord Channel frequencies in Hz, shape (n_vis_chan,).
  * @param frequency_map  Image channel of every visibility channel, shape (n_vis_chan,).
  * @param time_map       Image time of every visibility time, shape (n_time,).
  * @param pol_map        Image polarization of every visibility polarization, shape (n_pol,).
- * @param weight         Imaging weights, shape (n_time, n_baseline, n_vis_chan, n_pol).
+ * @param weight         Imaging weights, as vis_data.
  * @param l              Direction cosine l of the image rows, shape (n_l,).
  * @param m              Direction cosine m of the image columns, shape (n_m,).
  * @param processing_function_threads  Worker threads; a count below 1 runs one
@@ -87,13 +90,13 @@ template <typename ImageT>
 void dft_image(
     ImageT* image,
     double* normalization,
-    const std::complex<double>* vis_data,
+    const astroviper::ComplexSamples& vis_data,
     const double* uvw,
     const double* frequency_coord,
     const std::int64_t* frequency_map,
     const std::int64_t* time_map,
     const std::int64_t* pol_map,
-    const double* weight,
+    const astroviper::RealSamples& weight,
     const double* l,
     const double* m,
     std::int64_t m_time, std::int64_t m_chan, std::int64_t m_pol,
@@ -127,7 +130,7 @@ void dft_image_uv_sampling(
     const std::int64_t* frequency_map,
     const std::int64_t* time_map,
     const std::int64_t* pol_map,
-    const double* weight,
+    const astroviper::RealSamples& weight,
     const double* l,
     const double* m,
     std::int64_t m_time, std::int64_t m_chan, std::int64_t m_pol,
