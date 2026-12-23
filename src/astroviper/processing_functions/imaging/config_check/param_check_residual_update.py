@@ -1149,15 +1149,14 @@ def check_continuum_basis(image_params):
 
 
 def check_reference_frequency(value, *, allow_one_element=False):
-    """Check a shared reference, allowing legacy one-element helper inputs.
+    """Check the reference frequency of the Taylor expansion.
 
     Parameters
     ----------
     value : float or array-like
         Finite positive scalar reference frequency in Hz.
     allow_one_element : bool, optional
-        Also accept a one-element array at legacy helper boundaries without
-        modifying it.
+        Also accept an array with one element.
     """
     values = value
     if allow_one_element:

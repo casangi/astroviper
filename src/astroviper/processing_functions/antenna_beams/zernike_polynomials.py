@@ -2,13 +2,11 @@
 
 The 66 polynomials (radial orders ``n = 0 .. 10``) are written in expanded
 Cartesian form, in the order and normalisation used by the aperture
-coefficient tables (Sekhar et al. 2022) shipped with AstroVIPER — ported
-from SIRIUS ``_zernike_polynomials.py``.  They are the textbook Zernike
-polynomials ``R_n^|m|(rho) cos(m theta)`` (``m >= 0``) and
+coefficient tables (Sekhar et al. 2022) shipped with AstroVIPER.  They are
+the textbook Zernike polynomials ``R_n^|m|(rho) cos(m theta)`` (``m >= 0``) and
 ``R_n^|m|(rho) sin(|m| theta)`` (``m < 0``) in OSA order, with ``x`` and ``y``
-in the roles of the Cartesian Y and X.  SIRIUS's polynomials 23, 39 and 53 had
-wrong terms; they are corrected here, and the shipped tables were converted
-exactly to the corrected polynomials (casangi/astroviper#362).  They are
+in the roles of the Cartesian Y and X.  The shipped tables are coefficients of
+these polynomials.  They are
 **not** the orthonormal Zernike polynomials (no ``sqrt(2 (n + 1))`` factors),
 and the tables depend on that normalisation.
 """

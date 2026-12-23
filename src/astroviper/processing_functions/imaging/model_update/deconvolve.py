@@ -910,8 +910,7 @@ def _hogbom_peak_cube(residual_cube, mask_cube, clean_box):
     """Return the absolute residual peak in each CLEAN search region.
 
     Every plane is scanned in blocks of rows, so no copy of the cube or of a
-    plane is made (``np.abs`` of the cube followed by ``np.where`` with the
-    mask used to allocate two of them for every model update).
+    plane is made.
     """
     _, _, _, ny, nx = residual_cube.shape
     xbeg, xend, ybeg, yend = clean_box

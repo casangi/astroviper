@@ -180,7 +180,7 @@ def _nearest_indices_1d(
         within the closed coordinate range [min(coord_vals), max(coord_vals)].
         If ``return_valid_mask=True``, a boolean mask is returned so callers can
         skip OOR targets. If the mask is not requested, indices are still
-        returned (clipped) to avoid breaking legacy callers.
+        returned, clipped to the axis.
       - ``"ignore_sloppy"``. Half-pixel tolerant ignore. A target is treated as
         valid if it lies within an expanded range that extends the lower edge by
         half the first pixel spacing and the upper edge by half the last pixel

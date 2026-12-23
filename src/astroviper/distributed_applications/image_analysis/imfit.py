@@ -325,8 +325,8 @@ def _resolve_mask(xds: xr.Dataset, mask_var: MaskSpec) -> MaskSpec | None:
     Parameters
     ----------
     xds : xr.Dataset
-        Input xradio image Dataset, used only for the legacy missing-name
-        warning fallback.
+        Input xradio image Dataset, used only to find out whether a plain name
+        is one of its variables.
     mask_var : str or pathlib.Path or numpy.ndarray or xarray.DataArray or dask.array.Array or None
         Mask specification. Supported choices are:
         - a Dataset variable name
@@ -335,8 +335,8 @@ def _resolve_mask(xds: xr.Dataset, mask_var: MaskSpec) -> MaskSpec | None:
         - a CRTF file path whose contents should be read and applied
         - ``None`` to skip masking
         String/path resolution order is handled centrally by the shared
-        selection layer. imfit keeps only its historical warning-and-skip
-        fallback for plain unknown variable names.
+        selection layer. A plain name that is not a variable gives a warning,
+        and no mask is applied.
 
     Returns
     -------
@@ -376,7 +376,7 @@ def _resolve_mask(xds: xr.Dataset, mask_var: MaskSpec) -> MaskSpec | None:
 
 
 def _looks_like_plain_missing_mask_name(mask_var: str) -> bool:
-    """Return whether a string looks like a missing legacy mask variable name.
+    """Return whether a string looks like the name of a mask variable.
 
     Parameters
     ----------
@@ -386,8 +386,8 @@ def _looks_like_plain_missing_mask_name(mask_var: str) -> bool:
     Returns
     -------
     bool
-        ``True`` when the string is plain enough that imfit should preserve its
-        historical "missing variable name warns and skips" behavior.
+        ``True`` for a string without selection syntax: if no variable has this
+        name, :func:`imfit` warns and applies no mask.
     """
     spec = mask_var.strip()
     if not spec:

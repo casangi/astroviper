@@ -15,8 +15,7 @@ to the observatory; converted with the same WGS84 formula as CASA's
 ``XYZ`` first (the shipped ``alma.out0*.cfg`` have been converted).
 
 Observatory reference positions are the ITRF values of CASA's ``Observatories``
-table (copied from the legacy SIRIUS ``tel.zarr`` products) so that uvw and
-parallactic angles agree with CASA/SIRIUS.
+table, so that uvw and parallactic angles agree with CASA.
 """
 
 from __future__ import annotations
@@ -29,9 +28,8 @@ import numpy as np
 import xarray as xr
 
 # ITRF geocentric (x, y, z) in metres of the array reference position, as given
-# by CASA's ``me.observatory(name)`` measure converted to ITRF (values taken from
-# the SIRIUS ``*.tel.zarr`` ``site_pos`` attributes).  ``None`` means "use the
-# centroid of the antenna positions".
+# by CASA's ``me.observatory(name)`` measure converted to ITRF.  ``None`` means
+# "use the centroid of the antenna positions".
 OBSERVATORY_ITRF_POSITIONS: dict[str, tuple[float, float, float] | None] = {
     "ACA": (2225066.2462818427, -5440107.534105327, -2481532.700718496),
     "ALMA": (2225142.180268967, -5440307.370348562, -2481029.851873547),
@@ -56,8 +54,8 @@ _DEFAULT_POLARIZATION_TYPE: dict[str, tuple[str, str]] = {
     "VLBA": ("R", "L"),
 }
 
-# CASA ``.cfg`` names use ``observatory=VLA`` for both the (E)VLA and the legacy
-# VLA; the telescope name recorded in the dataset is kept as written.
+# CASA ``.cfg`` names use ``observatory=VLA`` for the EVLA and for the
+# VLA before its upgrade; the telescope name recorded in the dataset is kept as written.
 
 _WGS84_A = 6378137.0
 _WGS84_B = 6356752.3142

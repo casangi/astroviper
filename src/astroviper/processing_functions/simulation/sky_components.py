@@ -166,8 +166,8 @@ COMPONENT_KINDS: dict[str, ComponentKind] = {
     ]
 }  # fmt: skip
 
-# columns of the legacy ``<kind>_source_shape`` arrays
-_LEGACY_SHAPE_COLUMNS = {
+# columns of the ``<kind>_source_shape`` arrays
+_SHAPE_COLUMNS = {
     "gaussian": ("major", "minor", "pa"),
     "disk": ("major", "minor", "pa"),
     "gaussian_ring": ("radius", "fwhm", "inclination", "pa"),
@@ -682,8 +682,8 @@ def sky_components_from_arrays(kind, flux, ra_dec, shape=None, limb_darkening=No
             "flux": flux[i_source],
             "ra_dec": ra_dec[:, i_source, :],
         }
-        if kind in _LEGACY_SHAPE_COLUMNS:
-            columns = _LEGACY_SHAPE_COLUMNS[kind]
+        if kind in _SHAPE_COLUMNS:
+            columns = _SHAPE_COLUMNS[kind]
             shape_array = np.asarray(shape, dtype=np.float64)
             if shape_array.shape != (n_source, len(columns)):
                 raise ValueError(

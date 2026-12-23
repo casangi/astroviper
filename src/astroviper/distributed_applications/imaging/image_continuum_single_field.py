@@ -4458,8 +4458,8 @@ def _log_continuum_task_timing(timing_graphs, return_dict):
     )
     from astroviper.utils.timing import format_timing_summary, node_task_timing_table
 
-    # Summarize every map task from every graph, not just the final residual
-    # graph retained under the historical ``timing_node_tasks`` return key.
+    # Summarize every map task of every graph; ``timing_node_tasks`` of the
+    # result holds the last residual-update graph only.
     timing_node_tasks = combine_graph_timing_frames(
         timing_graphs,
         "timing_node_tasks",

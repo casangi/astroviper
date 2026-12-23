@@ -43,7 +43,7 @@ def test_beam_resolver_uses_the_preflight_predicate(monkeypatch):
     assert params == {"telescope": "alma"}
 
 
-def test_cycle_count_legacy_policy_is_explicit():
+def test_cycle_count_accepts_an_integral_float_only_on_request():
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         validate_max_cycles,
     )
@@ -85,7 +85,7 @@ def test_direct_prediction_rejects_order_before_accessing_products():
 
 
 @pytest.mark.parametrize("reference", [0.0, float("nan"), [1e9, 2e9]])
-def test_legacy_reference_helper_preserves_its_value_error_api(reference):
+def test_an_invalid_reference_frequency_is_refused(reference):
     from astroviper.processing_functions.imaging.imaging_setup.imaging_setup import (
         _get_reference_frequency,
     )

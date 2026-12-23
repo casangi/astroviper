@@ -3367,9 +3367,8 @@ def performance_measures(
 def plot_application_task_stream(source, title=None, save_path=None):
     """Plot every distributed graph in one vertically stacked task stream.
 
-    Unlike :func:`plot_task_stream`, which deliberately retains the historical
-    final-graph view, this diagnostic consumes ``source["timing_graphs"]`` and
-    gives each graph its own panel.  Panels are independently time-scaled so
+    :func:`plot_task_stream` shows the last graph; this function reads
+    ``source["timing_graphs"]`` and gives each graph its own panel.  Panels are independently time-scaled so
     short weighting graphs remain readable beside longer imaging-cycle graphs.
 
     Parameters

@@ -1621,7 +1621,7 @@ def _interp_centers_world(
     def _interp_y(v: np.ndarray) -> np.ndarray:
         return np.interp(v, idx_y, val_y)
 
-    # choose variable names robustly (legacy 'x0'/'y0' back-compat)
+    # the pixel centres are x0_pixel, y0_pixel or x0, y0
     center_x_var = "x0_pixel" if "x0_pixel" in ds else "x0"
     center_y_var = "y0_pixel" if "y0_pixel" in ds else "y0"
     err_x_var = "x0_pixel_err" if "x0_pixel_err" in ds else "x0_err"

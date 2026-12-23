@@ -26,8 +26,8 @@ def baseline_antenna_pairs(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Antenna index pairs ``(antenna1, antenna2)`` of all baselines.
 
-    Ordering is antenna1-major (``antenna1 <= antenna2``), matching SIRIUS and
-    the MSv4 baseline ordering produced by XRADIO.
+    Ordering is antenna1-major (``antenna1 <= antenna2``), matching the
+    MSv4 baseline ordering produced by XRADIO.
 
     Returns
     -------

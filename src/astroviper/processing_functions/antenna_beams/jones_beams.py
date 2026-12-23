@@ -254,7 +254,7 @@ def make_zernike_jones_beam(
     parallactic angle, masked to the dish radius, zero-padded into an
     ``image_size`` uv grid whose cell matches the image cell, and inverse-FFTed.
     The Jones planes are normalised so that the mean of the diagonal peak
-    amplitudes is one (SIRIUS ``_calc_ant_jones``).
+    amplitudes is one.
 
     Parameters
     ----------

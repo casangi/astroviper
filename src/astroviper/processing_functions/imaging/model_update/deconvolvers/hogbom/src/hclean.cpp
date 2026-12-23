@@ -601,7 +601,7 @@ void clean_cube_many_threads(T* residual_cube, T* model_cube, const T* psf_cube,
                 if (rm > best) { best = rm; py = iy; px = row_ix[base + iy]; }
                 sum_squares += row_sum_squares[base + iy];
             }
-            // A zero peak used to retain the supplied box's first pixel.
+            // A zero peak is at the first pixel of the supplied box.
             // This matters only when a negative threshold keeps the plane running.
             if (best == static_cast<T>(0)) { py = ybeg; px = xbeg; }
             // The search summed the squares of the residual the plane's

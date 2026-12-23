@@ -76,9 +76,6 @@ def _hermite_transform_1d(k, w, beta, n_max):
     """
     from math import factorial
 
-    from numpy.polynomial.hermite import hermval
-    from scipy.special import gamma
-
     k = np.asarray(k, dtype=np.float64)
     w = np.asarray(w, dtype=np.float64)
     shape = np.broadcast(k, w).shape
@@ -96,7 +93,6 @@ def _hermite_transform_1d(k, w, beta, n_max):
         hermite[1] = 2.0 * arg
     for j in range(2, n_max + 1):
         hermite[j] = 2.0 * arg * hermite[j - 1] - 2.0 * (j - 1) * hermite[j - 2]
-    del hermval  # (only the recurrence is used; hermval kept importable for tests)
     out = np.empty((n_max + 1,) + shape, dtype=np.complex128)
     lam2m1 = lam**2 - 1.0
     for n in range(n_max + 1):
@@ -109,7 +105,6 @@ def _hermite_transform_1d(k, w, beta, n_max):
                 coefficient * lam2m1**kk * lam**order * (1j**order) * hermite[order]
             )
         out[n] = norm * envelope * total
-    _ = gamma  # noqa: F841  (scipy import kept for parity with the image routine)
     return out
 
 

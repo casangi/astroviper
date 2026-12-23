@@ -30,8 +30,7 @@ def calculate_antenna_uvw(
     The antenna ITRF positions are transformed to GCRS with the array centre as
     observer and then rotated into the sky-offset frame of the phase centre, so
     that ``w`` points towards the phase centre and ``u``/``v`` lie in the plane
-    perpendicular to it (east / north).  This is the SIRIUS ``_calc_uvw_astropy``
-    algorithm.
+    perpendicular to it (east / north).
 
     Parameters
     ----------
@@ -138,7 +137,7 @@ def calculate_uvw(
 
     Notes
     -----
-    The historical MSv2 definition text describes the opposite direction
+    The MSv2 definition text describes the opposite direction
     (``POSITION2 - POSITION1``); decades of practice -- and therefore archives
     and everything converted from them -- realise ``POSITION1 - POSITION2``
     (see ``experiments/uvw_convention_investigation``).  AstroVIPER and the

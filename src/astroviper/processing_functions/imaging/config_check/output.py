@@ -71,8 +71,8 @@ def check_kept_variables(
                 )
         elif requested & cube_restored:
             raise ValueError(
-                "Legacy continuum output keys are not produced; use "
-                "'sky_restored_flat_noise' or 'sky_restored_flat_sky' instead."
+                f"Continuum imaging does not produce {sorted(requested & cube_restored)}; "
+                "use 'sky_restored_flat_noise' or 'sky_restored_flat_sky'."
             )
 
         # --- Published UV grids ---

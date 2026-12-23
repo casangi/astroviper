@@ -121,11 +121,11 @@ def _equalize_parallel_hand_weights(
 
         w_I / 2 = 2 * w_xx * w_yy / (w_xx + w_yy)
 
-    The legacy CASA implementation instead uses the arithmetic mean
+    CASA instead uses the arithmetic mean
     ``(w_xx + w_yy) / 2``. This is strictly incorrect except in the special case
     ``w_xx == w_yy``; it tends to overweight less-reliable visibilities and yields
-    an over-optimistic sensitivity estimate. The arithmetic form is retained as an
-    option for compatibility with CASA reference results.
+    an over-optimistic sensitivity estimate. The arithmetic form is an
+    option for comparisons with CASA.
 
     Parameters
     ----------
@@ -140,7 +140,7 @@ def _equalize_parallel_hand_weights(
         (no pseudo Stokes I). For any other polarization count, the array is
         returned unchanged.
     casa_weighting_implementation : bool
-        If True, use the legacy CASA arithmetic-mean equalization. If False, use the
+        If True, use the arithmetic-mean equalization of CASA. If False, use the
         formally correct error-propagation equalization (default in callers).
 
     Returns

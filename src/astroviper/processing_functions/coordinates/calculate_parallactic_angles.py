@@ -19,8 +19,7 @@ def calculate_parallactic_angles(
 
     The direction and the celestial pole are transformed to a topocentric
     altitude-azimuth frame at ``site_position`` for each time; the parallactic
-    angle is the position angle of the pole as seen from the direction
-    (SIRIUS ``_calc_parallactic_angles_astropy``).
+    angle is the position angle of the pole as seen from the direction.
 
     Parameters
     ----------
@@ -72,9 +71,8 @@ def find_representative_angles(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Greedy subset of angles so every input lies within ``max_difference`` of one member.
 
-    Angles are compared with wrap-around (``2 pi`` periodic).  Port of SIRIUS
-    ``_find_optimal_set_angle``: the angle with most neighbours within
-    ``max_difference`` is chosen as a representative, its neighbourhood is removed,
+    Angles are compared with wrap-around (``2 pi`` periodic).  The angle with
+    most neighbours within ``max_difference`` is chosen as a representative, its neighbourhood is removed,
     and the procedure repeats.
 
     Parameters

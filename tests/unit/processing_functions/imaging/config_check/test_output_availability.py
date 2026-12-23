@@ -57,7 +57,7 @@ def test_restoration_products_require_restoration(mode, keys):
 
 
 @pytest.mark.parametrize("key", ["sky_restored", "sky_restored_primary_beam_corrected"])
-def test_continuum_legacy_keys_report_replacements(key):
+def test_continuum_refuses_the_restored_cube_keys(key):
     with pytest.raises(ValueError, match="sky_restored_flat_sky"):
         check_driver_workflow(
             {"image_data_variables_keep": [key], "restore": True},

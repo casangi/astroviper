@@ -4,7 +4,7 @@
 processing set (a Zarr store) without importing casacore; the imaging
 distributed applications use it to route an MSv2 ``ps_store``.
 
-Optional backend of the simulator (the SIRIUS ``write_to_ms`` equivalent):
+Optional output of the simulator:
 ``write_measurement_set_v2`` converts one simulated MSv4 into an MSv2 on disk
 using `arcae <https://github.com/ska-sa/arcae>`_ (an **optional** dependency;
 install with ``pip install 'astroviper[casacore]'``).

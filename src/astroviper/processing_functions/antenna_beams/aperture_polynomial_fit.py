@@ -20,7 +20,7 @@ from astroviper.processing_functions.antenna_beams.zernike_polynomials import (
     zernike_basis,
 )
 
-_LEGACY_DIM_NAMES = {"chan": "frequency", "pol": "polarization"}
+_ASTROHACK_DIM_NAMES = {"chan": "frequency", "pol": "polarization"}
 
 
 def fit_aperture_polynomial_coefficients(
@@ -47,7 +47,7 @@ def fit_aperture_polynomial_coefficients(
         Holography maps of identical antennas, each with
         ``DIRECTIONAL_COSINES[time, lm]`` (radians), ``VIS[time, frequency,
         polarization]`` and optionally ``WEIGHT`` (as ``VIS``), on the same
-        frequencies and polarizations. The legacy names ``chan`` and ``pol`` of
+        frequencies and polarizations. The names ``chan`` and ``pol`` of
         astrohack ``extract_holog`` are accepted.
     dish_diameter : float
         Metres.
@@ -157,7 +157,7 @@ def fit_aperture_polynomial_coefficients(
 def _normalize_map_names(holog_map: xr.Dataset) -> xr.Dataset:
     """Rename the ``chan`` and ``pol`` dimensions of astrohack holography maps."""
     holog_map = holog_map.rename(
-        {k: v for k, v in _LEGACY_DIM_NAMES.items() if k in holog_map.dims}
+        {k: v for k, v in _ASTROHACK_DIM_NAMES.items() if k in holog_map.dims}
     )
     for name in ("DIRECTIONAL_COSINES", "VIS"):
         if name not in holog_map:

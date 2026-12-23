@@ -48,8 +48,8 @@ def calculate_noise_sigma(
         T_sys = T_receiver + T_atmos * (1 - eta_spill) + T_cmb
         sigma = sqrt(2) k_B T_sys 1e26 / (eta_corr eta_q A_eff sqrt(channel_width * integration_time))
 
-    The zenith opacity ``tau`` is accepted but not applied (as in CASA's
-    ``tsys-manual`` without elevation dependence in SIRIUS).
+    The zenith opacity ``tau`` is accepted but not applied: the system
+    temperature does not depend on the elevation.
 
     Parameters
     ----------
