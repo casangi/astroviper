@@ -1,3 +1,7 @@
+from astroviper.node_tasks.imaging.task_input import (
+    load_task_visibilities,
+    make_task_image,
+)
 from astroviper.utils.param_docs import shares_param_docs
 
 # Image variables the node task writes when the distributed application gives
@@ -294,7 +298,6 @@ def point_spread_function_cube_single_field(
     import pandas as pd
     import toolviper.utils.logger as logger
     import xarray as xr
-    from xradio.image import make_empty_sky_image
 
     from astroviper.node_tasks.imaging.image_cube_single_field import (
         chunk_task_coords,
@@ -308,9 +311,6 @@ def point_spread_function_cube_single_field(
         IMAGERS,
         imager_name,
     )
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
-    )
     from astroviper.processing_functions.imaging.weight_statistics import (
         calculate_weight_statistics_single_field,
     )
@@ -318,56 +318,25 @@ def point_spread_function_cube_single_field(
 
     task_start = time.time()
 
-    # The empty per-chunk image is in the correlation (instrument) basis the
-    # gridder works in; the setup transforms it to the Stokes planes requested.
+    # The image is in the correlation (instrument) basis the gridder works in; the
+    # setup transforms it to the Stokes planes requested.
     start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlations_for_stokes(
-            image_params["polarization_coords"], instrument_polarization_basis
-        ),
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        task_frequency_boundaries,
-    )
-
-    img_xds.frequency.attrs["frequency_boundaries"] = task_frequency_boundaries(
-        task_coords, image_params
-    )
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     T_make_empty_image = time.time() - start
 
     start = time.time()
-    if input_data is not None:
-        ps_xdt = input_data
-    else:
-        from astroviper.node_tasks.load_data import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=img_xds.frequency.attrs["frequency_boundaries"],
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=load_correlated_data,
-            processing_function_threads=processing_function_threads,
-        )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=load_correlated_data,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
 

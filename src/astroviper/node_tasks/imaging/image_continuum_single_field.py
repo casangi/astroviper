@@ -1,7 +1,8 @@
-from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
-from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-    task_frequency_boundaries,
+from astroviper.node_tasks.imaging.task_input import (
+    load_task_visibilities,
+    make_task_image,
 )
+from astroviper.processing_functions.imaging.utils.clean_mask import install_clean_mask
 from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.io.continuum_cache import (
     CONTINUUM_WEIGHT_CACHE_GROUP,
@@ -1354,7 +1355,6 @@ def residual_update_continuum_single_field(
     import toolviper.utils.logger as logger
     import xarray as xr
     from toolviper.utils.memory_management import get_rss_gb
-    from xradio.image import make_empty_sky_image
 
     import astroviper.processing_functions as pf
     from astroviper.processing_functions.imaging.utils import (
@@ -1383,33 +1383,8 @@ def residual_update_continuum_single_field(
             "primary_beam",
         ]
 
-    # Build the empty image in the correlation basis expected by the gridder.
-    # The requested Stokes planes fix the correlations (the ones the driver
-    # selected for this task's data).
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
-    )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
-
     start = time.time()
-
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        spectral_reference=image_params.get("spectral_reference", "lsrk"),
-        do_sky_coords=False,
-    )
-    img_xds.frequency.attrs["frequency_boundaries"] = task_frequency_boundaries(
-        task_coords, image_params
-    )
-
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     T_make_empty_image = time.time() - start
 
     # Load this map task's visibility partition.
@@ -1419,36 +1394,18 @@ def residual_update_continuum_single_field(
         visibility_memory_mode in ("in_memory", "in_place") and not is_first_cycle
     )
 
-    if input_data is not None:
-        # The optional GraphViper data-loading layer has already performed the
-        # task-level sub-selection.
-        ps_xdt = input_data
-
-    else:
-        from astroviper.node_tasks.load_data import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=task_frequency_boundaries(task_coords, image_params),
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=not omit_observed_visibility,
-            processing_function_threads=processing_function_threads,
-        )
-
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=not omit_observed_visibility,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
 
@@ -1984,92 +1941,33 @@ def grid_imaging_weight_density_continuum_node(
 
     import pandas as pd
     import toolviper.utils.logger as logger
-    from xradio.image import make_empty_sky_image
 
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         grid_imaging_weight_density_continuum,
-    )
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
     )
 
     task_id = int(task_id)
     task_start = time.time()
 
-    # ------------------------------------------------------------------
-    # Load this task's visibility partition.
-    # ------------------------------------------------------------------
     start = time.time()
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
+    T_make_empty_image = time.time() - start
 
-    if input_data is not None:
-        # GraphViper or another caller already loaded and selected the
-        # processing-set partition.
-        ps_xdt = input_data
-
-    else:
-        from astroviper.node_tasks.load_data import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=task_frequency_boundaries(task_coords, image_params),
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=False,
-            processing_function_threads=processing_function_threads,
-        )
-
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    start = time.time()
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=False,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
-
-    # ------------------------------------------------------------------
-    # Construct the local image geometry used by the density gridder.
-    # ------------------------------------------------------------------
-    if "frequency" not in task_coords:
-        raise KeyError(
-            "grid_imaging_weight_density_continuum_node requires "
-            "task_coords['frequency']."
-        )
-
-    if "data" not in task_coords["frequency"]:
-        raise KeyError(
-            "task_coords['frequency'] must contain the local frequency "
-            "coordinate under the key 'data'."
-        )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
-
-    start = time.time()
-
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-
-    # Required by the xradio image accessor used to retrieve the image
-    # cell size.
-    img_xds.attrs["type"] = "image_dataset"
-
-    T_make_empty_image = time.time() - start
 
     # ------------------------------------------------------------------
     # Grid the partition-local density contribution.
@@ -2347,13 +2245,9 @@ def degrid_imaging_weights_continuum_node(
     import pandas as pd
     import toolviper.utils.logger as logger
     import xarray as xr
-    from xradio.image import make_empty_sky_image
 
     from astroviper.processing_functions.imaging.imaging_setup.imaging_weighting.calculate_imaging_weights import (
         degrid_imaging_weights_continuum,
-    )
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
     )
 
     task_id = int(task_id)
@@ -2365,74 +2259,25 @@ def degrid_imaging_weights_continuum_node(
             f"{type(global_weighting_xds).__name__}."
         )
 
-    # -------------------------------------------------------------
-    # Load this task's visibility partition.
-    # -------------------------------------------------------------
     start = time.time()
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
+    T_make_empty_image = time.time() - start
 
-    if input_data is not None:
-        ps_xdt = input_data
-
-    else:
-        from astroviper.node_tasks.load_data import load_processing_set
-
-        ps_xdt = load_processing_set(
-            io_engine,
-            input_data_store,
-            data_selection,
-            processing_set_data_group_name,
-            frequency_coords=task_coords["frequency"]["data"],
-            frequency_boundaries=task_frequency_boundaries(task_coords, image_params),
-            observation_frequency_boundaries=task_coords["frequency"].get(
-                "observation_frequency_boundaries"
-            ),
-            instrument_polarization_basis=instrument_polarization_basis,
-            data_group=data_group,
-            load_correlated_data=False,
-            processing_function_threads=processing_function_threads,
-        )
-
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
-    )
-
-    attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
+    start = time.time()
+    ps_xdt = load_task_visibilities(
+        img_xds,
+        input_data,
+        io_engine,
+        input_data_store,
+        data_selection,
+        task_coords,
+        processing_set_data_group_name,
+        instrument_polarization_basis,
+        data_group,
+        load_correlated_data=False,
+        processing_function_threads=processing_function_threads,
     )
     T_load = time.time() - start
-
-    # -------------------------------------------------------------
-    # Construct the local image geometry needed by the degridder.
-    # -------------------------------------------------------------
-    if "frequency" not in task_coords:
-        raise KeyError(
-            "degrid_imaging_weights_continuum_node requires task_coords['frequency']."
-        )
-
-    if "data" not in task_coords["frequency"]:
-        raise KeyError(
-            "task_coords['frequency'] must contain the local channel "
-            "coordinate under 'data'."
-        )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
-
-    start = time.time()
-
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-    img_xds.attrs["type"] = "image_dataset"
-
-    T_make_empty_image = time.time() - start
 
     # -------------------------------------------------------------
     # Degrid the global weighting products.

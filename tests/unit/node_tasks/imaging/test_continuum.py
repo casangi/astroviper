@@ -2892,7 +2892,7 @@ def test_preparation_checks_actual_taylor_layout_with_shared_predicate(
 
 
 def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
-    """The loader validates boundaries; the collapsed weighting image needs none."""
+    """The loader and the image get the channel interval of the whole image axis."""
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         map_visibility_frequencies_to_image,
     )
@@ -2918,7 +2918,9 @@ def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
         return {"ms": xr.Dataset(coords={"frequency": observed})}
 
     def grid(ps, image, *args, **kwargs):
-        assert "frequency_boundaries" not in image.frequency.attrs
+        assert list(image.frequency.attrs["frequency_boundaries"]) == [
+            str(float(full[1]))
+        ]
         np.testing.assert_array_equal(ps["ms"].frequency.values, observed)
         calls.append("grid")
         return xr.Dataset(
@@ -2941,7 +2943,7 @@ def test_weight_density_node_preserves_broad_channel_boundaries(monkeypatch):
     assert calls == ["load", "grid"]
 
 
-def test_weight_degrid_node_uses_loader_boundaries_without_stamping_image(monkeypatch):
+def test_weight_degrid_node_preserves_broad_channel_boundaries(monkeypatch):
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
         map_visibility_frequencies_to_image,
     )
@@ -2982,7 +2984,9 @@ def test_weight_degrid_node_uses_loader_boundaries_without_stamping_image(monkey
         return {"ms": child}
 
     def degrid(ps, image, *args, **kwargs):
-        assert "frequency_boundaries" not in image.frequency.attrs
+        assert list(image.frequency.attrs["frequency_boundaries"]) == [
+            str(float(full[1]))
+        ]
         np.testing.assert_array_equal(ps["ms"].frequency.values, observed)
         calls.append("degrid")
 

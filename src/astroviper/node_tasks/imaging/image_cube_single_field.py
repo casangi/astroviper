@@ -1,3 +1,7 @@
+from astroviper.node_tasks.imaging.task_input import (
+    load_task_visibilities,
+    make_task_image,
+)
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_records import (
     execution_identity,
@@ -1484,7 +1488,6 @@ def image_cube_single_field(
 
     import toolviper.utils.logger as logger
     from toolviper.utils.memory_management import get_rss_gb
-    from xradio.image import make_empty_sky_image
 
     import astroviper.processing_functions as pf
 
@@ -1503,65 +1506,26 @@ def image_cube_single_field(
             "primary_beam",
         ]
 
-    # Build the empty per-chunk image in the correlation (instrument)
-    # polarization basis the gridder works in. The requested Stokes planes
-    # (image_params["polarization_coords"]) fix the correlations: the two
-    # parallel hands for I, Q (linear) or I, V (circular), all four for
-    # I, Q, U, V. The science function transforms between the two bases.
-    from astroviper.processing_functions.imaging.utils.imaging_polarization import (
-        correlations_for_stokes,
-    )
-
-    correlation_pol_coords = correlations_for_stokes(
-        image_params["polarization_coords"], instrument_polarization_basis
-    )
     start = time.time()
-    img_xds = make_empty_sky_image(
-        phase_center=image_params["phase_direction"],
-        image_size=image_params["image_size"],
-        cell_size=image_params["cell_size"],
-        frequency_coords=task_coords["frequency"]["data"],
-        pol_coords=correlation_pol_coords,
-        time_coords=image_params["time_coords"],
-        do_sky_coords=False,
-    )
-    from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        task_frequency_boundaries,
-    )
-
-    img_xds.frequency.attrs["frequency_boundaries"] = task_frequency_boundaries(
-        task_coords, image_params
-    )
+    img_xds = make_task_image(image_params, task_coords, instrument_polarization_basis)
     img_xds = _with_image_spectral_reference(img_xds, image_frequency_attrs)
     T_make_empty_image = time.time() - start
 
     start = time.time()
     try:
-        if input_data is not None:
-            # Data was pre-loaded by the data loading layer (disk-chunk granularity
-            # I/O coalescing). The framework has already applied the task-level
-            # sub-selection, so use the dict directly.
-            ps_xdt = input_data
-        else:
-            # A Measurement Set v2's lazily indexed selection (attached by the
-            # distributed application) is read by XRADIO's xradio_msv2 engine.
-            from astroviper.node_tasks.load_data import load_processing_set
-
-            ps_xdt = load_processing_set(
-                io_engine,
-                input_data_store,
-                data_selection,
-                processing_set_data_group_name,
-                frequency_coords=task_coords["frequency"]["data"],
-                frequency_boundaries=img_xds.frequency.attrs["frequency_boundaries"],
-                observation_frequency_boundaries=task_coords["frequency"].get(
-                    "observation_frequency_boundaries"
-                ),
-                instrument_polarization_basis=instrument_polarization_basis,
-                data_group=data_group,
-                processing_function_threads=processing_function_threads,
-                lazy_input_data=lazy_input_data,
-            )
+        ps_xdt = load_task_visibilities(
+            img_xds,
+            input_data,
+            io_engine,
+            input_data_store,
+            data_selection,
+            task_coords,
+            processing_set_data_group_name,
+            instrument_polarization_basis,
+            data_group,
+            lazy_input_data=lazy_input_data,
+            processing_function_threads=processing_function_threads,
+        )
     except Exception as exc:
         # A Measurement Set v2 that changed after the distributed application
         # opened it no longer matches the graph: every remaining task would be
@@ -1592,13 +1556,9 @@ def image_cube_single_field(
             "image_statistics": {},
         }
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        attach_observation_frequency_boundaries,
         without_frequency_mapping_metadata,
     )
 
-    attach_observation_frequency_boundaries(
-        ps_xdt, task_coords["frequency"].get("observation_frequency_boundaries")
-    )
     T_load = time.time() - start
 
     # ---- Imaging cycle loops, one frequency channel at a time ----
@@ -1640,7 +1600,7 @@ def image_cube_single_field(
         image_store,
         image_data_variables_keep,
         processing_function_threads,
-        correlation_pol_coords,
+        img_xds.polarization.values,
     )
     # Masked statistics use the clean MASK when present; a max_iter=0 run has
     # none, so the fallback mask PRIMARY_BEAM > primary_beam_limit (the same
