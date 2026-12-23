@@ -19,6 +19,11 @@ import dask.array as da
 import numpy as np
 import xarray as xr
 
+from astroviper.distributed_applications.image_analysis.angle_input import (
+    coerce_angle_to_radians,
+    is_scalar_number,
+    parse_sky_center_to_radians,
+)
 from astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit import (
     fit_multi_gaussian2d,
 )
@@ -27,9 +32,6 @@ from astroviper.processing_functions.coordinates.coordinate_axes import (
     world_value_to_pixel,
 )
 from astroviper.processing_functions.coordinates.sky_coordinates import (
-    coerce_angle_to_radians,
-    is_scalar_number,
-    parse_sky_center_to_radians,
     skycoord_to_lm_from_wcs,
 )
 from astroviper.processing_functions.image_analysis.gaussian_math import (

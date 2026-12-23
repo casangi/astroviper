@@ -109,13 +109,13 @@ def theta_math_to_pa(theta_math: np.ndarray) -> np.ndarray:
     return (np.pi / 2.0 - np.asarray(theta_math)) % (2.0 * np.pi)
 
 
-def normalize_angle(angle_value: float, *, angle: str, degrees: bool) -> float:
-    """Convert a user-provided angle to the internal math convention in radians.
+def normalize_angle(theta: float, *, angle: str) -> float:
+    """Convert an angle to the internal math convention.
 
     Parameters
     ----------
-    angle_value : float
-        Input angle, either in radians or degrees depending on ``degrees``.
+    theta : float
+        Input angle in radians.
     angle : {"math", "pa"}
         Convention of the input angle.
         Supported choices are:
@@ -123,9 +123,6 @@ def normalize_angle(angle_value: float, *, angle: str, degrees: bool) -> float:
         - ``"math"``: measured from +x toward +y; returned unchanged.
         - ``"pa"``: astronomical position angle measured from +y toward +x;
           converted via ``theta_math = pi/2 - PA``.
-    degrees : bool
-        If ``True``, ``angle_value`` is in degrees and is converted to radians
-        before any convention mapping.
 
     Returns
     -------
@@ -138,8 +135,7 @@ def normalize_angle(angle_value: float, *, angle: str, degrees: bool) -> float:
     Unlike :func:`theta_pa_to_math`, this function operates on a single scalar
     and does not wrap the result modulo ``2*pi``.
     """
-    theta = float(np.deg2rad(angle_value) if degrees else angle_value)
-    return (np.pi / 2.0) - theta if angle == "pa" else theta
+    return np.pi / 2.0 - float(theta) if angle == "pa" else float(theta)
 
 
 # ---------------------------------------------------------------------------

@@ -25,17 +25,17 @@ def convert_direction_frame(
     """
     Convert between ALTAZ and ICRS.
 
-      ALTAZ → ICRS : v0, v1 = az, el  [deg]  →  returns ra,  dec [deg]
-      ICRS → ALTAZ : v0, v1 = ra, dec [deg]  →  returns az,  el  [deg]
+      ALTAZ → ICRS : v0, v1 = az, el   →  returns ra, dec
+      ICRS → ALTAZ : v0, v1 = ra, dec  →  returns az, el
 
     For each sample astropy applies the full ERFA chain (Earth rotation,
     polar motion, precession, nutation, aberration) at times[i] for location.
 
     Parameters
     ----------
-    v0, v1          : np.ndarray (N,)  input coordinates in degrees
-                      ALTAZ  → az  (-180°, 180°],  el  [-90°,  90°]
-                      ICRS   → ra  [0°,    360°),   dec [-90°,  90°]
+    v0, v1          : np.ndarray (N,)  input coordinates in radians
+                      ALTAZ  → az  (-pi, pi],   el  [-pi/2, pi/2]
+                      ICRS   → ra  [0, 2 pi),   dec [-pi/2, pi/2]
     in_frame        : "ALTAZ" or "ICRS"
     out_frame       : "ALTAZ" or "ICRS"
     times           : astropy Time (N,)  one timestamp per sample
@@ -51,9 +51,9 @@ def convert_direction_frame(
 
     Returns
     -------
-    out0, out1 : np.ndarray (N,) in degrees
-                  ICRS output → ra [0°, 360°), dec [-90°, 90°]
-                  ALTAZ output → az [-180°, 180°), el  [-90°, 90°]
+    out0, out1 : np.ndarray (N,) in radians
+                  ICRS output → ra [0, 2 pi), dec [-pi/2, pi/2]
+                  ALTAZ output → az [-pi, pi), el  [-pi/2, pi/2]
     out_frame  : the frame of the output, in upper case
     """
     fin, fout = in_frame.upper(), out_frame.upper()
@@ -78,16 +78,16 @@ def convert_direction_frame(
     )
     try:
         if fin == "ALTAZ":
-            coord = SkyCoord(az=v0 * u.deg, alt=v1 * u.deg, frame=altaz_frame)
+            coord = SkyCoord(az=v0 * u.rad, alt=v1 * u.rad, frame=altaz_frame)
             c = coord.icrs
-            return c.ra.deg, c.dec.deg, fout
+            return c.ra.rad, c.dec.rad, fout
         else:
-            coord = SkyCoord(ra=v0 * u.deg, dec=v1 * u.deg, frame="icrs")
+            coord = SkyCoord(ra=v0 * u.rad, dec=v1 * u.rad, frame="icrs")
             c = coord.transform_to(altaz_frame)
             # Normalise for consistency;
             # remove once MSv2 compatibility is no longer needed.
-            az = (c.az.deg + 180) % 360 - 180
-            return az, c.alt.deg, fout
+            az = (c.az.rad + np.pi) % (2 * np.pi) - np.pi
+            return az, c.alt.rad, fout
     finally:
         if ctx is not None:
             erfa_astrom.set(ErfaAstrom())  # reset to default
@@ -111,13 +111,13 @@ def interpolate_pointing_to_spectral_times(
 
     Parameters
     ----------
-    ra, dec         : np.ndarray ICRS coordinates at pointing_times [deg]
+    ra, dec         : np.ndarray ICRS coordinates at pointing_times [rad]
     pointing_times  : astropy Time timestamps of the pointing samples
     ms              : msv4 used to extract spectral timestamps from main.xds
 
     Returns
     -------
-    ra_interp, dec_interp : np.ndarray interpolated at spectral times [deg]
+    ra_interp, dec_interp : np.ndarray interpolated at spectral times [rad]
     spectral_times        : astropy Time the spectral timestamps used
     """
 
@@ -137,10 +137,8 @@ def interpolate_pointing_to_spectral_times(
     t_spec = spec_times.unix
 
     # -- interpolate ----------------------------------------------------------
-    # ra wraps at 0/360 — interpolate on the unwrapped values to avoid
-    # discontinuities near 0°/360°, then re-wrap to [0°, 360°)
-    ra_unwrapped = np.unwrap(np.deg2rad(ra))  # unwrap in radians
-    ra_interp = np.rad2deg(CubicSpline(t_point, ra_unwrapped)(t_spec)) % 360
+    # ra wraps at 2 pi: interpolate the unwrapped values, then wrap to [0, 2 pi)
+    ra_interp = CubicSpline(t_point, np.unwrap(ra))(t_spec) % (2 * np.pi)
     dec_interp = CubicSpline(t_point, dec)(t_spec)
 
     return ra_interp, dec_interp, spec_times

@@ -184,10 +184,6 @@ def point_spread_function_gaussian_fit(
         fallback=max_sidelobe,
     )
 
-    # Uncomment line below to change beam_param units to arcsec and deg
-    # psf_gaussian_fit_core returns bmaj and bmin in  and pa in deg.
-    # Converting to radian for storing to the xradio image
-
     img_xds.coords["beam_params_label"] = ["major", "minor", "pa"]
 
     img_xds[image_data_group_out["beam_fit_params_point_spread_function"]] = (

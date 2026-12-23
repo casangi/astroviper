@@ -475,7 +475,7 @@ def _elliptical_radius_squared(
         y_coord=y_coord,
         x0=x0,
         y0=y0,
-        theta=_normalize_theta(theta, angle=angle, degrees=degrees),
+        theta=_normalize_theta(np.deg2rad(theta) if degrees else theta, angle=angle),
     )
     return xda_in, (xp / a) ** 2 + (yp / b) ** 2
 

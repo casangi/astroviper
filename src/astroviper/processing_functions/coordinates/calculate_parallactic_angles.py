@@ -57,7 +57,7 @@ def calculate_parallactic_angles(
     sky = coord.SkyCoord(
         ra=direction[:, 0] * u.rad, dec=direction[:, 1] * u.rad, frame=direction_frame
     )
-    pole = coord.SkyCoord(0, 90, unit=u.deg, frame=direction_frame)
+    pole = coord.SkyCoord(0, np.pi / 2, unit=u.rad, frame=direction_frame)
     altaz_frame = coord.AltAz(location=location, obstime=obstime)
     pole_altaz = pole.transform_to(altaz_frame)
     direction_altaz = sky.transform_to(altaz_frame)
