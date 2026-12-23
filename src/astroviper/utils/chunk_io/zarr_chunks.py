@@ -760,7 +760,6 @@ def load_processing_set(
     load_correlated_data=True,
     *,
     map_frequencies,
-    full_image_frequencies=None,
     frequency_boundaries=None,
     observation_frequency_boundaries=None,
 ):
@@ -837,15 +836,10 @@ def load_processing_set(
     observation_frequency_boundaries : dict, optional
         Single-channel image boundaries keyed by observation name, computed
         from each observation's full frequency axis before selection.
-    full_image_frequencies : array-like, optional
-        Original, unpartitioned image-frequency axis (Hz), retained for legacy
-        callers. Mapping and boundary checks use this axis, with observations
-        required to belong to the local image-frequency subset. Precomputed
-        ``frequency_boundaries`` take precedence when supplied.
     map_frequencies : callable
-        ``map_frequencies(visibility_frequencies, task_frequencies)`` returns
-        the index of the task frequency each selected channel is imaged onto
-        and raises ``ValueError`` for a channel that maps onto none (for
+        ``map_frequencies(visibility_frequencies, task_frequencies,
+        frequency_boundaries=None)`` returns the index of the task frequency
+        that each selected channel is imaged onto and raises ``ValueError`` for a channel that maps onto none (for
         imaging,
         :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`).
     """
@@ -932,24 +926,18 @@ def load_processing_set(
         # a channel, the rule the gridders and the graph's channel selection
         # use: execution blocks converted to LSRK have channel centres a few
         # kHz apart, so their frequencies never equal the image's exactly.
-        try:
-            mapping_context = (
-                {"full_image_frequencies": full_image_frequencies}
-                if full_image_frequencies is not None
-                else {}
-            )
-            if frequency_boundaries is not None:
-                mapping_context["frequency_boundaries"] = frequency_boundaries
-            if observation_frequency_boundaries is not None:
-                if ms_name not in observation_frequency_boundaries:
-                    raise ValueError(
-                        f"Missing frequency boundaries for observation {ms_name!r}."
-                    )
-                mapping_context["frequency_boundaries"] = (
-                    observation_frequency_boundaries[ms_name]
+        boundaries = frequency_boundaries
+        if observation_frequency_boundaries is not None:
+            if ms_name not in observation_frequency_boundaries:
+                raise ValueError(
+                    f"Missing frequency boundaries for observation {ms_name!r}."
                 )
+            boundaries = observation_frequency_boundaries[ms_name]
+        try:
             map_frequencies(
-                child_frequency_values, task_frequency_values, **mapping_context
+                child_frequency_values,
+                task_frequency_values,
+                frequency_boundaries=boundaries,
             )
         except ValueError as exc:
             raise ValueError(

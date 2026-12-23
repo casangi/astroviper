@@ -10,7 +10,6 @@ def map_visibility_frequencies_to_image(
     visibility_frequencies,
     image_frequencies,
     *,
-    full_image_frequencies=None,
     frequency_boundaries=None,
 ):
     """Map each visibility channel onto its nearest image-frequency channel.
@@ -39,12 +38,6 @@ def map_visibility_frequencies_to_image(
         channel the widest visibility spacing is used instead, and when both
         axes have one channel any frequency maps onto that plane.
 
-    full_image_frequencies : array-like, optional
-        Original, unpartitioned image-frequency axis (Hz), retained for legacy
-        callers. Mapping and boundary checks use this axis, with observations
-        required to belong to the local image-frequency subset. Precomputed
-        ``frequency_boundaries`` take precedence when supplied.
-
     frequency_boundaries : dict, optional
         Precomputed image-channel acceptance intervals (Hz), keyed by channel
         centre. Each pair gives the lowest and highest accepted float64
@@ -61,8 +54,7 @@ def map_visibility_frequencies_to_image(
     ValueError
         If either coordinate is not one-dimensional and finite, or if a
         visibility frequency lies outside the accepted image-channel intervals.
-        Also raised for duplicate full-axis centres, an inconsistent local
-        subset, or malformed or overlapping precomputed boundaries.
+        Also raised for malformed or overlapping precomputed boundaries.
     """
     visibility_frequencies = np.asarray(visibility_frequencies, dtype=np.float64)
     image_frequencies = np.asarray(image_frequencies, dtype=np.float64)
@@ -83,43 +75,13 @@ def map_visibility_frequencies_to_image(
 
     from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
 
-    mapping_frequencies = image_frequencies
-    local_indices = None
-    if full_image_frequencies is not None:
-        mapping_frequencies = np.asarray(full_image_frequencies, dtype=np.float64)
-        if (
-            mapping_frequencies.ndim != 1
-            or mapping_frequencies.size == 0
-            or not np.all(np.isfinite(mapping_frequencies))
-        ):
-            raise ValueError(
-                "Full image frequencies must be a nonempty finite one-dimensional axis."
-            )
-        if (
-            np.unique(mapping_frequencies).size != mapping_frequencies.size
-            or np.unique(image_frequencies).size != image_frequencies.size
-        ):
-            raise ValueError("Full and local image frequencies must be unique.")
-        # Local centres are a subset of the original coordinates, not observed
-        # frequencies to interpolate. Preserve global midpoint tie breaking.
-        lookup = {value: index for index, value in enumerate(mapping_frequencies)}
-        if any(value not in lookup for value in image_frequencies):
-            raise ValueError(
-                "Local image frequencies must be a subset of the full image axis."
-            )
-        local_indices = np.full(mapping_frequencies.size, -1, dtype=np.int64)
-        for index, value in enumerate(image_frequencies):
-            local_indices[lookup[value]] = index
-
-    frequency_map = map_to_nearest_coordinate(
-        visibility_frequencies, mapping_frequencies
-    )
+    frequency_map = map_to_nearest_coordinate(visibility_frequencies, image_frequencies)
     too_far = frequency_map < 0
     if np.any(too_far):
         offending = np.flatnonzero(too_far)
         separations = np.abs(
             visibility_frequencies[offending, np.newaxis]
-            - mapping_frequencies[np.newaxis, :]
+            - image_frequencies[np.newaxis, :]
         )
         nearest = np.argmin(separations, axis=1)
         raise ValueError(
@@ -127,16 +89,9 @@ def map_visibility_frequencies_to_image(
             "from the nearest image channel centre; visibility channel indices="
             f"{offending.tolist()}, visibility frequencies="
             f"{visibility_frequencies[offending].tolist()} Hz, nearest image "
-            f"frequencies={mapping_frequencies[nearest].tolist()} Hz, "
+            f"frequencies={image_frequencies[nearest].tolist()} Hz, "
             f"separations={separations[np.arange(offending.size), nearest].tolist()} Hz."
         )
-    if local_indices is not None:
-        frequency_map = local_indices[frequency_map]
-        if np.any(frequency_map < 0):
-            raise ValueError(
-                "Visibility channels map outside this task's image-frequency subset; "
-                f"visibility channel indices={np.flatnonzero(frequency_map < 0).tolist()}."
-            )
     return frequency_map
 
 
@@ -415,7 +370,7 @@ def get_frequency_boundaries(img_xds, ms_xds):
     Returns
     -------
     dict or None
-        Applicable precomputed intervals, or None for legacy direct calls.
+        The intervals, or None when neither coordinate carries them.
     """
     common = img_xds.frequency.attrs.get("frequency_boundaries")
     if common is not None:
@@ -427,9 +382,8 @@ def get_frequency_map(img_xds, ms_xds):
     """Map every channel of a measurement set onto its image plane.
 
     Each channel goes to the image channel nearest in frequency
-    (:func:`map_visibility_frequencies_to_image`), with the
-    ``full_image_frequencies`` attribute of ``img_xds.frequency`` and the
-    intervals of :func:`get_frequency_boundaries`.
+    (:func:`map_visibility_frequencies_to_image`), with the intervals of
+    :func:`get_frequency_boundaries`.
 
     Parameters
     ----------
@@ -454,7 +408,6 @@ def get_frequency_map(img_xds, ms_xds):
     return map_visibility_frequencies_to_image(
         ms_xds.frequency.values,
         img_xds.frequency.values,
-        full_image_frequencies=img_xds.frequency.attrs.get("full_image_frequencies"),
         frequency_boundaries=get_frequency_boundaries(img_xds, ms_xds),
     )
 
@@ -475,7 +428,6 @@ def without_frequency_mapping_metadata(img_xds):
         unchanged; a shallow copy is made only when mapping context is present.
     """
     internal = {
-        "full_image_frequencies",
         "frequency_boundaries",
         "image_frequency_boundaries",
         "observation_frequency_boundaries",

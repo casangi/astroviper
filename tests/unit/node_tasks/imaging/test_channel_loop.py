@@ -851,7 +851,6 @@ def test_single_channel_task_keeps_precomputed_boundaries_for_science(
     fake = _FakeScience([1])
 
     def science(ps_xdt, image, *args, **kwargs):
-        assert "full_image_frequencies" not in image.frequency.attrs
         assert len(image.frequency.attrs["frequency_boundaries"]) == 1
         np.testing.assert_array_equal(
             map_visibility_frequencies_to_image(
@@ -935,7 +934,6 @@ def test_finished_cube_statistics_and_store_omit_mapping_metadata(
     )
 
     internal = {
-        "full_image_frequencies",
         "frequency_boundaries",
         "image_frequency_boundaries",
         "observation_frequency_boundaries",
@@ -945,7 +943,7 @@ def test_finished_cube_statistics_and_store_omit_mapping_metadata(
 
     def science(ps, image, *args, **kwargs):
         assert "frequency_boundaries" in image.frequency.attrs
-        # Simulate legacy and observation-specific context on a science product.
+        # the intervals of the image and of the observations on a science product
         image.frequency.attrs = {
             **image.frequency.attrs,
             **{name: {} for name in internal},

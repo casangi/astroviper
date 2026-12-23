@@ -66,7 +66,6 @@ def load_processing_set(
     processing_set_data_group_name,
     *,
     frequency_coords,
-    full_image_frequencies=None,
     frequency_boundaries=None,
     observation_frequency_boundaries=None,
     instrument_polarization_basis="linear",
@@ -102,11 +101,6 @@ def load_processing_set(
     observation_frequency_boundaries : dict, optional
         Single-channel image boundaries keyed by observation name, computed
         from each observation's full frequency axis before selection.
-    full_image_frequencies : array-like, optional
-        Original, unpartitioned image-frequency axis (Hz), retained for legacy
-        callers. Mapping and boundary checks use this axis, with observations
-        required to belong to the local image-frequency subset. Precomputed
-        ``frequency_boundaries`` take precedence when supplied.
     instrument_polarization_basis : str, optional
         Correlation (instrument) polarization basis the gridding is performed in:
         ``"linear"`` or ``"circular"``. The residual update grids and degrids the
@@ -182,7 +176,6 @@ def load_processing_set(
             data_group=data_group,
             processing_set_data_group_name=processing_set_data_group_name,
             frequency_coords=frequency_coords,
-            full_image_frequencies=full_image_frequencies,
             frequency_boundaries=frequency_boundaries,
             observation_frequency_boundaries=observation_frequency_boundaries,
             instrument_polarization_basis=instrument_polarization_basis,

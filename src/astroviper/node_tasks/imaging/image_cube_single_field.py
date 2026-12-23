@@ -128,25 +128,14 @@ def visibility_to_image_frequency_maps(ps_xdt, img_xds):
     dict
         ``{ms_name: numpy.ndarray}``: the index in ``img_xds.frequency`` of the
         image channel of every visibility channel, from
-        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.map_visibility_frequencies_to_image`
-        with the ``full_image_frequencies`` attribute of ``img_xds.frequency``
-        and the boundaries of
-        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_boundaries`.
+        :func:`~astroviper.processing_functions.imaging.utils.frequency_mapping.get_frequency_map`.
     """
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_boundaries,
-        map_visibility_frequencies_to_image,
+        get_frequency_map,
     )
 
     return {
-        ms_name: map_visibility_frequencies_to_image(
-            ms_xdt.frequency.values,
-            img_xds.frequency.values,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
-        )
+        ms_name: get_frequency_map(img_xds, ms_xdt)
         for ms_name, ms_xdt in ps_xdt.items()
     }
 
@@ -1731,7 +1720,6 @@ def image_cube_single_field(
             # Preserve the existing empty-channel fallback's single-plane rule.
             # Its input deliberately includes channels assigned to other planes.
             img_chan.frequency.attrs = dict(img_chan.frequency.attrs)
-            img_chan.frequency.attrs.pop("full_image_frequencies", None)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
         if accumulator is None:
             accumulator = _ImageChunkAccumulator(

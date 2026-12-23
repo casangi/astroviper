@@ -260,88 +260,32 @@ class TestCubePathsShareFrequencyMap(unittest.TestCase):
 
 
 class TestPartitionedFrequencyMapping(unittest.TestCase):
-    """Task boundaries must retain the full image axis's mapping policy."""
+    """The intervals of the full image axis keep its mapping in every task."""
 
-    def test_reported_mvc_single_channel_task(self):
+    def test_single_channel_task_of_a_broad_image_axis(self):
         full = 4107516045.6904545 + np.arange(8) * 533950857.6451702
         observed = 4380616641.112875 + np.arange(13) * 8001126.285138
         with self.assertRaises(ValueError):
             map_visibility_frequencies_to_image(observed, full[1:2])
         np.testing.assert_array_equal(
             map_visibility_frequencies_to_image(
-                observed, full[1:2], full_image_frequencies=full
+                observed,
+                full[1:2],
+                frequency_boundaries=calculate_frequency_boundaries(full),
             ),
             np.zeros(13, dtype=np.int64),
         )
 
-    def test_partition_invariance_and_global_ties(self):
-        from graphviper.graph_tools.coordinate_utils import map_to_nearest_coordinate
-
-        for full in (
-            np.arange(8, dtype=float) * 10,
-            np.array([0.0, 2.0, 8.0, 10.0, 30.0, 60.0, 65.0, 100.0]),
-            np.array([100.0, 65.0, 60.0, 30.0, 10.0, 8.0, 2.0, 0.0]),
-        ):
-            sorted_axis = np.sort(full)
-            observed = np.concatenate(
-                (
-                    full,
-                    (sorted_axis[1:] + sorted_axis[:-1]) / 2,
-                    full + 1e-6,
-                    full - 1e-6,
-                )
-            )
-            expected = map_to_nearest_coordinate(observed, full)
-            for chunks in (1, 2, 4, 8):
-                actual = np.full(observed.size, -1)
-                for indices in np.array_split(np.arange(8), chunks):
-                    selected = np.isin(expected, indices)
-                    local = map_visibility_frequencies_to_image(
-                        observed[selected], full[indices], full_image_frequencies=full
-                    )
-                    actual[selected] = indices[local]
-                np.testing.assert_array_equal(actual, expected)
-
-    def test_wrong_task_and_outside_global_band_remain_errors(self):
-        with self.assertRaisesRegex(ValueError, "outside this task"):
-            map_visibility_frequencies_to_image(
-                [20.0], [10.0], full_image_frequencies=[0.0, 10.0, 20.0]
-            )
-        with self.assertRaisesRegex(ValueError, "half an image channel"):
-            map_visibility_frequencies_to_image(
-                [26.0], [20.0], full_image_frequencies=[0.0, 10.0, 20.0]
-            )
-
-    def test_invalid_full_axis_or_subset(self):
-        for full in ([], [[1.0, 2.0]], [np.nan], [np.inf]):
-            with self.assertRaisesRegex(ValueError, "Full image frequencies"):
+    def test_a_channel_of_another_task_is_refused(self):
+        boundaries = calculate_frequency_boundaries([0.0, 10.0, 20.0])
+        for observed, task in ((20.0, 10.0), (26.0, 20.0)):
+            with self.assertRaises(ValueError):
                 map_visibility_frequencies_to_image(
-                    [1.0], [1.0], full_image_frequencies=full
+                    [observed], [task], frequency_boundaries=boundaries
                 )
-        for local, full in (([1.0], [1.0, 1.0]), ([1.0, 1.0], [1.0, 2.0])):
-            with self.assertRaisesRegex(ValueError, "unique"):
-                map_visibility_frequencies_to_image(
-                    [1.0], local, full_image_frequencies=full
-                )
-        with self.assertRaisesRegex(ValueError, "subset"):
-            map_visibility_frequencies_to_image(
-                [1.0], [1.1], full_image_frequencies=[1.0, 2.0]
-            )
-
-    def test_true_single_channel_preserves_existing_behavior(self):
-        for observed in ([12.0], [9.0, 11.0]):
-            np.testing.assert_array_equal(
-                map_visibility_frequencies_to_image(observed, [10.0]),
-                map_visibility_frequencies_to_image(
-                    observed, [10.0], full_image_frequencies=[10.0]
-                ),
-            )
 
 
-@pytest.mark.parametrize("context_kind", ["legacy", "boundaries"])
-def test_single_plane_gridding_and_prediction_preserve_original_boundaries(
-    context_kind,
-):
+def test_single_plane_gridding_and_prediction_preserve_original_boundaries():
     """The context reaches PSF, visibility and prediction kernels after slicing."""
     full = np.array([1.0e9, 1.2e9, 1.4e9])
     ms, image, _ = build_datasets(
@@ -349,12 +293,7 @@ def test_single_plane_gridding_and_prediction_preserve_original_boundaries(
         image_frequencies=full,
         sky_value=2.0 + 0j,
     )
-    if context_kind == "legacy":
-        image.frequency.attrs["full_image_frequencies"] = full.tolist()
-    else:
-        image.frequency.attrs["frequency_boundaries"] = calculate_frequency_boundaries(
-            full
-        )
+    image.frequency.attrs["frequency_boundaries"] = calculate_frequency_boundaries(full)
     image = image.isel(frequency=slice(1, 2))
     image.attrs["data_groups"]["residual"] = {}
     cgk = as_gridding_kernel(create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT))
@@ -381,21 +320,17 @@ def test_single_plane_gridding_and_prediction_preserve_original_boundaries(
     assert np.all(image.UV_SAMPLING_NORMALIZATION.values > 0)
 
 
-@pytest.mark.parametrize(
-    "context_kind", ["none", "legacy", "boundaries", "observation"]
-)
+@pytest.mark.parametrize("context_kind", ["none", "boundaries", "observation"])
 def test_get_frequency_map_maps_with_the_image_and_observation_context(context_kind):
     """get_frequency_map gives the map that the gridding functions made for a
-    cube: nearest channel, with the full image axis or the intervals of
-    get_frequency_boundaries, from the image or from the observation."""
+    cube: nearest channel, with the intervals of get_frequency_boundaries, from the
+    image or from the observation."""
     full = np.array([1.0e9, 1.2e9, 1.4e9])
     ms, image, _ = build_datasets(
         visibility_frequencies=[1.15e9, 1.16e9, 1.17e9], image_frequencies=full
     )
     expected = [1, 1, 1]
-    if context_kind == "legacy":
-        image.frequency.attrs["full_image_frequencies"] = full.tolist()
-    elif context_kind == "boundaries":
+    if context_kind == "boundaries":
         image.frequency.attrs["frequency_boundaries"] = calculate_frequency_boundaries(
             full
         )
@@ -415,7 +350,6 @@ def test_get_frequency_map_maps_with_the_image_and_observation_context(context_k
         map_visibility_frequencies_to_image(
             ms.frequency.values,
             image.frequency.values,
-            full_image_frequencies=image.frequency.attrs.get("full_image_frequencies"),
             frequency_boundaries=get_frequency_boundaries(image, ms),
         ),
     )
@@ -770,7 +704,6 @@ def test_finished_image_metadata_cleanup_preserves_input_and_array_buffers():
     }
     image.frequency.attrs = {
         **scientific_attrs,
-        "full_image_frequencies": [1e9, 1.2e9],
         "frequency_boundaries": {"1000000000.0": [0.9e9, 1.1e9]},
         "image_frequency_boundaries": {},
         "observation_frequency_boundaries": {},

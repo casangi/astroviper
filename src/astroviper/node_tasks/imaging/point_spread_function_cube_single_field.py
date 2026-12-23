@@ -392,7 +392,6 @@ def point_spread_function_cube_single_field(
             # Match cube imaging's existing empty-channel fallback: it grids
             # the whole chunk, including channels owned by other image planes.
             img_chan.frequency.attrs = dict(img_chan.frequency.attrs)
-            img_chan.frequency.attrs.pop("full_image_frequencies", None)
             img_chan.frequency.attrs.pop("frequency_boundaries", None)
 
         timing_chan, _ = imager.imaging_setup(

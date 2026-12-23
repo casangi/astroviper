@@ -175,7 +175,6 @@ def _image(node_task_inputs, image_store, frequencies):
         }
     else:
         coordinate.pop("observation_frequency_boundaries", None)
-    kwargs["image_frequency_attrs"]["full_image_frequencies"] = list(frequencies)
     kwargs["task_coords"]["frequency"]["slice"] = slice(0, len(frequencies))
     kwargs["image_store"] = str(image_store)
     kwargs["graph_mode"] = False  # write the task's image to its own store

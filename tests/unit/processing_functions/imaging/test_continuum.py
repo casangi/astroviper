@@ -66,6 +66,7 @@ from astroviper.processing_functions.imaging.residual_update_continuum_single_fi
 )
 from astroviper.processing_functions.imaging.utils import Key
 from astroviper.processing_functions.imaging.utils.frequency_mapping import (
+    calculate_frequency_boundaries,
     get_frequency_map,
 )
 from astroviper.processing_functions.imaging.weight_statistics import (
@@ -1244,7 +1245,7 @@ def test_mvc_grid_preserves_frequency_boundaries_across_children(grid_dtype):
         attrs={"type": "image_dataset", "data_groups": {"residual": {}}},
     )
     frequency_attrs = {
-        "full_image_frequencies": full_axis.tolist(),
+        "frequency_boundaries": calculate_frequency_boundaries(full_axis),
         "units": "Hz",
         "observer": "lsrk",
     }

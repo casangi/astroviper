@@ -414,8 +414,7 @@ def calculate_weight_statistics_single_field(
     import xarray as xr
 
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_boundaries,
-        map_visibility_frequencies_to_image,
+        get_frequency_map,
     )
 
     image_frequencies = img_xds.frequency.values
@@ -437,14 +436,7 @@ def calculate_weight_statistics_single_field(
             ms_xdt[data_group[role]]
             for role in ("weight", "weight_imaging", "flag", "uvw")
         ]
-        image_channel_map = map_visibility_frequencies_to_image(
-            ms_xdt.frequency.values,
-            image_frequencies,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
-        )
+        image_channel_map = get_frequency_map(img_xds, ms_xdt)
         samples_per_time = int(cross.sum()) * ms_xdt.sizes["frequency"] * len(order)
         times_per_block = max(1, BLOCK_SAMPLES // max(samples_per_time, 1))
         for start in range(0, ms_xdt.sizes["time"], times_per_block):
@@ -560,8 +552,7 @@ def mfs_channel_imaging_weight_sums(
     import xarray as xr
 
     from astroviper.processing_functions.imaging.utils.frequency_mapping import (
-        get_frequency_boundaries,
-        map_visibility_frequencies_to_image,
+        get_frequency_map,
     )
 
     image_frequencies = np.asarray(img_xds.frequency.values, dtype=np.float64)
@@ -611,14 +602,7 @@ def mfs_channel_imaging_weight_sums(
                 )
             polarization_map.append(int(matches[0]))
 
-        frequency_map = map_visibility_frequencies_to_image(
-            weight.frequency.values,
-            image_frequencies,
-            full_image_frequencies=img_xds.frequency.attrs.get(
-                "full_image_frequencies"
-            ),
-            frequency_boundaries=get_frequency_boundaries(img_xds, ms_xdt),
-        )
+        frequency_map = get_frequency_map(img_xds, ms_xdt)
         values = np.asarray(weight.values)
         if np.any(np.isinf(values)):
             raise ValueError(
