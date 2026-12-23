@@ -40,6 +40,7 @@ from astroviper.distributed_applications.image_analysis.multi_gaussian2d_fit imp
     plot_components,
 )
 from astroviper.processing_functions.image_analysis.gaussian_math import FWHM2SIG
+from tests.utils.traced_memory import traced_memory
 
 # ------------------------- fixtures / helpers -------------------------
 
@@ -632,7 +633,7 @@ class TestBoundsDimsAPI:
             starts.append(p0)
             return p0, np.eye(p0.size)
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit)
         plane = np.full((20, 20), 0.1)
         for widths, names, initial_is_fwhm in (
             ([5.0, 4.0], ("fwhm_major", "fwhm_minor"), True),
@@ -702,7 +703,7 @@ class TestOptimizerFailures:
         def boom(*args, **kwargs):
             raise RuntimeError("nope")
 
-        monkeypatch.setattr(mg, "curve_fit", boom, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", boom, raising=True)
         with pytest.raises(Exception) as excinfo:
             fit_multi_gaussian2d(
                 da2,
@@ -729,7 +730,7 @@ class TestOptimizerFailures:
         def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
             return popt, None
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         ds = fit_multi_gaussian2d(
             da2,
             n_components=n,
@@ -764,7 +765,7 @@ class TestOptimizerFailures:
         def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
             return popt, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         ds = fit_multi_gaussian2d(
             da2,
             n_components=n,
@@ -801,7 +802,7 @@ class TestOptimizerFailures:
             pcov = np.eye(popt.size, dtype=float)
             return popt, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         init = np.array([[0.8, 10.0, 12.0, 3.0, 2.0, 0.1]], float)
         ds = fit_multi_gaussian2d(
             img,
@@ -840,7 +841,7 @@ class TestOptimizerFailures:
         def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
             return popt, bad_pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
         ds = fit_multi_gaussian2d(
             da,
             n_components=n,
@@ -969,7 +970,7 @@ class TestInitialGuessesPublicAPIWrapping:
             pcov = np.eye(1 + 6 * n, dtype=float)
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_curve_fit, raising=True)
 
         ds = fit_multi_gaussian2d(
             da,
@@ -1008,7 +1009,7 @@ class TestInitialGuessesPublicAPIWrapping:
             pcov = np.eye(1 + 6 * n, dtype=float)
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_curve_fit, raising=True)
 
         fit_multi_gaussian2d(
             da,
@@ -2173,7 +2174,7 @@ class TestNumPyFitting:  # (unittest.TestCase):
             pcov = np.eye(p0.size, dtype=float) * 0.04  # sqrt(diag)=0.2
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_cf, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_cf, raising=True)
 
         init = np.array([[amp, x0, y0, sx, sy, th]], float)
         ds = fit_multi_gaussian2d(
@@ -2228,7 +2229,7 @@ class TestNumPyFitting:  # (unittest.TestCase):
             pcov = np.eye(p0.size, dtype=float) * 0.01
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_cf, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_cf, raising=True)
 
         init = np.array([[amp, x0, y0, sx, sy, th]], float)
         ds = fit_multi_gaussian2d(
@@ -2873,7 +2874,7 @@ class TestCoordsForNdarrayInput:
             pcov = np.eye(p0.size, dtype=float) * 0.01
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_cf, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_cf, raising=True)
 
         ny, nx = 10, 12
         img = np.zeros((ny, nx), float)
@@ -3246,7 +3247,7 @@ class TestInitialGuessesFwhmMinorMappingPublicAPI:
             pcov = np.eye(size, dtype=float)
             return p0, pcov
 
-        monkeypatch.setattr(mg, "curve_fit", fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", fake_curve_fit, raising=True)
 
         ds = fit_multi_gaussian2d(
             da,
@@ -3329,7 +3330,7 @@ class TestAutoSeedingPixelElsePublicAPI:
             # Echo p0; identity covariance (keeps API stable)
             return p0, np.eye(p0.size, dtype=float)
 
-        monkeypatch.setattr(mg, "curve_fit", _fake_curve_fit, raising=True)
+        monkeypatch.setattr(mg, "_curve_fit", _fake_curve_fit, raising=True)
 
         # Force pixel seeding by making the internal fitter treat axes as None.
         # (Still invoked through the public API; we do not call privates ourselves.)
@@ -4027,3 +4028,39 @@ class TestCoverageGaps:
         assert bool(ds.success)
         np.testing.assert_allclose(ds["sigma_major_pixel"].values, 4.0, atol=0.5)
         np.testing.assert_allclose(ds["sigma_minor_pixel"].values, 3.0, atol=0.5)
+
+
+class TestMemory:
+    """Memory of a fit, in planes of double precision."""
+
+    SHAPE = (6, 160, 170)
+
+    @pytest.fixture(scope="class")
+    def cube(self) -> xr.DataArray:
+        x, y = np.meshgrid(
+            *(np.arange(float(n)) for n in self.SHAPE[1:]), indexing="ij"
+        )
+        source = mg._gauss2d_component(x, y, 1.0, 70.0, 90.0, 9.0, 5.0, 0.4)
+        noise = np.random.default_rng(2).normal(0.0, 0.01, self.SHAPE)
+        return xr.DataArray(source + noise, dims=("frequency", "x", "y"))
+
+    def test_each_plane_is_released(self, cube: xr.DataArray) -> None:
+        """The pixels of a plane do not stay in memory after its fit.
+
+        The peak does not grow with the number of planes, except by the results. It is
+        65 planes, in the derivatives and the solver of ``least_squares``; one more copy
+        of the seven derivatives exceeds the budget.
+        """
+
+        def fit(planes: xr.DataArray) -> None:
+            guesses = np.array([[0.9, 71.0, 89.0, 20.0, 11.0, 0.3]])
+            fit_multi_gaussian2d(planes, 1, initial_guesses=guesses)
+
+        plane_bytes = cube[0].nbytes
+        peak_one, held_one = traced_memory(lambda: fit(cube[:1]))
+        peak_all, held_all = traced_memory(lambda: fit(cube))
+        assert peak_one < 70.0 * plane_bytes
+        assert held_one < 0.5 * plane_bytes
+        assert held_all < 0.5 * plane_bytes
+        # Each plane adds its residual (1 plane) and its mask (1/8 plane).
+        assert peak_all < peak_one + (1.125 * len(cube) + 2.0) * plane_bytes

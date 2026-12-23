@@ -13,7 +13,7 @@ from typing import Any
 import dask.array as da
 import numpy as np
 import xarray as xr
-from scipy.optimize import curve_fit
+from scipy.optimize import least_squares
 
 from astroviper.processing_functions.image_analysis.gaussian_math import (
     SIG2FWHM as _SIG2FWHM,
@@ -310,7 +310,7 @@ def _optimizer_frame(
 
     Notes
     -----
-    ``curve_fit`` takes its steps and its tolerances for parameters of about one. The
+    The optimizer takes its steps and its tolerances for parameters of about one. The
     axes can be in radians or in hertz, where one pixel is 1e-12 or 1e6.
     """
     x_step, y_step = _mean_step(x1d), _mean_step(y1d)
@@ -627,6 +627,67 @@ def _merge_bounds_multi(
 # ----------------------- Single-plane multi fit -----------------------
 
 
+def _curve_fit(
+    model: Callable[..., np.ndarray],
+    xy: tuple[np.ndarray, np.ndarray],
+    z: np.ndarray,
+    *,
+    p0: np.ndarray,
+    bounds: tuple[np.ndarray, np.ndarray],
+    maxfev: int,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """
+    Fit the parameters of a model to data by least squares.
+
+    Parameters
+    ----------
+    model : Callable
+        ``model(xy, *params)`` returns a new array with the shape of ``z``.
+    xy : tuple[np.ndarray, np.ndarray]
+        Coordinates of the data.
+    z : np.ndarray
+        One-dimensional data.
+    p0 : np.ndarray
+        Start values of the parameters.
+    bounds : tuple[np.ndarray, np.ndarray]
+        Lower and upper bounds of the parameters.
+    maxfev : int
+        Maximum number of evaluations of the model, without those for the derivatives.
+
+    Returns
+    -------
+    popt : np.ndarray
+        Parameters with the smallest sum of squared residuals.
+    pcov : np.ndarray | None
+        Covariance of ``popt``, scaled with the variance of the residuals; ``None`` if
+        there are not more data than parameters.
+
+    Notes
+    -----
+    The result is that of :func:`scipy.optimize.curve_fit`. That function leaves the
+    data in a reference cycle, so a chunk with many planes holds the pixels of all its
+    fits until Python collects its garbage. This one releases them when it returns.
+    """
+    z = np.asarray_chkfinite(z)
+
+    def _residual(params: np.ndarray) -> np.ndarray:
+        residual = model(xy, *params)
+        residual -= z
+        return residual
+
+    fit = least_squares(_residual, p0, bounds=bounds, max_nfev=maxfev)
+    if not fit.success:
+        raise RuntimeError(f"Optimal parameters not found: {fit.message}")
+    if z.size <= fit.x.size:
+        return fit.x, None
+    # The inverse of J^T J, without the directions that the data do not constrain.
+    _, singular, directions = np.linalg.svd(fit.jac, full_matrices=False)
+    constrained = singular > np.finfo(float).eps * max(fit.jac.shape) * singular[0]
+    scaled = directions[constrained] / singular[constrained, None]
+    variance = 2.0 * fit.cost / (z.size - fit.x.size)
+    return fit.x, variance * (scaled.T @ scaled)
+
+
 def _fit_multi_plane_numpy(
     z2d: np.ndarray,
     n_components: int,
@@ -658,7 +719,7 @@ def _fit_multi_plane_numpy(
     bounds : dict | None
         Optional parameter bounds accepted by :func:`_merge_bounds_multi`.
     max_nfev : int
-        Maximum number of function evaluations passed to ``curve_fit``.
+        Maximum number of function evaluations passed to :func:`_curve_fit`.
     x1d : np.ndarray | None, optional
         One-dimensional x-axis coordinates. ``None`` selects pixel-index fitting.
     y1d : np.ndarray | None, optional
@@ -726,7 +787,7 @@ def _fit_multi_plane_numpy(
     X, Y = _plane_grids(x1d - np.min(x1d), y1d - np.min(y1d))
 
     try:
-        popt, pcov = curve_fit(
+        popt, pcov = _curve_fit(
             lambda xy, *params: _multi_gaussian2d_sum(
                 *xy, unit * np.asarray(params), n_components
             ),
