@@ -533,7 +533,7 @@ class TestBoundsDimsAPI:
     # TODO these tests need to be rewritten to use public API
     def test_bounds_merge_tuple_all_and_unknown_key_ignored(self) -> None:
         """Verify that shared tuple bounds apply to every component and that unknown bound keys are ignored."""
-        lb0, ub0 = mg._default_bounds_multi((20, 30), 2)
+        lb0, ub0 = mg._default_bounds_multi(np.arange(30.0), np.arange(20.0), 2)
         user = {"foo": (1.0, 2.0), "amplitude": (0.0, 5.0)}  # 'foo' ignored
         lb, ub = mg._merge_bounds_multi(lb0, ub0, user, 2)
         assert lb[1] == 0.0 and ub[1] == 5.0  # comp0 amp
@@ -541,7 +541,7 @@ class TestBoundsDimsAPI:
 
     def test_bounds_merge_per_component_length_error(self) -> None:
         """Verify that per-component bounds must provide one interval per fitted component."""
-        lb0, ub0 = mg._default_bounds_multi((20, 30), 2)
+        lb0, ub0 = mg._default_bounds_multi(np.arange(30.0), np.arange(20.0), 2)
         with pytest.raises(ValueError):
             mg._merge_bounds_multi(lb0, ub0, {"amplitude": [(0, 1)]}, 2)
 
@@ -1542,6 +1542,107 @@ class TestMajorAxisAngle:
             model = mg._gauss2d_component(x, y, 2.0, 0.0, 0.0, 6.0, 3.0, theta)
             xx, xy, yy = ((model * a * b).sum() for a, b in ((x, x), (x, y), (y, y)))
             assert 0.5 * np.arctan2(2 * xy, xx - yy) == pytest.approx(theta, abs=1e-6)
+
+
+class TestAxisUnits:
+    """The unit and the zero point of the axes do not change the fit."""
+
+    ARCSEC = np.pi / 648000
+    AMPLITUDE, X0, Y0, FWHM_MAJOR, FWHM_MINOR, THETA = 1.0, 41.3, 28.6, 16.0, 7.0, 0.5
+    OFFSET, NOISE = 0.05, 0.01
+
+    @pytest.fixture(scope="class")
+    def plane(self) -> np.ndarray:
+        """A Gaussian with noise in (x, y) order; the parameters are in pixels."""
+        x, y = np.meshgrid(np.arange(75.0), np.arange(61.0), indexing="ij")
+        along, across = _rot(x - self.X0, y - self.Y0, self.THETA)
+        radius_squared = (along / self.FWHM_MAJOR) ** 2 + (
+            across / self.FWHM_MINOR
+        ) ** 2
+        noise = np.random.default_rng(5).normal(0.0, self.NOISE, x.shape)
+        return self.OFFSET + self.AMPLITUDE * 0.5 ** (4.0 * radius_squared) + noise
+
+    @staticmethod
+    def _image(plane: np.ndarray, x: np.ndarray, y: np.ndarray) -> xr.DataArray:
+        return xr.DataArray(plane, coords={"x": x, "y": y}, dims=("x", "y"))
+
+    @pytest.fixture(scope="class")
+    def pixel_fit(self, plane: np.ndarray) -> xr.Dataset:
+        x, y = (np.arange(float(size)) for size in plane.shape)
+        fit = fit_multi_gaussian2d(self._image(plane, x, y), 1, coord_type="pixel")
+        for name, truth, tolerance in (
+            ("amplitude", self.AMPLITUDE, 0.01),
+            ("x0_pixel", self.X0, 0.05),
+            ("y0_pixel", self.Y0, 0.05),
+            ("fwhm_major_pixel", self.FWHM_MAJOR, 0.15),
+            ("fwhm_minor_pixel", self.FWHM_MINOR, 0.1),
+            ("theta_pixel", self.THETA, 0.02),
+        ):
+            assert fit[name].item() == pytest.approx(truth, abs=tolerance)
+        return fit
+
+    @pytest.mark.parametrize(
+        "x_start, y_start, step",
+        [
+            (-0.01, 0.02, 1 / 3600),
+            (-40 * ARCSEC, -30 * ARCSEC, ARCSEC),
+            (-40e-6 * ARCSEC, -30e-6 * ARCSEC, 1e-6 * ARCSEC),
+            (4.6, -0.4, 1e-3 * ARCSEC),
+            (1.0e11, 2.0e11, 1.0e6),
+        ],
+        ids=["degree", "radian", "microarcsecond", "right ascension", "hertz"],
+    )
+    def test_world_fit_agrees_with_the_pixel_fit(
+        self,
+        plane: np.ndarray,
+        pixel_fit: xr.Dataset,
+        x_start: float,
+        y_start: float,
+        step: float,
+    ) -> None:
+        x, y = (
+            start + step * np.arange(size)
+            for start, size in zip((x_start, y_start), plane.shape, strict=True)
+        )
+        fit = fit_multi_gaussian2d(self._image(plane, x, y), 1)
+        assert fit["success"].item()
+        # At 4.6 rad, double precision resolves 2e-7 of a pixel of 1 mas.
+        for name in pixel_fit.data_vars:
+            if "_world" not in name and name != "residual":
+                np.testing.assert_allclose(
+                    fit[name], pixel_fit[name], rtol=2e-6, err_msg=name
+                )
+        for name in (
+            "fwhm_major_{}",
+            "fwhm_minor_{}",
+            "x0_{}_err",
+            "fwhm_major_{}_err",
+        ):
+            np.testing.assert_allclose(
+                fit[name.format("world")],
+                step * pixel_fit[name.format("pixel")],
+                rtol=2e-6,
+                err_msg=name,
+            )
+
+    def test_bounds_are_in_axis_units(
+        self, plane: np.ndarray, pixel_fit: xr.Dataset
+    ) -> None:
+        """Bounds hold a center and the widths of a fit on axes in radians."""
+        x, y = (self.ARCSEC * np.arange(size) for size in plane.shape)
+        center = 41.0 * self.ARCSEC
+        fit = fit_multi_gaussian2d(
+            self._image(plane, x, y),
+            1,
+            bounds={
+                "x0": (center, center * (1 + 1e-6)),
+                "fwhm_major": (10 * self.ARCSEC, 15 * self.ARCSEC),
+                "fwhm_minor": (2 * self.ARCSEC, 14 * self.ARCSEC),
+            },
+        )
+        assert fit["x0_world"].item() == pytest.approx(center, rel=2e-6)
+        assert fit["fwhm_major_world"].item() == pytest.approx(15 * self.ARCSEC)
+        assert fit["y0_pixel"].item() == pytest.approx(self.Y0, abs=0.2)
 
 
 class TestNumPyFitting:  # (unittest.TestCase):

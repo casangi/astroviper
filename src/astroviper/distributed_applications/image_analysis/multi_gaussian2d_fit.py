@@ -240,27 +240,23 @@ def _greedy_peak_seeds(
     return seeds
 
 
+def _mean_step(axis: np.ndarray) -> float:
+    """Return the mean distance between the pixels of an axis; 1 for a single pixel."""
+    return float(np.ptp(axis)) / max(axis.size - 1, 1) or 1.0
+
+
 def _default_bounds_multi(
-    shape: tuple[int, int],
-    n: int,
-    x_rng: tuple[float, float] | None = None,
-    y_rng: tuple[float, float] | None = None,
+    x1d: np.ndarray, y1d: np.ndarray, n: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Build default lower and upper bounds for the packed multi-Gaussian parameters.
 
     Parameters
     ----------
-    shape : tuple[int, int]
-        Image-plane shape ``(ny, nx)``.
+    x1d, y1d : np.ndarray
+        Axis coordinates of the plane.
     n : int
         Number of Gaussian components.
-    x_rng : tuple[float, float] | None, optional
-        Inclusive x-axis coordinate range for center bounds. If ``None``, pixel-index
-        bounds derived from ``shape`` are used.
-    y_rng : tuple[float, float] | None, optional
-        Inclusive y-axis coordinate range for center bounds. If ``None``, pixel-index
-        bounds derived from ``shape`` are used.
 
     Returns
     -------
@@ -269,26 +265,53 @@ def _default_bounds_multi(
 
     Notes
     -----
-    Width bounds are positive-only and use a simple scale based on the coordinate
-    span along each axis. Theta has no limits: the model is periodic in it, and an
+    The centers are on the plane. The widths are between a thousandth of a pixel and
+    the length of the axis. Theta has no limits: the model is periodic in it, and an
     optimizer that reaches a limit stops there.
     """
-    ny, nx = shape
-    # offset
-    lb = [-np.inf]
-    ub = [np.inf]
-    # components
-    xlo, xhi = (-1.0, nx + 1.0) if x_rng is None else (float(x_rng[0]), float(x_rng[1]))
-    ylo, yhi = (-1.0, ny + 1.0) if y_rng is None else (float(y_rng[0]), float(y_rng[1]))
-    sx_max = max((xhi - xlo), 2.0)
-    sy_max = max((yhi - ylo), 2.0)
+    x_step, y_step = _mean_step(x1d), _mean_step(y1d)
+    # amp, x0, y0, sx, sy, theta
+    lower = [0.0, np.min(x1d), np.min(y1d), 1e-3 * x_step, 1e-3 * y_step, -np.inf]
+    upper = [
+        np.inf,
+        np.max(x1d),
+        np.max(y1d),
+        max(np.ptp(x1d), 2.0 * x_step),
+        max(np.ptp(y1d), 2.0 * y_step),
+        np.inf,
+    ]
+    return _pack_params(-np.inf, [lower] * n), _pack_params(np.inf, [upper] * n)
 
-    for _ in range(n):
-        # amp,   x0,   y0,     sx,     sy,   theta
-        lb.extend([0.0, xlo, ylo, 1e-3, 1e-3, -np.inf])
-        ub.extend([np.inf, xhi, yhi, sx_max, sy_max, np.inf])
 
-    return np.asarray(lb, dtype=float), np.asarray(ub, dtype=float)
+def _optimizer_frame(
+    x1d: np.ndarray, y1d: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Return the zero point and the unit of each parameter in the optimizer.
+
+    Parameters
+    ----------
+    x1d, y1d : np.ndarray
+        Axis coordinates of the plane.
+    n : int
+        Number of Gaussian components.
+
+    Returns
+    -------
+    tuple[np.ndarray, np.ndarray]
+        ``(origin, unit)`` in packed parameter order. A center is measured from the
+        lowest coordinate of its axis, and centers and widths are in units of the mean
+        pixel distance.
+
+    Notes
+    -----
+    ``curve_fit`` takes its steps and its tolerances for parameters of about one. The
+    axes can be in radians or in hertz, where one pixel is 1e-12 or 1e6.
+    """
+    x_step, y_step = _mean_step(x1d), _mean_step(y1d)
+    origin = [0.0, np.min(x1d), np.min(y1d), 0.0, 0.0, 0.0]
+    unit = [1.0, x_step, y_step, x_step, y_step, 1.0]
+    return _pack_params(0.0, [origin] * n), _pack_params(1.0, [unit] * n)
 
 
 def _component_dict_to_row(
@@ -658,14 +681,9 @@ def _fit_multi_plane_numpy(
         )  # pragma: no cover
     ny, nx = z2d.shape
     if x1d is None or y1d is None:
-        x_rng = y_rng = None
-        X, Y = _plane_grids(np.arange(nx, dtype=float), np.arange(ny, dtype=float))
-    else:
-        if y1d.shape[0] != ny or x1d.shape[0] != nx:
-            raise ValueError("Length of y1d/x1d must match z2d shape.")
-        X, Y = _plane_grids(x1d, y1d)
-        x_rng = (float(np.min(x1d)), float(np.max(x1d)))
-        y_rng = (float(np.min(y1d)), float(np.max(y1d)))
+        x1d, y1d = np.arange(nx, dtype=float), np.arange(ny, dtype=float)
+    elif y1d.shape[0] != ny or x1d.shape[0] != nx:
+        raise ValueError("Length of y1d/x1d must match z2d shape.")
 
     # user mask + thresholds
     if mask2d is None:
@@ -692,14 +710,21 @@ def _fit_multi_plane_numpy(
     p0 = _normalize_initial_guesses(
         np.where(mask, z2d, np.nan), n_components, initial_guesses, x1d=x1d, y1d=y1d
     )
-    lb0, ub0 = _default_bounds_multi((ny, nx), n_components, x_rng=x_rng, y_rng=y_rng)
-    lb, ub = _merge_bounds_multi(lb0, ub0, bounds, n_components)
+    lb, ub = _merge_bounds_multi(
+        *_default_bounds_multi(x1d, y1d, n_components), bounds, n_components
+    )
+    origin, unit = _optimizer_frame(x1d, y1d, n_components)
+    p0, lb, ub = ((params - origin) / unit for params in (p0, lb, ub))
     # Ensure seeds within bounds
     p0 = np.clip(p0, lb + 1e-12, ub - 1e-12)
+    # The centers in the optimizer are relative to the lowest coordinates.
+    X, Y = _plane_grids(x1d - np.min(x1d), y1d - np.min(y1d))
 
     try:
         popt, pcov = curve_fit(
-            lambda xy, *params: _multi_gaussian2d_sum(*xy, params, n_components),
+            lambda xy, *params: _multi_gaussian2d_sum(
+                *xy, unit * np.asarray(params), n_components
+            ),
             (X[mask], Y[mask]),
             z2d[mask].astype(float),
             p0=p0,
@@ -719,7 +744,7 @@ def _fit_multi_plane_numpy(
     except Exception as e:
         # propagate optimizer failure with original message
         raise type(e)(f"curve_fit failed: {e}") from e
-    return popt, perr, mask
+    return origin + unit * popt, unit * perr, mask
 
 
 # ----------------------- Vectorized wrapper (for xarray) -----------------------
@@ -1943,10 +1968,11 @@ def _scale_shape_with_errors(
     the two old widths, the uncertainty of the new angle from the old angle.
     """
     shape = (sigma_major, sigma_minor, theta)
+    steps = (1e-3 * sigma_major, 1e-3 * sigma_minor, 1e-3)
 
     def _derivative(i: int) -> np.ndarray:
         """Return the derivative of the new shape with respect to old parameter i."""
-        step = 1e-6 + 1e-3 * np.abs(shape[i])
+        step = steps[i]
         above, below = (
             np.stack(
                 scale_gaussian(
@@ -2491,11 +2517,13 @@ def fit_multi_gaussian2d(
         • list of N dicts: keys {"amp"/"amplitude","x0","y0","fwhm_major"|"sigma_x"|"sx","fwhm_minor"|"sigma_y"|"sy","theta"}.
         • dict: {"offset": float (optional), "components": (N,6) array OR list[dict] as above}.
       If omitted, peaks are auto-seeded and offset defaults to the median of threshold-masked data.
+      The centers and widths are in the units of the axes of the fit (see `coord_type`).
       Note: θ in `initial_guesses` is interpreted per `angle`.
       FWHM are converted to σ internally for the optimizer. Set ``initial_is_fwhm=False`` only if
       your array-form guesses use σ columns instead.
     bounds: dict[str, (float,float) | Sequence[(float,float)]] | None
       Bounds to constrain parameters. Keys may include {"offset","amp"/"amplitude","x0","y0","fwhm_major","fwhm_minor"}.
+      The centers and widths are in the units of the axes of the fit (see `coord_type`).
       Each parameter is either a single two element (low, high) tuple applied to all components,
       or a length-N sequence of
       (low, high) tuples for per-component bounds. To **fix** a parameter, use a very small, meaningless difference
