@@ -137,7 +137,7 @@ Additional modules cover execution variants and lifecycle contracts:
 
 | Module | Contracts |
 | --- | --- |
-| `unit/processing_functions/imaging/test_continuum_variants.py` | PSF/beam/legacy-metadata layouts through the real restoration backend; missing backend output; invalid layouts; exact PB cutoffs; zero/extreme weights and single-channel/single-Taylor inputs |
+| `unit/processing_functions/imaging/test_continuum_variants.py` | PSF and beam layouts through the real restoration backend; missing backend output; invalid layouts; exact PB cutoffs; zero/extreme weights and single-channel/single-Taylor inputs |
 | `unit/node_tasks/imaging/test_continuum_lifecycle.py` | Direct versus already-prepared finalization, exactly-once restoration, immutable accumulated model, cache replacement and repeated cleanup in Zarr v2/v3 |
 | `unit/distributed_applications/imaging/test_continuum_variants.py` | Uneven frequency partitions, reordered inputs, unbalanced trees, zero-contribution leaves, corrupt upstream graph results, remaining geometry/metadata exceptions |
 

@@ -142,13 +142,11 @@ def test_mode_and_deconvolver_names_are_exact():
     ],
 )
 @pytest.mark.parametrize("registered", [False, True])
-def test_restore_rejects_missing_registered_or_fallback_products(
-    role, variable, registered
-):
+def test_restore_rejects_missing_products(role, variable, registered):
     image = _image().drop_vars(variable)
     if not registered:
         del image.attrs["data_groups"]["residual"][role]
-    with pytest.raises(KeyError, match="absent|missing"):
+    with pytest.raises(KeyError, match="missing|does not define"):
         restore_continuum_image(image)
 
 

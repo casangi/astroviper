@@ -171,7 +171,6 @@ def restore_mfs_primary_beam_corrected(
         img_xds,
         image_data_group_in_residual_name,
         "primary_beam_taylor",
-        fallback="PRIMARY_BEAM_TAYLOR",
     )
     mfs_primary_beam_taylor = img_xds[primary_beam_taylor_name].transpose(*image_dims)
     intrinsic_model_da = divide_taylor_polynomials(

@@ -981,7 +981,6 @@ def residual_update_continuum_single_field(
     imager_params=None,
     input_data=None,
     task_time_kill_switch_seconds=None,
-    weight_cache_mapping=None,
     weight_datasets=None,
     weight_cache_is_active=False,
     primary_beam_xds=None,
@@ -1039,9 +1038,6 @@ def residual_update_continuum_single_field(
         resolves it once from its ``continuum_mode``.
     model_xds : xarray.Dataset, optional
         Accumulated image-domain Taylor model used for MVC prediction.
-    weight_cache_mapping : dict, optional
-        Legacy all-task prepared imaging-weight mapping. New graph callers
-        attach only this task's weights through ``weight_datasets``.
     weight_datasets : dict, optional
         Prepared imaging weights for this map task only, supplied through
         ``node_task_data_mapping`` to avoid copying every task's weights into
@@ -1050,7 +1046,7 @@ def residual_update_continuum_single_field(
         ``True`` when this run's in-place imaging weights are already
         registered in the Processing Set (global weighting with
         ``weight_memory_mode="in_place"``); the first imaging cycle then uses
-        them. Otherwise it uses ``weight_cache_mapping`` or calculates the
+        them. Otherwise it uses ``weight_datasets`` or calculates the
         imaging weights: weights that an earlier run or another tool
         registered are not used.
     primary_beam_xds : xarray.Dataset, optional
@@ -1417,19 +1413,6 @@ def residual_update_continuum_single_field(
         _attach_imaging_weights_continuum(
             ps_xdt,
             weight_datasets,
-            processing_set_data_group_name=(processing_set_data_group_name),
-            weight_imaging_name="WEIGHT_IMAGING",
-        )
-
-    elif weight_cache_mapping is not None:
-        task_id = int(task_id)
-
-        if task_id not in weight_cache_mapping:
-            raise KeyError(f"No cached imaging weights were found for task {task_id}.")
-
-        _attach_imaging_weights_continuum(
-            ps_xdt,
-            weight_cache_mapping[task_id],
             processing_set_data_group_name=(processing_set_data_group_name),
             weight_imaging_name="WEIGHT_IMAGING",
         )

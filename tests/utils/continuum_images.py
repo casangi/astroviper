@@ -12,7 +12,6 @@ from astroviper.processing_functions.imaging.residual_update.mvc_taylor_normal_e
 def make_continuum_image(
     psf_axis="psf_taylor_order",
     beam_axis=None,
-    legacy=False,
     image_shape=(8, 8),
     continuum_mode="mfs",
 ):
@@ -24,8 +23,6 @@ def make_continuum_image(
         Optional Taylor-like dimension added to the point-spread function.
     beam_axis : str or None, optional
         Optional Taylor-like dimension added to the fitted beam parameters.
-    legacy : bool, optional
-        Omit PSF and beam-fit roles from the residual data group when true.
     image_shape : tuple of int, optional
         Spatial ``(l, m)`` image shape.
     continuum_mode : {"mfs", "mvc"}, optional
@@ -88,12 +85,11 @@ def make_continuum_image(
         "sky": "SKY_RESIDUAL",
         "primary_beam": "PRIMARY_BEAM",
         "primary_beam_taylor": "PRIMARY_BEAM_TAYLOR",
+        "point_spread_function": "POINT_SPREAD_FUNCTION",
+        "beam_fit_params_point_spread_function": (
+            "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION"
+        ),
     }
-    if not legacy:
-        residual.update(
-            point_spread_function="POINT_SPREAD_FUNCTION",
-            beam_fit_params_point_spread_function="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-        )
     image.attrs = {
         "reference_frequency": 100.0,
         "continuum_imaging": {"continuum_mode": continuum_mode},

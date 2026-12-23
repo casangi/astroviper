@@ -109,9 +109,8 @@ def _native_mtmfs_continuum_image(n_taylor_terms, shape, dtype, support_kind, np
 @pytest.mark.parametrize(
     "beam_axis", [None, "frequency", "taylor_term", "psf_taylor_order"]
 )
-@pytest.mark.parametrize("legacy", [False, True])
-def test_restoration_layouts_match_actual_cube_backend(psf_axis, beam_axis, legacy):
-    image = make_continuum_image(psf_axis, beam_axis, legacy)
+def test_restoration_layouts_match_actual_cube_backend(psf_axis, beam_axis):
+    image = make_continuum_image(psf_axis, beam_axis)
     snapshot = image.copy(deep=True)
     reference = make_continuum_image()
     restore_continuum_image(reference)

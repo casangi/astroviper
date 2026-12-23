@@ -21,7 +21,7 @@ FWHM_factor = 2.0 * np.sqrt(2.0 * np.log(2.0))
 # -----------------------------------------------------------------------------
 
 
-def resolve_restoration_product(img_xds, data_group_name, role, *, fallback=None):
+def resolve_restoration_product(img_xds, data_group_name, role):
     """Resolve a required restoration role without reading or modifying pixels.
 
     Parameters
@@ -32,11 +32,6 @@ def resolve_restoration_product(img_xds, data_group_name, role, *, fallback=None
         Group containing the requested role.
     role : str
         Logical role, such as sky, restoring-beam parameters, or primary beam.
-    fallback : str, optional
-        Explicit compatibility variable used only when the role is unregistered.
-        Continuum permits legacy PSF and restoring-beam registrations; cube
-        restoration requires its registered roles. A missing registered variable
-        never falls back to another product.
 
     Returns
     -------
@@ -56,19 +51,12 @@ def resolve_restoration_product(img_xds, data_group_name, role, *, fallback=None
             f"Available groups are {list(groups)}."
         )
 
-    # --- Registered role or explicitly supported legacy product ---
+    # --- Registered role ---
     variable_name = groups[data_group_name].get(role)
     if variable_name is None:
-        if fallback is None:
-            raise KeyError(
-                f"Restoration data group {data_group_name!r} does not define {role!r}."
-            )
-        if fallback not in img_xds:
-            raise KeyError(
-                f"Restoration data group {data_group_name!r} does not define {role!r}, "
-                f"and {fallback!r} is absent."
-            )
-        variable_name = fallback
+        raise KeyError(
+            f"Restoration data group {data_group_name!r} does not define {role!r}."
+        )
 
     # --- Actual product availability ---
     if variable_name not in img_xds:
@@ -1949,7 +1937,6 @@ def prepare_continuum_restoration(
         img_xds,
         image_data_group_in_residual_name,
         "point_spread_function",
-        fallback="POINT_SPREAD_FUNCTION",
     )
 
     psf_da = img_xds[psf_name]
@@ -1971,7 +1958,6 @@ def prepare_continuum_restoration(
         img_xds,
         image_data_group_in_residual_name,
         beam_fit_key,
-        fallback="BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
     )
 
     beam_da = img_xds[beam_name]

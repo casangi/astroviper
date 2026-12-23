@@ -34,21 +34,6 @@ def test_role_resolution_rejects_incomplete_metadata_without_mutation(fault):
     xr.testing.assert_identical(image, snapshot)
 
 
-def test_explicit_legacy_fallback_does_not_insert_registration():
-    image = xr.Dataset(
-        {"BEAM": ("parameter", [1.0])}, attrs={"data_groups": {"residual": {}}}
-    )
-    snapshot = image.copy(deep=True)
-    assert (
-        resolve_restoration_product(image, "residual", "beam", fallback="BEAM")
-        == "BEAM"
-    )
-    xr.testing.assert_identical(image, snapshot)
-    image.attrs["data_groups"]["residual"]["beam"] = "MISSING_BEAM"
-    with pytest.raises(KeyError, match="MISSING_BEAM"):
-        resolve_restoration_product(image, "residual", "beam", fallback="BEAM")
-
-
 def test_role_resolution_does_not_load_pixels():
     @delayed
     def forbidden_read():
@@ -83,8 +68,7 @@ def test_bad_registered_products_fail_before_restoration_writes(kind, group, rol
     if kind == "mfs" and role == "primary_beam":
         # MFS corrects the Taylor polynomial; MVC and cube use the common beam.
         role = "primary_beam_taylor"
-    # Keep the conventional variable present: an invalid registration must not
-    # be hidden by continuum's compatibility fallback.
+    # The variable of the default name stays: it does not replace a bad role.
     image.attrs["data_groups"][group][role] = "MISSING_PRODUCT"
     snapshot = image.copy(deep=True)
     with pytest.raises(KeyError, match="MISSING_PRODUCT"):
