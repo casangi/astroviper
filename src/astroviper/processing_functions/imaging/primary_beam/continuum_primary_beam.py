@@ -16,6 +16,7 @@ import numpy as np
 from astroviper.processing_functions.antenna_beams.airy_disk import (
     casa_airy_beam_image_response,
 )
+from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
 from astroviper.processing_functions.antenna_beams.symmetric_beams import (
     symmetric_beam_image,
 )
@@ -155,13 +156,13 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
     if model == "casa_airy":
         params.setdefault(
             "primary_beam_max_radius_1ghz",
-            np.deg2rad(
-                0.8564
+            _casa_table_radius(
+                "vla_nvss"
                 if is_vla
                 else (
-                    3.568
+                    "aca"
                     if physical is not None and np.isclose(physical, 7.0)
-                    else 1.784
+                    else "alma"
                 )
             ),
         )
@@ -185,7 +186,7 @@ def continuum_primary_beam_image(
         the first is used (defaults 10.7 and 0.75, the ALMA 12 m antennas);
         ``primary_beam_ipower``, the exponent of the voltage pattern (default 2, the
         power beam); and, for ``"casa_airy"``, ``primary_beam_max_radius_1ghz`` in
-        radians (default 1.784 degrees).
+        radians (default that of the ALMA 12 m antennas).
     l, m : numpy.ndarray, [n_l] and [n_m], radians
         Image axes.
     frequency : array_like, [n_frequency], Hz
@@ -228,10 +229,17 @@ def continuum_primary_beam_image(
             channel_frequency,
             dish_diameter,
             blockage_diameter,
-            image_params.get("primary_beam_max_radius_1ghz", np.deg2rad(1.784)),
+            image_params.get(
+                "primary_beam_max_radius_1ghz", _casa_table_radius("alma")
+            ),
             ipower,
         )
     return image
+
+
+def _casa_table_radius(name):
+    """Radius (rad at 1 GHz) of CASA's beam table for an Airy disk model."""
+    return airy_disk_model(name, func="casa_airy")["max_rad_1GHz"]
 
 
 def continuum_aperture(image_params):

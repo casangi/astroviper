@@ -94,6 +94,11 @@ the data.
   `(time, frequency, polarization, l, m)`, grids over
   `(time, frequency, polarization, u, v)`. A continuum image has `taylor_term`
   in the place of `frequency`.
+- **Angles are in radians** in all data and in node tasks, processing functions
+  and utilities. A distributed application converts the angles that a user
+  gives in other units before it calls the lower layers. Code for a file format
+  with other units, for example FITS, converts at the read or the write
+  (`tests/unit/test_angle_units.py` checks the source).
 - `open_*` functions are lazy, `load_*` functions read the data into memory.
 - **Data group**: a dictionary in `attrs["data_groups"]` that gives the
   variable of each role, for example

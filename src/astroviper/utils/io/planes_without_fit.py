@@ -3,8 +3,8 @@
 import numpy as np
 
 # tclean's beam for every plane when no plane has a fit: a circle of 1e-6
-# arcsec at 0 deg (SIImageStore::makeImageBeamSet).
-NO_FIT_BEAM = (np.radians(1e-6 / 3600.0), np.radians(1e-6 / 3600.0), 0.0)
+# arcsec (SIImageStore::makeImageBeamSet), here in radians.
+NO_FIT_BEAM = (4.84813681109536e-12, 4.84813681109536e-12, 0.0)
 
 
 def planes_with_fit(beams):
