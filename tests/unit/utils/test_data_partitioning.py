@@ -57,7 +57,7 @@ def check_chunking(chunking_dims_sizes, n_chunks_dict, n_chunks_target):
 
 @pytest.mark.parametrize("n_threads", [1, 2, 4, 8, 12, 16, 24, 32, 48])
 def test_time_and_frequency_chunking(n_threads):
-    """Issue 308: 24 threads x 2 tasks per thread = 48 chunks raised IndexError."""
+    """24 threads x 2 tasks per thread ask for 48 chunks, more than there are channels."""
     n_chunks_dict = graph_chunking(FLUX_RECOVERY_DIMS_SIZES, n_threads)
     check_chunking(FLUX_RECOVERY_DIMS_SIZES, n_chunks_dict, 2 * n_threads)
     assert math.prod(n_chunks_dict.values()) == 2 * n_threads

@@ -182,20 +182,15 @@ class TestImagingDictAdd(unittest.TestCase):
         self.assertIsNotNone(entry)
         self.assertEqual(entry, {})
 
-    def test_backward_compat_scalar_to_list(self):
-        """Test backward compatibility: scalar converted to list on second add."""
+    def test_a_single_value_becomes_the_first_entry_of_the_history(self):
         rd = {}
 
-        # Manually create a scalar entry (simulating old data format)
         key = Key(0, 0, 0)
-        rd[key] = {"peakres": 1.0}  # Scalar instead of list
-
-        # Now add new value - should convert to list and append
+        rd[key] = {"peakres": 1.0}
         add_to_imaging_dict(rd, {"peakres": 0.8}, time=0, pol=0, chan=0)
 
         entry = select_from_imaging_dict(rd, time=0, pol=0, chan=0)
 
-        # Should have converted scalar to list and appended new value
         self.assertEqual(entry["peakres"], [1.0, 0.8])
         self.assertIsInstance(entry["peakres"], list)
 

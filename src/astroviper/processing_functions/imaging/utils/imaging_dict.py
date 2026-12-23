@@ -131,7 +131,7 @@ def add_to_imaging_dict(imaging_dict, value, time, pol, chan):
         if field in FIELD_ACCUM:
             # Append to history
             if field in imaging_dict[key]:
-                # Handle backward compatibility: convert to list if needed
+                # A single value is the first entry of the history
                 if not isinstance(imaging_dict[key][field], list):
                     imaging_dict[key][field] = [imaging_dict[key][field]]
                 imaging_dict[key][field].append(field_value)

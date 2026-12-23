@@ -1475,13 +1475,11 @@ class TestRingCleaning:
         """With no pixel outside the clean mask (a mask of ones, or no mask)
         the noise of the smoothed residuals cannot be measured (it stays
         ``inf``), so no smoothed residual is significant and the model update
-        stops at the threshold as with ``asp_scale_significance`` off. With the
-        default limit (``asp_significance`` 0), the limit and every significance
-        used to be ``threshold / inf = 0``, and ``0 >= 0`` went on cleaning
-        below the threshold: on the faint scene it took all of the flux, the
-        model peaking 48 pixels from the source. A limit set by the user (3)
-        was never reached by a significance of 0; those cases guard that its
-        result stays the one with ``asp_scale_significance`` off."""
+        stops at the threshold as with ``asp_scale_significance`` off. This is
+        so with the default limit (``asp_significance`` 0), where the limit and
+        every significance are ``threshold / inf = 0`` and a comparison
+        ``0 >= 0`` must not go on cleaning below the threshold, and with a
+        limit set by the user (3)."""
         psf, _, dirty, _, threshold = self._scene(faint=faint)
         if mask_kind == "ones":
             mask = np.ones_like(dirty)
@@ -1510,10 +1508,8 @@ class TestRingCleaning:
         there: the emission inside the mask spreads out when smoothed. No
         smoothed residual is significant, with the default limit and with a
         limit set by the user, and the model update stops at the threshold as
-        with ``asp_scale_significance`` off. With the limit 3 the model update
-        used to go on below the threshold against those noises: on the faint
-        scene to the iteration limit (3000 components), on the disk for 182
-        components. (The disk with residual-shaped components is not such a
+        with ``asp_scale_significance`` off: a measured noise of almost zero
+        must not let it go on below the threshold. (The disk with residual-shaped components is not such a
         case: they leave sidelobes outside the mask, which have a noise.)"""
         psf, _, dirty, mask, threshold = self._scene(faint=faint)
         dirty = np.ascontiguousarray(dirty * mask)

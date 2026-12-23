@@ -1,8 +1,8 @@
-"""GridderAntiAlias obeys the interface rules, and its methods give main's arrays.
+"""GridderAntiAlias obeys the interface rules, and its methods give the arrays of the calls they make.
 
-The code paths of main that the methods replace are the C++ calls of
+The references are written out here: the C++ calls of
 ``add_visibility_grid_single_field`` and ``add_uv_sampling_grid_single_field``
-(written out in ``_main_kernel_call``), their allocation of the uv grid, and
+(written out in ``_kernel_call``), their allocation of the uv grid, and
 the functions the thin methods call: ``degrid_visibility_grid_single_field``,
 ``ifft_norm_img_xds`` and ``fft_norm_img_xds``.
 Every comparison is bit for bit, with one thread.
@@ -168,7 +168,7 @@ def _uv_grids(n_pol, complex_dtype, seed=3):
     return image
 
 
-def _main_kernel_call(
+def _kernel_call(
     kernel_function,
     ms_xds,
     img_xds,
@@ -178,7 +178,7 @@ def _main_kernel_call(
     grid,
     normalization,
 ):
-    """The C++ call of main's add_visibility_grid_single_field (anti_alias_grid)
+    """The C++ call of add_visibility_grid_single_field (anti_alias_grid)
     or add_uv_sampling_grid_single_field (anti_alias_grid_uv_sampling)."""
     time_map = (np.zeros(ms_xds.sizes["time"])).astype(int)
     pol_map = (np.arange(0, weights.shape[3])).astype(int)
@@ -293,7 +293,7 @@ def test_anti_alias_gridder_implements_every_method_as_a_static_method(method):
 
 
 # --------------------------------------------------------------------------
-# The methods give the arrays of main's code paths
+# The methods give the arrays of the calls written out above
 # --------------------------------------------------------------------------
 
 
@@ -326,7 +326,7 @@ def test_the_kernel_methods_are_the_kernel_module(kernel_name):
 
 @GRID_METHODS
 @CASES
-def test_grid_methods_are_the_kernel_calls_of_main(
+def test_grid_methods_are_the_kernel_calls(
     method, kernel_function, kernel_name, n_pol, complex_dtype
 ):
     """Two measurement sets accumulated into the planes of a cube."""
@@ -360,7 +360,7 @@ def test_grid_methods_are_the_kernel_calls_of_main(
             FFT_PADDING,
             1,
         )
-        _main_kernel_call(
+        _kernel_call(
             kernel_function,
             ms_xds,
             image,
@@ -408,7 +408,7 @@ def test_grid_methods_accumulate_into_one_plane_of_a_grid(method, kernel_functio
         FFT_PADDING,
         1,
     )
-    _main_kernel_call(
+    _kernel_call(
         kernel_function,
         ms_xds,
         image,

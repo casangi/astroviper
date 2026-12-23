@@ -202,7 +202,7 @@ def _sum_latest(imaging_dict, field, time, pol, chan):
     total = 0.0
     for entry in _select_entries(imaging_dict, time, pol, chan):
         if entry is not None and field in entry:
-            # Extract value (handle both list and single value for backward compatibility)
+            # A history is a list; a single value is its only entry.
             value = entry[field]
             if isinstance(value, list):
                 if len(value) == 0:
@@ -460,13 +460,12 @@ def get_iterations_done_from_imaging_dict(
     total_iters = 0
     for entry in selected:
         if entry is not None and "iter_done" in entry:
-            # Extract value (handle both list and single value for backward compatibility)
+            # A history is a list; a single value is its only entry.
             value = entry["iter_done"]
             if isinstance(value, list):
                 # Sum entire history
                 total_iters += sum(value)
             else:
-                # Single value (backward compatibility)
                 total_iters += value
 
     return total_iters

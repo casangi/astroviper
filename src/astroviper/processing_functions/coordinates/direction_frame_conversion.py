@@ -53,7 +53,8 @@ def convert_direction_frame(
     -------
     out0, out1 : np.ndarray (N,) in degrees
                   ICRS output → ra [0°, 360°), dec [-90°, 90°]
-                  ALTAZ output → az (-180°, 180°], el  [-90°, 90°]
+                  ALTAZ output → az [-180°, 180°), el  [-90°, 90°]
+    out_frame  : the frame of the output, in upper case
     """
     fin, fout = in_frame.upper(), out_frame.upper()
     if fin not in _SUPPORTED or fout not in _SUPPORTED:

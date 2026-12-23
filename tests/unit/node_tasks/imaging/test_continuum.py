@@ -141,8 +141,10 @@ def test_install_clean_mask_rejects_wrong_shape():
 
 
 def test_first_cached_mfs_append_captures_an_independent_observed_grid():
-    """The first reduced GWVobs grid is copied before its inverse FFT."""
+    """The first reduced GWVobs grid is copied before its inverse FFT, with its
+    nested metadata."""
     reduced = _mfs_uv_grid(5.0)
+    reduced.attrs["input_validation"] = {"spectral_design": {"rank": 2}}
 
     cached = continuum_node._prepare_cached_mfs_residual_grid(
         {"image": reduced},
@@ -154,8 +156,10 @@ def test_first_cached_mfs_append_captures_an_independent_observed_grid():
     )
 
     reduced.VISIBILITY.data[...] = 0.0
+    reduced.attrs["input_validation"]["spectral_design"]["rank"] = 1
     np.testing.assert_array_equal(cached.VISIBILITY, 5.0)
     assert cached.attrs["visibility_grid_source"] == "observed_data"
+    assert cached.attrs["input_validation"] == {"spectral_design": {"rank": 2}}
 
 
 def test_later_cached_mfs_append_forms_residual_from_reduced_model_grid():
@@ -297,7 +301,8 @@ def test_recompute_mfs_append_does_not_require_or_modify_a_cache():
 
 
 def test_extract_mvc_observed_grid_removes_private_map_payload():
-    """The MVC map transfers its owned cache buffers without copying them again."""
+    """The MVC map transfers its owned cache buffers without copying them again;
+    the metadata of the image and of the cache are independent."""
     frequency = [1.0e9, 1.1e9]
     image = xr.Dataset(
         {
@@ -316,7 +321,7 @@ def test_extract_mvc_observed_grid_removes_private_map_payload():
                 dims=("time", "taylor_term", "polarization", "l", "m"),
             ),
         },
-        attrs={"data_groups": {}},
+        attrs={"data_groups": {"residual": {"sky": "SKY_RESIDUAL"}}},
     )
     visibility_buffer = image[continuum_node.MVC_OBSERVED_VISIBILITY_CACHE].data
     normalization_buffer = image[continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE].data
@@ -332,9 +337,11 @@ def test_extract_mvc_observed_grid_removes_private_map_payload():
     assert observed.VISIBILITY.data is visibility_buffer
     assert observed.VISIBILITY_NORMALIZATION.data is normalization_buffer
     assert observed.attrs["data_groups"]["residual"] == {
+        "sky": "SKY_RESIDUAL",
         "visibility": "VISIBILITY",
         "visibility_normalization": "VISIBILITY_NORMALIZATION",
     }
+    assert reduced_image.attrs["data_groups"] == {"residual": {"sky": "SKY_RESIDUAL"}}
 
 
 def test_mfs_append_accumulates_before_preparing_fourier_model(monkeypatch):

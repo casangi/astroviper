@@ -161,7 +161,6 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 | --- | --- | --- | --- |
 | Setup | once, before the loop | `imaging_setup` | `imaging_setup/imaging_setup.py::imaging_setup_single_field` |
 | Residual update | every cycle | `residual_update` | none: the method runs the operations of `residual_update/` and the gridder |
-| Combine | every cycle | `combine` | none: one task makes the whole cube |
 | Masks and checks | every cycle | `auto_mask`, with `auto_mask_params` | `image_analysis/make_auto_mask.py::make_auto_mask` |
 | Stop test | every cycle | `residual_imaging_dict` | `utils/cycle_control.py::build_residual_imaging_dict` |
 | Model update | while a plane continues | `model_update` | `model_update/model_update.py::model_update_cube_single_field` |
@@ -228,17 +227,18 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 - **Imager methods** — `imager_cube_single_field.py`,
   `imager_continuum_single_field.py` (MFS) and
   `imager_continuum_mvc_single_field.py` (MVC): static methods of an
-  interface class, without state (AGENTS.md). The base class of each
-  family declares its methods, with their signatures and return structures:
+  interface class, without state (AGENTS.md). The base class of each family
+  declares its methods, with their signatures and return structures:
   `ImagerCube` in `imager_cube_base.py` and `ImagerContinuum` in
   `imager_continuum_base.py`, both derived from `Imager` in
   `imager_base.py`, which holds the constants of every imager. Each method
   calls the stage function of its mode and holds the glue of its mode; for
-  the cube, `imaging_setup` adds the PSF of twice the
-  image size, `residual_update` sequences the stage itself, `combine`
-  leaves the image as it is, and `imaging_conclude` makes the zero model
-  and calls the restore. A method changes the image in place and returns
-  only its other results (AGENTS.md, one name per object).
+  the cube, `imaging_setup` adds the PSF of twice the image size,
+  `residual_update` sequences the stage itself, and `imaging_conclude` makes
+  the zero model and calls the restore. Only the continuum imagers have
+  methods that combine the images of the tasks. A method changes the image
+  in place and returns only its other results (AGENTS.md, one name per
+  object).
 - **Stage functions** — in the stage directories `imaging_setup/`,
   `residual_update/`, `model_update/` and `imaging_conclude/`: the science
   of each stage. Those of the setup, the model update and the restore, and

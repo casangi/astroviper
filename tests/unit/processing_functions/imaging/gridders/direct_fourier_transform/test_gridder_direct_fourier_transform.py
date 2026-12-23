@@ -1,8 +1,8 @@
-"""GridderDirectFourierTransform obeys the interface rules, and its methods give main's arrays.
+"""GridderDirectFourierTransform obeys the interface rules, and its methods give the arrays of the calls they make.
 
-The code paths of main that the methods replace are the allocation and the C++
-calls of ``add_dft_image_single_field`` (written out in ``_main_kernel_call``),
-the body of ``predict_dft_visibilities_single_field`` (``_main_predict``),
+The references are written out here: the allocation and the C++
+calls of ``add_dft_image_single_field`` (written out in ``_kernel_call``),
+the body of ``predict_dft_visibilities_single_field`` (``_reference_predict``),
 ``normalize_dft_image`` and the registration of the model group by
 ``prepare_model_uv_continuum_single_field``. Every comparison is bit for bit,
 with one thread.
@@ -128,8 +128,8 @@ def _image(polarizations):
     return image
 
 
-def _main_allocation(img_xds, uv_sampling, complex_dtype):
-    """The image that main's add_dft_image_single_field allocated."""
+def _reference_allocation(img_xds, uv_sampling, complex_dtype):
+    """The image that add_dft_image_single_field allocates."""
     float_dtype = np.float32 if np.dtype(complex_dtype) == np.complex64 else np.float64
     image_dtype = (
         np.dtype(complex_dtype)
@@ -139,10 +139,10 @@ def _main_allocation(img_xds, uv_sampling, complex_dtype):
     return np.zeros(tuple(img_xds.sizes[dim] for dim in IMAGE_DIMS), dtype=image_dtype)
 
 
-def _main_kernel_call(
+def _kernel_call(
     kernel_function, ms_xds, img_xds, weights, frequency_map, grid, normalization
 ):
-    """The C++ call of main's add_dft_image_single_field (dft_image, or with
+    """The C++ call of add_dft_image_single_field (dft_image, or with
     uv_sampling dft_image_uv_sampling), with its casts and maps."""
     time_map = np.zeros(ms_xds.sizes["time"], dtype=np.int64)
     pol_map = np.arange(ms_xds.sizes["polarization"], dtype=np.int64)
@@ -167,8 +167,8 @@ def _main_kernel_call(
     )
 
 
-def _main_predict(ms_xds, img_xds, model, frequency_map, arguments):
-    """The body of main's predict_dft_visibilities_single_field."""
+def _reference_predict(ms_xds, img_xds, model, frequency_map, arguments):
+    """The steps of predict_dft_visibilities_single_field."""
     ms_data_group_in, ms_data_group_out = create_data_groups_in_and_out(
         ms_xds,
         data_group_in_name=arguments["ms_data_group_in_name"],
@@ -291,7 +291,7 @@ def test_direct_fourier_transform_implements_every_method_as_a_static_method(met
 
 
 # --------------------------------------------------------------------------
-# The methods give the arrays of main's code paths
+# The methods give the arrays of the calls written out above
 # --------------------------------------------------------------------------
 
 
@@ -299,7 +299,7 @@ def test_direct_fourier_transform_implements_every_method_as_a_static_method(met
 @CASES
 def test_grid_layout_is_the_image(uv_sampling, n_pol, complex_dtype):
     image = _image(CORRELATIONS[n_pol])
-    expected = _main_allocation(image, uv_sampling, complex_dtype)
+    expected = _reference_allocation(image, uv_sampling, complex_dtype)
     assert GridderDirectFourierTransform.grid_layout(
         image, (1, IMAGE_FREQUENCIES.size, n_pol), uv_sampling, None, complex_dtype
     ) == (
@@ -323,12 +323,12 @@ def test_it_has_no_gridding_kernel():
 
 @GRID_METHODS
 @CASES
-def test_grid_methods_are_the_kernel_calls_of_main(
+def test_grid_methods_are_the_kernel_calls(
     method, kernel_function, n_pol, complex_dtype
 ):
     """Two measurement sets accumulated into the planes of a cube."""
     image = _image(CORRELATIONS[n_pol])
-    grid = _main_allocation(image, method == "grid_uv_sampling", complex_dtype)
+    grid = _reference_allocation(image, method == "grid_uv_sampling", complex_dtype)
     normalization = np.zeros(grid.shape[:3])
     expected_grid = grid.copy()
     expected_normalization = normalization.copy()
@@ -352,7 +352,7 @@ def test_grid_methods_are_the_kernel_calls_of_main(
             None,
             1,
         )
-        _main_kernel_call(
+        _kernel_call(
             kernel_function,
             ms_xds,
             image,
@@ -377,7 +377,7 @@ def test_grid_methods_accumulate_into_one_plane_of_an_image(method, kernel_funct
         ms_xds.WEIGHT_IMAGING.values * x[None, None, :, None]
     )
     frequency_map = np.zeros(MS_FREQUENCIES.size, dtype=np.int64)
-    grid = _main_allocation(image, method == "grid_uv_sampling", np.complex128)
+    grid = _reference_allocation(image, method == "grid_uv_sampling", np.complex128)
     normalization = np.zeros((1, 1, 2))
     expected_grid = grid.copy()
     expected_normalization = normalization.copy()
@@ -395,7 +395,7 @@ def test_grid_methods_accumulate_into_one_plane_of_an_image(method, kernel_funct
         None,
         1,
     )
-    _main_kernel_call(
+    _kernel_call(
         kernel_function,
         ms_xds,
         image,
@@ -411,7 +411,7 @@ def test_grid_methods_accumulate_into_one_plane_of_an_image(method, kernel_funct
 
 
 @CASES
-def test_degrid_is_the_prediction_of_main(n_pol, complex_dtype):
+def test_degrid_is_the_prediction(n_pol, complex_dtype):
     """Two predictions: the second writes into the array the first allocated."""
     image = _image(CORRELATIONS[n_pol])
     rng = np.random.default_rng(5)
@@ -448,7 +448,7 @@ def test_degrid_is_the_prediction_of_main(n_pol, complex_dtype):
             **arguments,
         )
         assert returned is None
-        _main_predict(expected, image, model, frequency_map, arguments)
+        _reference_predict(expected, image, model, frequency_map, arguments)
     assert np.count_nonzero(ms_xds.VISIBILITY_PREDICTED.values) > 0
     _assert_same_dataset(ms_xds, expected)
 
@@ -458,9 +458,9 @@ def test_uv_to_image_is_normalize_dft_image(n_pol, complex_dtype):
     """Sky and point spread function, divided in place by their normalizations."""
     rng = np.random.default_rng(3)
     image = _image(CORRELATIONS[n_pol])
-    sky = _main_allocation(image, False, complex_dtype)
+    sky = _reference_allocation(image, False, complex_dtype)
     sky[...] = rng.standard_normal(sky.shape)
-    psf = _main_allocation(image, True, complex_dtype)
+    psf = _reference_allocation(image, True, complex_dtype)
     psf[...] = rng.standard_normal(psf.shape)
     image["SKY_DIRTY"] = (IMAGE_DIMS, sky)
     image["PSF_DIRTY"] = (IMAGE_DIMS, psf)
@@ -541,8 +541,8 @@ def test_image_to_uv_leaves_the_model_images_as_they_are():
 
 
 @pytest.mark.parametrize("plane_dim", ["frequency", "taylor_term"])
-def test_image_to_uv_registers_another_output_group_as_main(plane_dim):
-    """The group main's prepare_model_uv_continuum_single_field registered for
+def test_image_to_uv_registers_another_output_group(plane_dim):
+    """The group that prepare_model_uv_continuum_single_field registers for
     the direct Fourier transform: the input group's sky image, nothing else."""
     image = _model_image()
     model = image["SKY_MODEL"].values

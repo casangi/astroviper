@@ -299,8 +299,8 @@ def test_channel_without_model_update_is_restored(
     has a zero model and is restored to its residual, as in continuum
     imaging. Its masked statistics use the mask a model update would have
     made when one could run, else the primary beam fallback. Its model,
-    restored and primary beam corrected images used to keep the image
-    store's NaN fill value."""
+    restored and primary beam corrected images are written: none keeps the
+    image store's NaN fill value."""
     ps_store = _simulate_point_source(tmp_path)
     store = str(tmp_path / "cube.img.zarr")
     result = _image_restored(ps_store, store, 2, **cycle_control_params)
@@ -392,11 +392,10 @@ def test_execution_blocks_with_offset_frequencies_are_all_imaged(
     on the first one's frequencies in one node task or one per channel: every
     task selects and images both (each channel maps onto its nearest image
     channel), with the direct Zarr loader (``io_engine="chunk"``) as with the
-    standard one, and the two loaders give the same images. The direct loader
-    used to require every selected frequency to equal an image frequency to
-    1e-12, so it failed the load and, as a load failure is logged and
-    skipped, wrote no image at all; and graphviper's channel selection used
-    to drop the second block from the task of an end channel."""
+    standard one, and the two loaders give the same images. A load failure is
+    logged and skipped, so the test reads the images: a direct loader that
+    asks for equal frequencies writes none, and a channel selection by exact
+    limits leaves the second block out of the task of an end channel."""
     ps_store = _simulate_point_source(tmp_path)
     frequencies = _add_shifted_execution_block(ps_store)
 

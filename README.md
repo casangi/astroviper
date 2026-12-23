@@ -115,10 +115,10 @@ image_cube_single_field(
   gridder at one thread, bit for bit on the calls they take (the reference's
   grids at more than one thread change from run to run). A call they decline
   runs the reference as given, on `processing_function_threads` threads.
-  Imaging makes two kinds of such calls from real data: a float32 `weight`
+  `astroviper._kernels.fast.grid` lists the rules. `grid=gpu` declines two
+  kinds of calls that imaging makes from real data: a float32 `weight`
   (natural weighting of data converted from an MSv2) and cube imaging's
-  strided per-channel `vis_data` (`astroviper._kernels.fast.grid` lists the
-  rules).
+  strided per-channel `vis_data`.
 - A `gpu` call below its `gpu_min_size`, or that does not fit in its
   `gpu_memory_limit` or in the free device memory, runs on the CPU.
 - Every option that a driver takes is a field of its `kernels` parameter
@@ -155,8 +155,10 @@ column-normalized float64 rank test. It reads no bulk weights, flags, UVW, or
 visibility arrays; its support and noise diagnostics are nominal equal-weight
 estimates. Kernel-design
 preflight reuses the production kernel cache. Direct entry points use
-`input_checked=False`; validated callers pass `True` through the stack. The configuration predicates are in the parameter-check package. Actual-product, cache-consistency, and native-buffer
-guards remain active even for checked calls. Both mosaic modes remain explicitly unsupported.
+`input_checked=False`; validated callers pass `True` through the stack. The
+configuration predicates are in the parameter-check package. Actual-product,
+cache-consistency, and native-buffer guards remain active even for checked
+calls. Both mosaic modes remain explicitly unsupported.
 
 See [the configuration-check tutorial](docs/processing_functions_tutorials/imaging/demo_config_check.ipynb)
 for valid and invalid examples.

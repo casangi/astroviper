@@ -58,7 +58,11 @@ def sky_image_visibilities(
         apparent sky.
     predict : {"dft", "gridded"}, optional
         Exact direct Fourier transform over the non-zero pixels, or FFT and
-        degridding with ``gridding_kernel_params`` (no w term).
+        degridding with ``gridding_kernel_params`` (no w term). ``"gridded"``
+        gives zero for a sample whose kernel support is not wholly on the uv
+        grid (beyond
+        :func:`~astroviper.processing_functions.imaging.utils.uv_grid_coverage.uv_grid_limit`):
+        use a cell small enough for the longest baseline.
     gridding_kernel_params : dict, optional
         Kernel of ``predict="gridded"`` (see
         :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.resolve_gridding_kernel_params`).

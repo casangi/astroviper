@@ -92,7 +92,7 @@ def test_partial_last_task_chunk_is_allowed():
 
 
 def test_shards_may_span_tasks_and_must_hold_whole_chunks():
-    # 1-channel tasks, 200-channel shards (the Frontera layout): fine.
+    # 1-channel tasks, 200-channel shards: fine.
     validate_image_chunking_and_sharding(
         None, {"frequency": 200}, SHAPE, _parallel_coords([1] * 8)
     )
