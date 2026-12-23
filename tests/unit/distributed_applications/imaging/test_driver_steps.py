@@ -1,13 +1,11 @@
 """Unit tests of the steps that the imaging drivers share."""
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from astroviper.distributed_applications.imaging.driver_steps import (
     check_task_inputs,
     make_empty_image_xds,
-    with_resource_usage,
 )
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
@@ -108,26 +106,3 @@ def test_partitions_are_checked_before_the_preflight(monkeypatch, mode):
         )
     assert [call[0] for call in calls] == ["partitions"]
     assert timing == {}
-
-
-def test_resource_usage_becomes_columns_of_a_copy():
-    """A list series becomes one cell of the one-row frame and a scalar
-    broadcasts; the frame given is left as it was."""
-    timing = pd.DataFrame({"task_id": [7], "T_load": [0.5]})
-    frame = with_resource_usage(
-        timing, {"cpu_percent": [10.0, 20.0], "sample_interval_seconds": 0.25}
-    )
-    pd.testing.assert_frame_equal(
-        frame,
-        pd.DataFrame(
-            {
-                "task_id": [7],
-                "T_load": [0.5],
-                "cpu_percent": [[10.0, 20.0]],
-                "sample_interval_seconds": [0.25],
-            }
-        ),
-    )
-    pd.testing.assert_frame_equal(
-        timing, pd.DataFrame({"task_id": [7], "T_load": [0.5]})
-    )

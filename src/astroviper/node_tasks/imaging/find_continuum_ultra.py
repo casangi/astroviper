@@ -35,6 +35,11 @@ import numpy as np
 import xarray as xr
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import (
+    execution_identity,
+    gather_timing,
+    reduce_record,
+)
 
 _IMAGE_DIMS = ["time", "frequency", "polarization", "l", "m"]
 _COUNTERS = ("bytes", "index_bytes", "units_read", "units_skipped", "shard_opens")
@@ -741,9 +746,9 @@ def reduce_find_continuum_channel_rows(input_data: list, input_params: dict) -> 
         key: np.concatenate([item["rows"][key] for item in input_data])
         for key in input_data[0]["rows"]
     }
-    combined, records = _gather_timing(input_data)
+    combined, records = gather_timing(input_data)
     records.append(
-        dict(_reduce_record(start_unixtime, input_data, combined), family="frequency")
+        dict(reduce_record(start_unixtime, input_data, combined), family="frequency")
     )
     return {
         "rows": rows,
@@ -807,7 +812,6 @@ def merge_find_continuum_moment_partials(
     import pandas as pd
 
     from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        execution_identity,
         write_array_region,
     )
     from astroviper.processing_functions.imaging.find_continuum_ultra.cube_reductions import (
@@ -1248,16 +1252,6 @@ def find_continuum_ultra_merge_task_bytes(tile_pixels: int, n_slots: int) -> int
     return int(_TASK_BASELINE_BYTES + (16 * partials + 17) * tile_pixels)
 
 
-def with_resource_usage(timing, usage):
-    """A copy of a node task's one-row ``timing`` frame with the resource
-    monitor's ``usage`` series as columns (a list becomes one cell; scalars
-    broadcast)."""
-    timing = timing.copy()
-    for key, value in usage.items():
-        timing[key] = [value] if isinstance(value, list) else value
-    return timing
-
-
 def _stream_batches(
     paths,
     polarization_index,
@@ -1512,10 +1506,6 @@ def _frequency_row(
     """The one-row timing frame of a frequency task."""
     import pandas as pd
 
-    from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        execution_identity,
-    )
-
     cube = (counters["sky"], counters["primary_beam"])
     end_unixtime = time.time()
     row = {
@@ -1543,34 +1533,3 @@ def _frequency_row(
         "T_find_continuum_task": end_unixtime - start_unixtime,
     }
     return pd.DataFrame([row])
-
-
-def _gather_timing(input_data):
-    """The timing rows of the inputs of a reduce node (with the series of
-    GraphVIPER's resource monitor folded in) and their reduce records."""
-    import pandas as pd
-
-    timing, records = [], []
-    for item in input_data:
-        usage = item.get("resource_usage")
-        frame = item["timing_node_tasks"]
-        timing.append(frame if usage is None else with_resource_usage(frame, usage))
-        records.extend(item.get("timing_reduce_nodes", []))
-    return pd.concat(timing, ignore_index=True), records
-
-
-def _reduce_record(start_unixtime, input_data, combined):
-    """The timing record of a reduce node."""
-    from astroviper.node_tasks.imaging.find_continuum_first_round import (
-        execution_identity,
-    )
-
-    end_unixtime = time.time()
-    return {
-        "start_unixtime": start_unixtime,
-        "end_unixtime": end_unixtime,
-        "T_reduce_node": end_unixtime - start_unixtime,
-        **execution_identity(),
-        "n_inputs": len(input_data),
-        "n_rows_out": int(len(combined)),
-    }

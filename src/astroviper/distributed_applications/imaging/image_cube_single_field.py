@@ -1144,7 +1144,6 @@ def image_cube_single_field(
         make_frequency_parallel_coords,
         map_tasks_to_input,
         select_correlations,
-        with_resource_usage,
     )
     from astroviper.processing_functions.imaging.utils.imaging_polarization import (
         correlation_selection,
@@ -1155,6 +1154,7 @@ def image_cube_single_field(
         write_zarr_image_store,
     )
     from astroviper.utils.io.measurement_set_v2 import is_measurement_set_v2
+    from astroviper.utils.task_records import with_resource_usage
 
     if compressor is None:
         compressor = Blosc(cname="lz4", clevel=5)
@@ -1529,11 +1529,9 @@ def image_cube_single_field(
     # folds them in.
     imaging_dict["input_validation"] = spectral_diagnostics
     imaging_dict["compute_resources"] = compute_resources
-    usage = imaging_dict.pop("resource_usage", None)
-    if usage is not None:
-        imaging_dict["timing_node_tasks"] = with_resource_usage(
-            imaging_dict["timing_node_tasks"], usage
-        )
+    imaging_dict["timing_node_tasks"] = with_resource_usage(
+        imaging_dict["timing_node_tasks"], imaging_dict.pop("resource_usage", None)
+    )
     _log_uv_grid_coverage(imaging_dict["timing_node_tasks"])
 
     timing_distributed_application["T_find_continuum_first_round_write"] = 0.0
@@ -2182,83 +2180,33 @@ def combine_return_data_frames(input_data, input_params):
         "image_statistics": dict, "timing_reduce_nodes": list}``, and
         ``"find_continuum_first_round"`` when an input has it.
     """
-    import os
-    import socket
-    import threading
     import time
 
-    import pandas as pd
-
-    from astroviper.distributed_applications.imaging.driver_steps import (
-        with_resource_usage,
-    )
     from astroviper.processing_functions.image_analysis.plane_statistics import (
         concatenate_plane_statistics,
     )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         merge_imaging_dicts,
     )
+    from astroviper.utils.task_records import gather_timing, reduce_record
 
     t_start = time.time()
-    timing_frames = []
-    imaging_dicts = []
-    statistics_list = []
-    first_rounds = []
-    # Per-reduce-node timing provenance: child reduce calls carry their records
-    # in "timing_reduce_nodes" (leaf node-task results have none); pool them and
-    # append this call's own record, so the final result holds one record per
-    # reduce node of the whole tree -- on any backend (dask workers, the MPI
-    # manager, or the streaming cascade). The task-stream analysis draws these.
-    reduce_records = []
-
-    for result in input_data:
-        timing = result["timing_node_tasks"]
-        # graphviper's optional resource monitor (map(monitor_resources_seconds=...))
-        # attaches a top-level "resource_usage" dict-of-series to each LEAF result;
-        # fold it into that leaf's one-row timing frame as list-valued columns so
-        # it survives tree reduction (partially reduced inputs have no such key --
-        # their series are already columns of a multi-row frame).
-        usage = result.get("resource_usage")
-        if usage is not None:
-            timing = with_resource_usage(timing, usage)
-        timing_frames.append(timing)
-        imaging_dicts.append(result["deconvolution"])
-        statistics_list.append(result.get("image_statistics", {}))
-        if "find_continuum_first_round" in result:
-            first_rounds.append(result["find_continuum_first_round"])
-        reduce_records.extend(result.get("timing_reduce_nodes", []))
-
-    # ONE concat per reduce call: concatenating inside the loop re-copied the
-    # accumulated rows for every input (O(k^2) row copies per call -- a real
-    # cost on rank 0, which reduces 15360 one-row frames single-threaded).
-    combined_timing = pd.concat(timing_frames, ignore_index=True)
-    merged_deconvolve = merge_imaging_dicts(imaging_dicts)
-    merged_statistics = concatenate_plane_statistics(statistics_list)
-    t_end = time.time()
-    # Identity of the execution slot this reduce ran on, so the task-stream
-    # analysis can place reduce nodes on their TRUE worker lane (matching the
-    # same columns recorded per map task) instead of interval-packing them
-    # into borrowed lanes. worker_name is the Dask worker (None on the MPI
-    # manager, which runs reduces outside any Dask worker).
-    try:
-        from distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
-    reduce_records.append(
-        {
-            "start_unixtime": t_start,
-            "end_unixtime": t_end,
-            "T_reduce_node": t_end - t_start,
-            "hostname": socket.gethostname(),
-            "process_pid": os.getpid(),
-            "thread_native_id": threading.get_native_id(),
-            "worker_name": worker_name,
-            "n_inputs": len(input_data),
-            "n_rows_out": int(len(combined_timing)),
-        }
+    # Each input is one node task's result or an already reduced one; the records
+    # of the reduce nodes travel with them, so the last result holds one record
+    # per reduce node of the tree on any backend.
+    combined_timing, reduce_records = gather_timing(input_data)
+    merged_deconvolve = merge_imaging_dicts(
+        [result["deconvolution"] for result in input_data]
     )
+    merged_statistics = concatenate_plane_statistics(
+        [result.get("image_statistics", {}) for result in input_data]
+    )
+    first_rounds = [
+        result["find_continuum_first_round"]
+        for result in input_data
+        if "find_continuum_first_round" in result
+    ]
+    reduce_records.append(reduce_record(t_start, input_data, combined_timing))
     combined = {
         "timing_node_tasks": combined_timing,
         "deconvolution": merged_deconvolve,

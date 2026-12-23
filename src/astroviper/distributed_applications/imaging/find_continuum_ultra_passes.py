@@ -38,7 +38,6 @@ from astroviper.node_tasks.imaging.find_continuum_ultra import (
     merge_find_continuum_moment_partials,
     read_moment_maps,
     reduce_find_continuum_channel_rows,
-    with_resource_usage,
     write_region_masks,
 )
 from astroviper.processing_functions.imaging.find_continuum_ultra.numerics import (
@@ -50,6 +49,7 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
     SpectrumRegions,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import with_resource_usage
 
 #: Frequency tasks per thread of the cluster in the default layout.
 FREQUENCY_TASKS_PER_THREAD = 4
@@ -1075,8 +1075,9 @@ def _moment_stores(pass_directory, layout, map_shape):
 
 def _with_usage(output):
     """A task's timing rows with its resource series folded in."""
-    frame, usage = output["timing_node_tasks"], output.get("resource_usage")
-    return frame if usage is None else with_resource_usage(frame, usage)
+    return with_resource_usage(
+        output["timing_node_tasks"], output.get("resource_usage")
+    )
 
 
 def _rss_peak(frame):

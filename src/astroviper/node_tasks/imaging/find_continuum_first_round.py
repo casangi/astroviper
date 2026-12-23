@@ -24,6 +24,7 @@ import xarray as xr
 from astroviper.processing_functions.imaging.find_continuum_ultra.step_results import (
     FirstRoundRows,
 )
+from astroviper.utils.task_records import execution_identity
 
 # Windows of the imager's first round whose moments a worker process holds;
 # the least recently used one goes to a slot before another is allocated.
@@ -590,33 +591,6 @@ def read_first_round_moment_maps(
         for name in _MOMENT_MAPS.values()
     )
     return integral, maximum, counters
-
-
-def execution_identity():
-    """Where the calling task runs: host, process, thread and Dask worker.
-
-    Returns
-    -------
-    dict
-        ``hostname`` (:func:`socket.gethostname`), ``process_pid``
-        (:func:`os.getpid`), ``thread_native_id``
-        (:func:`threading.get_native_id`) and ``worker_name`` (the name of the
-        Dask worker as a str, ``None`` outside a Dask worker).
-    """
-    import socket
-
-    try:
-        from dask.distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
-    return {
-        "hostname": socket.gethostname(),
-        "process_pid": os.getpid(),
-        "thread_native_id": threading.get_native_id(),
-        "worker_name": worker_name,
-    }
 
 
 def _write_packed_masks(first_round_store, channels, limit_mask, spectrum_mask):

@@ -13,6 +13,7 @@ mirrors the ``feather`` / ``image_cube_single_field`` node tasks.
 """
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import execution_identity
 
 
 def moment_axis_read_block(lazy_var, block_des, stream_axis, memory_budget_gb):
@@ -488,19 +489,6 @@ def moments(
     free_memory()
     logger.debug("Memory after moments node task: " + str(get_rss_gb()) + " GB")
 
-    # Execution identity + wall-clock anchor, mirroring the imaging node task:
-    # start_unixtime places the task on the run timeline (task-stream /
-    # cluster-usage plots); pid/thread/worker name give exact lane assignment.
-    import os
-    import socket
-    import threading
-
-    try:
-        from dask.distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
     timing_df = pd.DataFrame(
         [
             {
@@ -520,10 +508,7 @@ def moments(
                 ),
                 "T_write": T_write,
                 "T_moments_task": time.time() - task_start,
-                "hostname": socket.gethostname(),
-                "process_pid": os.getpid(),
-                "thread_native_id": threading.get_native_id(),
-                "worker_name": worker_name,
+                **execution_identity(),
             }
         ]
     )

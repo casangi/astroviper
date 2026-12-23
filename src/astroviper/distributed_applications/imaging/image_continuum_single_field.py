@@ -1326,15 +1326,12 @@ def combine_continuum_chunks(input_data, input_params):
     accumulation.
     """
     import numpy as np
-    import pandas as pd
     import xarray as xr
 
-    from astroviper.distributed_applications.imaging.driver_steps import (
-        with_resource_usage,
-    )
     from astroviper.processing_functions.imaging.utils.cycle_control import (
         merge_imaging_dicts,
     )
+    from astroviper.utils.task_records import gather_timing
 
     if input_params is None:
         input_params = {}
@@ -1486,8 +1483,6 @@ def combine_continuum_chunks(input_data, input_params):
     # Timing and deconvolution metadata
     # ------------------------------------------------------------------
 
-    # Concatenate timing and deconvolution return dictionaries
-    combined_timing = pd.DataFrame()
     deconvolution_dicts = []
     # Optional: gather imaging weights
     weight_cache_mapping = {}
@@ -1508,21 +1503,6 @@ def combine_continuum_chunks(input_data, input_params):
             raise KeyError(
                 "Every continuum map/reduce result must contain 'timing_node_tasks'."
             )
-
-        timing = result["timing_node_tasks"]
-
-        # Preserve GraphViper's optional leaf-level resource monitor output in
-        # the same way as the existing cube reducer. Partially reduced inputs
-        # have already folded this information into their timing dataframe.
-        resource_usage = result.get("resource_usage")
-
-        if resource_usage is not None:
-            timing = with_resource_usage(timing, resource_usage)
-
-        combined_timing = pd.concat(
-            [combined_timing, timing],
-            ignore_index=True,
-        )
 
         if "deconvolution" in result:
             deconvolution_dicts.append(result["deconvolution"])
@@ -1688,6 +1668,7 @@ def combine_continuum_chunks(input_data, input_params):
                 out=accumulator.data,
             )
 
+    combined_timing, _ = gather_timing(input_data)
     # Record how many original map-task rows contributed to this partial or
     # complete reduction. Because timing rows are concatenated at each tree
     # level, this remains correct for partially reduced inputs.
@@ -1801,9 +1782,7 @@ def combine_continuum_weight_density_chunks(
     import pandas as pd
     import xarray as xr
 
-    from astroviper.distributed_applications.imaging.driver_steps import (
-        with_resource_usage,
-    )
+    from astroviper.utils.task_records import gather_timing
 
     if input_params is None:
         input_params = {}
@@ -1930,8 +1909,6 @@ def combine_continuum_weight_density_chunks(
     for variable_name in required_variables:
         combined_xds[variable_name] = combined_xds[variable_name].copy(deep=True)
 
-    combined_timing = pd.DataFrame()
-
     # -------------------------------------------------------------
     # Collect timing from every input, including the first.
     # -------------------------------------------------------------
@@ -1950,15 +1927,7 @@ def combine_continuum_weight_density_chunks(
                 f"{type(timing_df).__name__}."
             )
 
-        resource_usage = result.get("resource_usage")
-
-        if resource_usage is not None:
-            timing_df = with_resource_usage(timing_df, resource_usage)
-
-        combined_timing = pd.concat(
-            [combined_timing, timing_df],
-            ignore_index=True,
-        )
+    combined_timing, _ = gather_timing(input_data)
 
     # -------------------------------------------------------------
     # Accumulate remaining density datasets.
@@ -2032,11 +2001,8 @@ def combine_continuum_imaging_weight_chunks(
     dict
         Combined ``weight_cache_mapping`` and concatenated node-task timings.
     """
-    import pandas as pd
 
-    from astroviper.distributed_applications.imaging.driver_steps import (
-        with_resource_usage,
-    )
+    from astroviper.utils.task_records import gather_timing
 
     del input_params
 
@@ -2044,7 +2010,6 @@ def combine_continuum_imaging_weight_chunks(
         raise ValueError("combine_continuum_imaging_weight_chunks received no inputs.")
 
     weight_cache_mapping = {}
-    combined_timing = pd.DataFrame()
 
     for input_index, result in enumerate(input_data):
         if not isinstance(result, dict):
@@ -2086,21 +2051,9 @@ def combine_continuum_imaging_weight_chunks(
                 "'task_id' nor 'weight_cache_mapping'."
             )
 
-        timing_df = result.get("timing_node_tasks")
-
-        resource_usage = result.get("resource_usage")
-        if resource_usage is not None and timing_df is not None:
-            timing_df = with_resource_usage(timing_df, resource_usage)
-
-        if timing_df is not None:
-            combined_timing = pd.concat(
-                [combined_timing, timing_df],
-                ignore_index=True,
-            )
-
     result = {
         "weight_cache_mapping": weight_cache_mapping,
-        "timing_node_tasks": combined_timing,
+        "timing_node_tasks": gather_timing(input_data)[0],
     }
     prepare_continuum_result_for_transfer(result)
     return result

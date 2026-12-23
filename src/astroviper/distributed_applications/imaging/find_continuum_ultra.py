@@ -25,7 +25,6 @@ makes the report of a run from its return dict, with
 from __future__ import annotations
 
 import os
-import sys
 import time
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -35,6 +34,7 @@ import toolviper.utils.parameter
 import xarray as xr
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import peak_resident_bytes
 
 if TYPE_CHECKING:
     from astroviper.processing_functions.imaging.find_continuum_ultra.step_results import (
@@ -363,7 +363,7 @@ def find_continuum_ultra(
     from astroviper.utils.timing import format_timing_summary
 
     application_start = time.time()
-    rss_peak_start = _rss_peak_bytes()
+    rss_peak_start = peak_resident_bytes()
     if not input_checked:
         from astroviper.processing_functions.imaging.config_check.param_check_find_continuum import (
             check_find_continuum_ultra_config,
@@ -1236,6 +1236,7 @@ def _run_rounds(
         after_original_round,
         after_rounds,
         change_code,
+        change_values,
         low_spread_ranges,
         path_code,
         round_maps_ranges,
@@ -1670,7 +1671,7 @@ def _run_rounds(
     measures["T_round_decisions"] += time.perf_counter() - start
     if low_spread_ranges_found is not None:
         if change_code_references is None:  # fC 2922-2932
-            change_code_references = _change_values(statistics)
+            change_code_references = change_values(statistics)
         start = time.perf_counter()
         ranges = low_spread_ranges_found
         aggregate_bandwidth = selection_bandwidth(ranges, settings.channel_width)
@@ -1698,7 +1699,7 @@ def _run_rounds(
         measures["T_selection_maps"] += time.perf_counter() - start
         start = time.perf_counter()
         round_change_code = change_code(
-            _change_values(statistics),
+            change_values(statistics),
             change_code_references,
             threshold=_LOW_SPREAD_CHANGE_THRESHOLD,
         )  # fC 3026-3035
@@ -1851,7 +1852,7 @@ def _return_dict(
         if rows
         else None
     )
-    rss_peak = _rss_peak_bytes()
+    rss_peak = peak_resident_bytes()
     # The process's peak is the call's when the call raised it; otherwise only
     # the driver's samples, if any, tell the call's peak.
     samples = (resource_usage or {}).get("memory_rss_bytes") or []
@@ -1947,17 +1948,6 @@ def _return_dict(
     }
 
 
-def _change_values(statistics):
-    """The values of the change code, in its order: the moment difference's
-    peak, peak outside the joint mask, sum and scaled MAD (fC 3630-3687)."""
-    return (
-        statistics.moment_difference_peak,
-        statistics.moment_difference_peak_outside,
-        statistics.moment_difference_sum,
-        statistics.moment_difference_scaled_mad,
-    )
-
-
 def _warnings(ranges, settings):
     """The bandwidth warnings of channel ranges of the window."""
     from astroviper.processing_functions.imaging.find_continuum_ultra.products import (
@@ -2005,12 +1995,3 @@ def _sum_measures(*measures):
         for key, value in measure.items():
             total[key] += value
     return total
-
-
-def _rss_peak_bytes():
-    """Peak resident memory of this process (``ru_maxrss`` is in kB on Linux
-    and in bytes on macOS)."""
-    import resource
-
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(peak if sys.platform == "darwin" else peak * 1024)

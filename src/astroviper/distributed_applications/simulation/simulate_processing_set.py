@@ -11,6 +11,7 @@ import xarray as xr
 from numcodecs import Blosc
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import gather_timing
 
 # The toolviper parameter-check schema lives next to this module.
 _PARAM_CONFIG_DIR = os.path.dirname(__file__)
@@ -40,31 +41,22 @@ DISTRIBUTED_APPLICATION_TIMING_PHASES = [
 
 
 def combine_timing_data_frames(input_data, input_params):
-    """GraphVIPER reducer: concatenate the per-task timing DataFrames.
+    """GraphVIPER reducer: the timing rows of all tasks.
 
-    A node task returns ``{"timing_node_tasks": DataFrame}``; with
-    ``monitor_resources_seconds`` graphviper adds a ``"resource_usage"``
-    dict-of-series, which is folded into that task's one-row frame as
-    list-valued columns, as the imager does. A partially reduced input is a
-    DataFrame already.
+    Parameters
+    ----------
+    input_data : list of dict
+        Results of node tasks or of this function.
+    input_params : dict
+        Unused; present for the GraphVIPER reduce signature.
+
+    Returns
+    -------
+    dict
+        ``timing_node_tasks``, one row per task with the series of the resource
+        monitor, if any, as columns.
     """
-    import pandas as pd
-
-    frames = []
-    for result in input_data:
-        if isinstance(result, dict):
-            timing = result["timing_node_tasks"]
-            usage = result.get("resource_usage")
-            if usage is not None:
-                timing = timing.copy()
-                for key, value in usage.items():
-                    timing[key] = [value] if isinstance(value, list) else value
-            frames.append(timing)
-        elif result is not None:
-            frames.append(result)
-    if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+    return {"timing_node_tasks": gather_timing(input_data)[0]}
 
 
 @shares_param_docs
@@ -799,14 +791,14 @@ def simulate_processing_set(
 
         timing_distributed_application["T_generate_dask_graph"] = 0.0
         start = _time.time()
-        timing_node_tasks = processes_with_mpi(viper_graph, mpi_cluster_setup)
+        result = processes_with_mpi(viper_graph, mpi_cluster_setup)
         end = _time.time()
     elif compute_backend == "dask":
         start = _time.time()
         dask_graph = generate_dask_workflow(viper_graph)
         timing_distributed_application["T_generate_dask_graph"] = _time.time() - start
         start = _time.time()
-        timing_node_tasks = dask.compute(dask_graph)[0]
+        result = dask.compute(dask_graph)[0]
         end = _time.time()
     else:
         raise ValueError(
@@ -819,7 +811,7 @@ def simulate_processing_set(
     timing_distributed_application["compute_end_unixtime"] = end
     # A graph of one map task has no reduce node: its result is the node
     # task's own dict.
-    timing_node_tasks = combine_timing_data_frames([timing_node_tasks], {})
+    timing_node_tasks = gather_timing([result])[0]
 
     # --- finalize ----------------------------------------------------------------
     start = _time.time()

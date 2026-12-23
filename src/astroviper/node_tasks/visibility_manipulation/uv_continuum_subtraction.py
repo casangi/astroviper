@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import socket
 import time
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import execution_identity
 
 
 @shares_param_docs
@@ -98,7 +98,6 @@ def uv_continuum_subtraction(
         ``sum_weighted_visibility_out``, ``(frequency, polarization)``, see
         :func:`~astroviper.processing_functions.visibility_manipulation.uv_continuum_subtraction.weighted_spectrum_sums`).
     """
-    import threading
 
     import pandas as pd
     import toolviper.utils.logger as logger
@@ -180,23 +179,13 @@ def uv_continuum_subtraction(
     timing["T_write"] = time.time() - start
     timing["T_uv_continuum_subtraction_task"] = time.time() - task_start
 
-    # The Dask worker this task ran on (None outside a Dask worker, e.g. MPI).
-    try:
-        from distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
     row = {
         "task_id": task_id,
         "ms_name": ms_name,
         "n_time": int(ms_xdt.sizes["time"]),
         **timing,
         "start_unixtime": task_start,
-        "hostname": socket.gethostname(),
-        "process_pid": os.getpid(),
-        "thread_native_id": threading.get_native_id(),
-        "worker_name": worker_name,
+        **execution_identity(),
     }
     fit_statistics = pd.DataFrame(result["fit_statistics"])
     fit_statistics.insert(0, "task_id", task_id)

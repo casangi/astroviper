@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import os
-import socket
 import time as _time
 
 import numpy as np
 import toolviper.utils.logger as logger
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import execution_identity
 
 
 def _slice_time_axis(array, axis: int, time_slice: slice):
@@ -280,7 +279,6 @@ def simulate_processing_set(
         node task records them); a dict, so that graphviper's resource monitor
         can attach its series. The chunk dataset when ``graph_mode=False``.
     """
-    import threading
 
     import pandas as pd
 
@@ -393,22 +391,12 @@ def simulate_processing_set(
     timing["T_write"] = _time.time() - start
     timing["T_simulate_task"] = _time.time() - task_start
 
-    # The Dask worker this task ran on (None outside a Dask worker, e.g. MPI).
-    try:
-        from distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
     row = {
         "task_id": task_id,
         "n_time": len(time_chunk),
         "n_frequency": len(frequency_chunk),
         **timing,
         "start_unixtime": task_start,
-        "hostname": socket.gethostname(),
-        "process_pid": os.getpid(),
-        "thread_native_id": threading.get_native_id(),
-        "worker_name": worker_name,
+        **execution_identity(),
     }
     return {"timing_node_tasks": pd.DataFrame([row])}

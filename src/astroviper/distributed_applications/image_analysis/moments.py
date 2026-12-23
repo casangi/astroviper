@@ -75,10 +75,6 @@ import toolviper.utils.parameter
 import xarray as xr
 from numcodecs import Blosc
 
-# Import the node task directly from its module: the module and the function
-# share the name "moments", so the package attribute
-# node_tasks.image_analysis.moments is ambiguous (module vs function)
-# depending on import order.
 from astroviper.node_tasks.image_analysis.moments import (
     moments as _moments_node_task,
 )
@@ -96,6 +92,12 @@ from astroviper.processing_functions.image_analysis.moments import (
 )
 from astroviper.utils.data_group_tools import modify_data_groups_xds
 from astroviper.utils.param_docs import shares_param_docs
+
+# Import the node task directly from its module: the module and the function
+# share the name "moments", so the package attribute
+# node_tasks.image_analysis.moments is ambiguous (module vs function)
+# depending on import order.
+from astroviper.utils.task_records import gather_timing
 
 # The toolviper parameter-check schema lives next to this module (rather than
 # in a central config/ directory) so it is easy to find; point the validator
@@ -173,33 +175,6 @@ def _open_input_image(input_image_store, selection):
 
         img_xds = open_image(input_image_store)
     return img_xds.isel(selection)
-
-
-def _collect_dataframes(results, frames):
-    """Recursively collect the node tasks' timing frames from the compute result.
-
-    Each node task returns ``{"timing_node_tasks": DataFrame}``; when the graph
-    was built with ``monitor_resources_seconds`` graphviper adds a
-    ``"resource_usage"`` dict-of-series which is folded into that task's
-    one-row frame as list-valued columns (``time_seconds``, ``cpu_percent``,
-    ``memory_rss_bytes``, ...) plus scalars (``sample_interval_seconds``,
-    page-fault counts) -- the same layout as the imaging driver.
-    """
-    import pandas as pd
-
-    if isinstance(results, dict) and "timing_node_tasks" in results:
-        timing = results["timing_node_tasks"]
-        usage = results.get("resource_usage")
-        if usage is not None:
-            timing = timing.copy()
-            for key, value in usage.items():
-                timing[key] = [value] if isinstance(value, list) else value
-        frames.append(timing)
-    elif isinstance(results, pd.DataFrame):
-        frames.append(results)
-    elif isinstance(results, list | tuple):
-        for item in results:
-            _collect_dataframes(item, frames)
 
 
 @shares_param_docs
@@ -443,7 +418,6 @@ def moments(
     larger than 2048 pixels.
     """
     import dask
-    import pandas as pd
     import zarr
     from graphviper.graph_tools import generate_dask_workflow
     from graphviper.graph_tools.coordinate_utils import (
@@ -839,7 +813,7 @@ def moments(
     compute_resources = get_compute_resources("dask", None)
     timing_distributed_application["T_get_compute_resources"] = time.time() - start
     start = time.time()
-    results = dask.compute(dask_graph)
+    results = dask.compute(dask_graph)[0]
     end = time.time()
     timing_distributed_application["T_compute_dask_graph"] = end - start
     timing_distributed_application["compute_start_unixtime"] = start
@@ -874,15 +848,8 @@ def moments(
         timing_distributed_application["T_write_fits"] = 0.0
 
     start = time.time()
-    frames = []
-    _collect_dataframes(results, frames)
-    timing_node_tasks = pd.DataFrame()
-    if frames:
-        timing_node_tasks = pd.concat(frames, ignore_index=True)
-        if "task_id" in timing_node_tasks:
-            timing_node_tasks = timing_node_tasks.sort_values(
-                "task_id", ignore_index=True
-            )
+    timing_node_tasks, _ = gather_timing(results)
+    timing_node_tasks = timing_node_tasks.sort_values("task_id", ignore_index=True)
     timing_distributed_application["T_collect_timing_node_tasks"] = time.time() - start
 
     application_end = time.time()

@@ -1,5 +1,6 @@
 from astroviper.utils.param_docs import shares_param_docs
-from astroviper.utils.task_logging import (
+from astroviper.utils.task_records import (
+    execution_identity,
     write_task_kill_switch_log,
 )
 
@@ -1903,27 +1904,11 @@ def image_cube_single_field(
     # anchor, recorded a hair earlier around the whole task, overwrites this
     # column when monitor_resources_seconds is set).
     timing_df["start_unixtime"] = task_start
-    # Record which node ran this task so the per-chunk timing frame can be grouped
-    # by host (identify stragglers / a slow node in the sweep), plus the exact
-    # execution slot (process + thread + Dask worker name) so the task-stream
-    # analysis can reconstruct TRUE per-worker lanes -- and place reduce nodes
-    # (which record the same identity) on the lane they actually ran on --
-    # instead of inferring lanes by interval packing. worker_name is None
-    # outside a Dask worker (the MPI ranks).
-    import os
-    import socket
-    import threading
-
-    hostname = socket.gethostname()
-    timing_df["hostname"] = hostname
-    timing_df["process_pid"] = os.getpid()
-    timing_df["thread_native_id"] = threading.get_native_id()
-    try:
-        from distributed import get_worker
-
-        timing_df["worker_name"] = str(get_worker().name)
-    except Exception:
-        timing_df["worker_name"] = None
+    # The host and the worker thread, for the reports and to find a slow host.
+    identity = execution_identity()
+    hostname = identity["hostname"]
+    for key, value in identity.items():
+        timing_df[key] = value
 
     if write_failures:
         # Log every failed chunk; the timing row records the first one plus
@@ -1974,7 +1959,7 @@ def image_cube_single_field(
             hostname,
         )
         msg = (
-            f"task_time_kill_switch tripped: task {task_id} on {hostname} took "
+            f"task_time_kill_switch tripped: task {task_id} on {identity['hostname']} took "
             f"{task_total_time:.1f}s > {task_time_kill_switch_seconds}s threshold. "
             f"Aborting the run. Timing log written to: {log_path}"
         )

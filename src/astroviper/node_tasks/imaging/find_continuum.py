@@ -9,10 +9,15 @@ masks refer to are the small Zarr images find_continuum writes
 
 import json
 import os
-import threading
 import time
 
 import numpy as np
+
+from astroviper.utils.task_records import (
+    execution_identity,
+    gather_timing,
+    reduce_record,
+)
 
 
 def write_small_image(path, values, mask, metadata):
@@ -201,21 +206,11 @@ def find_continuum_cube_reductions(
                 "T_load": T_load,
                 "T_reduce": T_reduce,
                 "T_find_continuum_task": time.time() - start_unixtime,
-                **_execution_identity(),
+                **execution_identity(),
             }
         ]
     )
     return {"reductions": partials, "timing_node_tasks": timing_df}
-
-
-def with_resource_usage(timing, usage):
-    """A copy of a node task's one-row ``timing`` frame with the resource
-    monitor's ``usage`` series as columns (a list becomes one cell; scalars
-    broadcast)."""
-    timing = timing.copy()
-    for key, value in usage.items():
-        timing[key] = [value] if isinstance(value, list) else value
-    return timing
 
 
 def merge_find_continuum_cube_reductions(input_data, input_params):
@@ -243,55 +238,10 @@ def merge_find_continuum_cube_reductions(input_data, input_params):
     merged = input_data[0]["reductions"]
     for other in input_data[1:]:
         merge_find_continuum_reductions(merged, other["reductions"])
-    combined, records = _gather_timing(input_data)
-    records.append(_reduce_record(start_unixtime, input_data, combined))
+    combined, records = gather_timing(input_data)
+    records.append(reduce_record(start_unixtime, input_data, combined))
     return {
         "reductions": merged,
         "timing_node_tasks": combined,
         "timing_reduce_nodes": records,
-    }
-
-
-def _execution_identity():
-    """Where the calling task runs: host, process, thread and Dask worker."""
-    import socket
-
-    try:
-        from dask.distributed import get_worker
-
-        worker_name = str(get_worker().name)
-    except Exception:
-        worker_name = None
-    return {
-        "hostname": socket.gethostname(),
-        "process_pid": os.getpid(),
-        "thread_native_id": threading.get_native_id(),
-        "worker_name": worker_name,
-    }
-
-
-def _gather_timing(input_data):
-    """The timing rows of the inputs of a reduce node (with the series of
-    graphviper's resource monitor folded in) and their reduce records."""
-    import pandas as pd
-
-    timing, records = [], []
-    for item in input_data:
-        usage = item.get("resource_usage")
-        frame = item["timing_node_tasks"]
-        timing.append(frame if usage is None else with_resource_usage(frame, usage))
-        records.extend(item.get("timing_reduce_nodes", []))
-    return pd.concat(timing, ignore_index=True), records
-
-
-def _reduce_record(start_unixtime, input_data, combined):
-    """The timing record of a reduce node."""
-    end_unixtime = time.time()
-    return {
-        "start_unixtime": start_unixtime,
-        "end_unixtime": end_unixtime,
-        "T_reduce_node": end_unixtime - start_unixtime,
-        **_execution_identity(),
-        "n_inputs": len(input_data),
-        "n_rows_out": int(len(combined)),
     }

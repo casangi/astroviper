@@ -17,7 +17,8 @@ from astroviper.utils.io.continuum_cache import (
     open_cache_group,
 )
 from astroviper.utils.param_docs import shares_param_docs
-from astroviper.utils.task_logging import (
+from astroviper.utils.task_records import (
+    execution_identity,
     write_task_kill_switch_log,
 )
 
@@ -76,20 +77,8 @@ def prepare_continuum_result_for_transfer(result):
 
 def _add_task_execution_metadata(timing_df, task_start):
     """Add the common wall-clock and worker identity columns in place."""
-    import os
-    import socket
-    import threading
-
-    timing_df["start_unixtime"] = task_start
-    timing_df["hostname"] = socket.gethostname()
-    timing_df["process_pid"] = os.getpid()
-    timing_df["thread_native_id"] = threading.get_native_id()
-    try:
-        from distributed import get_worker
-
-        timing_df["worker_name"] = str(get_worker().name)
-    except Exception:
-        timing_df["worker_name"] = None
+    for key, value in {"start_unixtime": task_start, **execution_identity()}.items():
+        timing_df[key] = value
 
 
 def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):

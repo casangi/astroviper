@@ -40,7 +40,6 @@ from astroviper.node_tasks.imaging.find_continuum_ultra import (
     read_primary_beam_edge_lines,
     read_primary_beam_plane,
     reduce_find_continuum_channel_rows,
-    with_resource_usage,
     write_joint_mask_store,
     write_region_masks,
 )
@@ -1023,8 +1022,6 @@ def test_reduce_concatenates_rows_and_folds_resource_series():
     assert [record["n_inputs"] for record in records] == [2, 2]
     assert [record["n_rows_out"] for record in records] == [2, 3]
     assert all(record["T_reduce_node"] >= 0 for record in records)
-    frame = with_resource_usage(pd.DataFrame({"task_id": [7]}), {"cpu_percent": [1.0]})
-    assert frame["cpu_percent"].iloc[0] == [1.0]
 
 
 def test_a_pass_in_graphviper_with_the_resource_monitor(cube, first_round, tmp_path):

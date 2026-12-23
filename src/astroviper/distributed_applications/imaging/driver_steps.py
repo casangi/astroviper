@@ -252,16 +252,6 @@ def check_task_inputs(
     return spectral_diagnostics
 
 
-def with_resource_usage(timing, usage):
-    """A copy of a node task's one-row ``timing`` frame with the monitor's
-    ``usage`` series as columns: a list series becomes ONE cell of the single
-    row; scalars (``sample_interval_seconds``) broadcast."""
-    timing = timing.copy()
-    for key, value in usage.items():
-        timing[key] = [value] if isinstance(value, list) else value
-    return timing
-
-
 def log_driver_timing(timing, phases, total_key):
     """Log the summary of a driver's timing.
 

@@ -11,7 +11,6 @@ import contextlib
 import glob
 import io
 import os
-import sys
 import time
 
 import numpy as np
@@ -19,6 +18,7 @@ import toolviper.utils.logger as logger
 import toolviper.utils.parameter
 
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.task_records import peak_resident_bytes, with_resource_usage
 
 _PARAM_CONFIG_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -116,15 +116,6 @@ def _cube_metadata(lazy_xds, variable, beam_variable, telescope_name):
         "object": "",
         "epoch_mjd": None,
     }
-
-
-def _rss_peak_bytes():
-    """Peak resident memory of this process (``ru_maxrss`` is in kB on Linux
-    and in bytes on macOS)."""
-    import resource
-
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(peak if sys.platform == "darwin" else peak * 1024)
 
 
 @shares_param_docs
@@ -281,7 +272,7 @@ def find_continuum(
     from astroviper.utils.timing import format_timing_summary
 
     application_start = time.time()
-    rss_peak_start = _rss_peak_bytes()
+    rss_peak_start = peak_resident_bytes()
     timing_distributed_application = {
         key: 0.0
         for _, _, steps in DISTRIBUTED_APPLICATION_TIMING_PHASES
@@ -394,9 +385,9 @@ def find_continuum(
         compute_end = time.time()
         index = len(passes)
         # A pass of one task has no reduce node to fold the monitor series in.
-        frame, usage = output["timing_node_tasks"], output.get("resource_usage")
-        if usage is not None:
-            frame = node_tasks.with_resource_usage(frame, usage)
+        frame = with_resource_usage(
+            output["timing_node_tasks"], output.get("resource_usage")
+        )
         timing.append(frame.assign(reduction=index))
         reduce_records.extend(
             dict(record, reduction=index)
@@ -508,7 +499,7 @@ def find_continuum(
     timing_distributed_application["T_total"] = application_end - application_start
     timing_distributed_application["application_start_unixtime"] = application_start
     timing_distributed_application["application_end_unixtime"] = application_end
-    rss_peak = _rss_peak_bytes()
+    rss_peak = peak_resident_bytes()
     timing_distributed_application["driver_rss_lifetime_peak_bytes"] = rss_peak
     # The process's peak is the call's when the call raised it; otherwise only
     # the driver's samples, if any, tell the call's peak.
