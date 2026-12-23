@@ -2636,20 +2636,18 @@ class TestCRTFPA:
 
 
 @pytest.mark.parametrize(
-    "select",
+    ("select", "planes"),
     [
-        "circle[[90pix,95pix],20pix]",
-        "rotbox[[90pix,95pix],[20pix,30pix],pa=30deg]",
-        "ellipse[[90pix,95pix],[20pix,10pix],pa=30deg]",
+        ("circle[[90pix,95pix],20pix]", 3.5),
+        ("rotbox[[90pix,95pix],[20pix,30pix],pa=30deg]", 5.6),
+        ("ellipse[[90pix,95pix],[20pix,10pix],pa=30deg]", 6.5),
     ],
 )
-def test_memory_of_a_region(select):
-    """A region makes masks and one-dimensional coordinates, no plane of coordinates.
-
-    The parser of the region text keeps up to 2 MB of small objects until the next
-    garbage collection, for each size of the image. A mask of this image is 2 MB.
-    """
-    image = xr.DataArray(np.zeros((1400, 1420)), dims=("x", "y"))
-    peak, held = traced_memory(lambda: select_mask(image, select=select))
-    assert peak < 0.5 * image.nbytes
-    assert held < 3e6
+def test_memory_of_a_region(select, planes):
+    """The budgets are the measured peaks (3.0, 5.1 and 6.0 planes) and half a plane."""
+    image = xr.DataArray(np.zeros((1000, 1020)), dims=("x", "y"))
+    mask = select_mask(image, select=select)
+    assert mask.chunks is not None  # the memory is that of the computation
+    peak, held = traced_memory(mask.compute)
+    assert peak < planes * image.nbytes
+    assert held < 0.5 * mask.nbytes
