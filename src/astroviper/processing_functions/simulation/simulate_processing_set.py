@@ -130,7 +130,7 @@ def simulate_processing_set(
     sky_components: list | None = None,
     sky_model_image: xr.Dataset | None = None,
     sky_model_image_predict: dict | None = None,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     *,
     kernels: str | dict | None = None,
 ) -> tuple[xr.Dataset, dict]:
@@ -295,7 +295,7 @@ def simulate_processing_set(
         ``{"predict": "gridded", "gridding_kernel_params": ...,
         "fft_padding": 1.2}``, FFT and degridding with an anti-aliasing kernel,
         which has no w term and so needs ``uvw_params["w_term"]`` False.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

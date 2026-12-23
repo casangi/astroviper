@@ -195,4 +195,4 @@ def test_every_default_backend_is_the_same():
                     where = f"{path.relative_to(SOURCE)}:{function.name}"
                     defaults[where] = ast.literal_eval(default)
     assert len(defaults) > 10
-    assert {where: name for where, name in defaults.items() if name != "pyfftw"} == {}
+    assert {where: name for where, name in defaults.items() if name != "scipy"} == {}

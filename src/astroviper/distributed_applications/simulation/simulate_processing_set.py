@@ -109,7 +109,7 @@ def simulate_processing_set(
     check_schema: bool = True,
     monitor_resources_seconds: float | None = None,
     report: str | None = None,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     *,
     kernels: str | dict | None = None,
 ) -> dict:
@@ -356,7 +356,7 @@ def simulate_processing_set(
         the kernels that ran: for them a ``kernels`` selection without a
         ``"trace"`` is traced into ``<name>_report_files/kernels_trace`` (the
         results do not change). ``None`` (default): no report.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

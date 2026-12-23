@@ -10,7 +10,7 @@ def ifft_uv_to_lm(
     grid_2d,
     fft_plane_dims=(-2, -1),
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     overwrite_input=False,
 ):
     """Apply a 2-D inverse FFT to transform a UV grid to a sky-plane image.
@@ -42,7 +42,7 @@ def ifft_uv_to_lm(
     processing_function_threads : int, optional
         Number of threads passed to the FFT backend.  Default is ``1``.
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
-        FFT library to use.  Default is ``"pyfftw"``.
+        FFT library to use.  Default is ``"scipy"``.
     overwrite_input : bool, optional
         If ``True`` the function may reuse ``grid_2d``'s buffer as scratch
         space, destroying its contents (on the even-sized fast path this
@@ -104,7 +104,7 @@ def fft_lm_to_uv(
     image,
     fft_plane_dims=(-2, -1),
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     complex_dtype=np.complex128,
     overwrite_input=False,
 ):
@@ -133,7 +133,7 @@ def fft_lm_to_uv(
     processing_function_threads : int, optional
         Number of threads passed to the FFT backend.  Default is ``1``.
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
-        FFT library to use.  Default is ``"pyfftw"``.
+        FFT library to use.  Default is ``"scipy"``.
     complex_dtype : numpy dtype, optional
         Complex dtype the image is cast to and the grid is returned in.
         Default ``numpy.complex128``.

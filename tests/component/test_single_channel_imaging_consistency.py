@@ -247,11 +247,11 @@ DFT = "direct_fourier_transform"
 REFERENCE_PIXELS = 58
 REFERENCE_SEED = 20261026
 # Tolerances, with the values measured on Linux x86-64 (GCC 15.2, NumPy 2.5,
-# FFTW through pyfftw).
+# fft_backend="pyfftw").
 # The two imagers' products, relative to their peaks: the same bit for bit.
 PRODUCT_RTOL = 1e-12
-# The continuum's primary beam (a 1e4 point table of the Airy disk) against the
-# cube's, absolute: 8.8e-9.
+# The continuum's primary beam against the cube's, absolute. Both take the Airy
+# disk from a table of step AIRY_TABLE_STEP.
 CONTINUUM_PRIMARY_BEAM_ATOL = 1e-7
 # The cube's primary beam (a radial table, AIRY_TABLE_STEP) at the sources
 # against the simulator's, absolute: 2.3e-10.

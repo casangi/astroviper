@@ -42,7 +42,7 @@ def ifft_norm_img_xds(
     overwrite=True,
     image_data_variables_keep=None,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     complex_dtype=np.complex128,
     gcf_xds=None,
     *,
@@ -127,10 +127,7 @@ def ifft_norm_img_xds(
         CPUs per Dask worker thread (see
         :func:`~astroviper.utils.data_partitioning.resolve_processing_function_threads`).
     fft_backend : {"numpy", "scipy", "pyfftw"}, optional
-        FFT library to use.  Default is ``"pyfftw"``.  Use ``"pyfftw"`` for
-        potentially faster transforms when pyfftw is installed; plan caching
-        is especially beneficial when the same grid shape is transformed
-        repeatedly across imaging cycles.
+        FFT library to use.  Default is ``"scipy"``.
     complex_dtype : numpy dtype, optional
         Complex precision of the inverse FFT (default ``numpy.complex128``).
         The images are ``float32`` for ``complex64`` and ``float64``
@@ -366,7 +363,7 @@ def fft_norm_img_xds(
     overwrite=True,
     image_data_variables_keep=None,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     data_variables_to_process=None,
     complex_dtype=np.complex128,
     gcf_xds=None,

@@ -82,7 +82,7 @@ def make_auto_mask_continuum(
     processing_function_threads=1,
     image_data_group_in_name="residual",
     image_data_group_out_name="residual",
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     *,
     input_checked: bool = False,
 ):
@@ -127,7 +127,7 @@ def make_auto_mask_continuum(
         Data group of the residual. Default ``"residual"``.
     image_data_group_out_name : str, optional
         Data group that gets the mask. Default ``"residual"``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

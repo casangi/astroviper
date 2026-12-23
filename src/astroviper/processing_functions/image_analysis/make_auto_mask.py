@@ -147,7 +147,7 @@ def prune(mask, min_pixels):
     return pruned
 
 
-def _convolve(box, kernel, fft_backend="pyfftw"):
+def _convolve(box, kernel, fft_backend="scipy"):
     """Convolution of a bool ``box``, padded to the FFT size, two spectra at most."""
     shape = [
         fft.next_fast_len(size + kernel.shape[0] - 1, real=True) for size in box.shape
@@ -157,7 +157,7 @@ def _convolve(box, kernel, fft_backend="pyfftw"):
     return fft.irfft2(spectrum, shape, fft_backend=fft_backend)
 
 
-def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="pyfftw"):
+def _smooth_and_cut(mask, kernel, cut_threshold, fft_backend="scipy"):
     """``mask`` smoothed with ``kernel`` and cut at a fraction of its peak."""
     if not mask.any():
         return mask
@@ -201,7 +201,7 @@ def _update_plane_mask(
     delta,
     threshold_reached,
     params,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
 ):
     """The mask of one plane after one residual update.
 
@@ -224,7 +224,7 @@ def _update_plane_mask(
         ``threshold``; only then does ``min_percent_change`` stop its mask.
     params : dict
         Complete ``auto_mask_params``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library of the smoothing.
 
     Returns
@@ -324,7 +324,7 @@ def make_auto_mask(
     image_data_group_in_name="residual",
     image_data_group_out_name="residual",
     image_data_group_out_modified=None,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     *,
     input_checked: bool = False,
 ):
@@ -383,7 +383,7 @@ def make_auto_mask(
     image_data_group_out_modified : dict, optional
         Role to data-variable name of the output group. Default
         ``{"mask": "MASK"}``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

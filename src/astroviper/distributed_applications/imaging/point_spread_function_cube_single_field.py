@@ -35,7 +35,7 @@ def point_spread_function_cube_single_field(
     mpi_cluster_setup: dict[str, Any] | None = None,
     io_engine: str = "chunk",
     output_image_format: str = "zarr",
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     *,
     kernels: str | dict | None = None,
     input_checked=False,
@@ -219,7 +219,7 @@ def point_spread_function_cube_single_field(
     output_image_format : {"zarr", "fits"}, optional
         Format of ``image_store``: a Zarr store, or a directory with one FITS
         file per variable (``io_engine="chunk"`` only). Default ``"zarr"``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

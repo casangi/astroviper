@@ -47,7 +47,7 @@ def simulate_processing_set_report(
     compute_backend="dask",
     mpi_cluster_setup=None,
     thread_info=None,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     *,
     kernels: str | dict | None = None,
     parameters=None,
@@ -121,7 +121,7 @@ def simulate_processing_set_report(
         Passed to ``point_spread_function_cube_single_field``.
     thread_info : dict, optional
         Passed to ``point_spread_function_cube_single_field``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         Passed to ``point_spread_function_cube_single_field``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications

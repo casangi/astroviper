@@ -30,7 +30,7 @@ def sky_image_visibilities(
     gridding_kernel_params: dict | None = None,
     fft_padding: float = 1.2,
     processing_function_threads: int = 1,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     *,
     kernels: str | dict | None = None,
 ) -> np.ndarray:
@@ -66,7 +66,7 @@ def sky_image_visibilities(
         FFT padding of ``predict="gridded"``.
     processing_function_threads : int, optional
         Threads of the prediction kernels.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library of ``predict="gridded"``.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications

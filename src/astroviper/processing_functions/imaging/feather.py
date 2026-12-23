@@ -129,7 +129,7 @@ def feather_core(
     int_xds: xr.Dataset,
     sdfactor: float = 1.0,
     axes: tuple = ("l", "m"),
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     processing_function_threads: int = 1,
     *,
     kernels: str | dict | None = None,
@@ -157,10 +157,8 @@ def feather_core(
         Single-dish scaling factor ``s`` applied in the feather combination.
     axes : tuple of str, default ("l", "m")
         Names of the two spatial axes the 2-D FFT is applied over.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT backend forwarded to :func:`fft_lm_to_uv` / :func:`ifft_uv_to_lm`.
-        ``scipy`` is always available and faster on typical feather cube sizes;
-        ``"pyfftw"`` selects the FFTW-backed backend.
     processing_function_threads : int, default 1
         Number of FFT worker threads.
     kernels : str, dict or None, optional

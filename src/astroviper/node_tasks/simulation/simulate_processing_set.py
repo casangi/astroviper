@@ -62,7 +62,7 @@ def simulate_processing_set(
     sky_model_image: str | None = None,
     sky_model_image_predict: dict | None = None,
     io_engine: str = "chunk",
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     *,
     kernels: str | dict | None = None,
 ):
@@ -226,7 +226,7 @@ def simulate_processing_set(
     implementation : {"numpy", "cpp"}
         Visibility kernel implementation: ``"cpp"`` (multithreaded C++, default) or
         ``"numpy"`` (vectorised NumPy reference).
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

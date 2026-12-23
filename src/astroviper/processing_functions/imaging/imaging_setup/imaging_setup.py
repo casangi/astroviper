@@ -639,7 +639,7 @@ def imaging_setup_single_field(
     processing_set_data_group_name="corrected",
     single_precision_image=True,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     image_data_variables_keep=None,
     image_data_group_out_name="residual",
     psf_fitting_method="astroviper",

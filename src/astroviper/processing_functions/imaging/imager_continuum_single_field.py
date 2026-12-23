@@ -42,7 +42,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         processing_set_data_group_name="corrected",
         single_precision_image=True,
         processing_function_threads=1,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         image_data_variables_keep=None,
         image_data_group_out_name="residual",
         make_primary_beam_taylor=True,
@@ -166,7 +166,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         instrument_polarization_basis="linear",
         single_precision_image=True,
         processing_function_threads=1,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         image_data_variables_keep=None,
         visibility_memory_mode="recompute",
         observed_visibility_grid_xds=None,
@@ -340,7 +340,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         restoration_output="apparent",
         restoring_beam=None,
         input_checked=False,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are divided by the primary-beam Taylor polynomial before they are restored."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
@@ -488,7 +488,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 "processing_function_threads",
                 1,
             ),
-            fft_backend=input_params.get("fft_backend", "pyfftw"),
+            fft_backend=input_params.get("fft_backend", "scipy"),
             gridding_kernel_params=input_params.get("gridding_kernel_params"),
             kernels=input_params.get("kernels"),
             input_checked=input_checked or input_params.get("input_checked", False),

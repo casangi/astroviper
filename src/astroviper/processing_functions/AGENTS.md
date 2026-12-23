@@ -24,11 +24,13 @@ Use these. Do not write a second version.
 | `image_analysis/gaussian_math.py` | Conversions of Gaussian parameters |
 | `include/` | C++ headers that all kernels use |
 
-- **FFT.** `fft_backend` is `"numpy"`, `"scipy"` or `"pyfftw"`. The arguments are
-  those of `scipy.fft`, with `processing_function_threads` for the number of
-  threads. A transform with `overwrite_x=True` works in the memory of its input:
-  use the array that it returns. No other module imports an FFT library
-  (`tests/unit/test_fft_module_rule.py`). numpy runs one thread.
+- **FFT.** `fft_backend` is `"numpy"`, `"scipy"` or `"pyfftw"`; `"scipy"` is the
+  default of every function. The arguments are those of `scipy.fft`, with
+  `processing_function_threads` for the number of threads. A transform with
+  `overwrite_x=True` works in the memory of its input: use the array that it
+  returns. No other module imports an FFT library
+  (`tests/unit/test_fft_module_rule.py`). numpy runs one thread. The last bits of
+  a scipy transform depend on the number of threads.
 - **Beams.** Start from a beam model of `antenna_beams/beam_models.py`.
   `symmetric_beam_image` evaluates an Airy disk or a beam polynomial on an
   image; `symmetric_beam_response` at given angles. The imagers and the

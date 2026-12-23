@@ -63,7 +63,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         processing_set_data_group_name="corrected",
         single_precision_image=True,
         processing_function_threads=1,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         image_data_variables_keep=None,
         image_data_group_out_name="residual",
         make_primary_beam_taylor=True,
@@ -178,7 +178,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         instrument_polarization_basis="linear",
         single_precision_image=True,
         processing_function_threads=1,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         image_data_variables_keep=None,
         visibility_memory_mode="recompute",
         observed_visibility_grid_xds=None,
@@ -456,7 +456,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
         restoration_output="apparent",
         restoring_beam=None,
         input_checked=False,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are restored, then divided by the common primary beam."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (

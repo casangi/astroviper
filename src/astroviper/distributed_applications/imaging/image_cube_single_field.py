@@ -179,7 +179,7 @@ def image_cube_single_field(
     write_imaging_weights_to_ps: bool = False,
     clear_cache: bool = True,
     vizualize_graph: bool = False,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     restore: bool = False,
     restoration_output: str = "apparent",
     restoring_beam: list[float] | None = None,

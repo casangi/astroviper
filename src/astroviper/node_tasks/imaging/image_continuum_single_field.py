@@ -674,7 +674,7 @@ def _resolve_continuum_append_configuration(input_params, *, input_checked=False
         "processing_function_threads": int(
             input_params.get("processing_function_threads", 1)
         ),
-        "fft_backend": input_params.get("fft_backend", "pyfftw"),
+        "fft_backend": input_params.get("fft_backend", "scipy"),
         "kernels": input_params.get("kernels"),
         "image_data_variables_keep": input_params.get(
             "image_data_variables_keep",
@@ -965,7 +965,7 @@ def residual_update_continuum_single_field(
     instrument_polarization_basis="linear",
     single_precision_image=True,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     image_data_variables_keep=None,
     memory_mode="in_memory",
     weight_memory_mode="in_place",
@@ -3180,7 +3180,7 @@ def continuum_cycle_append_node(
             ),
             image_data_group_in_name=image_data_group_name,
             image_data_group_out_name=image_data_group_name,
-            fft_backend=input_params.get("fft_backend", "pyfftw"),
+            fft_backend=input_params.get("fft_backend", "scipy"),
             input_checked=True,
         )
         T_auto_mask = time.time() - start
@@ -3444,7 +3444,7 @@ def continuum_finalize_node(
             restoration_output=restoration_output,
             restoring_beam=input_params.get("restoring_beam"),
             input_checked=checked,
-            fft_backend=input_params.get("fft_backend", "pyfftw"),
+            fft_backend=input_params.get("fft_backend", "scipy"),
         )
 
         input_data["timing_restore"] = restore_timing_df.reset_index(drop=True)

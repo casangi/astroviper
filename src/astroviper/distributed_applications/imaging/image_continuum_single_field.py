@@ -2240,7 +2240,7 @@ def image_continuum_single_field(
     clear_cache: bool = True,
     vizualize_graph: bool = False,
     disk_chunk_sizes: dict[str, int] | str | None = None,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     restore: bool = False,
     restoration_output: str = "primary_beam_corrected",
     restoring_beam: list[float] | None = None,

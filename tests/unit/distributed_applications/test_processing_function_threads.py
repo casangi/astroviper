@@ -127,12 +127,12 @@ WEIGHTS = {
     "grid_imaging_weights_cpp.grid_imaging_weights",
     "grid_imaging_weights_cpp.degrid_imaging_weights",
 }
-FFTW_IFFT2 = "fft.ifft2[pyfftw]"
-FFTW_FFT2 = "fft.fft2[pyfftw]"
-GRIDDED_IMAGING = {AA_GRID, AA_UV_SAMPLING, AA_DEGRID, FFTW_IFFT2, FFTW_FFT2}
-RESTORE = {"fft.rfft2[pyfftw]", "fft.ifft[pyfftw]", "fft.irfft[pyfftw]"}
-MASK_FFTS = {"fft.rfft2[pyfftw]", "fft.irfft2[pyfftw]", "fft.set_workers[pyfftw]"}
-SPATIAL_HESSIAN = {"fft.rfft2[pyfftw]"}
+IMAGE_IFFT2 = "fft.ifft2[scipy]"
+IMAGE_FFT2 = "fft.fft2[scipy]"
+GRIDDED_IMAGING = {AA_GRID, AA_UV_SAMPLING, AA_DEGRID, IMAGE_IFFT2, IMAGE_FFT2}
+RESTORE = {"fft.rfft2[scipy]", "fft.ifft[scipy]", "fft.irfft[scipy]"}
+MASK_FFTS = {"fft.rfft2[scipy]", "fft.irfft2[scipy]", "fft.set_workers[scipy]"}
+SPATIAL_HESSIAN = {"fft.rfft2[scipy]"}
 MTMFS = {"mtmfs.clean", "mtmfs.hessian"}
 VISIBILITY_KERNEL = "visibility_kernel_cpp.calculate_visibilities"
 # The entry points each run reaches, and no others; R6's report runs the
@@ -142,16 +142,16 @@ REACHED = {
     "R1": GRIDDED_IMAGING | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "R2": GRIDDED_IMAGING | WEIGHTS | RESTORE | MASK_FFTS | MTMFS | SPATIAL_HESSIAN,
     "R3": GRIDDED_IMAGING | {"hogbom.clean_cube"},
-    "R4": WEIGHTS | {AA_UV_SAMPLING, FFTW_IFFT2, "_psf_gaussian_fit_ext.fit_psf_beam"},
-    "R5": WEIGHTS | {AA_UV_SAMPLING, FFTW_IFFT2},
-    "R6": {VISIBILITY_KERNEL, AA_DEGRID, FFTW_FFT2, AA_UV_SAMPLING, FFTW_IFFT2},
+    "R4": WEIGHTS | {AA_UV_SAMPLING, IMAGE_IFFT2, "_psf_gaussian_fit_ext.fit_psf_beam"},
+    "R5": WEIGHTS | {AA_UV_SAMPLING, IMAGE_IFFT2},
+    "R6": {VISIBILITY_KERNEL, AA_DEGRID, IMAGE_FFT2, AA_UV_SAMPLING, IMAGE_IFFT2},
     "R7": {"fft.fft2[scipy]", "fft.ifft2[scipy]"},
     "I1": DFT_KERNELS | WEIGHTS | RESTORE | MASK_FFTS | {"hogbom.clean_cube"},
     "I2": DFT_KERNELS | {"hogbom.clean_cube_many_threads"},
     "I3": DFT_KERNELS | {"aspclean.clean_cube"},
     "I4": DFT_KERNELS | MTMFS | SPATIAL_HESSIAN,
     "I5": {VISIBILITY_KERNEL, DFT_PREDICT},
-    "I6": {VISIBILITY_KERNEL, AA_DEGRID, FFTW_FFT2},
+    "I6": {VISIBILITY_KERNEL, AA_DEGRID, IMAGE_FFT2},
 }
 IDENTITY_RUNS = ("I1", "I2", "I3", "I4", "I5", "I6")
 

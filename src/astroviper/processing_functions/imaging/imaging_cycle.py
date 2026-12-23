@@ -14,7 +14,7 @@ def imaging_cycle(
     instrument_polarization_basis="linear",
     single_precision_image=True,
     processing_function_threads=1,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
     image_data_variables_keep=None,
     restore=False,
     restoration_output="apparent",

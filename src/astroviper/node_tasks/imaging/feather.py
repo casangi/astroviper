@@ -58,7 +58,7 @@ def feather(input_params, graph_mode=True):
     selection = input_params.get("selection", {})
     io_engine = input_params.get("io_engine", "chunk")
     output_image_format = input_params.get("output_image_format", "zarr")
-    fft_backend = input_params.get("fft_backend", "pyfftw")
+    fft_backend = input_params.get("fft_backend", "scipy")
     if not input_params.get("input_checked", False):
         from astroviper.node_tasks.load_data import check_io_engine
         from astroviper.processing_functions.imaging.config_check.param_check_feather import (

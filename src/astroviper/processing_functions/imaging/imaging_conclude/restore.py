@@ -139,7 +139,7 @@ def elliptical_gaussian_kernel(ny, nx, major_fwhm_pix, minor_fwhm_pix, pa, dtype
     return u.astype(dtype, copy=False)
 
 
-def _inverse_rfft2(spectrum, shape, workers, fft_backend="pyfftw"):
+def _inverse_rfft2(spectrum, shape, workers, fft_backend="scipy"):
     """The inverse real transform of ``spectrum`` to ``shape`` in the library
     ``fft_backend`` names; under ``"scipy"``
     ``scipy.fft.irfft2(spectrum, s=shape, workers=workers)``, element for
@@ -179,7 +179,7 @@ def _inverse_rfft2(spectrum, shape, workers, fft_backend="pyfftw"):
 
 @shares_param_docs
 def clean_beam_kernel_ft(
-    beam_params, ny, nx, delta, dtype, workers, fft_backend="pyfftw"
+    beam_params, ny, nx, delta, dtype, workers, fft_backend="scipy"
 ):
     """FFT of the centred clean beam of one frequency, ``None`` without a beam.
 
@@ -202,7 +202,7 @@ def clean_beam_kernel_ft(
         Dtype of the beam plane, the image dtype (e.g. ``float32``).
     workers : int
         Threads handed to the library of ``fft_backend``; ``"numpy"`` runs one.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
@@ -229,7 +229,7 @@ def clean_beam_kernel_ft(
 
 
 @shares_param_docs
-def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="pyfftw"):
+def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="scipy"):
     """``plane`` convolved with the clean beam whose transform is ``kernel_ft``.
 
     A real FFT at the dtype of the plane; the spectrum is multiplied in place
@@ -245,7 +245,7 @@ def convolve_with_clean_beam(plane, kernel_ft, workers, fft_backend="pyfftw"):
         ``plane``, from :func:`clean_beam_kernel_ft`.
     workers : int
         Threads handed to the library of ``fft_backend``; ``"numpy"`` runs one.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
@@ -297,7 +297,7 @@ def _multiply_by_correcting_transform(spectrum, covariance_pixels, area_ratio, n
 
 
 def _correcting_spectrum(
-    residual_plane, covariance_pixels, area_ratio, workers, fft_backend="pyfftw"
+    residual_plane, covariance_pixels, area_ratio, workers, fft_backend="scipy"
 ):
     """``rfft2`` of a residual plane times the correcting transform.
 
@@ -319,7 +319,7 @@ def _correcting_spectrum(
 
 
 def _residual_to_beam(
-    residual_plane, covariance_pixels, area_ratio, workers, fft_backend="pyfftw"
+    residual_plane, covariance_pixels, area_ratio, workers, fft_backend="scipy"
 ):
     """``R (*) K``: a residual plane taken to the target beam, as a new plane.
 
@@ -347,7 +347,7 @@ def primary_beam_corrected_plane(
     kernel_ft=None,
     workers=1,
     out=None,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
 ):
     """One plane of the primary beam corrected restored image.
 
@@ -382,7 +382,7 @@ def primary_beam_corrected_plane(
     out : numpy.ndarray, optional
         Plane, at the dtype of the residual plane, the result is written to;
         a new one by default.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
@@ -684,7 +684,7 @@ def _restore_plane_to_beam(
     corrected_plane=None,
     primary_beam_plane=None,
     primary_beam_limit=0.2,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
 ):
     """Restore one plane to the target beam into the given output planes.
 
@@ -807,7 +807,7 @@ def restore_image_arrays(
     consume_model=False,
     restoring_beam=None,
     plane_coordinate=None,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
 ):
     """Restore generic image planes without assuming an axis coordinate name.
 
@@ -863,7 +863,7 @@ def restore_image_arrays(
         ``(name, values)`` of the plane axis, by which the warning of
         :func:`_correcting_transforms` names the planes; their indices by
         default.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
@@ -1097,7 +1097,7 @@ def restore_image(
     primary_beam_limit: float = 0.2,
     primary_beam_key: str = "primary_beam",
     overwrite: bool = True,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
     *,
     input_checked: bool = False,
 ):
@@ -1270,7 +1270,7 @@ def restore_image(
     overwrite : bool, optional
         If ``True`` an existing restored data group / output variable is
         overwritten.  Default ``True``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
@@ -2285,7 +2285,7 @@ def restore_continuum_image(
     restoring_beam=None,
     continuum_mode=None,
     input_checked=False,
-    fft_backend="pyfftw",
+    fft_backend="scipy",
 ):
     """Restore the continuum image.
 
@@ -2401,7 +2401,7 @@ def restore_continuum_image(
         Runtime checks on newly created data always remain active. For graph nodes
         using an input_params dictionary, its input_checked entry also carries this
         flag. Set it only for an unchanged configuration in the same imaging mode.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

@@ -748,7 +748,7 @@ def test_append_takes_threshold_reached_from_the_record(
 
 @pytest.mark.parametrize("fft_backend", [None, "numpy", "scipy", "pyfftw"])
 def test_append_hands_its_fft_backend_to_the_mask(auto_mask_call, fft_backend):
-    """The append node hands fft_backend to the mask, "pyfftw" without one."""
+    """The append node hands fft_backend to the mask, "scipy" without one."""
     params = {
         "is_first_cycle": True,
         "auto_mask_params": {},
@@ -758,7 +758,7 @@ def test_append_hands_its_fft_backend_to_the_mask(auto_mask_call, fft_backend):
         params["fft_backend"] = fft_backend
     continuum_node.continuum_cycle_append_node({"image": xr.Dataset()}, params)
 
-    assert auto_mask_call["fft_backend"] == (fft_backend or "pyfftw")
+    assert auto_mask_call["fft_backend"] == (fft_backend or "scipy")
 
 
 def test_append_has_no_threshold_reached_for_the_first_mask(auto_mask_call):
@@ -2200,7 +2200,7 @@ def test_finalization_passes_mtmfs_to_restoration(monkeypatch):
 
 @pytest.mark.parametrize("fft_backend", [None, "numpy", "scipy", "pyfftw"])
 def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_backend):
-    """The finalize node hands fft_backend to the restore, "pyfftw" without one."""
+    """The finalize node hands fft_backend to the restore, "scipy" without one."""
     image = _model_dataset(0.25).rename({"SKY_MODEL": "SKY_RESIDUAL"})
     image.attrs["data_groups"] = {"residual": {"sky": "SKY_RESIDUAL"}}
     received = {}
@@ -2229,7 +2229,7 @@ def test_finalization_passes_its_fft_backend_to_restoration(monkeypatch, fft_bac
         {"image": image, "residual_converged": True}, params
     )
 
-    assert received["fft_backend"] == (fft_backend or "pyfftw")
+    assert received["fft_backend"] == (fft_backend or "scipy")
 
 
 def _acceleration_image(seed, scale=1.0):

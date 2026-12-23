@@ -141,7 +141,7 @@ def _fringefit_single(
     node_task_data_mapping: dict,
     sub_selection: dict,
     ref_ant: str,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
 ):
     """Fringefits a single something. I should probably know what for something."""
     input_params = {}
@@ -167,7 +167,7 @@ def fringefit_ps(
     ref_ant: str,
     unixtime: float,
     interval: float,
-    fft_backend: str = "pyfftw",
+    fft_backend: str = "scipy",
 ):
     """Fringefits a ProcessingSetXdt for a time slice, handling each spw separately.
 

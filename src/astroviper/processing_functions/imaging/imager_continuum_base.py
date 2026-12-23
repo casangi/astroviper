@@ -72,7 +72,7 @@ class ImagerContinuum(Imager):
         processing_set_data_group_name="corrected",
         single_precision_image=True,
         processing_function_threads=1,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         image_data_variables_keep=None,
         image_data_group_out_name="residual",
         make_primary_beam_taylor=True,
@@ -286,7 +286,7 @@ class ImagerContinuum(Imager):
         instrument_polarization_basis="linear",
         single_precision_image=True,
         processing_function_threads=1,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         image_data_variables_keep=None,
         visibility_memory_mode="recompute",
         observed_visibility_grid_xds=None,
@@ -668,7 +668,7 @@ class ImagerContinuum(Imager):
         processing_function_threads=1,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
-        fft_backend="pyfftw",
+        fft_backend="scipy",
         *,
         input_checked: bool = False,
     ):
@@ -870,7 +870,7 @@ class ImagerContinuum(Imager):
         restoration_output="apparent",
         restoring_beam=None,
         input_checked=False,
-        fft_backend="pyfftw",
+        fft_backend="scipy",
     ):
         """Restore the continuum image of this imager.
 
