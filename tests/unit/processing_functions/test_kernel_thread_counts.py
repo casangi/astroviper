@@ -1,5 +1,6 @@
-"""AGENTS.md section 6 rule 6, checked on the source without building it: a C++
-kernel given a thread count below 1 runs one thread, never
+"""The thread rule of processing_functions/AGENTS.md, checked on the source.
+
+A C++ kernel given a thread count below 1 runs one thread, never
 std::thread::hardware_concurrency(). Only the vendored pocketfft, whose own
 count of 0 means the hardware concurrency, names it, and the alternative
 kernels' ``available_cpus()``, the cap of a count at the process's CPUs where

@@ -12,7 +12,7 @@
 // of the call, and frees it on return. Concurrent calls on distinct buffers
 // are safe.
 //
-// Memory contract (astroviper AGENTS.md section 6): residual, model, PSF and
+// Memory contract (processing_functions/AGENTS.md): residual, model, PSF and
 // mask are caller-owned. The kernel never copies them. Residual and model are
 // updated in place; PSF and mask are read-only. No caller pointer is retained
 // after return.

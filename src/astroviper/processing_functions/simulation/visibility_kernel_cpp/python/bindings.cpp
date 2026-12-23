@@ -20,7 +20,7 @@ namespace {
 /**
  * Validate dtype / contiguity / dimensionality of a Python-owned array and
  * return its buffer (no copy, no implicit conversion).  Follows the AstroVIPER
- * Python<->C++ memory contract (AGENTS.md section 6).
+ * Python<->C++ memory contract (processing_functions/AGENTS.md).
  */
 template <typename T>
 py::buffer_info checked_buffer(const py::array& arr, const char* name, int ndim, bool writable) {

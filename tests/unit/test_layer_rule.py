@@ -7,8 +7,8 @@ one, in the order distributed_applications, node_tasks, processing_functions,
 utils. The other top-level packages, calibration, data and _kernels, are not
 layers: the order does not apply to imports from or into them.
 
-The imagers are the entry to the stage packages of imaging (AGENTS.md, section
-8): node tasks and distributed applications import from them only the listed
+The imagers are the entry to the stage packages of imaging
+(processing_functions/imaging/AGENTS.md): node tasks and distributed applications import from them only the listed
 operations that are no stage of an imager, and the public API exports from
 them only the functions meant for direct calls, which keep their checks.
 """

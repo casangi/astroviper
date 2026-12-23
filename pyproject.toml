@@ -159,7 +159,7 @@ extend-exclude = [
 #   UP       -- pyupgrade: outdated syntax/typing (mirrors the pyupgrade hook)
 select = ["E4", "E7", "E9", "F", "B", "UP", "I"]
 # E741 (ambiguous variable name l/I/O): l and m are the standard radio-astronomy
-# direction-cosine coordinate names (see AGENTS.md section 8) and must keep
+# direction-cosine coordinate names (see AGENTS.md) and must keep
 # those names.
 ignore = ["E741"]
 

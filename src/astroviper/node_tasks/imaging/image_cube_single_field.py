@@ -212,7 +212,7 @@ def whole_processing_set_channel(ps_xdt):
     ``VISIBILITY_RESIDUAL`` and their data groups) stay off the loaded chunk
     and die with the channel. Handing over the loaded chunk itself would
     register them on it, and the next channel's views would carry them into
-    the science function's no-overwrite checks (``AssertionError: Output data
+    the science function's no-overwrite checks (``ValueError: Output data
     variable WEIGHT_IMAGING already exists``).
 
     Parameters
@@ -1573,8 +1573,8 @@ def image_cube_single_field(
     # statistics taken, is written and is freed right away, so the task never
     # holds more than one chunk plus the channel being imaged -- and with
     # one-channel chunks nothing is ever copied. The science function itself
-    # handles full cubes -- looping over a dimension belongs here (AGENTS.md
-    # section 3), never inside a processing function.
+    # handles full cubes -- looping over a dimension belongs here, never
+    # inside a processing function (processing_functions/AGENTS.md).
     from astroviper.processing_functions.image_analysis.plane_statistics import (
         DEFAULT_STATISTICS_VARIABLES,
         calculate_plane_statistics,

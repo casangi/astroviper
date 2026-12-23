@@ -125,7 +125,7 @@ it checks its configuration (`check_config`) unless `input_checked`.
    imaging cycle loop and `max_cycles` counts per channel; the per-channel
    results are assembled into the chunk image and the timing frames and
    imaging dicts are combined. The processing function itself handles full
-   cubes (AGENTS.md §3 full-dimensionality rule).
+   cubes (processing_functions/AGENTS.md).
 4. Write every finished on-disk frequency chunk (`image_chunking["frequency"]`
    channels; by default the whole task) as soon as its channels are imaged, via
    `astroviper.utils.io.image_store.write_result_chunk(...)`
@@ -227,7 +227,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
 - **Imager methods** — `imager_cube_single_field.py`,
   `imager_continuum_single_field.py` (MFS) and
   `imager_continuum_mvc_single_field.py` (MVC): static methods of an
-  interface class, without state (AGENTS.md §8). The base class of each
+  interface class, without state (AGENTS.md). The base class of each
   family declares its methods, with their signatures and return structures:
   `ImagerCube` in `imager_cube_base.py` and `ImagerContinuum` in
   `imager_continuum_base.py`, both derived from `Imager` in
@@ -298,7 +298,7 @@ cube imager (`IMAGERS` in `imager_registry.py`; the class
     for `exact_psf_subtraction`).
   - Primary beam: `primary_beam/make_primary_beam.py`
     (`make_primary_beam_single_field`, evaluated with
-    `simulation/antenna_beams.py::symmetric_beam_response`).
+    `antenna_beams/symmetric_beams.py::symmetric_beam_response`).
   - PSF fit: `image_analysis/point_spread_function_gaussian_fit.py`.
 - **Residual update**:
   - Prediction (model image → vis): `residual_update/make_visibility_model.py`
