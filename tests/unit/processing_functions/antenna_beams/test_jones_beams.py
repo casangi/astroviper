@@ -119,8 +119,12 @@ def test_read_shipped_coefficient_models():
     assert bpc.band.values[0] == "P" and bpc.band.values[-1] == "Q"
     assert [b[0] for b in bpc.attrs["band_definitions"]] == list("PLSCXUKAQ")
     assert bpc.attrs["band_definitions"][0] == ["P", 224e6, 480e6]
+    # The file has powers of arcmin, the dataset powers of radians.
     np.testing.assert_allclose(
-        bpc.BPC.values[0, 0], [1.0, -1.137e-3, 5.19e-7, -1.04e-10, 0.71e-14]
+        bpc.BPC.values[0, 0],
+        np.array([1.0, -1.137e-3, 5.19e-7, -1.04e-10, 0.71e-14])
+        * np.degrees(60.0) ** (2 * np.arange(5)),
+        rtol=1e-14,
     )
     assert np.all(np.diff(bpc.frequency.values) > 0)
     assert "n_sample" not in bpc.attrs
@@ -210,7 +214,7 @@ def test_casa_airy_matches_legacy_scalar_values():
 
 
 def test_polynomial_beam_response():
-    coef = np.array([1.0, -1.137e-3, 5.19e-7, -1.04e-10, 0.71e-14])
+    coef = np.array([1.0, -1.34e4, 7.25e7, -1.72e11, 1.38e14])
     assert polynomial_beam_response(0.0, 0.0, 1e9, coef, 0.015) == 1.0
     r = np.array([1e-3, 2e-3, 4e-3])
     v = polynomial_beam_response(r, 0.0, 1e9, coef, 0.015, 1, n_sample=None)

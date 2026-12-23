@@ -20,8 +20,6 @@ from astroviper.processing_functions.antenna_beams.beam_models import (
     normalize_beam_model,
 )
 
-ARCMIN_TO_RAD = np.pi / (180.0 * 60.0)
-
 
 def polynomial_beam_response(
     l: np.ndarray,  # noqa: E741
@@ -34,7 +32,7 @@ def polynomial_beam_response(
 ) -> np.ndarray:
     """CASA ``PBMath1DPoly`` style 1-D beam: ``(sum_i c_i r^(2 i))^(ipower / 2)``.
 
-    ``r`` is the radius in arcmin scaled to 1 GHz (``|lm| * frequency / 1 GHz``),
+    ``r`` is the radius in radians scaled to 1 GHz (``|lm| * frequency / 1 GHz``),
     quantised like the CASA lookup when ``n_sample`` is given.  The coefficients
     describe the **power** beam, so ``ipower=1`` returns the voltage response.
 
@@ -59,7 +57,7 @@ def polynomial_beam_response(
     if n_sample is not None:
         r_inc = (max_rad_1GHz / (frequency / 1e9)) / (n_sample - 1)
         rho = np.trunc(rho / r_inc) * r_inc
-    r = rho * (frequency / 1e9) / ARCMIN_TO_RAD
+    r = rho * (frequency / 1e9)
     beam = np.zeros(np.broadcast(r, frequency).shape, dtype=np.float64)
     for i, c in enumerate(
         np.moveaxis(np.asarray(coefficients, dtype=np.float64), -1, 0)

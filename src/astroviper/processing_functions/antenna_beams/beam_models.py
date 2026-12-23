@@ -17,7 +17,7 @@ Three kinds of **antenna (voltage) beam models** are understood by the simulator
    simulator (Sekhar et al. 2022 models for the EVLA and MeerKAT ship as CSV).
 3. **Beam polynomial coefficients** — an ``xr.Dataset`` with
    ``BPC[frequency, polarization, coefficient]``: CASA ``PBMath1DPoly``-style
-   1-D power-beam polynomials in ``r`` (arcmin at 1 GHz), e.g. the EVLA models;
+   1-D power-beam polynomials in ``r`` (rad at 1 GHz), e.g. the EVLA models;
    :func:`beam_polynomial_coefficient_index` picks the row CASA uses at a
    frequency.  They are evaluated at the exact radius ``|lm|``, or, with an
    ``n_sample`` attr, at the radius of CASA's lookup table of ``n_sample``
@@ -239,7 +239,8 @@ def read_beam_polynomial_coefficients(
 
     The file lists ``# Band definitions`` (``name start_Hz end_Hz``) followed by
     ``# Coefficients`` blocks ``coeffmap_p[freq_MHz]={c0, c1, ...};`` grouped per band.
-    The power beam is ``sum_i c_i r^(2 i)`` with ``r`` in arcmin scaled to 1 GHz.
+    The power beam is ``sum_i c_i r^(2 i)``. In the file ``r`` is in arcmin scaled to
+    1 GHz; the coefficients that this function returns are for ``r`` in radians.
 
     Parameters
     ----------
@@ -331,7 +332,10 @@ def read_beam_polynomial_coefficients(
                 bands.append(band)
     frequency = np.array(frequency)
     order = np.argsort(frequency, kind="stable")
-    bpc = np.array(coefficients)[order][:, None, :]
+    # From powers of arcmin, the unit of the file, to powers of radians.
+    arcmin_per_radian = 60.0 / DEG_TO_RAD
+    per_radian = arcmin_per_radian ** (2.0 * np.arange(max_coefficients))
+    bpc = (np.array(coefficients)[order] * per_radian)[:, None, :]
     xds = xr.Dataset(
         {"BPC": (("frequency", "polarization", "coefficient"), bpc)},
         coords={

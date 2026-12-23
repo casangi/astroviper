@@ -13,7 +13,6 @@ namespace {
 
 constexpr double kSpeedOfLight = 299792458.0;
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kArcminToRad = kPi / (180.0 * 60.0);
 constexpr double kCasaAiryTwiddle =
     (180.0 * 7.016 * kSpeedOfLight) / ((kPi * kPi) * 1e9 * 1.566 * 24.5);
 constexpr int kCasaAiryNSample = 10000;
@@ -144,7 +143,7 @@ inline void sample_jones(const BeamModel& bm, double l, double m, double freq,
             const double r_inc = (bm.max_rad_1GHz / (freq / 1e9)) / (bm.poly_n_sample - 1);
             rho_table = std::trunc(rho / r_inc) * r_inc;
         }
-        const double r = rho_table * (freq / 1e9) / kArcminToRad;
+        const double r = rho_table * (freq / 1e9);
         double beam = 0.0;
         for (std::int64_t i = 0; i < bm.n_poly_coefficient; ++i) beam += astroviper::scalar_load(coef, i) * std::pow(r, 2.0 * i);
         beam = beam < 0.0 ? 0.0 : std::sqrt(beam);
