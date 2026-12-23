@@ -224,6 +224,37 @@ def scale_gaussian(sigma_1, sigma_2, theta, scale_x, scale_y):
     )
 
 
+def gaussian_2d(x, y, amplitude, x0, y0, sigma_1, sigma_2, theta):
+    """Return the values of an elliptical Gaussian.
+
+    Parameters
+    ----------
+    x, y : np.ndarray
+        Coordinates, in shapes that broadcast against each other. For an image, use the
+        axis of the columns as a row and the axis of the rows as a column.
+    amplitude : float
+        Value at the center.
+    x0, y0 : float
+        Center.
+    sigma_1, sigma_2 : float
+        Sigma along the first and the second principal axis.
+    theta : float
+        Angle of the first principal axis in radians, measured from +x toward +y.
+
+    Returns
+    -------
+    np.ndarray
+        The values, in the broadcast shape.
+    """
+    c, s = np.cos(theta), np.sin(theta)
+    x = x - x0
+    y = y - y0
+    xx = c**2 / (2 * sigma_1**2) + s**2 / (2 * sigma_2**2)
+    xy = s * c * (1.0 / (2 * sigma_1**2) - 1.0 / (2 * sigma_2**2))
+    yy = s**2 / (2 * sigma_1**2) + c**2 / (2 * sigma_2**2)
+    return amplitude * np.exp(-(xx * x**2 + 2 * xy * x * y + yy * y**2))
+
+
 # ---------------------------------------------------------------------------
 # Gaussian deconvolution
 #

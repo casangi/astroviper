@@ -17,6 +17,9 @@ import xarray as xr
 from scipy.linalg import qr
 from scipy.optimize import least_squares
 
+from astroviper.processing_functions.image_analysis.find_gaussians import (
+    find_gaussians,
+)
 from astroviper.processing_functions.image_analysis.gaussian_math import (
     SIG2FWHM as _SIG2FWHM,
 )
@@ -24,6 +27,7 @@ from astroviper.processing_functions.image_analysis.gaussian_math import (
     fwhm_from_sigma as _fwhm_from_sigma,
 )
 from astroviper.processing_functions.image_analysis.gaussian_math import (
+    gaussian_2d,
     scale_gaussian,
 )
 from astroviper.processing_functions.image_analysis.gaussian_math import (
@@ -41,58 +45,6 @@ ArrayOrDA = np.ndarray | da.Array | xr.DataArray
 MaskSpec = np.ndarray | da.Array | xr.DataArray | str | Path
 InitialGuesses = np.ndarray | Sequence[dict[str, Number]] | dict[str, Any] | None
 Bounds = dict[str, tuple[float, float] | Sequence[tuple[float, float]]] | None
-
-# ----------------------- Core Gaussian pieces -----------------------
-
-
-def _gauss2d_component(
-    X: np.ndarray,
-    Y: np.ndarray,
-    amp: float,
-    x0: float,
-    y0: float,
-    sx: float,
-    sy: float,
-    th: float,
-) -> np.ndarray:
-    """
-    Evaluate one rotated elliptical Gaussian component.
-
-    Parameters
-    ----------
-    X, Y : np.ndarray
-        Coordinates of the pixels, in shapes that broadcast against each other.
-    amp : float
-        Peak amplitude of the Gaussian component above the shared offset.
-    x0 : float
-        Component center along the x axis, in the same coordinate system as ``X``.
-    y0 : float
-        Component center along the y axis, in the same coordinate system as ``Y``.
-    sx : float
-        Gaussian sigma along the intrinsic x-like principal axis. Must be positive.
-    sy : float
-        Gaussian sigma along the intrinsic y-like principal axis. Must be positive.
-    th : float
-        Rotation angle in radians, interpreted in the internal math convention
-        from +x toward +y.
-
-    Returns
-    -------
-    np.ndarray
-        Value of the component at each pixel, in the broadcast shape.
-
-    Notes
-    -----
-    The function does not add a constant background term. For a plane, x is the
-    horizontal axis (the columns) and y the vertical axis (the rows).
-    """
-    ct, st = np.cos(th), np.sin(th)
-    x = X - x0
-    y = Y - y0
-    a = (ct**2) / (2 * sx**2) + (st**2) / (2 * sy**2)
-    b = st * ct * (1.0 / (2 * sx**2) - 1.0 / (2 * sy**2))
-    c = (st**2) / (2 * sx**2) + (ct**2) / (2 * sy**2)
-    return amp * np.exp(-(a * x**2 + 2 * b * x * y + c * y**2))
 
 
 # ----------------------- Parameter packing helpers -----------------------
@@ -183,7 +135,7 @@ def _multi_gaussian2d_sum(
     offset, amps, x0, y0, sx, sy, th = _unpack_params(params, n)
     model = np.full(np.broadcast_shapes(X.shape, Y.shape), offset)
     for i in range(n):
-        model += _gauss2d_component(X, Y, amps[i], x0[i], y0[i], sx[i], sy[i], th[i])
+        model += gaussian_2d(X, Y, amps[i], x0[i], y0[i], sx[i], sy[i], th[i])
     return model
 
 
@@ -220,7 +172,7 @@ def _linear_equations(
         # Distances from the center along the principal axes, in units of sigma.
         u = (ct * dx + st * dy) / sx
         v = (ct * dy - st * dx) / sy
-        shape = _gauss2d_component(x, y, 1.0, x0, y0, sx, sy, th)
+        shape = gaussian_2d(x, y, 1.0, x0, y0, sx, sy, th)
         source = amp * shape
         equations[6 * i + 1 : 6 * i + 7] = (
             shape,
@@ -235,47 +187,6 @@ def _linear_equations(
 
 
 # ----------------------- Seeding and bounds -----------------------
-
-
-def _greedy_peak_seeds(
-    z: np.ndarray, n: int, excl_radius: int = 5
-) -> list[tuple[int, int, float]]:
-    """
-    Select approximate seed peaks by greedily taking the brightest remaining pixel.
-
-    Parameters
-    ----------
-    z : np.ndarray
-        Two-dimensional image plane used for seed detection.
-    n : int
-        Number of peaks to return.
-    excl_radius : int, default 5
-        Pixel exclusion radius applied around each selected peak before choosing the
-        next one.
-
-    Returns
-    -------
-    list[tuple[int, int, float]]
-        List of ``(y_index, x_index, value)`` tuples, ordered by greedy selection.
-
-    Notes
-    -----
-    The input plane uses NumPy storage order ``[y, x]``. Returned tuples preserve
-    that index order because they refer to pixel indices, not model parameters.
-    """
-    z_copy = np.array(z, dtype=float)
-    seeds: list[tuple[int, int, float]] = []
-    ny, nx = z.shape
-    for _ in range(n):
-        j, i = np.unravel_index(np.nanargmax(z_copy), z_copy.shape)
-        val = float(z_copy[j, i])
-        seeds.append((j, i, val))
-        y0a = max(0, j - excl_radius)
-        y1a = min(ny, j + excl_radius + 1)
-        x0a = max(0, i - excl_radius)
-        x1a = min(nx, i + excl_radius + 1)
-        z_copy[y0a:y1a, x0a:x1a] = -np.inf
-    return seeds
 
 
 def _mean_step(axis: np.ndarray) -> float:
@@ -475,75 +386,44 @@ def _seed_components(
     z: np.ndarray,
     n: int,
     background: float,
-    x1d: np.ndarray | None,
-    y1d: np.ndarray | None,
+    x1d: np.ndarray,
+    y1d: np.ndarray,
 ) -> np.ndarray:
     """
-    Make a component table from the brightest pixels of a plane.
+    Make a component table from the brightest sources of a plane.
 
     Parameters
     ----------
     z : np.ndarray
-        Two-dimensional image plane. Pixels that are not used are NaN.
+        Two-dimensional image plane. Pixels that are not used are NaN. Changed in place:
+        the background and the sources are subtracted.
     n : int
         Number of Gaussian components to seed.
     background : float
-        Level below the peaks.
-    x1d, y1d : np.ndarray | None
-        Axis coordinates. Without them, or with plain pixel indices, the centers and
-        widths are in pixels.
+        Level below the sources.
+    x1d, y1d : np.ndarray
+        Axis coordinates of the plane.
 
     Returns
     -------
     np.ndarray
-        Table with one row ``[amp, x0, y0, sx, sy, th]`` for each component.
+        Table with one row ``[amp, x0, y0, sx, sy, th]`` for each component, in the
+        units of the axes and the brightest component first.
     """
-    ny, nx = z.shape
-    if x1d is None or y1d is None or _is_pixel_index_axes(x1d, y1d):
-        x1d, y1d = np.arange(nx), np.arange(ny)
-        sigma_x = sigma_y = max(nx, ny) / 10.0
-    else:
-        sigma_x, sigma_y = (
-            (np.nanmax(axis) - np.nanmin(axis)) / 10.0 for axis in (x1d, y1d)
-        )
-    seeds = _greedy_peak_seeds(z, n=n, excl_radius=max(3, max(ny, nx) // 50))
-    return np.array(
+    z -= background
+    amp, column, row, sigma_major, sigma_minor, theta = find_gaussians(z, n).T
+    # A descending axis has a negative step, which changes the sign of the angle.
+    x_step, y_step = (
+        np.copysign(_mean_step(axis), axis[-1] - axis[0]) for axis in (x1d, y1d)
+    )
+    return np.column_stack(
         [
-            [max(value - background, 1e-3), x1d[i], y1d[j], sigma_x, sigma_y, 0.0]
-            for j, i, value in seeds
-        ],
-        dtype=float,
+            amp,
+            np.interp(column, np.arange(x1d.size), x1d),
+            np.interp(row, np.arange(y1d.size), y1d),
+            *scale_gaussian(sigma_major, sigma_minor, theta, x_step, y_step),
+        ]
     )
-
-
-def _is_pixel_index_axes(x1d, y1d):
-    """
-    Detect whether supplied axis arrays are plain zero-based pixel indices.
-
-    Parameters
-    ----------
-    x1d : array-like
-        Candidate x-axis coordinate array.
-    y1d : array-like
-        Candidate y-axis coordinate array.
-
-    Returns
-    -------
-    bool
-        ``True`` when both axes are numerically equal to ``np.arange(N)`` for their
-        respective lengths.
-
-    Notes
-    -----
-    This check is used to distinguish true world-coordinate fits from pixel-grid
-    fits even when explicit coordinate arrays were supplied.
-    """
-    _x = np.asarray(x1d, dtype=float)
-    _y = np.asarray(y1d, dtype=float)
-    is_pixel_index_axes = np.allclose(_x, np.arange(_x.size)) and np.allclose(
-        _y, np.arange(_y.size)
-    )
-    return is_pixel_index_axes
 
 
 def _normalize_initial_guesses(
@@ -561,17 +441,15 @@ def _normalize_initial_guesses(
     ----------
     z2d : np.ndarray
         Two-dimensional image plane for auto-seeding and background estimation. Pixels
-        that the fit does not use are NaN.
+        that the fit does not use are NaN. Changed in place by auto-seeding.
     n : int
         Number of Gaussian components to seed.
     init : np.ndarray | Sequence[dict] | dict | None
         Initial guesses in a form that :func:`_parse_initial_guesses` accepts, with
         the widths as sigma and math angles. ``None`` selects auto-seeding with
         :func:`_seed_components`.
-    x1d : np.ndarray | None, optional
-        One-dimensional x-axis coordinates for world-coordinate auto-seeding.
-    y1d : np.ndarray | None, optional
-        One-dimensional y-axis coordinates for world-coordinate auto-seeding.
+    x1d, y1d : np.ndarray | None, optional
+        Axis coordinates of the plane. Only auto-seeding uses them.
 
     Returns
     -------
@@ -2648,7 +2526,9 @@ def fit_multi_gaussian2d(
         • for ``n_components == 1``, a flat length-6 numeric sequence is accepted and treated as one component.
         • list of N dicts: keys {"amp"/"amplitude","x0","y0","fwhm_major"|"sigma_x"|"sx","fwhm_minor"|"sigma_y"|"sy","theta"}.
         • dict: {"offset": float (optional), "components": (N,6) array OR list[dict] as above}.
-      If omitted, peaks are auto-seeded and offset defaults to the median of threshold-masked data.
+      If omitted, the function finds the ``n_components`` sources with the highest ratio of signal
+      to noise and measures their positions and shapes, the brightest first. The offset is the
+      median of the pixels that the fit uses.
       The centers and widths are in the units of the axes of the fit (see `coord_type`).
       Note: θ in `initial_guesses` is interpreted per `angle`.
       FWHM are converted to σ internally for the optimizer. Set ``initial_is_fwhm=False`` only if

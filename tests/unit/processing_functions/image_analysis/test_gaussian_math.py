@@ -11,6 +11,7 @@ from astroviper.processing_functions.image_analysis.gaussian_math import (
     covariance_from_gaussian,
     deconvolve_gaussian,
     deconvolve_gaussian_with_errors,
+    gaussian_2d,
     scale_gaussian,
 )
 
@@ -356,3 +357,15 @@ class TestDeconvolveGaussianWithErrors:
         assert not result[6]  # is_unresolved
         assert result[7]  # is_marginally_resolved
         assert np.isnan(result[3])  # errors NaN when marginal
+
+
+def test_gaussian_2d_agrees_with_its_covariance():
+    """The exponent is the quadratic form of the inverse covariance matrix."""
+    x, y = np.arange(12.0), np.arange(9.0)[:, None]
+    values = gaussian_2d(x, y, 2.5, 5.2, 3.7, 3.0, 1.4, 0.7)
+    cxx, cxy, cyy = covariance_from_gaussian(3.0, 1.4, 0.7)
+    inverse = np.linalg.inv([[cxx, cxy], [cxy, cyy]])
+    offset = np.stack(np.broadcast_arrays(x - 5.2, y - 3.7))
+    form = np.einsum("i...,ij,j...->...", offset, inverse, offset)
+    assert values.shape == (9, 12)
+    np.testing.assert_allclose(values, 2.5 * np.exp(-0.5 * form), rtol=1e-12)

@@ -1541,7 +1541,7 @@ class TestMajorAxisAngle:
         """The second moments of a component give its angle from +x toward +y."""
         x, y = np.meshgrid(np.arange(-40.0, 41.0), np.arange(-35.0, 36.0))
         for theta in (-1.2, 0.5):
-            model = mg._gauss2d_component(x, y, 2.0, 0.0, 0.0, 6.0, 3.0, theta)
+            model = mg.gaussian_2d(x, y, 2.0, 0.0, 0.0, 6.0, 3.0, theta)
             xx, xy, yy = ((model * a * b).sum() for a, b in ((x, x), (x, y), (y, y)))
             assert 0.5 * np.arctan2(2 * xy, xx - yy) == pytest.approx(theta, abs=1e-6)
 
@@ -3305,7 +3305,7 @@ class TestAutoSeedingPixelElsePublicAPI:
         """
         Public API call drives the pixel-seeding 'else' path.
         We force the underlying plane fitter to treat axes as pixel-index grids,
-        then assert seeds: centers at pixel indices and widths == max(nx, ny)/10.
+        then assert seeds: the center and the width of the source in pixels.
         """
         ny, nx = 12, 15
         yi, xi = 4, 11
@@ -3385,12 +3385,11 @@ class TestAutoSeedingPixelElsePublicAPI:
         p0 = captured["p0"]
         assert p0.shape == (7,)
 
-        # Centers are pixel indices; widths use max(nx, ny)/10
+        # Centers are pixel indices. The source is one pixel wide.
         assert np.isclose(p0[2], float(xi))
         assert np.isclose(p0[3], float(yi))
-        expected_w = max(nx, ny) / 10.0
-        assert np.isclose(p0[4], expected_w)
-        assert np.isclose(p0[5], expected_w)
+        assert 0.3 < p0[4] < 1.0
+        assert 0.3 < p0[5] < 1.0
 
         # Sanity on the rest
         assert p0[1] > 0.0  # amp
@@ -4054,8 +4053,12 @@ class TestMemory:
         noise = np.random.default_rng(2).normal(0.0, 0.01, self.SHAPE)
         return xr.DataArray(image + noise, dims=("frequency", "x", "y"))
 
-    def _memory(self, planes: xr.DataArray, n: int) -> tuple[float, float]:
+    def _memory(
+        self, planes: xr.DataArray, n: int, automatic: bool = False
+    ) -> tuple[float, float]:
         guesses = self.SOURCES[:n] + [0.1, 2.0, -2.0, 5.0, 3.0, 0.1]
+        if automatic:
+            guesses = None
         used = traced_memory(
             lambda: fit_multi_gaussian2d(
                 planes, n, initial_guesses=guesses, angle="math"
@@ -4063,14 +4066,17 @@ class TestMemory:
         )
         return tuple(memory / planes[0].nbytes for memory in used)
 
+    @pytest.mark.parametrize("automatic", [False, True])
     @pytest.mark.parametrize("n_components", [1, 3])
-    def test_peak_of_one_plane(self, cube: xr.DataArray, n_components: int) -> None:
+    def test_peak_of_one_plane(
+        self, cube: xr.DataArray, n_components: int, automatic: bool
+    ) -> None:
         """The peak is 4.5 planes, in the images of the model and of the residual.
 
         The solver works on blocks of pixels, so its memory does not depend on the
         size of the plane.
         """
-        peak, held = self._memory(cube[:1], n_components)
+        peak, held = self._memory(cube[:1], n_components, automatic)
         assert peak < 5.0
         assert held < 0.5
 
@@ -4083,6 +4089,96 @@ class TestMemory:
         peak, held = self._memory(cube, 1)
         assert peak < 5.0 + 2.125 * (len(cube) - 1)
         assert held < 0.5
+
+
+class TestAutomaticStartValues:
+    """Fits without ``initial_guesses`` find the same sources as fits with them."""
+
+    X, Y = np.arange(150.0), np.arange(130.0)
+
+    def _image(self, n: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return an image and its sources: wide ones that partly overlap, and noise."""
+        rng = np.random.default_rng(seed)
+        sources = np.column_stack(
+            [
+                rng.uniform(0.6, 1.5, n),
+                150 * (0.25 + 0.25 * np.arange(n)) + rng.uniform(-5, 5, n),
+                130 * rng.uniform(0.3, 0.7, n),
+                rng.uniform(5.0, 9.0, n),
+                rng.uniform(2.5, 4.5, n),
+                rng.uniform(-1.4, 1.4, n),
+            ]
+        )
+        image = rng.normal(0.02, 0.01, (150, 130))
+        for source in sources:
+            image += mg.gaussian_2d(self.X[:, None], self.Y, *source)
+        return image, sources
+
+    @staticmethod
+    def _assert_all_found(result: xr.Dataset, sources: np.ndarray) -> None:
+        x, y = (result[name].values for name in ("x0_pixel", "y0_pixel"))
+        for source in sources:
+            assert np.hypot(x - source[1], y - source[2]).min() < 0.3
+
+    @pytest.mark.parametrize("n", [2, 3])
+    def test_all_sources_are_found(self, n: int) -> None:
+        for seed in range(20):
+            image, sources = self._image(n, seed)
+            result = fit_multi_gaussian2d(xr.DataArray(image, dims=("x", "y")), n)
+            self._assert_all_found(result, sources)
+
+    def test_axes_in_radians(self) -> None:
+        """A descending axis and pixels that are not square."""
+        for seed in range(5):
+            image, sources = self._image(3, seed)
+            coords = {"x": -2e-6 * (self.X - 70.0), "y": 5e-6 * (self.Y - 60.0)}
+            result = fit_multi_gaussian2d(
+                xr.DataArray(image, dims=("x", "y"), coords=coords),
+                3,
+                coord_type="world",
+            )
+            self._assert_all_found(result, sources)
+
+    @pytest.mark.parametrize("x_step, y_step", [(-0.5, 0.5), (0.5, -2.0), (-3.0, -1.0)])
+    def test_start_values_in_units_of_the_axes(
+        self, x_step: float, y_step: float
+    ) -> None:
+        """The start values are close to the source, also its angle."""
+        x, y = x_step * (self.X - 70.0), y_step * (self.Y - 60.0)
+        source = (2.0, x[80], y[50], 8.0 * abs(x_step), 3.0 * abs(x_step), 0.5)
+        plane = 0.3 + mg.gaussian_2d(x, y[:, None], *source)
+        (start,) = mg._seed_components(plane, 1, 0.3, x, y)
+        np.testing.assert_allclose(start, source, rtol=0.05, atol=0.05)
+
+    def test_threshold(self) -> None:
+        """Only the tops of the sources are used."""
+        for seed in range(10):
+            image, sources = self._image(3, seed)
+            result = fit_multi_gaussian2d(
+                xr.DataArray(image, dims=("x", "y")), 3, min_threshold=0.15
+            )
+            self._assert_all_found(result, sources)
+
+    def test_faint_source_beside_a_bright_one(self) -> None:
+        """The subtracted bright source leaves less than the faint one."""
+        sources = np.array(
+            [
+                [10.0, 123.0, 55.6, 2.67, 2.53, 0.26],
+                [1.0, 24.6, 52.6, 5.2, 2.7, -0.78],
+                [0.2, 119.4, 29.0, 2.3, 1.1, 0.6],
+            ]
+        )
+        image = np.random.default_rng(5).normal(0.0, 0.01, (150, 130))
+        for source in sources:
+            image += mg.gaussian_2d(self.X[:, None], self.Y, *source)
+        result = fit_multi_gaussian2d(xr.DataArray(image, dims=("x", "y")), 3)
+        self._assert_all_found(result, sources)
+
+    def test_the_input_does_not_change(self) -> None:
+        image, _ = self._image(2, 0)
+        before = image.copy()
+        fit_multi_gaussian2d(xr.DataArray(image, dims=("x", "y")), 2)
+        np.testing.assert_array_equal(image, before)
 
 
 class TestLeastSquaresInBlocks:
@@ -4157,7 +4253,7 @@ class TestLeastSquaresInBlocks:
 @pytest.mark.parametrize("value", [np.nan, np.inf])
 def test_invalid_pixels_must_be_masked(value: float) -> None:
     x, y = np.arange(40.0), np.arange(42.0)
-    image = mg._gauss2d_component(x[:, None], y, 1.0, 20.0, 21.0, 5.0, 3.0, 0.4)
+    image = mg.gaussian_2d(x[:, None], y, 1.0, 20.0, 21.0, 5.0, 3.0, 0.4)
     image[3, 4] = value
     plane = xr.DataArray(image, dims=("x", "y"))
     with pytest.raises(ValueError, match="NaN or infinite pixels"):
@@ -4170,7 +4266,7 @@ def test_invalid_pixels_must_be_masked(value: float) -> None:
 def test_the_unit_of_the_data_does_not_change_the_fit(scale: float) -> None:
     """An image in Jy/beam with a peak of 1 nJy/beam gives the shape of the source."""
     x, y = np.meshgrid(np.arange(96.0), np.arange(90.0), indexing="ij")
-    image = mg._gauss2d_component(x, y, 1.0, 48.0, 36.0, 8.0, 4.0, 0.4)
+    image = mg.gaussian_2d(x, y, 1.0, 48.0, 36.0, 8.0, 4.0, 0.4)
     image += np.random.default_rng(1).normal(0.0, 0.01, image.shape)
     guesses = np.array([[0.8, 50.0, 34.0, 15.0, 9.0, 0.1]])
 

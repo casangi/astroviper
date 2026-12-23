@@ -21,7 +21,7 @@ Use these. Do not write a second version.
 | `fft.py` | All FFTs in Python: transforms, shifts, frequencies, `next_fast_len` |
 | `antenna_beams/` | Beam models, voltage and power beams, Jones and Mueller matrices, aperture fits |
 | `coordinates/` | Projections, rotations, axis lookups, frame conversions, parallactic angles |
-| `image_analysis/gaussian_math.py` | Conversions of Gaussian parameters |
+| `image_analysis/gaussian_math.py` | Values of a Gaussian, conversions of its parameters |
 | `include/` | C++ headers that all kernels use |
 
 - **FFT.** `fft_backend` is `"numpy"`, `"scipy"` or `"pyfftw"`. The
