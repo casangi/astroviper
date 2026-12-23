@@ -21,6 +21,7 @@ from astroviper.distributed_applications.model import (  # noqa: E402
     make_gauss2d,
     make_pt_sources,
 )
+from tests.utils.traced_memory import traced_memory  # noqa: E402
 
 
 def _base_grid(
@@ -877,3 +878,24 @@ class TestMakePtSourcesEarlyExit(unittest.TestCase):
             np.array_equal(out.values, base.values),
             "early-exit: result must equal the unmodified base when all sources are OOR",
         )
+
+
+class TestMemory(unittest.TestCase):
+    """Memory of a model, in planes of the grid."""
+
+    def test_no_model_makes_more_planes_than_it_needs(self):
+        """The rotated coordinates and their squares are four planes, the result is one."""
+        x, y = np.arange(500.0), np.arange(520.0)
+        grid = xr.DataArray(
+            np.zeros((x.size, y.size)), coords={"x": x, "y": y}, dims=("x", "y")
+        )
+        ellipse = dict(a=40.0, b=20.0, theta=0.4, x0=200.0, y0=300.0)
+        for name, budget, model in (
+            ("disk", 5.5, lambda: cm.make_disk(grid, height=1.0, **ellipse)),
+            ("Gaussian", 5.5, lambda: cm.make_gauss2d(grid, peak=1.0, **ellipse)),
+            ("points", 2.5, lambda: cm.make_pt_sources(grid, x[:50], x[:50], y[:50])),
+        ):
+            with self.subTest(name):
+                peak, held = traced_memory(model)
+                self.assertLess(peak / grid.nbytes, budget)
+                self.assertLess(held / grid.nbytes, 0.25)

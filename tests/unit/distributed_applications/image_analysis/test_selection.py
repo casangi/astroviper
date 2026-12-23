@@ -32,6 +32,7 @@ from astroviper.distributed_applications.image_analysis.selection import (
     combine_with_creation,
     select_mask,
 )
+from tests.utils.traced_memory import traced_memory
 
 # ------------------------- fixtures / helpers -------------------------
 
@@ -2632,3 +2633,23 @@ class TestCRTFPA:
         m_tm = select_mask(da_img, select=tm_txt)
         assert isinstance(m_pa, xr.DataArray) and isinstance(m_tm, xr.DataArray)
         np.testing.assert_array_equal(m_pa.values, m_tm.values)
+
+
+@pytest.mark.parametrize(
+    "select",
+    [
+        "circle[[90pix,95pix],20pix]",
+        "rotbox[[90pix,95pix],[20pix,30pix],pa=30deg]",
+        "ellipse[[90pix,95pix],[20pix,10pix],pa=30deg]",
+    ],
+)
+def test_memory_of_a_region(select):
+    """A region makes masks and one-dimensional coordinates, no plane of coordinates.
+
+    The parser of the region text keeps up to 2 MB of small objects until the next
+    garbage collection, for each size of the image. A mask of this image is 2 MB.
+    """
+    image = xr.DataArray(np.zeros((1400, 1420)), dims=("x", "y"))
+    peak, held = traced_memory(lambda: select_mask(image, select=select))
+    assert peak < 0.5 * image.nbytes
+    assert held < 3e6
