@@ -789,13 +789,11 @@ def prepare_model_uv_continuum_single_field(
     model_visibility_name = output_model_group.get(GRIDDERS[gridder].degrid_role)
 
     if model_visibility_name is None:
-        raise RuntimeError(
-            "fft_norm_continuum_img_xds did not register a model visibility variable."
-        )
+        raise RuntimeError("image_to_uv did not register a model visibility variable.")
 
     if model_visibility_name not in model_uv_xds:
         raise RuntimeError(
-            "fft_norm_continuum_img_xds registered model visibility "
+            "image_to_uv registered model visibility "
             f"{model_visibility_name!r}, but that variable is absent."
         )
 

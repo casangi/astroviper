@@ -116,18 +116,17 @@ def _sky_image(axis):
 
 def _forward(image, axis, dtype, **kwargs):
     from astroviper.processing_functions.imaging.normalization.normalize_image import (
-        fft_norm_continuum_img_xds,
         fft_norm_img_xds,
     )
 
-    transform = fft_norm_img_xds if axis == "frequency" else fft_norm_continuum_img_xds
-    transform(
+    fft_norm_img_xds(
         image,
         {"fft_padding": 1.25},
         image_data_group_out_name="uv_model",
         image_data_group_out_modified={"visibility": "OUTPUT"},
         complex_dtype=dtype,
         gcf_xds=CASA_KERNEL,
+        plane_dim=axis,
         **kwargs,
     )
 
@@ -189,7 +188,8 @@ def test_forward_frequency_and_taylor_match_independent_fft(dtype, backend):
     ],
 )
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_forward_combines_stokes_planes_into_correlations(stokes, basis, dtype):
+@pytest.mark.parametrize("axis", ["frequency", "taylor_term"])
+def test_forward_combines_stokes_planes_into_correlations(stokes, basis, dtype, axis):
     """With ``new_polarization_basis`` the grid is that of the image turned to
     the basis by transform_polarization_basis, bit for bit, and the Stokes
     image is left as it is (here in the reverse of the transform's order)."""
@@ -200,19 +200,19 @@ def test_forward_combines_stokes_planes_into_correlations(stokes, basis, dtype):
     real_dtype = np.float32 if dtype == np.complex64 else np.float64
     sky = np.random.default_rng(7).standard_normal((2, 2, len(stokes), 8, 8))
     image = xr.Dataset(
-        {"MODEL": (("time", "frequency", "polarization", "l", "m"), sky)},
-        coords={"time": [0, 1], "frequency": [10, 20], "polarization": stokes[::-1]},
+        {"MODEL": (("time", axis, "polarization", "l", "m"), sky)},
+        coords={"time": [0, 1], axis: [10, 20], "polarization": stokes[::-1]},
         attrs={"type": "image_dataset", "data_groups": {"model": {"sky": "MODEL"}}},
     ).astype(real_dtype)
     original = image.MODEL.copy(deep=True)
     turned = image.copy(deep=True)
     transform_polarization_basis(turned, basis)
-    _forward(turned, "frequency", dtype, fft_backend="scipy")
+    _forward(turned, axis, dtype, fft_backend="scipy")
     expected = turned.OUTPUT
 
     _forward(
         image,
-        "frequency",
+        axis,
         dtype,
         fft_backend="scipy",
         image_data_variables_keep=["sky"],
@@ -323,9 +323,7 @@ def test_forward_uses_output_as_workspace_and_drops_unkept_sky(axis, monkeypatch
     assert image.attrs["data_groups"]["uv_model"]["visibility"] == "OUTPUT"
 
 
-@pytest.mark.parametrize(
-    "function", ["ifft_norm_img_xds", "fft_norm_img_xds", "fft_norm_continuum_img_xds"]
-)
+@pytest.mark.parametrize("function", ["ifft_norm_img_xds", "fft_norm_img_xds"])
 @pytest.mark.parametrize("given", ["omitted", "None"])
 def test_gridding_kernel_is_required(function, given):
     """No transform falls back to a default kernel (CASA's): without gcf_xds
@@ -344,8 +342,7 @@ def test_gridding_kernel_is_required(function, given):
             "image_data_group_out_modified": {"sky": "RESULT"},
         }
     else:
-        axis = "frequency" if function == "fft_norm_img_xds" else "taylor_term"
-        image = _sky_image(axis)
+        image = _sky_image("frequency")
         image_params = {"fft_padding": 1.25}
         kwargs = {
             "image_data_group_out_name": "uv_model",

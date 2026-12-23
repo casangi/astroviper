@@ -151,11 +151,6 @@ CHAIN = {
     (f"{IM}/model_update/deconvolve.py", "asp_clean"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "ifft_norm_img_xds"): KEYWORD,
     (f"{IM}/normalization/normalize_image.py", "fft_norm_img_xds"): KEYWORD,
-    (
-        f"{IM}/normalization/normalize_image.py",
-        "fft_norm_continuum_img_xds",
-    ): KEYWORD,
-    (f"{IM}/normalization/normalize_image.py", "_fft_norm_image_planes"): KEYWORD,
     (f"{IM}/feather.py", "feather_core"): KEYWORD,
     (
         f"{IM}/model_update/model_update.py",

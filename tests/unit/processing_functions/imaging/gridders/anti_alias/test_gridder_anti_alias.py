@@ -4,7 +4,7 @@ The code paths of main that the methods replace are the C++ calls of
 ``add_visibility_grid_single_field`` and ``add_uv_sampling_grid_single_field``
 (written out in ``_main_kernel_call``), their allocation of the uv grid, and
 the functions the thin methods call: ``degrid_visibility_grid_single_field``,
-``ifft_norm_img_xds``, ``fft_norm_img_xds`` and ``fft_norm_continuum_img_xds``.
+``ifft_norm_img_xds`` and ``fft_norm_img_xds``.
 Every comparison is bit for bit, with one thread.
 """
 
@@ -32,7 +32,6 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     resolve_gridding_kernel_params,
 )
 from astroviper.processing_functions.imaging.normalization.normalize_image import (
-    fft_norm_continuum_img_xds,
     fft_norm_img_xds,
     ifft_norm_img_xds,
 )
@@ -495,23 +494,19 @@ def test_uv_to_image_is_ifft_norm_img_xds(kernel_name, n_pol, complex_dtype):
 
 
 IMAGE_TO_UV_CASES = {
-    "frequency planes": ("frequency", CORRELATIONS[2], None, fft_norm_img_xds),
-    "four correlations": ("frequency", CORRELATIONS[4], None, fft_norm_img_xds),
-    "stokes planes combined": ("frequency", ["I", "Q"], "linear", fft_norm_img_xds),
-    "taylor planes": (
-        "taylor_term",
-        CORRELATIONS[2],
-        None,
-        fft_norm_continuum_img_xds,
-    ),
+    "frequency planes": ("frequency", CORRELATIONS[2], None),
+    "four correlations": ("frequency", CORRELATIONS[4], None),
+    "stokes planes combined": ("frequency", ["I", "Q"], "linear"),
+    "taylor planes": ("taylor_term", CORRELATIONS[2], None),
+    "stokes taylor planes combined": ("taylor_term", ["I", "Q"], "linear"),
 }
 
 
 @pytest.mark.parametrize("case", IMAGE_TO_UV_CASES)
 @pytest.mark.parametrize("kernel_name", KERNELS)
 @pytest.mark.parametrize("complex_dtype", [np.complex64, np.complex128])
-def test_image_to_uv_is_the_forward_transform_of_main(case, kernel_name, complex_dtype):
-    plane_dim, polarizations, new_polarization_basis, function = IMAGE_TO_UV_CASES[case]
+def test_image_to_uv_is_the_forward_transform(case, kernel_name, complex_dtype):
+    plane_dim, polarizations, new_polarization_basis = IMAGE_TO_UV_CASES[case]
     gcf_xds = make_gridding_kernel(KERNELS[kernel_name], FFT_PADDING)
     image = _model_image(polarizations, plane_dim, complex_dtype)
     expected = copy.deepcopy(image)
@@ -529,37 +524,26 @@ def test_image_to_uv_is_the_forward_transform_of_main(case, kernel_name, complex
         "fft_backend": "scipy",
         "data_variables_to_process": None,
         "complex_dtype": complex_dtype,
+        "gcf_xds": gcf_xds,
+        "plane_dim": plane_dim,
+        "new_polarization_basis": new_polarization_basis,
     }
-    returned = GridderAntiAlias.image_to_uv(
-        image,
-        gcf_xds=gcf_xds,
-        plane_dim=plane_dim,
-        new_polarization_basis=new_polarization_basis,
-        **arguments,
-    )
-    if function is fft_norm_img_xds:
-        arguments["new_polarization_basis"] = new_polarization_basis
-    function(expected, gcf_xds=gcf_xds, **arguments)
+    returned = GridderAntiAlias.image_to_uv(image, **arguments)
+    fft_norm_img_xds(expected, **arguments)
     assert returned is None
     assert "VISIBILITY_MODEL_UV" in image
     _assert_same_dataset(image, expected)
 
 
-@pytest.mark.parametrize(
-    "plane_dim, new_polarization_basis",
-    [("channel", None), ("taylor_term", "linear")],
-)
-def test_image_to_uv_refuses_another_plane_dimension_and_combined_taylor_planes(
-    plane_dim, new_polarization_basis
-):
+def test_image_to_uv_refuses_another_plane_dimension():
     image = _model_image(CORRELATIONS[2], "taylor_term", np.complex128)
     original = copy.deepcopy(image)
-    with pytest.raises(ValueError, match="plane_dim must be 'frequency', or"):
+    with pytest.raises(ValueError, match="plane_dim must be"):
         GridderAntiAlias.image_to_uv(
             image,
             {"image_size": [N_PIXELS, N_PIXELS], "fft_padding": FFT_PADDING},
             make_gridding_kernel(None, FFT_PADDING),
-            plane_dim,
+            "channel",
             "model",
             "model",
             {"visibility": "VISIBILITY_MODEL"},
@@ -569,6 +553,6 @@ def test_image_to_uv_refuses_another_plane_dimension_and_combined_taylor_planes(
             "scipy",
             None,
             np.complex128,
-            new_polarization_basis,
+            None,
         )
     xr.testing.assert_identical(image, original)

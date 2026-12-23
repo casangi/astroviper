@@ -375,13 +375,9 @@ class GridderDirectFourierTransform(Gridder):
         group is registered with these images. The settings of the FFT and of
         the uv grids are not used.
         """
-        if plane_dim not in ("frequency", "taylor_term") or (
-            plane_dim == "taylor_term" and new_polarization_basis is not None
-        ):
+        if plane_dim not in ("frequency", "taylor_term"):
             raise ValueError(
-                "plane_dim must be 'frequency', or 'taylor_term' without "
-                f"new_polarization_basis; received plane_dim={plane_dim!r} and "
-                f"new_polarization_basis={new_polarization_basis!r}."
+                f"plane_dim must be 'frequency' or 'taylor_term'; received {plane_dim!r}."
             )
         data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
         roles = data_variables_to_process or ["sky"]

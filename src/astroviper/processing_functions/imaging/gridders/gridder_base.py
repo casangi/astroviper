@@ -610,8 +610,7 @@ class Gridder(metaclass=Interface):
             The basis whose correlations the Stokes planes of the images are
             combined into; ``None`` transforms the planes as they are. The
             ``polarization`` coordinate of ``img_xds`` keeps the labels of the
-            images. Only frequency planes are combined: it must be ``None``
-            for ``"taylor_term"``.
+            images.
         kernels : str, dict or None, optional
             Implementations of the compute kernels: the DFT prediction (``dft``),
             the DFT imaging (``dft_image``), the Hogbom and Asp model updates
@@ -645,7 +644,5 @@ class Gridder(metaclass=Interface):
         Raises
         ------
         ValueError
-            If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``, or
-            a ``new_polarization_basis`` is given with ``"taylor_term"``
-            planes.
+            If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``.
         """

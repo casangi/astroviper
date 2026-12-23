@@ -2363,7 +2363,7 @@ def test_prepare_mfs_model_transforms_and_fourier_converts_all_terms(
 
     monkeypatch.setattr(
         "astroviper.processing_functions.imaging.normalization.normalize_image."
-        "fft_norm_continuum_img_xds",
+        "fft_norm_img_xds",
         fake_fft,
     )
     result = prepare_model_uv_continuum_single_field(

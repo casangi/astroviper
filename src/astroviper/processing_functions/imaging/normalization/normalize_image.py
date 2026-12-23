@@ -371,10 +371,14 @@ def fft_norm_img_xds(
     complex_dtype=np.complex128,
     gcf_xds=None,
     new_polarization_basis=None,
+    plane_dim="frequency",
     *,
     kernels: str | dict | None = None,
 ):
     """Forward-transform a model sky image into a model UV grid.
+
+    One FFT is done per plane of ``plane_dim``: per frequency channel of a cube,
+    per Taylor term of a continuum model.
 
     Options are data_variables_to_process = ["primary_beam", "point_spread_function", "sky"]
 
@@ -402,8 +406,8 @@ def fft_norm_img_xds(
     ----------
     img_xds : xarray.Dataset
         Image dataset containing the sky model with dimensions
-        ``(time, frequency, polarization, l, m)``. Changed in place: the model
-        UV grid is added with dimensions ``(time, frequency, polarization, u,
+        ``(time, plane_dim, polarization, l, m)``. Changed in place: the model
+        UV grid is added with dimensions ``(time, plane_dim, polarization, u,
         v)``.
     image_params : dict
         Imaging parameters. Must contain ``fft_padding``.
@@ -438,193 +442,17 @@ def fft_norm_img_xds(
         The basis whose correlations the Stokes planes of the image are
         combined into as they are padded; ``None`` (default) transforms the
         planes as they are.
+    plane_dim : {"frequency", "taylor_term"}, optional
+        The plane dimension of the image.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
     _require_gridding_kernel(gcf_xds, "fft_norm_img_xds")
-    _fft_norm_image_planes(
-        img_xds,
-        image_params,
-        plane_dim="frequency",
-        image_data_group_in_name=image_data_group_in_name,
-        image_data_group_out_name=image_data_group_out_name,
-        image_data_group_out_modified=image_data_group_out_modified,
-        overwrite=overwrite,
-        image_data_variables_keep=image_data_variables_keep,
-        processing_function_threads=processing_function_threads,
-        fft_backend=fft_backend,
-        data_variables_to_process=data_variables_to_process,
-        complex_dtype=complex_dtype,
-        gcf_xds=gcf_xds,
-        new_polarization_basis=new_polarization_basis,
-        kernels=kernels,
-    )
-
-
-def _centre_slices(padded_size, image_size):
-    """The slices of the last two axes that
-    :func:`~astroviper.processing_functions.imaging.normalization.fourier_transform.remove_padding`
-    keeps (and
-    :func:`~astroviper.processing_functions.imaging.normalization.fourier_transform.add_padding`
-    fills) for an image of ``image_size`` in a padded plane of ``padded_size``."""
-    return tuple(
-        slice(n_pad // 2 - n // 2, n_pad // 2 - n // 2 + n)
-        for n_pad, n in zip(padded_size, image_size, strict=True)
-    )
-
-
-def _add_padding_combined(planes, coefficients, dst):
-    """:func:`~astroviper.processing_functions.imaging.normalization.fourier_transform.add_padding`
-    of the combination of ``planes`` (2-D arrays of one shape) with
-    ``coefficients``, each 0, 1, -1, 1j or -1j: the planes are added to the
-    centre of ``dst`` in place, without temporaries, in their order."""
-    dst[...] = 0
-    centre = dst[_centre_slices(dst.shape[-2:], planes[0].shape)]
-    for plane, coefficient in zip(planes, coefficients, strict=True):
-        if coefficient == 0:
-            continue
-        part, sign = (
-            (centre.real, coefficient.real)
-            if coefficient.imag == 0
-            else (centre.imag, coefficient.imag)
+    if plane_dim not in ("frequency", "taylor_term"):
+        raise ValueError(
+            f"plane_dim must be 'frequency' or 'taylor_term'; received {plane_dim!r}."
         )
-        if sign == 1:
-            part += plane
-        elif sign == -1:
-            part -= plane
-        else:
-            raise ValueError(f"Coefficient {coefficient} is not 0, 1, -1, 1j or -1j.")
-    return dst
-
-
-def fft_norm_continuum_img_xds(
-    img_xds,
-    image_params,
-    image_data_group_in_name="model",
-    image_data_group_out_name="model",
-    image_data_group_out_modified=None,
-    overwrite=True,
-    image_data_variables_keep=None,
-    processing_function_threads=1,
-    fft_backend="pyfftw",
-    data_variables_to_process=None,
-    complex_dtype=np.complex128,
-    gcf_xds=None,
-    *,
-    kernels: str | dict | None = None,
-):
-    """Forward-transform continuum Taylor-model images into Taylor UV grids.
-
-    This is the MT-MFS equivalent of :func:`fft_norm_img_xds`. The input sky
-    model must have dimensions
-
-        (time, taylor_term, polarization, l, m)
-
-    and the output visibility grid is created with dimensions
-
-        (time, taylor_term, polarization, u, v).
-
-    One FFT is performed for each Taylor term, rather than for every frequency
-    channel.
-
-    Parameters
-    ----------
-    img_xds : xarray.Dataset
-        Continuum image dataset containing the Taylor-term sky model. Changed
-        in place: the Taylor-term visibility grid is added.
-    image_params : dict
-        Imaging parameters. Must contain ``image_size`` and ``fft_padding``.
-    image_data_group_in_name : str, optional
-        Input image data group containing the sky model.
-    image_data_group_out_name : str, optional
-        Output image data group receiving the Taylor UV grid.
-    image_data_group_out_modified : dict, optional
-        Output data-group variable mapping. Defaults to
-        ``{"visibility": "VISIBILITY_MODEL"}``.
-    overwrite : bool, optional
-        Allow overwriting an existing output variable. Buffers with incompatible
-        dimensions, shape or dtype are replaced.
-    image_data_variables_keep : list of str, optional
-        Logical input variables to retain after the FFT.
-    processing_function_threads : int, optional
-        Number of FFT threads.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, optional
-        FFT backend.
-    data_variables_to_process : list of str, optional
-        Logical variables to transform. Defaults to ``["sky"]``.
-    complex_dtype : numpy dtype, optional
-        Complex precision of the UV grid.
-    gcf_xds : xarray.Dataset
-        The ``gcf_xds`` of the gridding kernel whose correction function the
-        image is divided by before the transform, the one the model visibilities
-        are degridded with (from
-        :func:`~astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term.make_gridding_kernel`).
-        Required: there is no default kernel.
-    kernels : str, dict or None, optional
-        Implementations of the compute kernels, as the distributed applications
-        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
-
-    Returns
-    -------
-    None
-
-    Raises
-    ------
-    ValueError
-        If ``gcf_xds`` is not given (before ``img_xds`` is changed).
-    """
-    _require_gridding_kernel(gcf_xds, "fft_norm_continuum_img_xds")
-    _fft_norm_image_planes(
-        img_xds,
-        image_params,
-        plane_dim="taylor_term",
-        image_data_group_in_name=image_data_group_in_name,
-        image_data_group_out_name=image_data_group_out_name,
-        image_data_group_out_modified=image_data_group_out_modified,
-        overwrite=overwrite,
-        image_data_variables_keep=image_data_variables_keep,
-        processing_function_threads=processing_function_threads,
-        fft_backend=fft_backend,
-        data_variables_to_process=data_variables_to_process,
-        complex_dtype=complex_dtype,
-        gcf_xds=gcf_xds,
-        kernels=kernels,
-    )
-
-
-def _fft_norm_image_planes(
-    img_xds,
-    image_params,
-    *,
-    plane_dim,
-    image_data_group_in_name,
-    image_data_group_out_name,
-    image_data_group_out_modified,
-    overwrite,
-    image_data_variables_keep,
-    processing_function_threads,
-    fft_backend,
-    data_variables_to_process,
-    complex_dtype,
-    gcf_xds,
-    new_polarization_basis=None,
-    kernels: str | dict | None = None,
-):
-    """Transform frequency or Taylor planes with shared allocation and FFT rules.
-
-    Output buffers are reused only when dimensions, shape and dtype match.
-    Each output plane doubles as its padded FFT workspace; input sky planes
-    remain unchanged until optionally removed from the dataset. The
-    image is divided by the correction function of ``gcf_xds`` before
-    the transform.
-
-    Parameters
-    ----------
-    kernels : str, dict or None, optional
-        Implementations of the compute kernels, as the distributed applications
-        take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
-    """
     from astroviper.processing_functions.imaging.normalization.fourier_transform import (
         add_padding,
         fft_lm_to_uv,
@@ -825,3 +653,39 @@ def _fft_norm_image_planes(
                 else "Transformed from lm plane to aperture uv plane."
             ),
         )
+
+
+def _centre_slices(padded_size, image_size):
+    """The slices of the last two axes that
+    :func:`~astroviper.processing_functions.imaging.normalization.fourier_transform.remove_padding`
+    keeps (and
+    :func:`~astroviper.processing_functions.imaging.normalization.fourier_transform.add_padding`
+    fills) for an image of ``image_size`` in a padded plane of ``padded_size``."""
+    return tuple(
+        slice(n_pad // 2 - n // 2, n_pad // 2 - n // 2 + n)
+        for n_pad, n in zip(padded_size, image_size, strict=True)
+    )
+
+
+def _add_padding_combined(planes, coefficients, dst):
+    """:func:`~astroviper.processing_functions.imaging.normalization.fourier_transform.add_padding`
+    of the combination of ``planes`` (2-D arrays of one shape) with
+    ``coefficients``, each 0, 1, -1, 1j or -1j: the planes are added to the
+    centre of ``dst`` in place, without temporaries, in their order."""
+    dst[...] = 0
+    centre = dst[_centre_slices(dst.shape[-2:], planes[0].shape)]
+    for plane, coefficient in zip(planes, coefficients, strict=True):
+        if coefficient == 0:
+            continue
+        part, sign = (
+            (centre.real, coefficient.real)
+            if coefficient.imag == 0
+            else (centre.imag, coefficient.imag)
+        )
+        if sign == 1:
+            part += plane
+        elif sign == -1:
+            part -= plane
+        else:
+            raise ValueError(f"Coefficient {coefficient} is not 0, 1, -1, 1j or -1j.")
+    return dst

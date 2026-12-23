@@ -340,61 +340,25 @@ class GridderAntiAlias(Gridder):
         *,
         kernels: str | dict | None = None,
     ):
-        """:meth:`Gridder.image_to_uv` by the FFT normalization functions.
-
-        :func:`~astroviper.processing_functions.imaging.normalization.normalize_image.fft_norm_img_xds`
-        transforms frequency planes and
-        :func:`~astroviper.processing_functions.imaging.normalization.normalize_image.fft_norm_continuum_img_xds`
-        Taylor planes.
-
-        Raises
-        ------
-        ValueError
-            If ``plane_dim`` is not ``"frequency"`` or ``"taylor_term"``, or
-            is ``"taylor_term"`` with a ``new_polarization_basis``.
-        """
+        """:meth:`Gridder.image_to_uv` by :func:`~astroviper.processing_functions.imaging.normalization.normalize_image.fft_norm_img_xds`."""
         from astroviper.processing_functions.imaging.normalization.normalize_image import (
-            fft_norm_continuum_img_xds,
             fft_norm_img_xds,
         )
 
-        if plane_dim == "frequency":
-            fft_norm_img_xds(
-                img_xds,
-                image_params=image_params,
-                image_data_group_in_name=image_data_group_in_name,
-                image_data_group_out_name=image_data_group_out_name,
-                image_data_group_out_modified=image_data_group_out_modified,
-                overwrite=overwrite,
-                image_data_variables_keep=image_data_variables_keep,
-                processing_function_threads=processing_function_threads,
-                fft_backend=fft_backend,
-                data_variables_to_process=data_variables_to_process,
-                complex_dtype=complex_dtype,
-                gcf_xds=gcf_xds,
-                new_polarization_basis=new_polarization_basis,
-                kernels=kernels,
-            )
-            return
-        if plane_dim == "taylor_term" and new_polarization_basis is None:
-            fft_norm_continuum_img_xds(
-                img_xds,
-                image_params=image_params,
-                image_data_group_in_name=image_data_group_in_name,
-                image_data_group_out_name=image_data_group_out_name,
-                image_data_group_out_modified=image_data_group_out_modified,
-                overwrite=overwrite,
-                image_data_variables_keep=image_data_variables_keep,
-                processing_function_threads=processing_function_threads,
-                fft_backend=fft_backend,
-                data_variables_to_process=data_variables_to_process,
-                complex_dtype=complex_dtype,
-                gcf_xds=gcf_xds,
-                kernels=kernels,
-            )
-            return
-        raise ValueError(
-            "plane_dim must be 'frequency', or 'taylor_term' without "
-            f"new_polarization_basis; received plane_dim={plane_dim!r} and "
-            f"new_polarization_basis={new_polarization_basis!r}."
+        fft_norm_img_xds(
+            img_xds,
+            image_params=image_params,
+            image_data_group_in_name=image_data_group_in_name,
+            image_data_group_out_name=image_data_group_out_name,
+            image_data_group_out_modified=image_data_group_out_modified,
+            overwrite=overwrite,
+            image_data_variables_keep=image_data_variables_keep,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+            data_variables_to_process=data_variables_to_process,
+            complex_dtype=complex_dtype,
+            gcf_xds=gcf_xds,
+            new_polarization_basis=new_polarization_basis,
+            plane_dim=plane_dim,
+            kernels=kernels,
         )

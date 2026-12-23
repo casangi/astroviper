@@ -555,29 +555,21 @@ def test_image_to_uv_registers_another_output_group_as_main(plane_dim):
     assert image.attrs["data_groups"]["model_in"] == {"sky": "SKY_MODEL"}
 
 
-@pytest.mark.parametrize(
-    "plane_dim, new_polarization_basis",
-    [("channel", None), ("channel", "linear"), ("taylor_term", "circular")],
-)
-def test_image_to_uv_refuses_another_plane_dimension_and_a_basis_of_taylor_terms(
-    plane_dim, new_polarization_basis
-):
+@pytest.mark.parametrize("new_polarization_basis", [None, "linear"])
+def test_image_to_uv_refuses_another_plane_dimension(new_polarization_basis):
     image = _model_image()
     original = copy.deepcopy(image)
-    with pytest.raises(
-        ValueError,
-        match="plane_dim must be 'frequency', or 'taylor_term' without "
-        "new_polarization_basis",
-    ):
-        _image_to_uv(image, "model_out", plane_dim, new_polarization_basis)
+    with pytest.raises(ValueError, match="plane_dim must be"):
+        _image_to_uv(image, "model_out", "channel", new_polarization_basis)
     xr.testing.assert_identical(image, original)
 
 
-def test_image_to_uv_combines_the_stokes_planes_into_the_correlations():
+@pytest.mark.parametrize("plane_dim", ["frequency", "taylor_term"])
+def test_image_to_uv_combines_the_stokes_planes_into_the_correlations(plane_dim):
     image = _model_image()
     stokes = image["SKY_MODEL"].values
     original = stokes.copy()
-    assert _image_to_uv(image, "model_out", "frequency", "linear") is None
+    assert _image_to_uv(image, "model_out", plane_dim, "linear") is None
     correlations = image["SKY_MODEL"].values
     np.testing.assert_array_equal(
         correlations[:, :, 0], stokes[:, :, 0] + stokes[:, :, 1]
