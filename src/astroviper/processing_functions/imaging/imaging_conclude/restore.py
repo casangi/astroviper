@@ -2195,6 +2195,96 @@ def write_continuum_restoration(
     return pd.DataFrame(timing)
 
 
+def restore_continuum_single_field(
+    img_xds,
+    continuum_mode,
+    restore_primary_beam_corrected,
+    *,
+    image_data_group_in_residual_name,
+    image_data_group_in_model_name,
+    image_data_group_out_restore_name,
+    processing_function_threads,
+    primary_beam_limit,
+    deconvolver,
+    restoration_output,
+    restoring_beam,
+    fft_backend,
+):
+    """The restore of a continuum imager, whose configuration is checked.
+
+    Parameters
+    ----------
+    img_xds : xarray.Dataset
+        The image to restore. Changed in place: its restored products are added.
+    continuum_mode : {"mfs", "mvc"}
+        The mode of the imager; the metadata of the image must name it.
+    restore_primary_beam_corrected : callable
+        The restore with the imager's correction for the primary beam, called
+        when ``restoration_output`` asks for a corrected image (see
+        :mod:`~astroviper.processing_functions.imaging.imaging_conclude.restore_primary_beam_corrected`).
+    image_data_group_in_residual_name, image_data_group_in_model_name, image_data_group_out_restore_name, processing_function_threads, primary_beam_limit, deconvolver, restoration_output, restoring_beam, fft_backend
+        As for :func:`restore_continuum_image`.
+
+    Returns
+    -------
+    timing_df : pandas.DataFrame
+        The timing of :func:`write_continuum_restoration`.
+    """
+    residual_name, model_name = resolve_continuum_restoration_products(
+        img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
+    )
+    resolve_restoration_continuum_mode(img_xds, img_xds[residual_name], continuum_mode)
+    prepared = prepare_continuum_restoration(
+        img_xds,
+        residual_name,
+        model_name,
+        image_data_group_in_residual_name,
+        deconvolver,
+    )
+    if restoration_output == "apparent":
+        products, array_timing = restore_taylor_terms(
+            prepared["residual_ordered"],
+            prepared["model_ordered"],
+            prepared["beam_taylor"],
+            prepared["pixel_size"],
+            processing_function_threads=processing_function_threads,
+            primary_beam=None,
+            primary_beam_limit=primary_beam_limit,
+            restoration_output=restoration_output,
+            restoring_beam=restoring_beam,
+            fft_backend=fft_backend,
+        )
+        corrected_spectral_residual = correction_primary_beam = None
+    else:
+        (
+            products,
+            array_timing,
+            corrected_spectral_residual,
+            correction_primary_beam,
+        ) = restore_primary_beam_corrected(
+            img_xds,
+            prepared,
+            image_data_group_in_residual_name=image_data_group_in_residual_name,
+            primary_beam_limit=primary_beam_limit,
+            restoration_output=restoration_output,
+            restoring_beam=restoring_beam,
+            processing_function_threads=processing_function_threads,
+            fft_backend=fft_backend,
+        )
+    return write_continuum_restoration(
+        img_xds,
+        prepared,
+        products,
+        array_timing,
+        corrected_spectral_residual,
+        correction_primary_beam,
+        image_data_group_in_residual_name,
+        image_data_group_out_restore_name,
+        restoration_output,
+        restoring_beam,
+    )
+
+
 @shares_param_docs
 def restore_continuum_image(
     img_xds,

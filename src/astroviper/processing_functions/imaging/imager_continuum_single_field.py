@@ -349,11 +349,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are divided by the primary-beam Taylor polynomial before they are restored."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
             check_continuum_restore_configuration,
-            prepare_continuum_restoration,
-            resolve_continuum_restoration_products,
-            resolve_restoration_continuum_mode,
-            restore_taylor_terms,
-            write_continuum_restoration,
+            restore_continuum_single_field,
         )
 
         if not input_checked:
@@ -364,63 +360,20 @@ class ImagerContinuumSingleField(ImagerContinuum):
                 },
                 img_xds,
             )
-        residual_name, model_name = resolve_continuum_restoration_products(
-            img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
-        )
-        # The image's metadata must name this imager's continuum mode.
-        resolve_restoration_continuum_mode(
-            img_xds, img_xds[residual_name], ImagerContinuumSingleField.continuum_mode
-        )
-        prepared = prepare_continuum_restoration(
+        return restore_continuum_single_field(
             img_xds,
-            residual_name,
-            model_name,
-            image_data_group_in_residual_name,
-            deconvolver,
+            ImagerContinuumSingleField.continuum_mode,
+            restore_mfs_primary_beam_corrected,
+            image_data_group_in_residual_name=image_data_group_in_residual_name,
+            image_data_group_in_model_name=image_data_group_in_model_name,
+            image_data_group_out_restore_name=image_data_group_out_restore_name,
+            processing_function_threads=processing_function_threads,
+            primary_beam_limit=primary_beam_limit,
+            deconvolver=deconvolver,
+            restoration_output=restoration_output,
+            restoring_beam=restoring_beam,
+            fft_backend=fft_backend,
         )
-        if restoration_output in {"primary_beam_corrected", "both"}:
-            (
-                products,
-                array_timing,
-                corrected_spectral_residual,
-                correction_primary_beam,
-            ) = restore_mfs_primary_beam_corrected(
-                img_xds,
-                prepared,
-                image_data_group_in_residual_name,
-                primary_beam_limit,
-                restoration_output,
-                restoring_beam,
-                processing_function_threads=processing_function_threads,
-                fft_backend=fft_backend,
-            )
-        else:
-            products, array_timing = restore_taylor_terms(
-                prepared["residual_ordered"],
-                prepared["model_ordered"],
-                prepared["beam_taylor"],
-                prepared["pixel_size"],
-                processing_function_threads=processing_function_threads,
-                primary_beam=None,
-                primary_beam_limit=primary_beam_limit,
-                restoration_output=restoration_output,
-                restoring_beam=restoring_beam,
-                fft_backend=fft_backend,
-            )
-            corrected_spectral_residual = correction_primary_beam = None
-        timing_df = write_continuum_restoration(
-            img_xds,
-            prepared,
-            products,
-            array_timing,
-            corrected_spectral_residual,
-            correction_primary_beam,
-            image_data_group_in_residual_name,
-            image_data_group_out_restore_name,
-            restoration_output,
-            restoring_beam,
-        )
-        return timing_df
 
     @staticmethod
     def combine(img_xds, config, static_xds, *, initialize_static_products):

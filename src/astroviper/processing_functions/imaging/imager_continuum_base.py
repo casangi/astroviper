@@ -874,16 +874,10 @@ class ImagerContinuum(Imager):
     ):
         """Restore the continuum image of this imager.
 
-        The method holds the sequence of the restore: the configuration check
-        (unless ``input_checked``); the residual and the model
-        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.resolve_continuum_restoration_products`);
-        the check that the image's metadata names this imager's
-        ``continuum_mode``; the arrays to restore
-        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.prepare_continuum_restoration`);
-        the restore, with the imager's own correction for the primary beam
-        when ``restoration_output`` asks for a corrected image; and the
-        products written into the image
-        (:func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.write_continuum_restoration`).
+        Checks the configuration (unless ``input_checked``) and calls
+        :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_single_field`
+        with the imager's ``continuum_mode`` and its correction for the primary
+        beam.
         :func:`~astroviper.processing_functions.imaging.imaging_conclude.restore.restore_continuum_image`,
         the entry for a stored image, resolves the imager from the image's
         metadata and calls it.
