@@ -1,7 +1,6 @@
-"""Celestial-sphere / image-plane coordinate transforms used by the simulator.
+"""Celestial-sphere / image-plane coordinate transforms.
 
-All angles are in radians and all functions are vectorised NumPy (ported from the
-numba kernels in SIRIUS ``_coord_transforms.py``).  The coordinate convention is
+All angles are in radians and all functions are vectorised NumPy.  The coordinate convention is
 the one of the Measurement Set v2/v3 definition (casacore note 264, p. 12): the
 ``Z`` axis points to the north celestial pole, ``X`` to the east (``ra = pi/2,
 dec = 0``) and ``-Y`` to the vernal equinox; ``uvw`` is aligned with ``XYZ`` when
@@ -57,10 +56,12 @@ def sin_project(ra_dec_center: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
 
     Parameters
     ----------
-    ra_dec_center : np.ndarray, [2], radians
-        Right ascension and declination of the projection (image) centre.
+    ra_dec_center : np.ndarray, [..., 2], radians
+        Right ascension and declination of the projection (image) centre, one or,
+        for example, one per antenna.
     ra_dec : np.ndarray, [..., 2], radians
-        Positions on the celestial sphere.
+        Positions on the celestial sphere; the leading dimensions broadcast with
+        those of ``ra_dec_center``.
 
     Returns
     -------
@@ -68,7 +69,8 @@ def sin_project(ra_dec_center: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
         Direction cosines ``(l, m)`` on the image plane.
     """
     ra_dec = np.asarray(ra_dec, dtype=np.float64)
-    ra_o, dec_o = float(ra_dec_center[0]), float(ra_dec_center[1])
+    ra_dec_center = np.asarray(ra_dec_center, dtype=np.float64)
+    ra_o, dec_o = ra_dec_center[..., 0], ra_dec_center[..., 1]
     ra, dec = ra_dec[..., 0], ra_dec[..., 1]
     d_ra = ra - ra_o
     l = np.cos(dec) * np.sin(d_ra)  # noqa: E741

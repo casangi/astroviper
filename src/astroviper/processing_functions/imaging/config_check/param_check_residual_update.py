@@ -7,7 +7,6 @@ from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
     imaging_weighting_scope,
     require_boolean,
-    require_finite_real,
     require_mapping,
 )
 from astroviper.processing_functions.imaging.config_check.predicates import (
@@ -15,6 +14,7 @@ from astroviper.processing_functions.imaging.config_check.predicates import (
     check_taylor_count,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.value_checks import require_finite_real
 
 # The data group roles whose variables the cube and continuum imagers load.
 IMAGING_DATA_GROUP_ROLES = ("correlated_data", "weight", "flag", "uvw")

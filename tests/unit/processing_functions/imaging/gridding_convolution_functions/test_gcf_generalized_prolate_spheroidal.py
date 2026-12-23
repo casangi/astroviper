@@ -14,7 +14,6 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.anti
     resolve_gridding_kernel_params,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_exponential_semicircle import (
-    aliasing_error,
     exponential_semicircle_parameters,
     exponential_semicircle_transform,
 )
@@ -33,6 +32,9 @@ from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_
 from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_lookup import (
     stencil_values,
     table_transform,
+)
+from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_shape import (
+    aliasing_error,
 )
 
 

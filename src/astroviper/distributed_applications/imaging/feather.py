@@ -13,9 +13,6 @@ as :func:`astroviper.distributed_applications.imaging.image_cube_single_field`:
    slice in parallel via
    :func:`astroviper.utils.io.image_store.write_result_chunk_to_disk_using_zarr`.
 
-The previous implementation used XRADIO's low-level
-``create_data_variable_meta_data`` / ``write_chunk`` helpers, which are not
-Zarr v3 compatible.
 """
 
 import copy
@@ -28,22 +25,11 @@ import xarray as xr
 from numcodecs import Blosc
 
 import astroviper.node_tasks as node_tasks
+from astroviper.processing_functions.imaging.feather import rename_beam_to_convention
 from astroviper.utils.param_docs import shares_param_docs
 
 _sky = "SKY"
 _beam = "BEAM_FIT_PARAMS_SKY"
-
-
-def _rename_beam_to_convention(xds):
-    """Normalize legacy ``BEAM`` / ``beam_param`` naming to the convention used
-    throughout astroviper (``BEAM_FIT_PARAMS_SKY`` / ``beam_params_label``)."""
-    if "BEAM" in xds:
-        xds = xds.rename(
-            {"BEAM": "BEAM_FIT_PARAMS_SKY", "beam_param": "beam_params_label"}
-        )
-    if "BEAM_FIT_PARAMS" in xds:
-        xds = xds.rename({"BEAM_FIT_PARAMS": "BEAM_FIT_PARAMS_SKY"})
-    return xds
 
 
 def _open_input_image(path, selection):
@@ -54,7 +40,7 @@ def _open_input_image(path, selection):
         xds = xr.open_zarr(path).isel(selection)
     else:
         xds = open_image({"sky": path}, selection=selection)
-    return _rename_beam_to_convention(xds)
+    return rename_beam_to_convention(xds)
 
 
 @shares_param_docs

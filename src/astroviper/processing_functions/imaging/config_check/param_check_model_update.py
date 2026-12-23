@@ -4,7 +4,6 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.config_check.common import (
     require_boolean,
-    require_finite_real,
     require_integer,
     require_mapping,
 )
@@ -17,6 +16,7 @@ from astroviper.processing_functions.imaging.utils.taylor_planes import (
     check_continuum_taylor_layout,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.value_checks import require_finite_real
 
 # ========================================================================
 # Configuration checks
@@ -1696,9 +1696,7 @@ def check_continuum_model_controls(controls, residual):
     """
     import numpy as np
 
-    from astroviper.processing_functions.imaging.config_check.common import (
-        require_finite_real,
-    )
+    from astroviper.utils.value_checks import require_finite_real
 
     # --- Plane correspondence ---
     # Check all limits before the first plane can be modified by a backend.

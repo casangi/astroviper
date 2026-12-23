@@ -9,9 +9,9 @@ import numpy as np
 from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check.common import (
     require_boolean,
-    require_finite_real,
     require_mapping,
 )
+from astroviper.utils.value_checks import require_finite_real
 
 # ========================================================================
 # Supplied configuration, checked before opening either image

@@ -1265,12 +1265,11 @@ def _make_flaky_pwrite(monkeypatch, fail_first_n, errno_value):
 
 def test_pwrite_eio_retry_recovers(tmp_path, monkeypatch):
     """A transient EIO burst (first two pwrite calls) heals on retry with a
-    fresh fd, and both the blob and its index entry land correctly."""
+    fresh fd, and both ranges land correctly."""
     import errno
-    import struct
 
     from astroviper.utils.io.chunk_io.zarr_chunks import (
-        _pwrite_shard_slot_with_eio_retry,
+        pwrite_with_retry,
     )
 
     monkeypatch.setattr("time.sleep", lambda s: None)  # no real backoff in tests
@@ -1278,11 +1277,11 @@ def test_pwrite_eio_retry_recovers(tmp_path, monkeypatch):
     shard.write_bytes(b"\0" * 64)
     calls = _make_flaky_pwrite(monkeypatch, 2, errno.EIO)
 
-    _pwrite_shard_slot_with_eio_retry(str(shard), 0, 32, b"payload!")
+    pwrite_with_retry(str(shard), [(0, b"payload!"), (32, b"index")], "create")
 
     raw = shard.read_bytes()
     assert raw[:8] == b"payload!"
-    assert struct.unpack("<QQ", raw[32:48]) == (0, 8)
+    assert raw[32:37] == b"index"
     assert calls["n"] > 2  # retried past the failures
 
 
@@ -1292,7 +1291,7 @@ def test_pwrite_eio_retry_exhausts_and_raises(tmp_path, monkeypatch):
 
     from astroviper.utils.io.chunk_io.zarr_chunks import (
         EIO_RETRY_BACKOFF_SECONDS,
-        _pwrite_shard_slot_with_eio_retry,
+        pwrite_with_retry,
     )
 
     monkeypatch.setattr("time.sleep", lambda s: None)
@@ -1301,7 +1300,7 @@ def test_pwrite_eio_retry_exhausts_and_raises(tmp_path, monkeypatch):
     calls = _make_flaky_pwrite(monkeypatch, 10_000, errno.EIO)
 
     with pytest.raises(OSError) as excinfo:
-        _pwrite_shard_slot_with_eio_retry(str(shard), 0, 32, b"payload!")
+        pwrite_with_retry(str(shard), [(0, b"payload!"), (32, b"index")], "create")
     assert excinfo.value.errno == errno.EIO
     # one pwrite attempt per open (the first of the pair fails each time)
     assert calls["n"] == 1 + len(EIO_RETRY_BACKOFF_SECONDS)
@@ -1312,7 +1311,7 @@ def test_pwrite_non_eio_oserror_propagates_immediately(tmp_path, monkeypatch):
     import errno
 
     from astroviper.utils.io.chunk_io.zarr_chunks import (
-        _pwrite_shard_slot_with_eio_retry,
+        pwrite_with_retry,
     )
 
     monkeypatch.setattr("time.sleep", lambda s: None)
@@ -1321,18 +1320,20 @@ def test_pwrite_non_eio_oserror_propagates_immediately(tmp_path, monkeypatch):
     calls = _make_flaky_pwrite(monkeypatch, 10_000, errno.ENOSPC)
 
     with pytest.raises(OSError) as excinfo:
-        _pwrite_shard_slot_with_eio_retry(str(shard), 0, 32, b"payload!")
+        pwrite_with_retry(str(shard), [(0, b"payload!"), (32, b"index")], "create")
     assert excinfo.value.errno == errno.ENOSPC
     assert calls["n"] == 1  # no retry
 
 
 def test_pwrite_missing_shard_keeps_actionable_error(tmp_path):
     from astroviper.utils.io.chunk_io.zarr_chunks import (
-        _pwrite_shard_slot_with_eio_retry,
+        pwrite_with_retry,
     )
 
     with pytest.raises(FileNotFoundError, match="precreate_sharded_files"):
-        _pwrite_shard_slot_with_eio_retry(str(tmp_path / "missing"), 0, 32, b"x")
+        pwrite_with_retry(
+            str(tmp_path / "missing"), [(0, b"x")], "precreate_sharded_files"
+        )
 
 
 def _make_flaky_close(monkeypatch, fail_first_n, errno_value):
@@ -1356,14 +1357,13 @@ def _make_flaky_close(monkeypatch, fail_first_n, errno_value):
 
 def test_close_eio_after_successful_pwrites_retries(tmp_path, monkeypatch):
     """An eviction can surface failed writeback as EIO at close() even though
-    both pwrites succeeded (Frontera job 7860369). The data may not be durable,
-    so the slot write must be redone on a fresh descriptor — not swallowed, and
+    both pwrites succeeded. The data may not be durable,
+    so the write must be redone on a fresh descriptor — not swallowed, and
     not allowed to escape the retry loop."""
     import errno
-    import struct
 
     from astroviper.utils.io.chunk_io.zarr_chunks import (
-        _pwrite_shard_slot_with_eio_retry,
+        pwrite_with_retry,
     )
 
     monkeypatch.setattr("time.sleep", lambda s: None)
@@ -1371,11 +1371,11 @@ def test_close_eio_after_successful_pwrites_retries(tmp_path, monkeypatch):
     shard.write_bytes(b"\0" * 64)
     calls = _make_flaky_close(monkeypatch, 1, errno.EIO)
 
-    _pwrite_shard_slot_with_eio_retry(str(shard), 0, 32, b"payload!")
+    pwrite_with_retry(str(shard), [(0, b"payload!"), (32, b"index")], "create")
 
     raw = shard.read_bytes()
     assert raw[:8] == b"payload!"
-    assert struct.unpack("<QQ", raw[32:48]) == (0, 8)
+    assert raw[32:37] == b"index"
     assert calls["n"] == 2  # first close failed transiently; retry's close won
 
 
@@ -1384,7 +1384,7 @@ def test_close_non_transient_error_propagates_immediately(tmp_path, monkeypatch)
     import errno
 
     from astroviper.utils.io.chunk_io.zarr_chunks import (
-        _pwrite_shard_slot_with_eio_retry,
+        pwrite_with_retry,
     )
 
     monkeypatch.setattr("time.sleep", lambda s: None)
@@ -1393,7 +1393,7 @@ def test_close_non_transient_error_propagates_immediately(tmp_path, monkeypatch)
     calls = _make_flaky_close(monkeypatch, 10_000, errno.EDQUOT)
 
     with pytest.raises(OSError) as excinfo:
-        _pwrite_shard_slot_with_eio_retry(str(shard), 0, 32, b"payload!")
+        pwrite_with_retry(str(shard), [(0, b"payload!"), (32, b"index")], "create")
     assert excinfo.value.errno == errno.EDQUOT
     assert calls["n"] == 1  # no retry
 

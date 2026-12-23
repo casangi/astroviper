@@ -13,7 +13,10 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from astroviper.processing_functions.imaging.feather import feather_core
+from astroviper.processing_functions.imaging.feather import (
+    feather_core,
+    rename_beam_to_convention,
+)
 
 
 def _make_image(nl=32, nm=32, beam=(0.02, 0.02, 0.0), amp=1.0, dtype=np.float32):
@@ -196,3 +199,20 @@ def test_feather_application_hands_input_checked_to_its_node_tasks(
 
 if __name__ == "__main__":  # pragma: no cover
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize(
+    "name, dimension",
+    [
+        ("BEAM", "beam_param"),
+        ("BEAM_FIT_PARAMS", "beam_params_label"),
+        ("BEAM_FIT_PARAMS_SKY", "beam_params_label"),
+    ],
+)
+def test_beam_names_become_the_ones_feather_reads(name, dimension):
+    beam = xr.DataArray(
+        np.ones((1, 3)), dims=("frequency", dimension), coords={dimension: [0, 1, 2]}
+    )
+    renamed = rename_beam_to_convention(xr.Dataset({name: beam}))
+    assert list(renamed.data_vars) == ["BEAM_FIT_PARAMS_SKY"]
+    assert renamed["BEAM_FIT_PARAMS_SKY"].dims == ("frequency", "beam_params_label")

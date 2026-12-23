@@ -1,10 +1,10 @@
 """Read-only checks of gridding recipes before allocating image grids."""
 
 from astroviper.processing_functions.imaging.config_check.common import (
-    require_finite_real,
     require_integer,
     require_mapping,
 )
+from astroviper.utils.value_checks import require_finite_real
 
 
 def check_gridder(gridder):

@@ -99,12 +99,8 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             make_continuum_primary_beam_single_field,
         )
 
-        if single_precision_image:
-            float_dtype = np.float32
-            complex_dtype = np.complex64
-        else:
-            float_dtype = np.float64
-            complex_dtype = np.complex128
+        float_dtype = np.float32 if single_precision_image else np.float64
+        complex_dtype = np.complex64 if single_precision_image else np.complex128
 
         n_taylor_terms = image_params["n_taylor_terms"]
         reference_frequency = image_params["reference_frequency"]

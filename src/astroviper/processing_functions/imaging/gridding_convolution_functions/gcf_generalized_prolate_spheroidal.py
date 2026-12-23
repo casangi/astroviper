@@ -51,9 +51,10 @@ import threading
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_exponential_semicircle import (
-    ALIASING_ERROR_FLOOR,
+from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_shape import (
     max_aliasing_error,
+    shape_parameters,
+    table_positions,
 )
 
 
@@ -291,7 +292,7 @@ def optimize_generalized_prolate_spheroidal(support, x0, n_x=129):
     -------
     c, alpha, error : float
         The parameters and the largest aliasing error over ``[0, x0]``
-        (not below :data:`ALIASING_ERROR_FLOOR`).
+        (not below :data:`~astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_shape.ALIASING_ERROR_FLOOR`).
     """
     with _OPTIMIZE_LOCK:
         return _optimize_generalized_prolate_spheroidal(
@@ -312,7 +313,7 @@ def _optimize_generalized_prolate_spheroidal(support, x0, n_x):
         error = max_aliasing_error(
             generalized_prolate_spheroidal_transform, (ratio * c0, alpha), support, x
         )
-        return np.log(max(error, ALIASING_ERROR_FLOOR))
+        return np.log(error)
 
     coarse_x = np.linspace(0.0, x0, 65)
     grid = [
@@ -334,12 +335,7 @@ def _optimize_generalized_prolate_spheroidal(support, x0, n_x):
         (float(ratio) * c0, float(alpha)) for ratio, alpha in (start, result.x)
     ]
     errors = [
-        max(
-            max_aliasing_error(
-                generalized_prolate_spheroidal_transform, params, support, x
-            ),
-            ALIASING_ERROR_FLOOR,
-        )
+        max_aliasing_error(generalized_prolate_spheroidal_transform, params, support, x)
         for params in candidates
     ]
     best = int(np.argmin(errors))
@@ -414,21 +410,13 @@ def generalized_prolate_spheroidal_parameters(support, x0):
     -------
     c, alpha, error : float
     """
-    support = int(support)
-    key = (support, round(0.5 / x0, 6))
-    if key in SHAPE_TABLE:
-        c, alpha = SHAPE_TABLE[key]
-    else:
-        c, alpha, _ = optimize_generalized_prolate_spheroidal(support, float(x0))
-        c, alpha = round(c, 4), round(alpha, 4)
-    x = np.linspace(0.0, x0, 129)
-    error = max(
-        max_aliasing_error(
-            generalized_prolate_spheroidal_transform, (c, alpha), support, x
-        ),
-        ALIASING_ERROR_FLOOR,
+    return shape_parameters(
+        support,
+        x0,
+        SHAPE_TABLE,
+        optimize_generalized_prolate_spheroidal,
+        generalized_prolate_spheroidal_transform,
     )
-    return c, alpha, float(error)
 
 
 def create_generalized_prolate_spheroidal_kernel_1D(oversampling, support, c, alpha):
@@ -452,7 +440,6 @@ def create_generalized_prolate_spheroidal_kernel_1D(oversampling, support, c, al
     numpy.ndarray
         float64 of ``oversampling * (support // 2 + 1)`` entries.
     """
-    support = int(support)
-    oversampling = int(oversampling)
-    cells = np.arange(oversampling * (support // 2 + 1)) / oversampling
-    return generalized_prolate_spheroidal_kernel(2.0 * cells / support, c, alpha)
+    return generalized_prolate_spheroidal_kernel(
+        table_positions(oversampling, support), c, alpha
+    )

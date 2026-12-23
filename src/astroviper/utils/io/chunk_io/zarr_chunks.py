@@ -36,6 +36,7 @@ here serve both inputs.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import json
 import os
@@ -1449,8 +1450,12 @@ def write_zarr_sharded(
         # pwrite each inner chunk + its index entry into the shared shard file
         # (serial per task; disjoint offsets across tasks -> concurrency-safe).
         for shard_path, slot_offset, index_offset, blob in encoded:
-            _pwrite_shard_slot_with_eio_retry(
-                shard_path, slot_offset, index_offset, blob
+            # The index entry is last: a reader never finds one without its blob.
+            index_entry = struct.pack("<QQ", slot_offset, len(blob))
+            pwrite_with_retry(
+                shard_path,
+                [(slot_offset, blob), (index_offset, index_entry)],
+                "precreate_sharded_files",
             )
 
     encode_and_write(
@@ -1523,96 +1528,57 @@ def retry_transient_io(description, func):
                 raise
             last_exc = exc
             logger.warning(
-                f"chunk reader: transient "
+                f"chunk I/O: transient "
                 f"{errno.errorcode.get(exc.errno, exc.errno)} on {description} "
                 f"(attempt {attempt + 1}/{n_attempts}); reopening and retrying."
             )
             continue
         if attempt:
             logger.warning(
-                f"chunk reader: {description} succeeded on attempt "
+                f"chunk I/O: {description} succeeded on attempt "
                 f"{attempt + 1} after transient I/O error."
             )
         return result
     raise last_exc
 
 
-def _pwrite_shard_slot_with_eio_retry(shard_path, slot_offset, index_offset, blob):
-    """Write one encoded inner chunk + its Zarr v3 index entry into the shared
-    shard file, retrying transient ``EIO`` with a FRESH file descriptor.
+def pwrite_with_retry(path, writes, created_by):
+    """Write byte ranges of a file that the driver created, with a retry after a transient error.
 
-    The reopen is essential: after a Lustre client eviction the old descriptor
-    stays poisoned, so retrying on the same fd cannot succeed. Redoing both
-    pwrites after a partial failure is safe -- same bytes at the same disjoint
-    offsets (idempotent), and the index entry is written last, so a reader
-    never sees an index pointing at an unwritten blob. The ``os.close`` is part
-    of the retried unit too: an eviction can surface a failed writeback as EIO
-    at close() after apparently-successful pwrites, and then the data may not
-    be durable. Only the transient eviction
-    errnos (``TRANSIENT_IO_ERRNOS``) are retried; every other error propagates
-    immediately.
+    Each attempt opens the file, writes every range and closes the file
+    (:func:`retry_transient_io`). The ``close`` is part of the attempt: after an
+    eviction it can report a write-back that failed although each ``pwrite``
+    returned.
+
+    Parameters
+    ----------
+    path : str
+        An existing file.
+    writes : list of (int, bytes)
+        Offset and content of each range, written in this order.
+    created_by : str
+        The function that creates the file, named when the file is absent.
     """
-    import time
 
-    import toolviper.utils.logger as logger
+    def write():
+        fd = os.open(path, os.O_WRONLY)  # no O_CREAT
+        try:
+            for offset, blob in writes:
+                os.pwrite(fd, blob, offset)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        # Linux releases the descriptor also when close() fails.
+        os.close(fd)
 
-    last_exc = None
-    for attempt, delay in enumerate((0.0,) + EIO_RETRY_BACKOFF_SECONDS):
-        if delay:
-            time.sleep(delay)
-        try:
-            fd = os.open(shard_path, os.O_WRONLY)  # pre-created; no O_CREAT
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(
-                f"shard file {shard_path} not found; precreate_sharded_files must "
-                "run in the driver before the sharded writer."
-            ) from exc
-        except OSError as exc:
-            if exc.errno not in TRANSIENT_IO_ERRNOS:
-                raise
-            last_exc = exc
-            logger.warning(
-                f"sharded writer: {errno.errorcode.get(exc.errno, exc.errno)} "
-                f"opening {shard_path} (attempt "
-                f"{attempt + 1}/{1 + len(EIO_RETRY_BACKOFF_SECONDS)}); retrying."
-            )
-            continue
-        try:
-            os.pwrite(fd, blob, slot_offset)
-            os.pwrite(fd, struct.pack("<QQ", slot_offset, len(blob)), index_offset)
-        except OSError as exc:
-            try:
-                os.close(fd)
-            except OSError:
-                pass  # the write already failed; a close error adds nothing
-            failure = exc
-        else:
-            try:
-                # close() is part of the retried unit: during an eviction
-                # window it can surface a failed writeback as EIO even though
-                # the pwrites above "succeeded", in which case the data may not
-                # be durable and the whole slot write must be redone. Linux
-                # releases the fd even when close() errors, so no second close.
-                os.close(fd)
-            except OSError as exc:
-                failure = exc
-            else:
-                if attempt:
-                    logger.warning(
-                        f"sharded writer: pwrite to {shard_path} succeeded on "
-                        f"attempt {attempt + 1} after transient I/O error."
-                    )
-                return
-        if failure.errno not in TRANSIENT_IO_ERRNOS:
-            raise failure
-        last_exc = failure
-        logger.warning(
-            f"sharded writer: {errno.errorcode.get(failure.errno, failure.errno)} "
-            f"writing slot at offset {slot_offset} of {shard_path} (attempt "
-            f"{attempt + 1}/{1 + len(EIO_RETRY_BACKOFF_SECONDS)}); "
-            "reopening and retrying."
-        )
-    raise last_exc
+    try:
+        retry_transient_io(path, write)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"File {path} not found; {created_by} must run in the driver before "
+            "the chunk writer."
+        ) from exc
 
 
 # ---------------------------------------------------------------------------

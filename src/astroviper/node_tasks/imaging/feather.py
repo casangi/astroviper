@@ -11,21 +11,6 @@ the ``image_cube_single_field`` node task.
 """
 
 
-def _rename_beam_to_convention(xds):
-    """Normalize older XRADIO beam naming to the BEAM_FIT_PARAMS_SKY convention.
-
-    Some on-disk images use the legacy ``BEAM`` data variable and ``beam_param``
-    coordinate; rename them to ``BEAM_FIT_PARAMS_SKY`` / ``beam_params_label``.
-    """
-    if "BEAM" in xds:
-        xds = xds.rename(
-            {"BEAM": "BEAM_FIT_PARAMS_SKY", "beam_param": "beam_params_label"}
-        )
-    if "BEAM_FIT_PARAMS" in xds:
-        xds = xds.rename({"BEAM_FIT_PARAMS": "BEAM_FIT_PARAMS_SKY"})
-    return xds
-
-
 def feather(input_params, graph_mode=True):
     """Feather one frequency chunk and write it to the Zarr image store.
 
@@ -59,6 +44,9 @@ def feather(input_params, graph_mode=True):
 
     import astroviper.processing_functions as pf
     from astroviper.node_tasks.load_data import load_image
+    from astroviper.processing_functions.imaging.feather import (
+        rename_beam_to_convention,
+    )
 
     task_start = time.time()
     # No per-task allocator tuning (mirrors the image_cube node task): mallopt
@@ -70,7 +58,7 @@ def feather(input_params, graph_mode=True):
     selection = input_params.get("selection", {})
     io_engine = input_params.get("io_engine", "chunk")
     output_image_format = input_params.get("output_image_format", "zarr")
-    fft_backend = input_params.get("fft_backend", "scipy")
+    fft_backend = input_params.get("fft_backend", "pyfftw")
     if not input_params.get("input_checked", False):
         from astroviper.node_tasks.load_data import check_io_engine
         from astroviper.processing_functions.imaging.config_check.param_check_feather import (
@@ -92,7 +80,7 @@ def feather(input_params, graph_mode=True):
     for key in ("sd", "int"):
         block_des = {**selection, **input_params["data_selection"][key]}
         xds = load_image(io_engine, input_params["input_data_store"][key], block_des)
-        xdses[key] = _rename_beam_to_convention(xds).load()
+        xdses[key] = rename_beam_to_convention(xds).load()
     T_load = time.time() - start
 
     start = time.time()

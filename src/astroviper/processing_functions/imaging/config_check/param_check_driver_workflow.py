@@ -6,12 +6,12 @@ from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
     require_boolean,
-    require_finite_real,
     require_integer,
     require_mapping,
     selected_frequency_mask,
 )
 from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.value_checks import require_finite_real
 
 # ========================================================================
 # Configuration checks

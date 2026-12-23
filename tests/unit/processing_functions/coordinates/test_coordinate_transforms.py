@@ -126,6 +126,16 @@ def phase_center_and_source():
     return np.array([pc.ra.rad, pc.dec.rad]), np.array([src.ra.rad, src.dec.rad])
 
 
+def test_sin_project_broadcasts_over_the_centres():
+    """One centre per antenna gives the projection from each of them."""
+    centres = np.array([[0.1, 0.2], [0.11, 0.19], [0.09, 0.21]])
+    source = np.array([0.105, 0.205])
+    np.testing.assert_array_equal(
+        sin_project(centres, source),
+        np.stack([sin_project(centre, source) for centre in centres]),
+    )
+
+
 def test_sin_project_legacy_value(phase_center_and_source):
     pc, src = phase_center_and_source
     lm = sin_project(pc, src[None, :])[0]

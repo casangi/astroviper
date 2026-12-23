@@ -8,10 +8,10 @@ import numpy as np
 
 from astroviper.processing_functions.imaging.config_check.common import (
     require_boolean,
-    require_finite_real,
     require_integer,
     require_mapping,
 )
+from astroviper.utils.value_checks import require_finite_real
 
 # Data group roles of the cubes findContinuum reads; it reads the point spread
 # function only through its beams.

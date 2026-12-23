@@ -459,9 +459,7 @@ def _calculate_visibilities_numpy(
 
             # Jones of every antenna at this source (grouped per beam model)
             if do_pointing:
-                lm_antenna = sin_project_per_antenna(
-                    pointing_t, ra_dec
-                )  # [n_antenna, 2]
+                lm_antenna = sin_project(pointing_t, ra_dec)  # [n_antenna, 2]
             else:
                 lm_antenna = np.broadcast_to(sin_project(pc, ra_dec), (n_antenna, 2))
             for i_model in np.unique(beam_model_map):
@@ -488,26 +486,3 @@ def _calculate_visibilities_numpy(
                 flux_scaled[:, :, polarization_index] * fringe[:, :, None]
             )
     return visibility
-
-
-def sin_project_per_antenna(
-    pointing_ra_dec: np.ndarray, ra_dec: np.ndarray
-) -> np.ndarray:
-    """SIN-projected source direction relative to each antenna's pointing.
-
-    Parameters
-    ----------
-    pointing_ra_dec : np.ndarray, [n_antenna, 2], radians
-    ra_dec : np.ndarray, [2], radians
-
-    Returns
-    -------
-    np.ndarray, [n_antenna, 2]
-    """
-    pointing_ra_dec = np.asarray(pointing_ra_dec, dtype=np.float64)
-    ra_o, dec_o = pointing_ra_dec[:, 0], pointing_ra_dec[:, 1]
-    ra, dec = float(ra_dec[0]), float(ra_dec[1])
-    d_ra = ra - ra_o
-    l = np.cos(dec) * np.sin(d_ra)  # noqa: E741
-    m = np.sin(dec) * np.cos(dec_o) - np.cos(dec) * np.sin(dec_o) * np.cos(d_ra)
-    return np.stack([l, m], axis=-1)

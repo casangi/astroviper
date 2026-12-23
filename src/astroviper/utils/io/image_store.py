@@ -1,11 +1,12 @@
+"""Definitions of the on-disk image and visibility variables, and their chunk writers."""
+
 full_dims_lm = ["time", "frequency", "polarization", "l", "m"]
 full_dims_uv = ["time", "frequency", "polarization", "u", "v"]
 norm_dims = ["time", "frequency", "polarization"]
 beam_params_dims = ["time", "frequency", "polarization", "beam_params_label"]
 continuum_spectral_product_dims = ["time", "polarization", "l", "m"]
 
-# Measurement Set v4 main-dataset variables written chunk-wise by the simulator
-# (see ``astroviper.processing_functions.simulation.measurement_set_layout`` and the ``simulation`` subdomain).
+# Main-dataset variables of a Measurement Set v4 that the simulator writes by chunk.
 visibility_dims = ["time", "baseline_id", "frequency", "polarization"]
 uvw_dims = ["time", "baseline_id", "uvw_label"]
 
@@ -29,18 +30,6 @@ visibility_data_variables_and_dims_double_precision = {
         "attrs": {"type": "quantity", "units": "1/Jy^2"},
     },
     "flag": {"dims": visibility_dims, "dtype": "|b1", "name": "FLAG"},
-}
-
-visibility_data_variables_and_dims_single_precision = {
-    **visibility_data_variables_and_dims_double_precision,
-    "visibility": {
-        **visibility_data_variables_and_dims_double_precision["visibility"],
-        "dtype": "<c8",
-    },
-    "weight": {
-        **visibility_data_variables_and_dims_double_precision["weight"],
-        "dtype": "<f4",
-    },
 }
 
 imaging_data_variables_and_dims_double_precision = {
@@ -142,106 +131,31 @@ imaging_data_variables_and_dims_double_precision = {
     },
 }
 
-imaging_data_variables_and_dims_single_precision = {
-    "aperture": {"dims": full_dims_uv, "dtype": "<c8", "name": "APERTURE"},
-    "aperture_normalization": {
-        "dims": norm_dims,
-        "dtype": "<c16",
-        "name": "APERTURE_NORMALIZATION",
-    },
-    "primary_beam": {"dims": full_dims_lm, "dtype": "<f4", "name": "PRIMARY_BEAM"},
-    "uv_sampling": {"dims": full_dims_uv, "dtype": "<c8", "name": "UV_SAMPLING"},
-    "uv_sampling_normalization": {
-        "dims": norm_dims,
-        "dtype": "<c16",
-        "name": "UV_SAMPLING_NORMALIZATION",
-    },
-    "point_spread_function": {
-        "dims": full_dims_lm,
-        "dtype": "<f4",
-        "name": "POINT_SPREAD_FUNCTION",
-    },
-    "visibility": {"dims": full_dims_uv, "dtype": "<c8", "name": "VISIBILITY"},
-    "visibility_normalization": {
-        "dims": norm_dims,
-        "dtype": "<c16",
-        "name": "VISIBILITY_NORMALIZATION",
-    },
-    "sky_deconvolved": {
-        "dims": full_dims_lm,
-        "dtype": "<f4",
-        "name": "SKY_DECONVOLVED",
-    },
-    "sky_dirty": {"dims": full_dims_lm, "dtype": "<f4", "name": "SKY_DIRTY"},
-    "sky_model": {"dims": full_dims_lm, "dtype": "<f4", "name": "SKY_MODEL"},
-    "sky_residual": {"dims": full_dims_lm, "dtype": "<f4", "name": "SKY_RESIDUAL"},
-    "sky_restored": {"dims": full_dims_lm, "dtype": "<f4", "name": "SKY_RESTORED"},
-    "sky_restored_primary_beam_corrected": {
-        "dims": full_dims_lm,
-        "dtype": "<f4",
-        "name": "SKY_RESTORED_PRIMARY_BEAM_CORRECTED",
-    },
-    "sky_restored_flat_noise": {
-        "dims": full_dims_lm,
-        "dtype": "<f4",
-        "name": "SKY_RESTORED_FLAT_NOISE",
-    },
-    "sky_restored_flat_sky": {
-        "dims": full_dims_lm,
-        "dtype": "<f4",
-        "name": "SKY_RESTORED_FLAT_SKY",
-    },
-    "alpha": {
-        "dims": continuum_spectral_product_dims,
-        "dtype": "<f4",
-        "name": "ALPHA",
-    },
-    "alpha_error": {
-        "dims": continuum_spectral_product_dims,
-        "dtype": "<f4",
-        "name": "ALPHA_ERROR",
-    },
-    "beta": {
-        "dims": continuum_spectral_product_dims,
-        "dtype": "<f4",
-        "name": "BETA",
-    },
-    "sky": {"dims": full_dims_lm, "dtype": "<f4", "name": "SKY"},
-    "mask": {
-        "dims": full_dims_lm,
-        "dtype": "|i1",
-        "name": "MASK",
-        "attrs": {"dtype": "bool"},
-    },
-    # Beam fits stay float64: float32 copies can change their common_beam.
-    "beam_fit_params_point_spread_function": {
-        "dims": beam_params_dims,
-        "dtype": "<f8",
-        "name": "BEAM_FIT_PARAMS_POINT_SPREAD_FUNCTION",
-    },
-    "beam_fit_params_sky_residual": {
-        "dims": beam_params_dims,
-        "dtype": "<f8",
-        "name": "BEAM_FIT_PARAMS_SKY_RESIDUAL",
-    },
-    "beam_fit_params_sky_dirty": {
-        "dims": beam_params_dims,
-        "dtype": "<f8",
-        "name": "BEAM_FIT_PARAMS_SKY_DIRTY",
-    },
-    "beam_fit_params_sky_deconvolved": {
-        "dims": beam_params_dims,
-        "dtype": "<f8",
-        "name": "BEAM_FIT_PARAMS_SKY_DECONVOLVED",
-    },
-    "beam_fit_params_sky_restored": {
-        "dims": beam_params_dims,
-        "dtype": "<f8",
-        "name": "BEAM_FIT_PARAMS_SKY_RESTORED",
-        "attrs": {"type": "beam_fit_params_sky", "units": "rad"},
-    },
-}
 
+def _single_precision(definitions):
+    """The definitions with float32 and complex64 for the large arrays.
+
+    Normalizations, UVW coordinates and beam fits stay in double precision: they
+    are small, and float32 copies of beam fits can change their common beam.
+    """
+    single = {"<f8": "<f4", "<c16": "<c8"}
+    return {
+        key: definition
+        if definition["dims"] in (norm_dims, uvw_dims, beam_params_dims)
+        else {
+            **definition,
+            "dtype": single.get(definition["dtype"], definition["dtype"]),
+        }
+        for key, definition in definitions.items()
+    }
+
+
+visibility_data_variables_and_dims_single_precision = _single_precision(
+    visibility_data_variables_and_dims_double_precision
+)
+imaging_data_variables_and_dims_single_precision = _single_precision(
+    imaging_data_variables_and_dims_double_precision
+)
 
 # Data-group membership of the image variables: variable key (as used in
 # ``image_data_variables_keep``) -> (data group name, role). Mirrors the

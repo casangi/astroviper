@@ -23,6 +23,29 @@ _sky = "SKY"
 _beam = "BEAM_FIT_PARAMS_SKY"
 
 
+def rename_beam_to_convention(xds):
+    """The image with its beam under the names that feather reads.
+
+    XRADIO also opens images whose beams are ``BEAM`` (with the coordinate
+    ``beam_param``) or ``BEAM_FIT_PARAMS``.
+
+    Parameters
+    ----------
+    xds : xarray.Dataset
+
+    Returns
+    -------
+    xarray.Dataset
+        ``xds`` with the beam as ``BEAM_FIT_PARAMS_SKY`` and its coordinate as
+        ``beam_params_label``.
+    """
+    if "BEAM" in xds:
+        xds = xds.rename({"BEAM": _beam, "beam_param": "beam_params_label"})
+    if "BEAM_FIT_PARAMS" in xds:
+        xds = xds.rename({"BEAM_FIT_PARAMS": _beam})
+    return xds
+
+
 def _compute_u_v(xds):
     """Build the (u, v) spatial-frequency grids matching an image's l/m grid.
 

@@ -404,9 +404,11 @@ class TestExponentialSemicircle:
         reproduces that and our optimum is at least as good."""
         from astroviper.processing_functions.imaging.gridding_convolution_functions.gcf_exponential_semicircle import (
             SHAPE_TABLE,
-            aliasing_error,
             exponential_semicircle_parameters,
             exponential_semicircle_transform,
+        )
+        from astroviper.processing_functions.imaging.gridding_convolution_functions.kernel_shape import (
+            aliasing_error,
         )
 
         x = np.linspace(0.0, 0.25, 129)

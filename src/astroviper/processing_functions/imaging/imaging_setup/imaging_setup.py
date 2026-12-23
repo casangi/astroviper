@@ -895,12 +895,8 @@ def imaging_setup_single_field(
     if image_data_variables_keep is None:
         image_data_variables_keep = []
 
-    if single_precision_image:
-        float_dtype = np.float32
-        complex_dtype = np.complex64
-    else:
-        float_dtype = np.float64
-        complex_dtype = np.complex128
+    float_dtype = np.float32 if single_precision_image else np.float64
+    complex_dtype = np.complex64 if single_precision_image else np.complex128
 
     ps_data_group_name = processing_set_data_group_name
 

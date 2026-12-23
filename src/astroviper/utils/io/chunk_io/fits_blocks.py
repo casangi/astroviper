@@ -57,9 +57,8 @@ import shutil
 import numpy as np
 
 from astroviper.utils.io.chunk_io.zarr_chunks import (
-    EIO_RETRY_BACKOFF_SECONDS,
-    TRANSIENT_IO_ERRNOS,
     encode_and_write,
+    pwrite_with_retry,
     retry_transient_io,
 )
 
@@ -70,6 +69,7 @@ from astroviper.utils.io.planes_without_fit import (
     fill_planes_without_fit,
     planes_with_fit,
 )
+from astroviper.utils.value_checks import require_finite_real
 
 _FITS_BLOCK = 2880
 
@@ -171,22 +171,6 @@ def beams_table_variable(image_variable, beam_variables):
     return others[0] if others else None
 
 
-def _require_finite_positive(name, value):
-    """Nonempty, finite, strictly positive real values, not coerced."""
-    if hasattr(value, "unit"):
-        raise TypeError(
-            f"{name} must use plain numerical SI values, not a unit-bearing quantity."
-        )
-    values = np.asarray(value)
-    if values.dtype.kind not in "iuf":
-        raise TypeError(f"{name} must contain real numbers.")
-    if not values.size or not np.all(np.isfinite(values)):
-        raise ValueError(f"{name} must be nonempty and finite.")
-    if np.any(values <= 0):
-        raise ValueError(f"{name} must be strictly positive.")
-    return values
-
-
 def check_fits_coordinates(image_params):
     """Require image coordinates exactly representable by the cube FITS writer.
 
@@ -238,8 +222,8 @@ def check_fits_coordinates(image_params):
     # Do not substitute the first-to-last linear approximation for real centres.
     # Use the writer's tolerance (one millionth of a channel) for round-off.
     if "frequency_coords" in image_params:
-        frequencies = _require_finite_positive(
-            "FITS frequency_coords", image_params["frequency_coords"]
+        frequencies = require_finite_real(
+            "FITS frequency_coords", image_params["frequency_coords"], positive=True
         )
         if frequencies.ndim != 1:
             raise ValueError("FITS frequency_coords must be one-dimensional.")
@@ -675,69 +659,6 @@ def _encode_beam_rows(beam_variable_key, chan_start, img_xds):
     return rows.tobytes()
 
 
-def _pwrite_with_eio_retry(path, offset, blob):
-    """``pwrite`` one blob at a fixed offset, retrying transient Lustre errnos
-    with a FRESH file descriptor (same schedule and rationale as the sharded
-    Zarr writer: after a client eviction the old descriptor stays poisoned, and
-    ``close()`` is part of the retried unit because an eviction can surface a
-    failed writeback as EIO at close)."""
-    import errno
-    import time
-
-    import toolviper.utils.logger as logger
-
-    last_exc = None
-    n_attempts = 1 + len(EIO_RETRY_BACKOFF_SECONDS)
-    for attempt, delay in enumerate((0.0,) + EIO_RETRY_BACKOFF_SECONDS):
-        if delay:
-            time.sleep(delay)
-        try:
-            fd = os.open(path, os.O_WRONLY)  # pre-created; no O_CREAT
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(
-                f"FITS file {path} not found; create_empty_fits_images must run "
-                "in the driver before the FITS chunk writer."
-            ) from exc
-        except OSError as exc:
-            if exc.errno not in TRANSIENT_IO_ERRNOS:
-                raise
-            last_exc = exc
-            logger.warning(
-                f"FITS writer: {errno.errorcode.get(exc.errno, exc.errno)} "
-                f"opening {path} (attempt {attempt + 1}/{n_attempts}); retrying."
-            )
-            continue
-        try:
-            os.pwrite(fd, blob, offset)
-        except OSError as exc:
-            try:
-                os.close(fd)
-            except OSError:
-                pass  # the write already failed; a close error adds nothing
-            failure = exc
-        else:
-            try:
-                os.close(fd)
-            except OSError as exc:
-                failure = exc
-            else:
-                if attempt:
-                    logger.warning(
-                        f"FITS writer: pwrite to {path} succeeded on attempt "
-                        f"{attempt + 1} after transient I/O error."
-                    )
-                return
-        if failure.errno not in TRANSIENT_IO_ERRNOS:
-            raise failure
-        last_exc = failure
-        logger.warning(
-            f"FITS writer: {errno.errorcode.get(failure.errno, failure.errno)} "
-            f"writing {len(blob)} B at offset {offset} of {path} (attempt "
-            f"{attempt + 1}/{n_attempts}); reopening and retrying."
-        )
-    raise last_exc
-
-
 def write_fits(
     image_store,
     image_data_variables_keep,
@@ -802,7 +723,7 @@ def write_fits(
 
     def write(encoded):
         key, (path, offset, blob, structure) = encoded
-        _pwrite_with_eio_retry(path, offset, blob)
+        pwrite_with_retry(path, [(offset, blob)], "create_empty_fits_images")
         beams = structure["beams"]
         beam_variable = beams_table_variable(key, beam_variables)
         if beams is None or beam_variable is None:
@@ -814,10 +735,9 @@ def write_fits(
             )
         if beam_variable not in rows:
             rows[beam_variable] = _encode_beam_rows(beam_variable, chan_start, img_xds)
-        _pwrite_with_eio_retry(
-            path,
-            beams["data_start"] + chan_start * beams["n_pol"] * beams["row_bytes"],
-            rows[beam_variable],
+        offset = beams["data_start"] + chan_start * beams["n_pol"] * beams["row_bytes"]
+        pwrite_with_retry(
+            path, [(offset, rows[beam_variable])], "create_empty_fits_images"
         )
 
     encode_and_write(
@@ -962,5 +882,7 @@ def _fill_beams_table_without_fit(path):
         f"{path}: {int((~fitted).sum())} BEAMS rows without a fit take "
         f"{filled[~fitted][0].tolist()} ({', '.join(_BEAMS_UNITS)})."
     )
-    _pwrite_with_eio_retry(path, beams["data_start"], rows.tobytes())
+    pwrite_with_retry(
+        path, [(beams["data_start"], rows.tobytes())], "create_empty_fits_images"
+    )
     return without_fit
