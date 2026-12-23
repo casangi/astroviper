@@ -202,10 +202,7 @@ def fit_primary_beam_taylor(
         "continuum_mode": continuum_mode,
         "reference_frequency": contributions.attrs.get(
             "reference_frequency",
-            contributions.attrs.get(
-                "reference_frequency",
-                numerator.attrs.get("reference_frequency"),
-            ),
+            numerator.attrs.get("reference_frequency"),
         ),
         "n_taylor_terms": nterms,
         "primary_beam_limit": primary_beam_limit,

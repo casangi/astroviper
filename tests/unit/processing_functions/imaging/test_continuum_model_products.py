@@ -8,9 +8,12 @@ import pytest
 import xarray as xr
 from dask import delayed
 
+from astroviper.processing_functions.imaging.config_check.common import (
+    CONTINUUM_SINGLE_FIELD,
+)
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
-    check_continuum_model_controls,
     check_continuum_model_products,
+    check_plane_limits,
 )
 from astroviper.processing_functions.imaging.model_update import model_update
 from astroviper.processing_functions.imaging.model_update.deconvolvers.mtmfs import (
@@ -129,5 +132,5 @@ def test_valid_controls_preserve_scalar_and_plane_arrays(scalar):
         "max_iter_per_cycle_updated": 2 if scalar else np.array([[[2]]]),
     }
     originals = {name: value for name, value in controls.items()}
-    check_continuum_model_controls(controls, image.SKY_RESIDUAL)
+    check_plane_limits(controls, image.SKY_RESIDUAL, mode=CONTINUUM_SINGLE_FIELD)
     assert all(controls[name] is value for name, value in originals.items())

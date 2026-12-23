@@ -1023,26 +1023,7 @@ def check_model_products(
 
     # --- Derived per-plane controls ---
     # Validate every runtime limit before the first image plane can be modified.
-    if mode.imaging_kind == "continuum":
-        check_continuum_model_controls(controls, residual)
-    else:
-        expected_control_shape = (
-            residual.sizes["time"],
-            residual.sizes["frequency"],
-            residual.sizes["polarization"],
-        )
-        for name in ("threshold_per_cycle", "max_iter_per_cycle_updated"):
-            if name not in controls:
-                continue
-            values = require_finite_real(name, controls[name])
-            if values.ndim != 0 and values.shape != expected_control_shape:
-                raise ValueError(
-                    f"{name} must be scalar or have per-plane shape {expected_control_shape}."
-                )
-            if np.any(values < 0) or (
-                name == "max_iter_per_cycle_updated" and values.dtype.kind not in "iu"
-            ):
-                raise ValueError(f"{name} contains invalid per-plane limits.")
+    check_plane_limits(controls, residual, mode=mode)
 
     from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolver_registry import (
         DECONVOLVERS,
@@ -1290,7 +1271,7 @@ def check_model_products(
 
 
 def check_max_cycles(value, max_psf_fraction=None, *, allow_integral_float=False):
-    """Check cycle limits, retaining the standalone controller's legacy float API.
+    """Check the limit on the number of imaging cycles.
 
     Parameters
     ----------
@@ -1300,7 +1281,7 @@ def check_max_cycles(value, max_psf_fraction=None, *, allow_integral_float=False
     max_psf_fraction : float or None, optional
         Upper cycle fraction; if supplied for auto, it must be below one.
     allow_integral_float : bool, optional
-        Permit integral floating-point values for the standalone controller API.
+        Also accept a float with an integer value.
     """
     if isinstance(value, str) and value == "auto":
         if max_psf_fraction is not None and max_psf_fraction >= 1:
@@ -1681,26 +1662,30 @@ def check_continuum_model_products(residual, psf, *, deconvolver, model=None):
                 )
 
 
-def check_continuum_model_controls(controls, residual):
-    """Check derived per-plane limits against an actual residual Taylor stack.
+def check_plane_limits(controls, residual, *, mode):
+    """Check the threshold and the iteration limit of each plane of a residual.
 
     Parameters
     ----------
     controls : mapping
-        Supplied runtime limits. Scalars or (time, 1, polarization) arrays are
-        accepted; supplied values must be finite and nonnegative, with integer
-        dtype for iteration limits.
+        ``threshold_per_cycle`` and ``max_iter_per_cycle_updated``, where given:
+        a scalar or a ``(time, frequency, polarization)`` array, finite and
+        nonnegative, the iteration limit an integer.
     residual : xarray.DataArray
-        Residual whose layout has already been checked. Its time and polarization
-        sizes define the control planes. This function does not load its pixels.
+        Residual whose layout is already checked. Its pixels are not read.
+    mode : ImagingMode
+        The planes of a cube are its channels; the Taylor stack of a continuum
+        image has one frequency plane.
     """
     import numpy as np
 
     from astroviper.utils.value_checks import require_finite_real
 
-    # --- Plane correspondence ---
-    # Check all limits before the first plane can be modified by a backend.
-    expected_shape = (residual.sizes["time"], 1, residual.sizes["polarization"])
+    expected_shape = (
+        residual.sizes["time"],
+        residual.sizes["frequency"] if mode.imaging_kind == "cube" else 1,
+        residual.sizes["polarization"],
+    )
     for name in ("threshold_per_cycle", "max_iter_per_cycle_updated"):
         if name not in controls:
             continue
@@ -1709,10 +1694,6 @@ def check_continuum_model_controls(controls, residual):
             raise ValueError(
                 f"{name} must be scalar or have per-plane shape {expected_shape}."
             )
-
-        # --- Physical limit values ---
-        # Iteration counts cannot be fractional; neither stopping limit may be
-        # negative. Configuration defaults are resolved by consumers, not here.
         if np.any(values < 0) or (
             name == "max_iter_per_cycle_updated" and values.dtype.kind not in "iu"
         ):
