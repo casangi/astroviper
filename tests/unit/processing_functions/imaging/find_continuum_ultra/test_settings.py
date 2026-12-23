@@ -402,10 +402,10 @@ def _port_settings(window, directory):
             ),
             "n_l": image_info[5],
             "n_m": image_info[6],
-            "cell_l_arcsec": image_info[3],
-            "cell_m_arcsec": image_info[4],
-            "beam_major_arcsec": psf_info[0],
-            "beam_minor_arcsec": psf_info[1],
+            "cell_l": image_info[3] * RAD_PER_ARCSEC,
+            "cell_m": image_info[4] * RAD_PER_ARCSEC,
+            "beam_major": psf_info[0] * RAD_PER_ARCSEC,
+            "beam_minor": psf_info[1] * RAD_PER_ARCSEC,
             "max_baseline": max_baseline,
             "is_time_division_mode": findContinuum.tdmSpectrum(width, nchan),
             "is_time_division_mode_for_telescope": findContinuum.tdmSpectrum(
@@ -448,13 +448,22 @@ def _port_settings(window, directory):
         }
 
 
+#: The fields that findContinuum computes from angles in arcsec, here in radians.
+FIELDS_FROM_ANGLES = ("cell_l", "cell_m", "beam_major", "beam_minor", "max_baseline")
+
+
 def _assert_equal_settings(settings, expected):
-    """Every field equal bit for bit, of the field's type."""
+    """Every field equal, of the field's type: bit for bit, or to 14 digits where
+    findContinuum converts the unit of an angle."""
     for field, annotation in FindContinuumSettings.__annotations__.items():
         value = getattr(settings, field)
         assert type(value) is annotation, field
         if field == "primary_beam_mean_channels":
             assert value == expected[field]
+        elif field in FIELDS_FROM_ANGLES:
+            np.testing.assert_allclose(
+                value, expected[field], rtol=1e-14, err_msg=field
+            )
         else:
             assert np.array_equal(
                 np.float64(value), np.float64(expected[field]), equal_nan=True
@@ -472,7 +481,7 @@ def test_settings_of_the_reference_windows_equal_the_ports(name, tmp_path):
         settings.n_baseline_channels,
         settings.n_rounds_after_original,
         settings.n_bin,
-    ) == known
+    ) == (pytest.approx(known[0], rel=1e-14), *known[1:])
     assert settings.bad_atmosphere == name.endswith("badatm")
 
 
@@ -532,10 +541,8 @@ def test_moment_channel_weights_equal_the_ports():
         )
 
 
-def test_max_baseline_equals_findcontinuums_arithmetic():
-    """getImageInfo's arithmetic on the port's beam in arcsec: the root is the
-    C pow of a NumPy scalar, which differs from sqrt in some of these cases on
-    platforms whose pow is not correctly rounded (3 of them on macOS arm64)."""
+def test_max_baseline_equals_findcontinuums():
+    """getImageInfo's value, which it computes from the beam in arcsec."""
     rng = np.random.default_rng(15)
     for _ in range(5000):
         major, minor = sorted(10 ** rng.uniform(-7.5, -4.5, 2), reverse=True)
@@ -548,19 +555,20 @@ def test_max_baseline_equals_findcontinuums_arithmetic():
             IMAGE_INFO_CONSTANTS["ARCSEC_PER_RAD"],
         )["maxBaseline"]
         fits = _beam_fits([[[major, minor, 0.0]]])
-        assert max_baseline_from_beam_fits(fits, first_frequency)[0] == expected
+        assert max_baseline_from_beam_fits(fits, first_frequency)[0] == pytest.approx(
+            expected, rel=1e-14
+        )
 
 
 def test_max_baseline_widens_float32_beam_fits_first():
     beams = np.zeros((2, 1, 3), np.float32)
     beams[:, 0, 0], beams[:, 0, 1] = IMAGING_MAJOR, IMAGING_MINOR
-    expected = (92.46267128374839, 4.5644650739476855, 1.8523081577192826)
-    assert max_baseline_from_beam_fits(_beam_fits(beams), 230e9) == expected
-    assert max_baseline_from_beam_fits(_beam_fits(beams.astype(float)), 230e9) == (
-        expected
-    )
-    # Converted in float32, the major axis would be another value.
-    assert float(np.median(np.degrees(IMAGING_MAJOR) * 3600.0)) != expected[1]
+    result = max_baseline_from_beam_fits(_beam_fits(beams), 230e9)
+    assert result == max_baseline_from_beam_fits(_beam_fits(beams.astype(float)), 230e9)
+    assert result[0] == pytest.approx(92.46267128374839, rel=1e-14)
+    # In float32, the median of the major axis is another value.
+    assert result[1] == np.median(IMAGING_MAJOR.astype(float))
+    assert result[1] != float(np.median(IMAGING_MAJOR))
 
 
 @pytest.mark.parametrize(

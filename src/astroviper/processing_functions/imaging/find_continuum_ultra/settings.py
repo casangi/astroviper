@@ -21,7 +21,6 @@ from astroviper.processing_functions.imaging.find_continuum_ultra.step_results i
 )
 from astroviper.utils.param_docs import shares_param_docs
 
-ARCSEC_PER_RAD = 206264.80624709636  # fC 7368
 # km/s, of the radio velocity whose channel widths weight moment 0, and of the
 # channel width in km/s (fC 1757).
 SPEED_OF_LIGHT_KM_S = 299792.458
@@ -99,7 +98,7 @@ def moment_channel_weights(
     return np.abs(np.gradient(velocity)) if n_channels > 1 else np.ones(1)
 
 
-def pixel_cells_arcsec(l: np.ndarray, m: np.ndarray) -> tuple[float, float]:
+def pixel_cells(l: np.ndarray, m: np.ndarray) -> tuple[float, float]:
     """The pixel cells of an image (fC 7368, 7410-7417).
 
     Parameters
@@ -109,14 +108,10 @@ def pixel_cells_arcsec(l: np.ndarray, m: np.ndarray) -> tuple[float, float]:
 
     Returns
     -------
-    cell_l_arcsec, cell_m_arcsec : float
-        ``(l[1] - l[0]) * 206264.80624709636`` and the same along ``m``
-        (arcsec, signed).
+    cell_l, cell_m : float
+        ``l[1] - l[0]`` and the same along ``m`` (rad, signed).
     """
-    return (
-        float(l[1] - l[0]) * ARCSEC_PER_RAD,
-        float(m[1] - m[0]) * ARCSEC_PER_RAD,
-    )
+    return float(l[1] - l[0]), float(m[1] - m[0])
 
 
 def max_baseline_from_beam_fits(
@@ -139,12 +134,10 @@ def max_baseline_from_beam_fits(
     Returns
     -------
     max_baseline : float
-        ``2.99792458e8 / ((first_frequency (major minor)**0.5) /
-        206264.80624709636)`` (m) in findContinuum's order of operations; 0.0
-        unless the major axis is positive.
-    beam_major_arcsec, beam_minor_arcsec : float
-        Medians over the channels of the Stokes I axes, converted to arcsec
-        after widening to float64.
+        ``c / (first_frequency (major minor)**0.5)`` (m); 0.0 unless the major
+        axis is positive.
+    beam_major, beam_minor : float
+        Medians over the channels of the Stokes I axes (rad), as float64.
 
     Raises
     ------
@@ -165,14 +158,10 @@ def max_baseline_from_beam_fits(
         .values,
         dtype=np.float64,
     )
-    beam_major = np.median(np.degrees(values[:, 0]) * 3600.0)
-    beam_minor = np.median(np.degrees(values[:, 1]) * 3600.0)
-    frequency_ghz = first_frequency * 1e-9
-    # The power of a NumPy scalar is C pow, as findContinuum's, where an array
-    # takes sqrt; its division gives inf, not an error, for a zero minor axis.
+    beam_major, beam_minor = np.median(values[:, :2], axis=0)
+    # The division of a NumPy scalar gives inf, not an error, for a zero minor axis.
     max_baseline = (
-        SPEED_OF_LIGHT
-        / ((1e9 * frequency_ghz * (beam_major * beam_minor) ** 0.5) / ARCSEC_PER_RAD)
+        SPEED_OF_LIGHT / (first_frequency * np.sqrt(beam_major * beam_minor))
         if beam_major > 0
         else 0.0
     )
@@ -493,8 +482,8 @@ def find_continuum_settings(
         linear_spectral_axis(frequency)
     )
     channel_width = abs(channel_increment)
-    cell_l_arcsec, cell_m_arcsec = pixel_cells_arcsec(l, m)
-    max_baseline, beam_major_arcsec, beam_minor_arcsec = max_baseline_from_beam_fits(
+    cell_l, cell_m = pixel_cells(l, m)
+    max_baseline, beam_major, beam_minor = max_baseline_from_beam_fits(
         beam_fit_params_point_spread_function, first_frequency
     )
     is_time_division_mode_for_telescope = is_time_division_mode(
@@ -524,10 +513,10 @@ def find_continuum_settings(
         ),
         n_l=len(l),
         n_m=len(m),
-        cell_l_arcsec=cell_l_arcsec,
-        cell_m_arcsec=cell_m_arcsec,
-        beam_major_arcsec=beam_major_arcsec,
-        beam_minor_arcsec=beam_minor_arcsec,
+        cell_l=cell_l,
+        cell_m=cell_m,
+        beam_major=beam_major,
+        beam_minor=beam_minor,
         max_baseline=max_baseline,
         is_time_division_mode=is_time_division_mode(channel_width, n_channels),
         is_time_division_mode_for_telescope=is_time_division_mode_for_telescope,

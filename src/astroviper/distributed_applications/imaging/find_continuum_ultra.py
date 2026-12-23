@@ -910,10 +910,10 @@ def _round_zero(
         primary_beam_mean_map,
         n_valid_voxels,
         BeamGeometry(
-            settings.beam_major_arcsec,
-            settings.beam_minor_arcsec,
-            settings.cell_l_arcsec,
-            settings.cell_m_arcsec,
+            settings.beam_major,
+            settings.beam_minor,
+            settings.cell_l,
+            settings.cell_m,
             settings.max_baseline,
         ),
     )
