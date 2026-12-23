@@ -5,9 +5,10 @@
 rfft2 without ``s``, a complex plane's ifft in place and irfft with ``n`` along a
 plane's last axis run numpy's 1-D transforms on blocks of lines of each plane, or
 one aligned row at a time when the array is not aligned, with the bits of numpy's
-own transforms; under ``"pyfftw"`` an unaligned complex array transformed in place
-goes through pyFFTW's line path, and a plane's rfft2 and irfft2, and ifft and irfft
-with ``norm="forward"``, run direct ``pyfftw.FFTW`` plans; every other call is the
+own transforms; under ``"pyfftw"`` a complex transform without ``s`` and ``norm``, a
+plane's rfft2 and irfft2, and ifft and irfft with ``norm="forward"`` run direct
+``pyfftw.FFTW`` plans, on one aligned line at a time when a complex array is not
+aligned; every other call is the
 library's own transform. The shifts, the sample frequencies and ``next_fast_len``
 are the libraries' own.
 """
@@ -82,8 +83,7 @@ def _laid_out(values, layout):
 
 def _peak(call):
     """Peak traced memory of ``call()`` above the memory traced before it, after one
-    untraced call (a process's first call of the module imports config_check). The
-    thread of pyFFTW's plan cache copies the cache's dictionary at each cull, about
+    untraced call (which may import a library). The thread of pyFFTW's plan cache copies the cache's dictionary at each cull, about
     every 0.1 s (pyFFTW's keepalive time, which the module keeps); culls are put off
     during the measured call."""
     call()
@@ -111,10 +111,8 @@ def _peak(call):
 def test_each_option_gives_its_library_bits(
     fft_backend, name, shape, axes, dtype, layout, overwrite_x
 ):
-    """numpy's in-place blocks and aligned row stay within 8 eps of the peak of
-    numpy's own 2-D transform; scipy and pyFFTW's interface are called as given;
-    pyFFTW's line path gives its own bits, within 8 eps of the peak of the
-    interface's."""
+    """numpy's in-place blocks and aligned row and pyFFTW's direct plans stay within
+    8 eps of the peak of the library's own 2-D transform; scipy is called as given."""
     values = _values(shape, dtype, sum(shape))
     x = _laid_out(values, layout)
     got = getattr(fft, name)(
@@ -125,24 +123,16 @@ def test_each_option_gives_its_library_bits(
         fft_backend=fft_backend,
     )
     assert got.dtype == dtype and got.shape == shape
-    line_path = fft_backend == "pyfftw" and overwrite_x and layout == "spilled"
-    if fft_backend == "numpy":
-        _assert_within_rounding(got, getattr(np.fft, name)(values.copy(), axes=axes))
-        return
-    if line_path:
-        expected = _spilled(values)
-        fft._fftw_unaligned_inplace(expected, axes, 1, inverse=name == "ifft2")
-        interface = getattr(pyfftw.interfaces.scipy_fft, name)(values.copy(), axes=axes)
-        bound = 8 * np.finfo(dtype).eps * np.abs(interface).max()
-        assert np.abs(got - interface).max() <= bound
-    else:
-        expected = getattr(LIBRARIES[fft_backend], name)(
+    if fft_backend == "scipy":
+        expected = getattr(scipy.fft, name)(
             _laid_out(values, layout), axes=axes, overwrite_x=overwrite_x, workers=1
         )
-    np.testing.assert_array_equal(got, expected)
-    if overwrite_x and (fft_backend == "numpy" or line_path):
-        assert got is x
-    elif not overwrite_x:
+        np.testing.assert_array_equal(got, expected)
+    else:
+        library = getattr(LIBRARIES[fft_backend], name)
+        _assert_within_rounding(got, library(values.copy(), axes=axes))
+        assert (got is x) == overwrite_x
+    if not overwrite_x:
         np.testing.assert_array_equal(x, values)
 
 
@@ -183,10 +173,9 @@ def test_numpy_passes_take_norm(name, norm, layout):
 def test_only_the_selected_library_transforms(fft_backend, layout, monkeypatch):
     """The transforms of the other libraries are never called; under "numpy" a
     complex array, transformed in place or not, goes through numpy's 1-D
-    transforms only; under "pyfftw" an unaligned complex plane transformed in
-    place builds one pyfftw.FFTW plan per axis and calls no transform of the
-    interface, and an unaligned real plane takes the interface's transform,
-    not the line path."""
+    transforms only; under "pyfftw" a complex plane builds direct pyfftw.FFTW
+    plans, one for an aligned plane and one per axis for another, and calls no
+    transform of the interface, which a real plane takes."""
     called = []
     for backend, library in LIBRARIES.items():
         for function_name in LIBRARY_TRANSFORMS:
@@ -209,8 +198,8 @@ def test_only_the_selected_library_transforms(fft_backend, layout, monkeypatch):
         plans.append(kwargs.get("threads"))
         return real_plan(*args, **kwargs)
 
-    line_path = fft_backend == "pyfftw" and layout == "spilled"
-    if line_path:
+    direct = fft_backend == "pyfftw"
+    if direct:
         monkeypatch.setattr(pyfftw, "FFTW", plan)
     values = _values((64, 80), np.complex128)
     for overwrite_x in (True, False) if fft_backend == "numpy" else (True,):
@@ -221,16 +210,12 @@ def test_only_the_selected_library_transforms(fft_backend, layout, monkeypatch):
                 processing_function_threads=1,
                 fft_backend=fft_backend,
             )
-    if line_path:
-        assert called == [] and plans == [1, 1, 1, 1]
-
-        def refuse_line_path(*args, **kwargs):
-            raise AssertionError("a real plane took the line path")
-
-        monkeypatch.setattr(fft, "_fftw_unaligned_inplace", refuse_line_path)
+    if direct:
+        assert called == []
+        assert plans == [1] * (2 if layout == "aligned" else 4)
         for name in ("fft2", "ifft2"):
             getattr(fft, name)(
-                _spilled(values.real),
+                _laid_out(values.real, layout),
                 overwrite_x=True,
                 processing_function_threads=1,
                 fft_backend=fft_backend,
@@ -254,9 +239,9 @@ def test_unknown_names_are_refused(name):
 
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
 def test_counts_below_one(fft_backend, monkeypatch):
-    """numpy takes no count; scipy and pyFFTW's interface refuse 0 and a count below
-    -os.cpu_count() and take -1, None and 3; the line path hands the count to
-    pyfftw.FFTW as an unsigned int and reads None as the set_workers count."""
+    """numpy takes no count; scipy and pyFFTW refuse 0 and a count below
+    -os.cpu_count() and take -1, None and 3; pyFFTW's direct plans read None as the
+    set_workers count."""
     values = _values((32, 40), np.complex128)
     one = fft.ifft2(
         values.copy(), processing_function_threads=1, fft_backend=fft_backend
@@ -284,22 +269,19 @@ def test_counts_below_one(fft_backend, monkeypatch):
 
     monkeypatch.setattr(pyfftw, "FFTW", plan)
 
-    def line_path(count):
-        return fft.ifft2(
+    def transform(count):
+        fft.ifft2(
             _spilled(values),
             overwrite_x=True,
             processing_function_threads=count,
             fft_backend="pyfftw",
         )
 
-    line_path(0)
-    with pytest.raises(OverflowError):
-        line_path(-1)
-    plans.clear()
+    transform(-1)
     with scipy.fft.set_workers(3):
-        line_path(None)
-    line_path(None)
-    assert plans == [3, 3, 1, 1]
+        transform(None)
+    transform(None)
+    assert plans == [os.cpu_count()] * 2 + [3, 3, 1, 1]
 
 
 @pytest.mark.parametrize("fft_backend", ["numpy", "scipy", "pyfftw"])
@@ -398,11 +380,14 @@ def test_numpy_blocks_stay_in_one_plane_of_a_stack():
     assert peak <= 2 * 8 * 256 * 16 + BOOKKEEPING
 
 
-def test_scipy_transforms_an_aligned_plane_in_place():
+@pytest.mark.parametrize("name", ["fft2", "ifft2"])
+@pytest.mark.parametrize("fft_backend", ["scipy", "pyfftw"])
+def test_an_aligned_plane_is_transformed_in_place(fft_backend, name):
     x = _values((512, 512), np.complex128)
-    peak, got = _peak(lambda: fft.ifft2(x, overwrite_x=True, fft_backend="scipy"))
+    transform = getattr(fft, name)
+    peak, got = _peak(lambda: transform(x, overwrite_x=True, fft_backend=fft_backend))
     assert np.shares_memory(got, x)
-    assert peak <= 4096
+    assert peak <= BOOKKEEPING
 
 
 # The forms of the restore and the automatic mask: a plane's rfft2 (also zero padded

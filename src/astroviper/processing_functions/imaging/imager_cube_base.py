@@ -294,7 +294,7 @@ class ImagerCube(Imager):
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
         image_data_group_out_modified=None,
-        fft_backend="scipy",
+        fft_backend="pyfftw",
         *,
         input_checked: bool = False,
     ):

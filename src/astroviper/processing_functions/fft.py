@@ -4,7 +4,7 @@
 pyFFTW. The transforms take ``scipy.fft``'s arguments, its ``workers`` named
 ``processing_function_threads``, and ``fft_backend``. The shifts, their fold into sign
 checkerboards on even axes, the sample frequencies and ``next_fast_len`` do not depend on
-the library. AGENTS.md section 6 states the memory each library takes. The C++ kernels
+the library. The module depends on nothing else in AstroVIPER. The C++ kernels
 transform with pocketfft through ``processing_functions/include/fft.hpp``.
 """
 
@@ -16,6 +16,7 @@ from numpy.fft import fftfreq, fftshift, ifftshift, rfftfreq
 from scipy.fft import next_fast_len
 
 __all__ = [
+    "check_fft_backend",
     "fft2",
     "ifft2",
     "rfft2",
@@ -35,14 +36,47 @@ _NUMPY_LINES = 8
 _FFTW_FLAGS = ("FFTW_ESTIMATE", "FFTW_UNALIGNED")
 
 
+def check_fft_backend(backend):
+    """Require a supported and locally importable FFT implementation.
+
+    Parameters
+    ----------
+    backend : {'numpy', 'scipy', 'pyfftw'}
+        FFT implementation to validate and import.
+
+    Returns
+    -------
+    module
+        The FFT module of the library: ``numpy.fft``, ``scipy.fft`` or
+        ``pyfftw.interfaces.scipy_fft``.
+
+    Raises
+    ------
+    ValueError
+        The backend name is unsupported.
+    ImportError
+        The selected FFT implementation is not installed.
+    """
+    from importlib import import_module
+
+    if backend not in ("numpy", "scipy", "pyfftw"):
+        raise ValueError(
+            f"Unknown FFT backend {backend!r}; fft_backend must be 'numpy', 'scipy' "
+            "or 'pyfftw'."
+        )
+    return import_module(
+        {
+            "numpy": "numpy.fft",
+            "scipy": "scipy.fft",
+            "pyfftw": "pyfftw.interfaces.scipy_fft",
+        }[backend]
+    )
+
+
 def _library(fft_backend):
     """The FFT module of ``fft_backend``, checked by ``check_fft_backend``; under
     ``"pyfftw"`` the plan cache is enabled, so that repeated transforms of one shape
     reuse their plans."""
-    from astroviper.processing_functions.imaging.config_check._common import (
-        check_fft_backend,
-    )
-
     library = check_fft_backend(fft_backend)
     if fft_backend == "pyfftw":
         import pyfftw
@@ -100,33 +134,6 @@ def fold_shift_checkerboard(arr, axes, centred=False):
         arr *= sign.reshape(shape)
 
 
-def _fftw_unaligned_inplace(work, axes, processing_function_threads, inverse):
-    """Transform external unaligned storage in place using only one aligned line of
-    scratch.
-
-    FFTW requires natural alignment even with SIMD disabled. A separable FFT
-    lets spilled buffers stay in place while each row/column uses a reusable
-    aligned line; no plane-sized realignment copy is needed.
-    """
-    import pyfftw
-
-    for axis in axes:
-        lines = np.moveaxis(work, axis, -1)
-        scratch = pyfftw.empty_aligned(lines.shape[-1], dtype=work.dtype)
-        plan = pyfftw.FFTW(
-            scratch,
-            scratch,
-            direction="FFTW_BACKWARD" if inverse else "FFTW_FORWARD",
-            flags=("FFTW_ESTIMATE",),
-            threads=processing_function_threads,
-        )
-        for index in np.ndindex(lines.shape[:-1]):
-            np.copyto(scratch, lines[index])
-            plan()
-            np.copyto(lines[index], scratch)
-        del plan, scratch
-
-
 def _fftw_threads(processing_function_threads):
     """The count as scipy.fft reads it: ``0`` is refused and a negative ``n`` is
     ``os.cpu_count() + 1 + n``; ``None`` is the count of ``scipy.fft.set_workers``."""
@@ -134,6 +141,35 @@ def _fftw_threads(processing_function_threads):
         return scipy.fft.get_workers()
     with scipy.fft.set_workers(processing_function_threads):
         return scipy.fft.get_workers()
+
+
+def _fftw_transform2(x, axes, processing_function_threads, inverse):
+    """fft2 or ifft2 of the complex array ``x``, in place, with direct
+    ``pyfftw.FFTW`` plans; pyFFTW's interface takes up to three more arrays.
+
+    FFTW needs the natural alignment of the type. An array without it, as Dask
+    hands over after spilling, goes through one aligned line, axis by axis.
+    """
+    import pyfftw
+
+    options = {
+        "direction": "FFTW_BACKWARD" if inverse else "FFTW_FORWARD",
+        "flags": ("FFTW_ESTIMATE",),
+        "threads": _fftw_threads(processing_function_threads),
+    }
+    if x.flags.aligned:
+        pyfftw.FFTW(x, x, axes=axes, **options)()
+        return x
+    for axis in axes:
+        lines = np.moveaxis(x, axis, -1)
+        scratch = pyfftw.empty_aligned(lines.shape[-1], dtype=x.dtype)
+        plan = pyfftw.FFTW(scratch, scratch, **options)
+        for index in np.ndindex(lines.shape[:-1]):
+            np.copyto(scratch, lines[index])
+            plan()
+            np.copyto(lines[index], scratch)
+        del plan, scratch
+    return x
 
 
 def _fftw_rfft2(x, processing_function_threads, s=None):
@@ -240,21 +276,9 @@ def _transform2(
             return _numpy_lines(function, out, out, first, second, norm=norm)
         transform = library.ifft2 if inverse else library.fft2
         return transform(x, s=s, axes=axes, norm=norm)
-    if (
-        fft_backend == "pyfftw"
-        and overwrite_x
-        and s is None
-        and norm is None
-        and x.dtype.kind == "c"
-        and not x.flags.aligned
-    ):
-        threads = (
-            scipy.fft.get_workers()
-            if processing_function_threads is None
-            else processing_function_threads
-        )
-        _fftw_unaligned_inplace(x, axes, threads, inverse)
-        return x
+    if fft_backend == "pyfftw" and s is None and norm is None and x.dtype.kind == "c":
+        work = x if overwrite_x else np.array(x)
+        return _fftw_transform2(work, axes, processing_function_threads, inverse)
     transform = library.ifft2 if inverse else library.fft2
     return transform(
         x,
@@ -289,16 +313,15 @@ def fft2(
         ``x`` without ``s`` is transformed by numpy's 1-D transforms, 8 lines of a
         plane at a time, or one aligned row at a time when ``x`` is not aligned: in
         place with ``overwrite_x``, else into one new array. Under ``"pyfftw"`` a
-        complex ``x`` that is not aligned, without ``s`` and ``norm``, is
-        transformed in place through one aligned row with ``overwrite_x``.
+        complex ``x`` without ``s`` and ``norm`` is transformed by direct
+        ``pyfftw.FFTW`` plans, one aligned line at a time when ``x`` is not aligned:
+        in place with ``overwrite_x``, else in one new array.
     processing_function_threads : int, optional
-        Threads, handed as given to scipy.fft (its ``workers``) and pyFFTW, whose
-        scipy interfaces refuse ``0`` and read a negative ``n`` (down to
-        ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``; ``None`` is the count of
-        ``scipy.fft.set_workers``, 1 outside it. The aligned row of ``"pyfftw"``
-        hands the count to ``pyfftw.FFTW``, which takes it as an unsigned int (a
-        negative count raises OverflowError). numpy.fft takes no count: under
-        ``"numpy"`` the transform runs one thread whatever the count.
+        Threads, as ``scipy.fft`` takes its ``workers``: ``0`` is refused, a
+        negative ``n`` (down to ``-os.cpu_count()``) is ``os.cpu_count() + 1 + n``,
+        and ``None`` is the count of ``scipy.fft.set_workers``, 1 outside it.
+        numpy.fft takes no count: under ``"numpy"`` the transform runs one thread
+        whatever the count.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
 
@@ -349,16 +372,15 @@ def ifft2(
         ``x`` without ``s`` is transformed by numpy's 1-D transforms, 8 lines of a
         plane at a time, or one aligned row at a time when ``x`` is not aligned: in
         place with ``overwrite_x``, else into one new array. Under ``"pyfftw"`` a
-        complex ``x`` that is not aligned, without ``s`` and ``norm``, is
-        transformed in place through one aligned row with ``overwrite_x``.
+        complex ``x`` without ``s`` and ``norm`` is transformed by direct
+        ``pyfftw.FFTW`` plans, one aligned line at a time when ``x`` is not aligned:
+        in place with ``overwrite_x``, else in one new array.
     processing_function_threads : int, optional
-        Threads, handed as given to scipy.fft (its ``workers``) and pyFFTW, whose
-        scipy interfaces refuse ``0`` and read a negative ``n`` (down to
-        ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``; ``None`` is the count of
-        ``scipy.fft.set_workers``, 1 outside it. The aligned row of ``"pyfftw"``
-        hands the count to ``pyfftw.FFTW``, which takes it as an unsigned int (a
-        negative count raises OverflowError). numpy.fft takes no count: under
-        ``"numpy"`` the transform runs one thread whatever the count.
+        Threads, as ``scipy.fft`` takes its ``workers``: ``0`` is refused, a
+        negative ``n`` (down to ``-os.cpu_count()``) is ``os.cpu_count() + 1 + n``,
+        and ``None`` is the count of ``scipy.fft.set_workers``, 1 outside it.
+        numpy.fft takes no count: under ``"numpy"`` the transform runs one thread
+        whatever the count.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
 
@@ -412,7 +434,7 @@ def rfft2(
         that is not aligned through one aligned row, on one thread), then its columns
         in place.
     processing_function_threads : int, optional
-        As ``fft2``; the direct plans read the count as ``scipy.fft`` does.
+        As ``fft2``.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
 
@@ -474,7 +496,7 @@ def irfft2(
         transformed by direct ``pyfftw.FFTW`` plans: the columns of a copy in place,
         then the rows into the new plane.
     processing_function_threads : int, optional
-        As ``fft2``; the direct plans read the count as ``scipy.fft`` does.
+        As ``fft2``.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
 
@@ -535,7 +557,7 @@ def ifft(
         ``"pyfftw"`` a complex aligned ``x`` with ``norm="forward"`` by an in-place
         ``pyfftw.FFTW`` plan.
     processing_function_threads : int, optional
-        As ``fft2``; the direct plan reads the count as ``scipy.fft`` does.
+        As ``fft2``.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
 
@@ -610,7 +632,7 @@ def irfft(
         ``"pyfftw"`` a complex aligned ``x`` of ``n // 2 + 1`` points along ``axis``,
         with ``norm="forward"``, by a direct ``pyfftw.FFTW`` plan into a new array.
     processing_function_threads : int, optional
-        As ``fft2``; the direct plan reads the count as ``scipy.fft`` does.
+        As ``fft2``.
     fft_backend : {"numpy", "scipy", "pyfftw"}
         FFT library.
 

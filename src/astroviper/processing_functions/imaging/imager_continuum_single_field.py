@@ -344,7 +344,7 @@ class ImagerContinuumSingleField(ImagerContinuum):
         restoration_output="apparent",
         restoring_beam=None,
         input_checked=False,
-        fft_backend="scipy",
+        fft_backend="pyfftw",
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are divided by the primary-beam Taylor polynomial before they are restored."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (

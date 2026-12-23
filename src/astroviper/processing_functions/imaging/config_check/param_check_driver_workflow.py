@@ -2,8 +2,8 @@
 
 import numpy as np
 
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check._common import (
-    check_fft_backend,
     configured_imager,
     require_boolean,
     require_finite_real,
@@ -84,7 +84,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # --- FFT library of the restore ---
     # Refuse an unknown or missing library before any product is restored.
     if "fft_backend" in config:
-        check_fft_backend(config["fft_backend"])
+        fft.check_fft_backend(config["fft_backend"])
 
     # --- Primary-beam cutoff ---
     # The fractional cutoff must be one finite value in the interval [0, 1].

@@ -397,7 +397,7 @@ def check_gaussian_spatial_hessian(
 
 @shares_param_docs
 def check_psf_spatial_hessian(
-    psf, *, precision, cell_size=None, context=None, fft_backend="numpy"
+    psf, *, precision, cell_size=None, context=None, fft_backend="pyfftw"
 ):
     """Assess every half-Fourier mode of an actual Taylor PSF stack.
 
@@ -413,7 +413,7 @@ def check_psf_spatial_hessian(
         Angular pixel sizes in radians. Without these, report cycles per pixel.
     context : mapping, optional
         Time/polarization identifiers.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "numpy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.

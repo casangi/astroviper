@@ -1,5 +1,6 @@
 """The clean mask of a continuum model update."""
 
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.utils.taylor_planes import (
     plane_zero,
     plane_zero_cube,
@@ -80,7 +81,7 @@ def make_auto_mask_continuum(
     processing_function_threads=1,
     image_data_group_in_name="residual",
     image_data_group_out_name="residual",
-    fft_backend="scipy",
+    fft_backend="pyfftw",
     *,
     input_checked: bool = False,
 ):
@@ -125,7 +126,7 @@ def make_auto_mask_continuum(
         Data group of the residual. Default ``"residual"``.
     image_data_group_out_name : str, optional
         Data group that gets the mask. Default ``"residual"``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
         kernels' FFTs do not use it.
@@ -142,9 +143,6 @@ def make_auto_mask_continuum(
         ``"planes_stopped"``, ``(time, 1, polarization)`` bool.
     """
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._common import (
-            check_fft_backend,
-        )
         from astroviper.processing_functions.imaging.config_check._predicates import (
             check_auto_mask_params,
             check_primary_beam_limit,
@@ -152,7 +150,7 @@ def make_auto_mask_continuum(
 
         check_auto_mask_params(auto_mask_params)
         check_primary_beam_limit(primary_beam_limit)
-        check_fft_backend(fft_backend)
+        fft.check_fft_backend(fft_backend)
 
     import numpy as np
 

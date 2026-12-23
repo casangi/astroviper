@@ -66,7 +66,7 @@ def feather(
     selection: dict | None = None,
     thread_info=None,
     processing_function_threads: int = 1,
-    fft_backend: str = "scipy",
+    fft_backend: str = "pyfftw",
     compressor=None,
     io_engine: str = "chunk",
     output_image_format: str = "zarr",
@@ -119,7 +119,7 @@ def feather(
         ``n`` (down to ``-os.cpu_count()``) as ``os.cpu_count() + 1 + n``.
         numpy.fft takes no count: under ``"numpy"`` the Python FFTs run one
         thread.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT backend used by the feather combination (``"numpy"``, ``"scipy"`` or ``"pyfftw"``).
     compressor : numcodecs compressor
         Compressor applied to each on-disk ``SKY`` chunk.

@@ -5,8 +5,7 @@ scipy.fft, scipy.fftpack or pyFFTW with an import statement, takes the ``fft`` o
 ``fftpack`` attribute of a name bound to numpy or scipy, or uses one of the
 scipy.signal and astropy functions listed here, which transform inside (also as
 attributes of a bare ``scipy`` or ``astropy``); no module passes a string naming one
-of the libraries to ``import_module`` or ``__import__``, except ``check_fft_backend``,
-which imports the library to check that it is installed; the module's transforms are
+of the libraries to ``import_module`` or ``__import__``; the module's transforms are
 called with ``fft_backend=``; and the module is imported as
 ``from astroviper.processing_functions import fft``, so that its functions are looked
 up at call time.
@@ -49,11 +48,6 @@ SIGNAL_TRANSFORMING = {
 ASTROPY_TRANSFORMING = {"convolve_fft"}
 #: The module's functions that take ``fft_backend``.
 MODULE_TRANSFORMS = {"fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft", "set_workers"}
-#: The one function that may import a library by name: (file, function).
-DYNAMIC_IMPORT = (
-    "processing_functions/imaging/config_check/_common.py",
-    "check_fft_backend",
-)
 
 
 def _names_library(name):
@@ -74,11 +68,6 @@ def _dotted(node):
 def _findings(path, file):
     """(file, line, kind, text) of every use of an FFT library in one file."""
     tree = ast.parse(path.read_bytes(), filename=str(path))
-    function_of = {}
-    for function in ast.walk(tree):
-        if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
-            for node in ast.walk(function):
-                function_of[id(node)] = function.name
     found = []
     numpy_scipy, signal, convolution, module = set(), set(), set(), set()
     for node in ast.walk(tree):
@@ -157,12 +146,9 @@ def _findings(path, file):
                 }
             )
             if named:
-                kind = (
-                    "allowed dynamic import"
-                    if (file, function_of.get(id(node))) == DYNAMIC_IMPORT
-                    else "dynamic import"
+                found.append(
+                    (node.lineno, "dynamic import", f"{name}({', '.join(named)})")
                 )
-                found.append((node.lineno, kind, f"{name}({', '.join(named)})"))
         if (
             isinstance(function, ast.Attribute)
             and isinstance(function.value, ast.Name)
@@ -186,11 +172,27 @@ def _scan(source=None):
 
 
 def test_only_the_fft_module_uses_an_fft_library():
-    violations = [entry for entry in _scan() if entry[2] != "allowed dynamic import"]
-    assert violations == []
+    assert _scan() == []
 
 
-def test_check_fft_backend_is_the_one_dynamic_import():
-    """The exception is exact: the test fails when the check no longer imports."""
-    allowed = [entry for entry in _scan() if entry[2] == "allowed dynamic import"]
-    assert [entry[0] for entry in allowed] == [DYNAMIC_IMPORT[0]]
+def test_every_default_backend_is_the_same():
+    """A function called directly transforms with the library that the
+    applications use by default."""
+    defaults = {}
+    for path in sorted(SOURCE.rglob("*.py")):
+        for function in ast.walk(ast.parse(path.read_bytes())):
+            if not isinstance(function, ast.FunctionDef):
+                continue
+            arguments = function.args
+            positional = [*arguments.posonlyargs, *arguments.args]
+            given = positional[len(positional) - len(arguments.defaults) :]
+            pairs = [
+                *zip(given, arguments.defaults, strict=True),
+                *zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True),
+            ]
+            for argument, default in pairs:
+                if argument.arg == "fft_backend" and default is not None:
+                    where = f"{path.relative_to(SOURCE)}:{function.name}"
+                    defaults[where] = ast.literal_eval(default)
+    assert len(defaults) > 10
+    assert {where: name for where, name in defaults.items() if name != "pyfftw"} == {}

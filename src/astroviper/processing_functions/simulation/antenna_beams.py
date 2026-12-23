@@ -298,7 +298,7 @@ def make_zernike_jones_beam(
     parallactic_angle: np.ndarray,
     frequency: np.ndarray,
     beam_params: dict | None = None,
-    fft_backend: str = "numpy",
+    fft_backend: str = "pyfftw",
 ) -> xr.Dataset:
     """Jones beam images from Zernike aperture coefficients.
 
@@ -319,7 +319,7 @@ def make_zernike_jones_beam(
     beam_params : dict, optional
         ``mueller_selection`` (decides which Jones elements are needed),
         ``image_size``, ``fov_scaling``, ``zernike_freq_interp``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "numpy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library of the inverse transform of the aperture.
 
     Returns
@@ -515,7 +515,7 @@ def evaluate_beam_models(
     site_position: np.ndarray,
     beam_params: dict | None = None,
     direction_frame: str = "icrs",
-    fft_backend: str = "numpy",
+    fft_backend: str = "pyfftw",
 ) -> tuple[list, np.ndarray]:
     """Prepare beam models for a chunk: parallactic angles and Zernike → Jones images.
 
@@ -542,7 +542,7 @@ def evaluate_beam_models(
     site_position : np.ndarray, [3], metres (ITRF)
     beam_params : dict, optional
     direction_frame : str
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "numpy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library of :func:`make_zernike_jones_beam`.
 
     Returns

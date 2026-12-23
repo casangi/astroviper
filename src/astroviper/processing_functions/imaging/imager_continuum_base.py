@@ -668,7 +668,7 @@ class ImagerContinuum(Imager):
         processing_function_threads=1,
         image_data_group_in_name="residual",
         image_data_group_out_name="residual",
-        fft_backend="scipy",
+        fft_backend="pyfftw",
         *,
         input_checked: bool = False,
     ):
@@ -870,7 +870,7 @@ class ImagerContinuum(Imager):
         restoration_output="apparent",
         restoring_beam=None,
         input_checked=False,
-        fft_backend="scipy",
+        fft_backend="pyfftw",
     ):
         """Restore the continuum image of this imager.
 

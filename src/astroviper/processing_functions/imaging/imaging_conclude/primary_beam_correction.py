@@ -12,7 +12,7 @@ def correct_sky_by_primary_beam(
     beam_polarization_index=0,
     processing_function_threads=1,
     overwrite=True,
-    fft_backend="scipy",
+    fft_backend="pyfftw",
 ):
     """Primary beam corrected restored sky from the model and the residual.
 
@@ -71,7 +71,7 @@ def correct_sky_by_primary_beam(
     overwrite : bool, optional
         If ``True`` an existing corrected variable / group entry is
         overwritten.  Default ``True``.
-    fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
+    fft_backend : {"numpy", "scipy", "pyfftw"}, default "pyfftw"
         FFT library of the convolution.
 
     Returns

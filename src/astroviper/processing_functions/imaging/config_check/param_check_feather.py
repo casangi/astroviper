@@ -6,8 +6,8 @@ These checks neither open files nor insert configuration defaults.
 
 import numpy as np
 
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check._common import (
-    check_fft_backend,
     require_boolean,
     require_finite_real,
     require_mapping,
@@ -70,7 +70,7 @@ def check_feather_combination(sdfactor, axes, fft_backend):
         raise TypeError("feather axes must be a tuple or list of axis names.")
     if len(axes) != 2 or axes[0] == axes[1]:
         raise ValueError("feather axes must name two distinct axes.")
-    check_fft_backend(fft_backend)
+    fft.check_fft_backend(fft_backend)
 
 
 def check_feather_output(output_image_format, io_engine):

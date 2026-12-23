@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from astroviper.processing_functions import fft
 from astroviper.processing_functions.imaging.config_check._common import (
     configured_imager,
     imaging_weighting_scope,
@@ -61,11 +62,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- FFT implementation ---
     # Fail before allocating grids if the requested transform is unavailable.
     if "fft_backend" in config:
-        from astroviper.processing_functions.imaging.config_check._common import (
-            check_fft_backend,
-        )
-
-        check_fft_backend(config["fft_backend"])
+        fft.check_fft_backend(config["fft_backend"])
 
     # --- Kernel implementations ---
     # Fail before any data is read if a selected implementation is not built

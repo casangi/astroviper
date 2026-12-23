@@ -594,7 +594,7 @@ def test_inverse_rfft2_is_irfft2_bit_for_bit(shape, dtype, workers):
     spectrum = scipy.fft.rfft2(plane)
     spectrum *= beam.astype(dtype)
     expected = scipy.fft.irfft2(spectrum, s=shape, workers=workers)
-    result = _inverse_rfft2(spectrum.copy(), shape, workers)
+    result = _inverse_rfft2(spectrum.copy(), shape, workers, "scipy")
     assert result.dtype == expected.dtype == dtype
     assert result.shape == expected.shape == shape
     assert result.tobytes() == expected.tobytes()

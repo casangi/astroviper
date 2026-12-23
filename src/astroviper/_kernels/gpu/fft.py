@@ -301,12 +301,10 @@ def _signature(entry, reference):
 def _backend_available(backend):
     """Whether the reference can use ``backend``, decided as it decides it:
     by its ``check_fft_backend``, which imports the backend's FFT module."""
-    from astroviper.processing_functions.imaging.config_check._common import (
-        check_fft_backend,
-    )
+    from astroviper.processing_functions import fft as reference
 
     try:
-        check_fft_backend(backend)
+        reference.check_fft_backend(backend)
     except Exception:  # ImportError, or whatever a broken install raises
         return False
     return True

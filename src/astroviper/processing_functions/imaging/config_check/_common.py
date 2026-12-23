@@ -273,43 +273,6 @@ def configured_imager(config, *, mode):
     return IMAGERS[imager_name(mode, config.get("continuum_mode", "mfs"))]
 
 
-def check_fft_backend(backend):
-    """Require a supported and locally importable FFT implementation.
-
-    Parameters
-    ----------
-    backend : {'numpy', 'scipy', 'pyfftw'}
-        FFT implementation to validate and import.
-
-    Returns
-    -------
-    module
-        The FFT module of the library: ``numpy.fft``, ``scipy.fft`` or
-        ``pyfftw.interfaces.scipy_fft``.
-
-    Raises
-    ------
-    ValueError
-        The backend name is unsupported.
-    ImportError
-        The selected FFT implementation is not installed.
-    """
-    from importlib import import_module
-
-    if backend not in ("numpy", "scipy", "pyfftw"):
-        raise ValueError(
-            f"Unknown FFT backend {backend!r}; fft_backend must be 'numpy', 'scipy' "
-            "or 'pyfftw'."
-        )
-    return import_module(
-        {
-            "numpy": "numpy.fft",
-            "scipy": "scipy.fft",
-            "pyfftw": "pyfftw.interfaces.scipy_fft",
-        }[backend]
-    )
-
-
 def check_kernels(kernels):
     """Require a kernel selection whose implementations can run here.
 
