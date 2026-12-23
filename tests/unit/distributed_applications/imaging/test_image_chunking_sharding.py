@@ -233,7 +233,7 @@ class TestChannelMemoryOfTheMappingParallelism:
     ],
 )
 def test_configuration_layout_uses_actual_image_and_task_extents(chunks, shards, error):
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_output_layout,
     )
 

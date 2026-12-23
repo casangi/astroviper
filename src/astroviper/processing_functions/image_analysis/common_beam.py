@@ -235,7 +235,7 @@ def correcting_beam(beam_fit_params, restoring_beam):
     --------
     common_beam : The target of ``tclean``'s ``restoringbeam='common'``, with the recipe.
     """
-    from astroviper.processing_functions.imaging.config_check._predicates import (
+    from astroviper.processing_functions.imaging.config_check.predicates import (
         check_restoring_beam,
     )
 

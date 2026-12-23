@@ -210,7 +210,7 @@ def feather(
 
     # --- Supplied configuration and filesystem policy ---
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
         from astroviper.processing_functions.imaging.config_check.param_check_feather import (

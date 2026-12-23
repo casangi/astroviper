@@ -7,7 +7,7 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
     ImagingMode,
 )
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (

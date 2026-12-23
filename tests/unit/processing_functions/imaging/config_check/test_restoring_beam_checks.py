@@ -16,10 +16,10 @@ from astroviper.processing_functions.imaging.config_check import (
     check_config,
     check_driver_workflow,
 )
-from astroviper.processing_functions.imaging.config_check._output import (
+from astroviper.processing_functions.imaging.config_check.output import (
     check_kept_variables,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_restoring_beam,
 )
 from tests.unit.processing_functions.imaging.config_check.test_full_validation import (

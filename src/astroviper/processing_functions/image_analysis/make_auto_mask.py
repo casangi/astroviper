@@ -402,7 +402,7 @@ def make_auto_mask(
         did not change or changed by less than that percentage.
     """
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_auto_mask_params,
             check_primary_beam_limit,
         )

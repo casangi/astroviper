@@ -68,7 +68,7 @@ def test_kernel_edge_correction_is_rejected_during_parameter_check():
 
 
 def test_recipe_schema_requires_odd_support_before_constructing_a_kernel():
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_gridding_kernel_parameters,
     )
 

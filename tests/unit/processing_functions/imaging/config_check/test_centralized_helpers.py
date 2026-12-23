@@ -12,7 +12,7 @@ from astroviper.processing_functions.imaging.config_check.param_check_model_upda
 
 def test_kernel_resolver_delegates_without_rewriting_input(monkeypatch):
     checks = importlib.import_module(
-        "astroviper.processing_functions.imaging.config_check._gridding"
+        "astroviper.processing_functions.imaging.config_check.gridding"
     )
     from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (
         resolve_gridding_kernel_params,
@@ -29,7 +29,7 @@ def test_kernel_resolver_delegates_without_rewriting_input(monkeypatch):
 
 def test_beam_resolver_uses_the_preflight_predicate(monkeypatch):
     checks = importlib.import_module(
-        "astroviper.processing_functions.imaging.config_check._primary_beam"
+        "astroviper.processing_functions.imaging.config_check.primary_beam"
     )
     from astroviper.processing_functions.imaging.primary_beam.make_primary_beam import (
         resolve_primary_beam_params,

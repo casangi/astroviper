@@ -3258,7 +3258,7 @@ def image_continuum_single_field(
     image_params = dict(image_params)
     clean_mask_array = load_clean_mask(clean_mask, image_params["image_size"])
 
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CONTINUUM_SINGLE_FIELD,
         imaging_weighting_scope,
     )

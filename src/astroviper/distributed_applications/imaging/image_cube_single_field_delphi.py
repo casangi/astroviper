@@ -285,7 +285,7 @@ def image_cube_single_field_delphi(
             CUBE_SINGLE_FIELD,
             check_driver_workflow,
         )
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
         from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (

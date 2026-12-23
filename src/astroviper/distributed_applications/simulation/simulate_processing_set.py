@@ -447,7 +447,7 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         check_kernels,
     )
     from astroviper.processing_functions.simulation.antenna_beams import (

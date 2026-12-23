@@ -10,7 +10,7 @@ from astroviper.processing_functions.imaging.config_check import (
     CUBE_SINGLE_FIELD,
     check_driver_workflow,
 )
-from astroviper.processing_functions.imaging.config_check._output import (
+from astroviper.processing_functions.imaging.config_check.output import (
     check_output_layout,
 )
 
@@ -151,7 +151,7 @@ def test_fits_requires_a_frequency_vector():
     ],
 )
 def test_output_variable_names_require_a_vector(kept):
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
     )
 
@@ -166,7 +166,7 @@ def test_output_variable_names_require_a_vector(kept):
 def test_distributed_uv_outputs_are_refused_for_workflows_without_them(
     mode, continuum, key
 ):
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
     )
 
@@ -180,7 +180,7 @@ def test_zarr_v2_codec_contract_rejects_unknown_objects(monkeypatch):
     import zarr
     from numcodecs import Blosc
 
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_output_codec,
     )
 

@@ -138,7 +138,7 @@ def primary_beam_annulus_limits(
     the levels. Here a zero or NaN edge keeps the nominal levels.
     """
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_annulus_limits,
         )
 
@@ -235,10 +235,10 @@ def calculate_primary_beam_annulus_statistics(
         If a variable is dask-backed or the mask is not bool.
     """
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             require_boolean,
         )
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_annulus_limits,
         )
 

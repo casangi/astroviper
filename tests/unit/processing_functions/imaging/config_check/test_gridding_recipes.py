@@ -5,7 +5,7 @@ from copy import deepcopy
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.config_check._gridding import (
+from astroviper.processing_functions.imaging.config_check.gridding import (
     check_gridding_kernel_parameters,
 )
 from astroviper.processing_functions.imaging.gridding_convolution_functions.anti_alias_term import (

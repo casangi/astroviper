@@ -3,14 +3,14 @@
 import numpy as np
 
 from astroviper.processing_functions import fft
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
     imaging_weighting_scope,
     require_boolean,
     require_finite_real,
     require_mapping,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_briggs_robust,
     check_taylor_count,
 )
@@ -68,7 +68,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # Fail before any data is read if a selected implementation is not built
     # or cannot run here; None selects the reference kernels and imports nothing.
     if config.get("kernels") is not None:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 
@@ -77,7 +77,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- Implemented gridder ---
     # The single-field nodes implement the gridders of the registry; no fallback.
     if "gridder" in config:
-        from astroviper.processing_functions.imaging.config_check._gridding import (
+        from astroviper.processing_functions.imaging.config_check.gridding import (
             check_gridder,
         )
 
@@ -185,7 +185,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- Imager and gridder ---
     # The imager declares whether it forms channel images or grids all channels
     # together.
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_gridder,
     )
 
@@ -331,7 +331,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # --- MVC beam support ---
     # The cutoff is known before a primary-beam image is available.
     if "primary_beam_limit" in config:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
         )
 
@@ -363,7 +363,7 @@ def check_residual_update(config, *, mode, require_complete=False):
 
     # --- Primary-beam prescription ---
     # Explicit choices and physical apertures are known without a PSF.
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_continuum_primary_beam,
         check_cube_primary_beam,
     )
@@ -381,7 +381,7 @@ def check_residual_update(config, *, mode, require_complete=False):
     # Validate schema, padding and cached image-edge correction before gridding.
     # A gridder without a gridding kernel refuses a recipe.
     if "gridding_kernel_params" in config:
-        from astroviper.processing_functions.imaging.config_check._gridding import (
+        from astroviper.processing_functions.imaging.config_check.gridding import (
             check_gridding_kernel,
         )
 
@@ -545,7 +545,7 @@ def check_input_metadata(source, config, *, mode, measurement_set="input"):
         "frequency_coords" in image
         and configured_imager(config, mode=mode).images_channels
     ):
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             selected_frequency_mask,
         )
         from astroviper.processing_functions.imaging.utils.frequency_mapping import (
@@ -829,7 +829,7 @@ def check_continuum_beam_metadata(image_params, antenna_xds):
         the workflow so all tasks share the same metadata-derived apertures.
         The caller's configuration and antenna metadata are unchanged.
     """
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_continuum_primary_beam,
     )
     from astroviper.processing_functions.imaging.primary_beam.continuum_primary_beam import (
@@ -907,7 +907,7 @@ def check_spectral_sampling(
     """
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.config_check._spectral import (
+    from astroviper.processing_functions.imaging.config_check.spectral import (
         make_weighted_taylor_design,
         prepare_spectral_samples,
     )
@@ -1137,7 +1137,7 @@ def check_continuum_basis(image_params):
     TypeError, ValueError
         The supplied configuration violates the continuum basis rules.
     """
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CONTINUUM_SINGLE_FIELD,
     )
 

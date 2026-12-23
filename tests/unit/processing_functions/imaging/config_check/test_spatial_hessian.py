@@ -8,15 +8,15 @@ import pytest
 
 from astroviper.processing_functions.imaging.config_check import (
     CONTINUUM_SINGLE_FIELD,
-    _spatial_hessian,
-)
-from astroviper.processing_functions.imaging.config_check._spatial_hessian import (
-    check_gaussian_spatial_hessian,
-    check_psf_spatial_hessian,
-    check_spatial_hessian_blocks,
+    spatial_hessian,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
     check_model_products,
+)
+from astroviper.processing_functions.imaging.config_check.spatial_hessian import (
+    check_gaussian_spatial_hessian,
+    check_psf_spatial_hessian,
+    check_spatial_hessian_blocks,
 )
 from tests.utils.continuum_images import make_runaway_taylor_image
 
@@ -341,7 +341,7 @@ def test_gaussian_channel_support_matches_explicit_moments(
         captured.update(transfer=transfer.copy(), first=first, second=second)
         return check_spatial_hessian_blocks(transfer, first, second, **kwargs)
 
-    monkeypatch.setattr(_spatial_hessian, "check_spatial_hessian_blocks", inspect)
+    monkeypatch.setattr(spatial_hessian, "check_spatial_hessian_blocks", inspect)
     with diagnostic_warnings():
         result = check_gaussian_spatial_hessian(
             frequencies,

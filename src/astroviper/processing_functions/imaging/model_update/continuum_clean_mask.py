@@ -144,7 +144,7 @@ def make_auto_mask_continuum(
         ``"planes_stopped"``, ``(time, 1, polarization)`` bool.
     """
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_auto_mask_params,
             check_primary_beam_limit,
         )

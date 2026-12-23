@@ -264,7 +264,7 @@ def pack_primary_beam_model(beam_model, frequency):
 
 
 def _checked_primary_beam_model(beam_model):
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_cube_primary_beam,
     )
     from astroviper.processing_functions.simulation.antenna_beams import (
@@ -323,7 +323,7 @@ def resolve_primary_beam_params(primary_beam_params=None):
     TypeError
         For a ``beam_model`` that is not a beam model.
     """
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_cube_primary_beam,
     )
     from astroviper.utils.beam_models import airy_disk_model

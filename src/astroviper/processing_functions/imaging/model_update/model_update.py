@@ -133,7 +133,7 @@ def model_update_cube_single_field(
     import pandas as pd
 
     from astroviper.processing_functions.image_analysis.make_mask import make_mask
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CUBE_SINGLE_FIELD,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
@@ -360,7 +360,7 @@ def model_update_continuum_single_field(
     import pandas as pd
     import xarray as xr
 
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CONTINUUM_SINGLE_FIELD,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (

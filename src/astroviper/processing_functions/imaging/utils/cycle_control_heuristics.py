@@ -126,7 +126,7 @@ def predicted_imaging_cycles(
         check_cycle_heuristic_parameters(locals())
 
     # These are measured/derived values; a checked policy cannot certify them.
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         require_finite_real,
     )
 

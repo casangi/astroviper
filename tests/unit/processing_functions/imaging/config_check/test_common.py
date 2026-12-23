@@ -3,7 +3,7 @@
 import astropy.units as u
 import pytest
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_finite_real,
 )
 

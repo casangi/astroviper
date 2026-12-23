@@ -96,7 +96,7 @@ def create_prolate_spheroidal_kernel_1D(oversampling, support):
     optimised for and break the image plane correction that goes with it, so
     it is refused.
     """
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_casa_support,
     )
 

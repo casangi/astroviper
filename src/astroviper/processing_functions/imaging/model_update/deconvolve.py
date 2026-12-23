@@ -728,7 +728,7 @@ def deconvolve(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 
@@ -1060,7 +1060,7 @@ def _hogbom_clean(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 
@@ -1532,7 +1532,7 @@ def asp_clean(
             CUBE_SINGLE_FIELD,
             check_model_update,
         )
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 

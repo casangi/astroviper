@@ -22,7 +22,7 @@ def _get_reference_frequency(image_params):
 
 def _validate_n_taylor_terms(n_taylor_terms):
     """Return ``n_taylor_terms``, a Python or NumPy integer of at least 1, as an int."""
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         require_integer,
     )
 

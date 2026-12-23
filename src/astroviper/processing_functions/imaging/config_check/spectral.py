@@ -6,10 +6,10 @@ safety, noise assumptions, and caller-specific error context stay in the checker
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_finite_real,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_taylor_count,
 )
 

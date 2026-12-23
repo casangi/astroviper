@@ -5,13 +5,13 @@ checks. `check_config` calls all three with the same configuration and mode.
 A validator returns `None` on success and raises at the first invalid setting.
 Checks are grouped and described in their owning `param_check_*` module.
 
-Shared imaging rules live in `_predicates.py`: primary-beam cutoffs, Briggs
+Shared imaging rules live in `predicates.py`: primary-beam cutoffs, Briggs
 robustness, positive integer Taylor counts, the restoration selector and the
 restoring beam. The three parameter-check modules
-call these utilities independently. `_common.py` retains the basic type/numerical
+call these utilities independently. `common.py` retains the basic type/numerical
 checks and imaging-mode definitions.
 
-`_spectral.py` validates selected spectral arrays, identifies positive-weight
+`spectral.py` validates selected spectral arrays, identifies positive-weight
 channels, and builds the common weighted Taylor design. Spectral SVD and
 approximate Hessian diagnostics retain their numerical acceptance tests and
 error context in their owning checkers. Neither utility imports a parameter-check
@@ -58,8 +58,7 @@ JSON schemas check basic structure, dtypes, and allowed strings. Python owns
 numerical bounds and conditional relationships, including checks on direct
 node/processing calls. Shared allowed-value rules intentionally also protect
 Python entry points that have no schema decorator. These non-mutating checks
-use `require_*` predicates; the legacy `check_params` helper inserts defaults
-and is not interchangeable with them. The three validators cover geometry, frequencies,
+use `require_*` predicates. The three validators cover geometry, frequencies,
 weighting, algorithm compatibility, scales, gain, stopping controls, memory
 policies, backend capabilities, restoration, and output compatibility.
 Unsupported requested features raise, including mosaic execution,
@@ -260,7 +259,7 @@ For delta-component amplitudes, keep the spatially coupled operator
 convolutions, not their central pixels. Under a periodic, shift-invariant boundary
 model, the Fourier transform diagonalizes the spatial convolutions. The small
 matrix at each spatial frequency is `H_kl(u) = Fourier(P_(k+l))(u)`.
-`_spatial_hessian.py` applies the same diagnostic to both representations:
+`spatial_hessian.py` applies the same diagnostic to both representations:
 
 - **Gaussian preflight:** for channel `i`, take a peak-one circular Gaussian with
   `FWHM_i = c / (frequency_i * Bmax_i)` radians. `Bmax_i` is the longest projected
@@ -555,7 +554,7 @@ including when the configuration was already validated.
 ## Kernel implementations
 
 `kernels` selects the implementations of the compute kernels (see
-`astroviper._kernels`). `check_kernels` in `_common.py` imports what it
+`astroviper._kernels`). `check_kernels` in `common.py` imports what it
 validates, as `check_fft_backend` does. `None`, the default, returns at once and
 imports nothing. A string or dict is parsed strictly, every implementation it
 selects must be built, a `gpu` implementation must find CuPy, NVRTC and the

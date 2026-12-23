@@ -149,7 +149,7 @@ def resolve_continuum_primary_beam(image_params, antenna_xds):
     """
     params = dict(image_params)
     model = params.get("primary_beam_model", "auto")
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         check_continuum_primary_beam,
     )
 

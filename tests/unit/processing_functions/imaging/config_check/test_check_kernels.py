@@ -25,7 +25,7 @@ from astroviper.processing_functions.imaging.config_check import (
     check_model_update,
     check_residual_update,
 )
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     check_kernels,
 )
 
@@ -237,7 +237,7 @@ from astroviper.processing_functions.imaging.config_check import (
     check_model_update,
     check_residual_update,
 )
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     check_kernels,
 )
 

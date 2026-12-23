@@ -81,7 +81,7 @@ EXTENSIONS = {
 }
 # Callers that hand the FFT module one thread whatever the count.
 ONE_THREAD = {
-    f"{PF}.imaging.config_check._spatial_hessian.check_psf_spatial_hessian",
+    f"{PF}.imaging.config_check.spatial_hessian.check_psf_spatial_hessian",
 }
 FFT = f"{PF}.fft"
 FFT_FUNCTIONS = ("fft2", "ifft2", "rfft2", "irfft2", "ifft", "irfft", "set_workers")

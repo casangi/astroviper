@@ -4,13 +4,13 @@ Configuration, input-metadata and planned-output checks precede execution.
 Runtime array/native checks remain independent and must never be bypassed.
 """
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.check_config import (
+    check_config,
+)
+from astroviper.processing_functions.imaging.config_check.common import (
     CONTINUUM_SINGLE_FIELD,
     CUBE_SINGLE_FIELD,
     ImagingMode,
-)
-from astroviper.processing_functions.imaging.config_check.check_config import (
-    check_config,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_driver_workflow import (
     check_driver_workflow,

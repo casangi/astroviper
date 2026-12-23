@@ -904,7 +904,7 @@ def make_cycle_control_state(
     cycle_control_state["max_entropy"] = None
     cycle_control_state["entropy_stopped"] = None
     # Divergence stop: parameter and per-plane state (allocated lazily).
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         require_integer,
     )
     from astroviper.processing_functions.imaging.config_check.param_check_model_update import (

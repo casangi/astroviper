@@ -2,13 +2,13 @@
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_boolean,
     require_finite_real,
     require_integer,
     require_mapping,
 )
-from astroviper.processing_functions.imaging.config_check._predicates import (
+from astroviper.processing_functions.imaging.config_check.predicates import (
     check_auto_mask_params,
     check_primary_beam_limit,
     check_taylor_count,
@@ -120,7 +120,7 @@ def check_model_update(config, *, mode, require_complete=False):
     # built or cannot run here; None selects the reference kernels and imports
     # nothing.
     if config.get("kernels") is not None:
-        from astroviper.processing_functions.imaging.config_check._common import (
+        from astroviper.processing_functions.imaging.config_check.common import (
             check_kernels,
         )
 
@@ -623,7 +623,7 @@ def check_taylor_hessian_approximation(
     """
     import toolviper.utils.logger as logger
 
-    from astroviper.processing_functions.imaging.config_check._spectral import (
+    from astroviper.processing_functions.imaging.config_check.spectral import (
         make_weighted_taylor_design,
         prepare_spectral_samples,
     )
@@ -753,7 +753,7 @@ def check_taylor_hessian_approximation(
     # The local Gram matrix above cannot diagnose coupling between positions.
     # Build Gaussian channel PSF Fourier blocks with FWHM = lambda / Bmax;
     # the same block diagnostic will inspect actual PSFs in the append node.
-    from astroviper.processing_functions.imaging.config_check._spatial_hessian import (
+    from astroviper.processing_functions.imaging.config_check.spatial_hessian import (
         check_gaussian_spatial_hessian,
     )
 
@@ -1096,7 +1096,7 @@ def check_model_products(
 
     # --- Every per-scale Taylor Hessian ---
     # Validate all planes before any kernel can modify a residual or model plane.
-    from astroviper.processing_functions.imaging.config_check._spatial_hessian import (
+    from astroviper.processing_functions.imaging.config_check.spatial_hessian import (
         check_psf_spatial_hessian,
     )
     from astroviper.processing_functions.imaging.model_update.deconvolvers import mtmfs
@@ -1113,7 +1113,7 @@ def check_model_products(
         from collections.abc import MutableMapping
         from copy import deepcopy
 
-        from astroviper.processing_functions.imaging.config_check._hessian_cache import (
+        from astroviper.processing_functions.imaging.config_check.hessian_cache import (
             model_hessian_cache_key,
         )
 
@@ -1509,7 +1509,7 @@ def check_cycle_heuristic_parameters(config):
 
     # --- Shared iteration policy ---
     # Validate the originals before helpers turn them into Python scalars.
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         CUBE_SINGLE_FIELD,
     )
 
@@ -1696,7 +1696,7 @@ def check_continuum_model_controls(controls, residual):
     """
     import numpy as np
 
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         require_finite_real,
     )
 

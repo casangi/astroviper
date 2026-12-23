@@ -138,7 +138,7 @@ def test_inferred_alma_aperture_and_explicit_override():
 def test_polynomial_model_structure_is_validated_without_evaluating_pixels(
     fault, message
 ):
-    from astroviper.processing_functions.imaging.config_check._primary_beam import (
+    from astroviper.processing_functions.imaging.config_check.primary_beam import (
         _check_explicit_beam_model,
     )
 

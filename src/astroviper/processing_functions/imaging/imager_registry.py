@@ -1,6 +1,6 @@
 """The registry of the imagers: ``IMAGERS`` maps each imager's name to its class."""
 
-from astroviper.processing_functions.imaging.config_check._common import ImagingMode
+from astroviper.processing_functions.imaging.config_check.common import ImagingMode
 from astroviper.processing_functions.imaging.imager_continuum_mvc_single_field import (
     ImagerContinuumMvcSingleField,
 )
@@ -40,7 +40,7 @@ def imager_name(mode, continuum_mode=None):
     ----------
     mode : ImagingMode
         Spectral imaging kind and field layout
-        (:class:`~astroviper.processing_functions.imaging.config_check._common.ImagingMode`).
+        (:class:`~astroviper.processing_functions.imaging.config_check.common.ImagingMode`).
     continuum_mode : str or None, optional
         The ``continuum_mode`` of a continuum imager; ``None`` for a cube.
 

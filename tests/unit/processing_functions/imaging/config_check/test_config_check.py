@@ -172,7 +172,7 @@ def test_polarization_coordinates_require_a_supported_label_vector(
 
 @pytest.mark.parametrize("scope", [None, "local", "global"])
 def test_natural_weighting_resolves_to_local_without_mutating_config(scope):
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         imaging_weighting_scope,
     )
 

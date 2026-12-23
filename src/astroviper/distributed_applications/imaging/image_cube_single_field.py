@@ -1249,7 +1249,7 @@ def image_cube_single_field(
     )
 
     # Check write alignment against the constructed image and automatic tasks.
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_output_layout,
     )
 

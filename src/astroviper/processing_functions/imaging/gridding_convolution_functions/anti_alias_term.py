@@ -186,7 +186,7 @@ def resolve_gridding_kernel_params(gridding_kernel_params=None):
         For an unknown key or kernel type, a support the kernel type does not
         have, or an oversampling that is not a positive integer.
     """
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_gridding_kernel_parameters,
     )
 
@@ -225,7 +225,7 @@ def kept_half_width(fft_padding):
     -------
     float
     """
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_kernel_padding,
     )
 
@@ -269,7 +269,7 @@ def _gcf_xds_from_table(
     """
     table = np.ascontiguousarray(table, dtype=np.float64)
     _check_table_size(table, support, oversampling)
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_kernel_options,
     )
 

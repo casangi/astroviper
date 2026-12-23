@@ -1361,7 +1361,7 @@ def restore_image(
     import pandas as pd
 
     if not input_checked:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
             check_restoration_output,
             check_restoring_beam,
@@ -1634,7 +1634,7 @@ def _restored_spectral_products(
     return products
 
 
-def _resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
+def resolve_restoration_continuum_mode(img_xds, residual_da, continuum_mode):
     """Resolve and cross-check the continuum convention used for restoration."""
     from astroviper.processing_functions.imaging.imager_registry import IMAGERS
 
@@ -1871,7 +1871,7 @@ def check_continuum_restore_configuration(config, img_xds):
         del config["continuum_mode"]
     check_driver_workflow(config, mode=CONTINUUM_SINGLE_FIELD)
     if restoring_beam is not None:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam_within_image,
         )
 
@@ -2413,7 +2413,7 @@ def restore_continuum_image(
     residual_name, _ = resolve_continuum_restoration_products(
         img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
     )
-    continuum_mode = _resolve_restoration_continuum_mode(
+    continuum_mode = resolve_restoration_continuum_mode(
         img_xds,
         img_xds[residual_name],
         continuum_mode,

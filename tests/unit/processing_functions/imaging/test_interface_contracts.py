@@ -909,7 +909,7 @@ def _continuum_imaging_conclude(stages, module, correction):
     stages.replace(
         RESTORE, "resolve_continuum_restoration_products", ("SKY_RESIDUAL", "SKY_MODEL")
     )
-    stages.replace(RESTORE, "_resolve_restoration_continuum_mode", "mode")
+    stages.replace(RESTORE, "resolve_restoration_continuum_mode", "mode")
     stages.replace(RESTORE, "prepare_continuum_restoration", prepared)
     stages.replace(module, correction, ({}, {}, None, None))
     stages.replace(RESTORE, "write_continuum_restoration", timing_df)

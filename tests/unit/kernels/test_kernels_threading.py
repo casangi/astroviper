@@ -33,7 +33,7 @@ The tests check that:
   site template (no direct ``hogbom.clean_cube(``, ``ifft_uv_to_lm(``, ...),
   a shared body's ``getattr`` of its entry included, whose calls name entries
   of its kernel;
-- only the ``CHAIN`` files and ``config_check/_common.py`` import
+- only the ``CHAIN`` files and ``config_check/common.py`` import
   ``astroviper._kernels``, each only inside ``if kernels is not None:`` or
   after ``check_kernels``'s ``None`` return.
 
@@ -542,7 +542,7 @@ SHARED_BODIES = {
 }
 
 #: The one module besides the CHAIN files that may import astroviper._kernels.
-COMMON = f"{IM}/config_check/_common.py"
+COMMON = f"{IM}/config_check/common.py"
 
 #: Calls that read a function without running it (delphi reads the drivers'
 #: signatures).

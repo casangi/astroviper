@@ -3,15 +3,15 @@
 import numpy as np
 import pytest
 
-from astroviper.processing_functions.imaging.config_check._spectral import (
-    make_weighted_taylor_design,
-    prepare_spectral_samples,
-)
 from astroviper.processing_functions.imaging.config_check.param_check_model_update import (
     check_taylor_hessian_approximation,
 )
 from astroviper.processing_functions.imaging.config_check.param_check_residual_update import (
     check_spectral_sampling,
+)
+from astroviper.processing_functions.imaging.config_check.spectral import (
+    make_weighted_taylor_design,
+    prepare_spectral_samples,
 )
 
 

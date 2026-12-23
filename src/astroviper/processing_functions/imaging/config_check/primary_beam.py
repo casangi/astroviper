@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_finite_real,
     require_integer,
     require_mapping,

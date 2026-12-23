@@ -404,7 +404,7 @@ def test_later_plane_hessian_failure_precedes_every_clean_update():
 
 
 def test_frequency_lookup_uses_nearest_channels_without_changing_coordinates():
-    from astroviper.processing_functions.imaging.config_check._common import (
+    from astroviper.processing_functions.imaging.config_check.common import (
         selected_frequency_mask,
     )
 

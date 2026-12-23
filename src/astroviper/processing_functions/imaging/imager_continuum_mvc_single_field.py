@@ -466,10 +466,10 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
     ):
         """:meth:`~astroviper.processing_functions.imaging.imager_continuum_base.ImagerContinuum.imaging_conclude`: the primary-beam corrected Taylor terms are restored, then divided by the common primary beam."""
         from astroviper.processing_functions.imaging.imaging_conclude.restore import (
-            _resolve_restoration_continuum_mode,
             check_continuum_restore_configuration,
             prepare_continuum_restoration,
             resolve_continuum_restoration_products,
+            resolve_restoration_continuum_mode,
             restore_taylor_terms,
             write_continuum_restoration,
         )
@@ -486,7 +486,7 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
             img_xds, image_data_group_in_residual_name, image_data_group_in_model_name
         )
         # The image's metadata must name this imager's continuum mode.
-        _resolve_restoration_continuum_mode(
+        resolve_restoration_continuum_mode(
             img_xds,
             img_xds[residual_name],
             ImagerContinuumMvcSingleField.continuum_mode,

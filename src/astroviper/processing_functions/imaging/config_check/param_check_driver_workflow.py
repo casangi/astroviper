@@ -3,7 +3,7 @@
 import numpy as np
 
 from astroviper.processing_functions import fft
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     configured_imager,
     require_boolean,
     require_finite_real,
@@ -75,7 +75,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
             "Use restoration_output; primary_beam_correction is not accepted."
         )
     if "restoration_output" in config:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoration_output,
         )
 
@@ -89,7 +89,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # --- Primary-beam cutoff ---
     # The fractional cutoff must be one finite value in the interval [0, 1].
     if "primary_beam_limit" in config:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_primary_beam_limit,
         )
 
@@ -100,7 +100,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     # the image is arcseconds or degrees given as radians, or a common beam
     # inflated by a failed PSF fit.
     if config.get("restoring_beam") is not None:
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam,
             check_restoring_beam_within_image,
         )
@@ -123,7 +123,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     if config.get("restoring_beam") is not None and config.get(
         "restoration_output", "apparent"
     ) in ("primary_beam_corrected", "both"):
-        from astroviper.processing_functions.imaging.config_check._predicates import (
+        from astroviper.processing_functions.imaging.config_check.predicates import (
             check_restoring_beam_primary_beam_limit,
         )
 
@@ -210,7 +210,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
     kernel = config.get("gridding_kernel_params")
     if kernel is not None:
         require_mapping("gridding_kernel_params", kernel)
-    from astroviper.processing_functions.imaging.config_check._gridding import (
+    from astroviper.processing_functions.imaging.config_check.gridding import (
         check_gridder,
     )
 
@@ -322,7 +322,7 @@ def check_driver_workflow(config, *, mode, require_complete=False):
 
     # --- Output representation ---
     # Check known coordinates, variable roles and codecs before creating files.
-    from astroviper.processing_functions.imaging.config_check._output import (
+    from astroviper.processing_functions.imaging.config_check.output import (
         check_kept_variables,
         check_output_codec,
         check_output_layout,

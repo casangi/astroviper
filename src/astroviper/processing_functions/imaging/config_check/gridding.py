@@ -1,6 +1,6 @@
 """Read-only checks of gridding recipes before allocating image grids."""
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_finite_real,
     require_integer,
     require_mapping,

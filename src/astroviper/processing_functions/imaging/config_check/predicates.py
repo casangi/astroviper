@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 
-from astroviper.processing_functions.imaging.config_check._common import (
+from astroviper.processing_functions.imaging.config_check.common import (
     require_boolean,
     require_finite_real,
     require_integer,
