@@ -228,18 +228,23 @@ RESTORING_BEAM = [6.0 * ARCSEC, 5.0 * ARCSEC, np.deg2rad(30.0)]
 #                                            the residual taken to it; 7.00
 #                                            measured on macOS arm64 only)
 #   calculate_plane_statistics   3.2 + 0.5   plane statistics temporaries
-#   write_result_chunk           4.0 + 0.5   the primary beam: its two planes
-#                                            are one on-disk chunk, but one
-#                                            plane in memory, so the chunk is
-#                                            made for the write (2.0), and the
-#                                            Blosc output buffer, allocated at
-#                                            the uncompressed size and shrunk
-#                                            in place (2.0). The variables
-#                                            with their own planes need only
-#                                            the buffer (macOS arm64)
+#   write_result_chunk           2.0 + 0.5   the Blosc output buffer of one
+#                                            variable (its two planes are one
+#                                            on-disk chunk), allocated at the
+#                                            uncompressed size and shrunk in
+#                                            place; a copy of the cube exceeds
+#                                            it
+#   ... of a repeated plane      4.0 + 0.5   the primary beam is one plane in
+#                                            memory for both correlations, so
+#                                            its chunk is made for the write
+#                                            (2.0), next to the output buffer
+#                                            (2.0). It has its own budget: in
+#                                            the budget of all variables it
+#                                            would hide a copy of another cube
+#                                            (macOS arm64)
 PHASES = [
-    # the node task's loader and writer (both I/O engines), imported at every
-    # call, so the module attributes wrapped here are what it calls
+    # the node task's loader (both I/O engines), imported at every call, so the
+    # module attribute wrapped here is what it calls
     ("astroviper.node_tasks.load_data", "load_processing_set", 2.3),
     (
         "astroviper.processing_functions.imaging.imaging_setup.imaging_setup",
@@ -266,8 +271,15 @@ PHASES = [
         "calculate_plane_statistics",
         3.7,
     ),
-    ("astroviper.utils.io.image_store", "write_result_chunk", 4.5),
 ]
+# The write, measured for each variable (see ``MemoryMonitor.watch_writes``).
+WRITE_PHASE = "write_result_chunk"
+REPEATED_PLANE_WRITE_PHASE = "write_result_chunk of a repeated plane"
+PHASE_BUDGETS = {
+    **{attribute: budget for _, attribute, budget in PHASES},
+    WRITE_PHASE: 2.5,
+    REPEATED_PLANE_WRITE_PHASE: 4.5,
+}
 # The whole node task: the peak of the traced memory above its value at the
 # start of the node task, the largest of (traced memory held at the start of
 # a phase + what the phase adds). Measured 16.82 to 16.83 planes on macOS
@@ -836,75 +848,78 @@ class MemoryMonitor:
         monkeypatch.setattr(node_tasks_imaging, "image_cube_single_field", watched)
         return original
 
-    def watch_phase(self, monkeypatch, module_name, attribute):
-        """Wrap one function the node task looks up in ``module_name`` when it
-        runs, or one method of an imager, which it looks up in ``IMAGERS``.
+    def measure(self, phase_name, function, *args, **kwargs):
+        """Call ``function`` as the phase ``phase_name`` of the current run.
         The peak is measured from a reset at the start of the call, so the
         phases must not nest."""
+        run = self.current
+        self.fold_peak()
+        rss_before, anon_before = self.resident()
+        before, in_use_before = traced_and_in_use()
+        tracemalloc.reset_peak()
+        first_sample = self.n_samples
+        faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
+        start = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            seconds = time.perf_counter() - start
+            faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - faults
+            peak = self.fold_peak()
+            tracemalloc.reset_peak()
+            rss_end, anon_end = self.resident()
+            traced_end, in_use_end = traced_and_in_use()
+            window = self.samples[first_sample : self.n_samples]
+            rss_peak = max(float(window[:, 0].max(initial=0)), rss_end)
+            anon_peak = max(float(window[:, 1].max(initial=0)), anon_end)
+            # untraced malloc memory: a value counts only if it holds in two
+            # consecutive samples, since NumPy 2.4 reports a calloc'd array
+            # to tracemalloc only after taking the GIL back, which the
+            # sampler may hold in between; nan where the malloc bytes in use
+            # could not be read
+            untraced_malloc = window[:, 3] - window[:, 2]
+            untraced_malloc = float(
+                np.fmax.reduce(
+                    np.minimum(untraced_malloc[:-1], untraced_malloc[1:]),
+                    initial=-np.inf,
+                )
+            )
+            untraced_malloc = max(untraced_malloc, in_use_end - traced_end)
+            if run is not None:
+                held = before - run["start"]["traced"]
+                added = peak - before
+                phase = run["phases"].setdefault(
+                    phase_name, {"calls": 0, "minor_faults": 0, "wall_seconds": 0}
+                )
+                phase["calls"] += 1
+                phase["minor_faults"] += faults
+                phase["wall_seconds"] += seconds
+                if phase["calls"] == 1 or held + added > phase["peak"]:
+                    phase["peak"], phase["held"] = held + added, held
+                for key, value in (
+                    ("added", added),
+                    ("rss_added", rss_peak - rss_before),
+                    ("untraced", anon_peak - anon_before - added),
+                    (
+                        "gross_untraced",
+                        untraced_malloc - (in_use_before - before),
+                    ),
+                ):
+                    if math.isnan(value):
+                        continue
+                    phase[key] = max(phase.get(key, value), value)
+
+    def watch_phase(self, monkeypatch, module_name, attribute):
+        """Measure one function the node task looks up in ``module_name`` when
+        it runs, or one method of an imager, which it looks up in ``IMAGERS``."""
         module = importlib.import_module(module_name)
         owner, _, name = attribute.rpartition(".")
         imager = getattr(module, owner) if owner else None
         original = getattr(imager or module, name)
-        monitor = self
 
         @functools.wraps(original)
         def watched(*args, **kwargs):
-            run = monitor.current
-            monitor.fold_peak()
-            rss_before, anon_before = monitor.resident()
-            before, in_use_before = traced_and_in_use()
-            tracemalloc.reset_peak()
-            first_sample = monitor.n_samples
-            faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt
-            start = time.perf_counter()
-            try:
-                return original(*args, **kwargs)
-            finally:
-                seconds = time.perf_counter() - start
-                faults = resource.getrusage(resource.RUSAGE_SELF).ru_minflt - faults
-                peak = monitor.fold_peak()
-                tracemalloc.reset_peak()
-                rss_end, anon_end = monitor.resident()
-                traced_end, in_use_end = traced_and_in_use()
-                window = monitor.samples[first_sample : monitor.n_samples]
-                rss_peak = max(float(window[:, 0].max(initial=0)), rss_end)
-                anon_peak = max(float(window[:, 1].max(initial=0)), anon_end)
-                # untraced malloc memory: a value counts only if it holds in two
-                # consecutive samples, since NumPy 2.4 reports a calloc'd array
-                # to tracemalloc only after taking the GIL back, which the
-                # sampler may hold in between; nan where the malloc bytes in use
-                # could not be read
-                untraced_malloc = window[:, 3] - window[:, 2]
-                untraced_malloc = float(
-                    np.fmax.reduce(
-                        np.minimum(untraced_malloc[:-1], untraced_malloc[1:]),
-                        initial=-np.inf,
-                    )
-                )
-                untraced_malloc = max(untraced_malloc, in_use_end - traced_end)
-                if run is not None:
-                    held = before - run["start"]["traced"]
-                    added = peak - before
-                    phase = run["phases"].setdefault(
-                        attribute, {"calls": 0, "minor_faults": 0, "wall_seconds": 0}
-                    )
-                    phase["calls"] += 1
-                    phase["minor_faults"] += faults
-                    phase["wall_seconds"] += seconds
-                    if phase["calls"] == 1 or held + added > phase["peak"]:
-                        phase["peak"], phase["held"] = held + added, held
-                    for key, value in (
-                        ("added", added),
-                        ("rss_added", rss_peak - rss_before),
-                        ("untraced", anon_peak - anon_before - added),
-                        (
-                            "gross_untraced",
-                            untraced_malloc - (in_use_before - before),
-                        ),
-                    ):
-                        if math.isnan(value):
-                            continue
-                        phase[key] = max(phase.get(key, value), value)
+            return self.measure(attribute, original, *args, **kwargs)
 
         if imager is None:
             monkeypatch.setattr(module, attribute, watched)
@@ -913,6 +928,34 @@ class MemoryMonitor:
                 owner, (imager,), {name: staticmethod(watched)}
             )
             monkeypatch.setitem(IMAGERS, imager.name, watched_imager)
+
+    def watch_writes(self, monkeypatch):
+        """Measure ``write_result_chunk`` for each variable on its own: the
+        writer takes them in turn too, and the primary beam, whose chunk is
+        made for the write, then hides no copy of another variable."""
+        image_store = importlib.import_module("astroviper.utils.io.image_store")
+        original = image_store.write_result_chunk
+
+        @functools.wraps(original)
+        def watched(io_engine, store, variables, task_coords, img_xds, **kwargs):
+            assert kwargs["processing_function_threads"] == 1
+            for variable in variables:
+                values = img_xds[variable.upper()].values
+                low, high = np.lib.array_utils.byte_bounds(values)
+                self.measure(
+                    WRITE_PHASE
+                    if high - low >= values.nbytes
+                    else REPEATED_PLANE_WRITE_PHASE,
+                    original,
+                    io_engine,
+                    store,
+                    [variable],
+                    task_coords,
+                    img_xds,
+                    **kwargs,
+                )
+
+        monkeypatch.setattr(image_store, "write_result_chunk", watched)
 
 
 class ImportMemory:
@@ -1110,6 +1153,7 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
     node_task = monitor.watch_node_task(monkeypatch, captured)
     for module_name, attribute, _ in PHASES:
         monitor.watch_phase(monkeypatch, module_name, attribute)
+    monitor.watch_writes(monkeypatch)
     imports = ImportMemory()
     gc_was_enabled = gc.isenabled()
     collector = CollectorOff()
@@ -1238,7 +1282,7 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
         )
         check_untraced = CHECK_RESIDENT_SET and run["label"] in warmed_labels
         check_gross = check_untraced and MALLOC_IN_USE is not None
-        for _module_name, attribute, budget in PHASES:
+        for attribute, budget in PHASE_BUDGETS.items():
             phase = run["phases"].get(attribute)
             if phase is None:
                 failures.append(f"{label}: {attribute} was not called")
