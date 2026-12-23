@@ -82,7 +82,7 @@ def test_incompatible_output_dimensions_respect_overwrite(overwrite):
     )
     if not overwrite:
         with pytest.raises(
-            AssertionError, match="Output data variable RESULT already exists"
+            ValueError, match="Output data variable RESULT already exists"
         ):
             _transform(image, np.complex128, overwrite=False)
     else:
@@ -288,9 +288,7 @@ def test_forward_overwrite_false_preserves_existing_output(axis, dtype):
     image = _sky_image(axis)
     image["OUTPUT"] = (("old_plane",), np.array([42], dtype=dtype))
     original = image.copy(deep=True)
-    with pytest.raises(
-        AssertionError, match="Output data variable OUTPUT already exists"
-    ):
+    with pytest.raises(ValueError, match="Output data variable OUTPUT already exists"):
         _forward(image, axis, dtype, fft_backend="scipy", overwrite=False)
     xr.testing.assert_identical(image, original)
 

@@ -661,7 +661,7 @@ def test_make_visibility_model_missing_input_data_group_raises():
     ps_xdt = xr.DataTree.from_dict({"ms_0": ms_xds})
     cgk_1D = create_prolate_spheroidal_kernel_1D(OVERSAMPLING, SUPPORT)
 
-    with pytest.raises(AssertionError, match="Data group corrected not found"):
+    with pytest.raises(ValueError, match="Data group corrected not found"):
         make_visibility_model_single_field(
             ps_xdt,
             img_xds,

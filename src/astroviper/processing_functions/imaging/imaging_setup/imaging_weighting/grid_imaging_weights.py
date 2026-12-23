@@ -101,10 +101,9 @@ def grid_imaging_weights(
 
     Notes
     -----
-    * Polarization handling: the wrapper enforces
-      ``assert data_weight.shape[3] < 3`` and the kernel currently grids only
-      polarization 0. If you intend to combine polarizations (e.g., average PP
-      and QQ), adjust the polarization logic in the C++ kernel accordingly.
+    * At most two polarizations are accepted, and the kernel grids polarization
+      0: the weights of a sample are made equal in its correlations before they
+      are gridded.
     * Cell assignment defaults to nearest-cell ``floor(x + 0.5)``. CASA's
       continuum path instead truncates the shifted coordinate toward zero;
       select that behavior with ``truncate_uv_cells=True``.
@@ -120,8 +119,11 @@ def grid_imaging_weights(
 
     chan_map = _resolve_frequency_map(frequency_map, data_weight.shape[2], grid)
 
-    # Only PP or (PP, QQ) is supported here; adjust if more pols are added later.
-    assert data_weight.shape[3] < 3, "Polarization should be PP or PP, QQ."
+    if data_weight.shape[3] > 2:
+        raise ValueError(
+            "data_weight must have one or two polarizations; "
+            f"received {data_weight.shape[3]}."
+        )
 
     # Dispatch to the C++ kernel (updates grid and sum_weight in-place).
     grid_imaging_weights_cpp(

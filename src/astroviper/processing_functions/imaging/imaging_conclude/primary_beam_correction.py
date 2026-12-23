@@ -112,25 +112,25 @@ def correct_sky_by_primary_beam(
         overwrite=overwrite,
     )
 
-    assert "primary_beam" in image_data_group_in, (
-        "Data group '"
-        + image_data_group_in_name
-        + "' has no primary_beam entry; run make_primary_beam_single_field first."
-    )
+    if "primary_beam" not in image_data_group_in:
+        raise ValueError(
+            f"Data group {image_data_group_in_name!r} has no primary_beam entry; "
+            "run make_primary_beam_single_field first."
+        )
     data_groups = img_xds.attrs["data_groups"]
     for name in (image_data_group_in_model_name, image_data_group_in_residual_name):
-        assert name in data_groups, (
-            f"Data group '{name}' not found in img_xds data_groups: "
-            + str(list(data_groups.keys()))
-        )
+        if name not in data_groups:
+            raise ValueError(
+                f"Data group {name!r} not found in img_xds data_groups: "
+                f"{list(data_groups)}."
+            )
     residual_group = data_groups[image_data_group_in_residual_name]
-    assert beam_fit_params_key in residual_group, (
-        "Beam-fit parameters '"
-        + beam_fit_params_key
-        + "' not found in the residual data group '"
-        + image_data_group_in_residual_name
-        + "'. Run point_spread_function_gaussian_fit first."
-    )
+    if beam_fit_params_key not in residual_group:
+        raise ValueError(
+            f"Beam-fit parameters {beam_fit_params_key!r} not found in the residual "
+            f"data group {image_data_group_in_residual_name!r}. Run "
+            "point_spread_function_gaussian_fit first."
+        )
 
     primary_beam = img_xds[image_data_group_in["primary_beam"]].values
     model = img_xds[data_groups[image_data_group_in_model_name]["sky"]].values

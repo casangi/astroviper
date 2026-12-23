@@ -176,7 +176,7 @@ class TestGetVisibilityGridSingleField(unittest.TestCase):
         get_visibility_grid_single_field(
             ms_xds, cgk, img_xds, frequency_map=get_frequency_map(img_xds, ms_xds)
         )
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             get_visibility_grid_single_field(
                 ms_xds,
                 cgk,

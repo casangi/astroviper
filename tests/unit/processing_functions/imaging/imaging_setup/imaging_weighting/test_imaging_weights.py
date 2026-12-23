@@ -347,7 +347,7 @@ class TestCalculateImagingWeightsNatural(unittest.TestCase):
         calculate_imaging_weights(
             ps_xdt, None, imaging_weights_params={"weighting": "natural"}
         )
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             calculate_imaging_weights(
                 ps_xdt,
                 None,

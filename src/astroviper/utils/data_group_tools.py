@@ -25,7 +25,7 @@ def create_ps_xdt_data_groups_in_and_out(
 
     This function iterates over every measurement set (MS) in the processing
     set DataTree, delegates per-MS validation to
-    :func:`create_data_groups_in_and_out`, and then asserts that the resolved
+    :func:`create_data_groups_in_and_out`, and then checks that the resolved
     input and output data groups are structurally identical across all MSes
     (metadata keys such as ``"date"`` and ``"description"`` are ignored
     during comparison).
@@ -39,29 +39,28 @@ def create_ps_xdt_data_groups_in_and_out(
         Name of the existing data group to use as input (must already exist in
         every MS's ``data_groups`` attribute).
     data_group_out_name : str
-        Name under which the output data group will be registered.  When
-        ``overwrite=False`` this name must not already be present.
+        Name under which the output data group will be registered.
     data_group_out_modified : dict
         Mapping of role keys to new data-variable names that override the
         corresponding entries copied from the input data group.  Keys not
         listed here are inherited unchanged from ``data_group_in``.
     overwrite : bool
         If ``True``, an existing output data group (or output data variables)
-        will be silently overwritten.  If ``False``, their presence raises an
-        ``AssertionError``.
+        is overwritten.  If ``False``, an existing output data variable raises
+        ``ValueError``.
 
     Returns
     -------
     data_group_in : dict
         The resolved input data group (taken from the first MS, after
-        asserting all MSes agree).
+        checking that all MSes agree).
     data_group_out : dict
         The resolved output data group (taken from the first MS, after
-        asserting all MSes agree).
+        checking that all MSes agree).
 
     Raises
     ------
-    AssertionError
+    ValueError
         If the input or output data groups differ across measurement sets
         (ignoring metadata keys), or if :func:`create_data_groups_in_and_out`
         raises for any individual MS.
@@ -87,15 +86,21 @@ def create_ps_xdt_data_groups_in_and_out(
 
     # All MSes in a processing set must share the same data-variable layout so
     # that downstream algorithms can treat them uniformly.
-    assert all(
-        _strip_metadata(d) == _strip_metadata(data_group_out_list[0])
+    if any(
+        _strip_metadata(d) != _strip_metadata(data_group_out_list[0])
         for d in data_group_out_list
-    ), "data_group_out must be the same for all measurement sets in the processing set."
+    ):
+        raise ValueError(
+            "data_group_out must be the same for all measurement sets in the processing set."
+        )
 
-    assert all(
-        _strip_metadata(d) == _strip_metadata(data_group_in_list[0])
+    if any(
+        _strip_metadata(d) != _strip_metadata(data_group_in_list[0])
         for d in data_group_in_list
-    ), "data_group_in must be the same for all measurement sets in the processing set."
+    ):
+        raise ValueError(
+            "data_group_in must be the same for all measurement sets in the processing set."
+        )
 
     # Return the representative (first MS) data groups; all others are identical.
     return data_group_in_list[0], data_group_out_list[0]
@@ -121,9 +126,8 @@ def create_data_groups_in_and_out(
 
     1. Verifies that ``data_group_in_name`` already exists in the dataset's
        ``data_groups`` attribute.
-    2. When ``overwrite=False``, checks that neither the output group name nor
-       any of the output data-variable names are already present, preventing
-       accidental overwrites.
+    2. When ``overwrite=False``, checks that none of the output data variables
+       is already present.
     3. Constructs the output data group by merging the input data group with
        the caller-supplied ``data_group_out_modified`` overrides.
 
@@ -137,9 +141,7 @@ def create_data_groups_in_and_out(
         Key of the data group to use as input.  Must exist in
         ``xds.attrs["data_groups"]``.
     data_group_out_name : str
-        Key under which the output data group will later be stored.  When
-        ``overwrite=False`` this must not already be present in
-        ``xds.attrs["data_groups"]``.
+        Key under which the output data group will later be stored.
     data_group_out_modified : dict
         Partial override mapping: role keys whose data-variable names differ
         from those in the input group.  The output group is formed as::
@@ -149,8 +151,7 @@ def create_data_groups_in_and_out(
         Only the values (variable names) listed here are checked for
         pre-existing conflicts when ``overwrite=False``.
     overwrite : bool
-        If ``True``, skip conflict checks so that an existing output group or
-        output data variables can be overwritten.
+        If ``True``, existing output data variables can be overwritten.
 
     Returns
     -------
@@ -162,26 +163,22 @@ def create_data_groups_in_and_out(
 
     Raises
     ------
-    AssertionError
-        If ``data_group_in_name`` is not present in ``xds.attrs["data_groups"]``,
-        or (when ``overwrite=False``) if ``data_group_out_name`` already exists
-        in the data groups or any output data-variable name already exists in
+    ValueError
+        If ``data_group_in_name`` is not in ``xds.attrs["data_groups"]``, or,
+        with ``overwrite=False``, if an output data variable already exists in
         the dataset.
     """
     import copy
-
-    xds_dv_names = list(xds.data_vars)
 
     # Work on a deep copy so the original attrs are never mutated here.
     xds_data_groups = copy.deepcopy(xds.attrs.get("data_groups", {}))
 
     # --- Validate the input data group ---
-    assert data_group_in_name in xds_data_groups, (
-        "Data group "
-        + data_group_in_name
-        + " not found in xds data_groups: "
-        + str(xds_data_groups.keys())
-    )
+    if data_group_in_name not in xds_data_groups:
+        raise ValueError(
+            f"Data group {data_group_in_name} not found in xds data_groups: "
+            f"{list(xds_data_groups)}."
+        )
 
     data_group_in = xds_data_groups[data_group_in_name]
 
@@ -189,13 +186,11 @@ def create_data_groups_in_and_out(
     if not overwrite:
         # Ensure none of the output data variables clash with existing ones.
         for modified_dv in data_group_out_modified.values():
-            assert modified_dv not in xds_dv_names, (
-                "Output data variable "
-                + modified_dv
-                + " already exists in xds data variables: "
-                + str(xds_dv_names)
-                + ". Set overwrite=True to overwrite."
-            )
+            if modified_dv in xds.data_vars:
+                raise ValueError(
+                    f"Output data variable {modified_dv} already exists in xds data "
+                    f"variables: {list(xds.data_vars)}. Set overwrite=True to overwrite."
+                )
 
     # Build the output data group: inherit all role mappings from the input
     # group and then apply the caller-specified overrides.

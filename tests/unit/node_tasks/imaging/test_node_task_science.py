@@ -218,7 +218,7 @@ def test_channel_without_visibilities_next_to_a_mapped_channel(
     it). Both come out exactly as when each is imaged in a task of its own.
     Handing the loaded chunk itself to the whole-chunk channel registered the
     imaging weights and model visibilities on it, so a mapped channel after
-    it failed with "AssertionError: Output data variable WEIGHT_IMAGING
+    it failed with "ValueError: Output data variable WEIGHT_IMAGING
     already exists"."""
     from astroviper.processing_functions.imaging.utils.imaging_dict import (
         CYCLE_TIMING_FIELDS,

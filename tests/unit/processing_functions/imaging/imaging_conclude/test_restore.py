@@ -1067,7 +1067,7 @@ def test_target_equal_within_the_tolerance_scales_the_residual(
     import astroviper.processing_functions.imaging.imaging_conclude.restore as restore
 
     def no_transform(*args):
-        raise AssertionError("the correcting transform was evaluated")
+        raise ValueError("the correcting transform was evaluated")
 
     monkeypatch.setattr(restore, "_multiply_by_correcting_transform", no_transform)
     major, minor, pa = _radians(PSF_PIXELS)
@@ -1206,7 +1206,7 @@ def test_restores_to_two_targets_keep_the_beam_of_each_group():
         restoring_beam=TARGET,
         overwrite=False,
     )
-    with pytest.raises(AssertionError, match="BEAM_FIT_PARAMS_SKY_RESTORED"):
+    with pytest.raises(ValueError, match="BEAM_FIT_PARAMS_SKY_RESTORED"):
         restore_image(
             xds,
             image_data_group_out_restore_name="restored_large",

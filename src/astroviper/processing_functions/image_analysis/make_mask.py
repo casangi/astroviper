@@ -61,9 +61,8 @@ def make_mask(
         Requires ``overwrite=True`` because the mask data variable is being
         modified in place.  Default ``False``.
     overwrite : bool, optional
-        If ``True``, an existing output data group or output mask data
-        variable is silently overwritten.  If ``False``, their presence
-        raises ``AssertionError`` (see
+        If ``True``, an existing output mask data variable is overwritten.
+        If ``False``, it raises ``ValueError`` (see
         :func:`astroviper.utils.data_group_tools.create_data_groups_in_and_out`).
         Default ``False``.
 

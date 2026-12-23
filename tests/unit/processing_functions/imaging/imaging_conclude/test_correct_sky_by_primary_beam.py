@@ -127,17 +127,17 @@ def test_limit_and_dtype():
 def test_requires_primary_beam_model_and_beam_fit():
     img_xds = _add_model_and_residual(_make_restored_image())
     del img_xds.attrs["data_groups"]["restored"]["primary_beam"]
-    with pytest.raises(AssertionError, match="primary_beam"):
+    with pytest.raises(ValueError, match="primary_beam"):
         correct_sky_by_primary_beam(img_xds)
     img_xds = _add_model_and_residual(_make_restored_image())
     del img_xds.attrs["data_groups"]["model"]
-    with pytest.raises(AssertionError, match="model"):
+    with pytest.raises(ValueError, match="model"):
         correct_sky_by_primary_beam(img_xds)
     img_xds = _add_model_and_residual(_make_restored_image())
     del img_xds.attrs["data_groups"]["residual"][
         "beam_fit_params_point_spread_function"
     ]
-    with pytest.raises(AssertionError, match="Beam-fit"):
+    with pytest.raises(ValueError, match="Beam-fit"):
         correct_sky_by_primary_beam(img_xds)
 
 

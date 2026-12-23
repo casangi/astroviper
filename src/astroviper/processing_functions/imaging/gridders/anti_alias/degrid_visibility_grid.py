@@ -127,8 +127,8 @@ def degrid_visibility_grid_single_field(
         have an integer dtype or does not give every visibility channel a
         grid plane, or if the polarization axes of ``grid`` and ``ms_xds``
         differ in length.
-    AssertionError
-        If the output data group exists and ``overwrite`` is ``False`` (raised
+    ValueError
+        If the output data variable exists and ``overwrite`` is ``False`` (raised
         by :func:`~astroviper.utils.data_group_tools.create_data_groups_in_and_out`).
 
     Notes

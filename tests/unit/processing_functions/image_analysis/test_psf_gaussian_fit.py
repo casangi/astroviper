@@ -128,37 +128,37 @@ def test_invalid_npix_window_type():
 def test_negative_npix_window():
     """test npix_window value checking"""
     ds = create_test_xds()
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, npix_window=[-5, 9])
 
 
 def test_single_value_npix_window():
     """test single value npix_window"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, npix_window=7)
 
 
 def test_non_integer_npix_window():
     """test non-integer npix_window"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, npix_window=[5.5, 9])
 
 
 def test_even_npix_window():
     """npix_window must be odd so the window stays centered on the peak"""
     ds = create_test_xds()
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, npix_window=[40, 40])
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, npix_window=[41, 40])
 
 
 def test_zero_sampling():
     """test sampling value checking"""
     ds = create_test_xds()
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, sampling=[0, 9])
 
 
@@ -172,14 +172,14 @@ def test_single_point_sampling():
 def test_single_value_sampling():
     """test single value sampling"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, sampling=5)
 
 
 def test_non_integer_sampling():
     """test non-integer sampling"""
     ds = create_test_xds()
-    with pytest.raises((TypeError, AssertionError)):
+    with pytest.raises(TypeError):
         psf_gaussian_fit(ds, sampling=[5.5, 9])
 
 
@@ -187,7 +187,7 @@ def test_invalid_cutoff():
     """test invalid cutoff value"""
     ds = create_test_xds()
     # Negative cutoff may not make sense
-    with pytest.raises((ValueError, AssertionError)):
+    with pytest.raises(ValueError):
         psf_gaussian_fit(ds, cutoff=-0.1)
 
 
