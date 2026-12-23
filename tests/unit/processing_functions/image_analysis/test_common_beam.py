@@ -163,37 +163,18 @@ DEPARTURES = {
         -1.569251604717078,
     ),
 }
-# Where an enclosing ellipse touches a beam, one ulp of sin, cos or acos can change the
-# number of growth steps (common_beam, Notes). The casatools values above are from macOS
-# arm64, whose math library is not correctly rounded at some arguments of these cases (acos
-# for "three PAs", sin for TWO_POLARIZATIONS). With correctly rounded functions, as Linux's
-# glibc gives them here, they take another number of growth steps: these are the port's
-# results with sin, cos and acos correctly rounded in 80-digit decimal arithmetic. These
-# cases accept either result.
-CORRECTLY_ROUNDED = {
-    ("three PAs", True): (
-        1.1110843440618131e-05,
-        8.85043852677159e-06,
-        -0.18058864697814903,
-    ),
-    "three PAs reversed": (
-        1.0997963589797866e-05,
-        8.894546987153e-06,
-        0.13331009319617368,
-    ),
-    "two polarizations": (
-        1.1433582204494893e-05,
-        8.675424599885791e-06,
-        -0.11041532826207565,
-    ),
-}
 
 
-def assert_beam_one_of(result, *candidates):
-    """assert_beam against the candidate that ``result`` is closest to."""
-    assert_beam(
-        result, min(candidates, key=lambda c: np.abs(np.subtract(result, c)).max())
-    )
+def assert_common_beam(beams, result, expected):
+    """The beam of the reference, up to a growth step, and it contains every beam.
+
+    Where an enclosing ellipse touches a beam, one ulp of sin, cos, acos or an input
+    decides whether the ellipse grows by one step more (common_beam, Notes). That is 0.1 %
+    of the axes, and up to 2 mrad of the position angle of an ellipse built around it.
+    """
+    np.testing.assert_allclose(result[:2], expected[:2], rtol=1.1e-3)
+    np.testing.assert_allclose(result[2], expected[2], rtol=0.0, atol=2.5e-3)
+    correcting_beam(beams, result)
 
 
 def radians(beams, single=False):
@@ -245,10 +226,9 @@ def casa_deconvolve(convolved, beam):
     ("name", "single"), [key for key in CASA_COMMON_BEAMS if key not in DEPARTURES]
 )
 def test_common_beam_equals_casatools(name, single):
-    expected = [CASA_COMMON_BEAMS[name, single]]
-    if (name, single) in CORRECTLY_ROUNDED:
-        expected.append(CORRECTLY_ROUNDED[name, single])
-    assert_beam_one_of(common_beam(cube(radians(CASA_SETS[name], single))), *expected)
+    beams = radians(CASA_SETS[name], single)
+    result = common_beam(cube(beams))
+    assert_common_beam(beams, result, CASA_COMMON_BEAMS[name, single])
 
 
 @pytest.mark.parametrize(("name", "single"), list(DEPARTURES))
@@ -256,10 +236,16 @@ def test_common_beam_departs_from_casatools_where_its_ellipse_is_mirrored(name, 
     """CASA's result (CASA_COMMON_BEAMS) has 5 to 86 % more area."""
     beams = radians(CASA_SETS[name], single)
     result = common_beam(cube(beams))
-    assert_beam(result, DEPARTURES[name, single])
-    correcting_beam(beams, result)
+    assert_common_beam(beams, result, DEPARTURES[name, single])
     casa = CASA_COMMON_BEAMS[name, single]
     assert result[0] * result[1] < casa[0] * casa[1]
+
+
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize("name", ["all equal", "largest contains all"])
+def test_common_beam_is_the_largest_beam_if_it_contains_the_others(name, single):
+    beams = radians(CASA_SETS[name], single)
+    np.testing.assert_array_equal(common_beam(cube(beams)), beams[-1])
 
 
 def test_common_beam_of_nearly_identical_float32_beams():
@@ -297,10 +283,11 @@ def test_common_beam_tests_the_other_beams_after_a_right_angle():
         correcting_beam(beams, casa)
     result = common_beam(cube(beams))
     # The enclosing ellipse of that ellipse and the second beam.
-    assert_beam(
-        result, (1.5766999561023844e-05, 1.2256213736748345e-05, 0.13211298984545697)
+    assert_common_beam(
+        np.vstack([beams, casa]),
+        result,
+        (1.5766999561023844e-05, 1.2256213736748345e-05, 0.13211298984545697),
     )
-    correcting_beam(np.vstack([beams, casa]), result)
     # The beam that does not fit has the larger major axis: its pa.
     beams = radians([(2.5, 1.3, 0.0), (3.0, 1.0, 90.0)])
     np.testing.assert_array_equal(
@@ -338,12 +325,19 @@ def test_common_beam_of_position_angles_more_than_90_degrees_apart():
     CASA's enclosing ellipse is mirrored and grows until it contains both beams, to 1.86
     times that area (CASA_COMMON_BEAMS)."""
     pair = CASA_SETS["mirrored PA"]
-    turned = common_beam(cube(radians([(a, b, pa - 45.0) for a, b, pa in pair])))
-    assert_beam(turned, MIRRORED_PA_TURNED)
+    turned_pair = radians([(a, b, pa - 45.0) for a, b, pa in pair])
+    turned = common_beam(cube(turned_pair))
+    assert_common_beam(turned_pair, turned, MIRRORED_PA_TURNED)
     mirrored = common_beam(cube(radians(pair)))
-    assert_beam(mirrored, [*turned[:2], turned[2] + math.radians(45.0) - math.pi])
+    assert_common_beam(
+        radians(pair),
+        mirrored,
+        [*turned[:2], turned[2] + math.radians(45.0) - math.pi],
+    )
     casa = CASA_COMMON_BEAMS["mirrored PA", False]
-    assert casa[0] * casa[1] / (turned[0] * turned[1]) == pytest.approx(1.862, abs=1e-3)
+    assert casa[0] * casa[1] / (turned[0] * turned[1]) == pytest.approx(
+        1.862, rel=2.5e-3
+    )
 
 
 def test_common_beam_gives_up_after_1000_growth_steps(monkeypatch):
@@ -367,10 +361,10 @@ def test_common_beam_gives_up_after_1000_growth_steps(monkeypatch):
 def test_common_beam_visits_frequency_fastest_then_polarization():
     planes = radians([beam for channel in TWO_POLARIZATIONS for beam in channel])
     planes = planes.reshape(1, 2, 2, 3)
-    expected = (TWO_POLARIZATIONS_EXPECTED, CORRECTLY_ROUNDED["two polarizations"])
-    assert_beam_one_of(common_beam(planes), *expected)
+    result = common_beam(planes)
+    assert_common_beam(planes, result, TWO_POLARIZATIONS_EXPECTED)
     polarization_fastest = common_beam(planes.reshape(1, 4, 1, 3))
-    assert not any(np.allclose(polarization_fastest, beam) for beam in expected)
+    assert abs(polarization_fastest[2] - result[2]) > 0.01
     data_array = xr.DataArray(
         planes[0].transpose(1, 0, 2),
         dims=("polarization", "frequency", "beam_params_label"),
@@ -387,9 +381,9 @@ def test_common_beam_visits_time_last():
 
 def test_common_beam_depends_on_the_order():
     beams = radians(CASA_SETS["three PAs"])
-    expected = (THREE_PAS_REVERSED, CORRECTLY_ROUNDED["three PAs reversed"])
-    assert_beam_one_of(common_beam(cube(beams[::-1])), *expected)
-    assert not any(np.allclose(common_beam(cube(beams)), beam) for beam in expected)
+    result = common_beam(cube(beams[::-1]))
+    assert_common_beam(beams, result, THREE_PAS_REVERSED)
+    assert abs(common_beam(cube(beams))[2] - result[2]) > 0.01
 
 
 def test_common_beam_leaves_out_null_beams_and_failed_fits():
