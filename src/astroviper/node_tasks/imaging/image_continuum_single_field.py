@@ -3,38 +3,29 @@ from astroviper.processing_functions.imaging.utils.frequency_mapping import (
 )
 from astroviper.utils.clean_mask import install_clean_mask
 from astroviper.utils.continuum_cache import (
-    CONTINUUM_WEIGHT_CACHE_GROUP as _CONTINUUM_WEIGHT_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    CONTINUUM_WEIGHT_CACHE_VARIABLE as _CONTINUUM_WEIGHT_CACHE_VARIABLE,
-)
-from astroviper.utils.continuum_cache import (
-    MFS_VISIBILITY_GRID_CACHE_GROUP as _MFS_VISIBILITY_GRID_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
+    CONTINUUM_WEIGHT_CACHE_GROUP,
+    CONTINUUM_WEIGHT_CACHE_VARIABLE,
+    MFS_VISIBILITY_GRID_CACHE_GROUP,
     MVC_LOCAL_BEAM_STATIC_VARIABLES,
+    MVC_OBSERVED_NORMALIZATION_CACHE,
+    MVC_OBSERVED_VISIBILITY_CACHE,
+    MVC_VISIBILITY_GRID_CACHE_GROUP,
+    WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
+    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     cache_array_dims,
     open_cache_group,
 )
-from astroviper.utils.continuum_cache import (
-    MVC_OBSERVED_NORMALIZATION_CACHE as _MVC_OBSERVED_NORMALIZATION_CACHE,
-)
-from astroviper.utils.continuum_cache import (
-    MVC_OBSERVED_VISIBILITY_CACHE as _MVC_OBSERVED_VISIBILITY_CACHE,
-)
-from astroviper.utils.continuum_cache import (
-    MVC_VISIBILITY_GRID_CACHE_GROUP as _MVC_VISIBILITY_GRID_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    WIDEBAND_PRIMARY_BEAM_CACHE_GROUP as _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE as _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
-)
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_logging import (
-    write_task_kill_switch_log as _write_task_kill_switch_log,
+    write_task_kill_switch_log,
 )
+
+# roles of a cached observed visibility grid
+_VISIBILITY_GRID_ROLES = {
+    "visibility": "VISIBILITY",
+    "visibility_normalization": "VISIBILITY_NORMALIZATION",
+}
 
 ###############################################################################
 # Generic helper functions
@@ -137,13 +128,13 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
         if ms_name not in cache_root:
             raise KeyError(f"No in-place weight cache exists for {ms_name!r}.")
         ms_cache = cache_root[ms_name]
-        if _CONTINUUM_WEIGHT_CACHE_VARIABLE not in ms_cache:
+        if CONTINUUM_WEIGHT_CACHE_VARIABLE not in ms_cache:
             raise KeyError(
-                f"In-place weight array {_CONTINUUM_WEIGHT_CACHE_VARIABLE!r} "
+                f"In-place weight array {CONTINUUM_WEIGHT_CACHE_VARIABLE!r} "
                 f"has not been initialized for {ms_name!r}."
             )
 
-        target = ms_cache[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
         dimensions = cache_array_dims(target)
         if weight.dims != dimensions:
             raise ValueError(
@@ -171,9 +162,9 @@ def _write_continuum_weights_in_place(ps_xdt, image_store, io_engine):
             target,
             os.path.join(
                 image_store,
-                _CONTINUUM_WEIGHT_CACHE_GROUP,
+                CONTINUUM_WEIGHT_CACHE_GROUP,
                 ms_name,
-                _CONTINUUM_WEIGHT_CACHE_VARIABLE,
+                CONTINUUM_WEIGHT_CACHE_VARIABLE,
             ),
             indexers,
             np.asarray(weight.values),
@@ -204,7 +195,7 @@ def _load_continuum_weights_in_place(
         if ms_name not in cache_root:
             raise KeyError(f"No cached imaging weights exist for {ms_name!r}.")
         ms_cache = cache_root[ms_name]
-        target = ms_cache[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        target = ms_cache[CONTINUUM_WEIGHT_CACHE_VARIABLE]
         dimensions = cache_array_dims(target)
         indexers = []
         coordinates = {}
@@ -311,10 +302,10 @@ def _write_wideband_primary_beam_in_place(primary_beam_xds, image_store, io_engi
         "r+",
         "The in-place MVC primary-beam cache has not been initialized.",
     )
-    target = cache[_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
+    target = cache[WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
     primary_beam_name = primary_beam_xds.attrs.get(
         "primary_beam_name",
-        _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+        WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     )
     primary_beam = primary_beam_xds[primary_beam_name]
     dimensions = cache_array_dims(target)
@@ -333,8 +324,8 @@ def _write_wideband_primary_beam_in_place(primary_beam_xds, image_store, io_engi
         target,
         os.path.join(
             image_store,
-            _WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
-            _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+            WIDEBAND_PRIMARY_BEAM_CACHE_GROUP,
+            WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
         ),
         (slice(None), frequency_indexer, slice(None), slice(None), slice(None)),
         np.asarray(primary_beam.values),
@@ -354,7 +345,7 @@ def _load_wideband_primary_beam_in_place(img_xds, image_store):
         "r",
         "The in-place MVC primary-beam cache is missing.",
     )
-    target = cache[_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
+    target = cache[WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE]
     frequency_values = np.asarray(img_xds.coords["frequency"].values, dtype=np.float64)
     frequency_indexer = stored_coordinate_indexer(
         cache["frequency"][:],
@@ -376,12 +367,12 @@ def _load_wideband_primary_beam_in_place(img_xds, image_store):
         dims=dimensions,
         coords={dim: img_xds.coords[dim] for dim in dimensions},
         attrs=dict(target.attrs),
-        name=_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+        name=WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     )
     return xr.Dataset(
-        {_WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: primary_beam},
+        {WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: primary_beam},
         attrs={
-            "primary_beam_name": _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
+            "primary_beam_name": WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
             "continuum_mode": "mvc",
         },
     )
@@ -410,7 +401,7 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
         from astroviper.utils import chunk_io
 
         chunk_io.write_zarr(
-            os.path.join(image_store, _MFS_VISIBILITY_GRID_CACHE_GROUP),
+            os.path.join(image_store, MFS_VISIBILITY_GRID_CACHE_GROUP),
             [str(name).lower() for name in observed_grid_xds.data_vars],
             {},
             observed_grid_xds,
@@ -418,7 +409,7 @@ def _write_mfs_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
         return
     observed_grid_xds.to_zarr(
         image_store,
-        group=_MFS_VISIBILITY_GRID_CACHE_GROUP,
+        group=MFS_VISIBILITY_GRID_CACHE_GROUP,
         mode="r+",
         consolidated=False,
     )
@@ -437,7 +428,7 @@ def _load_mfs_visibility_grid_in_place(image_store):
 
     observed_grid_xds = xr.open_zarr(
         image_store,
-        group=_MFS_VISIBILITY_GRID_CACHE_GROUP,
+        group=MFS_VISIBILITY_GRID_CACHE_GROUP,
         consolidated=False,
     )
     observed_grid_xds.load()
@@ -450,8 +441,8 @@ def _extract_mvc_observed_visibility_grid(img_xds):
     import copy
 
     required = (
-        _MVC_OBSERVED_VISIBILITY_CACHE,
-        _MVC_OBSERVED_NORMALIZATION_CACHE,
+        MVC_OBSERVED_VISIBILITY_CACHE,
+        MVC_OBSERVED_NORMALIZATION_CACHE,
     )
     missing = [name for name in required if name not in img_xds]
     if missing:
@@ -461,21 +452,14 @@ def _extract_mvc_observed_visibility_grid(img_xds):
 
     observed_grid_xds = img_xds[list(required)].rename(
         {
-            _MVC_OBSERVED_VISIBILITY_CACHE: "VISIBILITY",
-            _MVC_OBSERVED_NORMALIZATION_CACHE: "VISIBILITY_NORMALIZATION",
+            MVC_OBSERVED_VISIBILITY_CACHE: "VISIBILITY",
+            MVC_OBSERVED_NORMALIZATION_CACHE: "VISIBILITY_NORMALIZATION",
         }
     )
     # The processing function already made these buffers independent before its
     # in-place IFFT, so transfer their ownership without copying them a second time.
     observed_grid_xds.attrs = copy.deepcopy(img_xds.attrs)
-    observed_grid_xds.attrs.setdefault("data_groups", {}).setdefault(
-        "residual", {}
-    ).update(
-        {
-            "visibility": "VISIBILITY",
-            "visibility_normalization": "VISIBILITY_NORMALIZATION",
-        }
-    )
+    set_data_group_roles_xds(observed_grid_xds, "residual", _VISIBILITY_GRID_ROLES)
     observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
     img_xds = img_xds.drop_vars(required)
     return img_xds, observed_grid_xds
@@ -503,7 +487,7 @@ def _write_mvc_visibility_grid_in_place(observed_grid_xds, image_store, io_engin
         observed_grid_xds.coords["frequency"].values,
         "frequency",
     )
-    group_path = os.path.join(image_store, _MVC_VISIBILITY_GRID_CACHE_GROUP)
+    group_path = os.path.join(image_store, MVC_VISIBILITY_GRID_CACHE_GROUP)
     write_cache_region(
         io_engine,
         cache["VISIBILITY"],
@@ -568,14 +552,7 @@ def _load_mvc_visibility_grid_in_place(img_xds, image_store):
         },
         attrs=copy.deepcopy(img_xds.attrs),
     )
-    observed_grid_xds.attrs.setdefault("data_groups", {}).setdefault(
-        "residual", {}
-    ).update(
-        {
-            "visibility": "VISIBILITY",
-            "visibility_normalization": "VISIBILITY_NORMALIZATION",
-        }
-    )
+    set_data_group_roles_xds(observed_grid_xds, "residual", _VISIBILITY_GRID_ROLES)
     observed_grid_xds.attrs["visibility_grid_source"] = "observed_data"
     return observed_grid_xds
 
@@ -800,10 +777,9 @@ def _install_static_continuum_products(
 
             img_xds[name] = _read_only_view(source.variable)
 
-    data_groups = img_xds.attrs.setdefault("data_groups", {})
-    residual_group = data_groups.setdefault(image_data_group_name, {})
-
-    residual_group.update(
+    set_data_group_roles_xds(
+        img_xds,
+        image_data_group_name,
         {
             "point_spread_function": "POINT_SPREAD_FUNCTION",
             "primary_beam": "PRIMARY_BEAM",
@@ -813,7 +789,7 @@ def _install_static_continuum_products(
             "max_sidelobe_point_spread_function": (
                 "MAX_SIDELOBE_POINT_SPREAD_FUNCTION"
             ),
-        }
+        },
     )
 
     if "UV_SAMPLING" in static_xds:
@@ -823,7 +799,7 @@ def _install_static_continuum_products(
             img_xds,
             data_group_out_name=image_data_group_name,
             data_group_out={
-                **residual_group,
+                **img_xds.attrs["data_groups"][image_data_group_name],
                 "uv_sampling": "UV_SAMPLING",
                 "uv_sampling_normalization": "UV_SAMPLING_NORMALIZATION",
             },
@@ -914,16 +890,16 @@ def _attach_imaging_weights_continuum(
         # Use a direct Variable assignment to avoid coordinate alignment.
         ms_xdt[cached_weight_name] = weight_da.variable.copy(deep=False)
 
-        data_groups = ms_xdt.attrs.setdefault("data_groups", {})
-
-        if processing_set_data_group_name not in data_groups:
+        if processing_set_data_group_name not in ms_xdt.attrs.get("data_groups", {}):
             raise KeyError(
                 f"Processing-set child {ms_name!r} does not contain data group "
                 f"{processing_set_data_group_name!r}."
             )
 
-        data_groups[processing_set_data_group_name]["weight_imaging"] = (
-            cached_weight_name
+        set_data_group_roles_xds(
+            ms_xdt,
+            processing_set_data_group_name,
+            {"weight_imaging": cached_weight_name},
         )
 
         attached += 1
@@ -1785,7 +1761,7 @@ def residual_update_continuum_single_field(
         task_time_kill_switch_seconds is not None
         and task_total_time > task_time_kill_switch_seconds
     ):
-        log_path = _write_task_kill_switch_log(
+        log_path = write_task_kill_switch_log(
             timing_df,
             task_total_time,
             task_time_kill_switch_seconds,

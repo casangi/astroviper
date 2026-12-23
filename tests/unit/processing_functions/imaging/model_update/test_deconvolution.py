@@ -893,7 +893,7 @@ class TestDeconvolve:
     def test_rejects_unknown_algorithm(self):
         xds = _make_img_xds()
         with pytest.raises(ValueError, match="not recognized"):
-            deconvolve(img_xds=xds, algorithm="clark")
+            deconvolve(img_xds=xds, deconvolver="clark")
 
     def test_hogbom_rejects_non_boolean_registered_mask(self):
         """The shared entry point preserves the binding's strict mask dtype."""
@@ -901,7 +901,7 @@ class TestDeconvolve:
         xds["MASK_RESIDUAL"] = xds.MASK_RESIDUAL.astype(np.float32)
 
         with pytest.raises(RuntimeError, match="mask.*wrong dtype"):
-            deconvolve(img_xds=xds, algorithm="hogbom")
+            deconvolve(img_xds=xds, deconvolver="hogbom")
 
     def test_hogbom_rejects_non_contiguous_registered_mask(self):
         """The shared entry point leaves mask layout validation to the binding."""
@@ -911,7 +911,7 @@ class TestDeconvolve:
         xds["MASK_RESIDUAL"] = (xds.MASK_RESIDUAL.dims, mask)
 
         with pytest.raises(RuntimeError, match="mask.*contiguous"):
-            deconvolve(img_xds=xds, algorithm="hogbom")
+            deconvolve(img_xds=xds, deconvolver="hogbom")
 
     def test_processing_function_threads_parameter_passes_through(self):
         """processing_function_threads > 1 must not change the result for a deterministic
@@ -1069,7 +1069,7 @@ class TestAspClean:
         assert 0.6 < model.sum() / sky.sum() < 1.2
         # Reconstruction invariant: residual == dirty - model (*) psf. This is
         # exact except for the per-step box clamping near the image edges (a
-        # faithful property of the CASA algorithm), so a tight-but-not-machine
+        # faithful property of the CASA deconvolver), so a tight-but-not-machine
         # tolerance is used.
         recon = aspclean.convolve_centered(model[0, 0, 0], psf[0, 0, 0])
         err = np.max(np.abs(resid[0, 0, 0] + recon - dirty))
@@ -1404,7 +1404,7 @@ class TestAspClean:
 
 
 # ---------------------------------------------------------------------------
-# deconvolve end-to-end with algorithm="asp"
+# deconvolve end-to-end with deconvolver="asp"
 # ---------------------------------------------------------------------------
 
 
@@ -1414,7 +1414,7 @@ class TestDeconvolveAsp:
         xds = _make_img_xds()
         imaging_dict = deconvolve(
             img_xds=xds,
-            algorithm="asp",
+            deconvolver="asp",
             deconvolve_params={
                 "gain": 0.5,
                 "max_iter": 50,
@@ -1429,17 +1429,19 @@ class TestDeconvolveAsp:
         assert xds["SKY_MODEL"].values[0, 0, 0, 16, 16] == pytest.approx(1.0, abs=0.1)
         assert np.max(np.abs(xds["RESIDUAL"].values)) < 0.1
 
-    @pytest.mark.parametrize("algorithm", ["ASP"])
-    def test_algorithm_names_are_exact(self, algorithm):
+    @pytest.mark.parametrize("deconvolver", ["ASP"])
+    def test_algorithm_names_are_exact(self, deconvolver):
         with pytest.raises(ValueError, match="not recognized"):
-            deconvolve(img_xds=_make_img_xds(nt=1, nf=1, npol=1), algorithm=algorithm)
+            deconvolve(
+                img_xds=_make_img_xds(nt=1, nf=1, npol=1), deconvolver=deconvolver
+            )
 
     def test_multi_plane_returndict_entries(self):
         nt, nf, npol = 1, 2, 2
         xds = _make_img_xds(nt=nt, nf=nf, npol=npol)
         rd = deconvolve(
             img_xds=xds,
-            algorithm="asp",
+            deconvolver="asp",
             deconvolve_params={
                 "gain": 0.5,
                 "max_iter": 30,
@@ -1457,7 +1459,7 @@ class TestDeconvolveAsp:
         xds["POINT_SPREAD_FUNCTION"].values[...] = psf
         imaging_dict = deconvolve(
             img_xds=xds,
-            algorithm="asp",
+            deconvolver="asp",
             deconvolve_params={
                 "gain": 0.9,
                 "max_iter": 40,
@@ -1537,7 +1539,7 @@ class TestExactPsfSubtraction:
         params = {**EXACT_PARAMS, "exact_psf_subtraction": True}
         params["subtraction_psf_cube"] = _subtraction_psf_cube(xds)
         with pytest.raises(ValueError, match="exact_psf_subtraction is supported"):
-            deconvolve(img_xds=xds, algorithm="asp", deconvolve_params=params)
+            deconvolve(img_xds=xds, deconvolver="asp", deconvolve_params=params)
         assert "SKY_MODEL" not in xds
         cube = xds["RESIDUAL"].values
         with pytest.raises(ValueError, match="exact_psf_subtraction is supported"):
@@ -1571,11 +1573,11 @@ class TestExactPsfSubtraction:
 
     @requires_hogbom
     @pytest.mark.parametrize(
-        ("algorithm", "clean"),
+        ("deconvolver", "clean"),
         [("hogbom", hogbom_clean), ("hogbom_many_threads", hogbom_clean_many_threads)],
     )
     def test_deconvolve_subtracts_the_psf_of_twice_the_image_size(
-        self, algorithm, clean
+        self, deconvolver, clean
     ):
         xds = _exact_xds()
         subtraction_psf = _subtraction_psf_cube(xds)
@@ -1584,7 +1586,7 @@ class TestExactPsfSubtraction:
         psf = xds["POINT_SPREAD_FUNCTION"].values.copy()
         imaging_dict = deconvolve(
             img_xds=xds,
-            algorithm=algorithm,
+            deconvolver=deconvolver,
             deconvolve_params={
                 **EXACT_PARAMS,
                 "exact_psf_subtraction": True,
@@ -1601,7 +1603,9 @@ class TestExactPsfSubtraction:
         # the image-sized PSF is left as it was, and the default subtracts it
         assert np.array_equal(xds["POINT_SPREAD_FUNCTION"].values, psf)
         default = _exact_xds()
-        deconvolve(img_xds=default, algorithm=algorithm, deconvolve_params=EXACT_PARAMS)
+        deconvolve(
+            img_xds=default, deconvolver=deconvolver, deconvolve_params=EXACT_PARAMS
+        )
         assert not np.array_equal(default["RESIDUAL"].values, residual)
 
     @requires_hogbom

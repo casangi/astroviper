@@ -12,7 +12,7 @@ from astroviper.node_tasks.imaging.image_continuum_single_field import (
     _extract_mvc_primary_beam_xds,
     _resolve_continuum_append_configuration,
     _unwrap_continuum_reduce_result,
-    _write_task_kill_switch_log,
+    write_task_kill_switch_log,
 )
 
 
@@ -180,7 +180,7 @@ def test_watchdog_diagnostic_never_masks_original_failure(tmp_path, writable):
     output = (
         tmp_path / "image.zarr" if writable else tmp_path / "missing" / "image.zarr"
     )
-    result = _write_task_kill_switch_log(
+    result = write_task_kill_switch_log(
         pd.DataFrame({"T_grid": [2.0]}), 3.0, 1.0, str(output), 7, "worker"
     )
     if writable:

@@ -26,6 +26,7 @@ from astroviper.utils.continuum_cache import (
     MVC_OBSERVED_NORMALIZATION_CACHE,
     MVC_OBSERVED_VISIBILITY_CACHE,
 )
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
 
 def _model_update_approximation(imager_params):
@@ -668,15 +669,9 @@ class ImagerContinuumMvcSingleField(ImagerContinuum):
 
         img_xds["PRIMARY_BEAM"] = effective_primary_beam
 
-        residual_group = img_xds.attrs.setdefault(
-            "data_groups",
-            {},
-        ).setdefault(
-            image_data_group_name,
-            {},
+        set_data_group_roles_xds(
+            img_xds, image_data_group_name, {"primary_beam": "PRIMARY_BEAM"}
         )
-
-        residual_group["primary_beam"] = "PRIMARY_BEAM"
 
     @staticmethod
     def static_products(img_xds, config, static_image_variable_names):

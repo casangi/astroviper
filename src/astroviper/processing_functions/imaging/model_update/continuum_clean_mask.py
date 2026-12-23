@@ -5,6 +5,7 @@ from astroviper.processing_functions.imaging.utils.taylor_planes import (
     plane_zero,
     plane_zero_cube,
 )
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -180,11 +181,10 @@ def make_auto_mask_continuum(
             )
         },
     )
-    cube_group = cube_xds.attrs["data_groups"][image_data_group_in_name]
     planes_stopped = None
     if auto_mask_state is not None:
         cube_xds["MASK"] = cube_xds[group["sky"]].copy(data=auto_mask_state["mask"])
-        cube_group["mask"] = "MASK"
+        set_data_group_roles_xds(cube_xds, image_data_group_in_name, {"mask": "MASK"})
         planes_stopped = auto_mask_state["planes_stopped"]
 
     planes_stopped = make_auto_mask(

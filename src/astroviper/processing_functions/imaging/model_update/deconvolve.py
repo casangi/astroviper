@@ -607,7 +607,7 @@ def create_imaging_dict(
 
 def deconvolve(
     img_xds: xr.Dataset = None,
-    algorithm: str = "hogbom",
+    deconvolver: str = "hogbom",
     deconvolve_params: dict | None = None,
     processing_function_threads: int = 1,
     image_data_group_in_name: str = "residual",
@@ -637,13 +637,13 @@ def deconvolve(
         model variables with dimensions
         ``(time, frequency, polarization, y, x)``. The residual and
         model variables are updated in place.
-    algorithm : str, optional
-        Deconvolution algorithm to use. ``"hogbom"`` (default) for Hogbom
+    deconvolver : str, optional
+        Deconvolver to use. ``"hogbom"`` (default) for Hogbom
         CLEAN or ``"asp"`` for Adaptive Scale Pixel CLEAN.
     deconvolve_params : dict, optional
         Algorithm-specific parameters. See
         :func:`validate_deconvolve_params` for the common keys and
-        defaults. The ``"asp"`` algorithm additionally honours the
+        defaults. The ``"asp"`` deconvolver additionally honours the
         ``asp_*`` keys (see :func:`asp_clean`).
     processing_function_threads : int, optional
         Number of ``std::thread`` workers to use for per-plane CLEAN
@@ -688,9 +688,9 @@ def deconvolve(
     Raises
     ------
     ValueError
-        If ``algorithm`` is not recognized, if the PSF polarization
+        If ``deconvolver`` is not recognized, if the PSF polarization
         dimension is incompatible with the image polarization dimension,
-        if ``exact_psf_subtraction`` is requested from the Asp algorithm
+        if ``exact_psf_subtraction`` is requested from the Asp deconvolver
         (see :func:`~astroviper.processing_functions.imaging.config_check.param_check_model_update.check_deconvolver_capability`), or if
         ``exact_psf_subtraction`` is set without a ``subtraction_psf_cube``
         of the PSF's ``(time, frequency, polarization)`` shape and twice the
@@ -733,7 +733,7 @@ def deconvolve(
         )
 
         check_model_update(
-            {"deconvolver": algorithm, "deconvolve_params": deconvolve_params or {}},
+            {"deconvolver": deconvolver, "deconvolve_params": deconvolve_params or {}},
             mode=CUBE_SINGLE_FIELD,
         )
         check_kernels(kernels)
@@ -857,7 +857,7 @@ def deconvolve(
         DECONVOLVERS,
     )
 
-    results = DECONVOLVERS[algorithm].deconvolve(
+    results = DECONVOLVERS[deconvolver].deconvolve(
         residual_cube=residual_arr,
         psf_cube=psf_arr,
         model_cube=model_arr,

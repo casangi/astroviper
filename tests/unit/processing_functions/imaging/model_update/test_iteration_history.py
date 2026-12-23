@@ -394,13 +394,13 @@ def _image_dataset(npol=2, dtype=np.float64):
 
 class TestDeconvolve:
     @requires_hogbom
-    @pytest.mark.parametrize("algorithm", ["hogbom", "hogbom_many_threads"])
-    def test_every_plane_gets_its_history(self, algorithm):
+    @pytest.mark.parametrize("deconvolver", ["hogbom", "hogbom_many_threads"])
+    def test_every_plane_gets_its_history(self, deconvolver):
         xds = _image_dataset()
         params = {"gain": GAIN, "max_iter": 30, "max_iter_divergence": -1}
         imaging_dict = deconvolve(
             img_xds=xds,
-            algorithm=algorithm,
+            deconvolver=deconvolver,
             deconvolve_params={**params, "record_iteration_history": True},
             processing_function_threads=2,
         )
@@ -446,7 +446,7 @@ class TestDeconvolve:
         xds = _image_dataset()
         imaging_dict = deconvolve(
             img_xds=xds,
-            algorithm="asp",
+            deconvolver="asp",
             deconvolve_params={
                 "gain": GAIN,
                 "max_iter": 40,

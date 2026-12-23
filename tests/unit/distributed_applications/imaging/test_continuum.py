@@ -22,16 +22,16 @@ from xradio.image import write_image
 from xradio.measurement_set import open_processing_set
 
 from astroviper.distributed_applications.imaging.image_continuum_single_field import (
-    _accumulate_graph_timings,
-    _combine_graph_timing_frames,
     _continuum_image_for_disk,
     _create_continuum_weight_cache_store,
-    _graph_timing_record,
+    accumulate_graph_timings,
     calculate_number_of_chunks_for_continuum_imaging,
     combine_continuum_chunks,
     combine_continuum_imaging_weight_chunks,
     combine_continuum_weight_density_chunks,
+    combine_graph_timing_frames,
     compute_continuum_imaging_weight_degrid_graph,
+    graph_timing_record,
     image_continuum_single_field,
     prepare_continuum_imaging_weights_global,
 )
@@ -513,7 +513,7 @@ def test_graph_timing_record_normalizes_weight_task_phases():
             }
         )
     }
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "global weight density",
         result,
         {
@@ -536,7 +536,7 @@ def test_graph_timing_record_retains_model_update_timing():
     model_timing = pd.DataFrame(
         {"T_model_update_node_task": [3.0], "T_model_update": [2.0]}
     )
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "imaging cycle 1",
         {
             "timing_node_tasks": pd.DataFrame({"T_image_cube_task": [4.0]}),
@@ -553,7 +553,7 @@ def test_graph_timing_record_retains_model_update_timing():
 def test_graph_timing_record_keeps_finalization_out_of_map_tasks():
     """The final node remains plottable without becoming a map-task row."""
     finalization = pd.DataFrame({"T_image_cube_task": [4.0]})
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "restoration",
         {"timing_finalization": finalization},
         {"T_compute_dask_graph": 5.0},
@@ -577,20 +577,20 @@ def test_combine_graph_timing_frames_includes_every_graph():
         {"timing_finalization": pd.DataFrame({"T_image_cube_task": [5.0]})},
     ]
 
-    node_timing = _combine_graph_timing_frames(records, "timing_node_tasks")
-    model_timing = _combine_graph_timing_frames(records, "timing_model_update")
-    final_timing = _combine_graph_timing_frames(records, "timing_finalization")
+    node_timing = combine_graph_timing_frames(records, "timing_node_tasks")
+    model_timing = combine_graph_timing_frames(records, "timing_model_update")
+    final_timing = combine_graph_timing_frames(records, "timing_finalization")
 
     assert node_timing.stage_value.tolist() == [1.0, 2.0, 3.0]
     assert model_timing.T_model_update.tolist() == [4.0]
     assert final_timing.T_image_cube_task.tolist() == [5.0]
-    assert _combine_graph_timing_frames([], "timing_node_tasks") is None
+    assert combine_graph_timing_frames([], "timing_node_tasks") is None
 
 
 def test_graph_timing_accumulation_excludes_absolute_anchors():
     """Per-graph wall-clock anchors are not summed into driver durations."""
     destination = {"T_compute_dask_graph": 2.0}
-    _accumulate_graph_timings(
+    accumulate_graph_timings(
         destination,
         {
             "T_compute_dask_graph": 3.0,

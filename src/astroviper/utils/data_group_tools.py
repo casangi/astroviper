@@ -327,6 +327,33 @@ def modify_data_groups_xds(
         xds.attrs["data_groups"][data_group_out_name]["description"] = description
 
 
+def set_data_group_roles_xds(
+    xds: xr.Dataset, data_group_name: str, roles: dict[str, str | None]
+) -> None:
+    """Name the variables of some roles of a data group.
+
+    Use it for a product that completes an existing data group. A processing step
+    that makes a new version of the data registers its group with
+    :func:`modify_data_groups_xds`, which records the date and a description.
+
+    Parameters
+    ----------
+    xds : xr.Dataset
+        Changed in place: its data groups are replaced by a copy with these roles,
+        so that a dataset that shares them keeps its own.
+    data_group_name : str
+        The data group, which is created if it does not exist.
+    roles : dict of str to str or None
+        The variable of each role; ``None`` removes the role.
+    """
+    data_groups = xds.attrs.get("data_groups", {})
+    group = {**data_groups.get(data_group_name, {}), **roles}
+    xds.attrs["data_groups"] = {
+        **data_groups,
+        data_group_name: {k: v for k, v in group.items() if v is not None},
+    }
+
+
 def remove_data_group_xds(xds: xr.Dataset, data_group_name: str):
     """Remove a data group from an xarray Dataset.
 

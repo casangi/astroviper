@@ -1,3 +1,4 @@
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -178,7 +179,7 @@ def model_update_cube_single_field(
     start = time.time()
     imaging_dict = deconvolve(
         img_xds=img_xds,
-        algorithm=deconvolver,
+        deconvolver=deconvolver,
         deconvolve_params=deconvolve_params,
         image_data_group_in_name=image_data_group_in_name,
         image_data_group_out_name=image_data_group_out_name,
@@ -405,8 +406,12 @@ def model_update_continuum_single_field(
         product_diagnostics
     )
 
+    set_data_group_roles_xds(
+        img_xds,
+        image_data_group_in_name,
+        {"max_sidelobe_point_spread_function": max_sidelobe_name},
+    )
     data_group_in = img_xds.attrs["data_groups"][image_data_group_in_name]
-    data_group_in["max_sidelobe_point_spread_function"] = max_sidelobe_name
     residual_name = data_group_in["sky"]
 
     if DECONVOLVERS[deconvolver].model_basis == "taylor_terms":
@@ -465,7 +470,7 @@ def model_update_continuum_single_field(
     start_deconvolve = time.time()
     deconvolve_dict = deconvolve(
         cube_xds,
-        algorithm=deconvolver,
+        deconvolver=deconvolver,
         deconvolve_params=deconvolve_params,
         processing_function_threads=processing_function_threads,
         image_data_group_in_name=image_data_group_in_name,

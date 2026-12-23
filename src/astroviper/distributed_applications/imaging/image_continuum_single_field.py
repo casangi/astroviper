@@ -14,27 +14,17 @@ from zarr.codecs import BloscCodec
 
 import astroviper.node_tasks as node_tasks
 from astroviper.distributed_applications.imaging.continuum_timing import (
-    accumulate_graph_timings as _accumulate_graph_timings,
-)
-from astroviper.distributed_applications.imaging.continuum_timing import (
-    combine_graph_timing_frames as _combine_graph_timing_frames,
-)
-from astroviper.distributed_applications.imaging.continuum_timing import (
-    graph_timing_record as _graph_timing_record,
+    accumulate_graph_timings,
+    combine_graph_timing_frames,
+    graph_timing_record,
 )
 from astroviper.node_tasks.imaging.image_continuum_single_field import (
     prepare_continuum_result_for_transfer,
 )
 from astroviper.utils.continuum_cache import (
-    CONTINUUM_WEIGHT_CACHE_GROUP as _CONTINUUM_WEIGHT_CACHE_GROUP,
-)
-from astroviper.utils.continuum_cache import (
-    CONTINUUM_WEIGHT_CACHE_VARIABLE as _CONTINUUM_WEIGHT_CACHE_VARIABLE,
-)
-from astroviper.utils.continuum_cache import (
-    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE as _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
-)
-from astroviper.utils.continuum_cache import (
+    CONTINUUM_WEIGHT_CACHE_GROUP,
+    CONTINUUM_WEIGHT_CACHE_VARIABLE,
+    WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE,
     cache_array_dims,
     create_cache_arrays,
     kept_caches,
@@ -171,7 +161,7 @@ def _create_wideband_primary_beam_cache_store(
     create_cache_arrays(
         cache,
         {
-            _WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: (dimensions, array_options),
+            WIDEBAND_PRIMARY_BEAM_CACHE_VARIABLE: (dimensions, array_options),
             "frequency": (("frequency",), frequency_options),
         },
         cache.metadata.zarr_format,
@@ -417,7 +407,7 @@ def _create_continuum_weight_cache_store(
         }
         create_cache_arrays(
             ms_cache,
-            {_CONTINUUM_WEIGHT_CACHE_VARIABLE: (dimensions, create_options)},
+            {CONTINUUM_WEIGHT_CACHE_VARIABLE: (dimensions, create_options)},
             output_zarr_format,
             compressor,
         )
@@ -476,12 +466,12 @@ def _persist_continuum_weight_cache_to_processing_set(
             raise KeyError(f"No cached imaging weights exist for {ms_name!r}.")
 
     for ms_name, ms_xdt in ps_xdt.items():
-        cached = cache_root[ms_name][_CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        cached = cache_root[ms_name][CONTINUUM_WEIGHT_CACHE_VARIABLE]
         ms_group = zarr.open_group(
             ps_root.store, path=ms_name, mode="r+", use_consolidated=False
         )
-        if _CONTINUUM_WEIGHT_CACHE_VARIABLE in ms_group:
-            del ms_group[_CONTINUUM_WEIGHT_CACHE_VARIABLE]
+        if CONTINUUM_WEIGHT_CACHE_VARIABLE in ms_group:
+            del ms_group[CONTINUUM_WEIGHT_CACHE_VARIABLE]
 
         dimensions = cache_array_dims(cached)
         options = {
@@ -501,7 +491,7 @@ def _persist_continuum_weight_cache_to_processing_set(
                 cached.compressor if cached.metadata.zarr_format == 2 else None
             )
         destination = ms_group.create_array(
-            _CONTINUUM_WEIGHT_CACHE_VARIABLE,
+            CONTINUUM_WEIGHT_CACHE_VARIABLE,
             **options,
         )
         if ms_group.metadata.zarr_format == 2:
@@ -519,7 +509,7 @@ def _persist_continuum_weight_cache_to_processing_set(
             data_group_in_name=processing_set_data_group_name,
             data_group_out_name=processing_set_data_group_name,
             data_group_out_modified={
-                "weight_imaging": _CONTINUUM_WEIGHT_CACHE_VARIABLE,
+                "weight_imaging": CONTINUUM_WEIGHT_CACHE_VARIABLE,
             },
             overwrite=True,
         )
@@ -926,7 +916,7 @@ def prepare_continuum_imaging_weights_global(
         "T_compute_dask_graph"
     ]
     graph_records = []
-    record = _graph_timing_record(
+    record = graph_timing_record(
         "global weight density",
         weight_density_result,
         weight_density_timings,
@@ -1058,8 +1048,8 @@ def prepare_continuum_imaging_weights_global(
         reduce_n_batch=reduce_n_batch,
     )
 
-    _accumulate_graph_timings(timings, weight_degrid_timings)
-    record = _graph_timing_record(
+    accumulate_graph_timings(timings, weight_degrid_timings)
+    record = graph_timing_record(
         "global weight degridding",
         weight_result,
         weight_degrid_timings,
@@ -3644,7 +3634,7 @@ def image_continuum_single_field(
                 weight_return_dict = {"weight_cache_mapping": None}
                 weight_graph_timings = {}
 
-        _accumulate_graph_timings(
+        accumulate_graph_timings(
             timing_distributed_application,
             weight_graph_timings,
         )
@@ -4035,7 +4025,7 @@ def image_continuum_single_field(
         )
     finally:
         if weight_memory_mode == "in_place" and os.path.isdir(
-            os.path.join(image_store, _CONTINUUM_WEIGHT_CACHE_GROUP)
+            os.path.join(image_store, CONTINUUM_WEIGHT_CACHE_GROUP)
         ):
             start = time.time()
             remove_cache_group(image_store, "imaging_weights")
@@ -4208,7 +4198,7 @@ def _record_cycle_graph_timing(
         The timing records of the graphs; the graph's record is appended.
     """
     # Gather timing information while retaining this graph's task stream.
-    _accumulate_graph_timings(
+    accumulate_graph_timings(
         timing,
         graph_timings,
     )
@@ -4217,7 +4207,7 @@ def _record_cycle_graph_timing(
         graph_stage = "final residual"
     else:
         graph_stage = f"imaging cycle {n_cycles} (residual + model update)"
-    record = _graph_timing_record(
+    record = graph_timing_record(
         graph_stage,
         cycle_return_dict,
         graph_timings,
@@ -4391,8 +4381,8 @@ def _finalize_continuum_image(
             final_payload, final_params
         )
         final_return_dict.update(finalized)
-        _accumulate_graph_timings(timing, final_timings)
-        record = _graph_timing_record(
+        accumulate_graph_timings(timing, final_timings)
+        record = graph_timing_record(
             "restoration" if restore else "finalization",
             {"timing_finalization": finalized["timing_finalization"]},
             final_timings,
@@ -4515,7 +4505,7 @@ def _log_continuum_task_timing(timing_graphs, return_dict):
 
     # Summarize every map task from every graph, not just the final residual
     # graph retained under the historical ``timing_node_tasks`` return key.
-    timing_node_tasks = _combine_graph_timing_frames(
+    timing_node_tasks = combine_graph_timing_frames(
         timing_graphs,
         "timing_node_tasks",
     )
@@ -4531,7 +4521,7 @@ def _log_continuum_task_timing(timing_graphs, return_dict):
         ).to_string(float_format="{:.3f}".format)
     )
 
-    timing_model_updates = _combine_graph_timing_frames(
+    timing_model_updates = combine_graph_timing_frames(
         timing_graphs,
         "timing_model_update",
     )

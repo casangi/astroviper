@@ -5,7 +5,7 @@ process (``processes=True``, multiprocessing method ``spawn``: CUDA does not
 survive a fork) with 2 threads, and one with 6. The worker runs node tasks:
 each gets an image dataset made in the driver (two channels of a point sky
 under a Gaussian PSF, a disk mask; the fused threshold above the peak makes
-the Hogbom runs long) and runs ``deconvolve(algorithm="asp")`` on it, the
+the Hogbom runs long) and runs ``deconvolve(deconvolver="asp")`` on it, the
 production path to ``aspclean.clean_cube``, in place, with ``kernels`` asp=gpu
 with the floor at 0 and the trace; the driver's own runs take asp=ref and the
 trace (both values in the driver's arguments). Dask rebuilds the arrays it ships as views
@@ -130,7 +130,7 @@ def node_task(xds, params, threads, kernels):
     aligned = {name: bool(xds[name].values.flags.aligned) for name in xds.data_vars}
     xds["RESIDUAL"] = xds["RESIDUAL"].copy(deep=True)  # written in place: a writeable copy of what Dask delivered
     t0 = time.time()
-    imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params,
+    imaging_dict = deconvolve(xds, deconvolver="asp", deconvolve_params=params,
                               processing_function_threads=threads, kernels=kernels)
     return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values,
             "imaging": imaging_dict, "aligned": aligned, "pid": os.getpid(),
@@ -153,7 +153,7 @@ def same(a, b):
 
 def expected(seed, threads):
     xds, params = dataset(seed)
-    imaging_dict = deconvolve(xds, algorithm="asp", deconvolve_params=params, processing_function_threads=threads,
+    imaging_dict = deconvolve(xds, deconvolver="asp", deconvolve_params=params, processing_function_threads=threads,
                               kernels=REFERENCE)
     return {"residual": xds["RESIDUAL"].values, "model": xds["SKY_MODEL"].values, "imaging": imaging_dict}
 

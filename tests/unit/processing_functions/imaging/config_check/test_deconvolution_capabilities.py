@@ -18,23 +18,23 @@ from astroviper.processing_functions.imaging.model_update.deconvolvers.deconvolv
 )
 
 
-@pytest.mark.parametrize("algorithm", ["ASP", "HOGBOM"])
-def test_cube_rejects_noncanonical_deconvolver_names(algorithm):
+@pytest.mark.parametrize("deconvolver", ["ASP", "HOGBOM"])
+def test_cube_rejects_noncanonical_deconvolver_names(deconvolver):
     with pytest.raises(ValueError, match="Deconvolution algorithm"):
-        check_model_update({"deconvolver": algorithm}, mode=CUBE_SINGLE_FIELD)
+        check_model_update({"deconvolver": deconvolver}, mode=CUBE_SINGLE_FIELD)
 
 
 @pytest.mark.parametrize(
-    "name, algorithm",
+    "name, deconvolver",
     [
         ("record_iteration_history", "ASP"),
         ("exact_psf_subtraction", "HOGBOM"),
         ("exact_psf_subtraction", "asp"),
     ],
 )
-def test_a_capability_is_refused_for_other_deconvolvers(name, algorithm):
+def test_a_capability_is_refused_for_other_deconvolvers(name, deconvolver):
     with pytest.raises(ValueError, match="supported only"):
-        check_deconvolver_capability(algorithm, name, True)
+        check_deconvolver_capability(deconvolver, name, True)
 
 
 @pytest.mark.parametrize("name", list(DECONVOLVERS))
@@ -54,13 +54,13 @@ def test_a_deconvolver_refuses_the_controls_of_the_others(name):
                 )
 
 
-@pytest.mark.parametrize("algorithm", ["ASP"])
-def test_deconvolve_rejects_invalid_algorithm_before_accessing_image(algorithm):
+@pytest.mark.parametrize("deconvolver", ["ASP"])
+def test_deconvolve_rejects_invalid_algorithm_before_accessing_image(deconvolver):
     module = importlib.import_module(
         "astroviper.processing_functions.imaging.model_update.deconvolve"
     )
     with pytest.raises(ValueError, match="Deconvolution algorithm"):
-        module.deconvolve(None, algorithm=algorithm)
+        module.deconvolve(None, deconvolver=deconvolver)
 
 
 @pytest.mark.parametrize("checked", [False, True])
@@ -76,6 +76,6 @@ def test_deconvolve_skips_only_configuration_validation(monkeypatch, checked):
     runtime = Mock(side_effect=RuntimeError("runtime reached"))
     monkeypatch.setattr(module, "create_data_groups_in_and_out", runtime)
     with pytest.raises(RuntimeError, match="runtime reached"):
-        module.deconvolve(None, algorithm="asp", input_checked=checked)
+        module.deconvolve(None, deconvolver="asp", input_checked=checked)
     assert check.call_count == (0 if checked else 1)
     runtime.assert_called_once()

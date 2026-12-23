@@ -7,6 +7,7 @@ from astroviper.processing_functions.imaging.utils.taylor_planes import (
     continuum_frequency_coord,
     plane_zero,
 )
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -320,9 +321,7 @@ def model_update_native_mtmfs(
             add_to_imaging_dict(imaging_dict, fields, time=tt, pol=pp, chan=0)
 
     img_xds["SKY_MODEL"] = residual_da.copy(data=model)
-    img_xds.attrs.setdefault("data_groups", {})[image_data_group_out_name] = {
-        "sky": "SKY_MODEL"
-    }
+    set_data_group_roles_xds(img_xds, image_data_group_out_name, {"sky": "SKY_MODEL"})
     elapsed = time.time() - start
     return imaging_dict, pd.DataFrame(
         {"T_mtmfs": [elapsed], "T_model_update_cycle": [elapsed]}

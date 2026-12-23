@@ -1,6 +1,6 @@
 from astroviper.utils.param_docs import shares_param_docs
 from astroviper.utils.task_logging import (
-    write_task_kill_switch_log as _write_task_kill_switch_log,
+    write_task_kill_switch_log,
 )
 
 
@@ -1965,7 +1965,7 @@ def image_cube_single_field(
         and task_time_kill_switch_seconds is not None
         and task_total_time > task_time_kill_switch_seconds
     ):
-        log_path = _write_task_kill_switch_log(
+        log_path = write_task_kill_switch_log(
             timing_df,
             task_total_time,
             task_time_kill_switch_seconds,

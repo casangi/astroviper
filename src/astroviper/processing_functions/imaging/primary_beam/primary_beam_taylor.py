@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -327,14 +328,11 @@ def finalize_reference_primary_beam(
 
     img_xds["PRIMARY_BEAM"] = primary_beam
 
-    data_groups = img_xds.attrs.setdefault("data_groups", {})
-    image_data_group = data_groups.setdefault(
+    set_data_group_roles_xds(
+        img_xds,
         image_data_group_name,
-        {},
+        {"primary_beam": "PRIMARY_BEAM", "primary_beam_reference": None},
     )
-
-    image_data_group["primary_beam"] = "PRIMARY_BEAM"
-    image_data_group.pop("primary_beam_reference", None)
 
     if reference_name in img_xds:
         del img_xds[reference_name]

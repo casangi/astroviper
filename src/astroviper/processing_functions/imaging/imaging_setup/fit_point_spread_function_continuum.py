@@ -12,6 +12,7 @@ from astroviper.processing_functions.imaging.utils.taylor_planes import (
     plane_zero,
     plane_zero_cube,
 )
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 
 
 def point_spread_function_gaussian_fit_continuum(
@@ -93,15 +94,19 @@ def point_spread_function_gaussian_fit_continuum(
 
     if "beam_params_label" in cube_xds.coords:
         img_xds.coords["beam_params_label"] = cube_xds.coords["beam_params_label"]
-    output_group = data_groups.setdefault(
-        image_data_group_out_name, deepcopy(input_group)
-    )
     cube_group = cube_xds.attrs["data_groups"][image_data_group_in_name]
-    for role in (
-        "beam_fit_params_point_spread_function",
-        "max_sidelobe_point_spread_function",
-    ):
-        name = cube_group[role]
+    fitted = {
+        role: cube_group[role]
+        for role in (
+            "beam_fit_params_point_spread_function",
+            "max_sidelobe_point_spread_function",
+        )
+    }
+    for name in fitted.values():
         img_xds[name] = plane_zero(cube_xds[name])
-        output_group[role] = name
+    set_data_group_roles_xds(
+        img_xds,
+        image_data_group_out_name,
+        {**data_groups.get(image_data_group_out_name, input_group), **fitted},
+    )
     return timing

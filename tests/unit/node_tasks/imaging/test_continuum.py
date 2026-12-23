@@ -301,12 +301,12 @@ def test_extract_mvc_observed_grid_removes_private_map_payload():
     frequency = [1.0e9, 1.1e9]
     image = xr.Dataset(
         {
-            continuum_node._MVC_OBSERVED_VISIBILITY_CACHE: xr.DataArray(
+            continuum_node.MVC_OBSERVED_VISIBILITY_CACHE: xr.DataArray(
                 np.full((1, 2, 1, 2, 2), 5.0 + 0.0j),
                 dims=("time", "frequency", "polarization", "u", "v"),
                 coords={"frequency": frequency},
             ),
-            continuum_node._MVC_OBSERVED_NORMALIZATION_CACHE: xr.DataArray(
+            continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE: xr.DataArray(
                 np.full((1, 2, 1), 4.0),
                 dims=("time", "frequency", "polarization"),
                 coords={"frequency": frequency},
@@ -318,15 +318,15 @@ def test_extract_mvc_observed_grid_removes_private_map_payload():
         },
         attrs={"data_groups": {}},
     )
-    visibility_buffer = image[continuum_node._MVC_OBSERVED_VISIBILITY_CACHE].data
-    normalization_buffer = image[continuum_node._MVC_OBSERVED_NORMALIZATION_CACHE].data
+    visibility_buffer = image[continuum_node.MVC_OBSERVED_VISIBILITY_CACHE].data
+    normalization_buffer = image[continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE].data
 
     reduced_image, observed = continuum_node._extract_mvc_observed_visibility_grid(
         image
     )
 
-    assert continuum_node._MVC_OBSERVED_VISIBILITY_CACHE not in reduced_image
-    assert continuum_node._MVC_OBSERVED_NORMALIZATION_CACHE not in reduced_image
+    assert continuum_node.MVC_OBSERVED_VISIBILITY_CACHE not in reduced_image
+    assert continuum_node.MVC_OBSERVED_NORMALIZATION_CACHE not in reduced_image
     np.testing.assert_array_equal(observed.VISIBILITY, 5.0)
     np.testing.assert_array_equal(observed.VISIBILITY_NORMALIZATION, 4.0)
     assert observed.VISIBILITY.data is visibility_buffer

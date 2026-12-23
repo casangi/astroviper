@@ -2,6 +2,7 @@ import time
 
 import numpy as np
 
+from astroviper.utils.data_group_tools import set_data_group_roles_xds
 from astroviper.utils.param_docs import shares_param_docs
 
 
@@ -203,8 +204,6 @@ def convert_primary_beam_to_reference_frequency(
 
     if image_data_group_in_name not in data_groups:
         raise KeyError(f"Image data group {image_data_group_in_name!r} is missing.")
-
-    image_data_group = data_groups[image_data_group_in_name]
 
     reference_frequency = float(reference_frequency)
     dish_diameters = image_params.get("list_dish_diameters")
@@ -412,7 +411,11 @@ def convert_primary_beam_to_reference_frequency(
 
     img_xds["PRIMARY_BEAM_REFERENCE"] = reference_primary_beam
 
-    image_data_group["primary_beam_reference"] = "PRIMARY_BEAM_REFERENCE"
+    set_data_group_roles_xds(
+        img_xds,
+        image_data_group_in_name,
+        {"primary_beam_reference": "PRIMARY_BEAM_REFERENCE"},
+    )
 
 
 @shares_param_docs
