@@ -8,11 +8,12 @@ point source simulated on an off-centre pixel (four correlations, the ALMA 12 m
 primary beam, one channel or two channels 4 percent apart), with and without the w
 term, must:
 
-* image to its apparent flux at its pixel: Taylor term ``t`` there is the
-  weighted mean of ``x**t`` times the apparent flux of each channel, and order
-  ``k`` of the PSF at the phase centre the weighted mean of ``x**k``;
+* image to its value at its pixel, ``n`` times the apparent flux density: Taylor
+  term ``t`` there is the weighted mean of ``x**t`` times the value of each
+  channel, and order ``k`` of the PSF at the phase centre the weighted mean of
+  ``x**k``;
 * leave a residual at rounding for the true Taylor model (with two channels the
-  two Taylor terms that pass through the two apparent fluxes);
+  two Taylor terms that pass through the two values);
 * give the same products in repeated runs and for every thread count, bit for bit.
 
 All data are small and simulated (no downloads).
@@ -27,9 +28,6 @@ from xradio.measurement_set import load_processing_set
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
-from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    inverse_sin_project,
-)
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     LINEAR_CORR_TO_STOKES,
 )
@@ -45,13 +43,16 @@ from astroviper.processing_functions.imaging.residual_update_continuum_single_fi
 from astroviper.processing_functions.simulation.telescope_layout import (
     read_telescope_layout,
 )
+from tests.unit.processing_functions.imaging.dft_test_sources import (
+    source_of_image_values,
+)
 
 DFT = "direct_fourier_transform"
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
 CELL = 0.7 * np.pi / (180 * 3600)
 SIZE = 64
 PIXEL = (SIZE // 2 + 13, SIZE // 2 - 9)
-STOKES = np.array([1.0, 0.2, -0.1, 0.05])  # I, Q, U, V of the source, Jy
+STOKES = np.array([1.0, 0.2, -0.1, 0.05])  # I, Q, U, V of the source's pixel, Jy
 # linear feeds: XX = I + Q, XY = U + iV, YX = U - iV, YY = I - Q
 CORRELATION_FLUX = np.array(
     [
@@ -102,13 +103,7 @@ def _simulate(root, w_term, n_channels):
                 "channel_width": 2e6,
             },
             polarization=CORRELATIONS,
-            sky_components=[
-                {
-                    "kind": "point",
-                    "flux": CORRELATION_FLUX,
-                    "ra_dec": inverse_sin_project(PHASE_CENTER, lm),
-                }
-            ],
+            sky_components=[source_of_image_values(STOKES, PHASE_CENTER, lm)],
             phase_center_ra_dec=PHASE_CENTER[None, :],
             beam_models=[airy_disk_model("alma")],
             beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
@@ -174,10 +169,10 @@ def _residual_update(
 
 
 def _apparent_fluxes(ms_xdt):
-    """The correlation fluxes of the source per channel, from the visibilities.
+    """The correlations of the source's pixel per channel, from the visibilities.
 
-    At the source's pixel ``V exp(-i phase) n`` is the apparent flux of every
-    sample; returns its mean over the samples and their largest deviation from it.
+    ``V exp(-i phase) n`` is the value of the pixel from each sample; returns its
+    mean over the samples and their largest deviation from it.
     """
     img_xds = _empty_image([FREQUENCY])
     l, m = img_xds.l.values[PIXEL[0]], img_xds.m.values[PIXEL[1]]  # noqa: E741

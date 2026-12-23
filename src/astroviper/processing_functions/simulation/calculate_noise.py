@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from astroviper.utils.value_checks import require_finite_real
+
 BOLTZMANN_CONSTANT = 1.380649e-23  # J/K
 T_CMB = 2.725  # K
 
@@ -22,13 +24,33 @@ DEFAULT_NOISE_PARAMS = {
 
 
 def resolve_noise_params(noise_params: dict | None) -> dict | None:
-    """Fill missing noise parameters with :data:`DEFAULT_NOISE_PARAMS` (``None`` stays ``None``)."""
+    """Fill missing noise parameters with :data:`DEFAULT_NOISE_PARAMS` (``None`` stays
+    ``None``), and refuse unknown names and values that give no noise."""
     if noise_params is None:
         return None
-    params = dict(DEFAULT_NOISE_PARAMS)
-    params.update(noise_params)
+    unknown = sorted(set(noise_params) - set(DEFAULT_NOISE_PARAMS))
+    if unknown:
+        raise ValueError(f"noise_params: unknown keys {unknown}.")
+    params = {**DEFAULT_NOISE_PARAMS, **noise_params}
     if params["mode"] != "tsys-manual":
         raise ValueError("Only noise_params['mode'] = 'tsys-manual' is implemented.")
+    seed = params["random_seed"]
+    if seed is not None and (not isinstance(seed, (int, np.integer)) or seed < 0):
+        raise ValueError(
+            "noise_params['random_seed'] must be None or an integer of at least 0; "
+            f"got {seed!r}."
+        )
+    for name, value in params.items():
+        if name in ("mode", "random_seed"):
+            continue
+        require_finite_real(
+            f"noise_params[{name!r}]",
+            value,
+            positive=name.endswith("efficiency"),
+            scalar=True,
+        )
+        if value < 0.0:
+            raise ValueError(f"noise_params[{name!r}] is negative: {value}.")
     return params
 
 

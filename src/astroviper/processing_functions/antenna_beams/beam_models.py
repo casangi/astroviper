@@ -1,4 +1,4 @@
-"""Antenna beam models shipped with AstroVIPER and their readers.
+"""Antenna beam models of the simulator and of the primary beams.
 
 Three kinds of **antenna (voltage) beam models** are understood by the simulator
 (``astroviper.processing_functions.antenna_beams.jones_beams``):
@@ -10,11 +10,11 @@ Three kinds of **antenna (voltage) beam models** are understood by the simulator
    :data:`AIRY_DISK_MODELS` are textbook obscured Airy disks without a cut;
    :func:`airy_disk_model` with ``func="casa_airy"`` gives CASA's
    ``PBMath1DAiry`` with the ``PBMath`` table radius.
-2. **Aperture (Zernike) polynomial coefficients** — an ``xr.Dataset`` with
-   ``ZPC[frequency, polarization, coefficient]`` (complex) and
-   ``ETA[frequency, polarization, coefficient]`` and attrs ``dish_diameter``,
-   ``max_rad_1GHz``, ``telescope_name``.  Converted to Jones beam images by the
-   simulator (Sekhar et al. 2022 models for the EVLA and MeerKAT ship as CSV).
+2. **Aperture (Zernike) polynomial coefficients** — the ``xr.Dataset`` of one
+   model of an ``.arm.zarr`` store, XRADIO's antenna response models
+   (:func:`~astroviper.utils.io.antenna_response_model.load_antenna_response_model`).
+   It holds the full Jones matrix, which turns with the parallactic angle of
+   the antenna (:mod:`astroviper.processing_functions.antenna_beams.aperture_models`).
 3. **Beam polynomial coefficients** — an ``xr.Dataset`` with
    ``BPC[frequency, polarization, coefficient]``: CASA ``PBMath1DPoly``-style
    1-D power-beam polynomials in ``r`` (rad at 1 GHz), e.g. the EVLA models;
@@ -28,13 +28,10 @@ from __future__ import annotations
 
 import importlib.resources
 import os
-from collections.abc import Sequence
 from datetime import date
 
 import numpy as np
 import xarray as xr
-
-from astroviper.utils.polarization_labels import POLARIZATION_CODE_TO_NAME
 
 DEG_TO_RAD = np.pi / 180.0
 
@@ -82,26 +79,20 @@ _MAX_RAD_1GHZ_BY_TELESCOPE = {
 EVLA_BEAM_POLYNOMIAL_MAX_RAD_1GHZ = 58.0 / 60.0 * DEG_TO_RAD
 
 
-def beam_model_directory(kind: str) -> str:
-    """Directory of shipped model files.
-
-    Parameters
-    ----------
-    kind : {"aperture_polynomial_coefficient_models", "beam_polynomial_coefficient_models"}
-    """
-    return str(importlib.resources.files("astroviper") / "data" / "simulation" / kind)
-
-
-def list_aperture_polynomial_coefficient_models() -> list[str]:
-    """Names of the shipped Zernike aperture-coefficient models (CSV basenames)."""
-    d = beam_model_directory("aperture_polynomial_coefficient_models")
-    return sorted(f[:-4] for f in os.listdir(d) if f.endswith(".csv"))
+def beam_model_directory() -> str:
+    """Directory of the beam-polynomial files that AstroVIPER ships."""
+    return str(
+        importlib.resources.files("astroviper")
+        / "data"
+        / "simulation"
+        / "beam_polynomial_coefficient_models"
+    )
 
 
 def list_beam_polynomial_coefficient_models() -> list[str]:
     """Names of the shipped beam-polynomial models (TXT basenames)."""
-    d = beam_model_directory("beam_polynomial_coefficient_models")
-    return sorted(f[:-4] for f in os.listdir(d) if f.endswith(".txt"))
+    files = os.listdir(beam_model_directory())
+    return sorted(f[:-4] for f in files if f.endswith(".txt"))
 
 
 def airy_disk_model(name: str, func: str | None = None) -> dict:
@@ -144,88 +135,6 @@ def _max_rad_for_telescope(telescope_name: str) -> float:
         ) from None
 
 
-def read_aperture_polynomial_coefficients(
-    model: str,
-    dish_diameter: float | None = None,
-    max_rad_1GHz: float | None = None,
-    telescope_name: str | None = None,
-    frequency_unit_to_hertz: float = 1e6,
-) -> xr.Dataset:
-    """Read a Zernike aperture-coefficient CSV (``#stokes,freq,ind,real,imag[,eta]``).
-
-    Parameters
-    ----------
-    model : str
-        Shipped model name (see :func:`list_aperture_polynomial_coefficient_models`,
-        e.g. ``"EVLA_avg_zcoeffs_SBand_lookup"``) or a path to a CSV file.
-    dish_diameter : float, optional
-        Metres; defaults to 25 m for EVLA, 13.5 m for MeerKAT (taken from the file name).
-    max_rad_1GHz : float, optional
-        Radians; default from the telescope name (CASA PBMath values).
-    telescope_name : str, optional
-        Defaults to the prefix of the file name (``EVLA``, ``MeerKAT``).
-    frequency_unit_to_hertz : float
-        Scale of the ``freq`` column (MHz in the shipped files).
-
-    Returns
-    -------
-    xr.Dataset
-        ``ZPC[frequency, polarization, coefficient]`` (complex128) and ``ETA``
-        (float64) with attrs ``dish_diameter``, ``max_rad_1GHz``, ``telescope_name``,
-        ``model_file``, ``conversion_date``.
-    """
-    path = model
-    if not os.path.isfile(path):
-        path = os.path.join(
-            beam_model_directory("aperture_polynomial_coefficient_models"),
-            model + ".csv",
-        )
-        if not os.path.isfile(path):
-            raise FileNotFoundError(f"Unknown aperture coefficient model {model!r}.")
-    base = os.path.basename(path)
-    if telescope_name is None:
-        telescope_name = base.partition("_")[0]
-    if dish_diameter is None:
-        dish_diameter = 13.5 if telescope_name.lower() == "meerkat" else 25.0
-    if max_rad_1GHz is None:
-        max_rad_1GHz = _max_rad_for_telescope(telescope_name)
-
-    rows = np.loadtxt(path, delimiter=",", comments="#", ndmin=2)
-    pol_codes = np.unique(rows[:, 0]).astype(int)
-    frequency = np.unique(rows[:, 1])
-    n_coef = int(rows[:, 2].max()) + 1
-    zpc = np.zeros((len(frequency), len(pol_codes), n_coef), dtype=np.complex128)
-    eta = np.ones((len(frequency), len(pol_codes), n_coef), dtype=np.float64)
-    i_pol = np.searchsorted(pol_codes, rows[:, 0].astype(int))
-    i_freq = np.searchsorted(frequency, rows[:, 1])
-    i_coef = rows[:, 2].astype(int)
-    zpc[i_freq, i_pol, i_coef] = rows[:, 3] + 1j * rows[:, 4]
-    if rows.shape[1] > 5:
-        eta[i_freq, i_pol, i_coef] = rows[:, 5]
-
-    xds = xr.Dataset(
-        {
-            "ZPC": (("frequency", "polarization", "coefficient"), zpc),
-            "ETA": (("frequency", "polarization", "coefficient"), eta),
-        },
-        coords={
-            "frequency": frequency * frequency_unit_to_hertz,
-            "polarization": [POLARIZATION_CODE_TO_NAME[int(p)] for p in pol_codes],
-            "coefficient": np.arange(n_coef),
-        },
-        attrs={
-            "model_type": "aperture_polynomial_coefficients",
-            "model_file": base,
-            "telescope_name": telescope_name,
-            "conversion_date": str(date.today()),
-            "dish_diameter": float(dish_diameter),
-            "max_rad_1GHz": float(max_rad_1GHz),
-        },
-    )
-    xds.frequency.attrs.update({"units": "Hz", "type": "spectral_coord"})
-    return xds
-
-
 def read_beam_polynomial_coefficients(
     model: str,
     dish_diameter: float = 25.0,
@@ -265,9 +174,10 @@ def read_beam_polynomial_coefficients(
     -------
     xr.Dataset
         ``BPC[frequency, polarization, coefficient]`` (float64) with a ``band``
-        coordinate along ``frequency``, the same attrs as
-        :func:`read_aperture_polynomial_coefficients` and ``band_definitions``
-        (``[name, start_Hz, end_Hz]`` per band, in file order).
+        coordinate along ``frequency``, and the attrs ``dish_diameter`` (m),
+        ``max_rad_1GHz`` (rad), ``telescope_name``, ``model_file``,
+        ``conversion_date`` and ``band_definitions`` (``[name, start_Hz,
+        end_Hz]`` per band, in file order).
     """
     if n_sample is not None and int(n_sample) < 2:
         raise ValueError(
@@ -275,9 +185,7 @@ def read_beam_polynomial_coefficients(
         )
     path = model
     if not os.path.isfile(path):
-        path = os.path.join(
-            beam_model_directory("beam_polynomial_coefficient_models"), model + ".txt"
-        )
+        path = os.path.join(beam_model_directory(), model + ".txt")
         if not os.path.isfile(path):
             raise FileNotFoundError(f"Unknown beam polynomial model {model!r}.")
     base = os.path.basename(path)
@@ -412,34 +320,17 @@ def beam_polynomial_coefficient_index(
 
 
 def beam_model_kind(model) -> str:
-    """``"analytic"``, ``"aperture_polynomial_coefficients"``, ``"beam_polynomial_coefficients"`` or ``"jones_image"``."""
+    """``"analytic"``, ``"zernike_polynomial_coefficients"`` or ``"beam_polynomial_coefficients"``."""
     if isinstance(model, dict):
         return "analytic"
     if isinstance(model, xr.Dataset):
-        if "ZPC" in model.data_vars:
-            return "aperture_polynomial_coefficients"
+        if model.attrs.get("type") == "zernike_polynomial_coefficients":
+            return "zernike_polynomial_coefficients"
         if "BPC" in model.data_vars:
             return "beam_polynomial_coefficients"
-        if "JONES" in model.data_vars:
-            return "jones_image"
     raise TypeError(f"Unsupported beam model {type(model)}: {model!r}")
 
 
 def normalize_beam_model(model):
     """The beam model with the defaults of an analytic one filled in (a new dict)."""
     return normalize_beam_model_dict(model) if isinstance(model, dict) else model
-
-
-def dish_diameters_of_beam_models(beam_models: Sequence) -> np.ndarray:
-    """Dish diameter (m) of each model in a list."""
-    out = []
-    for model in beam_models:
-        model = normalize_beam_model(model)
-        out.append(
-            float(
-                model["dish_diameter"]
-                if isinstance(model, dict)
-                else model.attrs["dish_diameter"]
-            )
-        )
-    return np.array(out)

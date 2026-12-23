@@ -47,6 +47,8 @@ def setup(tmp_path):
         np.ones((2, 6, 4, 4)) * np.arange(1, 7)[None, :, None, None]
         + np.arange(4)[None, None, :, None] * 0.1
     )
+    # a pointing for each antenna and time as well
+    pointing = pc + np.random.default_rng(0).normal(0, 1e-3, (6, 6, 2))
     names, uniq, upc = resolve_fields(pc, None, 6)
     ms_xds = make_empty_visibility_xds(tc, fc, ["RR", "LL"], ant, names)
     parallel_coords = {
@@ -74,6 +76,8 @@ def setup(tmp_path):
         phase_center_ra_dec=pc,
         beam_models=[airy_disk_model("vla_nvss")],
         beam_model_map=np.zeros(6, int),
+        pointing_ra_dec=pointing,
+        antenna_receptor_angle=np.linspace(0.0, 1.0, 6),
         uvw_params={"auto_correlations": False},
         noise_params={"t_receiver": 50.0, "random_seed": 11},
         channel_width=1e8,
@@ -106,6 +110,8 @@ def test_graph_mode_false_matches_processing_function(setup):
         params["phase_center_ra_dec"],
         params["beam_models"],
         params["beam_model_map"],
+        pointing_ra_dec=params["pointing_ra_dec"][t_sl],
+        antenna_receptor_angle=params["antenna_receptor_angle"],
         noise_params={"t_receiver": 50.0, "random_seed": 11},
         channel_width=1e8,
         integration_time=600.0,
@@ -121,6 +127,7 @@ def test_graph_mode_false_matches_processing_function(setup):
         "frequency": 2,
         "polarization": 2,
         "uvw_label": 3,
+        "antenna_id": 6,
     }
 
 
@@ -173,6 +180,7 @@ def test_tasks_write_disjoint_regions_and_timing(setup):
         np.asarray(tc["data"]), np.asarray(fc["data"]), ["RR", "LL"],
         params["antenna_position"], params["site_position"], params["point_source_flux"],
         params["point_source_ra_dec"], params["phase_center_ra_dec"], params["beam_models"], params["beam_model_map"],
+        pointing_ra_dec=params["pointing_ra_dec"], antenna_receptor_angle=params["antenna_receptor_angle"],
     )  # fmt: skip
     np.testing.assert_allclose(ms.VISIBILITY.values, ref.VISIBILITY.values, atol=1e-12)
     np.testing.assert_allclose(ms.UVW.values, ref.UVW.values, atol=1e-9)

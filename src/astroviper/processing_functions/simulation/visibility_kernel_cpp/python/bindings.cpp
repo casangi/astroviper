@@ -1,4 +1,4 @@
-#include "array_dtype.hpp"
+#include "packed_beam_model.hpp"
 #include "scalar_buffer.hpp"
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -6,192 +6,123 @@
 
 #include <complex>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../include/visibility_kernel.hpp"
 
 namespace py = pybind11;
-using visibility_kernel::BeamModel;
+using beam_model::beam_model_from_dict;
+using beam_model::BeamModel;
+using beam_model::checked_buffer;
+using beam_model::ptr_of;
+using beam_model::require;
 
 namespace {
 
-/**
- * Validate dtype / contiguity / dimensionality of a Python-owned array and
- * return its buffer (no copy, no implicit conversion).  Follows the AstroVIPER
- * Python<->C++ memory contract (processing_functions/AGENTS.md).
- */
-template <typename T>
-py::buffer_info checked_buffer(const py::array& arr, const char* name, int ndim, bool writable) {
-    astroviper::require_dtype<T>(arr, name);
-    if (!(arr.flags() & py::array::c_style)) {
-        throw std::runtime_error(std::string(name) +
-                                 " must be C-contiguous (use np.ascontiguousarray; no copy is made)");
-    }
-    if (writable && !arr.writeable()) {
-        throw std::runtime_error(std::string(name) + " must be writeable (modified in place)");
-    }
-    py::buffer_info info = arr.request(writable);
-    if (info.ndim != ndim) {
-        throw std::runtime_error(std::string(name) + " must be a " + std::to_string(ndim) + "-D array");
-    }
-    return info;
-}
-
-template <typename T>
-const T* ptr_of(const py::buffer_info& info) {
-    return static_cast<const T*>(info.ptr);
-}
-
-BeamModel beam_model_from_dict(const py::dict& d, std::vector<py::buffer_info>& keep, const std::string& name) {
-    BeamModel bm;
-    const std::string kind = py::cast<std::string>(d["kind"]);
-    bm.max_rad_1GHz = py::cast<double>(d["max_rad_1GHz"]);
-    if (kind == "analytic") {
-        bm.kind = 0;
-        const std::string func = py::cast<std::string>(d["func"]);
-        if (func == "none") bm.func = 0;
-        else if (func == "casa_airy") bm.func = 1;
-        else if (func == "airy") bm.func = 2;
-        else throw std::runtime_error("Unknown analytic beam function '" + func + "'");
-        bm.dish_diameter = py::cast<double>(d["dish_diameter"]);
-        bm.blockage_diameter = py::cast<double>(d["blockage_diameter"]);
-    } else if (kind == "polynomial") {
-        bm.kind = 1;
-        py::array freq = py::cast<py::array>(d["frequency"]);
-        py::array coef = py::cast<py::array>(d["coefficients"]);
-        keep.push_back(checked_buffer<double>(freq, (name + "['frequency']").c_str(), 1, false));
-        keep.push_back(checked_buffer<double>(coef, (name + "['coefficients']").c_str(), 2, false));
-        const py::buffer_info& fi = keep[keep.size() - 2];
-        const py::buffer_info& ci = keep[keep.size() - 1];
-        bm.n_poly_frequency = fi.shape[0];
-        bm.n_poly_coefficient = ci.shape[1];
-        if (ci.shape[0] != bm.n_poly_frequency) {
-            throw std::runtime_error("beam polynomial coefficients must have shape [n_frequency, n_coefficient]");
-        }
-        bm.poly_frequency = ptr_of<double>(fi);
-        bm.poly_coefficients = ptr_of<double>(ci);
-        bm.poly_n_sample = py::cast<std::int64_t>(d["n_sample"]);
-        if (bm.poly_n_sample < 0 || bm.poly_n_sample == 1) {
-            throw std::runtime_error("beam polynomial n_sample must be 0 (exact radius) or at least 2");
-        }
-    } else if (kind == "jones_image") {
-        bm.kind = 2;
-        py::array jones = py::cast<py::array>(d["jones"]);
-        py::array pa = py::cast<py::array>(d["parallactic_angle"]);
-        py::array freq = py::cast<py::array>(d["frequency"]);
-        py::array pol = py::cast<py::array>(d["polarization_index"]);
-        keep.push_back(checked_buffer<std::complex<double>>(jones, (name + "['jones']").c_str(), 5, false));
-        keep.push_back(checked_buffer<double>(pa, (name + "['parallactic_angle']").c_str(), 1, false));
-        keep.push_back(checked_buffer<double>(freq, (name + "['frequency']").c_str(), 1, false));
-        keep.push_back(checked_buffer<std::int64_t>(pol, (name + "['polarization_index']").c_str(), 1, false));
-        const std::size_t n = keep.size();
-        const py::buffer_info& ji = keep[n - 4];
-        const py::buffer_info& pi = keep[n - 3];
-        const py::buffer_info& fi = keep[n - 2];
-        const py::buffer_info& li = keep[n - 1];
-        bm.n_pa = ji.shape[0];
-        bm.n_jones_frequency = ji.shape[1];
-        bm.n_jones_pol = ji.shape[2];
-        bm.n_l = ji.shape[3];
-        bm.n_m = ji.shape[4];
-        if (pi.shape[0] != bm.n_pa || fi.shape[0] != bm.n_jones_frequency || li.shape[0] != bm.n_jones_pol) {
-            throw std::runtime_error("jones image coordinate arrays do not match the jones array shape");
-        }
-        bm.jones = ptr_of<std::complex<double>>(ji);
-        bm.jones_parallactic_angle = ptr_of<double>(pi);
-        bm.jones_frequency = ptr_of<double>(fi);
-        bm.jones_polarization_index = ptr_of<std::int64_t>(li);
-        bm.cell_size_l = py::cast<double>(d["cell_size_l"]);
-        bm.cell_size_m = py::cast<double>(d["cell_size_m"]);
-    } else {
-        throw std::runtime_error("Unknown packed beam model kind '" + kind + "'");
-    }
-    return bm;
-}
-
 void calculate_visibilities_py(py::array visibility, py::array uvw, py::array antenna1, py::array antenna2,
-                               py::array frequency, py::array polarization_index, py::array flux,
-                               py::array k_vector, py::array inverse_n, py::array source_ra_dec,
-                               py::array pointing_ra_dec, py::array beam_model_map, py::list beam_models,
-                               py::array parallactic_angle, py::array mueller_selection, int processing_function_threads) {
-    auto vis_info = checked_buffer<std::complex<double>>(visibility, "visibility", 4, true);
-    auto uvw_info = checked_buffer<double>(uvw, "uvw", 3, false);
-    auto a1_info = checked_buffer<std::int64_t>(antenna1, "antenna1", 1, false);
-    auto a2_info = checked_buffer<std::int64_t>(antenna2, "antenna2", 1, false);
-    auto freq_info = checked_buffer<double>(frequency, "frequency", 1, false);
-    auto pol_info = checked_buffer<std::int64_t>(polarization_index, "polarization_index", 1, false);
-    auto flux_info = checked_buffer<std::complex<double>>(flux, "point_source_flux", 4, false);
-    auto k_info = checked_buffer<double>(k_vector, "k_vector", 3, false);
-    auto n_info = checked_buffer<double>(inverse_n, "inverse_n", 2, false);
-    auto src_info = checked_buffer<double>(source_ra_dec, "point_source_ra_dec", 3, false);
-    auto pt_info = checked_buffer<double>(pointing_ra_dec, "pointing_ra_dec", 3, false);
-    auto map_info = checked_buffer<std::int64_t>(beam_model_map, "beam_model_map", 1, false);
-    auto pa_info = checked_buffer<double>(parallactic_angle, "parallactic_angle", 1, false);
-    auto mu_info = checked_buffer<std::int64_t>(mueller_selection, "mueller_selection", 1, false);
+                               py::array frequency, py::array correlation_index, py::array flux,
+                               py::array direction_offset, py::array source_ra_dec, py::array pointing_ra_dec,
+                               py::array beam_model_map, py::list beam_models, py::array parallactic_angle,
+                               py::array elevation, py::array receptor_position_angle, py::array corrected_angle,
+                               bool circular_receptors, py::array mueller_selection,
+                               int processing_function_threads) {
+    const auto visibility_info = checked_buffer<std::complex<double>>(visibility, "visibility", 4, true);
+    const auto uvw_info = checked_buffer<double>(uvw, "uvw", 3, false);
+    const auto antenna1_info = checked_buffer<std::int64_t>(antenna1, "antenna1", 1, false);
+    const auto antenna2_info = checked_buffer<std::int64_t>(antenna2, "antenna2", 1, false);
+    const auto frequency_info = checked_buffer<double>(frequency, "frequency", 1, false);
+    const auto correlation_info = checked_buffer<std::int64_t>(correlation_index, "correlation_index", 1, false);
+    const auto flux_info = checked_buffer<std::complex<double>>(flux, "point_source_flux", 4, false);
+    const auto offset_info = checked_buffer<double>(direction_offset, "direction_offset", 3, false);
+    const auto source_info = checked_buffer<double>(source_ra_dec, "point_source_ra_dec", 3, false);
+    const auto pointing_info = checked_buffer<double>(pointing_ra_dec, "pointing_ra_dec", 3, false);
+    const auto map_info = checked_buffer<std::int64_t>(beam_model_map, "beam_model_map", 1, false);
+    const auto parallactic_info = checked_buffer<double>(parallactic_angle, "parallactic_angle", 2, false);
+    const auto elevation_info = checked_buffer<double>(elevation, "elevation", 2, false);
+    const auto receptor_info = checked_buffer<double>(receptor_position_angle, "receptor_position_angle", 2, false);
+    const auto corrected_info = checked_buffer<double>(corrected_angle, "corrected_angle", 2, false);
+    const auto mueller_info = checked_buffer<std::int64_t>(mueller_selection, "mueller_selection", 1, false);
 
-    const std::int64_t n_time = vis_info.shape[0];
-    const std::int64_t n_baseline = vis_info.shape[1];
-    const std::int64_t n_frequency = vis_info.shape[2];
-    const std::int64_t n_polarization = vis_info.shape[3];
-    const std::int64_t n_source = src_info.shape[1];
-    const std::int64_t n_antenna = map_info.shape[0];
+    visibility_kernel::Inputs in;
+    in.n_time = visibility_info.shape[0];
+    in.n_baseline = visibility_info.shape[1];
+    in.n_frequency = visibility_info.shape[2];
+    in.n_polarization = visibility_info.shape[3];
+    in.n_source = source_info.shape[1];
+    in.n_antenna = map_info.shape[0];
+    in.n_mueller = mueller_info.shape[0];
+    in.n_flux_time = flux_info.shape[1];
+    in.n_flux_frequency = flux_info.shape[2];
+    in.n_offset_time = offset_info.shape[0];
+    in.n_source_time = source_info.shape[0];
+    in.n_pointing_time = pointing_info.shape[0];
+    in.n_pointing_antenna = pointing_info.shape[1];
 
-    auto require = [](bool ok, const char* msg) {
-        if (!ok) throw std::runtime_error(msg);
-    };
-    require(uvw_info.shape[0] == n_time && uvw_info.shape[1] == n_baseline && uvw_info.shape[2] == 3,
+    require(uvw_info.shape[0] == in.n_time && uvw_info.shape[1] == in.n_baseline && uvw_info.shape[2] == 3,
             "uvw must have shape [n_time, n_baseline, 3]");
-    require(a1_info.shape[0] == n_baseline && a2_info.shape[0] == n_baseline,
+    require(antenna1_info.shape[0] == in.n_baseline && antenna2_info.shape[0] == in.n_baseline,
             "antenna1/antenna2 must have shape [n_baseline]");
-    require(freq_info.shape[0] == n_frequency, "frequency must have shape [n_frequency]");
-    require(pol_info.shape[0] == n_polarization, "polarization_index must have shape [n_polarization]");
-    require(flux_info.shape[0] == n_source && flux_info.shape[3] == 4 &&
-                (flux_info.shape[1] == 1 || flux_info.shape[1] == n_time) &&
-                (flux_info.shape[2] == 1 || flux_info.shape[2] == n_frequency),
+    require(frequency_info.shape[0] == in.n_frequency, "frequency must have shape [n_frequency]");
+    require(correlation_info.shape[0] == in.n_polarization, "correlation_index must have shape [n_polarization]");
+    require(flux_info.shape[0] == in.n_source && flux_info.shape[3] == 4 &&
+                (in.n_flux_time == 1 || in.n_flux_time == in.n_time) &&
+                (in.n_flux_frequency == 1 || in.n_flux_frequency == in.n_frequency),
             "point_source_flux must have shape [n_source, n_time|1, n_frequency|1, 4]");
-    require(k_info.shape[0] == n_time && k_info.shape[1] == n_source && k_info.shape[2] == 3,
-            "k_vector must have shape [n_time, n_source, 3]");
-    require(n_info.shape[0] == n_time && n_info.shape[1] == n_source, "inverse_n must have shape [n_time, n_source]");
-    require((src_info.shape[0] == 1 || src_info.shape[0] == n_time) && src_info.shape[2] == 2,
+    require((in.n_offset_time == 1 || in.n_offset_time == in.n_time) && offset_info.shape[1] == in.n_source &&
+                offset_info.shape[2] == 3,
+            "direction_offset must have shape [n_time|1, n_source, 3]");
+    require((in.n_source_time == 1 || in.n_source_time == in.n_time) && source_info.shape[2] == 2,
             "point_source_ra_dec must have shape [n_time|1, n_source, 2]");
-    require((pt_info.shape[0] == 1 || pt_info.shape[0] == n_time) &&
-                (pt_info.shape[1] == 1 || pt_info.shape[1] == n_antenna) && pt_info.shape[2] == 2,
+    require((in.n_pointing_time == 1 || in.n_pointing_time == in.n_time) &&
+                (in.n_pointing_antenna == 1 || in.n_pointing_antenna == in.n_antenna) && pointing_info.shape[2] == 2,
             "pointing_ra_dec must have shape [n_time|1, n_antenna|1, 2]");
-    require(pa_info.shape[0] == n_time, "parallactic_angle must have shape [n_time]");
-    for (std::int64_t p = 0; p < n_polarization; ++p) {
-        const std::int64_t v = astroviper::scalar_load(ptr_of<std::int64_t>(pol_info), p);
-        require(v >= 0 && v < 4, "polarization_index values must be in 0..3");
-    }
-    for (std::int64_t i = 0; i < mu_info.shape[0]; ++i) {
-        const std::int64_t v = astroviper::scalar_load(ptr_of<std::int64_t>(mu_info), i);
-        require(v >= 0 && v < 16, "mueller_selection values must be in 0..15");
-    }
-    for (std::int64_t b = 0; b < n_baseline; ++b) {
-        require(astroviper::scalar_load(ptr_of<std::int64_t>(a1_info), b) >= 0 && astroviper::scalar_load(ptr_of<std::int64_t>(a1_info), b) < n_antenna &&
-                    astroviper::scalar_load(ptr_of<std::int64_t>(a2_info), b) >= 0 && astroviper::scalar_load(ptr_of<std::int64_t>(a2_info), b) < n_antenna,
-                "antenna indices must be in 0..n_antenna-1");
-    }
+    for (const auto& [info, name] : {std::pair{&parallactic_info, "parallactic_angle"}, {&elevation_info, "elevation"},
+                                     {&receptor_info, "receptor_position_angle"}, {&corrected_info, "corrected_angle"}})
+        require(info->shape[0] == in.n_time && info->shape[1] == in.n_antenna,
+                std::string(name) + " must have shape [n_time, n_antenna]");
+
+    in.uvw = ptr_of<double>(uvw_info);
+    in.antenna1 = ptr_of<std::int64_t>(antenna1_info);
+    in.antenna2 = ptr_of<std::int64_t>(antenna2_info);
+    in.frequency = ptr_of<double>(frequency_info);
+    in.correlation_index = ptr_of<std::int64_t>(correlation_info);
+    in.flux = ptr_of<std::complex<double>>(flux_info);
+    in.direction_offset = ptr_of<double>(offset_info);
+    in.source_ra_dec = ptr_of<double>(source_info);
+    in.pointing_ra_dec = ptr_of<double>(pointing_info);
+    in.beam_model_map = ptr_of<std::int64_t>(map_info);
+    in.parallactic_angle = ptr_of<double>(parallactic_info);
+    in.elevation = ptr_of<double>(elevation_info);
+    in.receptor_position_angle = ptr_of<double>(receptor_info);
+    in.corrected_angle = ptr_of<double>(corrected_info);
+    in.circular_receptors = circular_receptors;
+    in.mueller_selection = ptr_of<std::int64_t>(mueller_info);
+
+    const auto require_indices = [](const std::int64_t* values, std::int64_t n, std::int64_t size, const char* message) {
+        for (std::int64_t i = 0; i < n; ++i) {
+            const std::int64_t value = astroviper::scalar_load(values, i);
+            require(value >= 0 && value < size, message);
+        }
+    };
+    require_indices(in.correlation_index, in.n_polarization, 4, "correlation_index values must be in 0..3");
+    require_indices(in.mueller_selection, in.n_mueller, 16, "mueller_selection values must be in 0..15");
+    require_indices(in.antenna1, in.n_baseline, in.n_antenna, "antenna indices must be in 0..n_antenna-1");
+    require_indices(in.antenna2, in.n_baseline, in.n_antenna, "antenna indices must be in 0..n_antenna-1");
+    require_indices(in.beam_model_map, in.n_antenna, static_cast<std::int64_t>(beam_models.size()),
+                    "beam_model_map must index beam_models");
 
     std::vector<py::buffer_info> keep;  // keeps beam-model buffers alive during compute
     std::vector<BeamModel> models;
-    for (auto item : beam_models) models.push_back(beam_model_from_dict(py::cast<py::dict>(item), keep, "beam_models[" + std::to_string(models.size()) + "]"));
-    for (std::int64_t a = 0; a < n_antenna; ++a) {
-        const std::int64_t v = astroviper::scalar_load(ptr_of<std::int64_t>(map_info), a);
-        require(v >= 0 && v < static_cast<std::int64_t>(models.size()), "beam_model_map must index beam_models");
-    }
+    for (auto item : beam_models)
+        models.push_back(beam_model_from_dict(py::cast<py::dict>(item), in.n_frequency, keep,
+                                              "beam_models[" + std::to_string(models.size()) + "]"));
 
-    auto* vis_ptr = static_cast<std::complex<double>*>(vis_info.ptr);
+    auto* visibility_ptr = static_cast<std::complex<double>*>(visibility_info.ptr);
     {
         py::gil_scoped_release release;
-        visibility_kernel::calculate_visibilities(
-            vis_ptr, ptr_of<double>(uvw_info), ptr_of<std::int64_t>(a1_info), ptr_of<std::int64_t>(a2_info),
-            ptr_of<double>(freq_info), ptr_of<std::int64_t>(pol_info), ptr_of<std::complex<double>>(flux_info),
-            ptr_of<double>(k_info), ptr_of<double>(n_info), ptr_of<double>(src_info), ptr_of<double>(pt_info),
-            ptr_of<std::int64_t>(map_info), models, ptr_of<double>(pa_info), ptr_of<std::int64_t>(mu_info), n_time,
-            n_baseline, n_frequency, n_polarization, n_source, flux_info.shape[1], flux_info.shape[2],
-            src_info.shape[0], pt_info.shape[0], pt_info.shape[1], n_antenna, mu_info.shape[0], processing_function_threads);
+        visibility_kernel::calculate_visibilities(visibility_ptr, in, models, processing_function_threads);
     }
 }
 
@@ -199,12 +130,12 @@ void calculate_visibilities_py(py::array visibility, py::array uvw, py::array an
 
 PYBIND11_MODULE(_visibility_kernel_ext, m) {
     m.doc() = "Point-source visibility DFT kernel with direction-dependent antenna beams";
+    m.attr("BLOCK_BYTES") = visibility_kernel::kBlockBytes;
     m.def("calculate_visibilities", &calculate_visibilities_py, py::arg("visibility"), py::arg("uvw"),
-          py::arg("antenna1"), py::arg("antenna2"), py::arg("frequency"), py::arg("polarization_index"),
-          py::arg("point_source_flux"), py::arg("k_vector"), py::arg("inverse_n"), py::arg("point_source_ra_dec"),
+          py::arg("antenna1"), py::arg("antenna2"), py::arg("frequency"), py::arg("correlation_index"),
+          py::arg("point_source_flux"), py::arg("direction_offset"), py::arg("point_source_ra_dec"),
           py::arg("pointing_ra_dec"), py::arg("beam_model_map"), py::arg("beam_models"),
-          py::arg("parallactic_angle"), py::arg("mueller_selection"), py::arg("processing_function_threads") = 1,
+          py::arg("parallactic_angle"), py::arg("elevation"), py::arg("receptor_position_angle"), py::arg("corrected_angle"),
+          py::arg("circular_receptors"), py::arg("mueller_selection"), py::arg("processing_function_threads") = 1,
           "Accumulate simulated visibilities into `visibility` in place (complex128, C-contiguous).");
-    m.def("bessel_j1", &visibility_kernel::bessel_j1, py::arg("x"),
-          "Bessel J1 (Cephes algorithm, identical to scipy.special.j1).");
 }

@@ -128,6 +128,7 @@ import sys
 import threading
 import time
 import tracemalloc
+from pathlib import Path
 
 import dask
 import numpy as np
@@ -154,6 +155,7 @@ LAYOUT = "alma.cycle8.1"  # 43 antennas, 903 baselines
 IMAGE_SIZE = [5000, 5000]  # 25e6 pixels x 8 bytes: 200 MB per double precision plane
 CELL_SIZE = np.array([-0.05, 0.05]) * ARCSEC
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
+SOURCE_OFFSET = np.array([8.0, 6.0]) * ARCSEC
 # 3700 integrations x 903 baselines x 2 correlations x 16 bytes: 107 MB of
 # visibilities per channel
 TIME_PARAMS = {
@@ -177,6 +179,10 @@ POLARIZATION = ["XX", "YY"]
 STOKES = ["I", "Q"]
 MIN_PLANE_BYTES = 200 * MB
 MIN_VISIBILITY_BYTES = 100 * MB
+# Compressed bytes of a chunk of the visibilities. glibc maps a block of more
+# than 32 MiB directly and returns it when it is freed; a smaller one can stay
+# in the heap of the thread of zarr-python that read it, one for each thread.
+MIN_CHUNK_BYTES = 32 << 20
 
 CYCLE_CONTROL_PARAMS = {
     "max_iter": 50,
@@ -1027,7 +1033,10 @@ def numcodecs_hint():
 
 
 def simulate(work_dir):
-    """One point source at the phase centre; returns the processing set path."""
+    """One point source beside the phase centre; returns the processing set path.
+
+    At the phase centre the visibilities are 1 to rounding, and how far such
+    values are compressed depends on their last bits."""
     antenna_xds = read_telescope_layout(LAYOUT)
     ps_store = f"{work_dir}/memory.ps.zarr"
     distributed_applications.simulation.simulate_processing_set(
@@ -1040,7 +1049,7 @@ def simulate(work_dir):
             {
                 "kind": "point",
                 "flux": np.array([[1.0, 0.0, 0.0, 1.0]]),
-                "ra_dec": PHASE_CENTER,
+                "ra_dec": PHASE_CENTER + SOURCE_OFFSET,
                 "name": "source_00",
             }
         ],
@@ -1146,6 +1155,12 @@ def test_node_task_memory(tmp_path, monkeypatch, io_engine, restoring_beam):
     ps_store = simulate(work_dir)
     n_visibility_bytes = visibility_bytes(ps_store)
     assert n_visibility_bytes >= MIN_VISIBILITY_BYTES, n_visibility_bytes
+    chunk_bytes = [
+        chunk.stat().st_size for chunk in Path(ps_store).glob("*/VISIBILITY/c/*/*/*/*")
+    ]
+    assert len(chunk_bytes) == N_TASKS and min(chunk_bytes) > MIN_CHUNK_BYTES, (
+        chunk_bytes
+    )
     image_params = image_params_of(ps_store)
 
     monitor = MemoryMonitor()

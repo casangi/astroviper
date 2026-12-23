@@ -6,13 +6,15 @@ import xarray as xr
 import zarr
 from graphviper.graph_tools.coordinate_utils import make_parallel_coord
 from xradio.measurement_set import load_processing_set, open_processing_set
-from xradio.schema.check import check_datatree
+from xradio.measurement_set.schema import PointingXds
+from xradio.schema.check import check_dataset, check_datatree
 
 from astroviper.processing_functions.simulation.measurement_set_layout import (
     baseline_antenna_pairs,
     make_empty_visibility_xds,
     make_field_and_source_xds,
     make_frequency_coordinate,
+    make_pointing_xds,
     make_time_coordinate,
     number_of_baselines,
     resolve_fields,
@@ -82,6 +84,22 @@ def test_time_and_frequency_coordinates():
     assert fc["attrs"]["spectral_window_name"] == "L"
     assert fc["attrs"]["channel_width"]["data"] == 1e6
     assert fc["attrs"]["reference_frequency"]["data"] == fc["data"][2]
+
+
+def test_pointing_of_every_time_and_antenna():
+    time_coord = make_time_coordinate(
+        {"time_start": "2019-10-03T19:00:00.000", "time_delta": 10.0, "n_samples": 3}
+    )
+    pointing = np.random.default_rng(0).uniform(0.0, 1.0, (3, 2, 2))
+    for given in (pointing, pointing[:1], pointing[:, :1]):
+        xds = make_pointing_xds(given, time_coord, ["a", "b"], "icrs")
+        assert str(check_dataset(xds, PointingXds)) == "No schema issues found"
+        np.testing.assert_array_equal(
+            xds.POINTING_BEAM.values, np.broadcast_to(given, (3, 2, 2))
+        )
+    np.testing.assert_array_equal(xds.time.values, time_coord["data"])
+    assert xds.POINTING_BEAM.attrs["frame"] == "icrs"
+    assert list(xds.local_sky_dir_label.values) == ["ra", "dec"]
 
 
 def test_resolve_fields_single_and_mosaic():

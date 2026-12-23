@@ -8,7 +8,8 @@ ALMA 12 m primary beam), with and without the w term, at an off-centre pixel of 
 field (100 GHz) and of a wide one (100 MHz, where ``n - 1 = -1.9e-3`` at the source and
 the w term turns the phase by up to a tenth of a turn) must:
 
-* image to their apparent flux at their pixel, and the PSF be 1 at the centre;
+* image to their value at their pixel, ``n`` times the apparent flux density, and the
+  PSF be 1 at the centre;
 * leave a residual at rounding for the true model;
 * agree with the gridder on w-off data to the gridder's kernel error;
 * give the same images in repeated runs and for every thread count, bit for bit.
@@ -25,9 +26,6 @@ from xradio.measurement_set import load_processing_set
 
 import astroviper.distributed_applications as distributed_applications
 from astroviper.processing_functions.antenna_beams.beam_models import airy_disk_model
-from astroviper.processing_functions.coordinates.coordinate_transforms import (
-    inverse_sin_project,
-)
 from astroviper.processing_functions.image_analysis.transform_polarization_basis import (
     LINEAR_CORR_TO_STOKES,
 )
@@ -68,6 +66,9 @@ from astroviper.utils.data_group_tools import (
     create_data_groups_in_and_out,
     modify_data_groups_xds,
 )
+from tests.unit.processing_functions.imaging.dft_test_sources import (
+    source_of_image_values,
+)
 
 DFT = "direct_fourier_transform"
 # the exponential of a semicircle of support 7 with linear lookup in a table of 300
@@ -79,16 +80,7 @@ ES7 = {
     "interpolation": "linear",
 }
 PHASE_CENTER = np.array([4.267, np.deg2rad(-23.0)])
-STOKES = np.array([1.0, 0.2, -0.1, 0.05])  # I, Q, U, V of the source, Jy
-# linear feeds: XX = I + Q, XY = U + iV, YX = U - iV, YY = I - Q
-CORRELATION_FLUX = np.array(
-    [
-        STOKES[0] + STOKES[1],
-        STOKES[2] + 1j * STOKES[3],
-        STOKES[2] - 1j * STOKES[3],
-        STOKES[0] - STOKES[1],
-    ]
-)
+STOKES = np.array([1.0, 0.2, -0.1, 0.05])  # I, Q, U, V of the source's pixel, Jy
 FIELDS = {
     # frequency (Hz), cell (rad), image size, source pixel offset from the centre
     "small_100GHz": (100e9, 0.7 * np.pi / (180 * 3600), 64, (13, -9)),
@@ -148,13 +140,7 @@ def _simulate(root, field, w_term):
                 "channel_width": 1e-5 * frequency,
             },
             polarization=["XX", "XY", "YX", "YY"],
-            sky_components=[
-                {
-                    "kind": "point",
-                    "flux": CORRELATION_FLUX,
-                    "ra_dec": inverse_sin_project(PHASE_CENTER, lm),
-                }
-            ],
+            sky_components=[source_of_image_values(STOKES, PHASE_CENTER, lm)],
             phase_center_ra_dec=PHASE_CENTER[None, :],
             beam_models=[airy_disk_model("alma")],
             beam_model_map=np.zeros(antenna_xds.sizes["antenna_name"], int),
@@ -284,7 +270,7 @@ def test_residual_of_the_true_model_is_rounding(simulated, field, w_term):
 
 
 def test_the_image_carries_the_n_the_two_dimensional_gridder_does_not(simulated):
-    """The simulator divides by n: the DFT's imaging multiplies by it, the 2-D gridder does not."""
+    """The DFT's imaging multiplies the flux density by n, the 2-D gridder does not."""
     store, pixel = simulated("wide_100MHz", False)
     n = _n("wide_100MHz", pixel)
     assert 1.0 - n > 1e-3  # the test resolves the factor

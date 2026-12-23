@@ -6,6 +6,8 @@ from xradio.measurement_set.schema import AntennaXds
 from xradio.schema.check import check_dataset
 
 from astroviper.processing_functions.simulation.telescope_layout import (
+    antenna_receptor_angles,
+    default_parallactic_angle_site,
     itrf_to_local_tangent_plane,
     list_telescope_layouts,
     local_tangent_plane_to_itrf,
@@ -133,6 +135,69 @@ def test_make_antenna_xds_with_blockage():
     assert "ANTENNA_BLOCKAGE" in ant
     np.testing.assert_array_equal(ant.ANTENNA_BLOCKAGE.values, [0.75, 0.75])
     assert str(check_dataset(ant, AntennaXds)) == "No schema issues found"
+
+
+@pytest.mark.parametrize(
+    "receptors, polarization, further, other",
+    [
+        (("X", "Y"), ["XX", "YY"], [0.0, np.pi / 2], ["LL"]),
+        (("Y", "X"), ["XY"], [np.pi / 2, 0.0], ["LL"]),
+        (("R", "L"), ["RL"], [0.0, 0.0], ["XX"]),
+    ],
+)
+def test_receptor_angles(receptors, polarization, further, other):
+    """Y is 90 degrees further than X, R and L have one reference direction."""
+    angle = np.array([0.3, -1.2])
+    antenna_xds = make_antenna_xds(
+        ["a", "b"], np.eye(2, 3), 12.0, "ALMA",
+        polarization_type=receptors, antenna_receptor_angle=angle,
+    )  # fmt: skip
+    assert str(check_dataset(antenna_xds, AntennaXds)) == "No schema issues found"
+    np.testing.assert_array_equal(
+        antenna_xds.ANTENNA_RECEPTOR_ANGLE.values, np.add.outer(angle, further)
+    )
+    np.testing.assert_array_equal(
+        antenna_receptor_angles(antenna_xds, polarization), angle
+    )
+    without = antenna_xds.drop_vars("ANTENNA_RECEPTOR_ANGLE")
+    np.testing.assert_array_equal(
+        antenna_receptor_angles(without, polarization), [0.0, 0.0]
+    )
+    # The difference of the two receptors counts up to whole turns.
+    antenna_xds.ANTENNA_RECEPTOR_ANGLE[1] += [0.0, 2.0 * np.pi]
+    antenna_receptor_angles(antenna_xds, polarization)
+    # receptors that are not at right angles, a mirrored antenna, no value
+    for change in (0.01, np.pi, np.nan):
+        antenna_xds.ANTENNA_RECEPTOR_ANGLE[1, 1] += change
+        with pytest.raises(ValueError, match="ANTENNA_RECEPTOR_ANGLE"):
+            antenna_receptor_angles(antenna_xds, polarization)
+    for antennas, labels in [
+        (antenna_xds, other),
+        (antenna_xds.isel(receptor_label=[0]), polarization),
+    ]:
+        with pytest.raises(ValueError, match="need antennas with the receptors"):
+            antenna_receptor_angles(antennas, labels)
+
+
+def test_the_mounts_of_the_vla_and_the_atca_are_parallel():
+    for telescope_name, site in [
+        ("VLA", "array"),
+        ("evla", "array"),
+        ("ATCA", "array"),
+        ("ALMA", "antenna"),
+        ("NGVLA", "antenna"),
+        ("NOWHERE", "antenna"),
+    ]:
+        assert default_parallactic_angle_site(telescope_name) == site
+
+
+def test_only_the_wsrt_has_equatorial_mounts():
+    for layout in list_telescope_layouts():
+        antenna_xds = read_telescope_layout(layout)
+        expected = "EQUATORIAL" if layout == "WSRT" else "ALT-AZ"
+        assert set(antenna_xds.mount.values) == {expected}
+    antenna_xds = make_antenna_xds(["A"], np.zeros((1, 3)), 25.0, "wsrt", mount="X-Y")
+    assert list(antenna_xds.mount.values) == ["X-Y"]
 
 
 def test_observatory_position_fallback():

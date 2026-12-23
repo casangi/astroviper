@@ -3,16 +3,41 @@
 For every time ``t``, baseline ``b = (a1, a2)``, channel ``nu`` and point source
 ``s``::
 
-    V[t, b, nu] += M(J_a1, J_a2) @ S_s(t, nu) * exp(i 2 pi k_s(t) . uvw[t, b] nu / c) / n_s(t)
+    V[t, b, nu] += M(K_a1, K_a2) @ S_s(t, nu) * exp(i 2 pi k_s(t) . uvw[t, b] nu / c)
+    K_a = P_a^-1 J_a F_a
 
-where ``S`` is the 4-correlation flux of the source, ``J_a`` the antenna Jones
-vector sampled at the source direction relative to the antenna pointing
-(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.sample_jones`),
-``M`` the Mueller matrix restricted to ``mueller_selection``
-(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.apply_mueller`),
-``k_s`` the rotated direction vector of the source with respect to the phase
-centre and ``n_s`` its ``n`` direction cosine
-(:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`).
+``S`` is the flux of the source in the four instrumental correlations of
+receptors at the position angle zero **at the source**: Q and U refer to north
+and east there, as the IAU defines them. The Jones matrices of an antenna are
+
+* ``F_a``, which turns this polarization into the basis of the receptors
+  (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.receptor_rotation`).
+  Its angle is the parallactic angle of the antenna in the direction in which it
+  points, plus the angle of the receptors on the antenna, plus the turn of north
+  on the way to the source
+  (:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.meridian_convergence`);
+* ``J_a``, the antenna beam in the basis of the receptors
+  (:func:`~astroviper.processing_functions.antenna_beams.jones_beams.sample_jones`),
+  at the direction of the source in the frame of the antenna, which turns on the
+  sky with the parallactic angle
+  (:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.antenna_frame_coordinates`).
+  It is zero more than 90 degrees from the direction in which the antenna points;
+* ``P_a``, the correction for the parallactic angle at the phase centre that the
+  data have received: ``F_a`` of a source and a pointing there. A source at the
+  phase centre seen with perfect pointing has the visibility ``S``. Pointing
+  offsets do not change ``P_a``.
+
+``M`` is the Mueller matrix of the two antennas restricted to
+``mueller_selection``
+(:func:`~astroviper.processing_functions.antenna_beams.jones_beams.apply_mueller`);
+with all its elements ``M @ S`` is ``K_a1 S K_a2^H``. ``k_s`` is
+``(l, m, n - 1)`` of the source from the phase centre
+(:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.direction_offset`).
+``S`` is a flux density, the integral of the brightness over the solid angle, so
+its visibility has no factor ``1 / n``: that factor belongs to a brightness per
+``dl dm``. All directions are directions at rest: the aberration of light, which
+scales the offsets from the phase centre that an antenna sees by up to 1e-4, is
+left out, as it is in imaging.
 
 Extended sources (Gaussians, limb-darkened disks, Gaussian rings, m-rings,
 crescents, annuli, exponential disks, tapered power laws and shapelets -- the
@@ -20,16 +45,16 @@ kinds of :mod:`~astroviper.processing_functions.simulation.sky_components`)
 are point sources whose visibilities are multiplied by the analytic
 visibility ``T(u', v', w')`` of their unit-flux sky profile
 (:func:`~astroviper.processing_functions.simulation.sky_components.component_uv_response`).
-The point-source kernel supplies the exact phase and ``1/n`` of the component
-centre (no approximation, including the w term of the centre); the response is
-evaluated at the baseline coordinates **rotated into the frame of the
-component** (:func:`source_frame_uvw`, so ``(u', v', w')`` are relative to the
-component centre) and **includes the w term** of the extended structure through
-the paraxial expansion ``w' (n' - 1) ~ -w' r'^2 / 2``.  Neither approximation of
-the tangent-plane treatment (phase-centre ``(u, v)``, no w) is made; what
-remains is second order in the component size (``pi w' theta^4 / 4`` and
-``theta^2 / 2``, negligible below a degree).  The antenna beams are sampled at
-the source centre (valid for sources much smaller than the primary beam).
+The point-source kernel supplies the phase of the component centre, with its w
+term; the response is evaluated at the baseline coordinates **rotated into the
+frame of the component** (:func:`source_frame_uvw`, so ``(u', v', w')`` are
+relative to the component centre) and **includes the w term** of the extended
+structure through the paraxial expansion ``w' (n' - 1) ~ -w' r'^2 / 2``.
+Neither approximation of the tangent-plane treatment (phase-centre ``(u, v)``,
+no w) is made; what remains is second order in the component size
+(``pi w' theta^4 / 4`` and ``theta^2 / 2``, negligible below a degree).  The
+antenna beams are sampled at the source centre (valid for sources much smaller
+than the primary beam).
 
 This module holds the vectorised NumPy implementation (the reference used in the
 tests); ``implementation="cpp"`` selects the multithreaded C++ kernel when it is
@@ -43,11 +68,27 @@ from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.jones_beams import (
     apply_mueller,
+    check_beam_model_map,
+    check_receptors,
+    mueller_elements,
+    receptor_rotation,
     sample_jones,
 )
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    calculate_elevations,
+    calculate_parallactic_angles,
+)
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    antenna_frame_coordinates,
     calculate_uvw_rotation,
+    direction_offset,
+    directional_cosines,
+    meridian_convergence,
     sin_project,
+)
+from astroviper.utils.polarization_labels import (
+    polarization_basis,
+    polarization_index,
 )
 
 
@@ -56,51 +97,13 @@ def _broadcast_index(n: int, size: int) -> int:
     return n if size == 1 else 1
 
 
-def rotation_vectors(phase_center, source_ra_dec, n_time):
-    """``k_s(t)`` and ``n_s(t)`` of the module docstring, for every time and source.
-
-    Parameters
-    ----------
-    phase_center : np.ndarray, [n_time | 1, 2], radians
-        Phase centre (per time or fixed).
-    source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], radians
-        Right ascension and declination of the sources (per time or fixed).
-    n_time : int
-        Number of times.
-
-    Returns
-    -------
-    k : np.ndarray, [n_time, n_source, 3] float64
-        Rotated direction vector of every source, ``uvw_rotation_matrix @ lmn_rot``
-        of :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`.
-    n : np.ndarray, [n_time, n_source] float64
-        ``n`` direction cosine of every source, ``1 - lmn_rot[2]``.
-    """
-    n_source = source_ra_dec.shape[1]
-    f_pc_time = _broadcast_index(n_time, phase_center.shape[0])
-    f_src_time = _broadcast_index(n_time, source_ra_dec.shape[0])
-    k = np.empty((n_time, n_source, 3), dtype=np.float64)
-    n = np.empty((n_time, n_source), dtype=np.float64)
-    for i_time in range(n_time):
-        pc = phase_center[i_time // f_pc_time]
-        for i_source in range(n_source):
-            rotation, lmn_rot = calculate_uvw_rotation(
-                pc, source_ra_dec[i_time // f_src_time, i_source]
-            )
-            k[i_time, i_source] = rotation @ lmn_rot
-            n[i_time, i_source] = 1.0 - lmn_rot[2]
-    return k, n
-
-
 def source_frame_uvw(uvw, frequency, phase_center_ra_dec, source_ra_dec):
     """Baseline coordinates in wavelengths, rotated into the frame of a source.
 
     The phase-centre ``uvw`` (``w`` towards the phase centre) are rotated so
     that ``w'`` points at the source: ``uvw' = uvw @ R`` with the rotation of
-    :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`
-    (the same rotation the point-source kernel uses for the phase, so the
-    extended-source responses and the kernel are exactly consistent).  For a
-    source at the phase centre the rotation is the identity.
+    :func:`~astroviper.processing_functions.coordinates.coordinate_transforms.calculate_uvw_rotation`.
+    For a source at the phase centre the rotation is the identity.
 
     Parameters
     ----------
@@ -137,15 +140,16 @@ def calculate_visibilities(
     antenna1: np.ndarray,
     antenna2: np.ndarray,
     frequency: np.ndarray,
-    polarization_index: np.ndarray,
+    polarization: list[str],
     point_source_flux: np.ndarray,
     point_source_ra_dec: np.ndarray,
     phase_center_ra_dec: np.ndarray,
     pointing_ra_dec: np.ndarray | None,
     beam_model_map: np.ndarray,
     packed_beam_models: list[dict],
-    parallactic_angle: np.ndarray,
+    zenith_direction: np.ndarray,
     mueller_selection: np.ndarray,
+    antenna_receptor_angle: np.ndarray | None = None,
     processing_function_threads: int = 1,
     implementation: str = "cpp",
     gaussian_source_flux: np.ndarray | None = None,
@@ -167,11 +171,12 @@ def calculate_visibilities(
     uvw : np.ndarray, [n_time, n_baseline, 3], metres
     antenna1, antenna2 : np.ndarray, [n_baseline] int
     frequency : np.ndarray, [n_frequency], Hz
-    polarization_index : np.ndarray, [n_polarization] int
-        Index (0..3, row-major correlation order) of each output polarization.
+    polarization : list of str
+        Correlations of the output, from ``RR, RL, LR, LL`` or ``XX, XY, YX, YY``.
     point_source_flux : np.ndarray, [n_source, n_time | 1, n_frequency | 1, 4], Jy, or None
-        Flux of each point source in the four instrumental correlations
-        (``None``: no bulk point sources; give sources through ``sky_components``).
+        Flux of each point source in the four instrumental correlations, with Q
+        and U relative to north at the source (``None``: no bulk point sources;
+        give sources through ``sky_components``).
     point_source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], radians, or None
     phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
     pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], radians, or None
@@ -180,9 +185,20 @@ def calculate_visibilities(
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``packed_beam_models`` for each antenna.
     packed_beam_models : list of dict
-        From :func:`~astroviper.processing_functions.antenna_beams.jones_beams.pack_beam_models`.
-    parallactic_angle : np.ndarray, [n_time], radians
+        From :func:`~astroviper.processing_functions.antenna_beams.jones_beams.pack_beam_models`,
+        for ``frequency``.
+    zenith_direction : np.ndarray, [n_time, n_antenna, 3]
+        Unit vector to the zenith of each antenna, the direction of its azimuth
+        axis, from
+        :func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.calculate_zenith_directions`.
+        It gives the parallactic angle and the elevation of each antenna.
     mueller_selection : np.ndarray of int
+        Row-major indices of the Mueller elements to apply.
+    antenna_receptor_angle : np.ndarray, [n_antenna], radians, optional
+        Angle of receptor X, or of the reference direction of the receptors R
+        and L, on each antenna: from the direction of increasing elevation
+        towards decreasing azimuth, the sense in which the position angle
+        increases. ``None``: 0.
     processing_function_threads : int
         Threads used by the C++ kernel (ignored by the NumPy implementation).
     implementation : {"numpy", "cpp"}
@@ -258,23 +274,79 @@ def calculate_visibilities(
     n_time = uvw.shape[0]
     n_frequency = frequency.shape[0]
 
+    basis = polarization_basis(polarization)
+    correlation_index = polarization_index(polarization)
+    beam_model_map = check_beam_model_map(
+        beam_model_map, len(packed_beam_models), np.size(beam_model_map)
+    )
+    mueller_selection = np.unique(mueller_elements(mueller_selection))
+    for i_model in np.unique(beam_model_map):
+        check_receptors(packed_beam_models[i_model], basis)
+    phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64).reshape(-1, 2)
+    pointing = (
+        phase_center[:, None]
+        if pointing_ra_dec is None
+        else np.asarray(pointing_ra_dec, dtype=np.float64)
+    )
+    n_antenna = beam_model_map.size
+    if np.shape(zenith_direction) != (n_time, n_antenna, 3):
+        raise ValueError(
+            "zenith_direction must have shape [n_time, n_antenna, 3] = "
+            f"[{n_time}, {n_antenna}, 3], got {np.shape(zenith_direction)}."
+        )
+    if phase_center.shape[0] not in (1, n_time):
+        raise ValueError(
+            f"phase_center_ra_dec must have shape [n_time | 1, 2] = [{n_time} | 1, 2], "
+            f"got {np.shape(phase_center_ra_dec)}."
+        )
+    if (
+        pointing.ndim != 3
+        or pointing.shape[0] not in (1, n_time)
+        or pointing.shape[1] not in (1, n_antenna)
+        or pointing.shape[2] != 2
+    ):
+        raise ValueError(
+            "pointing_ra_dec must have shape [n_time | 1, n_antenna | 1, 2] = "
+            f"[{n_time} | 1, {n_antenna} | 1, 2], got {pointing.shape}."
+        )
+    if antenna_receptor_angle is None:
+        antenna_receptor_angle = np.zeros(n_antenna)
+    if np.shape(antenna_receptor_angle) != (n_antenna,):
+        raise ValueError(
+            f"antenna_receptor_angle must have shape [n_antenna] = [{n_antenna}], "
+            f"got {np.shape(antenna_receptor_angle)}."
+        )
+    # [n_time, n_antenna] each, in the direction in which the antenna points
+    parallactic_angle = calculate_parallactic_angles(zenith_direction, pointing)
+    elevation = calculate_elevations(zenith_direction, pointing)
+    # the position angles of the receptors there, and at the phase centre
+    receptor_position_angle = parallactic_angle + antenna_receptor_angle
+    corrected_angle = (
+        calculate_parallactic_angles(zenith_direction, phase_center[:, None])
+        + antenna_receptor_angle
+    )
+
     def kernel(flux, ra_dec):
         return _calculate_point_source_visibilities(
             uvw,
             antenna1,
             antenna2,
             frequency,
-            polarization_index,
+            correlation_index,
             flux,
             ra_dec,
-            phase_center_ra_dec,
-            pointing_ra_dec,
+            phase_center,
+            pointing,
             beam_model_map,
             packed_beam_models,
             parallactic_angle,
+            elevation,
+            receptor_position_angle,
+            corrected_angle,
+            basis,
             mueller_selection,
-            processing_function_threads,
-            implementation,
+            processing_function_threads=processing_function_threads,
+            implementation=implementation,
         )
 
     # All sources as one normalised component list: the bulk arrays are converted
@@ -295,7 +367,14 @@ def calculate_visibilities(
     if point_source_flux is not None:
         point_source_flux = as_correlation_flux(point_source_flux, "point_source_flux")
         point_source_ra_dec = np.asarray(point_source_ra_dec, dtype=np.float64)
-        if point_source_flux.shape[0] > 0:
+        n_source = point_source_flux.shape[0]
+        if point_source_ra_dec.shape not in ((1, n_source, 2), (n_time, n_source, 2)):
+            raise ValueError(
+                "point_source_ra_dec must have shape [n_time | 1, n_source, 2] = "
+                f"[{n_time} | 1, {n_source}, 2] for the sources of point_source_flux, got "
+                f"{point_source_ra_dec.shape}."
+            )
+        if n_source > 0:
             point_groups.append((point_source_flux, point_source_ra_dec))
     # point components: stack those with identical time/frequency layouts
     by_layout = {}
@@ -312,9 +391,8 @@ def calculate_visibilities(
         )
 
     n_baseline = uvw.shape[1]
-    n_polarization = np.shape(polarization_index)[0]
     visibility = np.zeros(
-        (n_time, n_baseline, n_frequency, n_polarization), dtype=np.complex128
+        (n_time, n_baseline, n_frequency, correlation_index.size), dtype=np.complex128
     )
     for flux, ra_dec in point_groups:
         visibility += kernel(flux, ra_dec)
@@ -334,60 +412,17 @@ def calculate_visibilities(
 
 
 def _calculate_point_source_visibilities(
-    uvw,
-    antenna1,
-    antenna2,
-    frequency,
-    polarization_index,
-    point_source_flux,
-    point_source_ra_dec,
-    phase_center_ra_dec,
-    pointing_ra_dec,
-    beam_model_map,
-    packed_beam_models,
-    parallactic_angle,
-    mueller_selection,
-    processing_function_threads,
-    implementation,
+    *arguments, processing_function_threads, implementation
 ):
     """Dispatch one point-source kernel evaluation (numpy or C++)."""
     if implementation == "numpy":
-        return _calculate_visibilities_numpy(
-            uvw,
-            antenna1,
-            antenna2,
-            frequency,
-            polarization_index,
-            point_source_flux,
-            point_source_ra_dec,
-            phase_center_ra_dec,
-            pointing_ra_dec,
-            beam_model_map,
-            packed_beam_models,
-            parallactic_angle,
-            mueller_selection,
-        )
+        return _calculate_visibilities_numpy(*arguments)
     if implementation == "cpp":
         from astroviper.processing_functions.simulation.calculate_visibilities_cpp import (
             calculate_visibilities_cpp,
         )
 
-        return calculate_visibilities_cpp(
-            uvw,
-            antenna1,
-            antenna2,
-            frequency,
-            polarization_index,
-            point_source_flux,
-            point_source_ra_dec,
-            phase_center_ra_dec,
-            pointing_ra_dec,
-            beam_model_map,
-            packed_beam_models,
-            parallactic_angle,
-            mueller_selection,
-            processing_function_threads,
-        )
+        return calculate_visibilities_cpp(*arguments, processing_function_threads)
     raise ValueError(
         f"implementation must be 'numpy' or 'cpp', got {implementation!r}."
     )
@@ -398,31 +433,36 @@ def _calculate_visibilities_numpy(
     antenna1,
     antenna2,
     frequency,
-    polarization_index,
+    correlation_index,
     point_source_flux,
     point_source_ra_dec,
-    phase_center_ra_dec,
-    pointing_ra_dec,
+    phase_center,
+    pointing,
     beam_model_map,
     packed_beam_models,
     parallactic_angle,
+    elevation,
+    receptor_position_angle,
+    corrected_angle,
+    basis,
     mueller_selection,
 ):
-    uvw = np.asarray(uvw, dtype=np.float64)
+    """The equation of the module docstring for point sources.
+
+    The arguments are those of :func:`calculate_visibilities`, with the
+    index (0..3) of each correlation, the pointing
+    ``[n_time | 1, n_antenna | 1, 2]`` and, for each time and antenna, the
+    parallactic angle and the elevation in the direction in which the antenna
+    points and the position angle of its receptors there and at the phase centre.
+    """
     antenna1 = np.asarray(antenna1, dtype=np.int64)
     antenna2 = np.asarray(antenna2, dtype=np.int64)
-    frequency = np.asarray(frequency, dtype=np.float64)
-    polarization_index = np.asarray(polarization_index, dtype=np.int64)
     flux = np.asarray(point_source_flux, dtype=np.complex128)
     source_ra_dec = np.asarray(point_source_ra_dec, dtype=np.float64)
-    phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64)
-    beam_model_map = np.asarray(beam_model_map, dtype=np.int64)
-    parallactic_angle = np.asarray(parallactic_angle, dtype=np.float64)
     mueller_selection = np.asarray(mueller_selection, dtype=np.int64)
 
     n_time, n_baseline, _ = uvw.shape
     n_chan = frequency.shape[0]
-    n_pol = polarization_index.shape[0]
     n_antenna = beam_model_map.shape[0]
     n_source = source_ra_dec.shape[1]
     if flux.shape[0] != n_source or flux.shape[3] != 4:
@@ -430,59 +470,64 @@ def _calculate_visibilities_numpy(
             "point_source_flux must have shape [n_source, n_time | 1, n_frequency | 1, 4]."
         )
 
-    f_pc_time = _broadcast_index(n_time, phase_center.shape[0])
     f_src_time = _broadcast_index(n_time, source_ra_dec.shape[0])
     f_flux_time = _broadcast_index(n_time, flux.shape[1])
     f_flux_chan = _broadcast_index(n_chan, flux.shape[2])
-    do_pointing = pointing_ra_dec is not None
-    if do_pointing:
-        pointing = np.asarray(pointing_ra_dec, dtype=np.float64)
-        f_pt_time = _broadcast_index(n_time, pointing.shape[0])
+    f_pt_time = _broadcast_index(n_time, pointing.shape[0])
 
     chan_index = np.arange(n_chan) // f_flux_chan
-    visibility = np.zeros((n_time, n_baseline, n_chan, n_pol), dtype=np.complex128)
-    jones_all = np.empty((n_antenna, n_chan, 4), dtype=np.complex128)
-    k, n = rotation_vectors(phase_center, source_ra_dec, n_time)
+    visibility = np.zeros(
+        (n_time, n_baseline, n_chan, correlation_index.size), dtype=np.complex128
+    )
+    jones = np.empty((n_antenna, n_chan, 4), dtype=np.complex128)
+    k = direction_offset(phase_center[:, None], source_ra_dec)
+    k = np.broadcast_to(k, (n_time, n_source, 3))
+    antennas_of_model = [
+        (packed_beam_models[i_model], np.flatnonzero(beam_model_map == i_model))
+        for i_model in np.unique(beam_model_map)
+    ]
 
     for i_time in range(n_time):
-        pa = parallactic_angle[i_time]
-        pc = phase_center[i_time // f_pc_time]
-        if do_pointing:
-            pointing_t = np.broadcast_to(pointing[i_time // f_pt_time], (n_antenna, 2))
+        pointing_t = np.broadcast_to(pointing[i_time // f_pt_time], (n_antenna, 2))
+        correction = receptor_rotation(-corrected_angle[i_time], basis)
         for i_source in range(n_source):
             ra_dec = source_ra_dec[i_time // f_src_time, i_source]
             phase = 2 * np.pi * (uvw[i_time] @ k[i_time, i_source])  # [n_baseline]
-            fringe = (
-                np.exp(1j * phase[:, None] * frequency[None, :] / SPEED_OF_LIGHT)
-                / n[i_time, i_source]
-            )
+            fringe = np.exp(1j * phase[:, None] * frequency[None, :] / SPEED_OF_LIGHT)
 
-            # Jones of every antenna at this source (grouped per beam model)
-            if do_pointing:
-                lm_antenna = sin_project(pointing_t, ra_dec)  # [n_antenna, 2]
-            else:
-                lm_antenna = np.broadcast_to(sin_project(pc, ra_dec), (n_antenna, 2))
-            for i_model in np.unique(beam_model_map):
-                ants = np.where(beam_model_map == i_model)[0]
-                if do_pointing:
-                    jones_all[ants] = sample_jones(
-                        packed_beam_models[i_model], lm_antenna[ants], frequency, pa
-                    )
-                else:
-                    jones_all[ants] = sample_jones(
-                        packed_beam_models[i_model], lm_antenna[:1], frequency, pa
-                    )[0]
+            lm = np.stack(
+                antenna_frame_coordinates(
+                    *sin_project(pointing_t, ra_dec).T, parallactic_angle[i_time]
+                ),
+                axis=-1,
+            )  # [n_antenna, 2]
+            for model, antennas in antennas_of_model:
+                jones[antennas] = sample_jones(
+                    model, lm[antennas], frequency, elevation[i_time, antennas]
+                )
+            behind = directional_cosines(pointing_t) @ directional_cosines(ra_dec) <= 0
+            jones[behind] = 0.0
+            rotation = receptor_rotation(
+                receptor_position_angle[i_time]
+                + meridian_convergence(pointing_t, ra_dec),
+                basis,
+            )
+            jones_sky = (
+                correction[:, None]
+                @ jones.reshape(n_antenna, n_chan, 2, 2)
+                @ rotation[:, None]
+            ).reshape(n_antenna, n_chan, 4)
 
             source_flux = flux[i_source, i_time // f_flux_time][
                 chan_index
             ]  # [n_chan, 4]
             flux_scaled = apply_mueller(
-                jones_all[antenna1],
-                jones_all[antenna2],
+                jones_sky[antenna1],
+                jones_sky[antenna2],
                 source_flux[None, :, :],
                 mueller_selection,
             )  # [n_baseline, n_chan, 4]
             visibility[i_time] += (
-                flux_scaled[:, :, polarization_index] * fringe[:, :, None]
+                flux_scaled[:, :, correlation_index] * fringe[:, :, None]
             )
     return visibility

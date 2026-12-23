@@ -47,9 +47,9 @@ def uv_grid_limit(cell_size, n_uv, support):
     Returns
     -------
     tuple of float
-        ``(u_limit, v_limit)``; on the positive side of each axis a sample
-        must lie below it, on the negative side half a cell further out is
-        kept as well.
+        ``(u_limit, v_limit)``: a sample must lie below it, and on the side of
+        each axis with the sign of the image cell a sample up to one grid cell
+        further out is kept as well.
     """
     half = int(support) // 2
     return tuple(

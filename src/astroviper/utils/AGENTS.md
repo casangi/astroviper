@@ -18,6 +18,7 @@ in `processing_functions/`. A function that makes a figure is in
 | `io/image_store.py` | Variables, chunks and data groups of the image store |
 | `io/chunk_io/` | Direct reads and writes of Zarr chunks and FITS blocks |
 | `io/continuum_cache.py` | Caches of the continuum imager |
+| `io/antenna_response_model.py` | Aperture models of antennas (`.arm.zarr`) |
 | `io/measurement_set_v*.py` | Measurement Sets v2 and v4 |
 
 ## Data groups

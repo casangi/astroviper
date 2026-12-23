@@ -6,20 +6,21 @@ from astropy.coordinates import SkyCoord
 from astropy.wcs import WCS
 
 from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    antenna_frame_coordinates,
     calculate_uvw_rotation,
     celestial_coord_to_sin_pixel,
+    direction_offset,
     directional_cosines,
     inverse_sin_project,
-    make_rotated_grid,
-    rotate_coordinates,
+    meridian_convergence,
     rotation_matrix_x,
     rotation_matrix_y,
     rotation_matrix_z,
     sin_pixel_to_celestial_coord,
     sin_project,
     tan_project,
-    wrapped_angle_difference,
 )
+from tests.unit.processing_functions.simulation import exact_interferometer as exact
 
 ARCSEC_TO_RAD = np.pi / 180 / 3600
 DEG_TO_RAD = np.pi / 180
@@ -80,43 +81,10 @@ def test_sin_pixel_to_celestial_coord_matches_astropy_wcs():
         theirs = _sin_pixel_to_celestial_coord_astropy(
             ra_dec, image_size, cell_size, pixels
         )
-        assert np.max(wrapped_angle_difference(ours, theirs)) < 1e-14
+        assert np.abs(np.exp(1j * (ours - theirs)) - 1).max() < 1e-14
         # and back
         back = celestial_coord_to_sin_pixel(ra_dec, image_size, cell_size, ours)
         np.testing.assert_allclose(back, pixels, atol=1e-6)
-
-
-def test_rotate_coordinates_legacy_values():
-    np.testing.assert_allclose(
-        rotate_coordinates(1.0, 2.0, 2.0), (1.402448017104221, -1.7415910999199666)
-    )
-
-
-def test_make_rotated_grid_legacy_values():
-    x_expected = np.array(
-        [
-            [-1.97260236, -0.15400751, 1.66458735, 3.4831822, 5.30177705],
-            [-2.80489603, -0.98630118, 0.83229367, 2.65088853, 4.46948338],
-            [-3.63718971, -1.81859485, 0.0, 1.81859485, 3.63718971],
-            [-4.46948338, -2.65088853, -0.83229367, 0.98630118, 2.80489603],
-            [-5.30177705, -3.4831822, -1.66458735, 0.15400751, 1.97260236],
-        ]
-    )
-    y_expected = np.array(
-        [
-            [5.30177705, 4.46948338, 3.63718971, 2.80489603, 1.97260236],
-            [3.4831822, 2.65088853, 1.81859485, 0.98630118, 0.15400751],
-            [1.66458735, 0.83229367, -0.0, -0.83229367, -1.66458735],
-            [-0.15400751, -0.98630118, -1.81859485, -2.65088853, -3.4831822],
-            [-1.97260236, -2.80489603, -3.63718971, -4.46948338, -5.30177705],
-        ]
-    )
-    x, y = make_rotated_grid(np.array([5, 5]), np.array([2, 2]), 2)
-    np.testing.assert_allclose(x, x_expected, atol=1e-8)
-    np.testing.assert_allclose(y, y_expected, atol=1e-8)
-    x0, y0 = make_rotated_grid(np.array([5, 5]), np.array([2, 2]), 0)
-    np.testing.assert_allclose(x0[:, 0], [-4, -2, 0, 2, 4])
-    np.testing.assert_allclose(y0[0, :], [-4, -2, 0, 2, 4])
 
 
 @pytest.fixture()
@@ -146,6 +114,18 @@ def test_sin_project_legacy_value(phase_center_and_source):
     assert lm.shape == (3, 2)
     np.testing.assert_allclose(lm[1], [0.0, 0.0], atol=1e-15)
     np.testing.assert_allclose(inverse_sin_project(pc, lm), srcs, atol=1e-12)
+
+
+def test_inverse_sin_project_close_to_the_pole():
+    """The distance from the pole keeps all its digits, which an arcsine would lose."""
+    lm = np.array([[3e-8, 4e-8], [-6e-10, 0.0], [0.0, 0.0]])
+    ra_dec = inverse_sin_project(np.array([0.3, np.pi / 2]), lm)
+    np.testing.assert_allclose(
+        np.pi / 2 - ra_dec[:, 1], [5e-8, 6e-10, 0.0], rtol=1e-6, atol=1e-16
+    )
+    np.testing.assert_allclose(
+        ra_dec[:2, 0] - 0.3, [np.pi - np.arctan(0.75), -np.pi / 2], rtol=1e-7
+    )
 
 
 def test_tan_project_close_to_sin_for_small_offsets(phase_center_and_source):
@@ -185,6 +165,73 @@ def test_calculate_uvw_rotation_source_at_phase_center(phase_center_and_source):
     np.testing.assert_allclose(lmn_rot[2], 1 - np.sqrt(1 - np.sum(lm**2)), rtol=1e-6)
 
 
-def test_wrapped_angle_difference():
-    np.testing.assert_allclose(wrapped_angle_difference(0.1, 2 * np.pi - 0.1), 0.2)
-    np.testing.assert_allclose(wrapped_angle_difference(np.pi, -np.pi), 0.0, atol=1e-15)
+def test_direction_offset_is_that_of_the_vectors():
+    """``(l, m, n - 1)`` over the whole sphere, one centre for each direction."""
+    rng = np.random.default_rng(11)
+    center, ra_dec = rng.uniform([-3, -1.5], [3, 1.5], (2, 50, 2))
+    start, end = exact.unit_vector(center), exact.unit_vector(ra_dec)
+    axes = [np.stack([*exact.north_and_east(c)[::-1], c]) for c in start]
+    expected = np.einsum("nij,nj->ni", axes, end) - [0.0, 0.0, 1.0]
+    np.testing.assert_allclose(direction_offset(center, ra_dec), expected, atol=1e-15)
+
+
+def test_direction_offset_keeps_its_digits_near_the_centre():
+    """The terms of the series at an offset of 1e-9 rad, where ``n - 1`` is 1e-18."""
+    dec, step = 0.7, 2.0**-30
+    c, s = np.cos(dec), np.sin(dec)
+    np.testing.assert_allclose(
+        direction_offset([0.5, dec], [0.5 + step, dec]),
+        [c * step, s * c * step**2 / 2, -((c * step) ** 2) / 2],
+        rtol=1e-15,
+    )
+    np.testing.assert_allclose(
+        direction_offset([0.5, 0.5], [0.5, 0.5 + step]),
+        [0.0, step, -(step**2) / 2],
+        rtol=1e-15,
+    )
+
+
+def test_antenna_frame_is_the_mirrored_sky():
+    """At the parallactic angle 0 the antenna looks south of the zenith: east is at a
+    lower azimuth, north higher. At 90 degrees the zenith is in the east."""
+    np.testing.assert_allclose(antenna_frame_coordinates(1.0, 0.0, 0.0), [-1.0, 0.0])
+    np.testing.assert_allclose(antenna_frame_coordinates(0.0, 1.0, 0.0), [0.0, 1.0])
+    np.testing.assert_allclose(
+        antenna_frame_coordinates(1.0, 0.0, np.pi / 2), [0.0, 1.0], atol=1e-15
+    )
+    l, m, angle = np.random.default_rng(12).normal(size=(3, 20))  # noqa: E741
+    twice = antenna_frame_coordinates(*antenna_frame_coordinates(l, m, angle), angle)
+    np.testing.assert_allclose(twice, [l, m], atol=1e-15)
+
+
+def test_antenna_frame_coordinates_are_those_of_the_vectors():
+    pointing, zenith, source = exact.unit_vector([[1.0, 0.3], [0.2, 0.6], [1.02, 0.31]])
+    axes = exact.azimuth_and_elevation(pointing, zenith)
+    north, east = exact.north_and_east(pointing)
+    angle = np.arctan2(axes[1] @ east, axes[1] @ north)
+    np.testing.assert_allclose(
+        antenna_frame_coordinates(source @ east, source @ north, angle),
+        [source @ axis for axis in axes],
+        atol=1e-15,
+    )
+
+
+def test_meridian_convergence_is_the_turn_of_north():
+    """North at the centre, carried along the great circle, against north at the source."""
+    rng = np.random.default_rng(13)
+    center = np.array([0.4, 1.1])
+    ra_dec = center + rng.uniform(-0.3, 0.3, (30, 2))
+    start = exact.unit_vector(center)
+    expected = []
+    for end in exact.unit_vector(ra_dec):
+        axis = exact.carried(exact.north_and_east(start)[0], start, end)
+        north, east = exact.north_and_east(end)
+        expected.append(np.arctan2(axis @ east, axis @ north))
+    np.testing.assert_allclose(
+        meridian_convergence(center, ra_dec), expected, atol=1e-14
+    )
+    np.testing.assert_allclose(meridian_convergence(center, center), 0.0)
+    step = np.array([1e-6, 0.0])
+    np.testing.assert_allclose(
+        meridian_convergence(center, center + step), 1e-6 * np.sin(1.1), rtol=1e-6
+    )

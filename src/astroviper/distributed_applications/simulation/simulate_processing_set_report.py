@@ -35,6 +35,11 @@ MAX_COMPONENT_ROWS = 50
 
 _ARCSEC = 180.0 / np.pi * 3600.0
 
+_PARALLACTIC_ANGLE_TEXTS = {
+    "antenna": "of each antenna, from the vertical there",
+    "array": "one for all antennas, from the vertical at the reference position of the array",
+}
+
 
 def simulate_processing_set_report(
     return_dict,
@@ -257,8 +262,8 @@ def simulate_processing_set_report(
 
 
 def _derived_parameters(parameters, observation, uvw_params):
-    """The w term, the beam models, the direction frame, the array and the
-    time and frequency setup of the run."""
+    """The w term, the beam models, the direction frame, the parallactic angles,
+    the array and the time and frequency setup of the run."""
     if parameters is None:
         return None
     frequency = observation["frequency"]
@@ -272,17 +277,47 @@ def _derived_parameters(parameters, observation, uvw_params):
         f"{observation['n_baseline']} baselines",
         "direction frame": f"{parameters.get('direction_frame')} (the field's "
         f"phase centre in the MSv4: {observation['direction_frame']})",
+        "parallactic angles": _parallactic_angle_text(
+            parameters.get("parallactic_angle_site"), observation
+        ),
         "times": f"{len(time)} of {observation['integration_time']:.6g} s, "
         f"{(time[-1] - time[0] + observation['integration_time']) / 3600:.4g} h",
         "channels": _channels_text(frequency, observation["channel_width"]),
     }
     beam_models = parameters.get("beam_models")
     if beam_models is not None:
-        derived["beam models"] = "; ".join(
-            str(model) if isinstance(model, dict) else type(model).__name__
-            for model in beam_models
-        )
+        derived["beam models"] = "; ".join(map(_beam_model_text, beam_models))
     return derived
+
+
+def _parallactic_angle_text(parallactic_angle_site, observation):
+    """The direction from which the parallactic angles of the antennas are counted."""
+    from astroviper.processing_functions.simulation.telescope_layout import (
+        default_parallactic_angle_site,
+    )
+
+    equatorial = observation["mount"] == "EQUATORIAL"
+    if equatorial.all():
+        return "from the pole of date (equatorial mounts)"
+    text = _PARALLACTIC_ANGLE_TEXTS[
+        parallactic_angle_site
+        or default_parallactic_angle_site(observation["telescope_name"])
+    ]
+    if equatorial.any():
+        text += "; of the equatorial mounts, from the pole of date"
+    return text
+
+
+def _beam_model_text(model):
+    """The path or the values of a beam model, or the kind and the telescope of a dataset."""
+    from astroviper.processing_functions.antenna_beams.beam_models import (
+        beam_model_kind,
+    )
+
+    if isinstance(model, (str, dict)):
+        return str(model)
+    telescope = model.attrs.get("telescope_name", "an unknown telescope")
+    return f"{beam_model_kind(model)} model of {telescope}"
 
 
 def _channels_text(frequency, channel_width):
@@ -333,6 +368,7 @@ def _observation(ps_xdt, ms_name):
         "telescope_name": telescope_name,
         "antenna_name": [str(name) for name in antenna_xds["antenna_name"].values],
         "antenna_position": antenna_position,
+        "mount": antenna_xds["mount"].values.astype(str),
         "site_position": observatory_position(telescope_name, antenna_position),
         "frequency": frequency,
         "channel_width": float(

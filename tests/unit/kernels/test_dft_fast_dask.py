@@ -22,8 +22,8 @@ misaligned frames); against the reference arm the shipped predict is within
 the triangle of (1_O) and engine R's bound, computed in NumPy
 (test_dft_fast_o.py's ``_triangle_violations``). The simulated
 ``VISIBILITY`` (complex128) is within the same triangle per sample, its
-sum|M/n| bounded above from the sky image (the simulate's model is the sky
-times the power beam, at most 1, in RR = LL), and more than half of its words
+sum|M/n| bounded above from the sky image (the simulate's model is ``n`` times
+the sky times the power beam, at most 1, in RR = LL), and more than half of its words
 differ from the reference arm's: engine R gives the reference's bits, so
 engine O ran in the simulate's calls (the trace names the path, not the
 engine); both arms finite and non-zero.
@@ -96,7 +96,7 @@ arcsec = np.pi / (180 * 3600)
 image = make_empty_sky_image(
     phase_center=phase_center[0], image_size=[64, 64],
     cell_size=[-10 * arcsec, 10 * arcsec], frequency_coords=[3.2e9],
-    pol_coords=["I"], time_coords=[0],
+    pol_coords=["I"], time_coords=[0], direction_reference="icrs",
 )
 sky = np.zeros((1, 1, 1, 64, 64))
 sky[0, 0, 0, 24:40, 20:44] = rng.uniform(0, 1e-3, (16, 24))

@@ -1,17 +1,19 @@
 """Python wrapper of the multithreaded C++ visibility kernel.
 
-Mirrors :func:`astroviper.processing_functions.simulation.calculate_visibilities`
-(NumPy implementation): the per-(time, source) rotation vectors are the NumPy
-implementation's (cheap, ``n_time * n_source`` 3x3 products) and the heavy
-``time x baseline x source x frequency`` loop runs in C++ with the GIL released.
+The kernel evaluates the equation of
+:mod:`astroviper.processing_functions.simulation.calculate_visibilities` for point
+sources, as the NumPy implementation there does, with the GIL released.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-from astroviper.processing_functions.simulation.calculate_visibilities import (
-    rotation_vectors,
+from astroviper.processing_functions.antenna_beams.jones_beams_cpp import (
+    packed_model_for_cpp,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    direction_offset,
 )
 
 
@@ -26,97 +28,74 @@ def cpp_kernel_available() -> bool:
     return True
 
 
-def _packed_model_for_cpp(model: dict) -> dict:
-    """Ensure the array members of a packed beam model are C-contiguous with the kernel dtypes."""
-    out = dict(model)
-    if model["kind"] == "polynomial":
-        out["frequency"] = np.ascontiguousarray(model["frequency"], dtype=np.float64)
-        out["coefficients"] = np.ascontiguousarray(
-            model["coefficients"], dtype=np.float64
-        )
-        out["n_sample"] = 0 if model["n_sample"] is None else int(model["n_sample"])
-    elif model["kind"] == "jones_image":
-        out["jones"] = np.ascontiguousarray(model["jones"], dtype=np.complex128)
-        out["parallactic_angle"] = np.ascontiguousarray(
-            model["parallactic_angle"], dtype=np.float64
-        )
-        out["frequency"] = np.ascontiguousarray(model["frequency"], dtype=np.float64)
-        out["polarization_index"] = np.ascontiguousarray(
-            model["polarization_index"], dtype=np.int64
-        )
-    return out
-
-
 def calculate_visibilities_cpp(
     uvw,
     antenna1,
     antenna2,
     frequency,
-    polarization_index,
+    correlation_index,
     point_source_flux,
     point_source_ra_dec,
-    phase_center_ra_dec,
-    pointing_ra_dec,
+    phase_center,
+    pointing,
     beam_model_map,
     packed_beam_models,
     parallactic_angle,
+    elevation,
+    receptor_position_angle,
+    corrected_angle,
+    basis,
     mueller_selection,
     processing_function_threads: int = 1,
 ) -> np.ndarray:
-    """C++ implementation of :func:`~astroviper.processing_functions.simulation.calculate_visibilities`.
+    """Visibilities of point sources from the C++ kernel.
 
-    Same parameters as the NumPy implementation and the same result to
-    rounding: the kernel evaluates the phase as the direct Fourier transform
-    does (``cos_sin_of_turns``), the NumPy implementation with ``np.exp``. A
-    ``processing_function_threads`` below 1 runs one thread.
+    Same parameters as the NumPy implementation
+    (:func:`~astroviper.processing_functions.simulation.calculate_visibilities._calculate_visibilities_numpy`)
+    and the same result to rounding: the kernel evaluates the phase as the direct
+    Fourier transform does (``cos_sin_of_turns``), the NumPy implementation with
+    ``np.exp``. A ``processing_function_threads`` below 1 runs one thread.
     """
     from astroviper.processing_functions.simulation.visibility_kernel_cpp import (
         calculate_visibilities as _kernel,
     )
 
-    uvw = np.ascontiguousarray(uvw, dtype=np.float64)
-    antenna1 = np.ascontiguousarray(antenna1, dtype=np.int64)
-    antenna2 = np.ascontiguousarray(antenna2, dtype=np.int64)
-    frequency = np.ascontiguousarray(frequency, dtype=np.float64)
-    polarization_index = np.ascontiguousarray(polarization_index, dtype=np.int64)
-    flux = np.ascontiguousarray(point_source_flux, dtype=np.complex128)
-    source_ra_dec = np.ascontiguousarray(point_source_ra_dec, dtype=np.float64)
-    phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64)
-    beam_model_map = np.ascontiguousarray(beam_model_map, dtype=np.int64)
-    parallactic_angle = np.ascontiguousarray(parallactic_angle, dtype=np.float64)
-    mueller_selection = np.ascontiguousarray(mueller_selection, dtype=np.int64)
+    def floats(values):
+        return np.ascontiguousarray(values, dtype=np.float64)
 
+    def integers(values):
+        return np.ascontiguousarray(values, dtype=np.int64)
+
+    uvw = floats(uvw)
+    frequency = floats(frequency)
+    correlation_index = integers(correlation_index)
+    beam_model_map = integers(beam_model_map)
+    source_ra_dec = floats(point_source_ra_dec)
     n_time, n_baseline, _ = uvw.shape
-    k_vector, n = rotation_vectors(phase_center, source_ra_dec, n_time)
-    inverse_n = 1.0 / n
-
-    if pointing_ra_dec is None:
-        pointing = np.ascontiguousarray(
-            phase_center.reshape(-1, 1, 2), dtype=np.float64
-        )
-    else:
-        pointing = np.ascontiguousarray(pointing_ra_dec, dtype=np.float64)
-
+    of_antennas = (n_time, beam_model_map.size)
     visibility = np.zeros(
-        (n_time, n_baseline, frequency.shape[0], polarization_index.shape[0]),
+        (n_time, n_baseline, frequency.size, correlation_index.size),
         dtype=np.complex128,
     )
     _kernel(
         visibility,
         uvw,
-        antenna1,
-        antenna2,
+        integers(antenna1),
+        integers(antenna2),
         frequency,
-        polarization_index,
-        flux,
-        k_vector,
-        inverse_n,
+        correlation_index,
+        np.ascontiguousarray(point_source_flux, dtype=np.complex128),
+        floats(direction_offset(phase_center[:, None], source_ra_dec)),
         source_ra_dec,
-        pointing,
+        floats(pointing),
         beam_model_map,
-        [_packed_model_for_cpp(m) for m in packed_beam_models],
-        parallactic_angle,
-        mueller_selection,
+        [packed_model_for_cpp(m) for m in packed_beam_models],
+        floats(np.broadcast_to(parallactic_angle, of_antennas)),
+        floats(np.broadcast_to(elevation, of_antennas)),
+        floats(np.broadcast_to(receptor_position_angle, of_antennas)),
+        floats(np.broadcast_to(corrected_angle, of_antennas)),
+        basis == ("R", "L"),
+        integers(mueller_selection),
         int(processing_function_threads),
     )
     return visibility

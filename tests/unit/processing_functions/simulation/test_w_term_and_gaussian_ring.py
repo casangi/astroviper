@@ -226,7 +226,7 @@ class TestSimulatorWiring:
             antenna1=np.array([0, 0, 0, 1]),
             antenna2=np.array([1, 2, 3, 2]),
             frequency=frequency,
-            polarization_index=np.array([0]),
+            polarization=["RR"],
             phase_center_ra_dec=phase_center,
             pointing_ra_dec=None,
             beam_model_map=np.zeros(4, dtype=int),
@@ -239,7 +239,7 @@ class TestSimulatorWiring:
                     "max_rad_1GHz": 1.0,
                 }
             ],  # fmt: skip
-            parallactic_angle=np.zeros(1),
+            zenith_direction=np.broadcast_to([0.0, 0.0, 1.0], (1, 4, 3)),
             mueller_selection=np.array([0, 5, 10, 15]),
         )
         return uvw, source, fwhm, kwargs

@@ -204,6 +204,51 @@ def make_field_and_source_xds(
     return xds
 
 
+def make_pointing_xds(
+    pointing_ra_dec: np.ndarray,
+    time_coord: dict,
+    antenna_name: Sequence[str],
+    frame: str,
+) -> xr.Dataset:
+    """Build an MSv4 ``pointing_xds`` at the times of the visibilities.
+
+    Parameters
+    ----------
+    pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], radians
+        Direction of the centre of the beam of each antenna.
+    time_coord : dict
+        From :func:`make_time_coordinate`.
+    antenna_name : sequence of str, [n_antenna]
+    frame : str
+        Sky frame of the directions (``"fk5"`` or ``"icrs"``).
+
+    Returns
+    -------
+    xr.Dataset
+        Dataset following ``xradio.measurement_set.schema.PointingXds``.
+    """
+    time = np.asarray(time_coord["data"], dtype=np.float64)
+    time_attrs = {
+        name: time_coord["attrs"][name] for name in ("type", "units", "scale", "format")
+    }
+    direction = np.broadcast_to(pointing_ra_dec, (time.size, len(antenna_name), 2))
+    return xr.Dataset(
+        {
+            "POINTING_BEAM": (
+                ("time", "antenna_name", "local_sky_dir_label"),
+                np.array(direction, dtype=np.float64),
+                {"type": "sky_coord", "units": "rad", "frame": frame},
+            )
+        },
+        coords={
+            "time": ("time", time, time_attrs),
+            "antenna_name": np.asarray(antenna_name, dtype=str),
+            "local_sky_dir_label": ["ra", "dec"],
+        },
+        attrs={"type": "pointing"},
+    )
+
+
 def resolve_fields(
     phase_center_ra_dec: np.ndarray,
     field_name: Sequence[str] | str | None,

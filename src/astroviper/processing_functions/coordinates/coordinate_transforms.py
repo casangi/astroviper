@@ -99,8 +99,11 @@ def inverse_sin_project(ra_dec_center: np.ndarray, lm: np.ndarray) -> np.ndarray
     ra_o, dec_o = float(ra_dec_center[0]), float(ra_dec_center[1])
     l, m = lm[..., 0], lm[..., 1]  # noqa: E741
     n = np.sqrt(1.0 - l**2 - m**2)
-    ra = ra_o + np.arctan2(l, n * np.cos(dec_o) - m * np.sin(dec_o))
-    dec = np.arcsin(m * np.cos(dec_o) + n * np.sin(dec_o))
+    # Components of the direction at right angles to the axis of the poles, and along it.
+    from_axis = n * np.cos(dec_o) - m * np.sin(dec_o)
+    along_axis = m * np.cos(dec_o) + n * np.sin(dec_o)
+    ra = ra_o + np.arctan2(l, from_axis)
+    dec = np.arctan2(along_axis, np.hypot(l, from_axis))
     return np.stack([ra, dec], axis=-1)
 
 
@@ -218,48 +221,96 @@ def calculate_uvw_rotation(
     return uvw_rotation_matrix, lmn_rot
 
 
-def rotate_coordinates(
-    x: np.ndarray, y: np.ndarray, angle: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """Rotate plane coordinates clockwise by ``angle`` radians.
+def direction_offset(ra_dec_center: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
+    """``(l, m, n - 1)`` of sky positions from a reference direction.
 
-    ``x' = cos(a) x + sin(a) y``, ``y' = -sin(a) x + cos(a) y``.
-    """
-    c, s = np.cos(angle), np.sin(angle)
-    return c * x + s * y, -s * x + c * y
-
-
-def make_rotated_grid(
-    image_size: np.ndarray, cell_size: np.ndarray, angle: float
-) -> tuple[np.ndarray, np.ndarray]:
-    """Centred 2-D coordinate grids rotated clockwise by ``angle`` radians.
+    The interferometer phase of a source at ``ra_dec`` for a baseline whose
+    ``uvw`` (m) belongs to ``ra_dec_center`` is ``2 pi`` times the product of
+    ``uvw`` and this vector times ``frequency / c``. The error of each component
+    is a few units in the last place, also close to the reference direction.
 
     Parameters
     ----------
-    image_size : np.ndarray, [2]
-        Grid size along ``x`` and ``y``.
-    cell_size : np.ndarray, [2]
-        Cell size along ``x`` and ``y``.
-    angle : float, radians
-        Rotation angle (``0`` returns the unrotated grid).
+    ra_dec_center : np.ndarray, [..., 2], radians
+        Right ascension and declination of the reference direction.
+    ra_dec : np.ndarray, [..., 2], radians
+        Positions on the celestial sphere; the leading dimensions broadcast with
+        those of ``ra_dec_center``.
 
     Returns
     -------
-    x_grid, y_grid : np.ndarray, [image_size[0], image_size[1]]
-        ``meshgrid(..., indexing="ij")`` grids, i.e. axis 0 is ``x`` and axis 1 is ``y``.
+    np.ndarray, [..., 3]
+        Direction cosines towards east and north, and the one towards the
+        reference direction minus 1.
     """
-    image_size = np.asarray(image_size)
-    image_center = image_size // 2
-    x = np.arange(-image_center[0], image_size[0] - image_center[0]) * cell_size[0]
-    y = np.arange(-image_center[1], image_size[1] - image_center[1]) * cell_size[1]
-    x_grid, y_grid = np.meshgrid(x, y, indexing="ij")
-    if angle != 0:
-        x_grid, y_grid = rotate_coordinates(x_grid, y_grid, angle)
-    return x_grid, y_grid
+    ra_dec = np.asarray(ra_dec, dtype=np.float64)
+    ra_dec_center = np.asarray(ra_dec_center, dtype=np.float64)
+    dec_o, dec = ra_dec_center[..., 1], ra_dec[..., 1]
+    d_ra, d_dec = ra_dec[..., 0] - ra_dec_center[..., 0], dec - dec_o
+    haversine_ra = np.cos(dec) * np.sin(d_ra / 2) ** 2
+    return np.stack(
+        np.broadcast_arrays(
+            np.cos(dec) * np.sin(d_ra),
+            np.sin(d_dec) + 2 * np.sin(dec_o) * haversine_ra,
+            -2 * (np.sin(d_dec / 2) ** 2 + np.cos(dec_o) * haversine_ra),
+        ),
+        axis=-1,
+    )
 
 
-def wrapped_angle_difference(angle_1: np.ndarray, angle_2: np.ndarray) -> np.ndarray:
-    """Absolute difference between angles wrapped into ``[0, pi]``."""
-    return np.abs(
-        ((np.asarray(angle_1) - np.asarray(angle_2) + np.pi) % (2 * np.pi)) - np.pi
+def antenna_frame_coordinates(
+    l: np.ndarray,  # noqa: E741
+    m: np.ndarray,
+    parallactic_angle: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Direction cosines on the sky as an antenna with an altitude azimuth mount sees them.
+
+    Both pairs are measured from the direction in which the antenna points. In
+    the frame of the antenna ``l`` points to increasing azimuth and ``m`` to
+    increasing elevation. This frame is the mirror image of the sky with east to
+    the left, so the transformation is a rotation and a reflection, and it is
+    its own inverse.
+
+    Parameters
+    ----------
+    l, m : np.ndarray
+        Direction cosines towards east and north.
+    parallactic_angle : np.ndarray (broadcastable), rad
+        Position angle, from north through east, of the direction to the zenith.
+
+    Returns
+    -------
+    l, m : np.ndarray
+        Direction cosines towards increasing azimuth and increasing elevation.
+    """
+    c, s = np.cos(parallactic_angle), np.sin(parallactic_angle)
+    return -c * l + s * m, s * l + c * m
+
+
+def meridian_convergence(ra_dec_center: np.ndarray, ra_dec: np.ndarray) -> np.ndarray:
+    """Turn of north between a reference direction and other directions.
+
+    An axis with the position angle ``p`` at ``ra_dec_center``, carried along
+    the great circle to ``ra_dec``, has there the position angle ``p`` plus
+    this angle: the great circle itself does not turn, but north does. Near
+    the reference direction the angle is ``(ra - ra_center) sin(dec)``.
+
+    Parameters
+    ----------
+    ra_dec_center : np.ndarray, [..., 2], rad
+        Right ascension and declination of the reference direction.
+    ra_dec : np.ndarray, [..., 2], rad
+        Right ascension and declination; the leading dimensions broadcast with
+        those of ``ra_dec_center``.
+
+    Returns
+    -------
+    np.ndarray, [...], rad
+    """
+    ra_o, dec_o = np.moveaxis(np.asarray(ra_dec_center, dtype=np.float64), -1, 0)
+    ra, dec = np.moveaxis(np.asarray(ra_dec, dtype=np.float64), -1, 0)
+    half_ra = 0.5 * (ra - ra_o)
+    return 2.0 * np.arctan2(
+        np.sin(half_ra) * np.sin(0.5 * (dec_o + dec)),
+        np.cos(half_ra) * np.cos(0.5 * (dec_o - dec)),
     )

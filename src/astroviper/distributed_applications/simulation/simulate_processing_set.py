@@ -16,6 +16,12 @@ from astroviper.utils.task_records import gather_timing
 # The toolviper parameter-check schema lives next to this module.
 _PARAM_CONFIG_DIR = os.path.dirname(__file__)
 
+# Memory of the Jones matrices that the C++ visibility kernel holds at a time
+# (kBlockBytes in visibility_kernel.hpp).
+_KERNEL_BLOCK_BYTES = 16 << 20
+# Pairs of a time and two antennas whose uvw the driver holds at a time.
+_UVW_BLOCK_ROWS = 1 << 21
+
 DISTRIBUTED_APPLICATION_TIMING_PHASES = [
     (
         "DISTRIBUTED APPLICATION (driver)",
@@ -81,6 +87,7 @@ def simulate_processing_set(
     beam_params: dict | None = None,
     field_name: list | str | None = None,
     pointing_ra_dec: np.ndarray | list | None = None,
+    parallactic_angle_site: str | None = None,
     uvw_params: dict | None = None,
     noise_params: dict | None = None,
     gaussian_source_flux: np.ndarray | list | None = None,
@@ -123,6 +130,13 @@ def simulate_processing_set(
     its chunk and region-writes ``VISIBILITY``, ``UVW``, ``WEIGHT``, ``FLAG``),
     computes the graph and validates the result against the MSv4 schema.
 
+    The visibilities are corrected for the parallactic angle and the angle of the
+    receptors at the phase centre: a source there, seen by antennas that point at
+    it, has the visibility of its flux in receptors at position angle 0
+    (:mod:`~astroviper.processing_functions.simulation.calculate_visibilities`).
+    They are those of the middle of each integration and channel, without time
+    and bandwidth smearing.
+
     Parameters
     ----------
     ps_store : str
@@ -133,11 +147,15 @@ def simulate_processing_set(
     antenna_xds : xr.Dataset
         MSv4 antenna dataset describing the array, e.g. from
         :func:`astroviper.processing_functions.simulation.telescope_layout.read_telescope_layout`.  Its
-        ``overall_telescope_name`` selects the array reference position (uvw,
-        parallactic angles) via
-        :func:`astroviper.processing_functions.simulation.telescope_layout.observatory_position`.  With
+        ``overall_telescope_name`` selects the array reference position of the
+        uvw via
+        :func:`astroviper.processing_functions.simulation.telescope_layout.observatory_position`.  Its
+        ``polarization_type`` must hold the receptors of ``polarization``, and
+        ``ANTENNA_RECEPTOR_ANGLE`` sets their angle on the antennas.  With
         ``noise_params`` its ``ANTENNA_DISH_DIAMETER`` is required and sets the
-        collecting area.
+        collecting area.  Its ``mount`` sets how an antenna turns on the sky:
+        an aperture model needs ``"ALT-AZ"``, and ``pointing_ra_dec`` needs
+        ``"ALT-AZ"`` or ``"EQUATORIAL"``.
     time_params : dict
         ``time_start`` (``"YYYY-MM-DDTHH:MM:SS.SSS"`` UTC), ``time_delta`` (s,
         integration time) and ``n_samples``.
@@ -154,22 +172,30 @@ def simulate_processing_set(
         shapelet): ``{"kind", "flux", "ra_dec", <shape parameters>}`` as
         described in :mod:`~astroviper.processing_functions.simulation.sky_components`.
     sky_model_image : str, optional
-        A sky image added to the components: an XRADIO image (the path of a
-        FITS, CASA or Zarr image for the distributed application and the node
-        task, the opened dataset for the processing function) with ``SKY`` in Jy
-        per pixel, Stokes ``I`` (or the two Stokes planes of the parallel hands,
-        or ``I, Q, U, V``) and ``l, m`` about the phase centre. Every channel
-        takes the image channel nearest in frequency. It is seen through the
-        power beam of the one beam model of every antenna, which must point at
-        the phase centre (``pointing_ra_dec`` None). It is not part of the sky
-        image written with ``sky_image_params``.
+        A sky image added to the components and seen through the same beams: an
+        XRADIO image (the path of a FITS, CASA or Zarr image for the distributed
+        application and the node task, the opened dataset for the processing
+        function) with ``SKY``, the flux density of each pixel in Jy/pixel, in
+        one time plane and in Stokes planes; a Stokes plane that it does not have
+        is zero. Q and U refer to north at each pixel. ``l, m`` are SIN projected
+        about the reference direction of the image, in the frame that the image
+        names, or about the phase centre if the image has no reference direction.
+        Every channel takes the image channel in which it lies, and an image
+        of one channel holds for all. The image is not part of the sky image
+        written with ``sky_image_params``.
     sky_model_image_predict : dict, optional
         How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),
         the exact direct Fourier transform over the non-zero pixels, the w term
         included unless ``uvw_params["w_term"]`` is False; or
         ``{"predict": "gridded", "gridding_kernel_params": ...,
         "fft_padding": 1.2}``, FFT and degridding with an anti-aliasing kernel,
-        which has no w term and so needs ``uvw_params["w_term"]`` False.
+        which has no w term and so needs ``uvw_params["w_term"]`` False. It also
+        needs one symmetric beam model for all antennas, pointing at the centre of
+        the image, the phase centre; every Mueller element that is not zero; and an
+        image in the frame of the simulation with equal steps, ``l = m = 0`` at
+        pixel ``n // 2``, more pixels than the gridding kernel has cells, and cells
+        that are small enough for the longest baseline. ``fft_padding`` must be at
+        least 1.05.
     io_engine : {"chunk", "xradio"}, optional
         I/O engine of the node tasks. ``"chunk"`` reads and writes Zarr chunk
         blobs (and FITS data blocks) directly by byte offset
@@ -178,10 +204,11 @@ def simulate_processing_set(
         and CASA or FITS images are read through XRADIO by both. Default
         ``"chunk"``.
     point_source_flux : np.ndarray, [n_source, n_time | 1, n_frequency | 1, 4], Jy, optional
-        Flux of every point source in the four instrumental correlations
-        (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``); singleton time/frequency axes
-        broadcast.  Real, or complex with conjugate cross hands (``XY = U + iV``,
-        ``YX = U - iV``; ``RL = Q + iU``, ``LR = Q - iU``).
+        Flux density of every point source in the four instrumental correlations
+        (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``) of receptors at position angle 0;
+        singleton time/frequency axes broadcast.  Real, or complex with conjugate
+        cross hands (``XY = U + iV``, ``YX = U - iV``; ``RL = Q + iU``,
+        ``LR = Q - iU``).  Q and U refer to north at the source (IAU).
     point_source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], radians, optional
         Right ascension and declination of the point sources (per time or fixed).
     gaussian_source_flux : np.ndarray, [n_gaussian, n_time | 1, n_frequency | 1, 4], Jy, optional
@@ -243,31 +270,52 @@ def simulate_processing_set(
         (default 0)}``.  Point sources are added to the pixel they fall in;
         extended components are sampled at the pixel centres.  Stokes V
         (linear feeds) or U (circular feeds) needs complex cross-hand
-        fluxes and is zero otherwise.  XRADIO versions that give image Zarr
+        fluxes and is zero otherwise.  Q and U refer to north at each pixel;
+        those of an image made from the visibilities refer to north at the
+        phase centre, carried to the pixel along a great circle
+        (:func:`~astroviper.processing_functions.coordinates.coordinate_transforms.meridian_convergence`).
+        XRADIO versions that give image Zarr
         stores the ``.img.zarr`` extension give it to a path without it
         (``sky.zarr`` gives ``sky.img.zarr``); the store written is returned
         as ``"sky_image_store"``.  Default ``None`` (no image).
     phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
         Phase centre of the array per time (time-varying for mosaics) or fixed.
     beam_models : list
-        Antenna beam models: analytic dicts, aperture (Zernike) coefficient
-        datasets, beam polynomial datasets or Jones image datasets
-        (see ``astroviper.processing_functions.antenna_beams.beam_models``).
+        Antenna beam models
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`):
+        analytic dicts, beam polynomial datasets and aperture (Zernike) models,
+        which have a full Jones matrix.  The distributed application and the node
+        task also take an aperture model as its path: ``<name>.arm.zarr`` for the
+        default model of a store, or ``<name>.arm.zarr/<model>``.  A model may
+        describe only one type of antenna (its attribute ``antenna_type``): give
+        every antenna its own with ``beam_model_map``.  A model is evaluated at the
+        channel frequencies as they are; outside its frequencies
+        or elevations an aperture model is taken at the nearest end, and the
+        distributed application warns of it.  The beam of an extended component is
+        that at its centre.
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``beam_models`` for each antenna.
     beam_params : dict, optional
-        Beam evaluation parameters: ``mueller_selection`` (row-major indices of the
-        4x4 Mueller elements to apply, default ``[0, 5, 10, 15]``), ``pa_radius``
-        (rad; parallactic-angle spacing of the Zernike beam images, default 0.2),
-        ``image_size`` (Zernike beam image size, default ``[1000, 1000]``),
-        ``fov_scaling`` (beam image extent in units of the beam cut radius,
-        default 4) and ``zernike_freq_interp`` (default ``"nearest"``).
+        Beam evaluation parameters: ``mueller_selection``, the row-major indices of
+        the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16), and ``frequency_interpolation``, how an
+        aperture model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``.
     field_name : list of str [n_time | 1] or str, optional
         Field name per time (mosaics) or a single name; ``None`` names distinct
         phase centres ``field_0``, ``field_1``, ...  Written as the MSv4
         ``field_name`` coordinate and ``field_and_source_base_xds``.
     pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], radians, optional
-        Antenna pointing directions; ``None`` points every antenna at the phase centre.
+        Direction of the beam centre of every antenna (per time or fixed);
+        ``None`` points every antenna at the phase centre.
+    parallactic_angle_site : {"antenna", "array"}, optional
+        Place whose vertical is the azimuth axis of the antennas, for their
+        parallactic angles and elevations: ``"antenna"``, each antenna stands on
+        its own horizon, or ``"array"``, all mounts are parallel to the vertical at
+        the reference position of the array, so that all antennas have one
+        parallactic angle.  ``None`` (default) is ``"array"`` for the VLA and the
+        ATCA, which are built so, and ``"antenna"`` for all other telescopes.  The
+        axis of an equatorial mount is that of the Earth.
     uvw_params : dict, optional
         ``auto_correlations`` (bool, default False) and ``w_term`` (bool,
         default True; ``False`` zeroes the ``w`` coordinate before the
@@ -439,19 +487,24 @@ def simulate_processing_set(
     )
 
     import astroviper.node_tasks as node_tasks
-    from astroviper.processing_functions.antenna_beams.beam_models import (
-        dish_diameters_of_beam_models,
-    )
     from astroviper.processing_functions.antenna_beams.jones_beams import (
+        check_beam_model_map,
         resolve_beam_params,
+    )
+    from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+        azimuth_axis_positions,
     )
     from astroviper.processing_functions.imaging.config_check.common import (
         check_kernels,
+    )
+    from astroviper.processing_functions.simulation.calculate_noise import (
+        resolve_noise_params,
     )
     from astroviper.processing_functions.simulation.measurement_set_layout import (
         make_empty_visibility_xds,
         make_field_and_source_xds,
         make_frequency_coordinate,
+        make_pointing_xds,
         make_time_coordinate,
         number_of_baselines,
         resolve_fields,
@@ -463,6 +516,8 @@ def simulate_processing_set(
         sky_components_from_arrays,
     )
     from astroviper.processing_functions.simulation.telescope_layout import (
+        antenna_receptor_angles,
+        default_parallactic_angle_site,
         observatory_position,
     )
     from astroviper.utils.data_partitioning import (
@@ -522,7 +577,6 @@ def simulate_processing_set(
             gaussian_ring_source_shape, dtype=np.float64
         )
     phase_center_ra_dec = np.asarray(phase_center_ra_dec, dtype=np.float64)
-    beam_model_map = np.asarray(beam_model_map, dtype=np.int64)
     if pointing_ra_dec is not None:
         pointing_ra_dec = np.asarray(pointing_ra_dec, dtype=np.float64)
     uvw_params = {
@@ -530,6 +584,12 @@ def simulate_processing_set(
         "w_term": True,
         **(uvw_params or {}),
     }
+    unknown = sorted(set(uvw_params) - {"auto_correlations", "w_term"})
+    if unknown:
+        raise ValueError(f"uvw_params: unknown keys {unknown}.")
+    for name, value in uvw_params.items():
+        if not isinstance(value, (bool, np.bool_)):
+            raise TypeError(f"uvw_params[{name!r}] must be a bool, got {value!r}.")
     beam_params = resolve_beam_params(beam_params)
     if compressor is None:
         compressor = Blosc(cname="lz4", clevel=5)
@@ -540,11 +600,16 @@ def simulate_processing_set(
     n_frequency = len(frequency_coord["data"])
     n_antenna = antenna_xds.sizes["antenna_name"]
     n_baseline = number_of_baselines(n_antenna, uvw_params["auto_correlations"])
+    if n_baseline == 0:
+        raise ValueError(
+            "One antenna has no baseline: use uvw_params={'auto_correlations': True}."
+        )
     n_polarization = len(polarization)
     _check_input_shapes(
         point_source_flux, point_source_ra_dec, phase_center_ra_dec, pointing_ra_dec,
-        beam_model_map, len(beam_models), n_time, n_frequency, n_antenna,
+        n_time, n_frequency, n_antenna,
     )  # fmt: skip
+    beam_model_map = check_beam_model_map(beam_model_map, len(beam_models), n_antenna)
     sky_components = normalize_sky_components(
         sky_components, n_time, n_frequency, direction_frame
     )
@@ -562,7 +627,33 @@ def simulate_processing_set(
     )  # fmt: skip
 
     antenna_position = np.asarray(antenna_xds.ANTENNA_POSITION.values, dtype=np.float64)
+    if not np.isfinite(antenna_position).all():
+        raise ValueError("antenna_xds.ANTENNA_POSITION has values that are not finite.")
+    telescope_name = str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
+    site_position = observatory_position(telescope_name, antenna_position)
+    if parallactic_angle_site is None:
+        parallactic_angle_site = default_parallactic_angle_site(telescope_name)
+    mount = np.asarray(antenna_xds["mount"].values, dtype=str)
+    antenna_receptor_angle = antenna_receptor_angles(antenna_xds, polarization)
+    packed_beam_models = _check_beam_models(
+        beam_models,
+        beam_model_map,
+        beam_params,
+        frequency_coord["data"],
+        polarization,
+        antenna_xds.antenna_name.values.astype(str),
+    )
+    _check_mounts(mount, pointing_ra_dec, packed_beam_models, beam_model_map)
+    _check_elevations(
+        time_coord["data"],
+        azimuth_axis_positions(antenna_position, site_position, parallactic_angle_site),
+        phase_center_ra_dec[:, None] if pointing_ra_dec is None else pointing_ra_dec,
+        direction_frame,
+        packed_beam_models,
+        beam_model_map,
+    )
     antenna_dish_diameter = None
+    resolve_noise_params(noise_params)
     if noise_params is not None:
         if "ANTENNA_DISH_DIAMETER" not in antenna_xds:
             raise ValueError(
@@ -571,8 +662,6 @@ def simulate_processing_set(
         antenna_dish_diameter = np.asarray(
             antenna_xds.ANTENNA_DISH_DIAMETER.values, dtype=np.float64
         )
-    telescope_name = str(antenna_xds.attrs.get("overall_telescope_name", "unknown"))
-    site_position = observatory_position(telescope_name, antenna_position)
 
     all_components = []
     if point_source_flux is not None:
@@ -594,13 +683,24 @@ def simulate_processing_set(
             "no sources: give sky_components, sky_model_image and/or "
             "point_source_flux / point_source_ra_dec."
         )
-    _check_sky_model_image(
-        sky_model_image,
-        sky_model_image_predict,
-        uvw_params,
-        beam_model_map,
-        pointing_ra_dec,
-    )
+    sky_image_memory = 0
+    if sky_model_image is not None:
+        sky_image_memory = _check_sky_model_image(
+            sky_model_image,
+            antenna_position,
+            site_position,
+            np.asarray(time_coord["data"]),
+            sky_model_image_predict,
+            frequency_coord["data"],
+            polarization,
+            phase_center_ra_dec,
+            pointing_ra_dec,
+            packed_beam_models,
+            beam_model_map,
+            beam_params["mueller_selection"],
+            direction_frame,
+            uvw_params,
+        )
     check_kernels(kernels)
     normalized_components = normalize_sky_components(
         all_components, n_time, n_frequency, direction_frame
@@ -617,6 +717,8 @@ def simulate_processing_set(
     sky_image = _resolve_sky_image_params(
         sky_image_params, phase_center_ra_dec, polarization, n_time
     )
+    if sky_image and sky_model_image:
+        _check_image_store(sky_image["image_store"], sky_model_image)
 
     field_name_per_time, unique_field_names, unique_phase_centers = resolve_fields(
         phase_center_ra_dec, field_name, n_time
@@ -633,9 +735,18 @@ def simulate_processing_set(
         auto_correlations=uvw_params["auto_correlations"],
         description=(
             "Simulated visibilities of " + described + " with "
-            "astroviper.distributed_applications.simulation.simulate_processing_set."
+            "astroviper.distributed_applications.simulation.simulate_processing_set, "
+            "corrected for the position angle of the receptors at the phase centre."
         ),
     )
+    pointing_xds = None
+    if pointing_ra_dec is not None:
+        pointing_xds = make_pointing_xds(
+            pointing_ra_dec,
+            time_coord,
+            antenna_xds.antenna_name.values,
+            direction_frame,
+        )
     if ms_name is None:
         ms_name = f"{telescope_name}_{frequency_coord['attrs']['spectral_window_name']}".replace(
             " ", "_"
@@ -648,23 +759,24 @@ def simulate_processing_set(
         if thread_info is None:
             thread_info = get_thread_info()
         # memory of a (1 time, 1 channel) chunk: vis + weight + flag + uvw plus the
-        # NumPy kernel temporaries (Mueller-scaled flux, fringes) and beam images
+        # NumPy kernel temporaries (Mueller-scaled flux, fringes), the matrices of
+        # the antennas for one source and the coefficients of the aperture models
         bytes_singleton = n_baseline * n_polarization * (16 + 8 + 1) + n_baseline * 24
         bytes_singleton += (
             6 * n_baseline * 16 * 4
         )  # kernel temporaries [n_baseline, 4] complex
-        beam_bytes = 0.0
-        for bm in beam_models:
-            if isinstance(bm, xr.Dataset) and (
-                "ZPC" in bm.data_vars or "JONES" in bm.data_vars
-            ):
-                beam_bytes += float(np.prod(beam_params["image_size"])) * 16 * 4
+        bytes_singleton += n_antenna * (4 + 2 * n_polarization) * 16
+        bytes_singleton += sum(
+            model["coefficients"].nbytes / 2  # packed at two channels
+            for model in packed_beam_models
+            if model["kind"] == "aperture"
+        )
         memory_singleton_chunk = bytes_singleton * 1.5 / 1024**3
         suggested = calculate_data_chunking(
             memory_singleton_chunk,
             {"time": n_time, "frequency": n_frequency},
             thread_info,
-            constant_memory=beam_bytes / 1024**3,
+            constant_memory=(_KERNEL_BLOCK_BYTES + sky_image_memory) / 1024**3,
             tasks_per_thread=2,
         )
         if n_time_chunks is None:
@@ -692,7 +804,12 @@ def simulate_processing_set(
     if sky_image is not None:
         start = _time.time()
         sky_image_store = _write_sky_image(
-            sky_image, normalized_components, time_coord, frequency_coord, overwrite
+            sky_image,
+            normalized_components,
+            time_coord,
+            frequency_coord,
+            direction_frame,
+            overwrite,
         )
         timing_distributed_application["T_write_sky_image"] = _time.time() - start
 
@@ -708,6 +825,7 @@ def simulate_processing_set(
         compressor=compressor,
         double_precision=True,
         overwrite=overwrite,
+        pointing_xds=pointing_xds,
     )
     timing_distributed_application["T_create_empty_measurement_set"] = (
         _time.time() - start
@@ -748,6 +866,10 @@ def simulate_processing_set(
         "beam_model_map": beam_model_map,
         "beam_params": beam_params,
         "pointing_ra_dec": pointing_ra_dec,
+        "antenna_receptor_angle": antenna_receptor_angle,
+        "azimuth_axis_position": azimuth_axis_positions(
+            antenna_position, site_position, parallactic_angle_site, mount
+        ),
         "uvw_params": uvw_params,
         "noise_params": noise_params,
         "channel_width": channel_width,
@@ -766,8 +888,6 @@ def simulate_processing_set(
         # selection is traced (see report_kernels; results unchanged).
         kernels = report_kernels(kernels, ps_store)
         input_params["kernels"] = kernels
-    # dish diameters are resolved here once so the node tasks never fail late
-    dish_diameters_of_beam_models(beam_models)
 
     start = _time.time()
     viper_graph = map(
@@ -973,41 +1093,222 @@ def _check_extended_source_shapes(
             raise ValueError("disk_source_shape diameters must be non-negative.")
 
 
+def _check_beam_models(
+    beam_models, beam_model_map, beam_params, frequency, polarization, antenna_name
+):
+    """Refuse beam models that the node tasks cannot use, before anything is written.
+
+    Reports the antennas of each aperture model, which may describe only some of a
+    telescope, and warns of channels outside its frequencies. Returns the packed
+    models at the first and the last channel.
+    """
+    import toolviper.utils.logger as logger
+
+    from astroviper.processing_functions.antenna_beams.jones_beams import (
+        check_receptors,
+        pack_beam_models,
+    )
+    from astroviper.utils.io.antenna_response_model import (
+        load_antenna_response_model,
+    )
+    from astroviper.utils.polarization_labels import polarization_basis
+
+    ends = np.asarray(frequency)[[0, -1]]
+    beam_models = [
+        load_antenna_response_model(model) if isinstance(model, str) else model
+        for model in beam_models
+    ]
+    packed_models = pack_beam_models(
+        beam_models, ends, beam_params["frequency_interpolation"]
+    )
+    for i_model in np.unique(beam_model_map):
+        packed_model = packed_models[i_model]
+        check_receptors(packed_model, polarization_basis(polarization))
+        if packed_model["kind"] != "aperture":
+            continue
+        attrs = beam_models[i_model].attrs
+        described = " ".join(
+            str(attrs[key])
+            for key in ("telescope_name", "antenna_type")
+            if key in attrs
+        )
+        logger.info(
+            f"simulate_processing_set: beam model {i_model} describes the antennas "
+            f"{described or '(not said)'}; it is used for "
+            f"{', '.join(antenna_name[beam_model_map == i_model])}."
+        )
+        first, last = packed_model["frequency_range"]
+        if ends.min() < first or ends.max() > last:
+            logger.warning(
+                f"Beam model {i_model} is for {first / 1e9:.6g} to {last / 1e9:.6g} GHz "
+                f"and the channels span {ends.min() / 1e9:.6g} to {ends.max() / 1e9:.6g} "
+                "GHz: outside it is taken at the nearest end, with the wavelength of the "
+                "channel."
+            )
+    return packed_models
+
+
+def _check_mounts(mount, pointing_ra_dec, packed_beam_models, beam_model_map):
+    """Refuse antennas whose orientation on the sky is needed but not known.
+
+    An aperture model is given in the axes of an altitude azimuth mount. The
+    receptors have the orientation for which the data are corrected at the phase
+    centre; how it differs where an antenna points depends on the mount.
+    """
+    is_aperture = np.array(
+        [model["kind"] == "aperture" for model in packed_beam_models]
+    )
+    of_aperture_models = mount[is_aperture[beam_model_map]]
+    of_own_pointing = mount if pointing_ra_dec is not None else mount[:0]
+    for what, mounts, known in [
+        ("An aperture model", of_aperture_models, ["ALT-AZ"]),
+        ("pointing_ra_dec", of_own_pointing, ["ALT-AZ", "EQUATORIAL"]),
+    ]:
+        unknown = sorted(set(mounts.tolist()) - set(known))
+        if unknown:
+            raise ValueError(
+                f"{what} needs antennas with the mount {' or '.join(known)} "
+                f"(antenna_xds.mount), got {unknown}."
+            )
+
+
+def _check_elevations(
+    time,
+    azimuth_axis_position,
+    pointing,
+    direction_frame,
+    packed_beam_models,
+    beam_model_map,
+):
+    """Warn of antennas below the horizon and outside the elevations of their beam model."""
+    import toolviper.utils.logger as logger
+
+    from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+        calculate_elevations,
+        calculate_zenith_directions,
+    )
+
+    n_time = len(time)
+    pointing = np.broadcast_to(pointing, (n_time, *pointing.shape[1:]))
+    elevation = np.concatenate(
+        [
+            calculate_elevations(
+                calculate_zenith_directions(
+                    time[block], azimuth_axis_position, direction_frame
+                ),
+                pointing[block],
+            )
+            for block in (slice(i, i + 1000) for i in range(0, n_time, 1000))
+        ]
+    )
+    elevation = np.degrees(elevation)
+    if elevation.min() < 0:
+        logger.warning(
+            f"{np.mean(elevation < 0):.1%} of the pointings (each antenna at each time) "
+            f"are below the horizon, the lowest at the elevation {elevation.min():.1f} deg."
+        )
+    for i_model in np.unique(beam_model_map):
+        grid = np.degrees(packed_beam_models[i_model].get("elevation", [0.0]))
+        of_model = elevation[:, beam_model_map == i_model]
+        if grid.size > 1 and (of_model.min() < grid[0] or of_model.max() > grid[-1]):
+            logger.warning(
+                f"Beam model {i_model} is for elevations of {grid[0]:.1f} to "
+                f"{grid[-1]:.1f} deg and its antennas have {of_model.min():.1f} to "
+                f"{of_model.max():.1f} deg: outside it is taken at the nearest end."
+            )
+
+
+def _check_image_store(image_store, sky_model_image):
+    """Refuse an image store that would replace the sky model image."""
+    path = os.path.expanduser(image_store).rstrip("/")
+    names = [path]
+    if not path.lower().endswith(".img.zarr"):
+        # XRADIO versions that give a store this extension put it in place of .zarr.
+        stem = path[: -len(".zarr")] if path.lower().endswith(".zarr") else path
+        names.append(stem + ".img.zarr")
+    for name in names:
+        if os.path.exists(name) and os.path.samefile(
+            name, os.path.expanduser(sky_model_image)
+        ):
+            raise ValueError(
+                "sky_image_params['image_store'] would replace the sky_model_image "
+                f"{sky_model_image}."
+            )
+
+
 def _check_sky_model_image(
     sky_model_image,
+    antenna_position,
+    site_position,
+    time,
     sky_model_image_predict,
-    uvw_params,
-    beam_model_map,
+    frequency,
+    polarization,
+    phase_center_ra_dec,
     pointing_ra_dec,
+    packed_beam_models,
+    beam_model_map,
+    mueller_selection,
+    direction_frame,
+    uvw_params,
 ):
-    """Refuse a sky model image the node tasks cannot simulate, before anything is written."""
-    if sky_model_image is None:
-        return
+    """Refuse a sky model image the node tasks cannot simulate, before anything is written.
+
+    Reports why the imager's prediction functions cannot be used, which are
+    faster than a point source for each pixel. Returns the memory in bytes that
+    every node task needs for the image and its prediction.
+    """
+    import toolviper.utils.logger as logger
     from xradio.image import open_image
 
+    from astroviper.processing_functions.simulation.calculate_uvw import calculate_uvw
     from astroviper.processing_functions.simulation.sky_image_visibilities import (
-        SKY_IMAGE_PREDICTIONS,
+        check_sky_pixels,
+        check_uv_grid,
+        resolve_sky_image_prediction,
     )
 
     image = open_image(sky_model_image)
-    if "SKY" not in image:
-        raise ValueError(f"sky_model_image {sky_model_image} has no SKY data variable.")
-    predict = {"predict": "dft", **(sky_model_image_predict or {})}
-    if predict["predict"] not in SKY_IMAGE_PREDICTIONS:
-        raise ValueError(
-            f"sky_model_image_predict['predict'] must be one of {SKY_IMAGE_PREDICTIONS}; "
-            f"got {predict['predict']!r}."
+    prediction = resolve_sky_image_prediction(
+        image,
+        sky_model_image_predict,
+        frequency,
+        polarization,
+        phase_center_ra_dec,
+        pointing_ra_dec,
+        packed_beam_models,
+        beam_model_map,
+        mueller_selection,
+        direction_frame,
+        uvw_params["w_term"],
+    )
+    check_sky_pixels(image)
+    if prediction["function"] == "gridded":
+        phase_center = np.broadcast_to(phase_center_ra_dec, (len(time), 2))
+        step = max(1, _UVW_BLOCK_ROWS // len(antenna_position) ** 2)
+        for start in range(0, len(time), step):
+            block = slice(start, start + step)
+            uvw, _, _ = calculate_uvw(
+                antenna_position,
+                site_position,
+                time[block],
+                phase_center[block],
+                auto_correlations=uvw_params["auto_correlations"],
+                direction_frame=direction_frame,
+            )
+            check_uv_grid(
+                image,
+                uvw,
+                frequency,
+                prediction["gridding_kernel_params"],
+                prediction["fft_padding"],
+            )
+    if prediction["reasons"]:
+        logger.info(
+            "simulate_processing_set: every non-zero pixel of the sky image is a point "
+            f"source, because {' and '.join(prediction['reasons'])}."
         )
-    if predict["predict"] == "gridded" and uvw_params["w_term"]:
-        raise ValueError(
-            'sky_model_image_predict "gridded" has no w term: simulate with '
-            'uvw_params={"w_term": False} or use "dft".'
-        )
-    if np.unique(np.asarray(beam_model_map)).size != 1 or pointing_ra_dec is not None:
-        raise NotImplementedError(
-            "a sky model image is simulated through one beam model shared by every "
-            "antenna, pointing at the phase centre."
-        )
+    return image.nbytes + prediction["memory"]
 
 
 def _check_input_shapes(
@@ -1015,8 +1316,6 @@ def _check_input_shapes(
     source_ra_dec,
     phase_center,
     pointing,
-    beam_model_map,
-    n_beam_models,
     n_time,
     n_frequency,
     n_antenna,
@@ -1057,12 +1356,17 @@ def _check_input_shapes(
         or pointing.shape[1] not in (1, n_antenna)
     ):
         raise ValueError("pointing_ra_dec must have shape [n_time|1, n_antenna|1, 2].")
-    if beam_model_map.shape != (n_antenna,):
-        raise ValueError(
-            f"beam_model_map must have shape [n_antenna={n_antenna}]; got {beam_model_map.shape}."
-        )
-    if beam_model_map.min() < 0 or beam_model_map.max() >= n_beam_models:
-        raise ValueError("beam_model_map indices must index into beam_models.")
+    for name, direction in [
+        ("phase_center_ra_dec", phase_center),
+        ("pointing_ra_dec", pointing),
+        ("point_source_ra_dec", source_ra_dec),
+    ]:
+        if direction is None:
+            continue
+        if not np.isfinite(direction).all():
+            raise ValueError(f"{name} has values that are not finite.")
+        if np.any(np.abs(direction[..., 1]) > np.pi / 2):
+            raise ValueError(f"{name} has declinations beyond +-pi/2 rad.")
 
 
 _STOKES_LABELS = ("I", "Q", "U", "V")
@@ -1138,7 +1442,9 @@ def _resolve_sky_image_params(
     }
 
 
-def _write_sky_image(sky_image, components, time_coord, frequency_coord, overwrite):
+def _write_sky_image(
+    sky_image, components, time_coord, frequency_coord, direction_frame, overwrite
+):
     """Rasterise ``components`` on the imager's grid, write the XRADIO image
     (``SKY``, Jy/pixel) and return the path of the Zarr store written."""
     import xarray as xr
@@ -1161,6 +1467,7 @@ def _write_sky_image(sky_image, components, time_coord, frequency_coord, overwri
         time_coords=[
             unix_seconds / 86400.0 + 40587.0
         ],  # unix seconds (UTC) -> MJD days
+        direction_reference=direction_frame,
         do_sky_coords=False,
     )
     l_axis, m_axis = img_xds.l.values, img_xds.m.values

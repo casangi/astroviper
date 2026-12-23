@@ -184,6 +184,7 @@ CHAIN = {
         "residual_update_continuum_single_field",
     ): KEYWORD,
     (f"{SIM}/sky_image_visibilities.py", "sky_image_visibilities"): KEYWORD,
+    (f"{SIM}/sky_image_visibilities.py", "_predict"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "_sky_image_visibilities"): KEYWORD,
     (f"{SIM}/simulate_processing_set.py", "simulate_processing_set"): KEYWORD,
     # the deconvolvers (hogbom, asp): the interfaces and their implementations

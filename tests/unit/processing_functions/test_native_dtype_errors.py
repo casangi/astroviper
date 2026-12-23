@@ -71,8 +71,11 @@ def _case(kind):
         from astroviper.processing_functions.simulation.visibility_kernel_cpp import (
             calculate_visibilities,
         )
+        from tests.unit.processing_functions.simulation.test_calculate_visibilities import (
+            _kernel_arguments,
+        )
 
-        return calculate_visibilities, serialized_case("simulation")
+        return calculate_visibilities, _kernel_arguments()
     if kind == "psf_fit":
         from astroviper.processing_functions.image_analysis.psf_gaussian_fit_cpp._psf_gaussian_fit_ext import (
             fit_psf_beam,
@@ -165,14 +168,16 @@ _ARGUMENTS = {
         "antenna1",
         "antenna2",
         "frequency",
-        "polarization_index",
+        "correlation_index",
         "point_source_flux",
-        "k_vector",
-        "inverse_n",
+        "direction_offset",
         "point_source_ra_dec",
         "pointing_ra_dec",
         "beam_model_map",
         "parallactic_angle",
+        "elevation",
+        "receptor_position_angle",
+        "corrected_angle",
         "mueller_selection",
     ),
     "psf_fit": ("beams",),
@@ -243,12 +248,13 @@ def test_native_dtype_errors_use_python_names_and_explicit_byte_order(
 @pytest.mark.parametrize(
     "beam_kind,key",
     [
-        ("polynomial", "frequency"),
         ("polynomial", "coefficients"),
-        ("jones_image", "jones"),
-        ("jones_image", "parallactic_angle"),
-        ("jones_image", "frequency"),
-        ("jones_image", "polarization_index"),
+        ("aperture", "coefficients"),
+        ("aperture", "radius"),
+        ("aperture", "axis_ratio"),
+        ("aperture", "elevation"),
+        ("aperture", "radial_order"),
+        ("aperture", "azimuthal_frequency"),
     ],
 )
 @pytest.mark.parametrize("failure", ["dtype", "byte_order"])
@@ -256,17 +262,8 @@ def test_beam_dtype_errors_identify_the_python_dictionary_entry(
     beam_kind, key, failure, unaligned_array
 ):
     kernel, kwargs = _case("simulation")
-    model = dict(kind=beam_kind, max_rad_1GHz=1.0, frequency=np.array([1.0e9]))
-    if beam_kind == "polynomial":
-        model.update(coefficients=np.array([[1.0, 0.0]]), n_sample=0)
-    else:
-        model.update(
-            jones=np.ones((1, 1, 4, 4, 4), dtype=np.complex128),
-            parallactic_angle=np.zeros(1),
-            polarization_index=np.arange(4, dtype=np.int64),
-            cell_size_l=1.0e-3,
-            cell_size_m=1.0e-3,
-        )
+    kwargs["beam_model_map"] = np.zeros(3, dtype=np.int64)
+    (model,) = (m for m in kwargs["beam_models"] if m["kind"] == beam_kind)
     value = model[key]
     dtype = np.dtype(np.int16) if failure == "dtype" else value.dtype.newbyteorder("S")
     bad = (

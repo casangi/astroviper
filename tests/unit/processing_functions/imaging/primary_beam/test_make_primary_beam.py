@@ -404,7 +404,6 @@ def test_primary_beam_is_the_simulator_beam(name, frequency_coords, casa):
     """The primary beam of a beam model is |J_pp|**2 of the simulator's
     sample_jones for that model, inside and beyond CASA's max_rad_1GHz."""
     from astroviper.processing_functions.antenna_beams.jones_beams import (
-        evaluate_beam_models,
         pack_beam_models,
         sample_jones,
     )
@@ -424,14 +423,11 @@ def test_primary_beam_is_the_simulator_beam(name, frequency_coords, casa):
     l_grid, m_grid = np.meshgrid(img_xds.l.values, img_xds.m.values, indexing="ij")
     outside = np.hypot(l_grid, m_grid) >= max_rad / (frequency[:, None, None] / 1e9)
     assert outside.any(axis=(1, 2)).all() and not outside.all(axis=(1, 2)).any()
-    evaluated, parallactic_angle = evaluate_beam_models(
-        [model], np.array([0.0]), frequency, np.zeros((1, 2)), np.zeros(3)
-    )
     jones = sample_jones(
-        pack_beam_models(evaluated)[0],
+        pack_beam_models([model], frequency)[0],
         np.stack([l_grid.ravel(), m_grid.ravel()], axis=-1),
         frequency,
-        parallactic_angle[0],
+        0.0,
     )
     simulated = (np.abs(jones[:, :, 0]) ** 2).T.reshape(outside.shape)
     # 1e-9: the imager's "airy" beam is a radial table (AIRY_TABLE_STEP)
@@ -464,19 +460,12 @@ def test_primary_beam_params_beam_model_is_normalized():
 
 
 def _zernike_model():
-    from astroviper.processing_functions.antenna_beams.beam_models import (
-        read_aperture_polynomial_coefficients,
+    from tests.unit.processing_functions.simulation.synthetic_beam_models import (
+        aperture_model,
+        as_dataset,
     )
 
-    return read_aperture_polynomial_coefficients("EVLA_avg_zcoeffs_SBand_lookup")
-
-
-def _jones_image_model():
-    from astroviper.processing_functions.antenna_beams.jones_beams import (
-        make_airy_jones_beam,
-    )
-
-    return make_airy_jones_beam(airy_disk_model("alma"), [1e11], {"image_size": [8, 8]})
+    return as_dataset(aperture_model(0), ["XX", "XY", "YX", "YY"])
 
 
 @pytest.mark.parametrize(
@@ -494,11 +483,6 @@ def _jones_image_model():
         ),
         (
             lambda: {"beam_model": _zernike_model()},
-            ValueError,
-            "analytic mapping or beam-polynomial dataset",
-        ),
-        (
-            lambda: {"beam_model": _jones_image_model()},
             ValueError,
             "analytic mapping or beam-polynomial dataset",
         ),

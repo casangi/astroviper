@@ -19,6 +19,7 @@ add_subdirectory(${_av_imaging}/gridders/direct_fourier_transform/direct_fourier
 add_subdirectory(${_av_imaging}/imaging_setup/imaging_weighting/grid_imaging_weights_cpp)
 set(_av_image_analysis src/astroviper/processing_functions/image_analysis)
 add_subdirectory(${_av_image_analysis}/psf_gaussian_fit_cpp)
+add_subdirectory(src/astroviper/processing_functions/antenna_beams/beam_model_cpp)
 set(_av_simulation src/astroviper/processing_functions/simulation)
 add_subdirectory(${_av_simulation}/visibility_kernel_cpp)
 # Fast kernels beside the reference ones, selected by the kernels parameter at run time.

@@ -339,10 +339,11 @@ class TestKernelInterface:
         uvw = np.array([[[300.0, 100.0, 30.0], [-600.0, 400.0, -20.0]]])
         kwargs = dict(
             antenna1=np.array([0, 0]), antenna2=np.array([1, 2]), frequency=np.array([1.0e9, 2.0e9]),
-            polarization_index=np.array([0, 3]), phase_center_ra_dec=PC, pointing_ra_dec=None,
+            polarization=["RR", "LL"], phase_center_ra_dec=PC, pointing_ra_dec=None,
             beam_model_map=np.zeros(3, dtype=int),
             packed_beam_models=[{"kind": "analytic", "func": "none", "dish_diameter": 25.0, "blockage_diameter": 0.0, "max_rad_1GHz": 1.0}],
-            parallactic_angle=np.zeros(1), mueller_selection=np.array([0, 5, 10, 15]), implementation="numpy",
+            zenith_direction=np.broadcast_to([0.0, 0.0, 1.0], (1, 3, 3)),
+            mueller_selection=np.array([0, 5, 10, 15]), implementation="numpy",
         )  # fmt: skip
         component = {
             "kind": "exponential_disk",

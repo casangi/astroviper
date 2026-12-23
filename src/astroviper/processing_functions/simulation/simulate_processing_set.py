@@ -3,14 +3,27 @@
 from __future__ import annotations
 
 import time as _time
+from functools import partial
 
 import numpy as np
 import xarray as xr
+from scipy.constants import speed_of_light as SPEED_OF_LIGHT
 
 from astroviper.processing_functions.antenna_beams.jones_beams import (
-    evaluate_beam_models,
+    check_beam_model_map,
     pack_beam_models,
     resolve_beam_params,
+)
+from astroviper.processing_functions.antenna_beams.symmetric_beams import (
+    pack_symmetric_beam_model,
+    symmetric_beam_response,
+)
+from astroviper.processing_functions.coordinates.calculate_parallactic_angles import (
+    calculate_parallactic_angles,
+    calculate_zenith_directions,
+)
+from astroviper.processing_functions.coordinates.coordinate_transforms import (
+    direction_offset,
 )
 from astroviper.processing_functions.simulation.calculate_noise import (
     calculate_noise,
@@ -20,76 +33,98 @@ from astroviper.processing_functions.simulation.calculate_uvw import calculate_u
 from astroviper.processing_functions.simulation.calculate_visibilities import (
     calculate_visibilities,
 )
-from astroviper.utils.param_docs import shares_param_docs
-from astroviper.utils.polarization_labels import (
-    normalize_polarization,
-    polarization_index,
+from astroviper.processing_functions.simulation.sky_image_visibilities import (
+    resolve_sky_image_prediction,
+    sky_image_point_sources,
+    sky_image_visibilities,
 )
+from astroviper.utils.param_docs import shares_param_docs
+from astroviper.utils.polarization_labels import normalize_polarization
 
 
 def _sky_image_visibilities(
     sky_image,
-    sky_image_predict,
+    prediction,
+    point_source_visibilities,
     uvw,
     frequency,
     polarization,
-    packed_models,
-    beam_model_map,
-    pointing_ra_dec,
-    w_term,
+    beam_model,
+    phase_center_ra_dec,
+    direction_frame,
     processing_function_threads,
     fft_backend,
     *,
     kernels: str | dict | None = None,
 ):
-    """Visibilities of ``sky_image`` through the one beam of every antenna.
+    """Visibilities of a sky image through the beams of the antennas.
 
     Parameters
     ----------
+    prediction : dict
+        From :func:`~astroviper.processing_functions.simulation.sky_image_visibilities.resolve_sky_image_prediction`.
+    point_source_visibilities : callable
+        :func:`~astroviper.processing_functions.simulation.calculate_visibilities.calculate_visibilities`
+        for the ``point_source_flux`` and ``point_source_ra_dec`` given to it.
+    beam_model : dict or xarray.Dataset
+        The symmetric beam model of all antennas, for the functions that need one.
+    phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
+        Those that ``point_source_visibilities`` has.
     kernels : str, dict or None, optional
         Implementations of the compute kernels, as the distributed applications
         take them (see :mod:`astroviper._kernels`); ``None`` calls the reference.
     """
-    from astroviper.processing_functions.antenna_beams.symmetric_beams import (
-        symmetric_beam_response,
-    )
-    from astroviper.processing_functions.simulation.sky_image_visibilities import (
-        sky_image_visibilities,
-    )
+    phase_center = np.asarray(phase_center_ra_dec, dtype=np.float64).reshape(-1, 2)
+    if prediction["function"] == "point_sources":
+        visibility = np.zeros(
+            (*uvw.shape[:2], frequency.size, len(polarization)), dtype=np.complex128
+        )
+        for flux, ra_dec in sky_image_point_sources(
+            sky_image,
+            prediction["reference_direction"],
+            prediction["frame"],
+            direction_frame,
+            frequency,
+            polarization,
+            len(phase_center),
+        ):
+            visibility += point_source_visibilities(
+                point_source_flux=flux, point_source_ra_dec=ra_dec
+            )
+        return visibility
+    l, m = np.meshgrid(sky_image.l.values, sky_image.m.values, indexing="ij")  # noqa: E741
 
-    predict = {"predict": "dft", **(sky_image_predict or {})}
-    if predict["predict"] == "gridded" and w_term:
-        raise ValueError(
-            'sky_model_image_predict "gridded" has no w term: simulate with '
-            'uvw_params={"w_term": False} or use "dft".'
+    def power_beam(channels):
+        return symmetric_beam_response(
+            pack_symmetric_beam_model(beam_model, channels),
+            l[None],
+            m[None],
+            channels[:, None, None],
+            ipower=2,
         )
-    models = np.unique(beam_model_map)
-    if models.size != 1 or pointing_ra_dec is not None:
-        raise NotImplementedError(
-            "a sky image is simulated through one beam model shared by every "
-            "antenna, pointing at the phase centre."
-        )
-    l, m = np.meshgrid(sky_image.l.values, sky_image.m.values, indexing="ij")
-    primary_beam = symmetric_beam_response(
-        packed_models[int(models[0])],
-        l[None],
-        m[None],
-        frequency[:, None, None],
-        ipower=2,
-    )
-    return sky_image_visibilities(
+
+    visibility = sky_image_visibilities(
         sky_image,
         uvw,
         frequency,
         polarization,
-        primary_beam=primary_beam,
-        predict=predict["predict"],
-        gridding_kernel_params=predict.get("gridding_kernel_params"),
-        fft_padding=predict.get("fft_padding", 1.2),
+        prediction["reference_direction"],
+        primary_beam=power_beam,
+        predict=prediction["function"],
+        gridding_kernel_params=prediction["gridding_kernel_params"],
+        fft_padding=prediction["fft_padding"],
+        channels_at_once=prediction["channels_at_once"],
         processing_function_threads=processing_function_threads,
         fft_backend=fft_backend,
         kernels=kernels,
     )
+    # The phase of the small offset of the image from the phase centre.
+    offset = direction_offset(phase_center, prediction["reference_direction"])
+    if np.any(offset):
+        turns = np.sum(uvw * offset[:, None], axis=-1, keepdims=True)
+        turns = turns * frequency / SPEED_OF_LIGHT
+        visibility *= np.exp(2j * np.pi * turns)[..., None]
+    return visibility
 
 
 @shares_param_docs
@@ -106,6 +141,8 @@ def simulate_processing_set(
     beam_model_map: np.ndarray,
     beam_params: dict | None = None,
     pointing_ra_dec: np.ndarray | None = None,
+    antenna_receptor_angle: np.ndarray | None = None,
+    azimuth_axis_position: np.ndarray | None = None,
     uvw_params: dict | None = None,
     noise_params: dict | None = None,
     channel_width: float | None = None,
@@ -137,10 +174,15 @@ def simulate_processing_set(
     """Simulate the visibilities of a sky of analytic components for a block of times and channels.
 
     This is the science function behind the ``simulate_processing_set`` node task and
-    distributed application: it computes the baseline ``uvw`` coordinates,
-    evaluates the antenna beam models (parallactic angles, Zernike → Jones
-    images), runs the direct-Fourier-transform visibility kernel and optionally
-    adds thermal noise.  It does no I/O.
+    distributed application: it computes the baseline ``uvw`` coordinates, prepares
+    the antenna beam models and the direction to the zenith of every antenna, runs
+    the direct Fourier transform visibility kernel and optionally adds thermal
+    noise.  It does no I/O.
+
+    The visibilities are corrected for the parallactic angle and the angle of the
+    receptors at the phase centre: a source there, seen by antennas that point at
+    it, has the visibility of its flux in receptors at position angle 0. See
+    :mod:`~astroviper.processing_functions.simulation.calculate_visibilities`.
 
     Parameters
     ----------
@@ -154,12 +196,13 @@ def simulate_processing_set(
     antenna_position : np.ndarray, [n_antenna, 3], metres
         ITRF geocentric antenna positions (``antenna_xds.ANTENNA_POSITION``).
     site_position : np.ndarray, [3], metres
-        ITRF geocentric array reference position used for uvw and parallactic angles.
+        ITRF geocentric array reference position used for uvw.
     point_source_flux : np.ndarray, [n_source, n_time | 1, n_frequency | 1, 4], Jy, or None
-        Flux of every point source in the four instrumental correlations
-        (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``); singleton time/frequency axes
-        broadcast.  Real, or complex with conjugate cross hands (``XY = U + iV``,
-        ``YX = U - iV``; ``RL = Q + iU``, ``LR = Q - iU``).
+        Flux density of every point source in the four instrumental correlations
+        (``RR, RL, LR, LL`` or ``XX, XY, YX, YY``) of receptors at position angle 0;
+        singleton time/frequency axes broadcast.  Real, or complex with conjugate
+        cross hands (``XY = U + iV``, ``YX = U - iV``; ``RL = Q + iU``,
+        ``LR = Q - iU``).  Q and U refer to north at the source (IAU).
     point_source_ra_dec : np.ndarray, [n_time | 1, n_source, 2], radians, or None
         Right ascension and declination of the point sources (per time or fixed).
     gaussian_source_flux : np.ndarray, [n_gaussian, n_time | 1, n_frequency | 1, 4], Jy, optional
@@ -210,20 +253,40 @@ def simulate_processing_set(
     phase_center_ra_dec : np.ndarray, [n_time | 1, 2], radians
         Phase centre of the array per time (time-varying for mosaics) or fixed.
     beam_models : list
-        Antenna beam models: analytic dicts, aperture (Zernike) coefficient
-        datasets, beam polynomial datasets or Jones image datasets
-        (see ``astroviper.processing_functions.antenna_beams.beam_models``).
+        Antenna beam models
+        (:mod:`~astroviper.processing_functions.antenna_beams.beam_models`):
+        analytic dicts, beam polynomial datasets and aperture (Zernike) models,
+        which have a full Jones matrix.  The distributed application and the node
+        task also take an aperture model as its path: ``<name>.arm.zarr`` for the
+        default model of a store, or ``<name>.arm.zarr/<model>``.  A model may
+        describe only one type of antenna (its attribute ``antenna_type``): give
+        every antenna its own with ``beam_model_map``.  A model is evaluated at the
+        channel frequencies as they are; outside its frequencies
+        or elevations an aperture model is taken at the nearest end, and the
+        distributed application warns of it.  The beam of an extended component is
+        that at its centre.
     beam_model_map : np.ndarray, [n_antenna] int
         Index into ``beam_models`` for each antenna.
     beam_params : dict, optional
-        Beam evaluation parameters: ``mueller_selection`` (row-major indices of the
-        4x4 Mueller elements to apply, default ``[0, 5, 10, 15]``), ``pa_radius``
-        (rad; parallactic-angle spacing of the Zernike beam images, default 0.2),
-        ``image_size`` (Zernike beam image size, default ``[1000, 1000]``),
-        ``fov_scaling`` (beam image extent in units of the beam cut radius,
-        default 4) and ``zernike_freq_interp`` (default ``"nearest"``).
+        Beam evaluation parameters: ``mueller_selection``, the row-major indices of
+        the elements of the 4x4 Mueller matrix of a baseline to apply, the others
+        being zero (default all 16), and ``frequency_interpolation``, how an
+        aperture model is taken between its frequencies: ``"linear"`` (default) or
+        ``"nearest"``.
     pointing_ra_dec : np.ndarray, [n_time | 1, n_antenna | 1, 2], radians, optional
-        Antenna pointing directions; ``None`` points every antenna at the phase centre.
+        Direction of the beam centre of every antenna (per time or fixed);
+        ``None`` points every antenna at the phase centre.
+    antenna_receptor_angle : np.ndarray, [n_antenna], radians, optional
+        Angle of receptor X, or of the reference direction of the receptors R and
+        L, on every antenna: from the direction of increasing elevation towards
+        decreasing azimuth, the sense in which the position angle increases.
+        ``None``: 0.  An aperture model belongs to receptors at one angle (see its
+        ``provenance``), which must be given here.
+    azimuth_axis_position : np.ndarray, [n_antenna, 3], metres, optional
+        ITRF geocentric position whose vertical is the azimuth axis of each
+        antenna, for its parallactic angle and elevation (see
+        :func:`~astroviper.processing_functions.coordinates.calculate_parallactic_angles.azimuth_axis_positions`).
+        ``None``: the position of the antenna, which stands on its own horizon.
     uvw_params : dict, optional
         ``auto_correlations`` (bool, default False) and ``w_term`` (bool,
         default True; ``False`` zeroes the ``w`` coordinate before the
@@ -279,22 +342,30 @@ def simulate_processing_set(
         :func:`~astroviper.processing_functions.simulation.calculate_noise.calculate_noise`),
         so a block simulated on its own gets the noise it has in the whole.
     sky_model_image : xarray.Dataset, optional
-        A sky image added to the components: an XRADIO image (the path of a
-        FITS, CASA or Zarr image for the distributed application and the node
-        task, the opened dataset for the processing function) with ``SKY`` in Jy
-        per pixel, Stokes ``I`` (or the two Stokes planes of the parallel hands,
-        or ``I, Q, U, V``) and ``l, m`` about the phase centre. Every channel
-        takes the image channel nearest in frequency. It is seen through the
-        power beam of the one beam model of every antenna, which must point at
-        the phase centre (``pointing_ra_dec`` None). It is not part of the sky
-        image written with ``sky_image_params``.
+        A sky image added to the components and seen through the same beams: an
+        XRADIO image (the path of a FITS, CASA or Zarr image for the distributed
+        application and the node task, the opened dataset for the processing
+        function) with ``SKY``, the flux density of each pixel in Jy/pixel, in
+        one time plane and in Stokes planes; a Stokes plane that it does not have
+        is zero. Q and U refer to north at each pixel. ``l, m`` are SIN projected
+        about the reference direction of the image, in the frame that the image
+        names, or about the phase centre if the image has no reference direction.
+        Every channel takes the image channel in which it lies, and an image
+        of one channel holds for all. The image is not part of the sky image
+        written with ``sky_image_params``.
     sky_model_image_predict : dict, optional
         How ``sky_model_image`` is predicted: ``{"predict": "dft"}`` (default),
         the exact direct Fourier transform over the non-zero pixels, the w term
         included unless ``uvw_params["w_term"]`` is False; or
         ``{"predict": "gridded", "gridding_kernel_params": ...,
         "fft_padding": 1.2}``, FFT and degridding with an anti-aliasing kernel,
-        which has no w term and so needs ``uvw_params["w_term"]`` False.
+        which has no w term and so needs ``uvw_params["w_term"]`` False. It also
+        needs one symmetric beam model for all antennas, pointing at the centre of
+        the image, the phase centre; every Mueller element that is not zero; and an
+        image in the frame of the simulation with equal steps, ``l = m = 0`` at
+        pixel ``n // 2``, more pixels than the gridding kernel has cells, and cells
+        that are small enough for the longest baseline. ``fft_padding`` must be at
+        least 1.05.
     fft_backend : {"numpy", "scipy", "pyfftw"}, default "scipy"
         FFT library: ``"numpy"`` (``numpy.fft``), ``"scipy"`` (``scipy.fft``) or
         ``"pyfftw"`` (FFTW through pyFFTW). The three round differently; the C++
@@ -331,8 +402,9 @@ def simulate_processing_set(
         In-memory MSv4-like chunk with ``VISIBILITY[time, baseline_id, frequency,
         polarization]`` (complex128), ``UVW[time, baseline_id, uvw_label]`` (m),
         ``WEIGHT`` and ``FLAG`` (all False), coordinates ``time``, ``frequency``,
-        ``polarization``, ``baseline_id``, ``baseline_antenna1_id``/``2_id`` and
-        ``parallactic_angle``.
+        ``polarization``, ``baseline_id``, ``baseline_antenna1_id``/``2_id``,
+        ``antenna_id`` and ``parallactic_angle[time, antenna_id]`` (radians, in
+        the direction in which each antenna points).
     timing : dict
         ``T_uvw``, ``T_beams``, ``T_visibilities``, ``T_sky_image`` (with a sky
         model image), ``T_noise`` in seconds.
@@ -340,10 +412,11 @@ def simulate_processing_set(
     time = np.asarray(time)
     frequency = np.asarray(frequency, dtype=np.float64)
     polarization = normalize_polarization(polarization)
-    pol_index = polarization_index(polarization)
     antenna_position = np.asarray(antenna_position, dtype=np.float64)
     site_position = np.asarray(site_position, dtype=np.float64)
-    beam_model_map = np.asarray(beam_model_map, dtype=np.int64)
+    beam_model_map = check_beam_model_map(
+        beam_model_map, len(beam_models), len(antenna_position)
+    )
     params = resolve_beam_params(beam_params)
     uvw_params = {
         "auto_correlations": False,
@@ -367,36 +440,37 @@ def simulate_processing_set(
     timing["T_uvw"] = _time.time() - start
 
     start = _time.time()
-    evaluated_models, parallactic_angle = evaluate_beam_models(
-        beam_models,
-        time,
-        frequency,
-        phase_center_ra_dec,
-        site_position,
-        params,
-        direction_frame,
-        fft_backend=fft_backend,
+    packed_models = pack_beam_models(
+        beam_models, frequency, params["frequency_interpolation"]
     )
-    packed_models = pack_beam_models(evaluated_models)
+    zenith_direction = calculate_zenith_directions(
+        time,
+        antenna_position if azimuth_axis_position is None else azimuth_axis_position,
+        direction_frame,
+    )
     timing["T_beams"] = _time.time() - start
 
     start = _time.time()
-    visibility = calculate_visibilities(
+    visibilities_of = partial(
+        calculate_visibilities,
         uvw,
         antenna1,
         antenna2,
         frequency,
-        pol_index,
-        point_source_flux,
-        point_source_ra_dec,
-        phase_center_ra_dec,
-        pointing_ra_dec,
-        beam_model_map,
-        packed_models,
-        parallactic_angle,
-        params["mueller_selection"],
+        polarization,
+        phase_center_ra_dec=phase_center_ra_dec,
+        pointing_ra_dec=pointing_ra_dec,
+        beam_model_map=beam_model_map,
+        packed_beam_models=packed_models,
+        zenith_direction=zenith_direction,
+        mueller_selection=params["mueller_selection"],
+        antenna_receptor_angle=antenna_receptor_angle,
         processing_function_threads=processing_function_threads,
         implementation=implementation,
+    )
+    visibility = visibilities_of(
+        point_source_flux=point_source_flux,
+        point_source_ra_dec=point_source_ra_dec,
         gaussian_source_flux=gaussian_source_flux,
         gaussian_source_ra_dec=gaussian_source_ra_dec,
         gaussian_source_shape=gaussian_source_shape,
@@ -413,16 +487,29 @@ def simulate_processing_set(
 
     if sky_model_image is not None:
         start = _time.time()
-        visibility = visibility + _sky_image_visibilities(
+        prediction = resolve_sky_image_prediction(
             sky_model_image,
             sky_model_image_predict,
+            frequency,
+            polarization,
+            phase_center_ra_dec,
+            pointing_ra_dec,
+            packed_models,
+            beam_model_map,
+            params["mueller_selection"],
+            direction_frame,
+            uvw_params["w_term"],
+        )
+        visibility += _sky_image_visibilities(
+            sky_model_image,
+            prediction,
+            visibilities_of,
             uvw,
             frequency,
             polarization,
-            packed_models,
-            beam_model_map,
-            pointing_ra_dec,
-            uvw_params["w_term"],
+            beam_models[beam_model_map[0]],
+            phase_center_ra_dec,
+            direction_frame,
             processing_function_threads,
             fft_backend,
             kernels=kernels,
@@ -473,6 +560,12 @@ def simulate_processing_set(
         weight = np.ones(visibility.shape, dtype=np.float64)
     timing["T_noise"] = _time.time() - start
 
+    pointing = (
+        np.reshape(phase_center_ra_dec, (-1, 1, 2))
+        if pointing_ra_dec is None
+        else pointing_ra_dec
+    )
+    parallactic_angle = calculate_parallactic_angles(zenith_direction, pointing)
     xds = xr.Dataset(
         {
             "VISIBILITY": (
@@ -494,7 +587,8 @@ def simulate_processing_set(
             "frequency": frequency,
             "polarization": np.array(polarization, dtype=str),
             "uvw_label": ["u", "v", "w"],
-            "parallactic_angle": ("time", parallactic_angle),
+            "antenna_id": np.arange(antenna_position.shape[0]),
+            "parallactic_angle": (("time", "antenna_id"), parallactic_angle),
         },
     )
     xds["VISIBILITY"].attrs.update({"type": "quantity", "units": "Jy"})

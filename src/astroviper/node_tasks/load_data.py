@@ -8,6 +8,7 @@ or FITS image are read through XRADIO by both engines. Writes go through
 
 import json
 import os
+from numbers import Integral
 
 from astroviper.utils.param_docs import shares_param_docs
 
@@ -244,7 +245,7 @@ def load_image(io_engine, image_store, selection=None):
     io_engine : {"chunk", "xradio"}
         For a Zarr store, ``"chunk"`` uses
         :func:`astroviper.utils.io.chunk_io.load_image`; otherwise XRADIO's
-        ``load_image``.
+        ``load_image``, and for a FITS file its ``open_image``.
     image_store : str
         Path of the image.
     selection : dict, optional
@@ -259,6 +260,13 @@ def load_image(io_engine, image_store, selection=None):
         from astroviper.utils.io import chunk_io
 
         return chunk_io.load_image(image_store, selection)
+    if os.path.isfile(image_store):
+        return open_image(io_engine, image_store).isel(
+            {
+                dimension: [item] if isinstance(item, Integral) else item
+                for dimension, item in (selection or {}).items()
+            }
+        )
     from xradio.image import load_image as xradio_load_image
 
     return xradio_load_image(image_store, block_des=selection or {})

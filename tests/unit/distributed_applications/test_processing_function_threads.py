@@ -63,6 +63,7 @@ NATIVE = {
     f"{PF}.image_analysis.psf_gaussian_fit_cpp._psf_gaussian_fit_ext": (
         "fit_psf_beam",
     ),
+    f"{PF}.antenna_beams.beam_model_cpp": ("sample_jones",),
     f"{PF}.simulation.visibility_kernel_cpp": ("calculate_visibilities",),
 }
 NO_COUNT = {
@@ -79,6 +80,7 @@ EXTENSIONS = {
     f"{PF}.imaging.imaging_setup.imaging_weighting.grid_imaging_weights_cpp."
     "_grid_imaging_weights_ext",
     f"{PF}.image_analysis.psf_gaussian_fit_cpp._psf_gaussian_fit_ext",
+    f"{PF}.antenna_beams.beam_model_cpp._beam_model_ext",
     f"{PF}.simulation.visibility_kernel_cpp._visibility_kernel_ext",
 }
 # Callers that hand the FFT module one thread whatever the count.
@@ -261,6 +263,7 @@ def inputs(tmp_path_factory):
         frequency_coords=[100e9, 100.5e9],
         pol_coords=["I"],
         time_coords=[0],
+        direction_reference="icrs",
     )
     sky = np.zeros((1, 2, 1, *IMAGE_SIZE))
     sky[0, :, 0, 40, 20] = 2.0
@@ -575,7 +578,7 @@ def _record(result):
 
 
 def test_every_binding_with_a_count_is_listed():
-    """The extension modules are the eight of CMakeLists.txt, and their
+    """The extension modules are the nine of CMakeLists.txt, and their
     functions whose signature names the count are those of NATIVE."""
     found = set()
     for info in pkgutil.walk_packages(
@@ -628,7 +631,7 @@ def test_every_entry_point_gets_the_count(run, three_thread_runs):
 
 def test_every_count_consumer_is_reached(three_thread_runs):
     """Every native function with a count is reached by a run, but Asp's plane
-    clean, which no application calls."""
+    clean and the Jones matrices of a beam image, which no application calls."""
     reached = {
         label
         for outcome in three_thread_runs.values()
@@ -639,7 +642,7 @@ def test_every_count_consumer_is_reached(three_thread_runs):
         for module_name, names in NATIVE.items()
         for name in names
     }
-    assert listed - reached <= {"aspclean.clean"}
+    assert listed - reached <= {"aspclean.clean", "beam_model_cpp.sample_jones"}
 
 
 def test_the_count_is_recorded(three_thread_runs):

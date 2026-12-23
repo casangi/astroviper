@@ -44,7 +44,11 @@ DECONVOLVERS = [("hogbom", 1, {}), ("mtmfs", 2, {"scales": [0]})]
 @pytest.fixture(scope="module")
 def simulated_store(tmp_path_factory):
     n_antennas = 10
-    antennas = read_telescope_layout("vla.d").isel(antenna_name=np.arange(n_antennas))
+    antennas = read_telescope_layout(
+        "vla.d",
+        antenna_selection=list(range(n_antennas)),
+        polarization_type=["X", "Y"],
+    )
     spectrum = FREQUENCIES / REFERENCE_FREQUENCY
     point_flux = (
         np.array([1.0, 0.6, 0.4])[:, None]
