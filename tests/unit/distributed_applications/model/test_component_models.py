@@ -639,6 +639,34 @@ class TestNearestOutOfRangePolicies(unittest.TestCase):
                 coords, np.array([-1.0, 3.0]), out_of_range="error"
             )
 
+    def test_error_policy_accepts_targets_in_range(self):
+        """The edges of the grid are in range; a decreasing axis is also accepted."""
+        for coords, expected in (
+            ([0.0, 1.0, 2.0], [0, 1, 2]),
+            ([2.0, 1.0, 0.0], [2, 1, 0]),
+        ):
+            idx, valid = cm._nearest_indices_1d(
+                np.array(coords),
+                np.array([0.0, 1.2, 2.0]),
+                out_of_range="error",
+                return_valid_mask=True,
+            )
+            np.testing.assert_array_equal(idx, expected)
+            self.assertTrue(valid.all())
+
+    def test_error_policy_places_sources_in_range(self):
+        """The policy refuses only the call that has a source off the grid."""
+        x, y = np.arange(4.0), np.arange(3.0)
+        grid = xr.DataArray(np.zeros((4, 3)), coords={"x": x, "y": y}, dims=("x", "y"))
+        out = cm.make_pt_sources(
+            grid, [1.5, 2.0], [3.0, 1.0], [0.0, 2.0], out_of_range="error"
+        )
+        expected = np.zeros((4, 3))
+        expected[3, 0], expected[1, 2] = 1.5, 2.0
+        np.testing.assert_array_equal(out, expected)
+        with self.assertRaisesRegex(ValueError, "outside the coordinate range"):
+            cm.make_pt_sources(grid, [1.0], [3.4], [0.0], out_of_range="error")
+
     def test_ignore_returns_mask(self):
         coords = np.array([0.0, 1.0, 2.0])
         idx, valid = cm._nearest_indices_1d(
