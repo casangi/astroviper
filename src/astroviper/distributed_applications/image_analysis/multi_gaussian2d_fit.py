@@ -664,7 +664,7 @@ def _curve_fit(
 
     Notes
     -----
-    The result is that of :func:`scipy.optimize.curve_fit`. That function leaves the
+    The method is that of :func:`scipy.optimize.curve_fit`. That function leaves the
     data in a reference cycle, so a chunk with many planes holds the pixels of all its
     fits until Python collects its garbage. This one releases them when it returns.
     """
@@ -675,7 +675,9 @@ def _curve_fit(
         residual -= z
         return residual
 
-    fit = least_squares(_residual, p0, bounds=bounds, max_nfev=maxfev)
+    # The limit gtol has the unit of the data: with it, the fit of a faint image stops
+    # too early. The limits ftol and xtol are relative.
+    fit = least_squares(_residual, p0, bounds=bounds, max_nfev=maxfev, gtol=None)
     if not fit.success:
         raise RuntimeError(f"Optimal parameters not found: {fit.message}")
     if z.size <= fit.x.size:

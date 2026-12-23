@@ -4064,3 +4064,25 @@ class TestMemory:
         assert held_all < 0.5 * plane_bytes
         # Each plane adds its residual (1 plane) and its mask (1/8 plane).
         assert peak_all < peak_one + (1.125 * len(cube) + 2.0) * plane_bytes
+
+
+@pytest.mark.parametrize("scale", [1e-9, 1e-6, 1e3])
+def test_the_unit_of_the_data_does_not_change_the_fit(scale: float) -> None:
+    """An image in Jy/beam with a peak of 1 nJy/beam gives the shape of the source."""
+    x, y = np.meshgrid(np.arange(96.0), np.arange(90.0), indexing="ij")
+    image = mg._gauss2d_component(x, y, 1.0, 48.0, 36.0, 8.0, 4.0, 0.4)
+    image += np.random.default_rng(1).normal(0.0, 0.01, image.shape)
+    guesses = np.array([[0.8, 50.0, 34.0, 15.0, 9.0, 0.1]])
+
+    def fit(factor: float) -> np.ndarray:
+        result = fit_multi_gaussian2d(
+            xr.DataArray(image * factor, dims=("x", "y")),
+            1,
+            initial_guesses=guesses * [factor, 1.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        return np.ravel(
+            [result.amplitude / factor, result.x0_pixel, result.y0_pixel]
+            + [result.fwhm_major_pixel, result.fwhm_minor_pixel, result.theta_pixel]
+        )
+
+    np.testing.assert_allclose(fit(scale), fit(1.0), rtol=1e-6)
