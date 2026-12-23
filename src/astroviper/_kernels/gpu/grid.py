@@ -38,11 +38,8 @@ values and datum (a sample that adds nothing to a word leaves its bits, -0.0
 included), and each normalization word the chain of its terms, added on the
 host in the same order.
 
-Complex64 ``vis_data`` of ``anti_alias_grid``, which the reference binding
-widens into a complex128 copy, is taken and widened exactly as it is read:
-the one exception to "a conversion stays the reference's" (user decision U3).
-The bits are those of ref1 given the same complex64 visibilities, without the
-copy.
+Complex64 ``vis_data`` of ``anti_alias_grid`` is taken and widened exactly as
+it is read, as the reference reads it.
 
 The CPU path is ``grid=fast`` when it is built: its raw entries
 (``astroviper._kernels.fast.grid._grid_fast_ext``) give ref1's bits at every
@@ -112,7 +109,7 @@ for those that run the reference as given: the declined calls, and the routed
 ones that ``grid=fast`` declines, which the reference grids with the threads
 it is given, in whatever order they take the samples. The main such case of
 real data, complex64 visibilities into ``anti_alias_grid`` (the first cycle
-of a measurement set's data), is taken (U3), so a session whose calls bind
+of a measurement set's data), is taken, so a session whose calls bind
 as given grids reproducibly from end to end.
 
 The floor, ``gpu_min_size`` (default ``DEFAULT_MIN_SIZE``, 156,000,000
@@ -483,7 +480,7 @@ def _bind(entry, args, kwargs):
             raise _Declined("weight")
     if "vis_data" in arrays:
         vis = arrays["vis_data"]
-        if entry == "anti_alias_grid":  # complex128, or complex64 (U3)
+        if entry == "anti_alias_grid":  # complex128 or complex64
             taken = vis.dtype in (_C128, _C64)
         else:  # the binding's .is(), and written in place
             taken = (vis.dtype is _C64 or vis.dtype is _C128) and vis.flags.writeable
@@ -1779,7 +1776,7 @@ def _prewarm_calls():
     """The calls that ``python -m astroviper._kernels.gpu.prewarm`` runs on
     the GPU, bound by ``_bind``: for each kernel of ``PREWARM_KERNELS`` and
     each grid type (complex64 and complex128), ``anti_alias_grid`` with
-    complex128 visibilities and with complex64 ones (U3),
+    complex128 visibilities and with complex64 ones,
     ``anti_alias_grid_uv_sampling``, and ``anti_alias_degrid`` with
     complex128 visibilities: one call of each production signature, on a
     128 x 128 grid of 2 polarizations and 2,000 samples (4 times x 50

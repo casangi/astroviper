@@ -71,8 +71,7 @@ constexpr i64 kDegridChunk = 1024;
 // An anti_alias_grid or anti_alias_grid_uv_sampling call the binding
 // accepted. The input arrays are C-contiguous with the reference's dtypes and
 // shapes and are read by memcpy, at any alignment: vis_data (complex128, or
-// complex64, which is widened exactly to double as it is read: user decision
-// U3, the bits of the reference's own complex128 copy; not read by uv
+// complex64, which is widened exactly to double as it is read; not read by uv
 // sampling), uvw, frequency_coord and weight (float64), the three maps
 // (int64). grid and normalization are aligned; cgk_1D is aligned (the binding
 // gives an aligned copy of a misaligned one), as the reference's kernel lookup

@@ -22,24 +22,27 @@ using astroviper::require_c_contiguous;
 // The complex UV grid is an image-domain array and may be single (complex64) or
 // double (complex128) precision. It is taken as an untyped py::array and the
 // binding dispatches on its dtype, so pybind11 cannot silently safe-cast a
-// complex64 buffer into a complex128 temporary copy. The visibilities, weights,
-// uvw and kernel stay double precision (the visibilities are never down-cast),
-// and the normalization accumulator stays float64.
+// complex64 buffer into a complex128 temporary copy. The visibilities (complex64
+// or complex128) and the weights (float32 or float64) are untyped for the same
+// reason: the kernel reads them in double precision, with their own strides, so
+// that one channel of a chunk is gridded in place too. The normalization
+// accumulator stays float64.
 //
-// Memory is owned by Python throughout; no large array is copied. Arrays that
-// are genuinely tiny (n_uv, delta_lm — 2 elements each) keep forcecast so
-// callers aren't forced to match an exact int width.
+// Memory is owned by Python throughout; no large array is copied: the typed
+// arrays are declared .noconvert(), so another dtype or layout is refused. Only
+// n_uv and delta_lm, of 2 elements each, are converted (forcecast), so that
+// callers need not match an exact int width.
 // ---------------------------------------------------------------------------
 void anti_alias_grid_bind(
     py::array                                                        grid,          // (m_time, m_chan, m_pol, m_u, m_v)  complex64 or complex128, writable
     py::array normalization, // (m_time, m_chan, m_pol)             float64     writable
-    py::array_t<cdbl,    py::array::c_style>                         vis_data,      // (n_time, n_baseline, n_chan, n_pol) complex128
+    py::array                                                        vis_data,      // (n_time, n_baseline, n_chan, n_pol) complex64 or complex128
     py::array_t<double,  py::array::c_style>                         uvw,           // (n_time, n_baseline, 3)            float64
     py::array_t<double,  py::array::c_style>                         frequency_coord, // (n_vis_chan,)                    float64
     py::array_t<int64_t, py::array::c_style>                         frequency_map, // (n_vis_chan,)                      int64
     py::array_t<int64_t, py::array::c_style>                         time_map,      // (n_time,)                          int64
     py::array_t<int64_t, py::array::c_style>                         pol_map,       // (n_pol,)                           int64
-    py::array_t<double,  py::array::c_style>                         weight,        // (n_time, n_baseline, n_chan, n_pol) float64
+    py::array                                                        weight,        // (n_time, n_baseline, n_chan, n_pol) float32 or float64
     py::array_t<double,  py::array::c_style>                         cgk_1D,        // (oversampling*(support//2+1),)      float64
     py::array_t<int64_t, py::array::c_style | py::array::forcecast>  n_uv,          // (2,) — tiny, forcecast OK
     py::array_t<double,  py::array::c_style | py::array::forcecast>  delta_lm,      // (2,) — tiny, forcecast OK
@@ -53,24 +56,18 @@ void anti_alias_grid_bind(
     if (!normalization.writeable())
         throw std::runtime_error("normalization must be writeable (modified in place)");
     auto norm_info  = normalization.request(true);
-    auto vis_info   = vis_data.request();
     auto uvw_info   = uvw.request();
-    auto wt_info    = weight.request();
 
     if (grid_info.ndim != 5)
         throw std::runtime_error("grid must be 5-D (m_time, m_chan, m_pol, m_u, m_v)");
     if (norm_info.ndim != 3)
         throw std::runtime_error("normalization must be 3-D (m_time, m_chan, m_pol)");
-    if (vis_info.ndim != 4)
-        throw std::runtime_error("vis_data must be 4-D (n_time, n_baseline, n_vis_chan, n_pol)");
     if (uvw_info.ndim != 3 || uvw_info.shape[2] != 3)
         throw std::runtime_error("uvw must be 3-D (n_time, n_baseline, 3)");
 
     require_c_contiguous(grid_info,  "grid");
     require_c_contiguous(norm_info,  "normalization");
-    require_c_contiguous(vis_info,   "vis_data");
     require_c_contiguous(uvw_info,   "uvw");
-    require_c_contiguous(wt_info,    "weight");
 
     if (grid_info.readonly)
         throw std::runtime_error("grid must be a writable array (modified in place)");
@@ -102,37 +99,35 @@ void anti_alias_grid_bind(
     // require it, but the underlying numpy buffers remain valid for the
     // duration of the call because Python owns the arrays.
     double*       norm_ptr          = static_cast<double*>(normalization.mutable_data());
-    const cdbl*   vis_ptr           = static_cast<const cdbl*>(vis_info.ptr);
+    const auto vis                  = astroviper::complex_samples(
+        vis_data, {n_time, n_baseline, n_vis_chan, n_pol}, "vis_data");
     const double* uvw_ptr           = static_cast<const double*>(uvw_info.ptr);
     const double* freq_ptr          = frequency_coord.data();
     const int64_t* freq_map_ptr     = frequency_map.data();
     const int64_t* time_map_ptr     = time_map.data();
     const int64_t* pol_map_ptr      = pol_map.data();
-    const double* wt_ptr            = static_cast<const double*>(wt_info.ptr);
+    const auto wt                   = astroviper::real_samples(
+        weight, {n_time, n_baseline, n_vis_chan, n_pol}, "weight");
     const double* cgk_ptr           = cgk_1D.data();
     const double  dl                = dlm[0];
     const double  dm                = dlm[1];
 
+    auto run = [&](auto grid_tag) {
+        using GridT = decltype(grid_tag);
+        auto* grid_ptr = static_cast<std::complex<GridT>*>(grid_info.ptr);
+        py::gil_scoped_release release;
+        anti_alias::anti_alias_grid<GridT>(
+            grid_ptr, norm_ptr, vis, uvw_ptr, freq_ptr,
+            freq_map_ptr, time_map_ptr, pol_map_ptr, wt, cgk_ptr,
+            m_time_g, m_chan_g, m_pol_g, m_u, m_v,
+            n_time, n_baseline, n_vis_chan, n_pol,
+            dl, dm, support, oversampling, interpolation,
+            processing_function_threads);
+    };
     if (grid_is_c128) {
-        cdbl* grid_ptr = static_cast<cdbl*>(grid_info.ptr);
-        py::gil_scoped_release release;
-        anti_alias::anti_alias_grid<double>(
-            grid_ptr, norm_ptr, vis_ptr, uvw_ptr, freq_ptr,
-            freq_map_ptr, time_map_ptr, pol_map_ptr, wt_ptr, cgk_ptr,
-            m_time_g, m_chan_g, m_pol_g, m_u, m_v,
-            n_time, n_baseline, n_vis_chan, n_pol,
-            dl, dm, support, oversampling, interpolation,
-            processing_function_threads);
+        run(double{});
     } else {
-        cflt* grid_ptr = static_cast<cflt*>(grid_info.ptr);
-        py::gil_scoped_release release;
-        anti_alias::anti_alias_grid<float>(
-            grid_ptr, norm_ptr, vis_ptr, uvw_ptr, freq_ptr,
-            freq_map_ptr, time_map_ptr, pol_map_ptr, wt_ptr, cgk_ptr,
-            m_time_g, m_chan_g, m_pol_g, m_u, m_v,
-            n_time, n_baseline, n_vis_chan, n_pol,
-            dl, dm, support, oversampling, interpolation,
-            processing_function_threads);
+        run(float{});
     }
 }
 
@@ -147,7 +142,7 @@ void anti_alias_grid_uv_sampling_bind(
     py::array_t<int64_t, py::array::c_style>                         frequency_map,
     py::array_t<int64_t, py::array::c_style>                         time_map,
     py::array_t<int64_t, py::array::c_style>                         pol_map,
-    py::array_t<double,  py::array::c_style>                         weight,
+    py::array                                                        weight,
     py::array_t<double,  py::array::c_style>                         cgk_1D,
     py::array_t<int64_t, py::array::c_style | py::array::forcecast>  n_uv,
     py::array_t<double,  py::array::c_style | py::array::forcecast>  delta_lm,
@@ -160,7 +155,6 @@ void anti_alias_grid_uv_sampling_bind(
     auto grid_info = grid.request();
     auto norm_info = normalization.request();
     auto uvw_info  = uvw.request();
-    auto wt_info   = weight.request();
 
     if (grid_info.ndim != 5)
         throw std::runtime_error("grid must be 5-D (m_time, m_chan, m_pol, m_u, m_v)");
@@ -172,7 +166,6 @@ void anti_alias_grid_uv_sampling_bind(
     require_c_contiguous(grid_info, "grid");
     require_c_contiguous(norm_info, "normalization");
     require_c_contiguous(uvw_info,  "uvw");
-    require_c_contiguous(wt_info,   "weight");
 
     if (grid_info.readonly)
         throw std::runtime_error("grid must be a writable array (modified in place)");
@@ -206,31 +199,28 @@ void anti_alias_grid_uv_sampling_bind(
     const int64_t* freq_map_ptr     = frequency_map.data();
     const int64_t* time_map_ptr     = time_map.data();
     const int64_t* pol_map_ptr      = pol_map.data();
-    const double* wt_ptr            = static_cast<const double*>(wt_info.ptr);
+    const auto wt                   = astroviper::real_samples(
+        weight, {n_time, n_baseline, n_vis_chan, n_pol}, "weight");
     const double* cgk_ptr           = cgk_1D.data();
     const double  dl                = dlm[0];
     const double  dm                = dlm[1];
 
+    auto run = [&](auto grid_tag) {
+        using GridT = decltype(grid_tag);
+        auto* grid_ptr = static_cast<std::complex<GridT>*>(grid_info.ptr);
+        py::gil_scoped_release release;
+        anti_alias::anti_alias_grid_uv_sampling<GridT>(
+            grid_ptr, norm_ptr, uvw_ptr, freq_ptr,
+            freq_map_ptr, time_map_ptr, pol_map_ptr, wt, cgk_ptr,
+            m_time_g, m_chan_g, m_pol_g, m_u, m_v,
+            n_time, n_baseline, n_vis_chan, n_pol,
+            dl, dm, support, oversampling, interpolation,
+            processing_function_threads);
+    };
     if (grid_is_c128) {
-        cdbl* grid_ptr = static_cast<cdbl*>(grid_info.ptr);
-        py::gil_scoped_release release;
-        anti_alias::anti_alias_grid_uv_sampling<double>(
-            grid_ptr, norm_ptr, uvw_ptr, freq_ptr,
-            freq_map_ptr, time_map_ptr, pol_map_ptr, wt_ptr, cgk_ptr,
-            m_time_g, m_chan_g, m_pol_g, m_u, m_v,
-            n_time, n_baseline, n_vis_chan, n_pol,
-            dl, dm, support, oversampling, interpolation,
-            processing_function_threads);
+        run(double{});
     } else {
-        cflt* grid_ptr = static_cast<cflt*>(grid_info.ptr);
-        py::gil_scoped_release release;
-        anti_alias::anti_alias_grid_uv_sampling<float>(
-            grid_ptr, norm_ptr, uvw_ptr, freq_ptr,
-            freq_map_ptr, time_map_ptr, pol_map_ptr, wt_ptr, cgk_ptr,
-            m_time_g, m_chan_g, m_pol_g, m_u, m_v,
-            n_time, n_baseline, n_vis_chan, n_pol,
-            dl, dm, support, oversampling, interpolation,
-            processing_function_threads);
+        run(float{});
     }
 }
 
@@ -358,19 +348,19 @@ PYBIND11_MODULE(_anti_alias_grid_ext, m) {
     m.def("anti_alias_grid",
           &anti_alias_grid_bind,
           "Grid weighted visibilities onto a UV plane using an anti-aliasing "
-          "kernel (in-place). The grid may be complex64 or complex128; the "
-          "visibilities stay complex128. processing_function_threads selects the number of "
+          "kernel (in-place). The grid and the visibilities may be complex64 "
+          "or complex128, the weights float32 or float64. processing_function_threads selects the number of "
           "std::thread workers; a count below 1 runs one.",
           py::arg("grid"),
           py::arg("normalization"),
           py::arg("vis_data"),
-          py::arg("uvw"),
-          py::arg("frequency_coord"),
-          py::arg("frequency_map"),
-          py::arg("time_map"),
-          py::arg("pol_map"),
+          py::arg("uvw").noconvert(),
+          py::arg("frequency_coord").noconvert(),
+          py::arg("frequency_map").noconvert(),
+          py::arg("time_map").noconvert(),
+          py::arg("pol_map").noconvert(),
           py::arg("weight"),
-          py::arg("cgk_1D"),
+          py::arg("cgk_1D").noconvert(),
           py::arg("n_uv"),
           py::arg("delta_lm"),
           py::arg("support"),
@@ -385,13 +375,13 @@ PYBIND11_MODULE(_anti_alias_grid_ext, m) {
           "selects the number of std::thread workers; a count below 1 runs one.",
           py::arg("grid"),
           py::arg("normalization"),
-          py::arg("uvw"),
-          py::arg("frequency_coord"),
-          py::arg("frequency_map"),
-          py::arg("time_map"),
-          py::arg("pol_map"),
+          py::arg("uvw").noconvert(),
+          py::arg("frequency_coord").noconvert(),
+          py::arg("frequency_map").noconvert(),
+          py::arg("time_map").noconvert(),
+          py::arg("pol_map").noconvert(),
           py::arg("weight"),
-          py::arg("cgk_1D"),
+          py::arg("cgk_1D").noconvert(),
           py::arg("n_uv"),
           py::arg("delta_lm"),
           py::arg("support"),
@@ -408,12 +398,12 @@ PYBIND11_MODULE(_anti_alias_grid_ext, m) {
           "number of std::thread workers; a count below 1 runs one.",
           py::arg("grid"),
           py::arg("vis_data"),
-          py::arg("uvw"),
-          py::arg("frequency_coord"),
-          py::arg("frequency_map"),
-          py::arg("time_map"),
-          py::arg("pol_map"),
-          py::arg("cgk_1D"),
+          py::arg("uvw").noconvert(),
+          py::arg("frequency_coord").noconvert(),
+          py::arg("frequency_map").noconvert(),
+          py::arg("time_map").noconvert(),
+          py::arg("pol_map").noconvert(),
+          py::arg("cgk_1D").noconvert(),
           py::arg("n_uv"),
           py::arg("delta_lm"),
           py::arg("support"),

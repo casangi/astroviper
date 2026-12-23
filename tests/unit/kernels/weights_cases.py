@@ -11,7 +11,7 @@ same corpus, labelled from main's #460 binding of the reference
   or cube maps, float32 or float64 grids, either cell rule, special values
   (NaN positions and weights, infinities, signed zeros, subnormals, NaN
   cells with payloads and -0 cells on cells that the samples reach, NaN,
-  infinite and subnormal densities on cells that the degrid reads, quiet NaN
+  infinite and subnormal densities on cells that the degrid reads, NaN
   payloads in float32 weights) and arrays at misaligned addresses;
 * :func:`exact_case` places samples on chosen positions exactly (the uv scale
   is a power of two, so ``u = uvw * scale`` is exact): cell edges at
@@ -19,12 +19,9 @@ same corpus, labelled from main's #460 binding of the reference
   the centre (where the direct and conjugate cells coincide) and hot spots;
 * :data:`DECLINES` holds the calls that an implementation must decline, each
   with the rule it breaks (the reason of ``_weights_blocked``) and what the
-  reference does with it (``"raises"``, ``"converts"`` an argument into a
-  copy, ``"writes and raises"`` for a NaN Briggs factor that it reads (it
-  raises; some main versions write earlier elements first), ``"runs"`` with
-  memory shared between a written array and another argument, or
-  ``"warns"``: a float32 weights array with a signalling NaN, whose float64
-  copy NumPy reports as its error policy says);
+  reference does with it (``"raises"``, ``"writes and raises"`` for a NaN
+  Briggs factor that it reads, or ``"runs"``: a strided data-weight array, or
+  memory shared between a written array and another argument);
 * :func:`reached_cells` gives the cells that a case's samples reach, where
   the special values are placed;
 * every array of a case lives in a parent byte buffer with guard bytes on
@@ -99,7 +96,6 @@ SHAPE = "rule 3: shapes"
 MAP_VALUE = "rule 3: map values"
 BRIGGS = "rule 4: NaN Briggs factor"
 TRAPS = "rule 4: floating-point traps"
-SIGNALLING_NAN = "rule 4: signalling NaN weights"
 OVERLAP = "rule 5: overlap"
 SCRATCH = "rule 6: scratch"
 THREAD_START = "rule 6: thread start"
@@ -230,13 +226,10 @@ def random_case(
     n_pol_out=1,
     accumulate=True,
     weights_dtype=np.float64,
-    signalling=False,
 ):
     """A call of ``entry`` with random positions over ``spread`` times the
     half grid (past it, so that some fall off, above 1), weights in [0.5, 2),
-    and with ``special`` the special values of the module docstring (with
-    ``signalling``, the float32 weights' NaN payloads include a signalling
-    NaN, which the implementations decline: rule 4). ``offsets`` is the byte
+    and with ``special`` the special values of the module docstring. ``offsets`` is the byte
     offset of every array (an int) or a dict of offsets by name.
     ``continuum`` maps every channel to plane 0; otherwise channel c maps to
     plane ``c % n_chan_g``. ``accumulate``: the grid (or the degrid's
@@ -282,12 +275,10 @@ def random_case(
         with np.errstate(over="ignore"):
             weights = weights.astype(weights_dtype)
         if special and np.dtype(weights_dtype) == np.float32:
-            # NaNs with payloads (quiet ones of both signs, which the reference's
-            # float64 copy widens with their bits kept; with `signalling`, a
-            # signalling one, whose widening NumPy reports: declined, rule 4)
-            first = 0x7FA00001 if signalling else 0x7FC0ABCD
+            # NaNs with payloads: a signalling one and quiet ones of both signs
             bits = weights.view(np.uint32).reshape(-1)
-            bits[rng.choice(bits.size, 6, replace=False)] = [first, 0xFFC12345] * 3
+            picks = rng.choice(bits.size, 6, replace=False)
+            bits[picks] = [0x7FA00001, 0x7FC0ABCD, 0xFFC12345] * 2
     case = Case(entry, {}, name=f"random {seed} {entry}")
     off = (
         (lambda n: offsets.get(n, 0))
@@ -858,25 +849,25 @@ def _declines(entry):
         (
             "uvw float32",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, "uvw", lambda a: a.astype(np.float32)),
         ),
         (
             "uvw byte-swapped",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, "uvw", _swapped),
         ),
         (
             "uvw Fortran order",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, "uvw", np.asfortranarray),
         ),
         (
             "uvw a list",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, "uvw", lambda a: a.tolist()),
         ),
         (
@@ -888,19 +879,19 @@ def _declines(entry):
         (
             f"{weights} float16",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, weights, lambda a: a.astype(np.float16)),
         ),
         (
             f"{weights} float32 byte-swapped",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, weights, lambda a: _swapped(a.astype(np.float32))),
         ),
         (
             f"{weights} float32 strided",
             ARRAY_TYPE,
-            "converts",
+            "runs",
             lambda: _replace(
                 entry,
                 weights,
@@ -910,19 +901,19 @@ def _declines(entry):
         (
             f"{weights} strided",
             ARRAY_TYPE,
-            "converts",
+            "runs",
             lambda: _replace(entry, weights, lambda a: np.repeat(a, 2, axis=1)[:, ::2]),
         ),
         (
             "chan_map int32",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, "chan_map", lambda a: a.astype(np.int32)),
         ),
         (
             "frequency_coord float32",
             ARRAY_TYPE,
-            "converts",
+            "raises",
             lambda: _replace(entry, "frequency_coord", lambda a: a.astype(np.float32)),
         ),
         ("n_uv not a number", CAST, "raises", lambda: _replace(entry, "n_uv", "abc")),
@@ -1035,22 +1026,6 @@ def _declines(entry):
             "raises",
             lambda: _map_value(entry, "chan_map", np.iinfo(np.int64).max),
         ),
-        # rule 4: a float32 weights array with a signalling NaN, whose float64
-        # copy NumPy reports (a RuntimeWarning by default; here ignored)
-        (
-            f"{weights} float32 signalling NaN",
-            SIGNALLING_NAN,
-            "warns",
-            lambda: random_case(
-                45, entry, weights_dtype=np.float32, special=True, signalling=True
-            ),
-        ),
-        (
-            f"{weights} float32 signalling NaN in pol 1",
-            SIGNALLING_NAN,
-            "warns",
-            lambda: _signalling_nan_in_pol_1(entry, weights),
-        ),
         # rule 5
     ]
     if grid_entry:
@@ -1118,7 +1093,7 @@ def _declines(entry):
             (
                 "briggs_factors float32",
                 ARRAY_TYPE,
-                "converts",
+                "raises",
                 lambda: _replace(
                     entry, "briggs_factors", lambda a: a.astype(np.float32)
                 ),
@@ -1126,7 +1101,7 @@ def _declines(entry):
             (
                 "pol_map int32",
                 ARRAY_TYPE,
-                "converts",
+                "raises",
                 lambda: _replace(entry, "pol_map", lambda a: a.astype(np.int32)),
             ),
             (
@@ -1188,19 +1163,6 @@ def _declines(entry):
                 BRIGGS,
                 "runs",
                 lambda: _nan_briggs_unread(entry),
-            ),
-            (
-                "data_weight float32 signalling NaN, no output pol",
-                SIGNALLING_NAN,
-                "warns",
-                lambda: random_case(
-                    48,
-                    entry,
-                    n_pol_out=0,
-                    weights_dtype=np.float32,
-                    special=True,
-                    signalling=True,
-                ),
             ),
             (
                 "imaging_weight is data_weight",
@@ -1299,14 +1261,6 @@ def _no_grid_pol(entry):
     return case
 
 
-def _signalling_nan_in_pol_1(entry, name):
-    """A float32 weights array whose one signalling NaN is in polarization 1,
-    which neither entry reads here (the reference's copy casts all of it)."""
-    case = random_case(46, entry, weights_dtype=np.float32)
-    case.kwargs[name].view(np.uint32)[0, 0, 0, 1] = 0x7FA00001
-    return case
-
-
 def _nan_briggs_unread(entry):
     """A NaN in a Briggs factor of a plane that no channel maps to: the
     reference runs to its end, the fast entries still decline (rule 4 reads
@@ -1343,36 +1297,3 @@ def outcome(function, case):
     except Exception as e:  # the outcome itself is compared
         return ("raise", (type(e).__name__, str(e)))
     return ("ok", None)
-
-
-#: NumPy error policies under which a call's outcome is compared.
-POLICIES = ("default", "errstate raise", "warnings error")
-
-
-def outcome_under(policy, function, case):
-    """The outcome of a call under a NumPy error policy (``POLICIES``: the
-    defaults, ``np.errstate(invalid="raise")``, or a warnings filter
-    ``"error"``), and the messages of the RuntimeWarnings it emitted."""
-    import warnings
-
-    with warnings.catch_warnings(record=True) as seen:
-        warnings.simplefilter("error" if policy == "warnings error" else "always")
-        if policy == "errstate raise":
-            with np.errstate(invalid="raise"):
-                got = outcome(function, case)
-        else:
-            got = outcome(function, case)
-    return got, [str(w.message) for w in seen if issubclass(w.category, RuntimeWarning)]
-
-
-def signalling_case(entry, where="last"):
-    """A call with float32 data weights holding one signalling NaN at flat
-    word ``where`` (``"first"``, ``"last"``; ``"none"``: no such NaN), of
-    4 x 300 x 4 samples (enough for teams)."""
-    case = random_case(47, entry, n_time=4, n_baseline=300, weights_dtype=np.float32)
-    name = "data_weights" if entry == "grid_imaging_weights" else "data_weight"
-    if where != "none":
-        case.kwargs[name].view(np.uint32).reshape(-1)[0 if where == "first" else -1] = (
-            0x7FA00001
-        )
-    return case

@@ -19,9 +19,8 @@ and the same corpus, tied together by one rule (INTEGRATION.md P3 and its
   :func:`numpy_gridder` runs a call as the reference does at one thread, in
   NumPy, from them: the check of the oracle against the reference itself.
 * :func:`classify` says what the reference binding does with a call *as
-  given* (:data:`LABELS`): it raises before writing, converts an argument
-  into a copy, widens a complex64 ``vis_data`` of ``anti_alias_grid`` (user
-  decision U3), casts a scalar, ``n_uv`` or ``delta_lm`` with its own caster,
+  given* (:data:`LABELS`): it raises before writing, casts a scalar,
+  ``n_uv`` or ``delta_lm`` with its own caster,
   runs it as undefined behaviour (an access out of bounds, an atomic on
   misaligned memory, an ``int`` overflow), runs it with an argument that
   shares memory with one it writes, reads or writes a misaligned array
@@ -70,6 +69,12 @@ PARAMETERS = {
     ),
     "anti_alias_degrid": ("grid", "vis_data", *_COMMON, *_TAIL, *_OPTIONAL),
 }
+#: The dtypes of the sample arrays that the gridders read in place, with any
+#: strides.
+_SAMPLE_TYPES = {
+    "vis_data": (np.dtype(np.complex64), np.dtype(np.complex128)),
+    "weight": (np.dtype(np.float32), np.dtype(np.float64)),
+}
 #: The binding's defaults.
 DEFAULTS = {"interpolation": 0, "processing_function_threads": 1}
 #: The arguments each entry writes.
@@ -81,10 +86,10 @@ WRITTEN = {
 _FLOAT, _INT = np.dtype(np.float64), np.dtype(np.int64)
 #: How the binding takes each argument: ``"array"`` (``py::array``, never
 #: converted), ``"float64_array"`` (``py::array`` that must be native float64,
-#: ``require_dtype<double>``: never converted, refused otherwise; main #460),
-#: ``(dtype, False)`` (``array_t<T, c_style>``: a safe cast or a C-contiguous
-#: copy when needed), ``(dtype, True)`` (``c_style | forcecast``: any cast) or
-#: ``"int"`` (its ``int`` caster).
+#: ``require_dtype<double>``: never converted, refused otherwise),
+#: ``(dtype, False)`` (``array_t<T, c_style>`` declared ``.noconvert()``: a
+#: C-contiguous array of the type, refused otherwise), ``(dtype, True)``
+#: (``c_style | forcecast``: any cast) or ``"int"`` (its ``int`` caster).
 _TYPES = {
     "grid": "array",
     "normalization": "float64_array",
@@ -93,7 +98,8 @@ _TYPES = {
     "frequency_map": (_INT, False),
     "time_map": (_INT, False),
     "pol_map": (_INT, False),
-    "weight": (_FLOAT, False),
+    "weight": "array",
+    "vis_data": "array",
     "cgk_1D": (_FLOAT, False),
     "n_uv": (_INT, True),
     "delta_lm": (_FLOAT, True),
@@ -102,16 +108,6 @@ _TYPES = {
     "interpolation": "int",
     "processing_function_threads": "int",
 }
-
-
-def _type(entry, name):
-    if name == "vis_data":
-        return (
-            "array"
-            if entry == "anti_alias_degrid"
-            else (np.dtype(np.complex128), False)
-        )
-    return _TYPES[name]
 
 
 # ---------------------------------------------------------------------- labels
@@ -125,24 +121,17 @@ MISALIGNED = "misaligned"
 #: ``delta_lm`` (forcecast): an implementation that calls the same caster
 #: sees the reference's values.
 CASTS = "casts"
-#: A complex64 ``vis_data`` of ``anti_alias_grid``, which pybind11 widens into
-#: a complex128 copy; user decision U3 lets the gridders widen it exactly in
-#: place.
-WIDENS = "widens"
 #: The reference raises before it writes anything.
 RAISES = "raises"
-#: pybind11 converts an array into a copy: an input is read from the copy, or
-#: what the reference writes into a converted array is lost.
-CONVERTS = "converts"
 #: The reference runs the call as undefined behaviour (see :func:`undefined`).
 UNDEFINED = "undefined"
 #: A written array shares memory with another argument: the result depends on
 #: the order of the reference's writes and reads.
 ALIASED = "aliased"
-LABELS = (RUNS, MISALIGNED, CASTS, WIDENS, RAISES, CONVERTS, UNDEFINED, ALIASED)
+LABELS = (RUNS, MISALIGNED, CASTS, RAISES, UNDEFINED, ALIASED)
 #: The labels of the calls "the reference runs as given": an implementation
 #: may take only these (and must give the reference's result).
-TAKEN_OK = frozenset({RUNS, MISALIGNED, CASTS, WIDENS})
+TAKEN_OK = frozenset({RUNS, MISALIGNED, CASTS})
 
 
 # ----------------------------------------------------------------------- calls
@@ -887,9 +876,9 @@ def _numpy_gridder(entry, v):
     flat = samples * n_pol + pols
     if entry in GRID_ENTRIES:
         part = grid.reshape(-1).view(grid.real.dtype)
-        w = np.asarray(v["weight"]).reshape(-1)[flat]
+        w = np.asarray(v["weight"]).reshape(-1)[flat].astype(np.float64)
         if entry == "anti_alias_grid":
-            vis = np.asarray(v["vis_data"]).reshape(-1)[flat]
+            vis = np.asarray(v["vis_data"]).reshape(-1)[flat].astype(np.complex128)
             re = (conv * (vis.real * w)[:, None, None]).astype(part.dtype)
             im = (conv * (vis.imag * w)[:, None, None]).astype(part.dtype)
             np.add.at(part, 2 * cells + 1, im.reshape(-1))
@@ -962,11 +951,11 @@ def _int_cast(value):
 def bound(call):
     """``(arrays, labels)``: the call's arguments as the reference receives
     them (pybind11's conversions applied) by name, and the conversion label of
-    each converted argument (:data:`CASTS`, :data:`WIDENS` or
-    :data:`CONVERTS`). ``TypeError`` when pybind11 refuses an argument."""
+    each converted argument (:data:`CASTS`). ``TypeError`` when pybind11
+    refuses an argument."""
     values, labels = {}, {}
     for name, value in _named(call).items():
-        kind = _type(call.entry, name)
+        kind = _TYPES[name]
         if kind == "int":
             label, number = _int_cast(value)
             if label == RAISES:
@@ -990,27 +979,15 @@ def bound(call):
             if given:
                 values[name] = value
                 continue
+            if not forcecast:
+                raise TypeError(f"incompatible function arguments: {name}")
             try:
-                if forcecast:
-                    converted = np.ascontiguousarray(
-                        np.asarray(value).astype(dtype, casting="unsafe")
-                    )
-                elif isinstance(value, np.ndarray):
-                    if not np.can_cast(value.dtype, dtype, "safe"):
-                        raise TypeError("unsafe cast")
-                    converted = np.ascontiguousarray(value, dtype)
-                else:
-                    converted = np.ascontiguousarray(value, dtype)
+                values[name] = np.ascontiguousarray(
+                    np.asarray(value).astype(dtype, casting="unsafe")
+                )
             except (TypeError, ValueError):
                 raise TypeError(f"incompatible function arguments: {name}") from None
-            values[name] = converted
-            widened = (
-                name == "vis_data"
-                and isinstance(value, np.ndarray)
-                and value.dtype == np.complex64
-                and value.flags.c_contiguous
-            )
-            labels[name] = CASTS if forcecast else WIDENS if widened else CONVERTS
+            labels[name] = CASTS
     return values, labels
 
 
@@ -1031,7 +1008,7 @@ def _binding_error(entry, v):
         return "grid must be 5-D"
     if entry in GRID_ENTRIES and v["normalization"].ndim != 3:
         return "normalization must be 3-D"
-    if entry != "anti_alias_grid_uv_sampling" and vis.ndim != 4:
+    if entry == "anti_alias_degrid" and vis.ndim != 4:
         return "vis_data must be 4-D"
     if uvw.ndim != 3 or uvw.shape[2] != 3:
         return "uvw must be 3-D (n_time, n_baseline, 3)"
@@ -1055,6 +1032,15 @@ def _binding_error(entry, v):
             return f"{name} has no axis 0"
     if dlm.ndim != 1 or dlm.shape[0] != 2:
         return "delta_lm must have shape (2,)"
+    if entry in GRID_ENTRIES:
+        samples = (*uvw.shape[:2], v["frequency_map"].shape[0], v["pol_map"].shape[0])
+        for name, types in _SAMPLE_TYPES.items():
+            if name not in v:
+                continue
+            if v[name].dtype not in types:
+                return f"{name} must be {types[0]} or {types[1]}"
+            if v[name].shape != samples:
+                return f"{name} must have shape {samples}"
     if (
         entry == "anti_alias_grid_uv_sampling"
         and not v["normalization"].flags.writeable
@@ -1212,8 +1198,7 @@ def classify(call):
     against the reference). In order: :data:`RAISES` (the binding refuses an
     argument, or its checks raise), :data:`UNDEFINED` (:func:`undefined`),
     :data:`ALIASED` (a written array shares memory with another argument),
-    :data:`CONVERTS`, :data:`WIDENS` and :data:`CASTS` (the conversions of
-    :func:`bound`), :data:`MISALIGNED` (a misaligned array, read or written by
+    :data:`CASTS` (the conversions of :func:`bound`), :data:`MISALIGNED` (a misaligned array, read or written by
     plain loads and stores), else :data:`RUNS`."""
     try:
         v, conversions = bound(call)
@@ -1230,10 +1215,8 @@ def classify(call):
         for name, other in arrays.items():
             if name != written and np.shares_memory(arrays[written], other):
                 return ALIASED, f"{written} shares memory with {name}"
-    for label in (CONVERTS, WIDENS, CASTS):
-        names = [k for k, value in conversions.items() if value == label]
-        if names:
-            return label, ", ".join(names)
+    if conversions:
+        return CASTS, ", ".join(conversions)
     misaligned = [k for k, a in arrays.items() if not a.flags.aligned]
     if misaligned:
         return MISALIGNED, ", ".join(misaligned)
@@ -1641,49 +1624,49 @@ def _corpus():
         # vis_data
         Row(
             "vis_complex64",
-            _vis(WIDENS, RUNS),
+            _vis(RUNS, RUNS),
             _set(vis_data=lambda x: x.astype(np.complex64)),
-            "U3: the gridders widen it exactly in place",
+            "the gridders read it in double precision",
         ),
         Row(
             "vis_float64",
-            _vis(CONVERTS, RAISES),
+            _vis(RAISES, RAISES),
             _set(vis_data=lambda x: x.real.copy()),
         ),
-        Row("vis_strided", _vis(CONVERTS, RAISES), _set(vis_data=_strided)),
-        Row("vis_list", _vis(CONVERTS, RAISES), _set(vis_data=lambda x: x.tolist())),
+        Row("vis_strided", _vis(RUNS, RAISES), _set(vis_data=_strided)),
+        Row("vis_list", _vis(RAISES, RAISES), _set(vis_data=lambda x: x.tolist())),
         Row(
             "vis_big_endian",
-            _vis(CONVERTS, RAISES),
+            _vis(RAISES, RAISES),
             _set(vis_data=lambda x: x.astype(">c16")),
         ),
         Row("vis_readonly", _vis(RUNS, RAISES), _set(vis_data=_readonly)),
         Row("vis_misaligned", _vis(MISALIGNED, MISALIGNED), _set(vis_data=misaligned)),
         Row(
             "vis_short",
-            _vis(UNDEFINED, UNDEFINED),
+            _vis(RAISES, UNDEFINED),
             _set(vis_data=_short("vis_data", 1, (1 + 1j, -2 + 0.5j))),
-            "shape (2, 5, 2, 1): read (by the degrid also written) past its end",
+            "shape (2, 5, 2, 1): the degrid reads and writes past its end",
             pads=True,
         ),
         Row("vis_in_grid", _vis(ALIASED, ALIASED), _set(vis_data=_in_grid)),
         # weight
         Row(
             "weight_float32",
-            _grid_entries(CONVERTS),
+            _grid_entries(RUNS),
             _set(weight=lambda w: w.astype(np.float32)),
         ),
-        Row("weight_strided", _grid_entries(CONVERTS), _set(weight=_strided)),
+        Row("weight_strided", _grid_entries(RUNS), _set(weight=_strided)),
         Row("weight_misaligned", _grid_entries(MISALIGNED), _set(weight=misaligned)),
         Row(
             "weight_short",
-            _grid_entries(UNDEFINED),
+            _grid_entries(RAISES),
             _set(weight=_short("weight", 1, (0.5, 0.25))),
-            "shape (2, 5, 2, 1): read past its end",
+            "shape (2, 5, 2, 1)",
             pads=True,
         ),
         # uvw
-        Row("uvw_float32", _all(CONVERTS), _set(uvw=lambda u: u.astype(np.float32))),
+        Row("uvw_float32", _all(RAISES), _set(uvw=lambda u: u.astype(np.float32))),
         Row(
             "uvw_two_columns",
             _all(RAISES),
@@ -1705,7 +1688,7 @@ def _corpus():
         ),
         Row(
             "frequency_coord_float32",
-            _all(CONVERTS),
+            _all(RAISES),
             _set(frequency_coord=lambda f: f.astype(np.float32)),
         ),
         Row(
@@ -1718,7 +1701,7 @@ def _corpus():
         # the maps
         Row(
             "frequency_map_int32",
-            _all(CONVERTS),
+            _all(RAISES),
             _set(frequency_map=lambda m: m.astype(np.int32)),
         ),
         Row(
@@ -1762,7 +1745,7 @@ def _corpus():
         ),
         # cgk_1D
         Row("cgk_2d", _all(RUNS), _set(cgk_1D=lambda t: t.reshape(1, -1))),
-        Row("cgk_float32", _all(CONVERTS), _set(cgk_1D=lambda t: t.astype(np.float32))),
+        Row("cgk_float32", _all(RAISES), _set(cgk_1D=lambda t: t.astype(np.float32))),
         Row("cgk_misaligned", _all(MISALIGNED), _set(cgk_1D=misaligned)),
         Row(
             "cgk_nan_entry",

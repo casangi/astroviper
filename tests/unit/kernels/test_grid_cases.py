@@ -10,9 +10,8 @@
   lookup's last table value).
 * Every corpus label is what :func:`grid_cases.classify` says, and what the
   reference does: a call labelled ``raises`` raises and writes nothing;
-  ``runs`` gives the oracle's bits; ``casts``, ``widens`` and ``converts``
-  give the bits of the converted call, and what is written into a converted
-  array is lost; a padded ``undefined`` call reads or writes the padding of
+  ``runs`` gives the oracle's bits; ``casts`` gives the bits of the converted
+  call; a padded ``undefined`` call reads or writes the padding of
   its parents; a ``misaligned`` call's oracle is the aligned call.
 * The subset rule (gpu takes => fast takes => the reference runs it as
   given) lets both take the empty calls (no rows, channels or polarizations)
@@ -176,7 +175,7 @@ def test_each_label_is_what_the_reference_does(row, entry):
             for n, x in call.arrays().items()
             if not gc.same_bits(x, untouched.arrays()[n], False)
         ] == []
-    elif label in (gc.CASTS, gc.WIDENS, gc.CONVERTS):
+    elif label == gc.CASTS:
         values, conversions = gc.bound(untouched)
         as_converted = gc.Call(entry, values, 0)
         as_converted.run(function)
@@ -264,16 +263,16 @@ def test_the_subset_rule_finds_a_gpu_that_takes_what_fast_declines():
     assert violations == ["frequency_coord_longer: gpu takes it and fast declines it"]
 
 
-def test_the_subset_rule_finds_a_fast_that_takes_a_conversion():
+def test_the_subset_rule_finds_a_fast_that_takes_a_refused_type():
     def fast(call):
         return (
             _takes_as_given(call)
-            or getattr(call.values["weight"], "dtype", None) == np.float32
+            or getattr(call.values["uvw"], "dtype", None) == np.float32
         )
 
     violations = gc.check_subset(
         "anti_alias_grid", gc.corpus_calls("anti_alias_grid"), None, fast
     )
     assert [v.partition(" (")[0] for v in violations] == [
-        "weight_float32: fast takes a call the reference converts"
+        "uvw_float32: fast takes a call the reference raises"
     ]

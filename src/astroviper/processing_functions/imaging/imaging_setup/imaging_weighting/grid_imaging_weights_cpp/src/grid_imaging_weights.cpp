@@ -19,7 +19,7 @@ void grid_imaging_weights_impl(
     const void* uvw_raw,
     const void* frequency_coord_raw,
     const void* chan_map_raw,
-    const void* data_weights_raw,
+    const astroviper::RealSamples& data_weights,
     int n_chan_g, int n_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
     double delta_l, double delta_m, bool truncate_uv_cells
@@ -29,7 +29,6 @@ void grid_imaging_weights_impl(
     astroviper::ScalarBuffer<const double, Aligned> uvw(uvw_raw);
     astroviper::ScalarBuffer<const double, Aligned> frequency_coord(frequency_coord_raw);
     astroviper::ScalarBuffer<const int64_t, Aligned> chan_map(chan_map_raw);
-    astroviper::ScalarBuffer<const double, Aligned> data_weights(data_weights_raw);
     (void)n_chan_g;
 
     // uv_scale maps baseline meters -> UV pixels for each frequency:
@@ -43,13 +42,6 @@ void grid_imaging_weights_impl(
     const std::int64_t grid_chan_stride =
         static_cast<std::int64_t>(n_pol_g) * grid_pol_stride;
 
-    // Strides for data_weights shape (n_time, n_baseline, n_vis_chan, n_pol):
-    const std::int64_t wt_chan_stride = n_pol;
-    const std::int64_t wt_bl_stride =
-        static_cast<std::int64_t>(n_vis_chan) * wt_chan_stride;
-    const std::int64_t wt_time_stride =
-        static_cast<std::int64_t>(n_baseline) * wt_bl_stride;
-
     // Strides for uvw shape (n_time, n_baseline, 3):
     const std::int64_t uvw_bl_stride = 3;
     const std::int64_t uvw_time_stride =
@@ -59,8 +51,6 @@ void grid_imaging_weights_impl(
         for (int i_baseline = 0; i_baseline < n_baseline; ++i_baseline) {
             const std::int64_t uvw_off =
                 i_time * uvw_time_stride + i_baseline * uvw_bl_stride;
-            const std::int64_t wt_off =
-                i_time * wt_time_stride + i_baseline * wt_bl_stride;
 
             for (int i_chan = 0; i_chan < n_vis_chan; ++i_chan) {
                 const std::int64_t a_chan = chan_map[i_chan];
@@ -115,7 +105,7 @@ void grid_imaging_weights_impl(
 
                 // Only polarization 0 is gridded (weights are parallel-hand
                 // equalized upstream).
-                const double weight = data_weights[wt_off + i_chan * wt_chan_stride + 0];
+                const double weight = data_weights(i_time, i_baseline, i_chan, 0);
                 if (std::isnan(weight)) continue;
 
                 if (!truncate_uv_cells) {
@@ -163,7 +153,7 @@ void degrid_imaging_weights_impl(
     const void* frequency_coord_raw,
     const void* chan_map_raw,
     const void* pol_map_raw,
-    const void* data_weight_raw,
+    const astroviper::RealSamples& data_weight,
     int n_chan_g, int n_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol, int n_pol_out,
     double delta_l, double delta_m, bool truncate_uv_cells
@@ -175,7 +165,6 @@ void degrid_imaging_weights_impl(
     astroviper::ScalarBuffer<const double, Aligned> frequency_coord(frequency_coord_raw);
     astroviper::ScalarBuffer<const int64_t, Aligned> chan_map(chan_map_raw);
     astroviper::ScalarBuffer<const int64_t, Aligned> pol_map(pol_map_raw);
-    astroviper::ScalarBuffer<const double, Aligned> data_weight(data_weight_raw);
     const int uv_center_u = m_u / 2;
     const int uv_center_v = m_v / 2;
 
@@ -189,7 +178,7 @@ void degrid_imaging_weights_impl(
     const std::int64_t briggs_plane_stride =
         static_cast<std::int64_t>(n_chan_g) * n_pol_g;
 
-    // Strides for data_weight / imaging_weight shape
+    // Strides for imaging_weight shape
     // (n_time, n_baseline, n_vis_chan, n_pol):
     const std::int64_t wt_chan_stride = n_pol;
     const std::int64_t wt_bl_stride =
@@ -251,7 +240,8 @@ void degrid_imaging_weights_impl(
                     const std::int64_t a_pol = pol_map[i_pol];
                     const std::int64_t wt_idx =
                         wt_off + i_chan * wt_chan_stride + i_pol;
-                    const double natural_weight = data_weight[wt_idx];
+                    const double natural_weight =
+                        data_weight(i_time, i_baseline, i_chan, i_pol);
 
                     // Start from the natural weight; only reweight finite,
                     // non-zero samples that land on a finite, non-zero grid cell.
@@ -289,7 +279,7 @@ void grid_imaging_weights(
     const void* uvw,
     const void* frequency_coord,
     const void* chan_map,
-    const void* data_weights,
+    const astroviper::RealSamples& data_weights,
     int n_chan_g, int n_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
     double delta_l, double delta_m, bool truncate_uv_cells
@@ -298,8 +288,7 @@ void grid_imaging_weights(
         astroviper::naturally_aligned<double>(sum_weight) &&
         astroviper::naturally_aligned<double>(uvw) &&
         astroviper::naturally_aligned<double>(frequency_coord) &&
-        astroviper::naturally_aligned<int64_t>(chan_map) &&
-        astroviper::naturally_aligned<double>(data_weights);
+        astroviper::naturally_aligned<int64_t>(chan_map);
     if (aligned)
         grid_imaging_weights_impl<GridT, true>(
             grid, sum_weight, uvw, frequency_coord, chan_map, data_weights, n_chan_g, n_pol_g,
@@ -321,7 +310,7 @@ void degrid_imaging_weights(
     const void* frequency_coord,
     const void* chan_map,
     const void* pol_map,
-    const void* data_weight,
+    const astroviper::RealSamples& data_weight,
     int n_chan_g, int n_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol, int n_pol_out,
     double delta_l, double delta_m, bool truncate_uv_cells
@@ -332,8 +321,7 @@ void degrid_imaging_weights(
         astroviper::naturally_aligned<double>(uvw) &&
         astroviper::naturally_aligned<double>(frequency_coord) &&
         astroviper::naturally_aligned<int64_t>(chan_map) &&
-        astroviper::naturally_aligned<int64_t>(pol_map) &&
-        astroviper::naturally_aligned<double>(data_weight);
+        astroviper::naturally_aligned<int64_t>(pol_map);
     if (aligned)
         degrid_imaging_weights_impl<GridT, true>(
             imaging_weight, grid_imaging_weight, briggs_factors, uvw, frequency_coord,
@@ -347,18 +335,18 @@ void degrid_imaging_weights(
 }
 template void grid_imaging_weights<float>(
     void*, void*, const void*, const void*, const void*,
-    const void*, int, int, int, int, int, int, int, int, double, double, bool);
+    const astroviper::RealSamples&, int, int, int, int, int, int, int, int, double, double, bool);
 template void grid_imaging_weights<double>(
     void*, void*, const void*, const void*, const void*,
-    const void*, int, int, int, int, int, int, int, int, double, double, bool);
+    const astroviper::RealSamples&, int, int, int, int, int, int, int, int, double, double, bool);
 
 template void degrid_imaging_weights<float>(
     void*, const void*, const void*, const void*, const void*,
-    const void*, const void*, const void*,
+    const void*, const void*, const astroviper::RealSamples&,
     int, int, int, int, int, int, int, int, int, double, double, bool);
 template void degrid_imaging_weights<double>(
     void*, const void*, const void*, const void*, const void*,
-    const void*, const void*, const void*,
+    const void*, const void*, const astroviper::RealSamples&,
     int, int, int, int, int, int, int, int, int, double, double, bool);
 
 }  // namespace imaging_weighting

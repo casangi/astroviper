@@ -23,9 +23,7 @@ rules are tested in ``test_grid_fast_decline.py``.
   of the shared corpus: ``anti_alias_grid`` and
   ``anti_alias_grid_uv_sampling`` on complex64 and complex128 grids with R in
   {64, 100, 1000} and the formula's, ``anti_alias_grid`` with complex64
-  visibilities too (user decision U3: the reference converts them into a
-  complex128 copy, the fast path widens each one exactly as it reads it), and
-  ``anti_alias_degrid`` on every grid x visibility dtype pair; and the same
+  visibilities too, and ``anti_alias_degrid`` on every grid x visibility dtype pair; and the same
   calls through the extension's public entries (which the selected wrapper
   calls: the decline rules, then the drivers);
 * ``test_threads_bitwise``: the same suite on T threads, T in {1, 2, 3, 5,
@@ -54,7 +52,7 @@ rules are tested in ``test_grid_fast_decline.py``.
   vis_data, which it writes, and grid too) at byte offsets 1 to 7 of a
   buffer: the public entries take the call and give the reference's bits on
   the aligned arrays;
-* ``test_complex64_vis_widened`` (U3): complex64 visibilities with quiet and
+* ``test_complex64_vis_widened``: complex64 visibilities with quiet and
   signalling NaN parts, signed zeros, subnormals and extremes: the bits of the
   reference called with the same complex64 array, which are those of the
   reference called with its exact complex128 widening; the array is not
@@ -734,7 +732,7 @@ def test_scratch_is_not_kept_between_calls(run_python):
         assert max(rss[1:]) - rss[1] < 256, (entry, run)
 
 
-# ------------------------------------------------------------------- U3 vis
+# -------------------------------------------------------------- complex64 vis
 def _c64_vis(case):
     """``case.vis`` as complex64, with float32 specials in its parts: quiet
     and signalling NaNs (either sign, with payloads), +-0, subnormals, the
@@ -766,9 +764,8 @@ def _c64_vis(case):
 @pytest.mark.parametrize("grid_dtype", list(DTYPES.values()), ids=list(DTYPES))
 @pytest.mark.parametrize("kind", ["base", "mixed", "nan_heavy"])
 def test_complex64_vis_widened(kind, grid_dtype, block):
-    """U3: a complex64 ``vis_data`` of ``anti_alias_grid`` gives the bits of
-    the reference called with the same array (which pybind11 converts into a
-    complex128 copy), which are those of the reference called with the exact
+    """A complex64 ``vis_data`` of ``anti_alias_grid`` gives the bits of
+    the reference called with the same array, which are those of the reference called with the exact
     widening ``vis.astype(complex128)``; the fast path reads the array in
     place and does not write it."""
     case = gc.random_case(

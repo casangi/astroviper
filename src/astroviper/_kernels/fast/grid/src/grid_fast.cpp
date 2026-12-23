@@ -366,8 +366,7 @@ private:
                     is_live = !(std::isnan(weight) || weight == 0.0);
                 } else {
                     // grid.cpp:158-165: vis * weight componentwise, unless a part is NaN or
-                    // both are zero. A complex64 visibility (U3) is widened exactly, as
-                    // NumPy's complex64 -> complex128 cast of the reference's copy.
+                    // both are zero. A complex64 visibility is widened exactly.
                     if constexpr (kSource == Source::vis64) {
                         wr = static_cast<double>(load<float>(c_.vis, 2 * at)) * weight;
                         wi = static_cast<double>(load<float>(c_.vis, 2 * at + 1)) * weight;

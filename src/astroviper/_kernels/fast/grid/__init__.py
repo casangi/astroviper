@@ -46,12 +46,8 @@ of the grid by one owner (``include/grid_fast.hpp``); uv sampling adds the
 weights to the real parts only. The degrid takes the samples in chunks of
 1,024, 4 side by side, each visibility from its own chains.
 
-Conversions stay the reference's, with one named exception (user decision
-U3): a complex64 ``vis_data`` of ``anti_alias_grid``, which the reference
-binding converts into a complex128 copy before it runs, is read in place
-and each part widened exactly to double as it is read. The bits are those of
-the reference's run on its copy, without the copy (twice the visibilities'
-bytes). Every other argument that pybind11 would convert declines.
+A complex64 ``vis_data`` of ``anti_alias_grid`` is read in place and each
+part widened exactly to double as it is read, as the reference reads it.
 
 Each call takes one of two paths:
 
@@ -114,17 +110,14 @@ holds for accepted calls only: a declined call runs the reference as given,
 on ``processing_function_threads`` threads, whose grids are not reproducible
 from run to run above one thread. The grids of a run are therefore
 reproducible at any thread count only if each of its gridder calls takes the
-fast path or runs on one thread. A complex64 ``vis_data``, as measured data
-give, does not by itself decline (U3), but two kinds of call that imaging
-makes from real data do, by rule 2, and so also run at the reference's
-speed:
+fast path or runs on one thread. Two kinds of call that imaging makes from
+real data decline by rule 2, and so also run at the reference's speed:
 
-* a ``vis_data`` that is not C-contiguous, as cube imaging passes it: it
-  selects each image channel of a chunk of several channels as a view, a
-  strided one-channel slice, which the reference binding copies;
-* a float32 ``weight``, as natural weighting keeps the dtype of the data's
-  weights (float32 in data converted from an MSv2), which the reference
-  binding converts to float64.
+* a ``vis_data`` that is not C-contiguous: cube imaging selects each image
+  channel of a chunk of several channels as a view, a strided one-channel
+  slice;
+* a float32 ``weight``: natural weighting keeps the dtype of the data's
+  weights (float32 in data converted from an MSv2).
 
 In the gridder test files run with ``grid=fast`` (the kernel plugin's
 gridder files), 692 of 2,700 ``anti_alias_grid`` calls declined: 189 with a

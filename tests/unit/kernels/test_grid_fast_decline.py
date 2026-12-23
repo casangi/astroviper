@@ -19,8 +19,7 @@ against ``grid_cases.classify``), and gives, for each entry:
   an accepted one the bits of the reference at one thread (NaN-aware), on
   aligned copies of a misaligned call's arrays.
 
-User decision U3 makes a complex64 ``vis_data`` of ``anti_alias_grid`` a
-positive row; a float64, ``>c16``, ``>c8``, non-contiguous complex64 or list
+A complex64 ``vis_data`` of ``anti_alias_grid`` is a positive row; a float64, ``>c16``, ``>c8``, non-contiguous complex64 or list
 ``vis_data`` still declines. Every entry has positive controls on each dtype
 pair it takes, the subset rule of the shared corpus (fast takes => the
 reference runs the call as given) holds on every row, and the ``int`` range
@@ -135,7 +134,7 @@ CORPUS_EXPECTED = {
     "normalization_misaligned": MISALIGNED_OUTPUT,
     "normalization_short": SHAPES,
     "normalization_in_grid": OVERLAP,
-    "vis_complex64": FAST,  # U3 for anti_alias_grid
+    "vis_complex64": FAST,
     "vis_float64": VIS_TYPE,
     "vis_strided": {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
     "vis_list": VIS_TYPE,
@@ -290,7 +289,7 @@ LANE_ROWS = [
     (
         gc.Row(
             "vis_complex64_big_endian",
-            {GRID: gc.CONVERTS, DEGRID: gc.RAISES},
+            {GRID: gc.RAISES, DEGRID: gc.RAISES},
             _changed(vis_data=lambda vis, call: vis.astype(">c8")),
         ),
         VIS_TYPE,
@@ -298,7 +297,7 @@ LANE_ROWS = [
     (
         gc.Row(
             "vis_complex64_strided",
-            {GRID: gc.CONVERTS, DEGRID: gc.RAISES},
+            {GRID: gc.RUNS, DEGRID: gc.RAISES},
             _changed(vis_data=_strided_complex64),
         ),
         {GRID: VIS_TYPE, DEGRID: CONTIGUITY},
@@ -558,7 +557,7 @@ DTYPE_PAIRS = [
     ids=[f"{e}-{np.dtype(g).name}-vis_{np.dtype(v).name}" for e, g, v in DTYPE_PAIRS],
 )
 def test_positive_controls(entry, grid_dtype, vis_dtype, switched):
-    """The base call of each entry on each dtype pair it takes (U3: a
+    """The base call of each entry on each dtype pair it takes (a
     complex64 ``vis_data`` of ``anti_alias_grid``) runs fast, through the
     switch, with the reference's bits at one thread."""
     traced, error, arrays = switched(gc.base_call(entry, grid_dtype, vis_dtype, 6))

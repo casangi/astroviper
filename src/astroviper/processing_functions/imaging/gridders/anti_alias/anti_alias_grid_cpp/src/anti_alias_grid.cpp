@@ -15,6 +15,9 @@ namespace anti_alias {
 
 namespace {
 
+// How many baselines ahead the gridders prefetch their samples.
+constexpr int kPrefetchBaselines = 8;
+
 // Lock-free atomic add on a non-atomic floating-point value. numpy allocates
 // float/double with natural alignment, which satisfies the lock-free
 // requirement on all supported platforms. std::atomic_ref is always available:
@@ -55,13 +58,13 @@ template <typename GridT>
 void anti_alias_grid(
     std::complex<GridT>* grid,
     double* normalization,
-    const std::complex<double>* vis_data,
+    const astroviper::ComplexSamples& vis_data,
     const double* uvw,
     const double* frequency_coord,
     const int64_t* frequency_map,
     const int64_t* time_map,
     const int64_t* pol_map,
-    const double* weight,
+    const astroviper::RealSamples& weight,
     const double* cgk_1D,
     int m_time_g, int m_chan_g, int m_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
@@ -80,37 +83,30 @@ void anti_alias_grid(
     // Grid strides for shape (m_time_g, m_chan_g, m_pol_g, m_u, m_v):
     //   grid[a_time, a_chan, a_pol, u_idx, v_idx] =
     //     grid[((a_time*m_chan_g + a_chan)*m_pol_g + a_pol)*m_u*m_v + u_idx*m_v + v_idx]
-    const int grid_pol_stride  = m_u * m_v;
-    const int grid_chan_stride  = m_pol_g * grid_pol_stride;
-    const int grid_time_stride  = m_chan_g * grid_chan_stride;
+    const int64_t grid_pol_stride  = static_cast<int64_t>(m_u) * m_v;
+    const int64_t grid_chan_stride  = m_pol_g * grid_pol_stride;
+    const int64_t grid_time_stride  = m_chan_g * grid_chan_stride;
 
     // Normalization strides for shape (m_time_g, m_chan_g, m_pol_g):
     //   norm[a_time, a_chan, a_pol] = norm[(a_time*m_chan_g + a_chan)*m_pol_g + a_pol]
-    const int norm_chan_stride = m_pol_g;
-    const int norm_time_stride = m_chan_g * norm_chan_stride;
-
-    // Visibility / weight strides for shape (n_time, n_baseline, n_vis_chan, n_pol):
-    //   arr[i_time, i_baseline, i_chan, i_pol] =
-    //     arr[((i_time*n_baseline + i_baseline)*n_vis_chan + i_chan)*n_pol + i_pol]
-    const int vis_pol_stride  = 1;
-    const int vis_chan_stride  = n_pol;
-    const int vis_bl_stride   = n_vis_chan * vis_chan_stride;
-    const int vis_time_stride = n_baseline * vis_bl_stride;
+    const int64_t norm_chan_stride = m_pol_g;
+    const int64_t norm_time_stride = m_chan_g * norm_chan_stride;
 
     // UVW strides for shape (n_time, n_baseline, 3):
-    const int uvw_bl_stride   = 3;
-    const int uvw_time_stride = n_baseline * uvw_bl_stride;
+    const int64_t uvw_bl_stride   = 3;
+    const int64_t uvw_time_stride = n_baseline * uvw_bl_stride;
 
     // Per-(time, baseline) kernel. Multiple workers may collide on the same
     // grid cell (baselines can sample overlapping UV coordinates), so every
     // write into grid / normalization goes through an atomic add.
     auto process_time_baseline = [&](int i_time, int i_baseline) {
         const int a_time    = astroviper::scalar_load(time_map, i_time);
-        const int vis_t_off = i_time * vis_time_stride;
-        const int uvw_t_off = i_time * uvw_time_stride;
+        const int64_t uvw_t_off = i_time * uvw_time_stride;
 
-        const int vis_b_off = vis_t_off + i_baseline * vis_bl_stride;
-        const int uvw_b_off = uvw_t_off + i_baseline * uvw_bl_stride;
+        const int64_t uvw_b_off = uvw_t_off + i_baseline * uvw_bl_stride;
+
+        vis_data.prefetch(i_time, i_baseline + kPrefetchBaselines);
+        weight.prefetch(i_time, i_baseline + kPrefetchBaselines);
 
         // kernel values of the stencil along u and v, per visibility
         std::vector<double> conv_u(support), conv_v(support);
@@ -125,23 +121,20 @@ void anti_alias_grid(
                                    conv_v.data()))
                 continue;
 
-            const int vis_c_off = vis_b_off + i_chan * vis_chan_stride;
-
             for (int i_pol = 0; i_pol < n_pol; ++i_pol) {
-                const int vis_idx = vis_c_off + i_pol;
-
-                const double sel_weight = astroviper::scalar_load(weight, vis_idx);
-                const std::complex<double> wd = astroviper::scalar_load(vis_data, vis_idx) * sel_weight;
+                const double sel_weight = weight(i_time, i_baseline, i_chan, i_pol);
+                const std::complex<double> wd =
+                    vis_data(i_time, i_baseline, i_chan, i_pol) * sel_weight;
 
                 if (std::isnan(wd.real()) || std::isnan(wd.imag())) continue;
                 if (wd == std::complex<double>(0.0, 0.0)) continue;
 
                 const int a_pol = astroviper::scalar_load(pol_map, i_pol);
 
-                const int grid_base = a_time * grid_time_stride
+                const int64_t grid_base = a_time * grid_time_stride
                                     + a_chan  * grid_chan_stride
                                     + a_pol   * grid_pol_stride;
-                const int norm_idx  = a_time * norm_time_stride
+                const int64_t norm_idx  = a_time * norm_time_stride
                                     + a_chan  * norm_chan_stride
                                     + a_pol;
 
@@ -150,7 +143,7 @@ void anti_alias_grid(
                 // Iterate with i_v innermost so the contiguous last axis of
                 // `grid` (v, stride 1) is accessed with unit stride.
                 for (int i_u = start_support; i_u < end_support; ++i_u) {
-                    const int u_indx = u_center_indx + i_u;
+                    const int64_t u_indx = u_center_indx + i_u;
                     const double kernel_u = conv_u[i_u - start_support];
 
                     std::complex<GridT>* grid_row =
@@ -194,7 +187,7 @@ void anti_alias_grid_uv_sampling(
     const int64_t* frequency_map,
     const int64_t* time_map,
     const int64_t* pol_map,
-    const double* weight,
+    const astroviper::RealSamples& weight,
     const double* cgk_1D,
     int m_time_g, int m_chan_g, int m_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
@@ -210,29 +203,26 @@ void anti_alias_grid_uv_sampling(
     const int start_support  = -support_center;
     const int end_support    = support - support_center;
 
-    const int grid_pol_stride  = m_u * m_v;
-    const int grid_chan_stride  = m_pol_g * grid_pol_stride;
-    const int grid_time_stride  = m_chan_g * grid_chan_stride;
+    const int64_t grid_pol_stride  = static_cast<int64_t>(m_u) * m_v;
+    const int64_t grid_chan_stride  = m_pol_g * grid_pol_stride;
+    const int64_t grid_time_stride  = m_chan_g * grid_chan_stride;
 
-    const int norm_chan_stride = m_pol_g;
-    const int norm_time_stride = m_chan_g * norm_chan_stride;
+    const int64_t norm_chan_stride = m_pol_g;
+    const int64_t norm_time_stride = m_chan_g * norm_chan_stride;
 
-    const int wt_chan_stride  = n_pol;
-    const int wt_bl_stride    = n_vis_chan * wt_chan_stride;
-    const int wt_time_stride  = n_baseline * wt_bl_stride;
 
-    const int uvw_bl_stride   = 3;
-    const int uvw_time_stride = n_baseline * uvw_bl_stride;
+    const int64_t uvw_bl_stride   = 3;
+    const int64_t uvw_time_stride = n_baseline * uvw_bl_stride;
 
     // Per-(time, baseline) kernel; same threading/atomic strategy as
     // anti_alias_grid.
     auto process_time_baseline = [&](int i_time, int i_baseline) {
         const int a_time    = astroviper::scalar_load(time_map, i_time);
-        const int wt_t_off  = i_time * wt_time_stride;
-        const int uvw_t_off = i_time * uvw_time_stride;
+        const int64_t uvw_t_off = i_time * uvw_time_stride;
 
-        const int wt_b_off  = wt_t_off  + i_baseline * wt_bl_stride;
-        const int uvw_b_off = uvw_t_off + i_baseline * uvw_bl_stride;
+        const int64_t uvw_b_off = uvw_t_off + i_baseline * uvw_bl_stride;
+
+        weight.prefetch(i_time, i_baseline + kPrefetchBaselines);
 
         // kernel values of the stencil along u and v, per visibility
         std::vector<double> conv_u(support), conv_v(support);
@@ -247,19 +237,18 @@ void anti_alias_grid_uv_sampling(
                                    conv_v.data()))
                 continue;
 
-            const int wt_c_off = wt_b_off + i_chan * wt_chan_stride;
 
             for (int i_pol = 0; i_pol < n_pol; ++i_pol) {
-                const double weight_data = astroviper::scalar_load(weight, wt_c_off + i_pol);
+                const double weight_data = weight(i_time, i_baseline, i_chan, i_pol);
 
                 if (std::isnan(weight_data) || weight_data == 0.0) continue;
 
                 const int a_pol = astroviper::scalar_load(pol_map, i_pol);
 
-                const int grid_base = a_time * grid_time_stride
+                const int64_t grid_base = a_time * grid_time_stride
                                     + a_chan  * grid_chan_stride
                                     + a_pol   * grid_pol_stride;
-                const int norm_idx  = a_time * norm_time_stride
+                const int64_t norm_idx  = a_time * norm_time_stride
                                     + a_chan  * norm_chan_stride
                                     + a_pol;
 
@@ -268,7 +257,7 @@ void anti_alias_grid_uv_sampling(
                 // Iterate with i_v innermost so the contiguous last axis of
                 // `grid` (v, stride 1) is accessed with unit stride.
                 for (int i_u = start_support; i_u < end_support; ++i_u) {
-                    const int u_indx = u_center_indx + i_u;
+                    const int64_t u_indx = u_center_indx + i_u;
                     const double kernel_u = conv_u[i_u - start_support];
 
                     std::complex<GridT>* grid_row =
@@ -310,28 +299,30 @@ void anti_alias_grid_uv_sampling(
 
 // Explicit instantiations for the supported grid precisions.
 template void anti_alias_grid<double>(
-    std::complex<double>*, double*, const std::complex<double>*, const double*,
+    std::complex<double>*, double*, const astroviper::ComplexSamples&, const double*,
     const double*, const int64_t*, const int64_t*, const int64_t*,
-    const double*, const double*,
+    const astroviper::RealSamples&, const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 
 template void anti_alias_grid<float>(
-    std::complex<float>*, double*, const std::complex<double>*, const double*,
+    std::complex<float>*, double*, const astroviper::ComplexSamples&, const double*,
     const double*, const int64_t*, const int64_t*, const int64_t*,
-    const double*, const double*,
+    const astroviper::RealSamples&, const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 
 template void anti_alias_grid_uv_sampling<double>(
     std::complex<double>*, double*, const double*, const double*,
-    const int64_t*, const int64_t*, const int64_t*, const double*, const double*,
+    const int64_t*, const int64_t*, const int64_t*, const astroviper::RealSamples&,
+    const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 
 template void anti_alias_grid_uv_sampling<float>(
     std::complex<float>*, double*, const double*, const double*,
-    const int64_t*, const int64_t*, const int64_t*, const double*, const double*,
+    const int64_t*, const int64_t*, const int64_t*, const astroviper::RealSamples&,
+    const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 

@@ -2,6 +2,8 @@
 
 #include <cstdint>
 
+#include "sample_view.hpp"
+
 namespace imaging_weighting {
 
 // Grid per-visibility data weights onto a UV grid, accumulating
@@ -30,7 +32,7 @@ void grid_imaging_weights(
     const void* uvw,
     const void* frequency_coord,
     const void* chan_map,
-    const void* data_weights,
+    const astroviper::RealSamples& data_weights,
     int n_chan_g, int n_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
     double delta_l, double delta_m, bool truncate_uv_cells);
@@ -58,25 +60,25 @@ void degrid_imaging_weights(
     const void* frequency_coord,
     const void* chan_map,
     const void* pol_map,
-    const void* data_weight,
+    const astroviper::RealSamples& data_weight,
     int n_chan_g, int n_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol, int n_pol_out,
     double delta_l, double delta_m, bool truncate_uv_cells);
 
 extern template void grid_imaging_weights<float>(
     void*, void*, const void*, const void*, const void*,
-    const void*, int, int, int, int, int, int, int, int, double, double, bool);
+    const astroviper::RealSamples&, int, int, int, int, int, int, int, int, double, double, bool);
 extern template void grid_imaging_weights<double>(
     void*, void*, const void*, const void*, const void*,
-    const void*, int, int, int, int, int, int, int, int, double, double, bool);
+    const astroviper::RealSamples&, int, int, int, int, int, int, int, int, double, double, bool);
 
 extern template void degrid_imaging_weights<float>(
     void*, const void*, const void*, const void*, const void*,
-    const void*, const void*, const void*,
+    const void*, const void*, const astroviper::RealSamples&,
     int, int, int, int, int, int, int, int, int, double, double, bool);
 extern template void degrid_imaging_weights<double>(
     void*, const void*, const void*, const void*, const void*,
-    const void*, const void*, const void*,
+    const void*, const void*, const astroviper::RealSamples&,
     int, int, int, int, int, int, int, int, int, double, double, bool);
 
 }  // namespace imaging_weighting

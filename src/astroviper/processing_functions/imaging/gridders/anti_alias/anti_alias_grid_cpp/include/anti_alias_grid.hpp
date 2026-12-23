@@ -3,6 +3,8 @@
 #include <complex>
 #include <cstdint>
 
+#include "sample_view.hpp"
+
 namespace anti_alias {
 
 /**
@@ -14,9 +16,9 @@ namespace anti_alias {
  *
  * The grid (an image-domain array) is templated on its element precision
  * @p GridT (``float`` or ``double``), so a single-precision image grid can be
- * accumulated directly without an extra full-resolution copy. The visibilities,
- * weights, uvw and kernel stay double precision (the visibilities are never
- * down-cast); the per-cell convolution is computed in double precision and only
+ * accumulated directly without an extra full-resolution copy. The visibilities
+ * and the weights are views of single or double precision and any strides, read
+ * in double precision; the per-cell convolution is computed in double precision and only
  * the final atomic accumulation narrows to @p GridT. The normalization
  * accumulator stays ``double`` for an accurate weight sum.
  *
@@ -54,13 +56,13 @@ template <typename GridT>
 void anti_alias_grid(
     std::complex<GridT>* grid,
     double* normalization,
-    const std::complex<double>* vis_data,
+    const astroviper::ComplexSamples& vis_data,
     const double* uvw,
     const double* frequency_coord,
     const int64_t* frequency_map,
     const int64_t* time_map,
     const int64_t* pol_map,
-    const double* weight,
+    const astroviper::RealSamples& weight,
     const double* cgk_1D,
     int m_time_g, int m_chan_g, int m_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
@@ -70,16 +72,16 @@ void anti_alias_grid(
 );
 
 extern template void anti_alias_grid<double>(
-    std::complex<double>*, double*, const std::complex<double>*, const double*,
+    std::complex<double>*, double*, const astroviper::ComplexSamples&, const double*,
     const double*, const int64_t*, const int64_t*, const int64_t*,
-    const double*, const double*,
+    const astroviper::RealSamples&, const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 
 extern template void anti_alias_grid<float>(
-    std::complex<float>*, double*, const std::complex<double>*, const double*,
+    std::complex<float>*, double*, const astroviper::ComplexSamples&, const double*,
     const double*, const int64_t*, const int64_t*, const int64_t*,
-    const double*, const double*,
+    const astroviper::RealSamples&, const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 
@@ -101,7 +103,7 @@ void anti_alias_grid_uv_sampling(
     const int64_t* frequency_map,
     const int64_t* time_map,
     const int64_t* pol_map,
-    const double* weight,
+    const astroviper::RealSamples& weight,
     const double* cgk_1D,
     int m_time_g, int m_chan_g, int m_pol_g, int m_u, int m_v,
     int n_time, int n_baseline, int n_vis_chan, int n_pol,
@@ -112,13 +114,15 @@ void anti_alias_grid_uv_sampling(
 
 extern template void anti_alias_grid_uv_sampling<double>(
     std::complex<double>*, double*, const double*, const double*,
-    const int64_t*, const int64_t*, const int64_t*, const double*, const double*,
+    const int64_t*, const int64_t*, const int64_t*, const astroviper::RealSamples&,
+    const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 
 extern template void anti_alias_grid_uv_sampling<float>(
     std::complex<float>*, double*, const double*, const double*,
-    const int64_t*, const int64_t*, const int64_t*, const double*, const double*,
+    const int64_t*, const int64_t*, const int64_t*, const astroviper::RealSamples&,
+    const double*,
     int, int, int, int, int, int, int, int, int,
     double, double, int, int, int, int);
 

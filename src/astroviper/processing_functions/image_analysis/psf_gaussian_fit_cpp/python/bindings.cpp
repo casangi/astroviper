@@ -72,13 +72,13 @@ PYBIND11_MODULE(_psf_gaussian_fit_ext, m) {
     m.doc() =
         "CASA-compatible PSF Gaussian beam fit (StokesImageUtil::FitGaussianPSF "
         "port, CAS-13022).";
-    m.def("fit_psf_beam", &fit_psf_beam_impl<double>, py::arg("psf"),
+    m.def("fit_psf_beam", &fit_psf_beam_impl<double>, py::arg("psf").noconvert(),
           py::arg("delta_x"), py::arg("delta_y"), py::arg("psfcutoff"),
           py::arg("beams"), py::arg("processing_function_threads") = 1,
           "Fit [n_plane, nx, ny] float64 PSF planes into the in-place "
           "[n_plane, 3] float64 beams array ([major, minor, pa] radians); "
           "returns the number of planes that used the fallback beam.");
-    m.def("fit_psf_beam", &fit_psf_beam_impl<float>, py::arg("psf"),
+    m.def("fit_psf_beam", &fit_psf_beam_impl<float>, py::arg("psf").noconvert(),
           py::arg("delta_x"), py::arg("delta_y"), py::arg("psfcutoff"),
           py::arg("beams"), py::arg("processing_function_threads") = 1,
           "float32 overload of fit_psf_beam.");

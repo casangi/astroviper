@@ -21,9 +21,8 @@
 //    vis_data) an ndarray whose dtype is NumPy's native complex64 or
 //    complex128 by identity (the reference's test before main #460, which
 //    compares by equality: an equal copy of the descriptor declines here and
-//    runs on the reference); anti_alias_grid's vis_data complex128 or, by
-//    user decision U3, complex64 (read in place and widened exactly, the bits
-//    of the reference's own complex128 copy); the other arrays of the
+//    runs on the reference); anti_alias_grid's vis_data complex128 or
+//    complex64 (read in place and widened exactly); the other arrays of the
 //    reference's element type, native and C-contiguous (pybind11's own test,
 //    check_); n_uv and delta_lm as the reference's forcecast caster makes
 //    them; support, oversampling, interpolation and
@@ -201,8 +200,7 @@ bool has_flag(const py::array& array, int flag) {
 
 // An argument the reference takes as array_t<T, c_style>, when it reads it as
 // given (pybind11's own test, check_): an ndarray of element type T in native
-// byte order, C-contiguous. Anything else pybind11 converts into a copy, or
-// refuses.
+// byte order, C-contiguous.
 template <typename T>
 std::optional<py::array> typed(py::handle object) {
     if (!object || !py::array_t<T, py::array::c_style>::check_(object)) return std::nullopt;
@@ -344,7 +342,7 @@ const char* accept(Entry entry, astroviper::fast::Isa isa, const py::args& args,
     Element vis_type = Element::complex128;
     if (entry == Entry::grid) {
         vis = typed<std::complex<double>>(arg(at.vis));
-        if (!vis) {  // U3: a complex64 vis_data, widened exactly as it is read
+        if (!vis) {
             vis = typed<std::complex<float>>(arg(at.vis));
             vis_type = Element::complex64;
         }

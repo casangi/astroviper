@@ -37,29 +37,29 @@ void anti_alias_degrid(
     const int end_support    = support - support_center;
 
     // Grid strides for shape (m_time_g, m_chan_g, m_pol_g, m_u, m_v).
-    const int grid_pol_stride  = m_u * m_v;
-    const int grid_chan_stride = m_pol_g * grid_pol_stride;
-    const int grid_time_stride = m_chan_g * grid_chan_stride;
+    const int64_t grid_pol_stride  = static_cast<int64_t>(m_u) * m_v;
+    const int64_t grid_chan_stride = m_pol_g * grid_pol_stride;
+    const int64_t grid_time_stride = m_chan_g * grid_chan_stride;
 
     // Visibility strides for shape (n_time, n_baseline, n_vis_chan, n_pol).
-    const int vis_chan_stride = n_pol;
-    const int vis_bl_stride   = n_vis_chan * vis_chan_stride;
-    const int vis_time_stride = n_baseline * vis_bl_stride;
+    const int64_t vis_chan_stride = n_pol;
+    const int64_t vis_bl_stride   = n_vis_chan * vis_chan_stride;
+    const int64_t vis_time_stride = n_baseline * vis_bl_stride;
 
     // UVW strides for shape (n_time, n_baseline, 3).
-    const int uvw_bl_stride   = 3;
-    const int uvw_time_stride = n_baseline * uvw_bl_stride;
+    const int64_t uvw_bl_stride   = 3;
+    const int64_t uvw_time_stride = n_baseline * uvw_bl_stride;
 
     // Per-(time, baseline) kernel. Work is partitioned on (i_time, i_baseline),
     // so each worker writes to a disjoint slice of vis_data — no atomics
     // needed. The grid is read only.
     auto process_time_baseline = [&](int i_time, int i_baseline) {
         const int a_time    = astroviper::scalar_load(time_map, i_time);
-        const int vis_t_off = i_time * vis_time_stride;
-        const int uvw_t_off = i_time * uvw_time_stride;
+        const int64_t vis_t_off = i_time * vis_time_stride;
+        const int64_t uvw_t_off = i_time * uvw_time_stride;
 
-        const int vis_b_off = vis_t_off + i_baseline * vis_bl_stride;
-        const int uvw_b_off = uvw_t_off + i_baseline * uvw_bl_stride;
+        const int64_t vis_b_off = vis_t_off + i_baseline * vis_bl_stride;
+        const int64_t uvw_b_off = uvw_t_off + i_baseline * uvw_bl_stride;
 
         // kernel values of the stencil along u and v, per visibility
         std::vector<double> conv_u(support), conv_v(support);
@@ -74,10 +74,10 @@ void anti_alias_degrid(
                                    conv_v.data()))
                 continue;
 
-            const int vis_c_off = vis_b_off + i_chan * vis_chan_stride;
+            const int64_t vis_c_off = vis_b_off + i_chan * vis_chan_stride;
 
             for (int i_pol = 0; i_pol < n_pol; ++i_pol) {
-                const int vis_idx = vis_c_off + i_pol;
+                const int64_t vis_idx = vis_c_off + i_pol;
 
                 // Read existing sample (cast to double precision) to honour
                 // the NaN-skip contract regardless of vis_data dtype.
@@ -88,7 +88,7 @@ void anti_alias_degrid(
 
                 const int a_pol = astroviper::scalar_load(pol_map, i_pol);
 
-                const int grid_base = a_time * grid_time_stride
+                const int64_t grid_base = a_time * grid_time_stride
                                     + a_chan  * grid_chan_stride
                                     + a_pol   * grid_pol_stride;
 
@@ -98,7 +98,7 @@ void anti_alias_degrid(
                 // Iterate with i_v innermost so the contiguous last axis of
                 // `grid` (v, stride 1) is accessed with unit stride.
                 for (int i_u = start_support; i_u < end_support; ++i_u) {
-                    const int u_indx = u_center_indx + i_u;
+                    const int64_t u_indx = u_center_indx + i_u;
                     const double kernel_u = conv_u[i_u - start_support];
 
                     const std::complex<GridT>* grid_row =

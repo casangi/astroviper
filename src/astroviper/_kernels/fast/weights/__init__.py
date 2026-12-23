@@ -79,31 +79,18 @@ Each call takes one of two paths:
     4. the reference would run the call to its end with defined results:
        no NaN in ``briggs_factors`` (degrid: the reference raises
        ``ValueError`` for a NaN factor that it reads; a declined call gets
-       the reference's outcome); every floating-point
+       the reference's outcome), and every floating-point
        exception masked on the calling thread, as NumPy leaves them (the
        fast path makes the reference's operations in another order across
-       samples, so an unmasked exception would trap elsewhere); and no
-       signalling NaN in a float32 ``data_weights`` (``data_weight``): the
-       reference's float64 copy is NumPy's cast, which reports widening one
-       as an invalid operation (a ``RuntimeWarning`` by default, a
-       ``TypeError`` under ``np.errstate(invalid="raise")`` or a warnings
-       filter ``"error"``), so such a call is the reference's. This row is
-       checked by the call's threads, each scanning an equal part of the
-       array before anything is written;
+       samples, so an unmasked exception would trap elsewhere);
     5. memory: no written array (``grid`` and ``sum_weight``;
        ``imaging_weight``) sharing memory with another array argument;
     6. resources: the call's scratch allocated and its threads started,
        both before anything is written.
 
-Conversions stay the reference's, with one exception (decision D-L7-11, as
-``grid=fast`` takes a complex64 ``vis_data``, user decision U3): a float32
-``data_weights`` (``data_weight``), native and C-contiguous, which the
-reference binding converts into a float64 copy before it runs (the equalized
-WEIGHT data of the unit tests' cube imaging are float32), is read in place
-and each value widened exactly as it is read. The bits are those of the
-reference's run on its copy (quiet NaN payloads included: the host's
-widening, as NumPy's cast; a signalling NaN declines, rule 4), without the
-copy (8 bytes per sample and polarization).
+A ``data_weights`` (``data_weight``) of float32, as the equalized weights of
+cube imaging are, is read in place and each value widened exactly as it is
+read, as the reference reads it.
 
 Every array is read (and written) at any alignment, as the reference reads
 it, so that the arrays that Dask hands its workers at arbitrary offsets run
@@ -159,7 +146,7 @@ both values of the ``isa`` option of :func:`bind` select. The extension's
 private entries ``_weights_blocked`` (the same rules and drivers with a given
 block length, bands per thread, thread cap and injected faults; it returns
 the path and the stats, with the rule that a declined call breaks),
-``_accept``, ``_signalling_nan``, ``_fold_sums`` and ``_fp_default`` are for
+``_accept``, ``_fold_sums`` and ``_fp_default`` are for
 the tests and for ``weights=gpu``.
 """
 
