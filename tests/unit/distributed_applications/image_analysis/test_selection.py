@@ -1435,7 +1435,7 @@ class TestToBoolDataArray:
 class TestCRTFMalformed:
     def test_crtf_invalid_line_raises(self) -> None:
         """
-        Public-API coverage of the ValueError raised by _split_shape_payload when a
+        Public-API coverage of the ValueError raised by _parse_crtf_line when a
         CRTF-looking string contains a malformed line that doesn't match
         '<shape>[[...]'. The '#CRTF' header routes parsing down the CRTF path.
         """
