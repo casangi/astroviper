@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import inspect
 import warnings
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import dask.array as da
 import numpy as np
 import xarray as xr
+from scipy.linalg import qr
 from scipy.optimize import least_squares
 
 from astroviper.processing_functions.image_analysis.gaussian_math import (
@@ -54,14 +56,12 @@ def _gauss2d_component(
     th: float,
 ) -> np.ndarray:
     """
-    Evaluate one rotated elliptical Gaussian component on a 2-D grid.
+    Evaluate one rotated elliptical Gaussian component.
 
     Parameters
     ----------
-    X : np.ndarray
-        Two-dimensional array of x-coordinate values for the evaluation grid.
-    Y : np.ndarray
-        Two-dimensional array of y-coordinate values for the evaluation grid.
+    X, Y : np.ndarray
+        Coordinates of the pixels, in shapes that broadcast against each other.
     amp : float
         Peak amplitude of the Gaussian component above the shared offset.
     x0 : float
@@ -79,15 +79,12 @@ def _gauss2d_component(
     Returns
     -------
     np.ndarray
-        Array with the same shape as ``X`` and ``Y`` containing the component value
-        at each grid position.
+        Value of the component at each pixel, in the broadcast shape.
 
     Notes
     -----
-    The function does not add a constant background term. ``X`` and ``Y`` are
-    assumed to be shape-compatible 2-D grids representing an astronomy image plane
-    with x treated as the horizontal/image-column axis and y as the vertical/image-row
-    axis.
+    The function does not add a constant background term. For a plane, x is the
+    horizontal axis (the columns) and y the vertical axis (the rows).
     """
     ct, st = np.cos(th), np.sin(th)
     x = X - x0
@@ -170,11 +167,9 @@ def _multi_gaussian2d_sum(
 
     Parameters
     ----------
-    X : np.ndarray
-        x coordinate of each pixel: a two-dimensional grid, or a vector of the pixels
-        that the optimizer uses.
-    Y : np.ndarray
-        y coordinate of each pixel, with the shape of ``X``.
+    X, Y : np.ndarray
+        Coordinates of the pixels. The shapes broadcast against each other: for a plane,
+        the axes as a row and as a column need less memory than two grids.
     params : np.ndarray
         Packed parameter vector in the format produced by :func:`_pack_params`.
     n : int
@@ -183,22 +178,60 @@ def _multi_gaussian2d_sum(
     Returns
     -------
     np.ndarray
-        The shared offset plus the sum of all components, with the shape of ``X``.
+        The shared offset plus the sum of all components, in the broadcast shape.
     """
     offset, amps, x0, y0, sx, sy, th = _unpack_params(params, n)
-    model = np.full_like(X, float(offset), dtype=float)
+    model = np.full(np.broadcast_shapes(X.shape, Y.shape), offset)
     for i in range(n):
         model += _gauss2d_component(X, Y, amps[i], x0[i], y0[i], sx[i], sy[i], th[i])
     return model
 
 
-def _plane_grids(x1d: np.ndarray, y1d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return the x and the y coordinate of each pixel of a ``(y, x)`` plane.
-
-    The grids are views of the two axes, not copies.
+def _linear_equations(
+    x: np.ndarray, y: np.ndarray, z: np.ndarray, params: np.ndarray, n: int
+) -> np.ndarray:
     """
-    shape = (y1d.size, x1d.size)
-    return np.broadcast_to(x1d, shape), np.broadcast_to(y1d[:, None], shape)
+    Linearize the difference between the model and the data at the given parameters.
+
+    Parameters
+    ----------
+    x, y : np.ndarray
+        Coordinates of the pixels, one-dimensional.
+    z : np.ndarray
+        Data of the pixels.
+    params : np.ndarray
+        Packed parameter vector in the format produced by :func:`_pack_params`.
+    n : int
+        Number of Gaussian components encoded in ``params``.
+
+    Returns
+    -------
+    np.ndarray
+        Array of ``(params.size + 1, x.size)``: the derivative of the model to each
+        parameter, and in the last row the model minus the data.
+    """
+    equations = np.empty((params.size + 1, x.size))
+    equations[0] = 1.0
+    residual = equations[-1]
+    residual[:] = params[0] - z
+    for i, (amp, x0, y0, sx, sy, th) in enumerate(params[1:].reshape(n, 6)):
+        ct, st = np.cos(th), np.sin(th)
+        dx, dy = x - x0, y - y0
+        # Distances from the center along the principal axes, in units of sigma.
+        u = (ct * dx + st * dy) / sx
+        v = (ct * dy - st * dx) / sy
+        shape = _gauss2d_component(x, y, 1.0, x0, y0, sx, sy, th)
+        source = amp * shape
+        equations[6 * i + 1 : 6 * i + 7] = (
+            shape,
+            source * (ct / sx * u - st / sy * v),
+            source * (st / sx * u + ct / sy * v),
+            source * u**2 / sx,
+            source * v**2 / sy,
+            source * u * v * (sx / sy - sy / sx),
+        )
+        residual += source
+    return equations
 
 
 # ----------------------- Seeding and bounds -----------------------
@@ -627,32 +660,35 @@ def _merge_bounds_multi(
 # ----------------------- Single-plane multi fit -----------------------
 
 
+#: Number of pixels that the fit handles at a time.
+_BLOCK_PIXELS = 8192
+
+
 def _curve_fit(
-    model: Callable[..., np.ndarray],
-    xy: tuple[np.ndarray, np.ndarray],
-    z: np.ndarray,
+    equations: Callable[[np.ndarray], Iterable[np.ndarray]],
+    n_data: int,
     *,
     p0: np.ndarray,
     bounds: tuple[np.ndarray, np.ndarray],
     maxfev: int,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """
-    Fit the parameters of a model to data by least squares.
+    Fit the parameters of a model to data by least squares, in blocks of data.
 
     Parameters
     ----------
-    model : Callable
-        ``model(xy, *params)`` returns a new array with the shape of ``z``.
-    xy : tuple[np.ndarray, np.ndarray]
-        Coordinates of the data.
-    z : np.ndarray
-        One-dimensional data.
+    equations : Callable
+        ``equations(params)`` gives the blocks of the data one by one, each as an array
+        of ``(params.size + 1, block size)``: the derivative of the model to each
+        parameter, and in the last row the model minus the data.
+    n_data : int
+        Number of data in all blocks.
     p0 : np.ndarray
         Start values of the parameters.
     bounds : tuple[np.ndarray, np.ndarray]
         Lower and upper bounds of the parameters.
     maxfev : int
-        Maximum number of evaluations of the model, without those for the derivatives.
+        Maximum number of evaluations of the equations.
 
     Returns
     -------
@@ -664,29 +700,44 @@ def _curve_fit(
 
     Notes
     -----
-    The method is that of :func:`scipy.optimize.curve_fit`. That function leaves the
-    data in a reference cycle, so a chunk with many planes holds the pixels of all its
-    fits until Python collects its garbage. This one releases them when it returns.
+    The solver gets the triangular factor R of the QR decomposition of the equations, a
+    matrix of ``params.size + 1`` squared, in the place of the equations. Both have the
+    same sum of squares, gradient and singular values, so the solver takes the same
+    steps. R is updated with one block at a time, so the memory does not depend on the
+    number of data. The sums of products (J^T J) are as small, but they square the
+    condition number.
     """
-    z = np.asarray_chkfinite(z)
 
-    def _residual(params: np.ndarray) -> np.ndarray:
-        residual = model(xy, *params)
-        residual -= z
-        return residual
+    @lru_cache(maxsize=1)  # the solver asks for the residuals, then for the derivatives
+    def _triangular_factor(params: tuple[float, ...]) -> np.ndarray:
+        size = len(params) + 1
+        factor = np.empty((0, size))
+        for block in equations(np.array(params)):
+            # In Fortran order, so that LAPACK works in the memory of this array.
+            stacked = np.concatenate((factor.T, block), axis=1).T
+            (factor,) = qr(stacked, mode="r", overwrite_a=True, check_finite=False)
+            factor = factor[:size]
+        return factor
 
     # The limit gtol has the unit of the data: with it, the fit of a faint image stops
     # too early. The limits ftol and xtol are relative.
-    fit = least_squares(_residual, p0, bounds=bounds, max_nfev=maxfev, gtol=None)
+    fit = least_squares(
+        lambda params: _triangular_factor(tuple(params))[:, -1],
+        p0,
+        jac=lambda params: _triangular_factor(tuple(params))[:, :-1],
+        bounds=bounds,
+        max_nfev=maxfev,
+        gtol=None,
+    )
     if not fit.success:
         raise RuntimeError(f"Optimal parameters not found: {fit.message}")
-    if z.size <= fit.x.size:
+    if n_data <= fit.x.size:
         return fit.x, None
     # The inverse of J^T J, without the directions that the data do not constrain.
     _, singular, directions = np.linalg.svd(fit.jac, full_matrices=False)
-    constrained = singular > np.finfo(float).eps * max(fit.jac.shape) * singular[0]
+    constrained = singular > np.finfo(float).eps * n_data * singular[0]
     scaled = directions[constrained] / singular[constrained, None]
-    variance = 2.0 * fit.cost / (z.size - fit.x.size)
+    variance = 2.0 * fit.cost / (n_data - fit.x.size)
     return fit.x, variance * (scaled.T @ scaled)
 
 
@@ -764,6 +815,10 @@ def _fit_multi_plane_numpy(
         mask &= z2d >= min_threshold
     if max_threshold is not None:
         mask &= z2d <= max_threshold
+    if np.any(mask & ~np.isfinite(z2d)):
+        raise ValueError(
+            "The image has NaN or infinite pixels; exclude them with the mask."
+        )
     n_pixels = np.count_nonzero(mask)
     if n_pixels == 0:
         raise ValueError(
@@ -786,18 +841,25 @@ def _fit_multi_plane_numpy(
     # Ensure seeds within bounds
     p0 = np.clip(p0, lb + 1e-12, ub - 1e-12)
     # The centers in the optimizer are relative to the lowest coordinates.
-    X, Y = _plane_grids(x1d - np.min(x1d), y1d - np.min(y1d))
+    x_fit, y_fit = x1d - np.min(x1d), y1d - np.min(y1d)
+    pixels = np.flatnonzero(mask)
+
+    def _equations(params: np.ndarray) -> Iterator[np.ndarray]:
+        for start in range(0, pixels.size, _BLOCK_PIXELS):
+            row, column = np.divmod(pixels[start : start + _BLOCK_PIXELS], nx)
+            block = _linear_equations(
+                x_fit[column],
+                y_fit[row],
+                z2d[row, column],
+                unit * params,
+                n_components,
+            )
+            block[:-1] *= unit[:, None]
+            yield block
 
     try:
         popt, pcov = _curve_fit(
-            lambda xy, *params: _multi_gaussian2d_sum(
-                *xy, unit * np.asarray(params), n_components
-            ),
-            (X[mask], Y[mask]),
-            z2d[mask].astype(float),
-            p0=p0,
-            bounds=(lb, ub),
-            maxfev=int(max_nfev),
+            _equations, pixels.size, p0=p0, bounds=(lb, ub), maxfev=int(max_nfev)
         )
         # A covariance that is missing, has a wrong shape or is not finite (parameters
         # that depend on each other) does not make the fit fail: only the
@@ -887,7 +949,7 @@ def _multi_fit_plane_wrapper(
     success = bool(np.all(np.isfinite(popt)))
     variance_explained = np.nan
     if success:
-        model = _multi_gaussian2d_sum(*_plane_grids(x1d, y1d), popt, n_components)
+        model = _multi_gaussian2d_sum(x1d, y1d[:, None], popt, n_components)
         residual = z2d - model
         total = np.nanvar(z2d[mask].astype(float))
         if np.isfinite(total) and total > 0:

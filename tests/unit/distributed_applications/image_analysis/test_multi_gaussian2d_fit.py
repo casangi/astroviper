@@ -24,6 +24,7 @@ import unittest
 import dask.array as da  # type: ignore
 import numpy as np
 import pytest
+import scipy.optimize
 import xarray as xr
 
 # Use headless matplotlib, silence plt.show()
@@ -629,7 +630,7 @@ class TestBoundsDimsAPI:
         """The optimizer starts from the given offset, widths and angle for each form."""
         starts = []
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             starts.append(p0)
             return p0, np.eye(p0.size)
 
@@ -727,7 +728,7 @@ class TestOptimizerFailures:
             [0.1, 1.0, 10.0, 12.0, 2.0, 2.0, 0.0, 0.7, 20.0, 8.0, 3.0, 1.5, 0.1], float
         )
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             return popt, None
 
         monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
@@ -762,7 +763,7 @@ class TestOptimizerFailures:
         popt = np.linspace(0.1, 0.1 + 0.01 * (p_len - 1), p_len)
         pcov = np.eye(p_len, dtype=float)
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             return popt, pcov
 
         monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
@@ -795,7 +796,7 @@ class TestOptimizerFailures:
         ny, nx = 32, 32
         img = xr.DataArray(np.ones((ny, nx), float), dims=("y", "x"))
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             popt = np.asarray(p0, float).copy()
             # poison one parameter so np.all(np.isfinite(popt)) is False
             popt[2] = np.nan
@@ -838,7 +839,7 @@ class TestOptimizerFailures:
         popt = np.linspace(0.1, 0.1 + 0.01 * (p_len - 1), p_len)
         bad_pcov = np.eye(p_len - 1, dtype=float)  # wrong shape
 
-        def fake_fit(func, xy, z, p0=None, bounds=None, maxfev=None):
+        def fake_fit(equations, n_data, p0=None, bounds=None, maxfev=None):
             return popt, bad_pcov
 
         monkeypatch.setattr(mg, "_curve_fit", fake_fit, raising=True)
@@ -2169,7 +2170,7 @@ class TestNumPyFitting:  # (unittest.TestCase):
         img = xr.DataArray(z, dims=("y", "x")).assign_coords(x=xw, y=yw)
 
         # Deterministic optimizer: echo p0 and give finite pcov so *_pixel_err are non-NaN
-        def fake_cf(func, xy, zflat, p0=None, bounds=None, maxfev=None):
+        def fake_cf(equations, n_data, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, float)
             pcov = np.eye(p0.size, dtype=float) * 0.04  # sqrt(diag)=0.2
             return p0, pcov
@@ -2224,7 +2225,7 @@ class TestNumPyFitting:  # (unittest.TestCase):
         yw = np.linspace(-1.0, 3.0, ny, dtype=float)  # ascending
         img = xr.DataArray(z, dims=("y", "x")).assign_coords(x=xw, y=yw)
 
-        def fake_cf(func, xy, zflat, p0=None, bounds=None, maxfev=None):
+        def fake_cf(equations, n_data, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, float)
             pcov = np.eye(p0.size, dtype=float) * 0.01
             return p0, pcov
@@ -2869,7 +2870,7 @@ class TestCoordsForNdarrayInput:
         """Validate tuple length, shape checks, and successful use of provided coords for ndarray input."""
 
         # Deterministic optimizer
-        def fake_cf(func, xy, zflat, p0=None, bounds=None, maxfev=None):
+        def fake_cf(equations, n_data, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, float)
             pcov = np.eye(p0.size, dtype=float) * 0.01
             return p0, pcov
@@ -3324,7 +3325,7 @@ class TestAutoSeedingPixelElsePublicAPI:
         # Capture the optimizer's initial parameter vector (p0)
         captured: dict[str, np.ndarray] = {}
 
-        def _fake_curve_fit(func, xy, zflat, *, p0=None, bounds=None, maxfev=None):
+        def _fake_curve_fit(equations, n_data, *, p0=None, bounds=None, maxfev=None):
             p0 = np.asarray(p0, dtype=float)
             captured["p0"] = p0.copy()
             # Echo p0; identity covariance (keeps API stable)
@@ -4033,37 +4034,136 @@ class TestCoverageGaps:
 class TestMemory:
     """Memory of a fit, in planes of double precision."""
 
-    SHAPE = (6, 160, 170)
+    SHAPE = (3, 600, 620)
+    # Amplitude, center, FWHM of the two axes and angle of each source.
+    SOURCES = np.array(
+        [
+            [1.0, 270.0, 330.0, 50.0, 30.0, 0.4],
+            [0.7, 420.0, 150.0, 40.0, 25.0, -0.6],
+            [0.5, 120.0, 480.0, 45.0, 20.0, 1.0],
+        ]
+    )
 
     @pytest.fixture(scope="class")
     def cube(self) -> xr.DataArray:
-        x, y = np.meshgrid(
-            *(np.arange(float(n)) for n in self.SHAPE[1:]), indexing="ij"
+        x, y = np.arange(float(self.SHAPE[1])), np.arange(float(self.SHAPE[2]))
+        components = self.SOURCES * [1.0, 1.0, 1.0, FWHM2SIG, FWHM2SIG, 1.0]
+        image = mg._multi_gaussian2d_sum(
+            x[:, None], y, mg._pack_params(0.0, components), len(components)
         )
-        source = mg._gauss2d_component(x, y, 1.0, 70.0, 90.0, 9.0, 5.0, 0.4)
         noise = np.random.default_rng(2).normal(0.0, 0.01, self.SHAPE)
-        return xr.DataArray(source + noise, dims=("frequency", "x", "y"))
+        return xr.DataArray(image + noise, dims=("frequency", "x", "y"))
+
+    def _memory(self, planes: xr.DataArray, n: int) -> tuple[float, float]:
+        guesses = self.SOURCES[:n] + [0.1, 2.0, -2.0, 5.0, 3.0, 0.1]
+        used = traced_memory(
+            lambda: fit_multi_gaussian2d(
+                planes, n, initial_guesses=guesses, angle="math"
+            )
+        )
+        return tuple(memory / planes[0].nbytes for memory in used)
+
+    @pytest.mark.parametrize("n_components", [1, 3])
+    def test_peak_of_one_plane(self, cube: xr.DataArray, n_components: int) -> None:
+        """The peak is 4.5 planes, in the images of the model and of the residual.
+
+        The solver works on blocks of pixels, so its memory does not depend on the
+        size of the plane.
+        """
+        peak, held = self._memory(cube[:1], n_components)
+        assert peak < 5.0
+        assert held < 0.5
 
     def test_each_plane_is_released(self, cube: xr.DataArray) -> None:
         """The pixels of a plane do not stay in memory after its fit.
 
-        The peak does not grow with the number of planes, except by the results. It is
-        65 planes, in the derivatives and the solver of ``least_squares``; one more copy
-        of the seven derivatives exceeds the budget.
+        Each further plane adds its residual, which is in memory twice when the results
+        are put together, and its mask (1/8 plane).
         """
+        peak, held = self._memory(cube, 1)
+        assert peak < 5.0 + 2.125 * (len(cube) - 1)
+        assert held < 0.5
 
-        def fit(planes: xr.DataArray) -> None:
-            guesses = np.array([[0.9, 71.0, 89.0, 20.0, 11.0, 0.3]])
-            fit_multi_gaussian2d(planes, 1, initial_guesses=guesses)
 
-        plane_bytes = cube[0].nbytes
-        peak_one, held_one = traced_memory(lambda: fit(cube[:1]))
-        peak_all, held_all = traced_memory(lambda: fit(cube))
-        assert peak_one < 70.0 * plane_bytes
-        assert held_one < 0.5 * plane_bytes
-        assert held_all < 0.5 * plane_bytes
-        # Each plane adds its residual (1 plane) and its mask (1/8 plane).
-        assert peak_all < peak_one + (1.125 * len(cube) + 2.0) * plane_bytes
+class TestLeastSquaresInBlocks:
+    """The solver that gets the derivatives of the model in blocks of data."""
+
+    T = np.linspace(0.0, 4.0, 101)
+    DATA = 2.0 * np.exp(-0.7 * T) + 0.3 + np.random.default_rng(4).normal(0, 0.02, 101)
+
+    @staticmethod
+    def _model(t: np.ndarray, a: float, b: float, c: float) -> np.ndarray:
+        return a * np.exp(-b * t) + c
+
+    def _fit(self, block_size: int, n_data: int = 101, n_unused: int = 0) -> tuple:
+        """Fit the decay; ``n_unused`` parameters have no influence on the model."""
+
+        def equations(params: np.ndarray):
+            a, b, c = params[:3]
+            for start in range(0, n_data, block_size):
+                block = slice(start, min(start + block_size, n_data))
+                t, decay = self.T[block], np.exp(-b * self.T[block])
+                unused = [np.zeros_like(t)] * n_unused
+                derivatives = [decay, -a * t * decay, np.ones_like(t), *unused]
+                yield np.array([*derivatives, a * decay + c - self.DATA[block]])
+
+        start = np.array([1.0, 1.0, 0.0] + [0.5] * n_unused)
+        limits = np.full(start.size, -np.inf), np.full(start.size, np.inf)
+        return mg._curve_fit(equations, n_data, p0=start, bounds=limits, maxfev=100)
+
+    @pytest.mark.parametrize("block_size", [1, 2, 40, 101, 500])
+    def test_gives_the_result_of_scipy(self, block_size: int) -> None:
+        """Also with blocks that have less data than the model has parameters."""
+        popt, pcov = self._fit(block_size)
+        expected, covariance = scipy.optimize.curve_fit(
+            self._model, self.T, self.DATA, p0=[1.0, 1.0, 0.0]
+        )
+        np.testing.assert_allclose(popt, expected, rtol=1e-6)
+        np.testing.assert_allclose(pcov, covariance, rtol=1e-5)
+
+    def test_a_parameter_without_influence_keeps_its_value(self) -> None:
+        popt, pcov = self._fit(40, n_unused=1)
+        np.testing.assert_allclose(popt, [*self._fit(40)[0], 0.5], rtol=1e-4)
+        assert np.isfinite(pcov).all()
+
+    def test_no_covariance_without_spare_data(self) -> None:
+        popt, pcov = self._fit(2, n_data=3)
+        np.testing.assert_allclose(
+            self._model(self.T[:3], *popt), self.DATA[:3], atol=1e-6
+        )
+        assert pcov is None
+
+    def test_derivatives_of_the_model(self) -> None:
+        """They are the changes of the model by a small step of each parameter."""
+        x, y = np.random.default_rng(3).uniform(0.0, 40.0, (2, 200))
+        params = np.array(
+            [0.1, 1.5, 12.0, 20.0, 6.0, 3.0, 0.5, 0.8, 25.0, 15.0, 4.0, 7.0, -1.1]
+        )
+        data = np.sin(x)
+        *derivatives, residual = mg._linear_equations(x, y, data, params, 2)
+        np.testing.assert_allclose(
+            residual, mg._multi_gaussian2d_sum(x, y, params, 2) - data, atol=1e-14
+        )
+        for derivative, step in zip(
+            derivatives, 1e-5 * np.eye(params.size), strict=True
+        ):
+            above, below = (
+                mg._multi_gaussian2d_sum(x, y, params + sign * step, 2)
+                for sign in (1, -1)
+            )
+            np.testing.assert_allclose(derivative, (above - below) / 2e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_invalid_pixels_must_be_masked(value: float) -> None:
+    x, y = np.arange(40.0), np.arange(42.0)
+    image = mg._gauss2d_component(x[:, None], y, 1.0, 20.0, 21.0, 5.0, 3.0, 0.4)
+    image[3, 4] = value
+    plane = xr.DataArray(image, dims=("x", "y"))
+    with pytest.raises(ValueError, match="NaN or infinite pixels"):
+        fit_multi_gaussian2d(plane, 1)
+    fit = fit_multi_gaussian2d(plane, 1, mask=np.isfinite(plane))
+    assert fit.x0_pixel.item() == pytest.approx(20.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("scale", [1e-9, 1e-6, 1e3])
