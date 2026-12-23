@@ -6,7 +6,7 @@
 // caller runs the reference binding with the same arguments). They never
 // raise for the reference's arguments: they decline every call that the
 // reference binding (imaging_weighting/grid_imaging_weights_cpp/python/
-// bindings.cpp, main's #460 form) would not run exactly as given with
+// bindings.cpp) would not run exactly as given with
 // defined behaviour, or that the fast path cannot run, so that pybind11's
 // conversions, the defaults and every error message stay the reference's.
 // The rules are checked here with the GIL held, in this order, before

@@ -63,8 +63,7 @@ chunked (a partial read of an on-disk chunk decodes the whole chunk).
    ``zarr.config["async.concurrency"]`` chunks at once; with large on-disk
    chunks this transient (compressed + decoded bytes per in-flight chunk)
    rather than the block can dominate, so set the concurrency from the chunk
-   size and the budget (the Frontera script does this via
-   ``ZARR_ASYNC__CONCURRENCY``).
+   size and the budget (``ZARR_ASYNC__CONCURRENCY``).
 """
 
 import os
@@ -113,8 +112,8 @@ ALLOWED_PARALLEL_AXES = ("frequency", "l", "m", "time")
 # baseline + decoded read block + zarr decode transient + accumulators -- is
 # aimed at MOMENTS_MEMORY_FRACTION of the per-thread memory.
 # MOMENTS_TASK_BASELINE_GB is the measured non-read footprint (interpreter +
-# dask worker + xarray/zarr machinery + output maps: ~0.7 GB observed on the
-# 2026-08-23 Frontera run, kept with headroom).
+# dask worker + xarray/zarr machinery + output maps: about 0.7 GB), with
+# headroom.
 MOMENTS_MEMORY_FRACTION = 0.8
 MOMENTS_TASK_BASELINE_GB = 1.5
 

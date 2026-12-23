@@ -68,7 +68,7 @@ Each call takes one of two paths:
        ``delta_lm`` as the reference's casting conversion makes them;
        ``processing_function_threads`` and ``truncate_uv_cells`` as its int
        and bool conversions take them;
-    3. the reference binding's own checks pass (main's #460 binding): the
+    3. the reference binding's own checks pass: the
        dimensions, C-contiguity (of the array's buffer, as NumPy exports it:
        NumPy's C-contiguity),
        element counts, writable outputs, extents within ``int``, the

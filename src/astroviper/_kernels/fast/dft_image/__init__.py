@@ -82,7 +82,7 @@ field ``small_angle``:
     declined when the reference binding would convert an argument or raise;
     when the image or the normalization shares memory with the other or with
     an input; with no pixel (n_l n_m = 0: the reference writes the
-    normalization alone, since main's #479); when a kept sample has
+    normalization alone); when a kept sample has
     (|u| + |v|) + |w| >= 2**50 wavelengths (NaN included: every phase the
     reference reduces then stays below 2**51 turns, where its cos_sin_of_turns
     is exact); when a kept weighted value is not finite or a plane and

@@ -66,8 +66,8 @@ w) before anything is written:
     result is the reference's, bit for bit, and so is any exception.
     A call declines, too, when one of its samples has ``|u| + |v| + |w|`` of
     2^50 turns or more (the reference's ``large_phases``): the reference
-    reduces the phases of such a sample exactly from 2^51 turns on (main
-    #480), which neither path does.
+    reduces the phases of such a sample exactly from 2^51 turns on,
+    which neither path does.
 
 Misaligned inputs (such as Dask's deserialised arrays) are read through
 aligned copies, and a misaligned ``vis_data`` is written in place. The path

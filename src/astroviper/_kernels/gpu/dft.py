@@ -158,8 +158,8 @@ Paths (the trace line of each call, ``report_path("dft", path, ...)``)
     ``"range"``
         a used sample's scaled u, v or w not finite, or
         (|u| + |v|) + |w| >= 2^50 turns, the reference's ``large_phases``,
-        from which on it reduces the phases with ``reduce_turns`` (main
-        #480): below it, it reduces every phase with ``round_to_integer``,
+        from which on it reduces the phases with ``reduce_turns``:
+        below it, it reduces every phase with ``round_to_integer``,
         as the GPU does. The fast extension declines such a call first (the
         same test at each channel's scale), so this route does not occur; a
         call without the extension is ``"declined"`` for it (below);
@@ -369,7 +369,7 @@ _HYSTERESIS = 0.1
 _CPU_SCALING = 0.04
 #: Distinct chains per plane at most; the bound of the scaled (|u| + |v|) + |w|
 #: (turns), below which every phase is below 2^51 turns (the reference's
-#: large_phases bound, kTwoTo50, main #480); the overflow bound of the values
+#: large_phases bound, kTwoTo50); the overflow bound of the values
 #: (GD4 §2.3).
 _MAX_CHAINS = 4
 _RANGE = 2.0**50

@@ -19,9 +19,8 @@
 //    unknown or given twice, and every parameter without a default given;
 // 2. types the reference takes without a conversion: grid (and the degrid's
 //    vis_data) an ndarray whose dtype is NumPy's native complex64 or
-//    complex128 by identity (the reference's test before main #460, which
-//    compares by equality: an equal copy of the descriptor declines here and
-//    runs on the reference); anti_alias_grid's vis_data complex128 or
+//    complex128 by identity (the reference compares by equality: an equal
+//    copy of the descriptor declines here and runs on the reference); anti_alias_grid's vis_data complex128 or
 //    complex64 (read in place and widened exactly); the other arrays of the
 //    reference's element type, native and C-contiguous (pybind11's own test,
 //    check_); n_uv and delta_lm as the reference's forcecast caster makes

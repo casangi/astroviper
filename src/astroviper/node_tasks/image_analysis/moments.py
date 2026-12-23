@@ -31,8 +31,7 @@ def moment_axis_read_block(lazy_var, block_des, stream_axis, memory_budget_gb):
       nesting level of the sharding codec, so a request spanning ``k`` shards
       holds up to ``min(k, L) x min(inner_chunks_per_shard, L)`` chunks in
       flight (``L`` = ``zarr.config async.concurrency``), each ~ compressed +
-      decoded bytes (2 x chunk size). This is what OOMed the unbounded reads
-      (2026-08); making it part of the budget bounds it by construction.
+      decoded bytes (2 x chunk size). It is part of the budget.
 
     The block is a whole number of shard lengths along ``stream_axis`` (chunk
     lengths for unsharded stores) so no shard/chunk is decoded twice, and at
@@ -357,10 +356,6 @@ def moments(
     )
 
     task_start = time.time()
-    # No per-task allocator tuning (mallopt pins the mmap threshold and
-    # disables glibc's dynamic adaptation -- the production policy since the
-    # 2026-08 Frontera drift investigation is a clean allocator environment
-    # set once per worker, not per task).
     logger.debug("Memory at start of moments node task: " + str(get_rss_gb()) + " GB")
 
     if selection is None:

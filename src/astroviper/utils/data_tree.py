@@ -2,20 +2,19 @@
 
 
 def clear_cached_accessors(xds) -> None:
-    """Break the xarray cached-accessor reference cycle on ``xds``.
+    """Break the reference cycle between ``xds`` and its cached accessors.
 
-    The first access to a registered accessor (e.g. xradio's
-    ``img_xds.xr_img``) stores the accessor instance in the object's
-    ``_cache`` dict, while the accessor keeps a strong reference back to the
-    object (``ImageXds._xds``) -- a reference cycle that pins the ENTIRE
-    dataset until a full garbage-collection pass. The 2026-08-12 Frontera
-    cycle reports traced ~2.5 GB per mapping task to exactly this:
-    ``_cache['xr_img'] -> ImageXds._xds -> Dataset -> POINT_SPREAD_FUNCTION/
-    SKY_RESIDUAL arrays``.
+    The first access to a registered accessor (for example ``img_xds.xr_img``)
+    stores the accessor in the ``_cache`` of the object, and the accessor refers
+    back to the object. This cycle keeps every array of the dataset in memory
+    until a full garbage collection. xarray makes an accessor again at the next
+    access, so the cache can be cleared at any time.
 
-    Clearing the cache severs the cycle; accessors are recreated lazily on
-    the next attribute access, so this is always safe. No-op for ``None`` and
-    for objects without a ``_cache`` dict.
+    Parameters
+    ----------
+    xds : xarray.Dataset, xarray.DataTree or None
+        Changed in place: its accessor cache is cleared. Nothing is done for an
+        object without a cache.
     """
     cache = getattr(xds, "_cache", None)
     if isinstance(cache, dict):
@@ -23,27 +22,19 @@ def clear_cached_accessors(xds) -> None:
 
 
 def release_data_tree(xdt) -> None:
-    """Break a DataTree's parent<->child reference cycles so the tree -- and
-    every array attached to it -- is freed immediately by refcounting.
+    """Take a DataTree apart, so that its arrays are freed with the last reference.
 
-    xarray DataTree nodes hold strong references in BOTH directions (parent
-    keeps ``children``, child keeps its parent), so any dropped tree is
-    cyclic garbage: it survives until a full garbage-collection pass instead
-    of dying when the last reference goes away. At processing-set scale that
-    is catastrophic: the 2026-08-12 Frontera diagnosis measured ~2.9 GB of
-    cyclic garbage per mapping task (the loaded chunk's visibilities/weights
-    pinned by the index machinery of the dead tree), ratcheting worker RSS
-    by one task's working set per task and OOMing 14-worker nodes whenever
-    per-task garbage collection was disabled.
+    A parent node refers to its children and a child to its parent. A tree that
+    is dropped as it is therefore stays in memory, with the visibilities and
+    weights of its task, until a full garbage collection. Call this function on a
+    tree that only the task owns, right before the last reference to it goes.
 
-    Call this on a task-owned tree right before dropping the last reference
-    to it. Severing the child links (bottom-up) is sufficient to break every
-    parent<->child cycle; empirically it reduces the tree's unreachable-
-    object count to zero, restoring deterministic refcount lifetimes.
-
-    No-op for ``None`` and for non-DataTree inputs (plain Datasets and the
-    dict-of-datasets used by the data-loading layer -- the latter may be
-    SHARED across tasks and must not be dismantled).
+    Parameters
+    ----------
+    xdt : xarray.DataTree
+        Changed in place: no node has children afterwards. Nothing is done for
+        another type, such as the dictionary of datasets of the data-loading
+        layer, which tasks can share.
     """
     import xarray as xr
 

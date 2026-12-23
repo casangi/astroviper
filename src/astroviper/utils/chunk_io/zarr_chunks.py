@@ -297,10 +297,8 @@ def _read_inner_chunk(fd, offsets, flat, inner_shape, sharding_cfg, dtype, path=
     short too) and a blob that fails to decode/reshape both raise
     ``OSError(EIO)`` naming the shard and inner chunk, so
     :func:`retry_transient_io` retries the whole shard with a fresh
-    descriptor. Genuine on-disk corruption fails every attempt and surfaces as
-    that labeled error -- previously it escaped as a bare, unattributable,
-    never-retried ``Zstd decompression error: invalid input data`` (jobs
-    7861335 + 2026-07-20).
+    descriptor. Corruption on disk fails every attempt and is raised with this
+    message.
     """
     off = offsets[2 * flat]
     nbytes = offsets[2 * flat + 1]
@@ -356,7 +354,7 @@ def read_array_region(
     plain chunk file) runs under :func:`retry_transient_io`, so a Lustre
     client eviction mid-read is retried with a fresh descriptor instead of
     failing the task (the read-side counterpart of the sharded writer's EIO
-    retry; job 7856457 died on exactly this).
+    retry).
 
     Parameters
     ----------
@@ -1199,11 +1197,10 @@ def write_zarr(
        time for this task.
 
     Keeping the compression threaded but the writes serial is intentional for
-    running at scale on a shared parallel filesystem (Lustre): the per-variable
-    concurrency previously opened one file per variable *per task* simultaneously
-    (e.g. 3 concurrent ~1 GB writes x thousands of tasks), which floods the OSTs /
-    metadata server.  Serial writes cut a task's concurrent open files to one
-    while the (larger) compression cost still overlaps.  No ``open_group`` /
+    running at scale on a shared parallel filesystem (Lustre), where thousands
+    of tasks that each write several large files at once overload the storage and
+    metadata servers.  A task has one file open at a time, while the (larger)
+    compression cost still overlaps.  No ``open_group`` /
     ``open_zarr`` is used -- the empty image and its metadata were created by the
     distributed graph.
 
@@ -1465,18 +1462,14 @@ def write_zarr_sharded(
 
 
 # Transient-I/O retry schedule for the direct chunk reads and sharded pwrites:
-# seconds to wait before each retry. A Lustre client eviction / OST hiccup
-# fails ALL in-flight I/O of a client at once (observed 2026-07-12/13: sweep
-# combo 23 and job 7855526, six tasks within 35 ms); the client usually
-# reconnects within seconds, after which a fresh file descriptor works again.
+# seconds to wait before each retry. When Lustre evicts a client, all its
+# in-flight I/O fails at once; the client usually reconnects within seconds,
+# after which a fresh file descriptor works again.
 # Worst case adds ~21 s to the task -- well under the 400 s task watchdog.
 EIO_RETRY_BACKOFF_SECONDS = (1.0, 5.0, 15.0)
 
-# Errnos an eviction surfaces as: EIO is the classic one (the writes of job
-# 7855526); ESHUTDOWN (108, "Cannot send after transport endpoint shutdown")
-# is what in-flight preads got when the client was evicted mid-read (job
-# 7856457); ENOTCONN is its close sibling. Everything else (ENOENT, EACCES,
-# ...) is a real error and propagates immediately.
+# The errors of an eviction: EIO, ESHUTDOWN (a read in progress) and ENOTCONN.
+# Every other one (ENOENT, EACCES, ...) is raised at once.
 TRANSIENT_IO_ERRNOS = frozenset({errno.EIO, errno.ESHUTDOWN, errno.ENOTCONN})
 
 
@@ -1554,8 +1547,8 @@ def _pwrite_shard_slot_with_eio_retry(shard_path, slot_offset, index_offset, blo
     offsets (idempotent), and the index entry is written last, so a reader
     never sees an index pointing at an unwritten blob. The ``os.close`` is part
     of the retried unit too: an eviction can surface a failed writeback as EIO
-    at close() after apparently-successful pwrites (observed: Frontera job
-    7860369), and then the data may not be durable. Only the transient eviction
+    at close() after apparently-successful pwrites, and then the data may not
+    be durable. Only the transient eviction
     errnos (``TRANSIENT_IO_ERRNOS``) are retried; every other error propagates
     immediately.
     """

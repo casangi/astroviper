@@ -211,8 +211,8 @@ def _driver_timeline(driver_timing, compute_start, compute_end, t0_abs, timing_p
     ``T_compute_dask_graph`` are the setup, those after it the finalize steps
     (:func:`_driver_steps`), listed in layout order. EVERYTHING before the
     measured compute start is drawn as one "setup" segment (starting at the
-    absolute ``application_start_unixtime`` anchor when recorded -- since
-    2026-08-31 -- else at compute start minus the summed setup steps); the
+    absolute ``application_start_unixtime`` anchor when recorded, else at
+    compute start minus the summed setup steps); the
     finalize steps run forward from the compute end, with any leftover time
     before the ``application_end_unixtime`` anchor shown as an "(untimed)"
     gray segment, so the timeline spans the ENTIRE application call.
@@ -1185,7 +1185,7 @@ def plot_cluster_resource_usage(
     ----------
     source : dict or pandas.DataFrame
         The application return dict, or its ``timing_node_tasks`` frame.
-        Needs the ``start_unixtime`` column (graphviper monitor >= 2026-07-13);
+        Needs the ``start_unixtime`` column (from the graphviper monitor);
         cross-node placement relies on NTP-synced node clocks.
     compute_resources : dict, optional
         Replaces the run's ``return_dict["compute_resources"]``
@@ -2995,10 +2995,10 @@ def assign_task_stream_lanes(tasks):
     (row = global y position in the stream).
 
     When the frame carries the recorded execution identity
-    (``process_pid`` + ``thread_native_id``, written by astroviper's node task
-    and reduce since 2026-07-28), a lane IS one (process, thread) slot --
+    (``process_pid`` + ``thread_native_id``, written by the node and reduce
+    tasks), a lane IS one (process, thread) slot --
     exact, and reduce rows recorded with the same identity land on the lane
-    they truly ran on. Older frames without identity fall back to first-fit
+    they truly ran on. Frames without identity fall back to first-fit
     interval packing within each host (valid because every worker slot runs
     one task at a time).
     """
@@ -3897,7 +3897,7 @@ def plot_task_stream(
     source : dict or pandas.DataFrame
         The application return dict, or its ``timing_node_tasks`` frame.
         Needs the ``start_unixtime`` column of every task (recorded by the
-        node task since 2026-07-28 -- with or without resource monitoring);
+        node task with or without resource monitoring);
         cross-node placement relies on NTP-synced node clocks. From the full
         return dict the reduce-node rows (``timing_reduce_nodes``, drawn on
         the worker lane they ran on), the compute-window anchors and the
@@ -4016,8 +4016,7 @@ def plot_task_stream(
                 "kind": "reduce",
             }
         )
-        # Carry the recorded execution identity through (recorded on BOTH map
-        # tasks and reduce nodes since 2026-07-28), so each reduce lands on
+        # Carry the recorded execution identity through, so each reduce lands on
         # the worker lane it actually ran on -- including a dedicated lane for
         # the MPI manager, which runs no map tasks.
         for col in ("process_pid", "thread_native_id", "worker_name"):
