@@ -93,7 +93,7 @@ def _gauss2d_component(
     x = X - x0
     y = Y - y0
     a = (ct**2) / (2 * sx**2) + (st**2) / (2 * sy**2)
-    b = st * ct * (1.0 / (2 * sy**2) - 1.0 / (2 * sx**2))
+    b = st * ct * (1.0 / (2 * sx**2) - 1.0 / (2 * sy**2))
     c = (st**2) / (2 * sx**2) + (ct**2) / (2 * sy**2)
     return amp * np.exp(-(a * x**2 + 2 * b * x * y + c * y**2))
 
@@ -270,8 +270,8 @@ def _default_bounds_multi(
     Notes
     -----
     Width bounds are positive-only and use a simple scale based on the coordinate
-    span along each axis. Theta is limited to ``[-pi/2, pi/2]`` because the model is
-    later canonicalized modulo pi.
+    span along each axis. Theta has no limits: the model is periodic in it, and an
+    optimizer that reaches a limit stops there.
     """
     ny, nx = shape
     # offset
@@ -285,8 +285,8 @@ def _default_bounds_multi(
 
     for _ in range(n):
         # amp,   x0,   y0,     sx,     sy,   theta
-        lb.extend([0.0, xlo, ylo, 1e-3, 1e-3, -np.pi / 2])
-        ub.extend([np.inf, xhi, yhi, sx_max, sy_max, np.pi / 2])
+        lb.extend([0.0, xlo, ylo, 1e-3, 1e-3, -np.inf])
+        ub.extend([np.inf, xhi, yhi, sx_max, sy_max, np.inf])
 
     return np.asarray(lb, dtype=float), np.asarray(ub, dtype=float)
 
@@ -1876,8 +1876,7 @@ def _canonicalize_fit_outputs(
     amp, x0, y0, sx, sy, th, amp_e, x0_e, y0_e, sx_e, sy_e, th_e, *others = results
     offset, offset_e, success, variance_explained, *images = others
     is_major_sx = sx >= sy
-    # the model function turns the ellipse by -th
-    theta = xr.where(is_major_sx, -th, np.pi / 2 - th)
+    theta = xr.where(is_major_sx, th, th + np.pi / 2)
     return {
         "amplitude": amp,
         "amplitude_err": amp_e,

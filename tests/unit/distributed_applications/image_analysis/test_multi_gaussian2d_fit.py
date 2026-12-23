@@ -108,7 +108,7 @@ def _scene(
 
 
 class TestSuccess:
-    @pytest.mark.parametrize("noise", [0.02, 0.05])
+    @pytest.mark.parametrize("noise", [0.01, 0.02, 0.03, 0.05])
     def test_two_components_with_world_coords(self, noise: float) -> None:
         """Verify that a two-component world-coordinate fit recovers both sources across the parametrized noise levels."""
         ny, nx = 96, 112
@@ -117,8 +117,14 @@ class TestSuccess:
             dict(amp=0.7, x0=85.0, y0=28.0, sigma_x=5.0, sigma_y=2.5, theta=0.4),
         ]
         da2 = _scene(ny, nx, comps, offset=0.1, noise=noise, seed=123, coords=True)
+        # The guesses of a world fit are in the units of the axes.
+        x, y = da2["x"].values, da2["y"].values
+        x_step, y_step = x[1] - x[0], y[1] - y[0]
         init = np.array(
-            [[1.0, 39.5, 60.5, 3.0, 3.0, 0.0], [0.7, 84.5, 28.5, 5.0, 2.5, 0.4]], float
+            [
+                [1.0, x[39], y[61], 7.0 * x_step, 7.0 * y_step, 0.0],
+                [0.7, x[84], y[29], 11.0 * x_step, 6.0 * y_step, 0.4],
+            ]
         )
         ds = fit_multi_gaussian2d(
             da2,
@@ -1483,6 +1489,59 @@ class TestPlotHelper:
         # width = 2 * (n_sigma * sigma_x), height = 2 * (n_sigma * sigma_y)
         assert np.isclose(e.get_width(), 2.0 * n_sigma * sigma_x)
         assert np.isclose(e.get_height(), 2.0 * n_sigma * sigma_y)
+
+
+class TestMajorAxisAngle:
+    """The fit finds the angle of the major axis from each start."""
+
+    @staticmethod
+    def _fit(theta: float, ratio: float, guess: float | None, angle: str) -> xr.Dataset:
+        x, y = np.meshgrid(np.arange(45.0), np.arange(41.0), indexing="ij")
+        along, across = _rot(x - 23.0, y - 19.0, theta)
+        plane = 0.5 ** (4.0 * ((along / 14.0) ** 2 + (across / (14.0 * ratio)) ** 2))
+        plane += np.random.default_rng(3).normal(0.0, 0.005, plane.shape)
+        guesses = None
+        if guess is not None:
+            guesses = np.array([[1.0, 23.5, 18.5, 13.0, 13.0 * ratio, guess]])
+        return fit_multi_gaussian2d(
+            plane,
+            1,
+            initial_guesses=guesses,
+            angle=angle,
+            unlabeled_axis_order="xy",
+        )
+
+    @pytest.mark.parametrize("ratio", [0.25, 0.8])
+    @pytest.mark.parametrize(
+        "start",
+        [
+            lambda theta: (None, "math"),
+            lambda theta: (theta, "math"),
+            lambda theta: (theta + 0.1, "math"),
+            lambda theta: (theta - 0.1, "math"),
+            lambda theta: (np.pi / 2 - theta, "pa"),
+            lambda theta: (3 * np.pi / 2 - theta, "pa"),
+        ],
+        ids=["no guess", "exact", "above", "below", "position angle", "opposite end"],
+    )
+    def test_fit_recovers_each_angle(self, start, ratio: float) -> None:
+        for theta in np.linspace(-np.pi / 2, np.pi / 2, 13):
+            fit = self._fit(theta, ratio, *start(theta))
+            error = fit["theta_pixel_math"].item() - theta
+            error = (error + np.pi / 2) % np.pi - np.pi / 2
+            assert abs(error) < 0.02, theta
+            assert fit["fwhm_major_pixel"].item() == pytest.approx(14.0, rel=0.01)
+            assert fit["fwhm_minor_pixel"].item() == pytest.approx(
+                14.0 * ratio, rel=0.01
+            )
+
+    def test_model_has_its_major_axis_at_theta(self) -> None:
+        """The second moments of a component give its angle from +x toward +y."""
+        x, y = np.meshgrid(np.arange(-40.0, 41.0), np.arange(-35.0, 36.0))
+        for theta in (-1.2, 0.5):
+            model = mg._gauss2d_component(x, y, 2.0, 0.0, 0.0, 6.0, 3.0, theta)
+            xx, xy, yy = ((model * a * b).sum() for a, b in ((x, x), (x, y), (y, y)))
+            assert 0.5 * np.arctan2(2 * xy, xx - yy) == pytest.approx(theta, abs=1e-6)
 
 
 class TestNumPyFitting:  # (unittest.TestCase):
